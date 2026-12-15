@@ -51,6 +51,15 @@ describe('Licence’s texts', () => {
       ['Shippori Mincho B1', 0],
       ['Zen Kaku Gothic New', 0],
       ['taiyaku marks', 0],
+      ['Literata', 0],
+      ['EB Garamond', 0],
+      ['Libre Baskerville', 0],
+      ['Lora', 0],
+      ['Source Serif 4', 0],
+      ['Inter', 0],
+      ['DM Sans', 0],
+      ['Atkinson Hyperlegible', 0],
+      ['JetBrains Mono', 0],
       ['hayro', 0],
       ['Foxit fonts', 0],
       ['Adobe CMaps', 0],
@@ -93,6 +102,15 @@ describe('Licence’s texts', () => {
       ['Shippori Mincho B1', width, 0],
       ['Zen Kaku Gothic New', width, 0],
       ['taiyaku marks', width, 0],
+      ['Literata', width, 0],
+      ['EB Garamond', width, 0],
+      ['Libre Baskerville', width, 0],
+      ['Lora', width, 0],
+      ['Source Serif 4', width, 0],
+      ['Inter', width, 0],
+      ['DM Sans', width, 0],
+      ['Atkinson Hyperlegible', width, 0],
+      ['JetBrains Mono', width, 0],
       ['hayro', width, 0],
       ['Foxit fonts', width, 0],
       ['Adobe CMaps', width, 0],
@@ -109,6 +127,15 @@ const CONTENTS = [
   ['#shippori-mincho-b1', 'Shippori Mincho B1'],
   ['#zen-kaku-gothic-new', 'Zen Kaku Gothic New'],
   ['#taiyaku-marks', 'taiyaku marks'],
+  ['#literata', 'Literata'],
+  ['#eb-garamond', 'EB Garamond'],
+  ['#libre-baskerville', 'Libre Baskerville'],
+  ['#lora', 'Lora'],
+  ['#source-serif-4', 'Source Serif 4'],
+  ['#inter', 'Inter'],
+  ['#dm-sans', 'DM Sans'],
+  ['#atkinson-hyperlegible', 'Atkinson Hyperlegible'],
+  ['#jetbrains-mono', 'JetBrains Mono'],
   ['#hayro', 'hayro'],
   ['#foxit-fonts', 'Foxit fonts'],
   ['#adobe-cmaps', 'Adobe CMaps'],
@@ -280,6 +307,15 @@ describe('Licence’s contents', () => {
         ['Shippori Mincho B1 (OFL-1.1)', true],
         ['Zen Kaku Gothic New (OFL-1.1)', true],
         ['taiyaku marks (OFL-1.1)', true],
+        ['Literata (OFL-1.1)', true],
+        ['EB Garamond (OFL-1.1)', true],
+        ['Libre Baskerville (OFL-1.1)', true],
+        ['Lora (OFL-1.1)', true],
+        ['Source Serif 4 (OFL-1.1)', true],
+        ['Inter (OFL-1.1)', true],
+        ['DM Sans (OFL-1.1)', true],
+        ['Atkinson Hyperlegible (OFL-1.1)', true],
+        ['JetBrains Mono (OFL-1.1)', true],
         ['hayro (MIT OR Apache-2.0)', true],
         ['Foxit fonts (BSD-3-Clause)', true],
         ['Adobe CMaps (BSD-3-Clause)', true],
@@ -427,7 +463,7 @@ describe('Licence’s Back to top', () => {
     await page.viewport(1280, 844)
     await settle(inShell(<Licence />))
     const links = page.getByRole('link', { name: 'Back to top', exact: true })
-    expect(links.elements()).toHaveLength(16)
+    expect(links.elements()).toHaveLength(CONTENTS.length * 2)
     for (const link of links.elements()) {
       await expect.element(link).toHaveAccessibleName('Back to top')
     }
@@ -636,6 +672,15 @@ describe('Licence’s links', () => {
       'Shippori Mincho B1 (OFL-1.1)',
       'Zen Kaku Gothic New (OFL-1.1)',
       'taiyaku marks (OFL-1.1)',
+      'Literata (OFL-1.1)',
+      'EB Garamond (OFL-1.1)',
+      'Libre Baskerville (OFL-1.1)',
+      'Lora (OFL-1.1)',
+      'Source Serif 4 (OFL-1.1)',
+      'Inter (OFL-1.1)',
+      'DM Sans (OFL-1.1)',
+      'Atkinson Hyperlegible (OFL-1.1)',
+      'JetBrains Mono (OFL-1.1)',
       'hayro (MIT OR Apache-2.0)',
       'Foxit fonts (BSD-3-Clause)',
       'Adobe CMaps (BSD-3-Clause)',
@@ -643,26 +688,32 @@ describe('Licence’s links', () => {
     ])
     if (pointer === 'fine') {
       for (const link of links) {
+        link.scrollIntoView({ block: 'center' })
         expect
           .soft(pressArea(link).height, `${link.textContent}: height`)
           .toBeLessThan(44)
       }
       return
     }
-    for (const link of links) {
-      expect
-        .soft(pressArea(link), link.textContent ?? '')
-        .toEqual(near(fingerArea(link)))
-    }
-    for (const [i, link] of links.entries()) {
-      for (const other of links.slice(i + 1)) {
+    const fingers = links.map((link) => ({
+      link,
+      area: fingerArea(link),
+    }))
+    for (const [i, { link, area }] of fingers.entries()) {
+      for (const { link: other, area: otherArea } of fingers.slice(i + 1)) {
         expect
           .soft(
-            overlapOf(fingerArea(link), fingerArea(other)),
+            overlapOf(area, otherArea),
             `${link.textContent}, ${other.textContent}`,
           )
           .toBe(0)
       }
+    }
+    for (const link of links) {
+      link.scrollIntoView({ block: 'center' })
+      expect
+        .soft(pressArea(link), link.textContent ?? '')
+        .toEqual(near(fingerArea(link)))
     }
   })
 })

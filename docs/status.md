@@ -54,6 +54,8 @@ design anticipated, plus several it did not.
 
 **`taiyaku serve` with no paths serves the whole library.** Spec C1 §5.3: the reader is handed sidecar paths on argv and a scanned work has none, so a browse UI over a derived library was a grid of covers that opened nothing. `works::from_library` projects every row instead, and a work with no `sidecar_path` is served from rows and corrected into rows — `patch_alignments` writes the file first *and only when there is one*, which for a scanned work means the correction's only copy is in the database until somebody runs `library export`. That cost is stated rather than solved; minting a `taiyaku.json` would have made the server a writer into a tree spec B never opens for writing.
 
+**The book reader's settings are one hand-built, side-docked panel.** The generated settings panel is gone: `Aa` opens a flat panel that floats to the side without dimming or reflowing the text on desktop (overlaying with a scrim on phones) with size and line-spacing sliders, eight themes (five light, three dark) matching iOS (`docs/contracts/book-appearance.json`) that paint the full reader surface, a live-preview font picker across Publisher and eleven locally bundled SIL OFL-1.1 webfonts (default Lora, with all bundled licences on `/about/licence` and `webFonts` decoupled from Apple-native `iosFonts`), Scroll or Pages with Slide / Fade / Instant page transitions, Narrow / Normal / Wide margins that pad the text on every screen, justify, indent, chapter breaks and two pages, plus furigana and writing direction (Auto, Horizontal or Vertical) only when a shown edition is Japanese (`docs/contracts/book-japanese.json`). One Reset restores the `Aa` controls and leaves the edition view alone. Motion follows the device's reduced-motion setting, Help is always shown, and transient notices are dismissible. The top bar's three edition icons became one labelled menu (`One edition`, `Compare editions`, `Interlinear`, carrying *Hide translation* in interlinear view); the Two pages button stays visible and explains when disabled; the compared columns bar shows only with the chrome bars; horizontal paged text caps height at `52rem` and centres vertically on tall desktop screens; Read aloud has its own top-bar icon and docked panel of play, stop and speed; and *Include earlier books* is a switch inside the Look up panel. The page (manga) reader's settings are unchanged.
+
 **The reader now has a front end.** Milestones 1 through 3 shipped: page
 reading is a crate of its own, `taiyaku serve` hands an HTTP client the
 sidecar, any page by index, and where you were, and it can now read those pages
@@ -182,9 +184,9 @@ and, for libraries whose directories overlap,
 
 ## What is built
 
-Six crates, 6609 tests, plus 7,107 in `web/`'s TypeScript — 2,425 in the `node`
-project and 4,682 in the `jsdom` one — and three thousand six hundred and
-eighty-eight more in a **browser** project of its own (each two-page,
+Six crates, 6609 tests, plus 7,232 in `web/`'s TypeScript — 2,479 in the `node`
+project and 4,753 in the `jsdom` one — and three thousand seven hundred and
+twenty-three more in a **browser** project of its own (each two-page,
 lazy-figure and `*.engines` test counted once for each of Chromium, WebKit
 and Firefox that runs it, and the three cases of a test that needs two pages
 each engine skips, the forty-four vertical spread tests Firefox skips and the
@@ -11560,6 +11562,12 @@ transform is stored, in the sidecar or beside it. §5 above is what shipped.
 
 - **Semantic versioning.** The short commit is the version "for now", in the
   user's words; left out of the same spec (§0).
+
+- **Fullscreen mode in the reader.** A control (and keyboard shortcut) to enter
+  and leave browser fullscreen (`Fullscreen API`) from the reader chrome,
+  covering both the book reader and the page reader so desktop reading can fill
+  the display without browser chrome. Raised during the book reader settings
+  pass and deferred to a follow-up.
 
 ## Corpus
 

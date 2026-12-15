@@ -47,7 +47,7 @@ export const PAGE_LAYOUT_WORDS: Record<Layout, string> = {
 export const BOOK_LAYOUT_WORDS: Record<BookLayout, string> = {
   scroll: 'One edition',
   compare: 'Compare editions',
-  interlinear: 'Each sentence over its translation',
+  interlinear: 'Interlinear',
 }
 
 /**

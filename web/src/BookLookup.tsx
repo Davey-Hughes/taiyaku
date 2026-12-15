@@ -7,6 +7,7 @@ import { useRef } from 'react'
 import type { DictionaryEntry } from './api'
 import type { CharacterCard } from './book'
 import { BookCharacters } from './BookCharacters'
+import { Switch } from './BookSettings'
 import { usePanelFocus } from './focus'
 
 /** Where a lookup stands. */
@@ -22,6 +23,8 @@ export function LookupPanel({
   looked,
   cards = [],
   tapsPass = false,
+  earlier,
+  onEarlier,
   onSave,
   onClose,
 }: {
@@ -29,6 +32,13 @@ export function LookupPanel({
   looked: Looked
   /** The characters the word names, drawn above what the dictionary says. */
   cards?: CharacterCard[]
+  /**
+   * Whether a word's characters are asked for from the books before this one
+   * too; the switch is drawn only with `onEarlier`, where an edition's
+   * characters are asked for at all.
+   */
+  earlier?: boolean
+  onEarlier?: (on: boolean) => void
   /** Whether a tap goes through the panel to the text under it. */
   tapsPass?: boolean
   /**
@@ -88,6 +98,13 @@ export function LookupPanel({
             </button>
           </section>
         ))}
+      {onEarlier && (
+        <Switch
+          label="Include earlier books"
+          checked={earlier !== false}
+          onChange={onEarlier}
+        />
+      )}
     </div>
   )
 }

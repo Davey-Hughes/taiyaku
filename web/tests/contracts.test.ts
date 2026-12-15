@@ -1,16 +1,36 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import type { Edition } from '../src/book'
+import { isJapanese } from '../src/bookSearch'
 import {
-  SIDEBAR_HEADING,
+  PAGE_TRANSITION_WORDS,
+  PAGE_WORDS,
+  PAGES,
+  TYPEFACE_CATEGORIES,
+  TYPEFACE_CSS,
+  TYPEFACE_WORDS,
+  TYPEFACES,
+  WRITING_WORDS,
+} from '../src/bookSettings'
+import {
   editionCount,
+  SIDEBAR_HEADING,
   volumeCount,
 } from '../src/browseTerminology'
 import { coverSources } from '../src/library'
+import { PAGE_TRANSITIONS } from '../src/modules/bookLayout'
+import {
+  WRITING_DIRECTIONS,
+  type WritingDirection,
+  isVertical,
+} from '../src/modules/bookText'
 import { connectUri } from '../src/qr'
 import { volumeWords } from '../src/readerTitle'
 import sidebarSource from '../src/Sidebar.tsx?raw'
+import bookCssSource from '../src/styles/book.css?raw'
 import libraryCssSource from '../src/styles/library.css?raw'
+import readerCssSource from '../src/styles/reader.css?raw'
 import tokensCssSource from '../src/styles/tokens.css?raw'
 
 type Rgb = readonly [number, number, number]
@@ -28,6 +48,50 @@ interface ReaderPaletteContract {
   muted: Rgb
   line: Rgb
   readerAccent: Rgb
+  bookPages: {
+    sepia: {
+      background: Rgb
+      ink: Rgb
+    }
+  }
+}
+
+interface BookJapaneseContract {
+  languageTags: Array<{ tag: string | null; expected: boolean | null }>
+  textSamples: Array<{ name: string; sample: string; expected: boolean }>
+  writingDirections: Array<{ id: WritingDirection; label: string }>
+  verticalResolution: Array<{
+    direction: string
+    isJapanese: boolean
+    prefersVertical: boolean
+    expected: boolean
+  }>
+}
+
+interface BookAppearanceContract {
+  themes: Array<{
+    id: string
+    label: string
+    isDark: boolean
+    background: Rgb
+    ink: Rgb
+  }>
+  iosFonts: Array<{
+    id: string
+    label: string
+    category: string
+    cssFontFamily: string | null
+  }>
+  webFonts: Array<{
+    id: string
+    label: string
+    category: string
+    cssFontFamily: string | null
+  }>
+  pageTransitions: Array<{
+    id: string
+    label: string
+  }>
 }
 
 interface CoverGeometryContract {
@@ -69,6 +133,24 @@ function inkTokenRgb(name: string): Rgb {
   return parseHexRgb(match[1])
 }
 
+function hexTokenRgb(name: string): Rgb {
+  const match = tokensCssSource.match(
+    new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})\\s*;`),
+  )
+  if (!match) {
+    throw new Error(`tokens.css is missing hex token for --${name}`)
+  }
+  return parseHexRgb(match[1])
+}
+
+function editionWith(language: string | null, text: string): Edition {
+  return {
+    label: 'test',
+    language,
+    blocks: [{ text, heading: false, sentences: [[0, text.length]] }],
+  }
+}
+
 describe('cross-client parity contracts', () => {
   it('matches docs/contracts/browse-terminology.json', () => {
     const contract =
@@ -98,6 +180,103 @@ describe('cross-client parity contracts', () => {
     expect(inkTokenRgb('muted')).toEqual(contract.muted)
     expect(inkTokenRgb('line')).toEqual(contract.line)
     expect(inkTokenRgb('accent')).toEqual(contract.readerAccent)
+    expect(hexTokenRgb('book-sepia')).toEqual(
+      contract.bookPages.sepia.background,
+    )
+    expect(hexTokenRgb('book-sepia-ink')).toEqual(contract.bookPages.sepia.ink)
+  })
+
+  it('matches docs/contracts/book-japanese.json', () => {
+    const contract = loadContract<BookJapaneseContract>('book-japanese')
+    const japaneseText = '吾輩は猫である。'
+    const englishText = 'It was the best of times.'
+
+    for (const { tag, expected } of contract.languageTags) {
+      if (expected === true) {
+        expect(isJapanese(editionWith(tag, englishText)), String(tag)).toBe(
+          true,
+        )
+      } else if (expected === false) {
+        expect(isJapanese(editionWith(tag, japaneseText)), String(tag)).toBe(
+          false,
+        )
+      } else {
+        expect(isJapanese(editionWith(tag, japaneseText)), String(tag)).toBe(
+          true,
+        )
+        expect(isJapanese(editionWith(tag, englishText)), String(tag)).toBe(
+          false,
+        )
+      }
+    }
+
+    for (const { name, sample, expected } of contract.textSamples) {
+      expect(isJapanese(editionWith(null, sample)), name).toBe(expected)
+    }
+
+    expect(WRITING_DIRECTIONS).toEqual(
+      contract.writingDirections.map((d) => d.id),
+    )
+    expect(
+      Object.entries(WRITING_WORDS).map(([id, label]) => ({ id, label })),
+    ).toEqual(contract.writingDirections)
+
+    for (const v of contract.verticalResolution) {
+      expect(
+        isVertical(
+          v.direction,
+          v.isJapanese,
+          v.prefersVertical ? 'rtl' : 'ltr',
+        ),
+        JSON.stringify(v),
+      ).toBe(v.expected)
+    }
+  })
+
+  it('matches docs/contracts/book-appearance.json', () => {
+    const contract = loadContract<BookAppearanceContract>('book-appearance')
+
+    expect(PAGES).toEqual(contract.themes.map((t) => t.id))
+    expect(PAGES.map((id) => ({ id, label: PAGE_WORDS[id] }))).toEqual(
+      contract.themes.map(({ id, label }) => ({ id, label })),
+    )
+
+    const kebab = (id: string) =>
+      id.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)
+    for (const theme of contract.themes) {
+      const token = `book-${kebab(theme.id)}`
+      expect(hexTokenRgb(token), `${theme.id} background`).toEqual(
+        theme.background,
+      )
+      expect(hexTokenRgb(`${token}-ink`), `${theme.id} ink`).toEqual(theme.ink)
+      expect(bookCssSource, `book.css reader ${theme.id}`).toContain(
+        `.book-reader[data-page="${theme.id}"]`,
+      )
+      expect(bookCssSource, `book.css text ${theme.id}`).toContain(
+        `.book-text[data-page="${theme.id}"]`,
+      )
+      expect(bookCssSource, `book.css footnote ${theme.id}`).toContain(
+        `.book-footnote[data-page="${theme.id}"]`,
+      )
+      expect(readerCssSource, `reader.css swatch ${theme.id}`).toContain(
+        `.book-settings-swatch[data-page="${theme.id}"]`,
+      )
+    }
+
+    expect(TYPEFACES).toEqual(contract.webFonts.map((f) => f.id))
+    expect(
+      TYPEFACES.map((id) => ({
+        id,
+        label: TYPEFACE_WORDS[id],
+        category: TYPEFACE_CATEGORIES[id],
+        cssFontFamily: TYPEFACE_CSS[id],
+      })),
+    ).toEqual(contract.webFonts)
+
+    expect(PAGE_TRANSITIONS).toEqual(contract.pageTransitions.map((t) => t.id))
+    expect(
+      PAGE_TRANSITIONS.map((id) => ({ id, label: PAGE_TRANSITION_WORDS[id] })),
+    ).toEqual(contract.pageTransitions)
   })
 
   it('matches docs/contracts/cover-geometry.json', () => {

@@ -97,6 +97,7 @@ import {
   anchorOf,
   bookEndView,
   bringIntoSight,
+  cancelTurn,
   canSpreadVertically,
   flowOf,
   itemsIn,
@@ -171,13 +172,18 @@ import { TAP_HOLD, TAP_SLOP } from './gestures'
 import { Help } from './Help'
 import { usePrefsMap } from './hooks'
 import { controlKind, inPanel, type Intent, type ReaderBinding } from './keys'
+import { buildRegistry, changeSlice, fieldChanged, sliceFor } from './module'
+import { BookSettings } from './BookSettings'
 import {
-  buildRegistry,
-  changeSlice,
-  fieldChanged,
-  sliceFor,
-  sliceReset,
-} from './module'
+  bookMotion,
+  drawnPageTransition,
+  drawnText,
+  type Margins,
+  showsJapanese,
+  shownReset,
+  TYPEFACE_CSS,
+  verticalIdle,
+} from './bookSettings'
 import { BOOK_LAYOUT_WORDS, BOOK_LAYOUTS } from './layouts'
 import { work as workDetail, type WorkDetail } from './library'
 import {
@@ -204,7 +210,6 @@ import {
   type BookTextPrefs,
   bookTextModule,
   isVertical,
-  LARGEST,
   resized,
   stepped,
   TEXT_SIZE_INTENTS,
@@ -220,15 +225,11 @@ import {
   helpModule,
   TOGGLE_INTENT as HELP_TOGGLE,
 } from './modules/help'
-import {
-  fadeStyle,
-  isAnimating,
-  motionModule,
-  scheduleFade,
-} from './modules/motion'
+import { fadeStyle, isAnimating, scheduleFade } from './modules/motion'
 import { TOGGLE_INTENT as LOOKUP_TOGGLE, lookupModule } from './modules/lookup'
 import { TOGGLE_INTENT as PEEK_TOGGLE, peekModule } from './modules/peek'
 import { RATES, READ_INTENT, readAloudModule } from './modules/readAloud'
+import { ReadAloudPanel } from './ReadAloudPanel'
 import { hasVoice, type Stop, speak } from './speech'
 import { readoutRow, timeLine } from './modules/readouts'
 import {
@@ -236,8 +237,7 @@ import {
   TOGGLE_INTENT as SETTINGS_TOGGLE,
 } from './modules/settings'
 import { DEFAULT_COLOUR, noteColour } from './palette'
-import { loadPrefs, resetPrefs, savePrefs } from './prefs'
-import { Settings } from './Settings'
+import { loadPrefs, savePrefs } from './prefs'
 import { takeTapClick } from './tapClick'
 import { useDocumentTitle } from './title'
 import { wheelNotches } from './viewport'
@@ -294,6 +294,7 @@ type Panel =
   | 'note'
   | 'notes'
   | 'lookup'
+  | 'read-aloud'
 
 /** The panels docked beside the text, rather than set over it as a dialog. */
 const DOCKED: ReadonlySet<Panel> = new Set<Panel>([
@@ -303,6 +304,7 @@ const DOCKED: ReadonlySet<Panel> = new Set<Panel>([
   'note',
   'notes',
   'lookup',
+  'read-aloud',
 ])
 
 /**
@@ -334,6 +336,12 @@ function backTo(
     ? { edition: place.edition, ...anchor, relaid: true, settleAgain }
     : place
 }
+
+/**
+ * The inputs `controlKind` counts as text that type nothing, which in a panel
+ * let Escape through; the page reader keeps `controlKind`'s rule unchanged.
+ */
+const ESCAPING_INPUTS = new Set(['range', 'radio', 'select-one'])
 
 /** The panel each module's toggle key opens and closes. */
 const PANELS: Record<string, Panel> = {
@@ -387,6 +395,9 @@ const LIT_MS = 1500
 /** How long a swap's light takes to fade, with motion on. */
 const LIT_FADE_MS = 600
 
+/** How long a transient reader notice stays up before clearing itself. */
+const NOTICE_MS = 4000
+
 /**
  * What key `key`'s `intent` is in vertical text, which is read leftward: ←
  * steps on and → back. Page Down and Up step as they do in any book.
@@ -423,7 +434,6 @@ function helpKeys(vertical: boolean): ReaderBinding[] {
 }
 
 const registry = buildRegistry([
-  motionModule,
   settingsModule,
   helpModule,
   bookTextModule,
@@ -450,19 +460,11 @@ function laysOutAfresh(
     ...sliceFor(map, bookTextModule),
     ...sliceFor(map, bookLayoutModule),
     page: undefined,
+    pageTransition: undefined,
   })
   const [before, after] = [fields(from), fields(to)]
   return Object.keys(after).some((key) => before[key] !== after[key])
 }
-
-/**
- * The text's settings as they are drawn: a size past `LARGEST` at
- * `LARGEST`, whatever the field holds, since a flow's budget
- * (`bookFlows.ts`) keeps a flow under the length a browser paints only up to
- * that size.
- */
-const drawnText = (prefs: BookTextPrefs): BookTextPrefs =>
-  prefs.textSize > LARGEST ? { ...prefs, textSize: LARGEST } : prefs
 
 /**
  * The prefs with the look-up mode turned on or off. Anything stored but
@@ -733,6 +735,12 @@ export function BookReader({
      * where it landed, which that second must be near if it is off the text.
      */
     lookedUp?: Tapped & { x: number; y: number }
+    /**
+     * What a tap that toggled the bars was on, so a second tap within
+     * `DOUBLE_TAP_MS` still undoes the bars and peeks even if a newly drawn
+     * bar now covers that point.
+     */
+    tapped?: Tapped & { x: number; y: number }
   }>(undefined)
   const tapWait = useRef<number>(undefined)
   useEffect(() => () => window.clearTimeout(tapWait.current), [])
@@ -746,12 +754,31 @@ export function BookReader({
   const [openNote, setOpenNote] = useState<string>()
   const [selected, setSelected] = useState<Selected>()
   const [pinning, setPinning] = useState<{ left?: number }>()
-  const [notice, setNotice] = useState<string>()
+  const [notice, setNotice] = useState<{ text: string; id: number }>()
+  const noticeId = useRef(0)
+  const showNotice = useCallback((text?: string) => {
+    noticeId.current += 1
+    setNotice(text ? { text, id: noticeId.current } : undefined)
+  }, [])
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => {
+      setNotice((current) => (current?.id === notice.id ? undefined : current))
+    }, NOTICE_MS)
+    return () => window.clearTimeout(timer)
+  }, [notice])
   const [lookingUp, setLookingUp] = useState<LookingUp>()
   const [looked, setLooked] = useState<Looked>({ kind: 'looking' })
   // Each look-up a tap or a selection starts is numbered, so a longest word
   // answered after a later look-up, or after the panel closed, is dropped.
   const asking = useRef(0)
+  // The characters asked again for the same look-up, by the switch for
+  // earlier books, are numbered too, so the answer to the ask they replace is
+  // dropped; theirs is drawn even after the wait, the reader having asked.
+  const cardsAsked = useRef(0)
+  const lastAsked = useRef<{ block: number; from: string; before: string }>(
+    undefined,
+  )
   // The cards of the look-up `asking` numbers, where its edition has
   // character data. The panel holds its first draw until they and the
   // dictionary's outcome are both in, so that nothing drawn moves when the
@@ -829,17 +856,22 @@ export function BookReader({
   // The sentence being read aloud, numbered through the edition.
   const [speaking, setSpeaking] = useState<number>()
   const stopReading = useRef<Stop>(undefined)
+  const [aloud, setAloud] = useState(false)
+  // The sentence a speed changed while reading reads on from: `speaking`'s,
+  // but set as a reading begins too, before the voice has started anything.
+  const aloudAt = useRef(0)
   const session = useRef({
     started: Date.now(),
     paced: { since: Date.now(), read: 0 },
   })
   const admin = gate?.who.admin === true
 
-  const motion = sliceFor(prefs, motionModule)
+  const motion = bookMotion(
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true,
+  )
   // Stored values are not checked on reading, and the button is drawn pressed
   // only for `true`: any other value would look up with the button off.
   const lookupOn = sliceFor(prefs, lookupModule).on === true
-  const helpOn = sliceFor(prefs, helpModule).enabled
   const typeset = drawnText(sliceFor(prefs, bookTextModule))
   const {
     mode,
@@ -847,12 +879,34 @@ export function BookReader({
     twoPages,
     chapterBreaks,
     hideTranslation,
+    pageTransition: pageTransitionPref,
   } = sliceFor(prefs, bookLayoutModule)
+  const pageTransition = drawnPageTransition(pageTransitionPref)
+  useEffect(() => {
+    void pageTransition
+    cancelTurn(text.current)
+  }, [pageTransition])
   const [pages, setPages] = useState<Pages>()
   const animating = isAnimating(motion)
   const [shown, setShown] = useState(!animating)
   useEffect(() => scheduleFade(bars, animating, setShown), [bars, animating])
   useDocumentTitle(book?.title)
+
+  // Warm the reader chrome fonts once the book loads so the first click that
+  // opens the bars or editions menu after a hard refresh does not flash
+  // fallback glyphs while webfonts fetch.
+  useEffect(() => {
+    if (!book || typeof document.fonts?.load !== 'function') return
+    const labels = Object.values(book.editions)
+      .map((ed) => ed.label)
+      .join('')
+    const titleText = book.title ?? ''
+    const uiSample = `LibraryOne editionCompare editionsInterlinearHide translationContentsSearchNotesLook up wordsBack·×…${titleText}${labels}`
+    void document.fonts.load('400 14px "Zen Kaku Gothic New"', uiSample)
+    void document.fonts.load('700 14px "Zen Kaku Gothic New"', 'Settings?')
+    void document.fonts.load('600 16px "Shippori Mincho B1"', `A${titleText}`)
+    void document.fonts.load('700 16px "Shippori Mincho B1"', `A${titleText}`)
+  }, [book])
 
   useEffect(() => {
     if (!lit) return
@@ -1579,10 +1633,10 @@ export function BookReader({
   const turnReading = useCallback(
     (by: number) => {
       beginReadingMove()
-      turn(text.current, by)
+      turn(text.current, by, animating ? pageTransition : 'instant')
       observeMove()
     },
-    [beginReadingMove, observeMove],
+    [animating, beginReadingMove, observeMove, pageTransition],
   )
 
   // A swap, the book's first draw, or the text laid out again scrolls to the
@@ -1717,7 +1771,7 @@ export function BookReader({
 
   // The text's settings as last asked for, ahead of the drawing that shows
   // them, so a size step can tell whether it changes the size at all.
-  const typesetAsked = useRef(typeset)
+  const typesetAsked = useRef<BookTextPrefs>(typeset)
   typesetAsked.current = typeset
   // A size step keeps the place and lays the book out again. One that changes
   // nothing, at the smallest or largest size, does neither: laying out again
@@ -1870,17 +1924,36 @@ export function BookReader({
     }
     host.addEventListener('load', keep, true)
     host.addEventListener('error', keep, true)
-    const fonts = () => {
+    let cancelled = false
+    const fonts = (event?: Event) => {
       // A font drawn now sets the text at another length, so a flow can end
       // on another page.
       sizeFlows(host)
-      if (!restoreEnd.current) return
+      const faces = event
+        ? ((event as FontFaceSetLoadEvent).fontfaces ?? [])
+        : null
+      const activeFamily = getComputedStyle(host).fontFamily.toLowerCase()
+      const affectsPagedText =
+        host.dataset.paged !== undefined &&
+        (faces === null ||
+          faces.some((face) =>
+            activeFamily.includes(
+              face.family.replace(/^["']|["']$/g, '').toLowerCase(),
+            ),
+          ))
+      if (!restoreEnd.current && !affectsPagedText) return
       const committed = placedBefore.current
       const held = anchor.current
       setPlace((p) => backTo(p, committed, held))
     }
     document.fonts?.addEventListener('loadingdone', fonts)
+    if (document.fonts?.status === 'loading') {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) fonts()
+      })
+    }
     return () => {
+      cancelled = true
       host.removeEventListener('load', keep, true)
       host.removeEventListener('error', keep, true)
       document.fonts?.removeEventListener('loadingdone', fonts)
@@ -2163,43 +2236,78 @@ export function BookReader({
     return held || matchShows(text.current, match) ? match : undefined
   }, [found, place])
 
-  useEffect(() => {
-    // Aloud from the sentence the page or screen starts with, the one holding
-    // `from`, the character at the top in the edition read (`topRead`), in
-    // the edition's own language, which a device with no voice for it says
-    // rather than reading in another's.
-    function readFromTop(from: { block: number; at: number }) {
+  // The character at the top in the edition read: compared and paged, the
+  // page's first of that edition (`Anchor.read`), as Back keeps it, since the
+  // row's first block can lie pages back. Else `topOf`'s, which compared is a
+  // row's start, or at a last row of only the other columns' blocks, the start
+  // of that edition's last block.
+  const topRead = useCallback(() => {
+    const read = keepsRead(text.current)
+      ? anchorOf(text.current).read
+      : undefined
+    if (read) return read
+    const top = topOf(text.current)
+    if (!book) return top
+    const last = book.editions[place?.edition ?? book.hub].blocks.length - 1
+    return top.block > last ? { block: last, at: 0 } : top
+  }, [book, place])
+  // Aloud from sentence `from` of the edition read, at `rate`, in the
+  // edition's own language, which a device with no voice for it says rather
+  // than reading in another's.
+  const readFrom = useCallback(
+    (from: number, rate: number) => {
       if (!book || !place) return
       const reading = book.editions[place.edition]
       const lang = reading.language
+      showNotice(undefined)
       if (lang && hasVoice(lang) === false) {
-        setNotice(`This device has no voice for ${lang}.`)
+        showNotice(`This device has no voice for ${lang}.`)
         return
       }
-      const { rate } = sliceFor(prefs, readAloudModule)
+      aloudAt.current = from
       let ended = false
       const stop = speak(
         sentenceTexts(reading),
-        sentenceAt(reading.blocks, from.block, from.at),
+        from,
         lang,
         Math.min(RATES[1], Math.max(RATES[0], rate)),
         {
-          onSentence: setSpeaking,
+          onSentence: (i) => {
+            aloudAt.current = i
+            setSpeaking(i)
+          },
           onEnd: () => {
             ended = true
             stopReading.current = undefined
+            setAloud(false)
             setSpeaking(undefined)
           },
           onFail: () =>
-            setNotice(
+            showNotice(
               `This device could not read ${lang ?? 'this book'} aloud.`,
             ),
         },
       )
       // A stop kept after its reading ended would take Escape and `r` from
       // then on, doing nothing with them.
-      if (!ended) stopReading.current = stop
-    }
+      if (!ended) {
+        stopReading.current = stop
+        setAloud(true)
+      }
+    },
+    [book, place, showNotice],
+  )
+  // From the sentence the page or screen starts with, at the speed set.
+  const readFromTop = useCallback(() => {
+    if (!book || !place) return
+    const { block, at } = topRead()
+    readFrom(
+      sentenceAt(book.editions[place.edition].blocks, block, at),
+      sliceFor(prefs, readAloudModule).rate,
+    )
+  }, [book, place, prefs, topRead, readFrom])
+
+  useEffect(() => {
     function act(intent: Intent) {
       if (!book || !place) return
       // Compared, a swap reads the second column, so the columns turn as
@@ -2225,16 +2333,39 @@ export function BookReader({
         return
       }
       // A field takes every key, a button keeps the keys that press it, and
-      // a panel keeps its own but Escape, which closes it.
+      // a panel keeps its own but Escape, which closes it. A slider's or a
+      // radio's keys are its arrows, so in a panel it lets Escape through.
       const control = controlKind(event.target)
-      if (control === 'text') return
+      if (
+        control === 'text' &&
+        !(
+          event.key === 'Escape' &&
+          inPanel(event.target) &&
+          ESCAPING_INPUTS.has((event.target as HTMLInputElement).type)
+        )
+      ) {
+        return
+      }
       if (
         control === 'button' &&
         (event.key === ' ' || event.key === 'Enter')
       ) {
         return
       }
-      if (event.key !== 'Escape' && inPanel(event.target)) return
+      const own = registry
+        .all()
+        .flatMap((m) => m.keys ?? [])
+        .find((k) => k.key === event.key)
+      if (event.key !== 'Escape' && inPanel(event.target)) {
+        if (
+          (panel === 'help' && own?.intent === HELP_TOGGLE) ||
+          (panel === 'settings' && own?.intent === SETTINGS_TOGGLE)
+        ) {
+          event.preventDefault()
+          setPanel(undefined)
+        }
+        return
+      }
       // A figure open full size is over everything, the text's keys too.
       if (figure) {
         if (event.key === 'Escape') setFigure(undefined)
@@ -2273,24 +2404,6 @@ export function BookReader({
         act(vertical ? readLeftward(event.key, intent) : intent)
         return
       }
-      const own = registry
-        .all()
-        .flatMap((m) => m.keys ?? [])
-        .find((k) => k.key === event.key)
-      // The character at the top in the edition read: compared and paged,
-      // the page's first of that edition (`Anchor.read`), as Back keeps it,
-      // since the row's first block can lie pages back. Else `topOf`'s, which
-      // compared is a row's start, or at a last row of only the other
-      // columns' blocks, the start of that edition's last block.
-      const topRead = () => {
-        const read = keepsRead(text.current)
-          ? anchorOf(text.current).read
-          : undefined
-        if (read) return read
-        const top = topOf(text.current)
-        const last = book.editions[place?.edition ?? book.hub].blocks.length - 1
-        return top.block > last ? { block: last, at: 0 } : top
-      }
       if (own?.intent === PEEK_TOGGLE && !comparing) {
         const at = topBlock(text.current)
         setPeek((p) =>
@@ -2325,24 +2438,22 @@ export function BookReader({
       }
       if (own?.intent === READ_INTENT) {
         if (stopReading.current) stopReading.current()
-        else readFromTop(topRead())
+        else readFromTop()
       }
       if (own?.intent === LOOKUP_TOGGLE) setPrefs(lookupToggled)
-      // Only while paged, where its switch is drawn to show what it changed.
-      if (own?.intent === TWO_PAGES_INTENT && pagedPref) {
+      // Only while two pages can apply, where its switch is live.
+      if (own?.intent === TWO_PAGES_INTENT && spreadable) {
         // Where the switch lays the text out again, the place goes with it in
         // one commit, as a setting's does: left to the layout effect that
         // keeps it otherwise, the reader is drawn once more before the frame.
-        if (spreadable) {
-          setPlace(
-            (p) =>
-              p && {
-                edition: p.edition,
-                ...whole(anchor.current),
-                relaid: true,
-              },
-          )
-        }
+        setPlace(
+          (p) =>
+            p && {
+              edition: p.edition,
+              ...whole(anchor.current),
+              relaid: true,
+            },
+        )
         setPrefs(twoPagesToggled)
       }
       if (own?.intent === UNDO_INTENT) notes.undo()
@@ -2370,7 +2481,6 @@ export function BookReader({
     admin,
     pinning,
     selected,
-    prefs,
     pinnable,
     comparing,
     columnKeys,
@@ -2383,9 +2493,10 @@ export function BookReader({
     steppedFrom,
     vertical,
     resizeText,
-    pagedPref,
     spreadable,
     turnReading,
+    topRead,
+    readFromTop,
   ])
 
   // The route hears once that the text is drawn (`onDrawn`): `book` and
@@ -2444,6 +2555,20 @@ export function BookReader({
     pace > 0 && entry ? ' in the chapter' : ''
   }`
   const fade = fadeStyle(motion, shown)
+  const twoPagesIdle = comparing
+    ? 'not while editions are compared'
+    : vertical && !canSpreadVertically()
+      ? 'not for vertical text in this browser'
+      : undefined
+  // The editions on screen, any of which can be Japanese and so take
+  // furigana or vertical text.
+  const shownEditions = (
+    comparing
+      ? columnKeys
+      : interlinear
+        ? [place.edition, other]
+        : [place.edition]
+  ).map((key) => book.editions[key])
   const toggle = (to: Panel) => setPanel((p) => (p === to ? undefined : to))
   const opening = (note: string) => {
     setOpenNote(note)
@@ -2479,7 +2604,7 @@ export function BookReader({
     )
     setPinning(undefined)
     if (!request) {
-      setNotice(
+      showNotice(
         'A pin joins the hub to another edition; compare one with the hub.',
       )
       return
@@ -2492,20 +2617,25 @@ export function BookReader({
         ...kept(text.current, anchor.current),
         relaid: true,
       })
-      setNotice(undefined)
+      showNotice(undefined)
     } catch (why) {
-      setNotice(`The pin was not kept: ${String(why)}`)
+      showNotice(`The pin was not kept: ${String(why)}`)
     }
   }
   const editing = notes.notes.find((note) => note.id === openNote)
   // A setting that redraws the text, its size or its layout, would leave the
   // reader wherever the old scroll offset now falls, so it keeps the anchor.
+  // Settings that leave the layout untouched (theme colour, page transition,
+  // read-aloud rate) must not re-place or re-scroll the page.
   const change = (id: string, key: string, raw: unknown) => {
-    setPlace({
-      edition: place.edition,
-      ...kept(text.current, anchor.current),
-      relaid: true,
-    })
+    const next = fieldChanged(prefs, registry, id, key, raw)
+    if (laysOutAfresh(prefs, next)) {
+      setPlace({
+        edition: place.edition,
+        ...kept(text.current, anchor.current),
+        relaid: true,
+      })
+    }
     setPrefs((map) => fieldChanged(map, registry, id, key, raw))
   }
   const go = (block: number) => {
@@ -2548,30 +2678,43 @@ export function BookReader({
   // would be another look-up's, or move what is drawn already.
   const settle = (
     n: number,
+    m: number,
+    again: boolean,
     cards: CharacterCard[],
     name?: { start?: number; length?: number },
   ) => {
-    if (n !== asking.current) return
-    setNamed((was) => (was?.waited ? was : { cards, ...name }))
+    if (n !== asking.current || m !== cardsAsked.current) return
+    setNamed((was) => (was?.waited && !again ? was : { cards, ...name }))
   }
   // Who `from` names. The server looks for a name from its start, and where
   // a tap sends `before`, the words before the one tapped, from each of
   // those first, so that a tap on a later word of a name can find it.
-  const askCharacters = (block: number, from: string, before = '') => {
+  const askCharacters = (
+    block: number,
+    from: string,
+    before = '',
+    again?: { earlier: boolean },
+  ) => {
+    lastAsked.current = { block, from, before }
     if (edition.characters !== true) {
       setNamed(undefined)
       return
     }
     const n = asking.current
-    setNamed({})
+    const m = ++cardsAsked.current
+    // Asked again, what is drawn stays until the answer replaces the cards,
+    // rather than the panel falling back to its hold under the switch.
+    if (!again) setNamed({})
     getCharacters(work, place.edition, {
       block,
       text: charactersText(from),
       before,
-      earlier: sliceFor(prefs, lookupModule).includeEarlierBooks !== false,
+      earlier:
+        again?.earlier ??
+        sliceFor(prefs, lookupModule).includeEarlierBooks !== false,
     }).then(
       (answer) =>
-        settle(n, answer.characters, {
+        settle(n, m, again !== undefined, answer.characters, {
           start: answer.start,
           length: answer.length,
         }),
@@ -2579,7 +2722,7 @@ export function BookReader({
       // left an unhandled rejection.
       (why: unknown) => {
         console.warn('The characters a look-up names were not read', why)
-        settle(n, [])
+        settle(n, m, again !== undefined, [])
       },
     )
   }
@@ -2688,6 +2831,7 @@ export function BookReader({
       )
     }
   }
+  const fontFamily = TYPEFACE_CSS[typeset.typeface]
   const textStyle = {
     '--book-text-size': `${typeset.textSize}px`,
     '--book-line-spacing': typeset.lineSpacing,
@@ -2696,22 +2840,35 @@ export function BookReader({
     // paragraphs and sit out of line with them.
     '--book-column-width': `${typeset.columnWidth * typeset.textSize}px`,
     '--book-lit-fade': `${animating ? LIT_FADE_MS : 0}ms`,
+    ...(fontFamily ? { '--book-font-family': fontFamily } : {}),
   } as CSSProperties
 
   return (
     <main
       className="reader book-reader"
       style={rootStyle}
+      data-page={typeset.page}
       data-vertical={vertical || undefined}
       data-panel={docked ? panel : undefined}
       onPointerDownCapture={(event) => {
         pressedOnReader.current = { x: event.clientX, y: event.clientY }
+        const last = lastTap.current
+        if (
+          last?.toggledBars &&
+          last.tapped &&
+          !onPage(text.current, event.target, event.clientX) &&
+          event.timeStamp - last.at < DOUBLE_TAP_MS &&
+          Math.abs(event.clientX - last.tapped.x) <= DOUBLE_TAP_REACH &&
+          Math.abs(event.clientY - last.tapped.y) <= DOUBLE_TAP_REACH
+        ) {
+          event.stopPropagation()
+        }
       }}
       onPointerUpCapture={(event) => {
         const last = lastTap.current
         const down = pressedOnReader.current
         if (
-          !last?.lookedUp ||
+          !last ||
           !down ||
           Math.abs(event.clientX - down.x) > TAP_SLOP ||
           Math.abs(event.clientY - down.y) > TAP_SLOP
@@ -2719,6 +2876,26 @@ export function BookReader({
           return
         }
         const inPage = onPage(text.current, event.target, event.clientX)
+        if (last.toggledBars && last.tapped && !inPage) {
+          const near =
+            Math.abs(event.clientX - last.tapped.x) <= DOUBLE_TAP_REACH &&
+            Math.abs(event.clientY - last.tapped.y) <= DOUBLE_TAP_REACH
+          if (near && event.timeStamp - last.at < DOUBLE_TAP_MS) {
+            event.stopPropagation()
+            lastTap.current = undefined
+            takeTapClick(event, { mouseToo: true })
+            setBars((b) => !b)
+            window.getSelection()?.removeAllRanges()
+            peekAt(last.tapped)
+            return
+          }
+          // Interacting with a control outside the page ends any pending double-tap.
+          lastTap.current = undefined
+        }
+        if (!last.lookedUp) {
+          if (!inPage) lastTap.current = undefined
+          return
+        }
         // The first tap's panel may have moved the text from under the finger
         // or opened there, so on the page, the room beside the text as well as
         // the words, or anything near the first, this tap undoes the look-up
@@ -2817,8 +2994,14 @@ export function BookReader({
                 ?.querySelector<HTMLImageElement>('img'))
         if (tapped) {
           // Not the first of a double tap, which would peek on the next,
-          // and an earlier tap's wait stopped, which would hide the bars
-          // or turn the page under the image.
+          // and an earlier tap's bar toggle or wait stopped, which would
+          // leave bars open or turn the page under the image.
+          if (
+            lastTap.current?.toggledBars &&
+            event.timeStamp - lastTap.current.at < DOUBLE_TAP_MS
+          ) {
+            setBars((b) => !b)
+          }
           lastTap.current = undefined
           window.clearTimeout(tapWait.current)
           tapWait.current = undefined
@@ -2863,8 +3046,15 @@ export function BookReader({
         // below) acts after `TAP_MS`; a second tap before then stops it,
         // and one later in `DOUBLE_TAP_MS` undoes it. Either peeks, taking
         // back what the browser selected for a double or triple click.
+        const page = pageTurnedBy(text.current, event.clientX)
         const last = lastTap.current
-        const double = last && event.timeStamp - last.at < DOUBLE_TAP_MS
+        const nearLast =
+          !last?.tapped ||
+          page === 0 ||
+          (Math.abs(event.clientX - last.tapped.x) <= DOUBLE_TAP_REACH &&
+            Math.abs(event.clientY - last.tapped.y) <= DOUBLE_TAP_REACH)
+        const double =
+          last && nearLast && event.timeStamp - last.at < DOUBLE_TAP_MS
         // A look-up acts at once, so it is the first of a double tap as a
         // link is not: the reader takes the second before it comes here.
         // With the mode on a word is looked up wherever it is (O682): an
@@ -2913,16 +3103,15 @@ export function BookReader({
           peekAt(tappedOn(target))
           return
         }
-        const page = pageTurnedBy(text.current, event.clientX)
-        // A tap in a page's outer third turns it at once rather than after
-        // `TAP_MS`, a wait every turn would feel. So it is not the first of
-        // a double tap either: a second quick tap there is a tap of its own
-        // on the new page, turning it again unless what the turn drew under
-        // the point takes a tap, such as a link or a figure (O596), and a
-        // peek is a double tap in the middle third, or on a word anywhere
-        // with the look-up mode on. Compared, it waits, so a sentence
-        // double-tapped in any column lights what each has for it.
-        if (page !== 0 && !comparing && !panel && !noted && !hiddenLine) {
+        // Outer-third taps turn immediately without waiting `TAP_MS`, so a
+        // quick second tap turns again unless the new page puts a link or
+        // figure under the point (O596). Peeks happen on a middle-third double
+        // tap, or anywhere on a word with look-up on. Compared, taps inside a
+        // column still wait so double-tapping a sentence highlights its pair;
+        // taps in the margin beside the columns turn immediately.
+        const waitForPair =
+          comparing && target.closest('[data-column]') !== null
+        if (page !== 0 && !waitForPair && !panel && !noted && !hiddenLine) {
           lastTap.current = undefined
           window.clearTimeout(tapWait.current)
           tapWait.current = undefined
@@ -2938,9 +3127,44 @@ export function BookReader({
           ;(document.activeElement as HTMLElement | null)?.blur()
           return
         }
+        if (panel && !noted && !hiddenLine) {
+          lastTap.current =
+            page === 0
+              ? {
+                  at: event.timeStamp,
+                  toggledBars: false,
+                  tapped: {
+                    ...tappedOn(target),
+                    x: event.clientX,
+                    y: event.clientY,
+                  },
+                }
+              : undefined
+          setPanel(undefined)
+          return
+        }
+        // Toggling the bars acts at once so clicking the middle feels
+        // immediate; a second tap within `DOUBLE_TAP_MS` still undoes
+        // `toggledBars` and peeks. Note highlights, hidden interlinear lines
+        // and compared-column outer-third turns keep `TAP_MS` so a double tap
+        // cancels them before acting.
+        const toggledBars = !panel && !noted && !hiddenLine && page === 0
         lastTap.current = {
           at: event.timeStamp,
-          toggledBars: !panel && !noted && !hiddenLine && page === 0,
+          toggledBars,
+          ...(toggledBars
+            ? {
+                tapped: {
+                  ...tappedOn(target),
+                  x: event.clientX,
+                  y: event.clientY,
+                },
+              }
+            : {}),
+        }
+        if (toggledBars) {
+          setBars((b) => !b)
+          return
         }
         tapWait.current = window.setTimeout(() => {
           tapWait.current = undefined
@@ -2952,9 +3176,7 @@ export function BookReader({
               if (!next.delete(n)) next.add(n)
               return next
             })
-          } else if (panel) setPanel(undefined)
-          else if (page !== 0) turnReading(page)
-          else setBars((b) => !b)
+          } else if (page !== 0) turnReading(page)
         }, TAP_MS)
       }}
     >
@@ -2972,22 +3194,34 @@ export function BookReader({
           }
           layouts={other === undefined ? undefined : BOOK_LAYOUTS}
           layoutWords={BOOK_LAYOUT_WORDS}
+          layoutMenu
           mode={mode}
           onMode={(to) => change(bookLayoutModule.id, 'mode', to)}
+          hideTranslation={
+            interlinear
+              ? {
+                  on: hideTranslation === true,
+                  onToggle: () =>
+                    change(
+                      bookLayoutModule.id,
+                      'hideTranslation',
+                      hideTranslation !== true,
+                    ),
+                }
+              : undefined
+          }
           paged={pagedPref}
           onPaged={() => change(bookLayoutModule.id, 'paged', !pagedPref)}
           twoPages={twoPages === true}
           onTwoPages={() =>
             change(bookLayoutModule.id, 'twoPages', twoPages !== true)
           }
-          twoPagesIdle={
-            comparing
-              ? 'not while editions are compared'
-              : vertical && !canSpreadVertically()
-                ? 'not for vertical text in this browser'
-                : undefined
-          }
+          twoPagesIdle={twoPagesIdle}
           twoPagesKey={TWO_PAGES_KEY}
+          readAloud={{
+            open: panel === 'read-aloud',
+            onToggle: () => toggle('read-aloud'),
+          }}
           settingsOpen={panel === 'settings'}
           onSettings={() => toggle('settings')}
           onLeave={onLeave}
@@ -2995,12 +3229,17 @@ export function BookReader({
           style={fade}
         />
       )}
-      {comparing && (
-        <ColumnsBar
-          book={book}
-          shown={columnKeys}
-          onChange={(next) => setOthers(next.slice(1))}
-        />
+      {bars && comparing && (
+        <div className="book-columns-bar" data-ring="top" style={fade}>
+          <ColumnsBar
+            book={book}
+            shown={columnKeys}
+            textStyle={textStyle}
+            margins={typeset.margins}
+            paged={pagedPref}
+            onChange={(next) => setOthers(next.slice(1))}
+          />
+        </div>
       )}
       <div className="book-area">
         {/* biome-ignore lint/a11y/noStaticElementInteractions: the keys are its in-book links', each a focusable `role="link"`, caught here once rather than on every link drawn. */}
@@ -3019,6 +3258,7 @@ export function BookReader({
           data-edition={editionKey}
           data-typeface={typeset.typeface}
           data-page={typeset.page}
+          data-margins={typeset.margins}
           data-justify={typeset.justify || undefined}
           data-indent={typeset.indent || undefined}
           data-paged={pagedPref || undefined}
@@ -3141,9 +3381,9 @@ export function BookReader({
             // `styles/reader.css` lays the row out by these marks, as a
             // `:has()` of what the row holds would restyle the whole document
             // on every insertion (`docs/notes.md`, "Reader streaming, part
-            // 1"). Its buttons are always here; Help is where `helpOn` is.
+            // 1"). Its buttons are always here, Help with them.
             data-buttons=""
-            data-help={helpOn ? '' : undefined}
+            data-help=""
           >
             <button
               type="button"
@@ -3193,18 +3433,16 @@ export function BookReader({
               {readoutRow({ position, time, chapter })}
             </span>
             {/* Where help is, as `Chrome`'s readout row ends (O425). */}
-            {helpOn && (
-              <button
-                type="button"
-                className="reader-help"
-                aria-label="Help"
-                aria-expanded={panel === 'help'}
-                title={`Help (${HELP_KEY})`}
-                onClick={() => toggle('help')}
-              >
-                ?
-              </button>
-            )}
+            <button
+              type="button"
+              className="reader-help"
+              aria-label="Help"
+              aria-expanded={panel === 'help'}
+              title={`Help (${HELP_KEY})`}
+              onClick={() => toggle('help')}
+            >
+              ?
+            </button>
           </div>
         </div>
       )}
@@ -3237,10 +3475,20 @@ export function BookReader({
           </button>
         </div>
       )}
-      {(notes.notice ?? notice) && (
-        <p className="book-notice" role="status">
-          {notes.notice ?? notice}
-        </p>
+      {(notes.notice ?? notice?.text) && (
+        <div className="book-notice-bar" role="status">
+          <p className="book-notice">{notes.notice ?? notice?.text}</p>
+          {!notes.notice && (
+            <button
+              type="button"
+              className="book-notice-dismiss"
+              aria-label="Dismiss notice"
+              onClick={() => showNotice(undefined)}
+            >
+              ×
+            </button>
+          )}
+        </div>
       )}
       {selected && (
         <SelectionBar
@@ -3295,6 +3543,25 @@ export function BookReader({
           looked={lookedDrawn}
           cards={cardsDrawn}
           tapsPass={tapsPass}
+          {...(edition.characters === true && {
+            earlier:
+              sliceFor(prefs, lookupModule).includeEarlierBooks !== false,
+            // A field change, not `change`: the text is not laid out afresh.
+            onEarlier: (on: boolean) => {
+              setPrefs((map) =>
+                fieldChanged(
+                  map,
+                  registry,
+                  'lookup',
+                  'includeEarlierBooks',
+                  on,
+                ),
+              )
+              const was = lastAsked.current
+              if (was)
+                askCharacters(was.block, was.from, was.before, { earlier: on })
+            },
+          })}
           onSave={
             notes.ready
               ? (entry) => {
@@ -3348,31 +3615,53 @@ export function BookReader({
         onResults={setMatches}
         onClose={() => setPanel(undefined)}
       />
+      {panel === 'read-aloud' && (
+        <ReadAloudPanel
+          reading={aloud}
+          rate={sliceFor(prefs, readAloudModule).rate}
+          onPlay={readFromTop}
+          onStop={() => stopReading.current?.()}
+          onRate={(rate) => {
+            change(readAloudModule.id, 'rate', rate)
+            const stop = stopReading.current
+            if (!stop) return
+            stop()
+            readFrom(aloudAt.current, rate)
+          }}
+          onClose={() => setPanel(undefined)}
+        />
+      )}
       <Help
         visible={panel === 'help'}
-        modules={enabledModules(registry.all(), prefs)}
+        // The book reader draws help whatever a stored `enabled` says, so
+        // help's own keys are listed whatever it says too.
+        modules={enabledModules(registry.all(), {
+          ...prefs,
+          [helpModule.id]: helpModule.defaults,
+        })}
         bindings={helpKeys(vertical)}
         putsSeriesUnder={putsSeriesUnder}
         onClose={() => setPanel(undefined)}
       />
-      <Settings
+      <BookSettings
         visible={panel === 'settings'}
-        modules={registry.all()}
-        prefs={prefs}
+        text={sliceFor(prefs, bookTextModule)}
+        layout={sliceFor(prefs, bookLayoutModule)}
+        japanese={showsJapanese(shownEditions)}
+        twoPagesIdle={twoPagesIdle}
+        verticalIdle={verticalIdle(comparing, interlinear)}
         onChange={change}
-        onReset={(id) => {
-          if (!registry.get(id)) return
+        onReset={() => {
           // As `change` does, for every setting the reset puts back at once,
           // where one of them lays the text out.
-          if (laysOutAfresh(prefs, sliceReset(prefs, registry, id))) {
+          if (laysOutAfresh(prefs, shownReset(prefs))) {
             setPlace({
               edition: place.edition,
               ...kept(text.current, anchor.current),
               relaid: true,
             })
           }
-          resetPrefs(id)
-          setPrefs((map) => sliceReset(map, registry, id))
+          setPrefs(shownReset)
         }}
         onClose={() => setPanel(undefined)}
         onAccount={() => setPanel('account')}
@@ -3499,10 +3788,17 @@ function Message({
 function ColumnsBar({
   book,
   shown,
+  textStyle,
+  margins,
+  paged,
   onChange,
 }: {
   book: Book
   shown: string[]
+  /** The text's size and column width, which the bar is laid out by to line up with the columns, outside the text as it is. */
+  textStyle: CSSProperties
+  margins: Margins
+  paged: boolean
   onChange: (next: string[]) => void
 }) {
   const left = editionOrder(book).filter((k) => !shown.includes(k))
@@ -3511,7 +3807,9 @@ function ColumnsBar({
       className="book-columns"
       role="group"
       aria-label="Columns"
-      style={{ '--columns': shown.length } as CSSProperties}
+      data-margins={margins}
+      data-paged={paged || undefined}
+      style={{ ...textStyle, '--columns': shown.length } as CSSProperties}
     >
       {shown.map((key, i) =>
         i === 0 ? (
@@ -3520,21 +3818,35 @@ function ColumnsBar({
           </span>
         ) : (
           <span key={key} className="book-column-name">
-            <select
-              aria-label={`Column ${i + 1}`}
-              value={key}
-              onChange={(event) =>
-                onChange(
-                  shown.map((k, j) => (j === i ? event.target.value : k)),
-                )
-              }
-            >
-              {[key, ...left].map((k) => (
-                <option key={k} value={k}>
-                  {book.editions[k].label}
-                </option>
-              ))}
-            </select>
+            {left.length > 0 ? (
+              <span className="book-column-select-wrap">
+                <select
+                  className="book-column-select"
+                  aria-label={`Column ${i + 1}`}
+                  value={key}
+                  onChange={(event) =>
+                    onChange(
+                      shown.map((k, j) => (j === i ? event.target.value : k)),
+                    )
+                  }
+                >
+                  {[key, ...left].map((k) => (
+                    <option key={k} value={k}>
+                      {book.editions[k].label}
+                    </option>
+                  ))}
+                </select>
+                <svg
+                  className="book-column-select-chevron"
+                  viewBox="0 0 12 12"
+                  aria-hidden="true"
+                >
+                  <path d="M3 4.5l3 3 3-3" />
+                </svg>
+              </span>
+            ) : (
+              book.editions[key].label
+            )}
             {shown.length > 2 && (
               <button
                 type="button"

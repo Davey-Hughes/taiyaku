@@ -2,7 +2,10 @@ import type { CSSProperties } from 'react'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { page } from 'vitest/browser'
 import { BookFootnote } from '../src/BookFootnote'
+import { BookSettings } from '../src/BookSettings'
 import '../src/index.css'
+import { bookLayoutModule } from '../src/modules/bookLayout'
+import { bookTextModule } from '../src/modules/bookText'
 import { paintedBox } from '../src/notes'
 import { channels } from './support/colour'
 import './support/dialog'
@@ -78,8 +81,202 @@ describe('book.css', () => {
         .textDecorationLine,
     ).toBe('underline')
     const paper = getComputedStyle(footnote('paper'))
-    expect(paper.backgroundColor).toBe('rgb(243, 238, 227)')
-    expect(paper.color).toBe('rgb(35, 30, 23)')
+    expect(paper.backgroundColor).toBe('rgb(255, 255, 255)')
+    expect(paper.color).toBe('rgb(26, 26, 26)')
+  })
+
+  it('draws the text and a note’s card in each iOS-parity theme’s ground and ink', () => {
+    const pages = {
+      paper: ['rgb(255, 255, 255)', 'rgb(26, 26, 26)'],
+      warmPaper: ['rgb(251, 248, 241)', 'rgb(38, 33, 28)'],
+      sepia: ['rgb(244, 236, 216)', 'rgb(59, 46, 30)'],
+      sage: ['rgb(235, 242, 234)', 'rgb(31, 45, 34)'],
+      slate: ['rgb(232, 234, 237)', 'rgb(31, 35, 40)'],
+      dusk: ['rgb(30, 34, 42)', 'rgb(216, 222, 233)'],
+      midnight: ['rgb(23, 22, 20)', 'rgb(214, 207, 194)'],
+      oledBlack: ['rgb(0, 0, 0)', 'rgb(207, 207, 207)'],
+    }
+    for (const [name, [ground, ink]] of Object.entries(pages)) {
+      const host = mount(
+        <div className="reader">
+          <div className="book-text" data-page={name} />
+        </div>,
+      )
+      const text = getComputedStyle(
+        host.querySelector('.book-text') as HTMLElement,
+      )
+      expect([text.backgroundColor, text.color], name).toEqual([ground, ink])
+      const card = getComputedStyle(footnote(name))
+      expect([card.backgroundColor, card.color], name).toEqual([ground, ink])
+    }
+  })
+
+  it('docks book settings to the side without dimming on wide screens and falls back to a centred scrim on narrow screens', async () => {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+
+    await page.viewport(1280, 800)
+    const host = mount(
+      <div
+        className="reader book-reader"
+        style={{ position: 'relative', width: '100vw', height: '100vh' }}
+      >
+        <div className="reader-dialog book-settings-dialog" role="dialog">
+          <div className="reader-dialog-panel book-settings" />
+        </div>
+      </div>,
+    )
+    const dialog = host.querySelector('.book-settings-dialog') as HTMLElement
+    const panel = host.querySelector('.book-settings') as HTMLElement
+    const wideDialog = getComputedStyle(dialog)
+    expect(channels(wideDialog.backgroundColor).a).toBe(0)
+    expect(wideDialog.pointerEvents).toBe('none')
+    expect(getComputedStyle(panel).pointerEvents).toBe('auto')
+    const wideBox = panel.getBoundingClientRect()
+    expect(wideBox.left).toBeGreaterThan(1280 / 2)
+
+    await page.viewport(390, 844)
+    const narrowDialog = getComputedStyle(dialog)
+    expect(channels(narrowDialog.backgroundColor).a).toBeGreaterThan(0)
+    expect(narrowDialog.pointerEvents).toBe('auto')
+  })
+
+  it('scales book settings width and spacing with the viewport without vertical scrolling on desktop', async () => {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+    await page.viewport(1440, 900)
+    const host = mount(
+      <div
+        className="reader book-reader"
+        style={{ position: 'relative', width: '100vw', height: '100vh' }}
+      >
+        <BookSettings
+          visible
+          text={{ ...bookTextModule.defaults }}
+          layout={{ ...bookLayoutModule.defaults, paged: true }}
+          japanese
+          onChange={() => {}}
+          onReset={() => {}}
+          onClose={() => {}}
+          onAccount={() => {}}
+        />
+      </div>,
+    )
+    const panel = host.querySelector('.book-settings') as HTMLElement
+    expect(panel.scrollHeight).toBeLessThanOrEqual(panel.clientHeight)
+    const select = host.querySelector('.book-settings-select') as HTMLElement
+    expect(select.tagName).toBe('BUTTON')
+
+    const at900 = {
+      width: panel.getBoundingClientRect().width,
+      height: panel.getBoundingClientRect().height,
+    }
+    await page.viewport(1000, 760)
+    const at760 = {
+      width: panel.getBoundingClientRect().width,
+      height: panel.getBoundingClientRect().height,
+    }
+    await page.viewport(1920, 1080)
+    const at1080 = {
+      width: panel.getBoundingClientRect().width,
+      height: panel.getBoundingClientRect().height,
+    }
+    expect(panel.scrollHeight).toBeLessThanOrEqual(panel.clientHeight)
+    expect(at900.width).toBeGreaterThan(at760.width)
+    expect(at1080.height).toBeGreaterThan(at900.height)
+  })
+
+  it('vertically centres horizontal paged text including compared editions on desktop', async () => {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+    await page.viewport(1440, 900)
+    for (const compared of [false, true]) {
+      const host = mount(
+        <div
+          className="reader book-reader"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            width: '100vw',
+            height: '100vh',
+          }}
+        >
+          <div className="book-area">
+            <div
+              className="book-text"
+              data-paged=""
+              data-compared={compared ? '' : undefined}
+              style={
+                {
+                  '--book-text-size': '18px',
+                  '--book-column-width': '34rem',
+                  '--book-line-spacing': '1.6',
+                  ...(compared ? { '--columns': 2 } : {}),
+                } as CSSProperties
+              }
+            >
+              <div className="book-flow">
+                <p>Sample text</p>
+              </div>
+            </div>
+          </div>
+        </div>,
+      )
+      const area = host.querySelector('.book-area') as HTMLElement
+      const text = host.querySelector('.book-text') as HTMLElement
+      const areaBox = area.getBoundingClientRect()
+      const textBox = text.getBoundingClientRect()
+      const topGap = textBox.top - areaBox.top
+      const bottomGap = areaBox.bottom - textBox.bottom
+      expect(topGap, `compared=${compared}`).toBeGreaterThan(20)
+      expect(
+        Math.abs(topGap - bottomGap),
+        `compared=${compared}`,
+      ).toBeLessThanOrEqual(1)
+    }
+  })
+
+  it('styles compared column selects with appearance none', () => {
+    const host = mount(
+      <div className="reader book-reader">
+        <div className="book-columns">
+          <span className="book-column-name">
+            <span className="book-column-select-wrap">
+              <select className="book-column-select">
+                <option>English</option>
+                <option>French</option>
+              </select>
+            </span>
+          </span>
+        </div>
+      </div>,
+    )
+    const select = host.querySelector('.book-column-select') as HTMLElement
+    expect(getComputedStyle(select).appearance).toBe('none')
+  })
+
+  it('pads scrolled text by its margins, never under the 1em a note’s mark needs', async () => {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+    await page.viewport(390, 844)
+    const padding = (margins: string) => {
+      const host = mount(
+        <div className="reader">
+          <div
+            className="book-text"
+            data-margins={margins}
+            style={{ '--book-text-size': '18px' } as CSSProperties}
+          />
+        </div>,
+      )
+      const style = getComputedStyle(
+        host.querySelector('.book-text') as HTMLElement,
+      )
+      return [style.paddingLeft, style.paddingRight]
+    }
+    expect(padding('narrow')).toEqual(['18px', '18px'])
+    expect(padding('normal')).toEqual(['27px', '27px'])
+    expect(padding('wide')).toEqual(['45px', '45px'])
   })
 
   it('sets no indent on the paragraph under a heading’s figure', () => {
@@ -610,15 +807,21 @@ describe('book.css on editions compared on a phone', () => {
 describe('book.css on a translation set under its sentence', () => {
   /**
    * A paragraph whose one sentence has its translation set under it, as
-   * interlinear sets one, on a dark page or `paper`, the translation
+   * interlinear sets one, on a dark page or a named `page`, the translation
    * `hidden` or shown; sentence and translation each hold a picture.
    */
-  function translated({ paper = false, hidden = false } = {}) {
+  function translated({
+    page,
+    hidden = false,
+  }: {
+    page?: string
+    hidden?: boolean
+  } = {}) {
     const host = mount(
       <div className="reader">
         <div
           className="book-text"
-          data-page={paper ? 'paper' : undefined}
+          data-page={page}
           style={
             {
               '--book-column-width': '20em',
@@ -654,12 +857,22 @@ describe('book.css on a translation set under its sentence', () => {
   }
 
   it('dims a translation by its colour', () => {
-    for (const paper of [false, true]) {
-      const { paragraph, translation } = translated({ paper })
+    for (const page of [
+      undefined,
+      'paper',
+      'warmPaper',
+      'sepia',
+      'sage',
+      'slate',
+      'dusk',
+      'midnight',
+      'oledBlack',
+    ] as const) {
+      const { paragraph, translation } = translated({ page })
       const ink = channels(getComputedStyle(paragraph).color)
       const style = getComputedStyle(translation)
       const drawn = channels(style.color)
-      const said = `${paper ? 'paper' : 'dark'} page: ${style.color}`
+      const said = `${page ?? 'dark'} page: ${style.color}`
       expect(ink.a, said).toBe(1)
       expect(style.opacity, said).toBe('1')
       expect(drawn.r, said).toBeCloseTo(ink.r, 0)
@@ -669,13 +882,39 @@ describe('book.css on a translation set under its sentence', () => {
     }
   })
 
-  it('keeps a hidden translation’s bar as faint as it was', () => {
-    const style = getComputedStyle(translated({ hidden: true }).translation)
-    expect(channels(style.color).a, style.color).toBe(0)
-    expect(
-      Math.abs(channels(style.backgroundColor).a - 0.078),
-      style.backgroundColor,
-    ).toBeLessThanOrEqual(0.002)
+  it('keeps a hidden translation’s bar as faint as it was, tinted in each page’s own ink', () => {
+    for (const page of [
+      undefined,
+      'paper',
+      'warmPaper',
+      'sepia',
+      'sage',
+      'slate',
+      'dusk',
+      'midnight',
+      'oledBlack',
+    ] as const) {
+      const { paragraph, translation } = translated({ page, hidden: true })
+      const ink = channels(getComputedStyle(paragraph).color)
+      const style = getComputedStyle(translation)
+      const drawn = channels(style.backgroundColor)
+      const said = `${page ?? 'dark'} page: ${style.backgroundColor}`
+      expect(channels(style.color).a, style.color).toBe(0)
+      expect(drawn.r, said).toBeCloseTo(ink.r, 0)
+      expect(drawn.g, said).toBeCloseTo(ink.g, 0)
+      expect(drawn.b, said).toBeCloseTo(ink.b, 0)
+      expect(Math.abs(drawn.a - 0.078), said).toBeLessThanOrEqual(0.002)
+      if (
+        page === undefined ||
+        page === 'dusk' ||
+        page === 'midnight' ||
+        page === 'oledBlack'
+      ) {
+        expect(drawn.r, said).toBeGreaterThan(190)
+        expect(drawn.g, said).toBeGreaterThan(190)
+        expect(drawn.b, said).toBeGreaterThan(190)
+      }
+    }
   })
 
   it('dims a picture in a translation as before', () => {

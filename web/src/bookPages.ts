@@ -8,7 +8,42 @@
  * side by side run leftward.
  */
 import { type Entry, entryAt } from './book'
+import type { PageTransition } from './modules/bookLayout'
 import { paintedBox, pointInSlot } from './notes'
+
+/** Duration of the fade page turn transition, matching iOS's 160 ms ease-out. */
+const FADE_TURN_MS = 160
+/** Ceiling after which an in-flight smooth slide is considered settled. */
+const SLIDE_SETTLE_MS = 500
+const slidingTo = new WeakMap<HTMLElement, { target: number; at: number }>()
+const fadeTurns = new WeakMap<HTMLElement, Animation[]>()
+
+function cancelFade(text: HTMLElement) {
+  for (const prev of fadeTurns.get(text) ?? []) prev.cancel()
+  fadeTurns.delete(text)
+}
+
+/** Cancel any in-flight page turn transition (smooth slide tracking or fade animation). */
+export function cancelTurn(text: HTMLElement | null) {
+  if (!text) return
+  slidingTo.delete(text)
+  cancelFade(text)
+}
+
+function fadeFlows(text: HTMLElement) {
+  cancelFade(text)
+  const active: Animation[] = []
+  for (const box of flowsIn(text)) {
+    if (typeof box.animate !== 'function') continue
+    active.push(
+      box.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: FADE_TURN_MS,
+        easing: 'ease-out',
+      }),
+    )
+  }
+  fadeTurns.set(text, active)
+}
 
 /**
  * How `text` is laid out: set vertically or not, paged or scrolled, and
@@ -80,6 +115,8 @@ function progress(text: HTMLElement, flow = flowOf(text)): number {
 }
 
 function setProgress(text: HTMLElement, to: number, flow = flowOf(text)) {
+  slidingTo.delete(text)
+  cancelFade(text)
   if (!sideways(flow)) text.scrollTo({ top: to })
   else text.scrollTo({ left: flow.vertical ? -to : to })
 }
@@ -1365,24 +1402,66 @@ function figuresOnly(flow: Element | null): boolean {
 
 /**
  * Turn `by` pages, or `by` spreads of two, or scroll `by` screens less a
- * line's worth, so one carries over.
+ * line's worth, so one carries over. Paged turns follow `transition`:
+ * `instant` jumps at once, `slide` smooth-scrolls along the reading axis
+ * (snapping cleanly if a second turn arrives mid-flight, matching iOS), and
+ * `fade` jumps and fades the flow content in so the page ground never flashes.
  */
-export function turn(text: HTMLElement | null, by: number) {
+export function turn(
+  text: HTMLElement | null,
+  by: number,
+  transition: PageTransition = 'instant',
+) {
   if (!text) return
   const flow = flowOf(text)
   const size = pageSize(text, flow)
+  if (!flow.paged) {
+    addProgress(text, by * size * 0.9, flow)
+    return
+  }
+  const current = progress(text, flow)
+  const pending = transition === 'slide' ? slidingTo.get(text) : undefined
+  const inFlight =
+    pending !== undefined &&
+    Math.abs(current - pending.target) > 1 &&
+    performance.now() - pending.at < SLIDE_SETTLE_MS
+  const base = inFlight ? pending.target : current
+  let target: number
   if (flow.spread) {
     // No further than the last spread holding a page: past it is only the
     // room `::after` leaves. Counted at every turn, since images loading, a
     // resize or a size step can change it.
     const last = Math.floor((blankBefore(text) + pageCount(text, flow) - 1) / 2)
-    const spread = Math.round(progress(text, flow) / size) + by
-    setProgress(text, Math.max(0, Math.min(spread, last)) * size, flow)
-  } else if (flow.paged) {
-    const page = Math.round(progress(text, flow) / size) + by
-    setProgress(text, page * size, flow)
+    const spread = Math.round(base / size) + by
+    target = Math.max(0, Math.min(spread, last)) * size
   } else {
-    addProgress(text, by * size * 0.9, flow)
+    const last =
+      extent(text, flow) > size
+        ? pageCount(text, flow) - 1
+        : Number.POSITIVE_INFINITY
+    const page = Math.max(0, Math.min(Math.round(base / size) + by, last))
+    target = page * size
+  }
+  if (transition !== 'instant' && Math.abs(target - base) < 1) {
+    slidingTo.delete(text)
+    if (transition !== 'fade') cancelFade(text)
+    return
+  }
+  if (transition === 'slide' && !inFlight) {
+    cancelFade(text)
+    slidingTo.set(text, { target, at: performance.now() })
+    if (!sideways(flow)) text.scrollTo({ top: target, behavior: 'smooth' })
+    else {
+      text.scrollTo({
+        left: flow.vertical ? -target : target,
+        behavior: 'smooth',
+      })
+    }
+    return
+  }
+  setProgress(text, target, flow)
+  if (transition === 'fade' && Math.abs(progress(text, flow) - current) >= 1) {
+    fadeFlows(text)
   }
 }
 

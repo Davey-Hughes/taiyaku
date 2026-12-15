@@ -203,11 +203,24 @@
    * again, part let through, so the line and its fill show under it. Held to
    * the pair by the same test. */
   --reader-mark: rgb(236 228 212 / 0.5);
-  /* A book's page set as paper in the reader's settings: Paper's `--bg` and
-   * `--text`, fixed, since the page is the book's setting and not the
-   * theme's. */
-  --book-paper: #f3eee3;
-  --book-paper-ink: #231e17;
+  /* Book reader page palettes, fixed and held in parity with iOS `BookTheme`
+   * by `docs/contracts/book-appearance.json`. */
+  --book-paper: #ffffff;
+  --book-paper-ink: #1a1a1a;
+  --book-warm-paper: #fbf8f1;
+  --book-warm-paper-ink: #26211c;
+  --book-sepia: #f4ecd8;
+  --book-sepia-ink: #3b2e1e;
+  --book-sage: #ebf2ea;
+  --book-sage-ink: #1f2d22;
+  --book-slate: #e8eaed;
+  --book-slate-ink: #1f2328;
+  --book-dusk: #1e222a;
+  --book-dusk-ink: #d8dee9;
+  --book-midnight: #171614;
+  --book-midnight-ink: #d6cfc2;
+  --book-oled-black: #000000;
+  --book-oled-black-ink: #cfcfcf;
 }
 
 /* What the notes overlay draws on artwork (spec 2026-09-17 §8.5): fixed, for
