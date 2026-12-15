@@ -2264,10 +2264,10 @@ describe('a finger’s tap on two pages side by side', () => {
 /**
  * A paged book's cover, a page image, takes a tap as a page of words takes
  * one on no word, the look-up mode on or off: an outer third turns the page
- * at the tap's `pointerup`, and the middle third shows or hides the bars after
- * the wait a double tap needs, unless the tap is on the picture of a cover set
- * in a link, which follows the link. The third a point is in is
- * `pageTurnedBy`'s for the link as for the turn.
+ * at the tap's `pointerup`, and the middle third shows or hides the bars
+ * immediately, unless the tap is on the picture of a cover set in a link,
+ * which follows the link. The third a point is in is `pageTurnedBy`'s for
+ * the link as for the turn.
  */
 describe('a tap on a paged book’s cover, as on a page of words', () => {
   afterAll(() => vi.unstubAllGlobals())
@@ -2280,11 +2280,22 @@ describe('a tap on a paged book’s cover, as on a page of words', () => {
     const across = textOf(host).getBoundingClientRect()
     return { x: across.left + (across.width * 5) / 6, y: firstLineY(host) }
   }
-  /** The middle third's middle across, on the cover's picture or the first line of words. */
+  /**
+   * The middle third's middle across, on the cover's picture or a mid-block
+   * line of words clear of the top bar a first tap brings in.
+   */
   const middleThirdOf = (host: HTMLElement, onCover: boolean) => {
     const across = textOf(host).getBoundingClientRect()
     const x = across.left + across.width / 2
-    if (!onCover) return { x, y: firstLineY(host) }
+    if (!onCover) {
+      const words = host.querySelector(
+        '.book-text [data-block="0"] [data-sentence]',
+      ) as Element
+      const lines = [...words.getClientRects()].filter((box) => box.width > 0)
+      const line = lines[Math.floor(lines.length / 2)]
+      if (!line) throw new Error('block 0 draws no line')
+      return { x, y: (line.top + line.bottom) / 2 }
+    }
     const { picture } = coverOf(host)
     return { x, y: picture.top + picture.height / 2 }
   }

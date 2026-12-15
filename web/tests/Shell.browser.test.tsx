@@ -2532,7 +2532,14 @@ describe('the licence page’s contents, under the phone bar', () => {
       globalThis.IS_REACT_ACT_ENVIRONMENT = true
     })
     const link = need(host, 'nav[aria-label="Contents"] a')
-    for (let turn = 0; document.activeElement !== link && turn < 20; turn++) {
+    // Every link on the page bounds the walk, so the loop reaches the first
+    // contents link regardless of the licence count.
+    const limit = host.querySelectorAll('a[href]').length
+    for (
+      let turn = 0;
+      document.activeElement !== link && turn < limit;
+      turn++
+    ) {
       await userEvent.tab({ shift: true })
     }
     expect(document.activeElement, 'on the first contents link').toBe(link)
