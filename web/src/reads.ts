@@ -39,10 +39,10 @@
 /** One GET the store keeps: its address, and the client call that reads it. */
 export interface Read<T> {
   readonly address: string
-  readonly fetch: () => Promise<T>
+  readonly fetch: (isResponseCurrent: () => boolean) => Promise<T>
 }
 
-export function read<T>(address: string, fetch: () => Promise<T>): Read<T> {
+export function read<T>(address: string, fetch: Read<T>['fetch']): Read<T> {
   return { address, fetch }
 }
 
@@ -92,7 +92,7 @@ interface Request {
    * `invalidate` waits on for a request that overtook one of its own.
    */
   readonly landed: Promise<void>
-  /** Resolves `landed`: `land` and `readNow` call it once they have told. */
+  /** Resolves `landed` after listeners are told or the request is abandoned. */
   readonly markLanded: () => void
   /**
    * Set once its outcome is in the entry. A request two sets share is
@@ -109,6 +109,10 @@ interface Request {
    * settles is marked stale once nothing draws the address.
    */
   beforeMark: boolean
+  /** Pending arrivals using this request; undefined once an ordinary read owns it. */
+  arrivals: number | undefined
+  /** A drawn reader's pre-mark request displaced by a cancellable arrival. */
+  displaced?: { request: Request; outcome?: Outcome }
 }
 
 interface Slot {
@@ -122,10 +126,9 @@ interface Slot {
   /** `JSON.stringify(entry.answer)`: a new answer's text is compared to it. */
   text: string | undefined
   /**
-   * The newest request started for this address, until `invalidate` or
-   * `markStale` drops it for an address nothing draws. Only its outcome is
-   * kept, and until it is applied a `readSet` joins it rather than sending
-   * another, unless it was out at a `markStale`.
+   * The newest request for this address. Only its outcome is kept, and until
+   * it is applied a `readSet` joins it rather than sending another, unless
+   * it was out at a `markStale`. An abandoned arrival can drop its request.
    */
   newest: Request | undefined
   /** The entry the listeners were last told of. */
@@ -146,7 +149,7 @@ export const IDLE_KEPT = 50
  * last listener goes, and one never drawn stays where it was first read.
  */
 const slots = new Map<string, Slot>()
-let storeVersion = 0
+const preparations = new Set<() => void>()
 const listeners = new Map<string, Set<() => void>>()
 
 function slotOf(r: Read<unknown>): Slot {
@@ -198,11 +201,11 @@ function trim(): void {
 let trimDue = false
 
 /**
- * `trim` once the work running now is done, for the last unsubscribe. React
- * runs a commit's effect cleanups before its mount effects, so a page leaving
- * lets go of its addresses before the page arriving, drawn already from what
- * is kept, subscribes to its own: trimming at once could drop the entry the
- * arriving page has just drawn.
+ * `trim` once the work running now is done, after unsubscribe or cancellation.
+ * React runs a commit's effect cleanups before its mount effects, so a page
+ * leaving lets go of its addresses before the page arriving, drawn already
+ * from what is kept, subscribes to its own: trimming at once could drop the
+ * entry the arriving page has just drawn.
  */
 function trimSoon(): void {
   if (trimDue) return
@@ -224,15 +227,23 @@ function markEntry(slot: Slot | undefined): void {
 }
 
 /** Calls the client function now, as the newest request for its address. */
-function start(r: Read<unknown>): Request {
+function start(r: Read<unknown>, arriving = false): Request {
+  const slot = slotOf(r)
+  let request: Request | undefined
+  // A shared request is still owned until its last arrival leaves, and
+  // clearing the store ends ownership even if a new session reads this address.
+  const isResponseCurrent = () =>
+    slots.get(r.address) === slot && request?.arrivals !== 0
   // The executor runs before this returns, so the call is sent at once, and
   // a client that throws rather than rejecting fails like any other.
-  const call = new Promise<unknown>((resolve) => resolve(r.fetch()))
+  const call = new Promise<unknown>((resolve) =>
+    resolve(r.fetch(isResponseCurrent)),
+  )
   let markLanded = (): void => undefined
   const landed = new Promise<void>((resolve) => {
     markLanded = () => resolve()
   })
-  const request: Request = {
+  request = {
     address: r.address,
     outcome: call.then(
       (answer): Outcome => ({ answered: true, answer }),
@@ -242,28 +253,69 @@ function start(r: Read<unknown>): Request {
     markLanded,
     applied: false,
     beforeMark: false,
+    arrivals: arriving ? 1 : undefined,
   }
-  const slot = slotOf(r)
   slot.read = r
   slot.newest = request
   return request
 }
 
-function joinOrStart(r: Read<unknown>): Request {
+function joinOrStart(r: Read<unknown>, arriving: boolean): Request {
   const out = slots.get(r.address)?.newest
-  return out !== undefined && !out.applied && !out.beforeMark ? out : start(r)
+  if (out === undefined || out.applied || out.beforeMark) {
+    const request = start(r, arriving)
+    if (arriving && out?.beforeMark && !out.applied && drawn(r.address)) {
+      request.displaced =
+        out.arrivals === undefined ? { request: out } : out.displaced
+    }
+    return request
+  }
+  if (!arriving) {
+    out.arrivals = undefined
+    out.displaced = undefined
+  } else if (out.arrivals !== undefined) {
+    out.arrivals += 1
+  }
+  return out
+}
+
+/** Drops a request only when the last arrival leaves it without a reader. */
+function leaveArrival(requests: readonly Request[]): void {
+  const restored: string[] = []
+  for (const request of requests) {
+    if (request.arrivals === undefined) continue
+    request.arrivals -= 1
+    if (request.arrivals !== 0 || request.applied) continue
+    const slot = slots.get(request.address)
+    if (slot?.newest === request) {
+      const previous = drawn(request.address) ? request.displaced : undefined
+      slot.newest = previous?.request
+      if (previous?.outcome !== undefined) {
+        apply(previous.request, previous.outcome)
+        restored.push(request.address)
+      }
+    }
+    request.markLanded()
+  }
+  tell(restored)
 }
 
 /** Puts a settled request's outcome in its entry, if it is still the newest. */
 function apply(request: Request, outcome: Outcome): void {
   const slot = slots.get(request.address)
   // No slot: emptied since the request started. Another newest: overtaken.
-  if (slot?.newest !== request || request.applied) return
+  if (slot?.newest !== request) {
+    const displaced = slot?.newest?.displaced
+    if (displaced?.request === request) displaced.outcome = outcome
+    return
+  }
+  if (request.applied) return
   if (request.beforeMark && !drawn(request.address)) {
     slot.newest = undefined
     return
   }
   request.applied = true
+  request.displaced = undefined
   slot.settledBeforeMark = request.beforeMark
   const kept = slot.entry
   if (!outcome.answered) {
@@ -309,12 +361,22 @@ function tell(addresses: Iterable<string>): void {
   notify(changed)
 }
 
+interface ReadCancellation {
+  readonly stopped: Promise<undefined>
+  cancelled: boolean
+}
+
 /** Waits for every request, then applies them all and tells once (§3.8). */
 async function land(
   requests: readonly Request[],
   addresses: Iterable<string>,
+  cancellation?: ReadCancellation,
 ): Promise<void> {
-  const outcomes = await Promise.all(requests.map((q) => q.outcome))
+  const pending = Promise.all(requests.map((q) => q.outcome))
+  const outcomes = await (cancellation === undefined
+    ? pending
+    : Promise.race([pending, cancellation.stopped]))
+  if (outcomes === undefined || cancellation?.cancelled) return
   requests.forEach((q, i) => {
     apply(q, outcomes[i])
   })
@@ -431,7 +493,7 @@ export function heldCounts(): {
  * while it is out, starts one otherwise; resolves once the set is applied.
  */
 export function readSet(reads: readonly Read<unknown>[]): Promise<void> {
-  const requests = reads.map(joinOrStart)
+  const requests = reads.map((r) => joinOrStart(r, false))
   return land(
     requests,
     requests.map((q) => q.address),
@@ -441,29 +503,58 @@ export function readSet(reads: readonly Read<unknown>[]): Promise<void> {
 /**
  * Reads an impending page's set without showing it. An invalidation can
  * overtake a request for a page that is not yet drawn; stay with the read
- * until each address has a fresh outcome. A store reset ends the arrival.
+ * until each address has a fresh outcome. Cancellation or a store reset
+ * ends the arrival without waiting for its outstanding requests.
  */
-export async function prepareReads(
+export function prepareReads(
   reads: readonly Read<unknown>[],
   wanted: () => boolean,
-): Promise<PreparedReads | undefined> {
-  const startedIn = storeVersion
-  const release = hold(reads.map((r) => r.address))
-  try {
-    while (storeVersion === startedIn && wanted()) {
-      await readSet(reads)
-      if (storeVersion !== startedIn || !wanted()) return undefined
-      const entries = new Map<string, Entry<unknown>>()
-      for (const read of reads) {
-        const entry = entryOf(read)
-        if (entry === undefined || entry.stale) break
-        entries.set(read.address, entry)
-      }
-      if (reads.every((read) => entries.has(read.address))) return entries
-    }
-  } finally {
-    release()
+): { entries: Promise<PreparedReads | undefined>; cancel: () => void } {
+  const addresses = reads.map((r) => r.address)
+  const release = hold(addresses)
+  let stop = () => {}
+  const cancellation: ReadCancellation = {
+    stopped: new Promise((resolve) => {
+      stop = () => resolve(undefined)
+    }),
+    cancelled: false,
   }
+  let requests: Request[] = []
+  const cancel = () => {
+    if (!preparations.delete(cancel)) return
+    cancellation.cancelled = true
+    leaveArrival(requests)
+    requests = []
+    release()
+    stop()
+    trimSoon()
+  }
+  preparations.add(cancel)
+
+  async function prepare(): Promise<PreparedReads | undefined> {
+    try {
+      while (!cancellation.cancelled && wanted()) {
+        requests = reads.map((r) => joinOrStart(r, true))
+        await land(requests, addresses, cancellation)
+        leaveArrival(requests)
+        requests = []
+        if (cancellation.cancelled || !wanted()) return undefined
+        const entries = new Map<string, Entry<unknown>>()
+        for (const read of reads) {
+          const entry = entryOf(read)
+          if (entry === undefined || entry.stale) break
+          entries.set(read.address, entry)
+        }
+        if (reads.every((read) => entries.has(read.address))) return entries
+      }
+    } finally {
+      preparations.delete(cancel)
+      leaveArrival(requests)
+      release()
+      stop()
+    }
+  }
+  return { entries: prepare(), cancel }
 }
 
 /**
@@ -575,9 +666,9 @@ export async function readNow<T>(r: Read<T>): Promise<T> {
 
 /**
  * Signing in or out, and every test's end: drops every entry, and every
- * answer still in flight. Holds stay with their holders, each let go by its
- * own answer: one cleared here would let an older hold's answer take away a
- * newer hold of the same address.
+ * answer still in flight. Cancels prepared arrivals. Other holds stay with
+ * their holders: one cleared here would let an older hold's answer take
+ * away a newer hold of the same address.
  */
 export function emptyReads(): void {
   const held = [...slots]
@@ -585,7 +676,7 @@ export function emptyReads(): void {
     .map(([address]) => address)
   // Dropping the slots drops their newest requests too, so an answer to one
   // started before this is overtaken when it lands, and nothing joins it.
-  storeVersion += 1
   slots.clear()
+  for (const cancel of preparations) cancel()
   notify(held)
 }

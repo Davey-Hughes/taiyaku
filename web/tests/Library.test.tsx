@@ -1400,8 +1400,14 @@ describe('the library screen', () => {
       libraries: [{ id: 4, name: 'Manga', scanned: true }],
       restricted: false,
     })
-    expect(vi.mocked(library.grid)).toHaveBeenLastCalledWith(4)
-    expect(vi.mocked(library.home)).toHaveBeenLastCalledWith(4)
+    expect(vi.mocked(library.grid)).toHaveBeenLastCalledWith(
+      4,
+      expect.any(Function),
+    )
+    expect(vi.mocked(library.home)).toHaveBeenLastCalledWith(
+      4,
+      expect.any(Function),
+    )
   })
 
   it('titles a library page with the library', async () => {
@@ -1756,8 +1762,12 @@ describe('the library screen', () => {
       await flush()
       await flush()
       expect(drawn(host)).toBe(oneDrawn)
-      expect(vi.mocked(library.grid).mock.calls).toEqual([[undefined]])
-      expect(vi.mocked(library.home).mock.calls).toEqual([[undefined]])
+      expect(vi.mocked(library.grid).mock.calls).toEqual([
+        [undefined, expect.any(Function)],
+      ])
+      expect(vi.mocked(library.home).mock.calls).toEqual([
+        [undefined, expect.any(Function)],
+      ])
     })
 
     it('draws a library kept in this tab at once on a switch back to it, and reads it again', async () => {
@@ -1802,8 +1812,12 @@ describe('the library screen', () => {
       await flush()
       await flush()
       expect(drawn(host)).toBe(oneDrawn)
-      expect(vi.mocked(library.grid).mock.calls).toEqual([[1]])
-      expect(vi.mocked(library.home).mock.calls).toEqual([[1]])
+      expect(vi.mocked(library.grid).mock.calls).toEqual([
+        [1, expect.any(Function)],
+      ])
+      expect(vi.mocked(library.home).mock.calls).toEqual([
+        [1, expect.any(Function)],
+      ])
     })
 
     /** Mount the view at `/` and let both reads land. */
@@ -2109,8 +2123,14 @@ describe('the library screen', () => {
     it('is library 1 for ?library=1, on the page and in the sidebar', async () => {
       const host = await at('/?library=1')
       expect(host.querySelector('h1')?.textContent).toBe('Manga')
-      expect(vi.mocked(library.grid)).toHaveBeenLastCalledWith(1)
-      expect(vi.mocked(library.home)).toHaveBeenLastCalledWith(1)
+      expect(vi.mocked(library.grid)).toHaveBeenLastCalledWith(
+        1,
+        expect.any(Function),
+      )
+      expect(vi.mocked(library.home)).toHaveBeenLastCalledWith(
+        1,
+        expect.any(Function),
+      )
       expect(marked(host)).toEqual(['/?library=1'])
     })
   })

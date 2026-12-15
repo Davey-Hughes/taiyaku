@@ -1,15 +1,16 @@
 import '../src/index.css'
 import { act } from 'react'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
-import { page, userEvent } from 'vitest/browser'
+import { cdp, page, userEvent } from 'vitest/browser'
 import { type DocumentStart, hydrateDocument } from '../src/documentStart'
 import { renderDocument } from '../src/renderDocument'
 import { ABOUT } from './support/about'
-import { deferred, flush, land } from './support/async'
+import { deferred, flush, land, settleUntil } from './support/async'
 import { clipboardContext } from './support/clipboard'
 import { inProgress, seriesCard } from './support/continueRow'
 import { BROWSE_KEY, homePage } from './support/homePage'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
+import { servedImages } from './support/servedImages'
 
 const presentation = {
   coverSize: 104,
@@ -66,7 +67,10 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function serveReads(ready?: Promise<void>, data = start) {
+function serveReads(
+  ready?: Promise<void>,
+  data: Extract<DocumentStart, { page: 'library' }> = start,
+) {
   const answers: Record<string, unknown> = {
     '/api/me': data.account,
     '/api/library/status': data.status,
@@ -205,6 +209,126 @@ it('keeps_the_narrow_layout_on_hydration', async () => {
     expect(caption.getBoundingClientRect().height).toBeCloseTo(captionHeight, 0)
     expect(card.getBoundingClientRect().width).toBeCloseTo(width, 0)
     expect(root.querySelector('.wordmark .seal')).toBe(seal)
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('recovers a failed cover and keeps a loaded one-pixel cover on hydration', async () => {
+  const missing = '/document-hydration-missing-cover.png'
+  const pixel = '/document-hydration-one-pixel-cover.png'
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+  const run = 'document-hydration-covers'
+  const pending = `/served-image.svg?run=${run}&image=1&width=96&height=144`
+  await servedImages.serve(run, [1])
+  onTestFinished(() => servedImages.stop(run))
+  const session = cdp()
+  const answerCover = ({
+    requestId,
+    request,
+  }: {
+    requestId: string
+    request: { url: string }
+  }) =>
+    session.send('Fetch.fulfillRequest', {
+      requestId,
+      ...(new URL(request.url).pathname === pixel
+        ? {
+            responseCode: 200,
+            responseHeaders: [{ name: 'Content-Type', value: 'image/png' }],
+            body: png,
+          }
+        : { responseCode: 404 }),
+    })
+  await session.send('Fetch.disable')
+  session.on('Fetch.requestPaused', answerCover)
+  onTestFinished(async () => {
+    session.off('Fetch.requestPaused', answerCover)
+    await session.send('Fetch.disable')
+  })
+  await session.send('Fetch.enable', {
+    patterns: [missing, pixel].map((path) => ({ urlPattern: `*${path}*` })),
+  })
+
+  const seed = {
+    ...start,
+    grid: {
+      series: [
+        {
+          ...seriesCard(1),
+          title: 'Finding Time Again',
+          author: 'Marcel Proust',
+          cover: missing,
+        },
+        { ...seriesCard(2), cover: pending },
+        { ...seriesCard(3), cover: pixel },
+      ],
+      unfiled: [],
+    },
+    home: { continuing: [], read: [], added: [] },
+    presentation: { ...presentation, continueStrip: false },
+  }
+  serveReads(undefined, seed)
+  const previous = location.href
+  const previousPrefs = localStorage.getItem(BROWSE_KEY)
+  const size = [window.innerWidth, window.innerHeight] as const
+  onTestFinished(() => page.viewport(...size))
+  await page.viewport(1280, 800)
+  history.replaceState(null, '', '/')
+  localStorage.setItem(BROWSE_KEY, JSON.stringify(seed.presentation))
+  onTestFinished(() => {
+    history.replaceState(null, '', previous)
+    if (previousPrefs === null) localStorage.removeItem(BROWSE_KEY)
+    else localStorage.setItem(BROWSE_KEY, previousPrefs)
+  })
+  const root = document.createElement('div')
+  root.innerHTML = await renderDocument(seed)
+  const broken = root.querySelector<HTMLImageElement>(
+    'a[href="/series/1"] img',
+  )!
+  const waiting = root.querySelector<HTMLImageElement>(
+    'a[href="/series/2"] img',
+  )!
+  const tiny = root.querySelector<HTMLImageElement>('a[href="/series/3"] img')!
+  const error = new Promise<Event>((resolve) => {
+    broken.addEventListener('error', resolve, { once: true })
+  })
+  const load = new Promise<Event>((resolve) => {
+    tiny.addEventListener('load', resolve, { once: true })
+  })
+  document.body.append(root)
+  onTestFinished(() => root.remove())
+  expect((await error).isTrusted).toBe(true)
+  expect(broken.complete).toBe(true)
+  expect(broken.naturalWidth).toBe(0)
+  expect((await load).isTrusted).toBe(true)
+  expect(tiny.complete).toBe(true)
+  expect(tiny.naturalWidth).toBe(0)
+  await expect(tiny.decode()).resolves.toBeUndefined()
+  await expect.poll(() => servedImages.asked(run)).toContain(1)
+  expect(waiting.complete).toBe(false)
+
+  const client = await act(() => hydrateDocument(root, seed))
+  try {
+    const tile = root.querySelector('a[href="/series/1"]')!
+    await settleUntil(
+      'the pre-hydration failure shows a jacket',
+      () => tile.querySelector('.cover-missing') !== null,
+      2000,
+    )
+    expect(tile.querySelector('img')).toBeNull()
+    expect(tile.querySelector('.cover-missing-title')?.textContent).toBe(
+      'Finding Time Again',
+    )
+    expect(tile.querySelector('.cover-missing-author')?.textContent).toBe(
+      'Marcel Proust',
+    )
+    expect(root.querySelector('a[href="/series/2"] img')).toBe(waiting)
+    await servedImages.release(run, 1)
+    await expect.poll(() => waiting.naturalWidth).toBeGreaterThan(0)
+    expect(root.querySelector('a[href="/series/2"] img')).toBe(waiting)
+    expect(root.querySelector('a[href="/series/3"] img')).toBe(tiny)
   } finally {
     await act(() => client.unmount())
   }
