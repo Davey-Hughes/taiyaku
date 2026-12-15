@@ -88,11 +88,13 @@ public struct ReconciledReaderTarget: Equatable, Sendable {
     public let token: UUID
     public let editionKey: String
     public let pageIndex: Int
+    public let landAtEnd: Bool
 
-    public init(token: UUID = UUID(), editionKey: String, pageIndex: Int) {
+    public init(token: UUID = UUID(), editionKey: String, pageIndex: Int, landAtEnd: Bool = false) {
         self.token = token
         self.editionKey = editionKey
         self.pageIndex = pageIndex
+        self.landAtEnd = landAtEnd
     }
 }
 
@@ -106,6 +108,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let editions: [Edition]
     let initialEditionKey: String?
     let initialPage: Int
+    let landAtEnd: Bool
+    let isActiveSession: Bool
     let initialPreferences: ReaderPreferences
     let instantPageTurns: Bool
     let initialRegroupBreakpointsByEdition: [String: Set<Int>]
@@ -116,6 +120,9 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let bridge: ReaderControllerBridge
     let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
+    let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
+    let onInitialPageLoadFailure: (@MainActor (String) -> Void)?
+    let onFirstContentReady: (@MainActor () -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -127,6 +134,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             editions: editions,
             initialEditionKey: initialEditionKey,
             initialPage: initialPage,
+            landAtEnd: landAtEnd,
             preferences: initialPreferences,
             initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
             workDetail: workDetail,
@@ -135,6 +143,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
         )
 
         controller.instantPageTurns = instantPageTurns
+        controller.isActiveSession = isActiveSession
 
         context.coordinator.bridge = bridge
         bridge.controller = controller
@@ -151,12 +160,19 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
         }
         controller.onProgressChange = onProgressChange
         controller.onRegroupBreakpointsChange = onRegroupBreakpointsChange
+        controller.onReachVolumeBoundary = onReachVolumeBoundary
+        controller.onInitialPageLoadFailure = onInitialPageLoadFailure
+        controller.onFirstContentReady = onFirstContentReady
 
         return controller
     }
 
     func updateUIViewController(_ uiViewController: MangaReaderViewController, context: Context) {
         uiViewController.instantPageTurns = instantPageTurns
+        uiViewController.isActiveSession = isActiveSession
+        uiViewController.onReachVolumeBoundary = onReachVolumeBoundary
+        uiViewController.onInitialPageLoadFailure = onInitialPageLoadFailure
+        uiViewController.onFirstContentReady = onFirstContentReady
         uiViewController.updateConfiguration(
             editions: editions,
             workDetail: workDetail,
@@ -171,7 +187,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             context.coordinator.lastAppliedReconciledToken = reconciledTarget.token
             uiViewController.applyReconciledPosition(
                 editionKey: reconciledTarget.editionKey,
-                pageIndex: reconciledTarget.pageIndex
+                pageIndex: reconciledTarget.pageIndex,
+                landAtEnd: reconciledTarget.landAtEnd
             )
             bridge.update(from: uiViewController.currentSnapshot)
         }
@@ -195,43 +212,71 @@ public struct MangaReaderView: View {
     private let editions: [Edition]
     private let initialEditionKey: String?
     private let initialPage: Int
+    private let landAtEnd: Bool
+    private let isActiveSession: Bool
+    private let managesStatusBar: Bool
     private let initialPreferences: ReaderPreferences
     private let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     private let workDetail: TaiyakuWorkDetail?
     private let reconciledTarget: ReconciledReaderTarget?
+    private let currentVolumeShortLabel: String
+    private let nextVolumeHint: NextVolumeHint?
+    private let previousVolumeHint: NextVolumeHint?
     private let providerFactory: @MainActor (Edition) -> (any PageProvider)?
     private let editionMapper: EditionPageMapper?
     private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     private let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
     private let onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)?
+    private let onAdvanceToNextVolume: (@MainActor () -> Void)?
+    private let onRetreatToPreviousVolume: (@MainActor () -> Void)?
+    private let onInitialPageLoadFailure: (@MainActor (String) -> Void)?
+    private let onFirstContentReady: (@MainActor () -> Void)?
+    private let onHUDVisibilityChange: (@MainActor (Bool) -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
 
     @State private var bridge: ReaderControllerBridge
     @State private var instantPageTurns: Bool
+    @State private var endOfVolume = EndOfVolumeCoordinator()
+    @State private var topHUDHeight: CGFloat = 56
+    @State private var bottomHUDHeight: CGFloat = 176
 
     public init(
         volume: Volume,
         editions: [Edition],
         initialEditionKey: String? = nil,
         initialPage: Int = 0,
+        landAtEnd: Bool = false,
+        isActiveSession: Bool = true,
+        managesStatusBar: Bool = true,
         initialPreferences: ReaderPreferences = .default,
         initialInstantPageTurns: Bool? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
         reconciledTarget: ReconciledReaderTarget? = nil,
+        currentVolumeShortLabel: String = "",
+        nextVolumeHint: NextVolumeHint? = nil,
+        previousVolumeHint: NextVolumeHint? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
         onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
         onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)? = nil,
+        onAdvanceToNextVolume: (@MainActor () -> Void)? = nil,
+        onRetreatToPreviousVolume: (@MainActor () -> Void)? = nil,
+        onInitialPageLoadFailure: (@MainActor (String) -> Void)? = nil,
+        onFirstContentReady: (@MainActor () -> Void)? = nil,
+        onHUDVisibilityChange: (@MainActor (Bool) -> Void)? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
     ) {
         self.volume = volume
         self.editions = editions
         self.initialEditionKey = initialEditionKey
         self.initialPage = initialPage
+        self.landAtEnd = landAtEnd
+        self.isActiveSession = isActiveSession
+        self.managesStatusBar = managesStatusBar
         self.initialPreferences = initialPreferences
         let sanitizedBreakpointsByEdition = initialRegroupBreakpointsByEdition.mapValues {
             Set($0.filter { $0 >= 0 })
@@ -239,12 +284,20 @@ public struct MangaReaderView: View {
         self.initialRegroupBreakpointsByEdition = sanitizedBreakpointsByEdition
         self.workDetail = workDetail
         self.reconciledTarget = reconciledTarget
+        self.currentVolumeShortLabel = currentVolumeShortLabel
+        self.nextVolumeHint = nextVolumeHint
+        self.previousVolumeHint = previousVolumeHint
         self.providerFactory = providerFactory
         self.editionMapper = editionMapper
         self.onProgressChange = onProgressChange
         self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
         self.onPreferencesChange = onPreferencesChange
         self.onInstantPageTurnsChanged = onInstantPageTurnsChanged
+        self.onAdvanceToNextVolume = onAdvanceToNextVolume
+        self.onRetreatToPreviousVolume = onRetreatToPreviousVolume
+        self.onInitialPageLoadFailure = onInitialPageLoadFailure
+        self.onFirstContentReady = onFirstContentReady
+        self.onHUDVisibilityChange = onHUDVisibilityChange
         self.onDismiss = onDismiss
 
         let resolvedEdition = editions.first(where: { $0.key == initialEditionKey })
@@ -262,10 +315,13 @@ public struct MangaReaderView: View {
             regroupBreakpoints: resolvedBreakpoints
         )
 
+        let resolvedInitialPage = (landAtEnd && resolvedPageCount > 0)
+            ? resolvedPageCount - 1
+            : max(0, initialPage)
         let initialSnapshot = ReaderSnapshot(
             editionKey: resolvedEditionKey,
             editionLabel: resolvedEdition?.label ?? volume.title,
-            currentPageIndex: max(0, initialPage),
+            currentPageIndex: resolvedInitialPage,
             totalPages: resolvedPageCount,
             isSwappingEdition: false,
             readingDirection: initialPreferences.readingDirection,
@@ -280,7 +336,37 @@ public struct MangaReaderView: View {
         )
     }
 
+    private var isPadLayout: Bool {
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
+    }
+
+    private var resolvedCurrentShortLabel: String {
+        let explicit = currentVolumeShortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        if let hintLabel = nextVolumeHint?.currentShortLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hintLabel.isEmpty
+        {
+            return hintLabel
+        }
+        if let hintLabel = previousVolumeHint?.currentShortLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hintLabel.isEmpty
+        {
+            return hintLabel
+        }
+        if let number = volume.volumeNumber, number.isFinite, number > 0 {
+            if number.truncatingRemainder(dividingBy: 1) == 0, number < Double(Int.max) {
+                return "Vol. \(Int(number))"
+            }
+            return "Vol. \(number)"
+        }
+        return volume.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public var body: some View {
+        let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
+
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -289,6 +375,8 @@ public struct MangaReaderView: View {
                 editions: editions,
                 initialEditionKey: initialEditionKey,
                 initialPage: initialPage,
+                landAtEnd: landAtEnd,
+                isActiveSession: isActiveSession,
                 initialPreferences: initialPreferences,
                 instantPageTurns: instantPageTurns,
                 initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
@@ -298,18 +386,73 @@ public struct MangaReaderView: View {
                 editionMapper: editionMapper,
                 bridge: bridge,
                 onProgressChange: onProgressChange,
-                onRegroupBreakpointsChange: onRegroupBreakpointsChange
+                onRegroupBreakpointsChange: onRegroupBreakpointsChange,
+                onReachVolumeBoundary: { direction, anchor, interaction in
+                    let targetHint = direction == .next ? nextVolumeHint : previousVolumeHint
+                    endOfVolume.handleBoundaryAttempt(
+                        direction: direction,
+                        targetVolume: targetHint,
+                        currentShortLabel: resolvedCurrentShortLabel,
+                        anchor: anchor,
+                        interaction: interaction
+                    ) { confirmedDirection, _ in
+                        switch confirmedDirection {
+                        case .next:
+                            onAdvanceToNextVolume?()
+                        case .previous:
+                            onRetreatToPreviousVolume?()
+                        }
+                    }
+                },
+                onInitialPageLoadFailure: onInitialPageLoadFailure,
+                onFirstContentReady: onFirstContentReady
             )
             .ignoresSafeArea()
 
             if bridge.showHUD {
                 VStack(spacing: 0) {
                     topHUD
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { topHUDHeight = proxy.size.height }
+                                    .onChange(of: proxy.size.height) { _, newHeight in
+                                        topHUDHeight = newHeight
+                                    }
+                            }
+                        }
                     Spacer()
                     bottomHUD
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { bottomHUDHeight = proxy.size.height }
+                                    .onChange(of: proxy.size.height) { _, newHeight in
+                                        bottomHUDHeight = newHeight
+                                    }
+                            }
+                        }
                 }
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
+            }
+
+            VolumeBoundaryBannerOverlay(
+                state: endOfVolume.bannerState,
+                anchor: endOfVolume.displayAnchor,
+                showHUD: bridge.showHUD,
+                topHUDHeight: topHUDHeight,
+                bottomHUDHeight: bottomHUDHeight,
+                bottomFloatMargin: bottomFloat
+            ) {
+                endOfVolume.confirmArmedTransition { confirmedDirection, _ in
+                    switch confirmedDirection {
+                    case .next:
+                        onAdvanceToNextVolume?()
+                    case .previous:
+                        onRetreatToPreviousVolume?()
+                    }
+                }
             }
 
             if let notice = bridge.noticeMessage {
@@ -321,10 +464,51 @@ public struct MangaReaderView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .statusBarHidden(!bridge.showHUD)
+        .modifier(ConditionalStatusBarHidden(enabled: managesStatusBar, isHidden: !bridge.showHUD))
+        .onChange(of: bridge.showHUD) { _, visible in
+            onHUDVisibilityChange?(visible)
+        }
         .preferredColorScheme(.dark)
+        .onChange(of: bridge.snapshot.currentPageIndex) { oldPage, newPage in
+            let slots = bridge.snapshot.slots
+            let oldSlot = SpreadLayoutCalculator.slotIndex(forPage: oldPage, in: slots)
+            let newSlot = SpreadLayoutCalculator.slotIndex(forPage: newPage, in: slots)
+            if oldSlot != newSlot || !isSlotAtActiveBannerBoundary(slot: newSlot, slotCount: slots.count) {
+                endOfVolume.disarm()
+            }
+        }
+        .onChange(of: bridge.snapshot.slots) { _, newSlots in
+            let currentSlot = SpreadLayoutCalculator.slotIndex(
+                forPage: bridge.snapshot.currentPageIndex,
+                in: newSlots
+            )
+            if !isSlotAtActiveBannerBoundary(slot: currentSlot, slotCount: newSlots.count) {
+                endOfVolume.disarm()
+            }
+        }
+        .onChange(of: bridge.snapshot.editionKey) { _, _ in
+            endOfVolume.disarm()
+        }
+        .onChange(of: nextVolumeHint) { _, _ in
+            endOfVolume.disarm()
+        }
+        .onChange(of: previousVolumeHint) { _, _ in
+            endOfVolume.disarm()
+        }
         .onDisappear {
+            endOfVolume.disarm()
             bridge.clearThumbnailCache()
+        }
+    }
+
+    private func isSlotAtActiveBannerBoundary(slot: Int?, slotCount: Int) -> Bool {
+        switch endOfVolume.bannerState.boundaryDirection {
+        case .next:
+            return slot != nil && slotCount > 0 && slot == slotCount - 1
+        case .previous:
+            return slot == 0 && slotCount > 0
+        case nil:
+            return true
         }
     }
 
@@ -445,7 +629,6 @@ public struct MangaReaderView: View {
 
     private var bottomHUD: some View {
         let hasNavigationContent = !bridge.snapshot.slots.isEmpty || bridge.snapshot.totalPages > 1
-        let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
         let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
         return VStack(spacing: 6) {
             if !bridge.snapshot.slots.isEmpty {
@@ -885,6 +1068,19 @@ private struct TaiyakuProgressScrubber: View {
             @unknown default:
                 break
             }
+        }
+    }
+}
+private struct ConditionalStatusBarHidden: ViewModifier {
+    let enabled: Bool
+    let isHidden: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.statusBarHidden(isHidden)
+        } else {
+            content
         }
     }
 }

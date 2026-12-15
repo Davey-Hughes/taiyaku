@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 
 /// Tracks in-flight cell page-load tasks keyed by item identifier and configuration token so a
@@ -69,9 +70,83 @@ public enum PageTurnAnimationPolicy: Sendable {
     }
 }
 
+/// Logical hardware keyboard inputs supported by `MangaReaderViewController`.
+public enum MangaNavigationKey: Sendable, Equatable {
+    case leftArrow
+    case rightArrow
+    case space
+    case pageDown
+    case pageUp
+}
+
+/// Reader step direction resolved from a hardware keyboard input.
+public enum MangaNavigationStep: Sendable, Equatable {
+    case forward
+    case backward
+}
+
+/// Pure-Swift policy mapping hardware keyboard navigation keys to forward/backward page steps
+/// respecting horizontal reading direction and vertical scroll mode.
+public enum MangaKeyboardNavigationPolicy: Sendable {
+    public static func step(
+        for key: MangaNavigationKey,
+        readingDirection: ReadingDirection,
+        layoutMode: PageLayoutMode
+    ) -> MangaNavigationStep {
+        switch key {
+        case .leftArrow:
+            switch layoutMode {
+            case .vertical:
+                return .backward
+            case .single, .doubleSpread:
+                return readingDirection == .rtl ? .forward : .backward
+            }
+        case .rightArrow:
+            switch layoutMode {
+            case .vertical:
+                return .forward
+            case .single, .doubleSpread:
+                return readingDirection == .rtl ? .backward : .forward
+            }
+        case .space, .pageDown:
+            return .forward
+        case .pageUp:
+            return .backward
+        }
+    }
+}
+
+/// Tracks whether any page has rendered in the current reader controller so an initial-load
+/// failure on the active page promotes once without disrupting inline cell errors later.
+public struct InitialPageLoadFailureTracker: Sendable, Equatable {
+    public private(set) var hasRenderedAnyPage = false
+    public private(set) var didReportInitialLoadFailure = false
+
+    public init() {}
+
+    public mutating func markPageRendered() {
+        hasRenderedAnyPage = true
+    }
+
+    public mutating func failureMessageIfInitialLoad(
+        failedPage: Int,
+        currentPageIndex: Int,
+        isCancellation: Bool
+    ) -> String? {
+        guard !isCancellation,
+              !hasRenderedAnyPage,
+              !didReportInitialLoadFailure,
+              failedPage == currentPageIndex
+        else {
+            return nil
+        }
+        didReportInitialLoadFailure = true
+        return "Unable to load page \(failedPage + 1). Check your connection or download this volume for offline reading."
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
-import CoreModels
 import TaiyakuAPI
 import UIKit
 
@@ -172,15 +247,40 @@ public final class MangaReaderViewController: UIViewController {
     private var cellLoadTasks = CellLoadTaskTracker<IndexPath>()
     private var lastLayoutSize: CGSize = .zero
     private var hasPerformedInitialScroll = false
+    private var isAwaitingInitialScrollPosition = true
+    private var suppressedInitialIndexPaths: Set<IndexPath> = []
+    private var hasReportedFirstContentReady = false
+    private var settledInitialSlotPages: Set<Int> = []
     private var isProgrammaticScroll = false
+    private var dragStartWasAtEnd = false
+    private var dragStartWasAtStart = false
+    private var lastDragTouchPointInView: CGPoint?
+    private var pendingLandAtEnd: Bool
+    private var initialLoadTracker = InitialPageLoadFailureTracker()
 
     public var instantPageTurns: Bool = false
+    public var isActiveSession: Bool = true {
+        didSet {
+            guard isActiveSession != oldValue else { return }
+            if isActiveSession {
+                if viewIfLoaded?.window != nil {
+                    becomeFirstResponder()
+                }
+            } else if isFirstResponder {
+                resignFirstResponder()
+            }
+        }
+    }
 
     public var onStateChange: ((ReaderSnapshot) -> Void)?
     public var onProgressChange: ((ReadingProgress) -> Void)?
     public var onRegroupBreakpointsChange: ((_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     public var onToggleHUD: (() -> Void)?
     public var onNotice: ((String) -> Void)?
+    public var onReachEndOfVolume: (@MainActor () -> Void)?
+    public var onReachVolumeBoundary: (@MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void)?
+    public var onInitialPageLoadFailure: (@MainActor (String) -> Void)?
+    public var onFirstContentReady: (@MainActor () -> Void)?
 
     /// Active page provider for the currently displayed edition, exposed for HUD thumbnail decoding.
     public var activePageProvider: (any PageProvider)? {
@@ -192,6 +292,7 @@ public final class MangaReaderViewController: UIViewController {
         editions: [Edition],
         initialEditionKey: String? = nil,
         initialPage: Int = 0,
+        landAtEnd: Bool = false,
         preferences: ReaderPreferences = .default,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
@@ -234,7 +335,13 @@ public final class MangaReaderViewController: UIViewController {
         let provider = providerFactory(selectedEdition)
         self.currentProvider = provider
         let total = provider?.pageCount ?? selectedEdition.pageCount
-        self.currentPageIndex = total > 0 ? min(max(initialPage, 0), total - 1) : 0
+        if landAtEnd && total > 0 {
+            self.currentPageIndex = total - 1
+            self.pendingLandAtEnd = provider == nil
+        } else {
+            self.currentPageIndex = total > 0 ? min(max(initialPage, 0), total - 1) : 0
+            self.pendingLandAtEnd = landAtEnd
+        }
 
         super.init(nibName: nil, bundle: nil)
 
@@ -278,6 +385,21 @@ public final class MangaReaderViewController: UIViewController {
             return saved
         }
         return defaultRegroupOffset ? [0] : []
+    }
+
+    public override var canBecomeFirstResponder: Bool {
+        isActiveSession
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        guard isActiveSession else { return nil }
+        return [
+            UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(handleRightArrowKey)),
+            UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(handleLeftArrowKey)),
+            UIKeyCommand(input: " ", modifierFlags: [], action: #selector(handleNextPageKey)),
+            UIKeyCommand(input: UIKeyCommand.inputPageDown, modifierFlags: [], action: #selector(handleNextPageKey)),
+            UIKeyCommand(input: UIKeyCommand.inputPageUp, modifierFlags: [], action: #selector(handlePreviousPageKey)),
+        ]
     }
 
     public override func viewDidLoad() {
@@ -325,6 +447,13 @@ public final class MangaReaderViewController: UIViewController {
         emitState()
     }
 
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if isActiveSession {
+            becomeFirstResponder()
+        }
+    }
+
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let boundsSize = collectionView.bounds.size
@@ -340,8 +469,38 @@ public final class MangaReaderViewController: UIViewController {
 
             if !hasPerformedInitialScroll {
                 hasPerformedInitialScroll = true
+                isAwaitingInitialScrollPosition = false
                 scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
+                collectionView.layoutIfNeeded()
+                let suppressed = suppressedInitialIndexPaths
+                suppressedInitialIndexPaths.removeAll()
+                if !suppressed.isEmpty {
+                    let itemCount = collectionView.numberOfItems(inSection: 0)
+                    let visiblePaths = Set(collectionView.indexPathsForVisibleItems)
+                    let targetDisplayIndex: Int? = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots).map {
+                        SpreadLayoutCalculator.displayIndex(
+                            forSlot: $0,
+                            slotCount: slots.count,
+                            direction: readingDirection,
+                            mode: layoutMode
+                        )
+                    }
+                    let validToReload = Array(suppressed.filter { indexPath in
+                        guard indexPath.section == 0, indexPath.item < itemCount else { return false }
+                        if visiblePaths.contains(indexPath) { return true }
+                        if let targetDisplayIndex, abs(indexPath.item - targetDisplayIndex) <= 1 { return true }
+                        return false
+                    })
+                    if !validToReload.isEmpty {
+                        UIView.performWithoutAnimation {
+                            collectionView.reloadItems(at: validToReload)
+                            collectionView.layoutIfNeeded()
+                            scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
+                        }
+                    }
+                }
                 prefetchAroundCurrentPage()
+                notifyFirstContentReadyIfNeeded()
             } else {
                 scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
             }
@@ -398,7 +557,12 @@ public final class MangaReaderViewController: UIViewController {
             currentProvider = resolvedProvider
             let total = resolvedProvider.pageCount
             if total > 0 {
-                currentPageIndex = min(max(currentPageIndex, 0), total - 1)
+                if pendingLandAtEnd {
+                    currentPageIndex = total - 1
+                    pendingLandAtEnd = false
+                } else {
+                    currentPageIndex = min(max(currentPageIndex, 0), total - 1)
+                }
             }
             rebuildSlots()
             updateEmptyStateVisibility()
@@ -416,7 +580,7 @@ public final class MangaReaderViewController: UIViewController {
 
     /// Applies a remote-reconciled edition and page index before user interaction without
     /// emitting a progress write back to the server.
-    public func applyReconciledPosition(editionKey: String, pageIndex: Int) {
+    public func applyReconciledPosition(editionKey: String, pageIndex: Int, landAtEnd: Bool = false) {
         if editionKey != currentEdition.key,
            let targetEdition = editions.first(where: { $0.key == editionKey })
         {
@@ -426,8 +590,14 @@ public final class MangaReaderViewController: UIViewController {
         }
 
         let total = activePageCount
-        let clamped = total > 0 ? min(max(pageIndex, 0), total - 1) : 0
-        currentPageIndex = clamped
+        if landAtEnd && total > 0 {
+            currentPageIndex = total - 1
+            pendingLandAtEnd = currentProvider == nil
+        } else {
+            let clamped = total > 0 ? min(max(pageIndex, 0), total - 1) : 0
+            currentPageIndex = clamped
+            pendingLandAtEnd = landAtEnd
+        }
         rebuildSlots()
         updateEmptyStateVisibility()
         reloadKeepingCurrentPage()
@@ -448,6 +618,7 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     public func jumpToPage(_ pageIndex: Int, animated: Bool = false) {
+        pendingLandAtEnd = false
         let total = activePageCount
         guard total > 0 else { return }
         let clamped = min(max(pageIndex, 0), total - 1)
@@ -459,24 +630,48 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     public func stepForward() {
-        stepForward(animated: PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns))
+        stepForward(
+            animated: PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns),
+            interaction: .keyboard
+        )
     }
 
-    public func stepForward(animated: Bool) {
+    public func stepForward(
+        animated: Bool,
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
+        pendingLandAtEnd = false
         guard !slots.isEmpty else { return }
         let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
+        if currentSlot == slots.count - 1 {
+            notifyBoundary(.next, anchor: anchor, interaction: interaction)
+            return
+        }
         let nextSlot = min(currentSlot + 1, slots.count - 1)
         guard nextSlot != currentSlot else { return }
         navigateToSlot(nextSlot, animated: animated)
     }
 
     public func stepBackward() {
-        stepBackward(animated: PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns))
+        stepBackward(
+            animated: PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns),
+            interaction: .keyboard
+        )
     }
 
-    public func stepBackward(animated: Bool) {
+    public func stepBackward(
+        animated: Bool,
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
+        pendingLandAtEnd = false
         guard !slots.isEmpty else { return }
         let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
+        if currentSlot == 0 {
+            notifyBoundary(.previous, anchor: anchor, interaction: interaction)
+            return
+        }
         let prevSlot = max(currentSlot - 1, 0)
         guard prevSlot != currentSlot else { return }
         navigateToSlot(prevSlot, animated: animated)
@@ -742,6 +937,7 @@ public final class MangaReaderViewController: UIViewController {
 
     private func reloadKeepingCurrentPage() {
         cancelCellLoadTasks()
+        settledInitialSlotPages.removeAll()
         isProgrammaticScroll = true
         defer { isProgrammaticScroll = false }
         UIView.performWithoutAnimation {
@@ -796,29 +992,29 @@ public final class MangaReaderViewController: UIViewController {
         }
     }
 
-    private func handleTap(normalizedX: CGFloat) {
+    private func handleTap(normalizedX: CGFloat, anchor: VolumeBoundaryAnchor? = nil) {
         let animated = PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns)
         let x = Double(normalizedX)
         if x < ReaderTapZone.leadingEdgeThreshold {
             switch layoutMode {
             case .vertical:
-                stepBackward(animated: animated)
+                stepBackward(animated: animated, anchor: anchor, interaction: .tap)
             case .single, .doubleSpread:
                 if readingDirection == .rtl {
-                    stepForward(animated: animated)
+                    stepForward(animated: animated, anchor: anchor, interaction: .tap)
                 } else {
-                    stepBackward(animated: animated)
+                    stepBackward(animated: animated, anchor: anchor, interaction: .tap)
                 }
             }
         } else if x > ReaderTapZone.trailingEdgeThreshold {
             switch layoutMode {
             case .vertical:
-                stepForward(animated: animated)
+                stepForward(animated: animated, anchor: anchor, interaction: .tap)
             case .single, .doubleSpread:
                 if readingDirection == .rtl {
-                    stepBackward(animated: animated)
+                    stepBackward(animated: animated, anchor: anchor, interaction: .tap)
                 } else {
-                    stepForward(animated: animated)
+                    stepForward(animated: animated, anchor: anchor, interaction: .tap)
                 }
             }
         } else {
@@ -826,8 +1022,109 @@ public final class MangaReaderViewController: UIViewController {
         }
     }
 
+    private func notifyBoundary(
+        _ direction: VolumeBoundaryDirection,
+        anchor: VolumeBoundaryAnchor?,
+        interaction: VolumeBoundaryInteraction
+    ) {
+        if let onReachVolumeBoundary {
+            onReachVolumeBoundary(direction, anchor, interaction)
+        } else if direction == .next {
+            onReachEndOfVolume?()
+        }
+    }
+
+    private func notifyFirstContentReadyIfNeeded() {
+        guard !hasReportedFirstContentReady, hasPerformedInitialScroll else { return }
+        if currentProvider == nil || activePageCount == 0 {
+            fireFirstContentReadyOnce()
+            return
+        }
+        guard let activeSlotIdx = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots),
+              slots.indices.contains(activeSlotIdx)
+        else {
+            return
+        }
+        let requiredPages = slots[activeSlotIdx].pageIndices
+        guard !requiredPages.isEmpty,
+              requiredPages.allSatisfy({ settledInitialSlotPages.contains($0) })
+        else {
+            return
+        }
+        fireFirstContentReadyOnce()
+    }
+
+    private func fireFirstContentReadyOnce() {
+        guard !hasReportedFirstContentReady else { return }
+        hasReportedFirstContentReady = true
+        DispatchQueue.main.async { [weak self] in
+            self?.onFirstContentReady?()
+        }
+    }
+
+    private func normalizedAnchor(forPointInView point: CGPoint) -> VolumeBoundaryAnchor? {
+        let width = view.bounds.width
+        let height = view.bounds.height
+        guard width > 0, height > 0 else { return nil }
+        return VolumeBoundaryAnchor(
+            normalizedX: Double(point.x / width),
+            normalizedY: Double(point.y / height)
+        )
+    }
+
+    private func recordDragTouchLocation(from scrollView: UIScrollView) {
+        let pan = scrollView.panGestureRecognizer
+        guard pan.numberOfTouches > 0 else { return }
+        lastDragTouchPointInView = pan.location(in: view)
+    }
+
+    private func dragReleaseAnchor(from scrollView: UIScrollView) -> VolumeBoundaryAnchor? {
+        let pan = scrollView.panGestureRecognizer
+        if pan.numberOfTouches > 0 {
+            let point = pan.location(in: view)
+            lastDragTouchPointInView = point
+            return normalizedAnchor(forPointInView: point)
+        }
+        if let lastDragTouchPointInView {
+            return normalizedAnchor(forPointInView: lastDragTouchPointInView)
+        }
+        guard pan.state == .changed || pan.state == .ended else {
+            return nil
+        }
+        return normalizedAnchor(forPointInView: pan.location(in: view))
+    }
+
     @objc private func handleEmptyBackgroundTap() {
         onToggleHUD?()
+    }
+
+    @objc private func handleLeftArrowKey() {
+        performKeyboardNavigation(.leftArrow)
+    }
+
+    @objc private func handleRightArrowKey() {
+        performKeyboardNavigation(.rightArrow)
+    }
+
+    @objc private func handleNextPageKey() {
+        performKeyboardNavigation(.space)
+    }
+
+    @objc private func handlePreviousPageKey() {
+        performKeyboardNavigation(.pageUp)
+    }
+
+    private func performKeyboardNavigation(_ key: MangaNavigationKey) {
+        switch MangaKeyboardNavigationPolicy.step(
+            for: key,
+            readingDirection: readingDirection,
+            layoutMode: layoutMode
+        ) {
+        case .forward:
+            stepForward()
+        case .backward:
+            stepBackward()
+        }
     }
 
     private func prefetchAroundCurrentPage(additionalPages: [Int] = []) {
@@ -994,6 +1291,18 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         let slot = slots[slotIndex]
         let editionKey = currentEdition.key
 
+        if isAwaitingInitialScrollPosition && !slot.pageIndices.contains(currentPageIndex) {
+            suppressedInitialIndexPaths.insert(indexPath)
+            cell.onSingleTapPoint = nil
+            cell.configure(
+                slot: slot,
+                readingDirection: readingDirection,
+                leadingImage: nil,
+                trailingImage: nil
+            )
+            return cell
+        }
+
         let leadingImage: UIImage?
         let trailingImage: UIImage?
         var cachedHitsToInspect: [(Int, UIImage)] = []
@@ -1001,26 +1310,36 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         case let .single(page):
             leadingImage = prefetchCache.cachedImage(editionKey: editionKey, pageIndex: page)
             trailingImage = nil
-            if let leadingImage, pageAspectRatios[editionKey]?[page] == nil {
-                cachedHitsToInspect.append((page, leadingImage))
+            if let leadingImage {
+                settledInitialSlotPages.insert(page)
+                if pageAspectRatios[editionKey]?[page] == nil {
+                    cachedHitsToInspect.append((page, leadingImage))
+                }
             }
         case let .pair(leading, trailing):
             leadingImage = prefetchCache.cachedImage(editionKey: editionKey, pageIndex: leading)
             trailingImage = prefetchCache.cachedImage(editionKey: editionKey, pageIndex: trailing)
-            if let leadingImage, pageAspectRatios[editionKey]?[leading] == nil {
-                cachedHitsToInspect.append((leading, leadingImage))
+            if let leadingImage {
+                settledInitialSlotPages.insert(leading)
+                if pageAspectRatios[editionKey]?[leading] == nil {
+                    cachedHitsToInspect.append((leading, leadingImage))
+                }
             }
-            if let trailingImage, pageAspectRatios[editionKey]?[trailing] == nil {
-                cachedHitsToInspect.append((trailing, trailingImage))
+            if let trailingImage {
+                settledInitialSlotPages.insert(trailing)
+                if pageAspectRatios[editionKey]?[trailing] == nil {
+                    cachedHitsToInspect.append((trailing, trailingImage))
+                }
             }
         }
 
         // Defer metrics recording for pre-cached hits so slot rebuilds never re-enter cellForItemAt.
-        if !cachedHitsToInspect.isEmpty {
+        if !cachedHitsToInspect.isEmpty || (leadingImage != nil || trailingImage != nil) {
             Task { @MainActor [weak self] in
                 for (page, image) in cachedHitsToInspect {
                     self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
                 }
+                self?.notifyFirstContentReadyIfNeeded()
             }
         }
 
@@ -1030,8 +1349,13 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             leadingImage: leadingImage,
             trailingImage: trailingImage
         )
-        cell.onSingleTap = { [weak self] normalizedX in
-            self?.handleTap(normalizedX: normalizedX)
+        if leadingImage != nil || trailingImage != nil {
+            initialLoadTracker.markPageRendered()
+        }
+        cell.onSingleTapPoint = { [weak self, weak cell] normalizedX, locationInCell in
+            guard let self else { return }
+            let anchor = cell.flatMap { self.normalizedAnchor(forPointInView: $0.convert(locationInCell, to: self.view)) }
+            self.handleTap(normalizedX: normalizedX, anchor: anchor)
         }
 
         let missingPages = slot.pageIndices.filter { page in
@@ -1066,11 +1390,29 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                         guard !Task.isCancelled else { return }
                         switch result {
                         case let .success(image):
+                            self?.initialLoadTracker.markPageRendered()
+                            self?.settledInitialSlotPages.insert(page)
                             cell?.applyImage(image, forPage: page, expectedToken: token)
                             self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
+                            self?.notifyFirstContentReadyIfNeeded()
                         case let .failure(error):
-                            if !(error is CancellationError) {
+                            let isCancellation = error is CancellationError
+                                || (error as? URLError)?.code == .cancelled
+                            if !isCancellation {
                                 cell?.showError("Unable to load page \(page + 1).", expectedToken: token)
+                            }
+                            if let self,
+                               let onInitialPageLoadFailure = self.onInitialPageLoadFailure,
+                               let failureMessage = self.initialLoadTracker.failureMessageIfInitialLoad(
+                                   failedPage: page,
+                                   currentPageIndex: self.currentPageIndex,
+                                   isCancellation: isCancellation
+                               )
+                            {
+                                onInitialPageLoadFailure(failureMessage)
+                            } else if let self, !isCancellation, !self.initialLoadTracker.didReportInitialLoadFailure {
+                                self.settledInitialSlotPages.insert(page)
+                                self.notifyFirstContentReadyIfNeeded()
                             }
                         }
                     }
@@ -1148,13 +1490,132 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         }
     }
 
+    public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        pendingLandAtEnd = false
+        lastDragTouchPointInView = nil
+        recordDragTouchLocation(from: scrollView)
+        guard scrollView === collectionView,
+              currentProvider != nil,
+              !slots.isEmpty
+        else {
+            dragStartWasAtEnd = false
+            dragStartWasAtStart = false
+            return
+        }
+
+        switch layoutMode {
+        case .single, .doubleSpread:
+            let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
+            dragStartWasAtEnd = ReaderEndBoundaryDetector.isAtHorizontalEnd(
+                slotIndex: currentSlot,
+                slotCount: slots.count
+            )
+            dragStartWasAtStart = ReaderEndBoundaryDetector.isAtHorizontalStart(
+                slotIndex: currentSlot,
+                slotCount: slots.count
+            )
+        case .vertical:
+            guard scrollView.contentSize.height > 0 else {
+                dragStartWasAtEnd = false
+                dragStartWasAtStart = false
+                return
+            }
+            dragStartWasAtEnd = ReaderEndBoundaryDetector.isAtVerticalBottom(
+                contentOffsetY: Double(scrollView.contentOffset.y),
+                viewportHeight: Double(scrollView.bounds.height),
+                contentHeight: Double(scrollView.contentSize.height)
+            )
+            dragStartWasAtStart = ReaderEndBoundaryDetector.isAtVerticalTop(
+                contentOffsetY: Double(scrollView.contentOffset.y),
+                viewportHeight: Double(scrollView.bounds.height),
+                contentHeight: Double(scrollView.contentSize.height)
+            )
+        }
+    }
+
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        let startedAtEnd = dragStartWasAtEnd
+        let startedAtStart = dragStartWasAtStart
+        dragStartWasAtEnd = false
+        dragStartWasAtStart = false
+        guard scrollView === collectionView,
+              startedAtEnd || startedAtStart,
+              currentProvider != nil,
+              !slots.isEmpty
+        else {
+            return
+        }
+
+        let triggeredDirection: VolumeBoundaryDirection?
+        switch layoutMode {
+        case .single, .doubleSpread:
+            guard scrollView.contentSize.width > 0 else { return }
+            if ReaderEndBoundaryDetector.shouldTriggerHorizontalEnd(
+                dragStartWasAtEnd: startedAtEnd,
+                direction: readingDirection,
+                contentOffsetX: Double(scrollView.contentOffset.x),
+                viewportWidth: Double(scrollView.bounds.width),
+                contentWidth: Double(scrollView.contentSize.width),
+                velocityX: Double(velocity.x)
+            ) {
+                triggeredDirection = .next
+            } else if ReaderEndBoundaryDetector.shouldTriggerHorizontalStart(
+                dragStartWasAtStart: startedAtStart,
+                direction: readingDirection,
+                contentOffsetX: Double(scrollView.contentOffset.x),
+                viewportWidth: Double(scrollView.bounds.width),
+                contentWidth: Double(scrollView.contentSize.width),
+                velocityX: Double(velocity.x)
+            ) {
+                triggeredDirection = .previous
+            } else {
+                triggeredDirection = nil
+            }
+        case .vertical:
+            guard scrollView.contentSize.height > 0 else { return }
+            if ReaderEndBoundaryDetector.shouldTriggerVerticalEnd(
+                dragStartWasAtBottom: startedAtEnd,
+                contentOffsetY: Double(scrollView.contentOffset.y),
+                viewportHeight: Double(scrollView.bounds.height),
+                contentHeight: Double(scrollView.contentSize.height)
+            ) {
+                triggeredDirection = .next
+            } else if ReaderEndBoundaryDetector.shouldTriggerVerticalStart(
+                dragStartWasAtTop: startedAtStart,
+                contentOffsetY: Double(scrollView.contentOffset.y),
+                viewportHeight: Double(scrollView.bounds.height),
+                contentHeight: Double(scrollView.contentSize.height)
+            ) {
+                triggeredDirection = .previous
+            } else {
+                triggeredDirection = nil
+            }
+        }
+
+        if let triggeredDirection {
+            let releaseAnchor = dragReleaseAnchor(from: scrollView)
+            Task { @MainActor [weak self] in
+                self?.notifyBoundary(triggeredDirection, anchor: releaseAnchor, interaction: .swipe)
+            }
+        }
+        lastDragTouchPointInView = nil
+    }
+
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scrollView.isTracking {
+            recordDragTouchLocation(from: scrollView)
+        }
         if layoutMode == .vertical {
             updateSettledPageFromScroll()
         }
     }
 
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        lastDragTouchPointInView = nil
         if !decelerate {
             updateSettledPageFromScroll()
         }

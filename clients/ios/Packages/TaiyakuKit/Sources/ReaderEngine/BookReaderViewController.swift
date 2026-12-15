@@ -96,6 +96,21 @@ public final class BookReaderViewController: UIViewController {
     public var onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     public var onNotice: (@MainActor (String) -> Void)?
     public var onSearchHighlightCleared: (@MainActor () -> Void)?
+    public var onReachEndOfBook: (@MainActor () -> Void)?
+    public var onReachVolumeBoundary: (@MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void)?
+    public var onFirstContentReady: (@MainActor () -> Void)?
+    public var isActiveSession: Bool = true {
+        didSet {
+            guard isActiveSession != oldValue else { return }
+            if isActiveSession {
+                if viewIfLoaded?.window != nil {
+                    becomeFirstResponder()
+                }
+            } else if isFirstResponder {
+                resignFirstResponder()
+            }
+        }
+    }
 
     public private(set) var archive: EPUBArchive
     public private(set) var preferences: BookReaderPreferences
@@ -123,6 +138,7 @@ public final class BookReaderViewController: UIViewController {
     private var pendingTransitionDirection: ChapterTransitionDirection = .none
     private var isChapterReady: Bool = false
     private var hasLoadedInitialChapter: Bool = false
+    private var hasReportedFirstContentReady: Bool = false
     private var lastAppliedMetrics: BookViewportMetrics?
     private var backStack: [BookLocator] = []
     private var lastReportedProgress: ReadingProgress?
@@ -131,6 +147,9 @@ public final class BookReaderViewController: UIViewController {
     private var searchHighlightGeneration: UInt64 = 0
     private var liveStyleGeneration: UInt64 = 0
     private var dragStartPage: Int = 0
+    private var scrollDragStartWasAtBottom = false
+    private var scrollDragStartWasAtTop = false
+    private var lastDragTouchPointInView: CGPoint?
     private var expectedAnimatedOffsetX: CGFloat?
     private var isJapaneseBook: Bool
     private var prefersVerticalLayout: Bool
@@ -209,11 +228,12 @@ public final class BookReaderViewController: UIViewController {
     }
 
     public override var canBecomeFirstResponder: Bool {
-        true
+        isActiveSession
     }
 
     public override var keyCommands: [UIKeyCommand]? {
-        [
+        guard isActiveSession else { return nil }
+        return [
             UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(handleRightArrowKey)),
             UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(handleLeftArrowKey)),
             UIKeyCommand(input: " ", modifierFlags: [], action: #selector(handleNextPageKey)),
@@ -262,7 +282,9 @@ public final class BookReaderViewController: UIViewController {
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        becomeFirstResponder()
+        if isActiveSession {
+            becomeFirstResponder()
+        }
     }
 
     public override func viewDidLayoutSubviews() {
@@ -574,36 +596,46 @@ public final class BookReaderViewController: UIViewController {
     }
 
     /// Advances to the next page (or next chapter if on the final page of the current chapter).
-    public func turnToNextPage() {
+    public func turnToNextPage(
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
         guard isChapterReady else { return }
         if preferences.layoutMode == .scroll {
-            stepScrollOffset(forward: true)
+            stepScrollOffset(forward: true, anchor: anchor, interaction: interaction)
             return
         }
 
         if currentPageInChapter + 1 < currentPagesInChapter {
             moveToPage(currentPageInChapter + 1)
         } else {
-            turnToNextChapter()
+            turnToNextChapter(anchor: anchor, interaction: interaction)
         }
     }
 
     /// Moves to the previous page (or end of the previous chapter if on page 0).
-    public func turnToPreviousPage() {
+    public func turnToPreviousPage(
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
         guard isChapterReady else { return }
         if preferences.layoutMode == .scroll {
-            stepScrollOffset(forward: false)
+            stepScrollOffset(forward: false, anchor: anchor, interaction: interaction)
             return
         }
 
         if currentPageInChapter > 0 {
             moveToPage(currentPageInChapter - 1)
         } else {
-            turnToPreviousChapter(landAtEnd: true)
+            turnToPreviousChapter(landAtEnd: true, anchor: anchor, interaction: interaction)
         }
     }
 
-    private func stepScrollOffset(forward: Bool) {
+    private func stepScrollOffset(
+        forward: Bool,
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
         let isHorizontalAxis = isVerticalMode
         let dimension = isHorizontalAxis ? webView.bounds.width : webView.bounds.height
         let contentDimension = isHorizontalAxis ? webView.scrollView.contentSize.width : webView.scrollView.contentSize.height
@@ -614,9 +646,9 @@ public final class BookReaderViewController: UIViewController {
         let canStep = increasing ? (current < maxOffset - 8) : (current > 8)
         guard canStep else {
             if forward {
-                turnToNextChapter()
+                turnToNextChapter(anchor: anchor, interaction: interaction)
             } else {
-                turnToPreviousChapter(landAtEnd: true)
+                turnToPreviousChapter(landAtEnd: true, anchor: anchor, interaction: interaction)
             }
             return
         }
@@ -632,10 +664,19 @@ public final class BookReaderViewController: UIViewController {
         }
     }
 
-    public func turnToNextChapter() {
+    public func turnToNextChapter(
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
         guard isChapterReady else { return }
         guard currentChapterIndex + 1 < archive.spine.count else {
-            onNotice?("End of book")
+            if let onReachVolumeBoundary {
+                onReachVolumeBoundary(.next, anchor, interaction)
+            } else if let onReachEndOfBook {
+                onReachEndOfBook()
+            } else {
+                onNotice?("End of book")
+            }
             return
         }
         clearSearchHighlight()
@@ -648,10 +689,18 @@ public final class BookReaderViewController: UIViewController {
         )
     }
 
-    public func turnToPreviousChapter(landAtEnd: Bool = false) {
+    public func turnToPreviousChapter(
+        landAtEnd: Bool = false,
+        anchor: VolumeBoundaryAnchor? = nil,
+        interaction: VolumeBoundaryInteraction = .tap
+    ) {
         guard isChapterReady else { return }
         guard currentChapterIndex > 0 else {
-            onNotice?("Start of book")
+            if let onReachVolumeBoundary {
+                onReachVolumeBoundary(.previous, anchor, interaction)
+            } else {
+                onNotice?("Start of book")
+            }
             return
         }
         clearSearchHighlight()
@@ -702,26 +751,26 @@ public final class BookReaderViewController: UIViewController {
     // Arrow keys follow the active reading progression axis (RTL when vertical Japanese mode is active).
     @objc private func handleRightArrowKey() {
         if isVerticalMode {
-            turnToPreviousPage()
+            turnToPreviousPage(interaction: .keyboard)
         } else {
-            turnToNextPage()
+            turnToNextPage(interaction: .keyboard)
         }
     }
 
     @objc private func handleLeftArrowKey() {
         if isVerticalMode {
-            turnToNextPage()
+            turnToNextPage(interaction: .keyboard)
         } else {
-            turnToPreviousPage()
+            turnToPreviousPage(interaction: .keyboard)
         }
     }
 
     @objc private func handleNextPageKey() {
-        turnToNextPage()
+        turnToNextPage(interaction: .keyboard)
     }
 
     @objc private func handlePreviousPageKey() {
-        turnToPreviousPage()
+        turnToPreviousPage(interaction: .keyboard)
     }
 
     // MARK: - Internal Rendering & Transitions
@@ -767,7 +816,10 @@ public final class BookReaderViewController: UIViewController {
         recordBackStack: Bool,
         suppressProgressOnReady: Bool = false
     ) {
-        guard archive.spine.indices.contains(index) else { return }
+        guard archive.spine.indices.contains(index) else {
+            notifyFirstContentReadyOnce()
+            return
+        }
 
         if recordBackStack && hasLoadedInitialChapter {
             pushCurrentLocationToBackStack()
@@ -775,6 +827,9 @@ public final class BookReaderViewController: UIViewController {
 
         // Stop residual scroll momentum before capturing snapshot / loading next chapter.
         expectedAnimatedOffsetX = nil
+        scrollDragStartWasAtBottom = false
+        scrollDragStartWasAtTop = false
+        lastDragTouchPointInView = nil
         webView.scrollView.setContentOffset(webView.scrollView.contentOffset, animated: false)
 
         // Capture a lightweight snapshot before loading so chapter changes never flash blank.
@@ -1270,7 +1325,9 @@ public final class BookReaderViewController: UIViewController {
             handleChapterReady(metricsDict: body)
         case "tap":
             if let xFraction = body["xFraction"] as? Double, xFraction.isFinite {
-                handleTap(atXFraction: xFraction)
+                let yFraction = (body["yFraction"] as? Double).flatMap { $0.isFinite ? $0 : nil }
+                let anchor = yFraction.map { VolumeBoundaryAnchor(normalizedX: xFraction, normalizedY: $0) }
+                handleTap(atXFraction: xFraction, anchor: anchor)
             }
         default:
             break
@@ -1330,7 +1387,11 @@ public final class BookReaderViewController: UIViewController {
                 if shouldEmit {
                     emitProgressUpdate()
                 }
-                completeChapterTransition()
+                if !hasReportedFirstContentReady {
+                    revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+                } else {
+                    completeChapterTransition()
+                }
             } else {
                 inFlightReadyTarget = (progress: targetProgress, fragment: nil, searchHighlight: nil)
                 let jsProgress = targetProgress <= 0.0001 ? 0.0 : targetProgress
@@ -1346,7 +1407,11 @@ public final class BookReaderViewController: UIViewController {
             inFlightReadyTarget = nil
             suppressProgressEmit = false
             isChapterReady = true
-            completeChapterTransition()
+            if !hasReportedFirstContentReady {
+                revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+            } else {
+                completeChapterTransition()
+            }
         }
     }
 
@@ -1402,7 +1467,7 @@ public final class BookReaderViewController: UIViewController {
     }
 
     private func revealChapterAfterWebKitPaint(expectedGeneration: UInt64) {
-        guard transitionSnapshotView != nil else { return }
+        guard transitionSnapshotView != nil || !hasReportedFirstContentReady else { return }
         // Wait for WebKit to paint the destination scroll offset (e.g., landing at the end
         // of the previous chapter or jumping to a fragment) before removing the snapshot.
         webView.callAsyncJavaScript(
@@ -1414,6 +1479,7 @@ public final class BookReaderViewController: UIViewController {
             Task { @MainActor [weak self] in
                 guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
                 self.completeChapterTransition()
+                self.notifyFirstContentReadyOnce()
             }
         }
 
@@ -1421,19 +1487,58 @@ public final class BookReaderViewController: UIViewController {
             try? await Task.sleep(for: .milliseconds(120))
             guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
             self.completeChapterTransition()
+            self.notifyFirstContentReadyOnce()
         }
     }
 
-    private func handleTap(atXFraction xFraction: Double) {
+    private func notifyFirstContentReadyOnce() {
+        guard !hasReportedFirstContentReady else { return }
+        hasReportedFirstContentReady = true
+        onFirstContentReady?()
+    }
+
+    private func handleTap(atXFraction xFraction: Double, anchor: VolumeBoundaryAnchor? = nil) {
         guard !webView.scrollView.isTracking, !webView.scrollView.isDragging else { return }
         switch BookTapZoneCalculator.action(forXFraction: xFraction, isRTL: isVerticalMode) {
         case .previousPage:
-            turnToPreviousPage()
+            turnToPreviousPage(anchor: anchor, interaction: .tap)
         case .nextPage:
-            turnToNextPage()
+            turnToNextPage(anchor: anchor, interaction: .tap)
         case .toggleHUD:
             onToggleHUD?()
         }
+    }
+
+    private func recordDragTouchLocation(from scrollView: UIScrollView) {
+        let pan = scrollView.panGestureRecognizer
+        guard pan.numberOfTouches > 0 else { return }
+        lastDragTouchPointInView = pan.location(in: view)
+    }
+
+    private func normalizedAnchor(forPointInView point: CGPoint) -> VolumeBoundaryAnchor? {
+        let width = view.bounds.width
+        let height = view.bounds.height
+        guard width > 0, height > 0 else { return nil }
+        return VolumeBoundaryAnchor(
+            normalizedX: Double(point.x / width),
+            normalizedY: Double(point.y / height)
+        )
+    }
+
+    private func dragReleaseAnchor(from scrollView: UIScrollView) -> VolumeBoundaryAnchor? {
+        let pan = scrollView.panGestureRecognizer
+        if pan.numberOfTouches > 0 {
+            let point = pan.location(in: view)
+            lastDragTouchPointInView = point
+            return normalizedAnchor(forPointInView: point)
+        }
+        if let lastDragTouchPointInView {
+            return normalizedAnchor(forPointInView: lastDragTouchPointInView)
+        }
+        guard pan.state == .changed || pan.state == .ended else {
+            return nil
+        }
+        return normalizedAnchor(forPointInView: pan.location(in: view))
     }
 
     private func applyMetricsDictionary(_ dict: [String: Any]?, emitProgress: Bool) {
@@ -1613,6 +1718,7 @@ public final class BookReaderViewController: UIViewController {
         if let notice {
             onNotice?(notice)
         }
+        notifyFirstContentReadyOnce()
     }
 
     private func isCancellationError(_ error: Error) -> Bool {
@@ -1730,6 +1836,41 @@ extension BookReaderViewController: UIScrollViewDelegate {
         expectedAnimatedOffsetX = nil
         liveStyleGeneration &+= 1
         removePageFlipSnapshot()
+        scrollDragStartWasAtBottom = false
+        scrollDragStartWasAtTop = false
+        lastDragTouchPointInView = nil
+        recordDragTouchLocation(from: scrollView)
+        if isChapterReady, preferences.layoutMode == .scroll {
+            if isVerticalMode {
+                let width = Double(webView.bounds.width)
+                let contentWidth = Double(scrollView.contentSize.width)
+                if width > 0, contentWidth > 0 {
+                    let maxOffsetX = max(0.0, contentWidth - width)
+                    let offsetX = Double(scrollView.contentOffset.x)
+                    if currentChapterIndex >= archive.spine.count - 1 {
+                        scrollDragStartWasAtBottom = offsetX <= ReaderEndBoundaryDetector.verticalBottomTolerance
+                    }
+                    if currentChapterIndex == 0 {
+                        scrollDragStartWasAtTop = offsetX >= maxOffsetX - ReaderEndBoundaryDetector.verticalBottomTolerance
+                    }
+                }
+            } else if scrollView.contentSize.height > 0 {
+                if currentChapterIndex >= archive.spine.count - 1 {
+                    scrollDragStartWasAtBottom = ReaderEndBoundaryDetector.isAtVerticalBottom(
+                        contentOffsetY: Double(scrollView.contentOffset.y),
+                        viewportHeight: Double(webView.bounds.height),
+                        contentHeight: Double(scrollView.contentSize.height)
+                    )
+                }
+                if currentChapterIndex == 0 {
+                    scrollDragStartWasAtTop = ReaderEndBoundaryDetector.isAtVerticalTop(
+                        contentOffsetY: Double(scrollView.contentOffset.y),
+                        viewportHeight: Double(webView.bounds.height),
+                        contentHeight: Double(scrollView.contentSize.height)
+                    )
+                }
+            }
+        }
         guard isChapterReady, preferences.layoutMode == .paged else { return }
         // If interrupting an in-flight deceleration from a rapid swipe, keep `currentPageInChapter`
         // (already updated to that swipe's target page in `scrollViewWillEndDragging`).
@@ -1752,6 +1893,79 @@ extension BookReaderViewController: UIScrollViewDelegate {
         withVelocity velocity: CGPoint,
         targetContentOffset: UnsafeMutablePointer<CGPoint>
     ) {
+        let startedAtBottom = scrollDragStartWasAtBottom
+        let startedAtTop = scrollDragStartWasAtTop
+        scrollDragStartWasAtBottom = false
+        scrollDragStartWasAtTop = false
+        let releaseAnchor = dragReleaseAnchor(from: scrollView)
+        lastDragTouchPointInView = nil
+
+        if isChapterReady, preferences.layoutMode == .scroll {
+            if isVerticalMode {
+                let width = Double(webView.bounds.width)
+                let contentWidth = Double(scrollView.contentSize.width)
+                if width > 0, contentWidth > 0 {
+                    if currentChapterIndex >= archive.spine.count - 1,
+                       ReaderEndBoundaryDetector.shouldTriggerHorizontalEnd(
+                           dragStartWasAtEnd: startedAtBottom,
+                           direction: .rtl,
+                           contentOffsetX: Double(scrollView.contentOffset.x),
+                           viewportWidth: width,
+                           contentWidth: contentWidth,
+                           velocityX: Double(velocity.x)
+                       )
+                    {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.turnToNextChapter(anchor: releaseAnchor, interaction: .swipe)
+                        }
+                        return
+                    }
+                    if currentChapterIndex == 0,
+                       ReaderEndBoundaryDetector.shouldTriggerHorizontalStart(
+                           dragStartWasAtStart: startedAtTop,
+                           direction: .rtl,
+                           contentOffsetX: Double(scrollView.contentOffset.x),
+                           viewportWidth: width,
+                           contentWidth: contentWidth,
+                           velocityX: Double(velocity.x)
+                       )
+                    {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.turnToPreviousChapter(landAtEnd: true, anchor: releaseAnchor, interaction: .swipe)
+                        }
+                        return
+                    }
+                }
+            } else if scrollView.contentSize.height > 0 {
+                if currentChapterIndex >= archive.spine.count - 1,
+                   ReaderEndBoundaryDetector.shouldTriggerVerticalEnd(
+                       dragStartWasAtBottom: startedAtBottom,
+                       contentOffsetY: Double(scrollView.contentOffset.y),
+                       viewportHeight: Double(webView.bounds.height),
+                       contentHeight: Double(scrollView.contentSize.height)
+                   )
+                {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.turnToNextChapter(anchor: releaseAnchor, interaction: .swipe)
+                    }
+                    return
+                }
+                if currentChapterIndex == 0,
+                   ReaderEndBoundaryDetector.shouldTriggerVerticalStart(
+                       dragStartWasAtTop: startedAtTop,
+                       contentOffsetY: Double(scrollView.contentOffset.y),
+                       viewportHeight: Double(webView.bounds.height),
+                       contentHeight: Double(scrollView.contentSize.height)
+                   )
+                {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.turnToPreviousChapter(landAtEnd: true, anchor: releaseAnchor, interaction: .swipe)
+                    }
+                    return
+                }
+            }
+        }
+
         guard isChapterReady, preferences.layoutMode == .paged else { return }
 
         let action = BookChapterBoundaryDetector.resolveEndDragging(
@@ -1768,11 +1982,11 @@ extension BookReaderViewController: UIScrollViewDelegate {
         switch action {
         case .nextChapter:
             DispatchQueue.main.async { [weak self] in
-                self?.turnToNextChapter()
+                self?.turnToNextChapter(anchor: releaseAnchor, interaction: .swipe)
             }
         case .previousChapter:
             DispatchQueue.main.async { [weak self] in
-                self?.turnToPreviousChapter(landAtEnd: true)
+                self?.turnToPreviousChapter(landAtEnd: true, anchor: releaseAnchor, interaction: .swipe)
             }
         case .stayInChapter(let targetPage):
             if targetPage != currentPageInChapter {
@@ -1798,7 +2012,14 @@ extension BookReaderViewController: UIScrollViewDelegate {
         syncMetricsFromScrollOffset()
     }
 
+    public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scrollView.isTracking {
+            recordDragTouchLocation(from: scrollView)
+        }
+    }
+
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        lastDragTouchPointInView = nil
         if !decelerate {
             syncMetricsFromScrollOffset()
             flushPostDragVerticalSyncIfNeeded()
