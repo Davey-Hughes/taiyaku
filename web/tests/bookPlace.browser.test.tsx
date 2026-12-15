@@ -3291,6 +3291,9 @@ describe('reopening a paged book returns to the page it was left on', () => {
       for (const stepped of [false, true]) {
         it(`holds the page ${stepped ? ']' : 'Enter'} goes to a match on, a block carried onto it, ${name}, ${view.name}`, async () => {
           const text = textOf(await open(3))
+          // Step off the saved opening block so the reader's anchor moves to
+          // the carried page's first character, which `matchesHere` checks from.
+          await pressed('PageDown')
           await turnedUntil(
             text,
             (shown) =>

@@ -694,7 +694,8 @@ describe('O425: Help at the readout row’s end', () => {
     const helpBox = help.getBoundingClientRect()
     expect(overlapOf(areaOf(textBox), areaOf(helpBox))).toBe(0)
     expect(textBox.left).toBeGreaterThanOrEqual(rowBox.left + PADDING_PX - 0.5)
-    expect(helpBox.right).toBeLessThanOrEqual(rowBox.right - PADDING_PX + 0.5)
+    // Help tucks flush into the row's trailing edge (reader.css).
+    expect(helpBox.right).toBeLessThanOrEqual(rowBox.right + 0.5)
     expect(helpBox.top).toBeGreaterThanOrEqual(rowBox.top)
     expect(helpBox.bottom).toBeLessThanOrEqual(rowBox.bottom)
     expect(row.scrollWidth).toBe(row.clientWidth)
@@ -717,7 +718,8 @@ describe('O425: Help at the readout row’s end', () => {
       expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth)
       const rowBox = row.getBoundingClientRect()
       const helpBox = helpOf(row).getBoundingClientRect()
-      expect(helpBox.right).toBeCloseTo(rowBox.right - PADDING_PX, 1)
+      // Help tucks flush into the row's trailing edge (reader.css).
+      expect(helpBox.right).toBeCloseTo(rowBox.right, 1)
       // The glyphs, between the row's padding and Help less the row's 4 px
       // gap: the readout is still centred, in the room Help leaves it.
       const glyphs = document.createRange()
