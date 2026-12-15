@@ -136,7 +136,9 @@ public struct SeriesDetailView: View {
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 16) {
             AuthenticatedCoverImage(
-                url: liveSeries.coverURL ?? volumes.first.flatMap { environment.preferredCoverURL(for: $0) },
+                url: environment.seriesDetailHeaderCoverURL(
+                    for: liveSeries, firstVolume: volumes.first, taiyakuLibraryID: taiyakuLibraryID
+                ),
                 authHeader: environment.authHeader(for: series.sourceID),
                 title: liveSeries.title,
                 author: liveSeries.author ?? volumes.compactMap(\.author).first,
