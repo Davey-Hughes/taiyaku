@@ -27,6 +27,11 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    postBuildScripts:
+      - name: Inject Build Commit Metadata
+        script: ./scripts/inject-build-info.sh
+        basedOnDependencyAnalysis: false
     dependencies:
       - package: TaiyakuKit
         product: CoreModels

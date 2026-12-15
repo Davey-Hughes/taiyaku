@@ -35,6 +35,8 @@ xcodebuild -project clients/ios/Taiyaku.xcodeproj -scheme Taiyaku -destination '
 
 List available simulator destinations on your machine with `xcrun simctl list devices available` if you want to substitute another iPhone or iPad model.
 
+Xcode builds run `scripts/inject-build-info.sh` to embed the current git commit (or `TAIYAKU_COMMIT`, when set) into the built app's `Info.plist` for Settings → About without modifying tracked files.
+
 ## Sideloading to a Personal iPhone or iPad (Free Apple ID)
 
 The app intentionally uses no paid-account entitlements (no iCloud Keychain sync, App Groups, or Push Notifications). Credentials are stored locally in the device Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) and downloads use a standard background `URLSession`.

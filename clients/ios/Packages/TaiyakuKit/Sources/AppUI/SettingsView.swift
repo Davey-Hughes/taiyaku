@@ -11,9 +11,12 @@ public struct SettingsView: View {
     @State private var cacheClearedBanner = false
     @State private var iconModel = AppIconPickerModel(controller: SystemAppIconController())
 
+    private let buildInfo: AppBuildInfo
     private static let cacheLimitOptionsMB = [128, 256, 512, 1024]
 
-    public init() {}
+    public init(buildInfo: AppBuildInfo = .main) {
+        self.buildInfo = buildInfo
+    }
 
     private var offlineBytes: Int64 {
         environment.downloadManager.downloads.values.reduce(0) { total, record in
@@ -168,20 +171,59 @@ public struct SettingsView: View {
             }
 
             Section("About") {
-                HStack {
-                    Text("Version")
-                    Spacer()
-                    Text(appVersionDisplay)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                LabeledContent("Version", value: buildInfo.versionDisplay)
+                    .monospacedDigit()
+
+                if let commitURL = buildInfo.commitURL {
+                    Link(destination: commitURL) {
+                        LabeledContent {
+                            HStack(spacing: 4) {
+                                Text(buildInfo.commitDisplay)
+                                    .foregroundStyle(.secondary)
+                                    .monospaced()
+                                    .multilineTextAlignment(.trailing)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+                        } label: {
+                            Text("Commit")
+                                .foregroundStyle(.primary)
+                                .layoutPriority(1)
+                        }
+                    }
+                    .accessibilityLabel("Commit, \(buildInfo.commitAccessibilityLabel)")
+                } else {
+                    LabeledContent("Commit", value: buildInfo.commitDisplay)
                 }
 
-                HStack {
-                    Text("Sources Connected")
-                    Spacer()
-                    Text("\(environment.sources.count)")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                Link(destination: buildInfo.repositoryURL) {
+                    LabeledContent {
+                        HStack(spacing: 4) {
+                            Text(buildInfo.repositoryDisplayHostPath)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                            Image(systemName: "arrow.up.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                    } label: {
+                        Text("Source")
+                            .foregroundStyle(.primary)
+                            .layoutPriority(1)
+                    }
+                }
+                .accessibilityLabel("Source, \(buildInfo.repositoryDisplayHostPath)")
+
+                LabeledContent("Sources Connected", value: "\(environment.sources.count)")
+                    .monospacedDigit()
+
+                NavigationLink {
+                    LicencesView()
+                } label: {
+                    LabeledContent("Licences", value: LicensedWork.summaryLabel)
                 }
             }
         }
@@ -200,13 +242,6 @@ public struct SettingsView: View {
         case .allEditions:
             return "Automatically queue every edition of a work for offline edition switching."
         }
-    }
-
-    private var appVersionDisplay: String {
-        let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        let build = info?["CFBundleVersion"] as? String ?? "1"
-        return "\(short) (\(build))"
     }
 }
 #endif

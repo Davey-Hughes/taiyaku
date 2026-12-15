@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IOS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(cd "${IOS_DIR}/../.." && pwd)"
+PLIST=""
+if [[ -n "${TARGET_BUILD_DIR:-}" && -n "${INFOPLIST_PATH:-}" ]]; then
+  PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plist)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --plist requires a path" >&2
+        exit 2
+      fi
+      PLIST="$2"
+      shift 2
+      ;;
+    --repo)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --repo requires a directory" >&2
+        exit 2
+      fi
+      REPO_DIR="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: $(basename "$0") [--plist <path>] [--repo <dir>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${PLIST}" ]]; then
+  echo "error: target Info.plist path is required via --plist or TARGET_BUILD_DIR/INFOPLIST_PATH" >&2
+  exit 1
+fi
+
+if [[ ! -f "${PLIST}" ]]; then
+  echo "error: target Info.plist not found at ${PLIST}" >&2
+  exit 1
+fi
+
+PLIST_BUDDY="/usr/libexec/PlistBuddy"
+
+# Clear stale metadata first so incremental builds never retain an old commit.
+"${PLIST_BUDDY}" -c "Delete :TaiyakuGitCommit" "${PLIST}" 2>/dev/null || true
+"${PLIST_BUDDY}" -c "Delete :TaiyakuGitDirty" "${PLIST}" 2>/dev/null || true
+
+is_full_hash() {
+  ( export LC_ALL=C; [[ "$1" =~ ^[0-9a-f]{40}$ ]] )
+}
+
+# Strip inherited git env overrides and avoid taking optional index locks
+# during concurrent builds, matching crates/taiyaku-serve/build.rs.
+run_git() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR GIT_OPTIONAL_LOCKS=0 \
+    git -C "${REPO_DIR}" "$@"
+}
+
+COMMIT_HASH=""
+IS_DIRTY="false"
+
+if is_full_hash "${TAIYAKU_COMMIT:-}"; then
+  COMMIT_HASH="${TAIYAKU_COMMIT}"
+  IS_DIRTY="false"
+elif [[ -d "${REPO_DIR}" ]] && command -v git >/dev/null 2>&1; then
+  CANONICAL_REPO_DIR="$(cd -P "${REPO_DIR}" && pwd -P)"
+  TOPLEVEL="$(run_git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -n "${TOPLEVEL}" && -d "${TOPLEVEL}" ]]; then
+    CANONICAL_TOPLEVEL="$(cd -P "${TOPLEVEL}" && pwd -P)"
+    if [[ "${CANONICAL_TOPLEVEL}" == "${CANONICAL_REPO_DIR}" ]]; then
+      HEAD_HASH="$(run_git rev-parse HEAD 2>/dev/null || true)"
+      if is_full_hash "${HEAD_HASH}"; then
+        if STATUS_OUTPUT="$(run_git status --porcelain --untracked-files=no 2>/dev/null)"; then
+          COMMIT_HASH="${HEAD_HASH}"
+          if [[ -n "${STATUS_OUTPUT}" ]]; then
+            IS_DIRTY="true"
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+if [[ -n "${COMMIT_HASH}" ]]; then
+  "${PLIST_BUDDY}" -c "Add :TaiyakuGitCommit string ${COMMIT_HASH}" "${PLIST}"
+  "${PLIST_BUDDY}" -c "Add :TaiyakuGitDirty bool ${IS_DIRTY}" "${PLIST}"
+fi
