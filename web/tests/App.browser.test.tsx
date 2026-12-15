@@ -545,10 +545,50 @@ describe('the reader’s two bars, in a browser', () => {
         'Two pages',
         'Scroll through the pages',
         'Compare editions',
+        ...(matchMedia(PHONE_LAYOUT).matches ? [] : ['Enter fullscreen']),
         'Settings',
       ]) {
         const control = button(name)
         expect(hitAtCentreOf(control), name).toBe(control)
+      }
+    },
+  )
+
+  it.each([
+    [1440, 900, 'shown'],
+    [768, 1024, 'hidden'],
+    [390, 844, 'hidden'],
+  ] as const)(
+    'at %i×%i, Enter fullscreen is %s and focus stays in the bar after exit',
+    async (width, height, state) => {
+      await readerWithChrome(width, height)
+      const control = button('Enter fullscreen')
+      expect(control).toBeDefined()
+      const visible = state === 'shown'
+      expect(control.checkVisibility()).toBe(visible)
+      if (visible) {
+        expect(hitAtCentreOf(control)).toBe(control)
+      } else {
+        expect(getComputedStyle(control).display).toBe('none')
+      }
+
+      const settings = button('Settings')
+      for (const [key, target] of [
+        ['{Enter}', control],
+        ['{Escape}', control],
+        ['{Escape}', button('One page')],
+      ] as const) {
+        await userEvent.keyboard('f')
+        await until(() => control.getAttribute('aria-pressed') === 'true')
+        expect(control.checkVisibility()).toBe(true)
+        target.focus()
+        expect(document.activeElement).toBe(target)
+
+        await userEvent.keyboard(key)
+        await until(() => control.getAttribute('aria-pressed') === 'false')
+        expect(document.activeElement).toBe(
+          !visible && target === control ? settings : target,
+        )
       }
     },
   )
@@ -717,11 +757,19 @@ describe('the series link in the title block (O427)', () => {
     }
   }
 
-  /** Whether each of the bar's other controls takes a click at its centre. */
+  /**
+   * Whether each of the bar's other controls takes a click at its centre.
+   * Enter fullscreen has no centre to click when hidden in the phone layout.
+   */
   const neighbours = () =>
-    [...document.querySelectorAll('.reader-top-bar button')].map(
-      (control) => hitAtCentreOf(control) === control,
-    )
+    [...document.querySelectorAll('.reader-top-bar button')]
+      .filter(
+        (control) =>
+          !control.matches('.reader-fullscreen[aria-pressed="false"]') ||
+          !matchMedia(PHONE_LAYOUT).matches ||
+          control.checkVisibility(),
+      )
+      .map((control) => hitAtCentreOf(control) === control)
 
   it('leads the second line with the series, linked to its page', async () => {
     await readerWithChrome(1440, 900)
@@ -1345,11 +1393,6 @@ describe('the keyboard ring, with real keys (spec 2026-09-26 §3.1)', () => {
     'at %i×%i, Tab walks the bars and comes back to the page, and never leaves it',
     async (width, height) => {
       await readerFocused(width, height)
-      const walk: string[] = []
-      for (let i = 0; i < 20; i++) {
-        await userEvent.tab()
-        walk.push(`${focused()}${barsUp() ? ' +bars' : ''}`)
-      }
       const lap = [
         'Library +bars',
         `${SERIES.title} +bars`,
@@ -1357,11 +1400,17 @@ describe('the keyboard ring, with real keys (spec 2026-09-26 §3.1)', () => {
         'Two pages +bars',
         'Scroll through the pages +bars',
         'Compare editions +bars',
+        ...(matchMedia(PHONE_LAYOUT).matches ? [] : ['Enter fullscreen +bars']),
         'Settings +bars',
         'page 3 +bars',
         'Help +bars',
         'page',
       ]
+      const walk: string[] = []
+      for (let i = 0; i < lap.length * 2; i++) {
+        await userEvent.tab()
+        walk.push(`${focused()}${barsUp() ? ' +bars' : ''}`)
+      }
       expect(walk).toEqual([...lap, ...lap])
     },
   )
@@ -1393,15 +1442,11 @@ describe('the keyboard ring, with real keys (spec 2026-09-26 §3.1)', () => {
     'at %i×%i, Shift+Tab walks it backwards',
     async (width, height) => {
       await readerFocused(width, height)
-      const walk: string[] = []
-      for (let i = 0; i < 10; i++) {
-        await userEvent.tab({ shift: true })
-        walk.push(`${focused()}${barsUp() ? ' +bars' : ''}`)
-      }
-      expect(walk).toEqual([
+      const expected = [
         'Help +bars',
         'page 3 +bars',
         'Settings +bars',
+        ...(matchMedia(PHONE_LAYOUT).matches ? [] : ['Enter fullscreen +bars']),
         'Compare editions +bars',
         'Scroll through the pages +bars',
         'Two pages +bars',
@@ -1409,13 +1454,19 @@ describe('the keyboard ring, with real keys (spec 2026-09-26 §3.1)', () => {
         `${SERIES.title} +bars`,
         'Library +bars',
         'page',
-      ])
+      ]
+      const walk: string[] = []
+      for (let i = 0; i < expected.length; i++) {
+        await userEvent.tab({ shift: true })
+        walk.push(`${focused()}${barsUp() ? ' +bars' : ''}`)
+      }
+      expect(walk).toEqual(expected)
     },
   )
 
   it('Escape from ⚙ takes the bars away and leaves focus on the page', async () => {
     await readerFocused(1440, 900)
-    for (let i = 0; i < 7; i++) await userEvent.tab()
+    for (let i = 0; i < 8; i++) await userEvent.tab()
     expect(focused()).toBe('Settings')
     await userEvent.keyboard('{Escape}')
     expect(barsUp()).toBe(false)
@@ -1424,7 +1475,7 @@ describe('the keyboard ring, with real keys (spec 2026-09-26 §3.1)', () => {
 
   it('→ on the strip turns the page and focus follows it', async () => {
     await readerFocused(1440, 900)
-    for (let i = 0; i < 8; i++) await userEvent.tab()
+    for (let i = 0; i < 9; i++) await userEvent.tab()
     expect(focused()).toBe('page 3')
     await userEvent.keyboard('{ArrowRight}')
     await until(() => focused() === 'page 4')
@@ -1486,6 +1537,7 @@ describe('the keyboard ring, with real keys: every stop and every region (spec 2
       'Two pages',
       'Scroll through the pages',
       'Compare editions',
+      'Enter fullscreen',
       'Settings',
       'page 3',
       'Help',
@@ -1511,6 +1563,7 @@ describe('the keyboard ring, with real keys: every stop and every region (spec 2
       'Two pages',
       'Scroll through the pages',
       'Compare editions',
+      'Enter fullscreen',
       'Settings',
     ]
     await tabs(1)
@@ -1549,7 +1602,7 @@ describe('the keyboard ring, with real keys: every stop and every region (spec 2
   it('Tab reaches a gap’s buttons after the strip and before the page', async () => {
     await readerInAGap()
     const walk: string[] = []
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 15; i++) {
       await tabs(1)
       walk.push(where())
       if (focused() === 'page') break
@@ -1619,7 +1672,7 @@ describe('the keyboard ring, with real keys: every stop and every region (spec 2
     await readerFocused(1440, 900)
     await until(() => document.querySelector('[aria-label^="Note: "]') !== null)
     const walk: string[] = []
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 15; i++) {
       await tabs(1)
       const el = document.activeElement as HTMLElement
       const region = el.closest('[aria-label="Notes on this page"]')

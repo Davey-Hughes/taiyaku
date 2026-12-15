@@ -878,7 +878,7 @@ describe('the readout and the place on a spread', () => {
     // to the text laid out again.
     const switches = [
       ['the switch', () => layoutClicked('Two pages')],
-      ['f', () => forReal(() => userEvent.keyboard('f'))],
+      ['F', () => forReal(() => userEvent.keyboard('F'))],
     ] as const
     for (let round = 1; round <= 3; round++) {
       for (const [by, switched] of switches) {

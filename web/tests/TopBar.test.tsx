@@ -286,7 +286,7 @@ describe('TopBar', () => {
         onPaged={vi.fn()}
         twoPages={twoPages}
         onTwoPages={vi.fn()}
-        twoPagesKey="f"
+        twoPagesKey="F"
         settingsOpen={false}
         onSettings={vi.fn()}
         onLeave={vi.fn()}
@@ -295,12 +295,12 @@ describe('TopBar', () => {
     const host = mount(bar(false))
     expect(layoutButtons(host).slice(-2)).toEqual([
       ['Page turning', 'Page turning: on', 'true'],
-      ['Two pages', 'Two pages: off (f)', 'false'],
+      ['Two pages', 'Two pages: off (F)', 'false'],
     ])
     rerender(bar(true))
     expect(layoutButtons(host).at(-1)).toEqual([
       'Two pages',
-      'Two pages: on (f)',
+      'Two pages: on (F)',
       'true',
     ])
   })
@@ -314,7 +314,7 @@ describe('TopBar', () => {
           onPaged: vi.fn(),
           twoPages: true,
           onTwoPages: vi.fn(),
-          twoPagesKey: 'f',
+          twoPagesKey: 'F',
         })}
       />,
     )
@@ -353,13 +353,13 @@ describe('TopBar', () => {
           twoPages: true,
           onTwoPages,
           twoPagesIdle: 'not while editions are compared',
-          twoPagesKey: 'f',
+          twoPagesKey: 'F',
         })}
       />,
     )
     expect(layoutButtons(host).at(-1)).toEqual([
       'Two pages',
-      'Two pages: on, not while editions are compared (f)',
+      'Two pages: on, not while editions are compared (F)',
       'true',
     ])
     const two = button(host, 'Two pages')
@@ -436,6 +436,59 @@ describe('TopBar', () => {
     expect(host.querySelector('[aria-label="Layout"]')).toBeNull()
     expect(button(host, 'Library')).toBeDefined()
     expect(button(host, 'Settings')).toBeDefined()
+  })
+
+  it('renders no fullscreen button when fullscreen is omitted', () => {
+    const host = mount(<TopBar {...props()} />)
+    expect(host.querySelector('.reader-fullscreen')).toBeNull()
+    expect(button(host, 'Enter fullscreen')).toBeUndefined()
+    expect(button(host, 'Exit fullscreen')).toBeUndefined()
+  })
+
+  it('renders the fullscreen button before Settings when inactive and calls onToggle', () => {
+    const onToggle = vi.fn()
+    const host = mount(
+      <TopBar {...props({ fullscreen: { active: false, onToggle } })} />,
+    )
+    const btn = host.querySelector(
+      '.reader-icon-button.reader-fullscreen',
+    ) as HTMLButtonElement
+    expect(btn).not.toBeNull()
+    expect(btn.nextElementSibling).toBe(button(host, 'Settings'))
+    expect(btn.querySelector('.visually-hidden')?.textContent).toBe(
+      'Enter fullscreen',
+    )
+    expect(btn.getAttribute('title')).toBe('Enter fullscreen (f)')
+    expect(btn.getAttribute('aria-pressed')).toBe('false')
+    const svg = btn.querySelector('svg') as SVGElement
+    expect(svg).not.toBeNull()
+    expect(svg.getAttribute('aria-hidden')).toBe('true')
+    expect(svg.getAttribute('viewBox')).toBe('0 0 24 24')
+    btn.click()
+    expect(onToggle).toHaveBeenCalledOnce()
+  })
+
+  it('updates label, title, pressed state, and exit-corners SVG path when fullscreen is active', () => {
+    const onToggle = vi.fn()
+    const host = mount(
+      <TopBar {...props({ fullscreen: { active: false, onToggle } })} />,
+    )
+    const enterPath = host
+      .querySelector('.reader-fullscreen svg path')
+      ?.getAttribute('d')
+
+    rerender(<TopBar {...props({ fullscreen: { active: true, onToggle } })} />)
+    const btn = host.querySelector(
+      '.reader-icon-button.reader-fullscreen',
+    ) as HTMLButtonElement
+    expect(btn.querySelector('.visually-hidden')?.textContent).toBe(
+      'Exit fullscreen',
+    )
+    expect(btn.getAttribute('title')).toBe('Exit fullscreen (f)')
+    expect(btn.getAttribute('aria-pressed')).toBe('true')
+    const exitPath = btn.querySelector('svg path')?.getAttribute('d')
+    expect(exitPath).toBe('M9 4v5H4M15 4v5h5M20 15h-5v5M4 15h5v5')
+    expect(exitPath).not.toBe(enterPath)
   })
 })
 

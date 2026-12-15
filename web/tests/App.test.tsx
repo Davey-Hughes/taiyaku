@@ -1820,6 +1820,164 @@ describe('leaving the reader', () => {
   })
 })
 
+// ---- fullscreen -------------------------------------------------------------
+
+describe('fullscreen', () => {
+  function stubFullscreen() {
+    const restores: (() => void)[] = []
+    onTestFinished(() => {
+      for (const restore of restores.splice(0).reverse()) restore()
+    })
+    const define = (
+      target: object,
+      key: string,
+      descriptor: PropertyDescriptor,
+    ) => {
+      const hadOwn = Object.hasOwn(target, key)
+      const prev = Object.getOwnPropertyDescriptor(target, key)
+      Object.defineProperty(target, key, descriptor)
+      restores.push(() => {
+        if (hadOwn && prev) Object.defineProperty(target, key, prev)
+        else Reflect.deleteProperty(target, key)
+      })
+    }
+
+    let current: Element | null = null
+    const requestFullscreen = vi.fn(() => {
+      current = document.documentElement
+      document.dispatchEvent(new Event('fullscreenchange'))
+      return Promise.resolve()
+    })
+    const exitFullscreen = vi.fn(() => {
+      current = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+      return Promise.resolve()
+    })
+
+    define(document, 'fullscreenEnabled', {
+      value: true,
+      configurable: true,
+      writable: true,
+    })
+    define(document, 'fullscreenElement', {
+      get: () => current,
+      configurable: true,
+    })
+    define(document, 'exitFullscreen', {
+      value: exitFullscreen,
+      configurable: true,
+      writable: true,
+    })
+    define(document.documentElement, 'requestFullscreen', {
+      value: requestFullscreen,
+      configurable: true,
+      writable: true,
+    })
+
+    return { requestFullscreen, exitFullscreen }
+  }
+
+  it('toggles fullscreen with f and the TopBar button when supported', async () => {
+    const { requestFullscreen, exitFullscreen } = stubFullscreen()
+    const host = await open()
+
+    expect(press('f').defaultPrevented).toBe(true)
+    expect(requestFullscreen).toHaveBeenCalledTimes(1)
+    expect(press('f').defaultPrevented).toBe(true)
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+
+    press('Tab')
+    const enter = button(host, 'Enter fullscreen')
+    expect(enter).toBeDefined()
+    expect(enter.getAttribute('aria-pressed')).toBe('false')
+    expect(enter.getAttribute('title')).toBe('Enter fullscreen (f)')
+
+    click(enter)
+    expect(requestFullscreen).toHaveBeenCalledTimes(2)
+    const exit = button(host, 'Exit fullscreen')
+    expect(exit).toBeDefined()
+    expect(exit.getAttribute('aria-pressed')).toBe('true')
+    expect(exit.getAttribute('title')).toBe('Exit fullscreen (f)')
+
+    click(exit)
+    expect(exitFullscreen).toHaveBeenCalledTimes(2)
+    expect(button(host, 'Enter fullscreen').getAttribute('aria-pressed')).toBe(
+      'false',
+    )
+  })
+
+  it('lists f under Fullscreen in Help without adding an empty Settings section when supported', async () => {
+    stubFullscreen()
+    const host = await open()
+
+    press('?')
+    const help = dialog(host, 'Keyboard help') as HTMLElement
+    expect(section(help, 'Fullscreen')).toBeDefined()
+    const headings = [...help.querySelectorAll('section > h3')].map(
+      (heading) => heading.textContent,
+    )
+    expect(headings.slice(0, 2)).toEqual(['Reading', 'Fullscreen'])
+    expect(helpRow(host, 'f')).toBe('enter or leave fullscreen')
+    press('Escape')
+
+    press('s')
+    const settings = dialog(host, 'Settings') as HTMLElement
+    expect(section(settings, 'Fullscreen')).toBeUndefined()
+  })
+
+  it('exits fullscreen on Escape instead of closing panels or leaving the reader', async () => {
+    const { exitFullscreen } = stubFullscreen()
+    const onLeave = vi.fn()
+    const host = mount(
+      <GateContext value={administrator}>
+        <App work={WORK} onLeave={onLeave} />
+      </GateContext>,
+    )
+    await settle()
+
+    press('?')
+    const help = dialog(host, 'Keyboard help')
+    const close = help?.querySelector('button')
+    if (!close) throw new Error('missing Help close button')
+    press('f')
+    expect(document.fullscreenElement).toBe(document.documentElement)
+
+    const onKeyDown = vi.fn()
+    close.addEventListener('keydown', onKeyDown)
+    act(() => close.focus())
+    expect(document.activeElement).toBe(close)
+    expect(press('Escape', { target: close }).defaultPrevented).toBe(true)
+    expect(onKeyDown).not.toHaveBeenCalled()
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+    expect(document.fullscreenElement).toBeNull()
+    expect(dialog(host, 'Keyboard help')).not.toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+
+    press('Escape', { target: close })
+    expect(onKeyDown).toHaveBeenCalledOnce()
+    expect(dialog(host, 'Keyboard help')).toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+
+    press('Escape')
+    expect(onLeave).toHaveBeenCalledOnce()
+  })
+
+  it('omits the button and Help row and leaves f unclaimed when unsupported', async () => {
+    const host = await open()
+
+    press('Tab')
+    expect(host.querySelector('.reader-fullscreen')).toBeNull()
+
+    press('?')
+    const help = dialog(host, 'Keyboard help') as HTMLElement
+    expect(section(help, 'Fullscreen')).toBeUndefined()
+    expect(helpRow(host, 'f')).toBeUndefined()
+    press('Escape')
+
+    expect(press('f').defaultPrevented).toBe(false)
+  })
+})
+
 // ---- the work's series ------------------------------------------------------
 
 /**
