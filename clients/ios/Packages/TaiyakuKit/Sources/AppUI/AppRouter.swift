@@ -387,6 +387,9 @@ public struct ReaderSession: Identifiable, Sendable {
     public let directPageProvider: (any PageProvider)?
     public let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     public let initialBookLocator: BookLocator?
+    public let explicitBookLocator: BookLocator?
+    public let preferredMediaKind: MediaKind?
+    public let landAtEnd: Bool
 
     public init(
         id: UUID = UUID(),
@@ -400,7 +403,10 @@ public struct ReaderSession: Identifiable, Sendable {
         workDetail: TaiyakuWorkDetail? = nil,
         directPageProvider: (any PageProvider)? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
-        initialBookLocator: BookLocator? = nil
+        initialBookLocator: BookLocator? = nil,
+        explicitBookLocator: BookLocator? = nil,
+        preferredMediaKind: MediaKind? = nil,
+        landAtEnd: Bool = false
     ) {
         self.id = id
         self.volume = volume
@@ -414,6 +420,143 @@ public struct ReaderSession: Identifiable, Sendable {
         self.directPageProvider = directPageProvider
         self.initialRegroupBreakpointsByEdition = initialRegroupBreakpointsByEdition
         self.initialBookLocator = initialBookLocator
+        self.explicitBookLocator = explicitBookLocator
+        self.preferredMediaKind = preferredMediaKind
+        self.landAtEnd = landAtEnd
+    }
+}
+
+/// Pure policy deciding whether opening `session` should hold the loading state before mounting the reader.
+enum ReaderHydrationPolicy {
+    static func shouldAwaitInitialHydration(
+        session: ReaderSession,
+        activeEdition: Edition?,
+        isHandoffSession: Bool
+    ) -> Bool {
+        let isEPUBSession = (activeEdition?.mediaKind ?? session.preferredMediaKind ?? session.volume.mediaKind) == .epub
+        let hasLocalArchive = activeEdition?.downloadState.isCompleted == true
+            || (activeEdition?.remoteURL?.isFileURL == true
+                && activeEdition?.remoteURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+
+        let needsTaiyakuHydration = session.source?.kind == .taiyaku
+            && session.directPageProvider == nil
+            && session.workDetail == nil
+        let needsOPDSManifestHydration = session.source?.kind == .opds
+            && session.directPageProvider == nil
+            && !hasLocalArchive
+            && activeEdition?.streamMetadata?.needsManifestFetch == true
+
+        let isHandoffComic = isHandoffSession && !isEPUBSession
+        return isEPUBSession
+            || (!hasLocalArchive && (needsTaiyakuHydration || isHandoffComic))
+            || needsOPDSManifestHydration
+    }
+}
+
+/// Pure-Swift staging state machine keeping the outgoing reader session visible on top while an
+/// incoming volume hydrates and renders its first page behind it, eliminating switch flashes.
+struct ReaderSessionHandoffState: Sendable {
+    struct Entry: Identifiable, Sendable {
+        let session: ReaderSession
+        let previousVolumeShortLabel: String?
+
+        var id: UUID { session.id }
+    }
+
+    private(set) var mountedEntries: [Entry]
+    private(set) var activeSessionID: UUID
+    private(set) var stagingSessionID: UUID?
+    private(set) var fadingOutSessionID: UUID?
+    private(set) var previousSession: ReaderSession?
+    private(set) var pendingPreviousSnapshot: ReaderSession?
+
+    init(initialSession: ReaderSession) {
+        self.mountedEntries = [Entry(session: initialSession, previousVolumeShortLabel: nil)]
+        self.activeSessionID = initialSession.id
+    }
+
+    var activeSession: ReaderSession {
+        mountedEntries.first(where: { $0.id == activeSessionID })?.session
+            ?? mountedEntries.first!.session
+    }
+
+    @discardableResult
+    mutating func beginHandoff(
+        previousSnapshot: ReaderSession?,
+        previousVolumeShortLabel: String?,
+        nextSession: ReaderSession
+    ) -> Bool {
+        guard stagingSessionID == nil else { return false }
+        if let fadingID = fadingOutSessionID {
+            mountedEntries.removeAll { $0.id == fadingID }
+            fadingOutSessionID = nil
+        }
+        pendingPreviousSnapshot = previousSnapshot
+        stagingSessionID = nextSession.id
+        mountedEntries.append(
+            Entry(session: nextSession, previousVolumeShortLabel: previousVolumeShortLabel)
+        )
+        return true
+    }
+
+    @discardableResult
+    mutating func promoteReadySession(
+        _ sessionID: UUID,
+        animateOutgoingFade: Bool
+    ) -> (promoted: Bool, fadingOutID: UUID?) {
+        guard stagingSessionID == sessionID else { return (false, nil) }
+        let outgoingID = activeSessionID
+        previousSession = pendingPreviousSnapshot
+        pendingPreviousSnapshot = nil
+        stagingSessionID = nil
+        activeSessionID = sessionID
+
+        if animateOutgoingFade {
+            fadingOutSessionID = outgoingID
+            return (true, outgoingID)
+        } else {
+            mountedEntries.removeAll { $0.id == outgoingID }
+            fadingOutSessionID = nil
+            return (true, nil)
+        }
+    }
+
+    @discardableResult
+    mutating func promoteFailedSession(_ sessionID: UUID) -> Bool {
+        guard stagingSessionID == sessionID else { return false }
+        let outgoingID = activeSessionID
+        previousSession = pendingPreviousSnapshot
+        pendingPreviousSnapshot = nil
+        stagingSessionID = nil
+        activeSessionID = sessionID
+        mountedEntries.removeAll { $0.id == outgoingID }
+        fadingOutSessionID = nil
+        return true
+    }
+
+    mutating func finishFadeOut(of sessionID: UUID) {
+        guard fadingOutSessionID == sessionID else { return }
+        mountedEntries.removeAll { $0.id == sessionID }
+        fadingOutSessionID = nil
+    }
+
+    @discardableResult
+    mutating func cancelStaging() -> Bool {
+        guard let stagedID = stagingSessionID else { return false }
+        mountedEntries.removeAll { $0.id == stagedID }
+        stagingSessionID = nil
+        pendingPreviousSnapshot = nil
+        return true
+    }
+
+    func zIndex(for sessionID: UUID) -> Double {
+        if sessionID == fadingOutSessionID { return 2 }
+        if sessionID == activeSessionID { return 1 }
+        return 0
+    }
+
+    func isInteractive(_ sessionID: UUID) -> Bool {
+        sessionID == activeSessionID && stagingSessionID == nil
     }
 }
 
@@ -2027,13 +2170,56 @@ public final class AppEnvironment {
         }
     }
 
-    /// Refreshes series unread counts and library/continue-reading snapshots when the reader closes.
-    public func finishReaderSession(seriesID: String?) {
-        activeReaderSession = nil
+    /// Refreshes series unread counts and library/continue-reading snapshots without clearing `activeReaderSession`.
+    public func recordSeriesProgressChange(seriesID: String?) {
         if let seriesID {
             recalculateUnreadCount(forSeriesID: seriesID)
         }
         reloadFromStore()
+    }
+
+    /// Marks the active volume completed during an in-place next-volume handoff, syncs immediately,
+    /// and updates unread counts without dismissing the active reader cover.
+    public func completeVolumeForHandoff(
+        volume: Volume,
+        editionKey: String,
+        mediaKind: MediaKind,
+        totalPages: Int,
+        finalChapterIndex: Int?
+    ) {
+        let resolvedTotalPages = max(1, totalPages)
+        let finalPageIndex = max(0, totalPages - 1)
+        let bookLocator: BookLocator? = mediaKind == .epub
+            ? BookLocator(
+                chapterIndex: max(0, finalChapterIndex ?? 0),
+                chapterProgress: 1.0,
+                bookProgress: 1.0
+            )
+            : nil
+
+        let progress = ReadingProgress(
+            volumeID: volume.id,
+            editionKey: editionKey,
+            pageIndex: finalPageIndex,
+            totalPages: resolvedTotalPages,
+            isCompleted: true,
+            updatedAt: Date(),
+            bookLocator: bookLocator
+        )
+        saveProgress(
+            progress,
+            sourceID: volume.sourceID,
+            seriesID: volume.seriesID,
+            refreshUI: false,
+            debounceSync: false
+        )
+        recordSeriesProgressChange(seriesID: volume.seriesID)
+    }
+
+    /// Refreshes series unread counts and library/continue-reading snapshots when the reader closes.
+    public func finishReaderSession(seriesID: String?) {
+        activeReaderSession = nil
+        recordSeriesProgressChange(seriesID: seriesID)
     }
 
     /// Waits for all currently scheduled remote progress sync tasks to finish (useful in tests).
@@ -2288,13 +2474,79 @@ public final class AppEnvironment {
         openReader(volume: volume, editionKey: editionKey)
     }
 
-    public func openReader(volume: Volume, editionKey: String? = nil, page: Int? = nil) {
+    /// Resolves the next same-media-kind volume in the series along with any carried-over edition key.
+    public func nextVolumeResolution(
+        after volume: Volume,
+        activeEditionKey: String?,
+        activeMediaKind: MediaKind
+    ) -> NextVolumeResolution? {
+        let orderedVolumes = (try? catalogStore.fetchVolumes(seriesID: volume.seriesID, includeEPUB: true)) ?? []
+        return NextVolumeResolver.resolve(
+            after: volume,
+            in: orderedVolumes,
+            activeMediaKind: activeMediaKind,
+            activeEditionKey: activeEditionKey,
+            effectiveEditions: { effectiveEditions(for: $0) }
+        )
+    }
+
+    /// Resolves the previous same-media-kind volume in the series along with any carried-over edition key.
+    public func previousVolumeResolution(
+        before volume: Volume,
+        activeEditionKey: String?,
+        activeMediaKind: MediaKind
+    ) -> NextVolumeResolution? {
+        let orderedVolumes = (try? catalogStore.fetchVolumes(seriesID: volume.seriesID, includeEPUB: true)) ?? []
+        return NextVolumeResolver.resolvePrevious(
+            before: volume,
+            in: orderedVolumes,
+            activeMediaKind: activeMediaKind,
+            activeEditionKey: activeEditionKey,
+            effectiveEditions: { effectiveEditions(for: $0) }
+        )
+    }
+
+    /// Preflights a comic handoff session, returning a user-facing error if no readable page provider exists.
+    public func handoffComicPreflightError(
+        for volume: Volume,
+        edition: Edition?,
+        directProvider: (any PageProvider)? = nil
+    ) -> String? {
+        guard let edition else {
+            return "This work has no readable comic editions."
+        }
+        guard let provider = makePageProvider(
+            for: volume,
+            edition: edition,
+            directProvider: directProvider
+        ),
+        provider.pageCount > 0
+        else {
+            let label = edition.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return label.isEmpty ? "This volume is not available offline." : "“\(label)” is not available offline."
+        }
+        return nil
+    }
+
+    /// Builds a `ReaderSession` for `volume` without mutating `activeReaderSession`.
+    public func makeReaderSession(
+        volume: Volume,
+        editionKey: String? = nil,
+        page: Int? = nil,
+        bookLocator: BookLocator? = nil,
+        preferredMediaKind: MediaKind? = nil,
+        landAtEnd: Bool = false
+    ) -> ReaderSession {
         let allEditions = effectiveEditions(for: volume)
         let resolvedTargetKind: MediaKind
         if let editionKey,
            let explicit = allEditions.first(where: { $0.key == editionKey })
         {
             resolvedTargetKind = explicit.mediaKind
+        } else if let preferredMediaKind,
+                  allEditions.contains(where: { $0.mediaKind == preferredMediaKind })
+        {
+            resolvedTargetKind = preferredMediaKind
         } else if volume.mediaKind == .epub {
             resolvedTargetKind = .epub
         } else if let progressEditionKey = volume.progress?.editionKey,
@@ -2334,21 +2586,50 @@ public final class AppEnvironment {
             savedProgress = nil
         }
 
-        let initialPage: Int
-        if let page {
-            initialPage = max(0, page)
-        } else if let savedProgress {
-            initialPage = savedProgress.isCompleted ? 0 : max(0, savedProgress.pageIndex)
-        } else {
-            initialPage = 0
-        }
+        let editionTotal = hydratedEditions.first(where: { $0.key == resolvedEditionKey })?.pageCount ?? 0
+        let knownTotal = editionTotal > 0 ? editionTotal : (savedProgress?.totalPages ?? 0)
 
         let activeMediaKind = hydratedEditions.first(where: { $0.key == resolvedEditionKey })?.mediaKind
             ?? resolvedTargetKind
+        let resolvedExplicitPage: Int?
+        let initialPage: Int
+        if let page {
+            initialPage = max(0, page)
+            resolvedExplicitPage = page
+        } else if landAtEnd, activeMediaKind == .comic {
+            if knownTotal > 0 {
+                let finalPage = knownTotal - 1
+                initialPage = finalPage
+                resolvedExplicitPage = finalPage
+            } else {
+                initialPage = 0
+                resolvedExplicitPage = nil
+            }
+        } else if let bookLocator {
+            resolvedExplicitPage = nil
+            if knownTotal > 1 {
+                let rawProgress = bookLocator.bookProgress
+                let clampedProgress = rawProgress.isFinite ? min(max(rawProgress, 0.0), 1.0) : 0.0
+                let scaled = (clampedProgress * Double(knownTotal - 1)).rounded()
+                let safeScaled = scaled.isFinite ? Int(scaled) : 0
+                initialPage = min(max(0, safeScaled), knownTotal - 1)
+            } else {
+                initialPage = 0
+            }
+        } else if let savedProgress {
+            resolvedExplicitPage = nil
+            initialPage = savedProgress.isCompleted ? 0 : max(0, savedProgress.pageIndex)
+        } else {
+            resolvedExplicitPage = nil
+            initialPage = 0
+        }
+
         let initialBookLocator: BookLocator?
-        if activeMediaKind == .epub {
-            let editionTotal = hydratedEditions.first(where: { $0.key == resolvedEditionKey })?.pageCount ?? 0
-            let knownTotal = editionTotal > 0 ? editionTotal : (savedProgress?.totalPages ?? 0)
+        if let bookLocator {
+            initialBookLocator = bookLocator
+        } else if landAtEnd, activeMediaKind == .epub {
+            initialBookLocator = nil
+        } else if activeMediaKind == .epub {
             if let page {
                 let clampedPage = max(0, page)
                 initialBookLocator = clampedPage > 0
@@ -2364,16 +2645,28 @@ public final class AppEnvironment {
             initialBookLocator = nil
         }
 
-        activeReaderSession = ReaderSession(
+        return ReaderSession(
             volume: volume,
             editions: hydratedEditions,
             initialEditionKey: resolvedEditionKey,
             initialPage: initialPage,
             explicitEditionKey: editionKey,
-            explicitPage: page,
+            explicitPage: resolvedExplicitPage,
             source: source(id: volume.sourceID),
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id),
-            initialBookLocator: initialBookLocator
+            initialBookLocator: initialBookLocator,
+            explicitBookLocator: bookLocator,
+            preferredMediaKind: preferredMediaKind,
+            landAtEnd: landAtEnd
+        )
+    }
+
+    public func openReader(volume: Volume, editionKey: String? = nil, page: Int? = nil) {
+        activeReaderSession = makeReaderSession(
+            volume: volume,
+            editionKey: editionKey,
+            page: page,
+            bookLocator: nil
         )
     }
 
@@ -2943,7 +3236,8 @@ public final class AppEnvironment {
         for volume: Volume,
         currentEditions: [Edition],
         explicitEditionKey: String? = nil,
-        explicitPage: Int? = nil
+        explicitPage: Int? = nil,
+        preferredMediaKind: MediaKind? = nil
     ) async throws -> TaiyakuReaderPreparation {
         guard let source = source(id: volume.sourceID),
               source.kind == .taiyaku,
@@ -3078,6 +3372,10 @@ public final class AppEnvironment {
             isBookTarget = true
         } else if let explicitEditionKey, comicEditions.contains(where: { $0.key == explicitEditionKey }) {
             isBookTarget = false
+        } else if let preferredMediaKind,
+                  (preferredMediaKind == .epub ? !bookEditions.isEmpty : !comicEditions.isEmpty)
+        {
+            isBookTarget = (preferredMediaKind == .epub)
         } else if volume.mediaKind == .epub && !bookEditions.isEmpty {
             isBookTarget = true
         } else if comicEditions.isEmpty && !bookEditions.isEmpty {
@@ -3158,7 +3456,7 @@ public final class AppEnvironment {
         }
 
         let resolvedEdition = targetEditions.first(where: { $0.key == resolvedEditionKey })
-        let resolvedIsBook = (resolvedEdition?.mediaKind ?? volume.mediaKind) == .epub
+        let resolvedIsBook = (resolvedEdition?.mediaKind ?? (isBookTarget ? .epub : volume.mediaKind)) == .epub
         let resolvedBookLocator: BookLocator?
         if resolvedIsBook {
             let savedForEdition = resolvedEditionKey.flatMap { key in
@@ -3415,7 +3713,7 @@ public struct RootNavigationView: View {
                 environment.didDismissReaderSession()
             }
         ) { session in
-            ReaderPresentationView(session: session)
+            ReaderSessionHostView(initialSession: session)
                 .environment(environment)
         }
         .onChange(of: environment.activeReaderSession != nil, initial: true) { _, isPresented in
@@ -3706,18 +4004,281 @@ public struct RootNavigationView: View {
     }
 }
 
+/// Owns the full-screen reader presentation lifecycle across in-place next-volume swaps
+/// so `RootNavigationView`'s `.fullScreenCover` stays mounted and incoming volumes stage
+/// offscreen behind the active reader until their first page is painted.
+@MainActor
+private struct ReaderSessionHostView: View {
+    @Environment(AppEnvironment.self) private var environment
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var handoffState: ReaderSessionHandoffState
+    @State private var pendingCommitAction: (@MainActor () -> Void)?
+    @State private var slowHandoffLabel: String?
+    @State private var slowHandoffTask: Task<Void, Never>?
+    @State private var fadeCleanupTask: Task<Void, Never>?
+    @State private var handoffResetToken: Int = 0
+    @State private var hudVisibleBySessionID: [UUID: Bool] = [:]
+    @State private var didFinishSession = false
+
+    init(initialSession: ReaderSession) {
+        _handoffState = State(initialValue: ReaderSessionHandoffState(initialSession: initialSession))
+    }
+
+    private var activeIsBookSession: Bool {
+        let session = handoffState.activeSession
+        let edition = session.editions.first(where: { $0.key == session.initialEditionKey })
+            ?? session.editions.first(where: \.isDefault)
+            ?? session.editions.first
+        return (edition?.mediaKind ?? session.preferredMediaKind ?? session.volume.mediaKind) == .epub
+    }
+
+    private var hostBackgroundColor: Color {
+        if activeIsBookSession {
+            let rgb = environment.preferences.bookPreferences.theme.backgroundRGB
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+        return .black
+    }
+
+    private var hostColorScheme: ColorScheme {
+        if activeIsBookSession {
+            return environment.preferences.bookPreferences.theme.isDark ? .dark : .light
+        }
+        return .dark
+    }
+
+    private var hostHidesStatusBar: Bool {
+        if activeIsBookSession {
+            return false
+        }
+        return !(hudVisibleBySessionID[handoffState.activeSessionID] ?? false)
+    }
+
+    private func shouldAnimateVolumeSwap(for session: ReaderSession) -> Bool {
+        let edition = session.editions.first(where: { $0.key == session.initialEditionKey })
+            ?? session.editions.first(where: \.isDefault)
+            ?? session.editions.first
+        let isBook = (edition?.mediaKind ?? session.preferredMediaKind ?? session.volume.mediaKind) == .epub
+        if isBook {
+            return environment.preferences.bookPreferences.pageTransition != .instant
+        }
+        return !environment.preferences.instantPageTurns
+    }
+
+    var body: some View {
+        ZStack {
+            hostBackgroundColor.ignoresSafeArea()
+
+            ForEach(handoffState.mountedEntries) { entry in
+                let isActive = entry.id == handoffState.activeSessionID
+                let isInteractive = handoffState.isInteractive(entry.id)
+                let isFadingOut = entry.id == handoffState.fadingOutSessionID
+
+                ReaderPresentationView(
+                    session: entry.session,
+                    previousVolumeShortLabel: entry.previousVolumeShortLabel,
+                    isActiveSession: isInteractive,
+                    handoffResetToken: handoffResetToken,
+                    onAdvanceToNextVolume: { previousSnapshot, nextSession, onCommit in
+                        startStagedHandoff(
+                            previousSnapshot: previousSnapshot,
+                            previousVolumeShortLabel: NextVolumeResolver.shortLabel(for: previousSnapshot.volume),
+                            nextSession: nextSession,
+                            onCommit: onCommit
+                        )
+                    },
+                    onReturnToPreviousVolume: {
+                        guard let previousSession = handoffState.previousSession else { return }
+                        startStagedHandoff(
+                            previousSnapshot: nil,
+                            previousVolumeShortLabel: nil,
+                            nextSession: previousSession,
+                            onCommit: nil
+                        )
+                    },
+                    onFirstContentReady: {
+                        handleStagedSessionReady(entry.id, session: entry.session)
+                    },
+                    onLoadError: {
+                        handleStagedSessionFailed(entry.id)
+                    },
+                    onHUDVisibilityChange: { visible in
+                        hudVisibleBySessionID[entry.id] = visible
+                    },
+                    onCloseReader: {
+                        finishSessionOnce()
+                        dismiss()
+                    }
+                )
+                .zIndex(handoffState.zIndex(for: entry.id))
+                .opacity(isFadingOut ? 0 : 1)
+                .allowsHitTesting(handoffState.isInteractive(entry.id))
+                .accessibilityHidden(!isActive)
+            }
+
+            if let slowHandoffLabel {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text(slowHandoffLabel)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Button("Cancel") {
+                            cancelStagedHandoff()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                    }
+                    .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay(), interactive: true)
+                    .padding(.bottom, 32)
+                }
+                .zIndex(3)
+                .transition(.opacity)
+            }
+        }
+        .statusBarHidden(hostHidesStatusBar)
+        .preferredColorScheme(hostColorScheme)
+        .onDisappear {
+            slowHandoffTask?.cancel()
+            slowHandoffTask = nil
+            fadeCleanupTask?.cancel()
+            fadeCleanupTask = nil
+            finishSessionOnce()
+        }
+    }
+
+    private func startStagedHandoff(
+        previousSnapshot: ReaderSession?,
+        previousVolumeShortLabel: String?,
+        nextSession: ReaderSession,
+        onCommit: (@MainActor () -> Void)?
+    ) {
+        fadeCleanupTask?.cancel()
+        fadeCleanupTask = nil
+        guard handoffState.beginHandoff(
+            previousSnapshot: previousSnapshot,
+            previousVolumeShortLabel: previousVolumeShortLabel,
+            nextSession: nextSession
+        ) else {
+            return
+        }
+        let mountedIDs = Set(handoffState.mountedEntries.map(\.session.id))
+        hudVisibleBySessionID = hudVisibleBySessionID.filter { mountedIDs.contains($0.key) }
+        pendingCommitAction = onCommit
+
+        slowHandoffTask?.cancel()
+        let stagedID = nextSession.id
+        let targetLabel = NextVolumeResolver.shortLabel(for: nextSession.volume)
+        slowHandoffTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, handoffState.stagingSessionID == stagedID else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                slowHandoffLabel = "Opening \(targetLabel)…"
+            }
+        }
+    }
+
+    private func handleStagedSessionReady(_ sessionID: UUID, session: ReaderSession) {
+        guard handoffState.stagingSessionID == sessionID else { return }
+        slowHandoffTask?.cancel()
+        slowHandoffTask = nil
+        slowHandoffLabel = nil
+
+        let commit = pendingCommitAction
+        pendingCommitAction = nil
+        commit?()
+
+        let shouldAnimate = shouldAnimateVolumeSwap(for: session)
+        let outcome: (promoted: Bool, fadingOutID: UUID?)
+        if shouldAnimate {
+            outcome = withAnimation(.easeOut(duration: 0.14)) {
+                handoffState.promoteReadySession(sessionID, animateOutgoingFade: true)
+            }
+        } else {
+            outcome = handoffState.promoteReadySession(sessionID, animateOutgoingFade: false)
+        }
+
+        if let fadingID = outcome.fadingOutID {
+            fadeCleanupTask?.cancel()
+            fadeCleanupTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled else { return }
+                handoffState.finishFadeOut(of: fadingID)
+                hudVisibleBySessionID.removeValue(forKey: fadingID)
+            }
+        } else {
+            let liveIDs = Set(handoffState.mountedEntries.map(\.id))
+            hudVisibleBySessionID = hudVisibleBySessionID.filter { liveIDs.contains($0.key) }
+        }
+    }
+
+    private func handleStagedSessionFailed(_ sessionID: UUID) {
+        guard handoffState.stagingSessionID == sessionID else { return }
+        slowHandoffTask?.cancel()
+        slowHandoffTask = nil
+        slowHandoffLabel = nil
+
+        let commit = pendingCommitAction
+        pendingCommitAction = nil
+        commit?()
+
+        fadeCleanupTask?.cancel()
+        fadeCleanupTask = nil
+        handoffState.promoteFailedSession(sessionID)
+    }
+
+    private func cancelStagedHandoff() {
+        slowHandoffTask?.cancel()
+        slowHandoffTask = nil
+        withAnimation(.easeOut(duration: 0.12)) {
+            slowHandoffLabel = nil
+        }
+        pendingCommitAction = nil
+        if handoffState.cancelStaging() {
+            handoffResetToken &+= 1
+        }
+    }
+
+    private func finishSessionOnce() {
+        guard !didFinishSession else { return }
+        didFinishSession = true
+        environment.finishReaderSession(seriesID: handoffState.activeSession.volume.seriesID)
+    }
+}
+
 /// Hosts `MangaReaderView` or `BookReaderView`, asynchronously hydrating remote Taiyaku
 /// sidecars/progress, OPDS publication manifests, and cached EPUB archives while gating
 /// progress writes until reconciliation finishes.
 @MainActor
 private struct ReaderPresentationView: View {
     @Environment(AppEnvironment.self) private var environment
-    @Environment(\.dismiss) private var dismiss
 
     let session: ReaderSession
+    let previousVolumeShortLabel: String?
+    let isActiveSession: Bool
+    let handoffResetToken: Int
+    let onAdvanceToNextVolume: (
+        _ previousSnapshot: ReaderSession,
+        _ nextSession: ReaderSession,
+        _ onCommit: (@MainActor () -> Void)?
+    ) -> Void
+    let onReturnToPreviousVolume: () -> Void
+    let onFirstContentReady: () -> Void
+    let onLoadError: () -> Void
+    let onHUDVisibilityChange: (Bool) -> Void
+    let onCloseReader: () -> Void
 
     @State private var hydratedEditions: [Edition]
     @State private var resolvedEditionKey: String?
+    @State private var liveEditionKey: String?
     @State private var resolvedInitialPage: Int
     @State private var resolvedInitialLocator: BookLocator?
     @State private var workDetail: TaiyakuWorkDetail?
@@ -3733,39 +4294,56 @@ private struct ReaderPresentationView: View {
     @State private var isAwaitingHydration: Bool
     @State private var isProgressWriteAllowed: Bool
     @State private var hasUserNavigated = false
+    @State private var hasHandedOff = false
     @State private var pendingUserProgress: ReadingProgress?
+    @State private var latestReportedProgress: ReadingProgress?
     @State private var reconciledTarget: ReconciledReaderTarget?
     @State private var loadError: String?
     @State private var hydrationGeneration = 0
 
-    init(session: ReaderSession) {
+    init(
+        session: ReaderSession,
+        previousVolumeShortLabel: String? = nil,
+        isActiveSession: Bool = true,
+        handoffResetToken: Int = 0,
+        onAdvanceToNextVolume: @escaping (
+            _ previousSnapshot: ReaderSession,
+            _ nextSession: ReaderSession,
+            _ onCommit: (@MainActor () -> Void)?
+        ) -> Void,
+        onReturnToPreviousVolume: @escaping () -> Void,
+        onFirstContentReady: @escaping () -> Void = {},
+        onLoadError: @escaping () -> Void = {},
+        onHUDVisibilityChange: @escaping (Bool) -> Void = { _ in },
+        onCloseReader: @escaping () -> Void
+    ) {
         self.session = session
-        _hydratedEditions = State(initialValue: session.editions)
-        _resolvedEditionKey = State(initialValue: session.initialEditionKey)
-        _resolvedInitialPage = State(initialValue: session.initialPage)
-        _resolvedInitialLocator = State(initialValue: session.initialBookLocator)
-        _workDetail = State(initialValue: session.workDetail)
+        self.previousVolumeShortLabel = previousVolumeShortLabel
+        self.isActiveSession = isActiveSession
+        self.handoffResetToken = handoffResetToken
+        self.onAdvanceToNextVolume = onAdvanceToNextVolume
+        self.onReturnToPreviousVolume = onReturnToPreviousVolume
+        self.onFirstContentReady = onFirstContentReady
+        self.onLoadError = onLoadError
+        self.onHUDVisibilityChange = onHUDVisibilityChange
+        self.onCloseReader = onCloseReader
 
         let activeEdition = session.editions.first(where: { $0.key == session.initialEditionKey })
             ?? session.editions.first(where: \.isDefault)
             ?? session.editions.first
 
-        let isEPUBSession = (activeEdition?.mediaKind ?? session.volume.mediaKind) == .epub
-        let hasLocalArchive = activeEdition?.downloadState.isCompleted == true
-            || (activeEdition?.remoteURL?.isFileURL == true
-                && activeEdition?.remoteURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+        _hydratedEditions = State(initialValue: session.editions)
+        _resolvedEditionKey = State(initialValue: session.initialEditionKey)
+        _liveEditionKey = State(initialValue: session.initialEditionKey ?? activeEdition?.key)
+        _resolvedInitialPage = State(initialValue: session.initialPage)
+        _resolvedInitialLocator = State(initialValue: session.initialBookLocator)
+        _workDetail = State(initialValue: session.workDetail)
 
-        let needsTaiyakuHydration = session.source?.kind == .taiyaku
-            && session.directPageProvider == nil
-            && session.workDetail == nil
-        let needsOPDSManifestHydration = session.source?.kind == .opds
-            && session.directPageProvider == nil
-            && !hasLocalArchive
-            && activeEdition?.streamMetadata?.needsManifestFetch == true
-
-        let shouldAwaitInitialHydration = isEPUBSession
-            || (!hasLocalArchive && needsTaiyakuHydration)
-            || needsOPDSManifestHydration
+        let shouldAwaitInitialHydration = ReaderHydrationPolicy.shouldAwaitInitialHydration(
+            session: session,
+            activeEdition: activeEdition,
+            isHandoffSession: previousVolumeShortLabel != nil
+        )
 
         _isAwaitingHydration = State(initialValue: shouldAwaitInitialHydration)
         _isProgressWriteAllowed = State(initialValue: session.source?.kind != .taiyaku)
@@ -3778,11 +4356,61 @@ private struct ReaderPresentationView: View {
     }
 
     private var isBookSession: Bool {
-        (activeEdition?.mediaKind ?? session.volume.mediaKind) == .epub
+        (activeEdition?.mediaKind ?? session.preferredMediaKind ?? session.volume.mediaKind) == .epub
+    }
+
+    private var isHandoffSession: Bool {
+        previousVolumeShortLabel != nil
+    }
+
+    private var currentActiveEditionKey: String? {
+        if isBookSession {
+            return loadedEPUBEditionKey ?? liveEditionKey ?? resolvedEditionKey ?? activeEdition?.key
+        }
+        return liveEditionKey ?? resolvedEditionKey ?? activeEdition?.key
+    }
+
+    private var currentActiveMediaKind: MediaKind {
+        if let currentActiveEditionKey,
+           let matched = hydratedEditions.first(where: { $0.key == currentActiveEditionKey })
+        {
+            return matched.mediaKind
+        }
+        return isBookSession ? .epub : .comic
+    }
+
+    private var currentNextVolumeResolution: NextVolumeResolution? {
+        _ = environment.dataVersion
+        return environment.nextVolumeResolution(
+            after: session.volume,
+            activeEditionKey: currentActiveEditionKey,
+            activeMediaKind: currentActiveMediaKind
+        )
+    }
+
+    private var currentPreviousVolumeResolution: NextVolumeResolution? {
+        _ = environment.dataVersion
+        return environment.previousVolumeResolution(
+            before: session.volume,
+            activeEditionKey: currentActiveEditionKey,
+            activeMediaKind: currentActiveMediaKind
+        )
+    }
+
+    private var readerBackgroundColor: Color {
+        if loadError == nil && isBookSession {
+            let rgb = environment.preferences.bookPreferences.theme.backgroundRGB
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+        return .black
+    }
+
+    private var loadingUsesDarkForeground: Bool {
+        loadError == nil && isBookSession && !environment.preferences.bookPreferences.theme.isDark
     }
 
     private var preferredReaderColorScheme: ColorScheme {
-        if loadError == nil && isBookSession && loadedEPUBArchive != nil {
+        if loadError == nil && isBookSession {
             return environment.preferences.bookPreferences.theme.isDark ? .dark : .light
         }
         return .dark
@@ -3790,178 +4418,411 @@ private struct ReaderPresentationView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-
-            if let loadError {
-                VStack(spacing: 16) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.largeTitle)
-                        .foregroundStyle(.white.opacity(0.75))
-                    Text("Unable to Open Volume")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                    Text(loadError)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
-                    HStack(spacing: 12) {
-                        Button("Try Again") {
-                            self.loadError = nil
-                            self.isAwaitingHydration = true
-                            self.hydrationGeneration &+= 1
-                        }
-                        .taiyakuGlassButtonStyle(prominent: true)
-                        Button("Close") {
-                            environment.finishReaderSession(seriesID: session.volume.seriesID)
-                            dismiss()
-                        }
-                        .taiyakuGlassButtonStyle(prominent: false)
-                        .tint(.white)
-                    }
-                    .padding(.top, 4)
-                }
-            } else if isAwaitingHydration || (isBookSession && loadedEPUBArchive == nil) {
-                VStack(spacing: 14) {
-                    ProgressView()
-                        .tint(.white)
-                    Text("Loading \(session.volume.title)…")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                    Button("Cancel") {
-                        environment.finishReaderSession(seriesID: session.volume.seriesID)
-                        dismiss()
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .padding(.top, 4)
-                }
-            } else if isBookSession, let archive = loadedEPUBArchive {
-                let bookEditionKey = loadedEPUBEditionKey
-                    ?? activeEdition?.key
-                    ?? resolvedEditionKey
-                    ?? "default"
-                BookReaderView(
-                    volume: session.volume,
-                    archive: archive,
-                    editions: hydratedEditions,
-                    activeEditionKey: bookEditionKey,
-                    initialLocator: resolvedInitialLocator,
-                    initialPreferences: environment.preferences.bookPreferences,
-                    onProgressChange: { progress in
-                        handleReaderProgress(progress)
-                    },
-                    onPreferencesChange: { updatedBookPrefs in
-                        environment.preferences.bookPreferences = updatedBookPrefs
-                    },
-                    onSelectEdition: { edition in
-                        editionSwitchTask?.cancel()
-                        let switchID = UUID()
-                        activeSwitchID = switchID
-                        editionSwitchTask = Task {
-                            await switchBookEdition(to: edition, switchID: switchID)
-                        }
-                    },
-                    onDismiss: {
-                        flushPendingUserProgressIfNeeded()
-                        environment.finishReaderSession(seriesID: session.volume.seriesID)
-                        dismiss()
-                    }
-                )
-                .overlay {
-                    if isSwitchingBookEdition {
-                        ZStack {
-                            Color.black.opacity(0.32)
-                                .ignoresSafeArea()
-                            VStack(spacing: 10) {
-                                ProgressView()
-                                    .tint(.white)
-                                Text("Switching edition…")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 14)
-                            .taiyakuGlassSurface(
-                                in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-                                role: .mediaOverlay()
-                            )
-                        }
-                    }
-                }
-                .alert(
-                    "Unable to Switch Edition",
-                    isPresented: Binding(
-                        get: { editionSwitchError != nil },
-                        set: { if !$0 { editionSwitchError = nil } }
-                    )
-                ) {
-                    Button("OK", role: .cancel) {
-                        editionSwitchError = nil
-                    }
-                } message: {
-                    Text(editionSwitchError ?? "")
-                }
-            } else {
-                MangaReaderView(
-                    volume: session.volume,
-                    editions: hydratedEditions,
-                    initialEditionKey: resolvedEditionKey,
-                    initialPage: resolvedInitialPage,
-                    initialPreferences: environment.preferences,
-                    initialInstantPageTurns: environment.preferences.instantPageTurns,
-                    initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
-                    workDetail: workDetail,
-                    reconciledTarget: reconciledTarget,
-                    providerFactory: { edition in
-                        environment.makePageProvider(
-                            for: session.volume,
-                            edition: edition,
-                            directProvider: session.directPageProvider
-                        )
-                    },
-                    onProgressChange: { progress in
-                        handleReaderProgress(progress)
-                    },
-                    onRegroupBreakpointsChange: { editionKey, breakpoints in
-                        environment.saveRegroupBreakpoints(
-                            breakpoints,
-                            volumeID: session.volume.id,
-                            editionKey: editionKey
-                        )
-                    },
-                    onPreferencesChange: { updated in
-                        environment.preferences = updated
-                    },
-                    onInstantPageTurnsChanged: { updated in
-                        environment.preferences.instantPageTurns = updated
-                    },
-                    onDismiss: {
-                        flushPendingUserProgressIfNeeded()
-                        environment.finishReaderSession(seriesID: session.volume.seriesID)
-                        dismiss()
-                    }
-                )
-            }
+            readerBackgroundColor.ignoresSafeArea()
+            readerContent
         }
         .preferredColorScheme(preferredReaderColorScheme)
+        .onChange(of: loadError != nil, initial: true) { _, hasError in
+            if hasError {
+                onLoadError()
+            }
+        }
+        .onChange(of: handoffResetToken) { _, _ in
+            hasHandedOff = false
+        }
         .onDisappear {
             editionSwitchTask?.cancel()
             editionSwitchTask = nil
             activeSwitchID = nil
             flushPendingUserProgressIfNeeded()
-            environment.finishReaderSession(seriesID: session.volume.seriesID)
         }
         .task(id: hydrationGeneration) {
             await hydrateIfNeeded()
         }
     }
 
+    @ViewBuilder
+    private var readerContent: some View {
+        if let loadError {
+            loadErrorView(message: loadError)
+        } else if isAwaitingHydration || (isBookSession && loadedEPUBArchive == nil) {
+            loadingView
+        } else if isBookSession, let archive = loadedEPUBArchive {
+            bookReaderContent(
+                archive: archive,
+                currentShortLabel: NextVolumeResolver.shortLabel(for: session.volume),
+                nextHint: currentNextVolumeResolution?.hint,
+                previousHint: currentPreviousVolumeResolution?.hint
+            )
+        } else {
+            mangaReaderContent(
+                currentShortLabel: NextVolumeResolver.shortLabel(for: session.volume),
+                nextHint: currentNextVolumeResolution?.hint,
+                previousHint: currentPreviousVolumeResolution?.hint
+            )
+        }
+    }
+
+    private func loadErrorView(message: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.largeTitle)
+                .foregroundStyle(.white.opacity(0.75))
+            Text("Unable to Open Volume")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    errorRecoveryButtons
+                }
+                VStack(spacing: 10) {
+                    errorRecoveryButtons
+                }
+            }
+            .padding(.top, 4)
+            .padding(.horizontal, 20)
+        }
+    }
+
+    private var loadingView: some View {
+        let primaryTint: Color = loadingUsesDarkForeground ? .primary : .white
+        let secondaryTint: Color = loadingUsesDarkForeground ? .secondary : .white.opacity(0.8)
+        let cancelTint: Color = loadingUsesDarkForeground ? .secondary : .white.opacity(0.75)
+
+        return VStack(spacing: 14) {
+            ProgressView()
+                .tint(primaryTint)
+            Text("Loading \(session.volume.title)…")
+                .font(.subheadline)
+                .foregroundStyle(secondaryTint)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            Button("Cancel") {
+                onCloseReader()
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(cancelTint)
+            .padding(.top, 4)
+        }
+    }
+
+    private func bookReaderContent(
+        archive: EPUBArchive,
+        currentShortLabel: String,
+        nextHint: NextVolumeHint?,
+        previousHint: NextVolumeHint?
+    ) -> some View {
+        let bookEditionKey = loadedEPUBEditionKey
+            ?? activeEdition?.key
+            ?? resolvedEditionKey
+            ?? "default"
+        return BookReaderView(
+            volume: session.volume,
+            archive: archive,
+            editions: hydratedEditions,
+            activeEditionKey: bookEditionKey,
+            initialLocator: resolvedInitialLocator,
+            isActiveSession: isActiveSession,
+            initialPreferences: environment.preferences.bookPreferences,
+            currentVolumeShortLabel: currentShortLabel,
+            nextVolumeHint: nextHint,
+            previousVolumeHint: previousHint,
+            onProgressChange: { progress in
+                handleReaderProgress(progress)
+            },
+            onPreferencesChange: { updatedBookPrefs in
+                environment.preferences.bookPreferences = updatedBookPrefs
+            },
+            onSelectEdition: { edition in
+                editionSwitchTask?.cancel()
+                let switchID = UUID()
+                activeSwitchID = switchID
+                editionSwitchTask = Task {
+                    await switchBookEdition(to: edition, switchID: switchID)
+                }
+            },
+            onAdvanceToNextVolume: {
+                advanceToNextVolume()
+            },
+            onRetreatToPreviousVolume: {
+                retreatToPreviousVolume()
+            },
+            onFirstContentReady: {
+                onFirstContentReady()
+            },
+            onDismiss: {
+                flushPendingUserProgressIfNeeded()
+                onCloseReader()
+            }
+        )
+        .overlay {
+            if isSwitchingBookEdition {
+                ZStack {
+                    Color.black.opacity(0.32)
+                        .ignoresSafeArea()
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("Switching edition…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .taiyakuGlassSurface(
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                        role: .mediaOverlay()
+                    )
+                }
+            }
+        }
+        .alert(
+            "Unable to Switch Edition",
+            isPresented: Binding(
+                get: { editionSwitchError != nil },
+                set: { if !$0 { editionSwitchError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                editionSwitchError = nil
+            }
+        } message: {
+            Text(editionSwitchError ?? "")
+        }
+    }
+
+    private func mangaReaderContent(
+        currentShortLabel: String,
+        nextHint: NextVolumeHint?,
+        previousHint: NextVolumeHint?
+    ) -> some View {
+        let initialFailureHandler: (@MainActor (String) -> Void)?
+        if isHandoffSession {
+            initialFailureHandler = { message in
+                if loadError == nil {
+                    loadError = message
+                }
+            }
+        } else {
+            initialFailureHandler = nil
+        }
+
+        return MangaReaderView(
+            volume: session.volume,
+            editions: hydratedEditions,
+            initialEditionKey: resolvedEditionKey,
+            initialPage: resolvedInitialPage,
+            landAtEnd: session.landAtEnd,
+            isActiveSession: isActiveSession,
+            managesStatusBar: false,
+            initialPreferences: environment.preferences,
+            initialInstantPageTurns: environment.preferences.instantPageTurns,
+            initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
+            workDetail: workDetail,
+            reconciledTarget: reconciledTarget,
+            currentVolumeShortLabel: currentShortLabel,
+            nextVolumeHint: nextHint,
+            previousVolumeHint: previousHint,
+            providerFactory: { edition in
+                environment.makePageProvider(
+                    for: session.volume,
+                    edition: edition,
+                    directProvider: session.directPageProvider
+                )
+            },
+            onProgressChange: { progress in
+                handleReaderProgress(progress)
+            },
+            onRegroupBreakpointsChange: { editionKey, breakpoints in
+                environment.saveRegroupBreakpoints(
+                    breakpoints,
+                    volumeID: session.volume.id,
+                    editionKey: editionKey
+                )
+            },
+            onPreferencesChange: { updated in
+                environment.preferences = updated
+            },
+            onInstantPageTurnsChanged: { updated in
+                environment.preferences.instantPageTurns = updated
+            },
+            onAdvanceToNextVolume: {
+                advanceToNextVolume()
+            },
+            onRetreatToPreviousVolume: {
+                retreatToPreviousVolume()
+            },
+            onInitialPageLoadFailure: initialFailureHandler,
+            onFirstContentReady: {
+                onFirstContentReady()
+            },
+            onHUDVisibilityChange: { visible in
+                onHUDVisibilityChange(visible)
+            },
+            onDismiss: {
+                flushPendingUserProgressIfNeeded()
+                onCloseReader()
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var errorRecoveryButtons: some View {
+        Button("Try Again") {
+            self.loadError = nil
+            self.isAwaitingHydration = true
+            self.hydrationGeneration &+= 1
+        }
+        .taiyakuGlassButtonStyle(prominent: true)
+        if let previousVolumeShortLabel {
+            Button("Back to \(previousVolumeShortLabel)") {
+                onReturnToPreviousVolume()
+            }
+            .taiyakuGlassButtonStyle(prominent: false)
+            .tint(.white)
+        }
+        Button("Close") {
+            onCloseReader()
+        }
+        .taiyakuGlassButtonStyle(prominent: false)
+        .tint(.white)
+    }
+
+    private func advanceToNextVolume() {
+        guard !hasHandedOff else { return }
+        guard let resolution = currentNextVolumeResolution else { return }
+        hasHandedOff = true
+
+        let activeKey = currentActiveEditionKey ?? "default"
+        let mediaKind = currentActiveMediaKind
+        let editionPageCount = hydratedEditions.first(where: { $0.key == activeKey })?.pageCount
+            ?? activeEdition?.pageCount
+            ?? 0
+        let progressTotalPages = (latestReportedProgress?.editionKey == activeKey)
+            ? (latestReportedProgress?.totalPages ?? 0)
+            : 0
+        let storedTotalPages = session.volume.progress?.totalPages ?? 0
+        let epubSpineCount = isBookSession ? (loadedEPUBArchive?.spine.count ?? 0) : 0
+        let totalPages = max(editionPageCount, progressTotalPages, storedTotalPages, epubSpineCount, session.initialPage + 1, 1)
+        let finalChapterIndex = isBookSession
+            ? loadedEPUBArchive.map { max(0, $0.spine.count - 1) }
+            : nil
+
+        flushPendingUserProgressIfNeeded(evenIfHandedOff: true)
+
+        let pinnedFinalPage = max(0, totalPages - 1)
+        let pinnedFinalLocator: BookLocator? = isBookSession
+            ? BookLocator(
+                chapterIndex: max(0, finalChapterIndex ?? latestReportedProgress?.bookLocator?.chapterIndex ?? 0),
+                chapterProgress: 1.0,
+                bookProgress: 1.0
+            )
+            : nil
+
+        let basePrevious = environment.makeReaderSession(
+            volume: session.volume,
+            editionKey: activeKey,
+            page: pinnedFinalPage,
+            bookLocator: pinnedFinalLocator,
+            preferredMediaKind: session.preferredMediaKind ?? mediaKind,
+            landAtEnd: !isBookSession && pinnedFinalPage == 0
+        )
+        let previousSnapshot = ReaderSession(
+            volume: basePrevious.volume,
+            editions: hydratedEditions.isEmpty ? basePrevious.editions : hydratedEditions,
+            initialEditionKey: basePrevious.initialEditionKey,
+            initialPage: basePrevious.initialPage,
+            explicitEditionKey: basePrevious.explicitEditionKey,
+            explicitPage: basePrevious.explicitPage,
+            source: session.source ?? basePrevious.source,
+            workDetail: workDetail ?? basePrevious.workDetail,
+            directPageProvider: session.directPageProvider ?? basePrevious.directPageProvider,
+            initialRegroupBreakpointsByEdition: basePrevious.initialRegroupBreakpointsByEdition,
+            initialBookLocator: basePrevious.initialBookLocator,
+            explicitBookLocator: basePrevious.explicitBookLocator,
+            preferredMediaKind: basePrevious.preferredMediaKind
+        )
+
+        let nextSession = environment.makeReaderSession(
+            volume: resolution.nextVolume,
+            editionKey: resolution.carriedEditionKey,
+            page: nil,
+            preferredMediaKind: mediaKind
+        )
+
+        let completedVolume = session.volume
+        onAdvanceToNextVolume(previousSnapshot, nextSession) { [environment] in
+            environment.completeVolumeForHandoff(
+                volume: completedVolume,
+                editionKey: activeKey,
+                mediaKind: mediaKind,
+                totalPages: totalPages,
+                finalChapterIndex: finalChapterIndex
+            )
+        }
+    }
+
+    private func retreatToPreviousVolume() {
+        guard !hasHandedOff else { return }
+        guard let resolution = currentPreviousVolumeResolution else { return }
+        hasHandedOff = true
+
+        let activeKey = currentActiveEditionKey ?? "default"
+        let mediaKind = currentActiveMediaKind
+
+        flushPendingUserProgressIfNeeded(evenIfHandedOff: true)
+
+        let pinnedStartLocator: BookLocator? = isBookSession
+            ? BookLocator(chapterIndex: 0, chapterProgress: 0.0, bookProgress: 0.0)
+            : nil
+
+        let baseCurrent = environment.makeReaderSession(
+            volume: session.volume,
+            editionKey: activeKey,
+            page: 0,
+            bookLocator: pinnedStartLocator,
+            preferredMediaKind: session.preferredMediaKind ?? mediaKind
+        )
+        let currentSnapshot = ReaderSession(
+            volume: baseCurrent.volume,
+            editions: hydratedEditions.isEmpty ? baseCurrent.editions : hydratedEditions,
+            initialEditionKey: baseCurrent.initialEditionKey,
+            initialPage: baseCurrent.initialPage,
+            explicitEditionKey: baseCurrent.explicitEditionKey,
+            explicitPage: baseCurrent.explicitPage,
+            source: session.source ?? baseCurrent.source,
+            workDetail: workDetail ?? baseCurrent.workDetail,
+            directPageProvider: session.directPageProvider ?? baseCurrent.directPageProvider,
+            initialRegroupBreakpointsByEdition: baseCurrent.initialRegroupBreakpointsByEdition,
+            initialBookLocator: baseCurrent.initialBookLocator,
+            explicitBookLocator: baseCurrent.explicitBookLocator,
+            preferredMediaKind: baseCurrent.preferredMediaKind
+        )
+
+        let previousSession = environment.makeReaderSession(
+            volume: resolution.nextVolume,
+            editionKey: resolution.carriedEditionKey,
+            page: nil,
+            preferredMediaKind: mediaKind,
+            landAtEnd: true
+        )
+
+        onAdvanceToNextVolume(currentSnapshot, previousSession, nil)
+    }
+
     private func handleReaderProgress(_ progress: ReadingProgress) {
+        guard !hasHandedOff else { return }
         hasUserNavigated = true
+        if liveEditionKey != progress.editionKey {
+            liveEditionKey = progress.editionKey
+        }
+        latestReportedProgress = progress
         if isProgressWriteAllowed {
             environment.saveProgress(
                 progress,
@@ -3975,7 +4836,8 @@ private struct ReaderPresentationView: View {
         }
     }
 
-    private func flushPendingUserProgressIfNeeded() {
+    private func flushPendingUserProgressIfNeeded(evenIfHandedOff: Bool = false) {
+        guard evenIfHandedOff || !hasHandedOff else { return }
         guard hasUserNavigated, let pending = pendingUserProgress else { return }
         pendingUserProgress = nil
         environment.saveProgress(
@@ -3985,6 +4847,17 @@ private struct ReaderPresentationView: View {
             refreshUI: false,
             debounceSync: false
         )
+    }
+
+    private func runHandoffComicPreflightIfNeeded() {
+        guard isHandoffSession, !isBookSession, loadError == nil else { return }
+        if let errorMessage = environment.handoffComicPreflightError(
+            for: session.volume,
+            edition: activeEdition,
+            directProvider: session.directPageProvider
+        ) {
+            loadError = errorMessage
+        }
     }
 
     private func hydrateIfNeeded() async {
@@ -4003,6 +4876,7 @@ private struct ReaderPresentationView: View {
             if isBookSession {
                 await loadInitialBookArchive()
             } else {
+                runHandoffComicPreflightIfNeeded()
                 isAwaitingHydration = false
             }
         }
@@ -4016,9 +4890,21 @@ private struct ReaderPresentationView: View {
             if isBookSession {
                 await loadInitialBookArchive()
             } else {
+                runHandoffComicPreflightIfNeeded()
                 isAwaitingHydration = false
             }
             return
+        }
+
+        if !isBookSession,
+           let currentActive = activeEdition,
+           environment.isEditionAvailableOffline(volume: session.volume, edition: currentActive)
+        {
+            runHandoffComicPreflightIfNeeded()
+            isAwaitingHydration = false
+            if loadError != nil {
+                return
+            }
         }
 
         do {
@@ -4026,7 +4912,8 @@ private struct ReaderPresentationView: View {
                 for: session.volume,
                 currentEditions: hydratedEditions,
                 explicitEditionKey: session.explicitEditionKey,
-                explicitPage: session.explicitPage
+                explicitPage: session.explicitPage,
+                preferredMediaKind: session.preferredMediaKind
             )
             guard !Task.isCancelled else { return }
 
@@ -4049,19 +4936,35 @@ private struct ReaderPresentationView: View {
             if !hasUserNavigated {
                 if targetIsBook {
                     resolvedEditionKey = prep.resolvedEditionKey
-                    resolvedInitialPage = prep.resolvedPageIndex
-                    resolvedInitialLocator = prep.resolvedBookLocator
+                    liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
+                    resolvedInitialPage = session.explicitPage ?? prep.resolvedPageIndex
+                    resolvedInitialLocator = session.landAtEnd
+                        ? nil
+                        : (session.explicitBookLocator ?? prep.resolvedBookLocator)
                 } else {
-                    let needsJump = !isAwaitingHydration
-                        && (prep.didAdoptRemoteProgress
-                            || prep.resolvedEditionKey != resolvedEditionKey
-                            || prep.resolvedPageIndex != resolvedInitialPage)
+                    let hydratedPageCount = prep.comicEditions
+                        .first(where: { $0.key == prep.resolvedEditionKey })?.pageCount ?? 0
+                    let editionChanged = prep.resolvedEditionKey != resolvedEditionKey
+                    let resolvedTargetPage: Int
+                    let needsJump: Bool
+                    if session.landAtEnd {
+                        resolvedTargetPage = hydratedPageCount > 0 ? hydratedPageCount - 1 : resolvedInitialPage
+                        needsJump = !isAwaitingHydration && editionChanged
+                    } else {
+                        resolvedTargetPage = session.explicitPage ?? prep.resolvedPageIndex
+                        needsJump = !isAwaitingHydration
+                            && (prep.didAdoptRemoteProgress
+                                || editionChanged
+                                || resolvedTargetPage != resolvedInitialPage)
+                    }
                     resolvedEditionKey = prep.resolvedEditionKey
-                    resolvedInitialPage = prep.resolvedPageIndex
+                    liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
+                    resolvedInitialPage = resolvedTargetPage
                     if needsJump, let targetEdition = prep.resolvedEditionKey {
                         reconciledTarget = ReconciledReaderTarget(
                             editionKey: targetEdition,
-                            pageIndex: prep.resolvedPageIndex
+                            pageIndex: resolvedTargetPage,
+                            landAtEnd: session.landAtEnd
                         )
                     }
                 }
@@ -4071,6 +4974,7 @@ private struct ReaderPresentationView: View {
             if targetIsBook {
                 await loadInitialBookArchive()
             } else {
+                runHandoffComicPreflightIfNeeded()
                 isAwaitingHydration = false
                 flushPendingUserProgressIfNeeded()
             }
@@ -4087,6 +4991,7 @@ private struct ReaderPresentationView: View {
                 if isBookSession {
                     await loadInitialBookArchive()
                 } else {
+                    runHandoffComicPreflightIfNeeded()
                     isAwaitingHydration = false
                     flushPendingUserProgressIfNeeded()
                 }
@@ -4116,9 +5021,19 @@ private struct ReaderPresentationView: View {
             }.value
             guard !Task.isCancelled else { return }
 
-            let rawLocator = resolvedInitialLocator ?? session.initialBookLocator
-            resolvedInitialLocator = resolvedLocator(for: archive, from: rawLocator)
+            if session.landAtEnd {
+                let lastChapter = max(0, archive.spine.count - 1)
+                resolvedInitialLocator = BookLocator(
+                    chapterIndex: lastChapter,
+                    chapterProgress: 1.0,
+                    bookProgress: 1.0
+                )
+            } else {
+                let rawLocator = session.explicitBookLocator ?? resolvedInitialLocator ?? session.initialBookLocator
+                resolvedInitialLocator = resolvedLocator(for: archive, from: rawLocator)
+            }
             resolvedEditionKey = targetEdition.key
+            liveEditionKey = targetEdition.key
             loadedEPUBEditionKey = targetEdition.key
             loadedEPUBArchive = archive
             isAwaitingHydration = false
@@ -4152,6 +5067,8 @@ private struct ReaderPresentationView: View {
             guard !Task.isCancelled, activeSwitchID == switchID else { return }
 
             resolvedEditionKey = edition.key
+            liveEditionKey = edition.key
+            latestReportedProgress = nil
             loadedEPUBEditionKey = edition.key
             loadedEPUBArchive = archive
         } catch {
@@ -4180,6 +5097,7 @@ private struct ReaderPresentationView: View {
               !environment.isEditionAvailableOffline(volume: session.volume, edition: activeEdition),
               activeEdition.streamMetadata?.needsManifestFetch == true
         else {
+            runHandoffComicPreflightIfNeeded()
             isAwaitingHydration = false
             return
         }
@@ -4193,6 +5111,10 @@ private struct ReaderPresentationView: View {
             hydratedEditions = hydratedEditions.map { existing in
                 existing.id == updatedEdition.id ? updatedEdition : existing
             }
+            if session.landAtEnd, updatedEdition.pageCount > 0 {
+                resolvedInitialPage = updatedEdition.pageCount - 1
+            }
+            runHandoffComicPreflightIfNeeded()
             isAwaitingHydration = false
         } catch {
             guard !Task.isCancelled else { return }
