@@ -74,6 +74,10 @@ continue strip above it, and `react-router` resolving the routes between the
 grid, a series page and the reader itself, besides the settings area, the
 proposals inbox and the account screen.
 
+If a cover cannot load, its tile shows a jacket with the title and, when
+available, the author. This also works when the cover fails before the web
+app starts.
+
 A search runs over the library the page shows, every library on `/`, and
 replaces the grid with its hits while the box holds a query; an old
 `/search?q=` link lands there with its query.
@@ -91,6 +95,10 @@ address and each format taiyaku writes, with its version and a line saying
 what it is, and links on to `/about/licence`, which gives taiyaku's licence,
 the fonts', hayro's and the two works it carries, and libarchive's, each above
 its full text, under a list of contents linking to each.
+
+If a Library switch stalls, press **Escape** to stay on the current Library.
+Select the destination again to retry without waiting for the abandoned
+switch to finish.
 
 A page's **View** button holds the browse preferences that act there — layout,
 edition selector, panel and density on a series page, the continue strip and

@@ -304,11 +304,14 @@ export const narrowedTo = (path: string, library?: number) =>
     ? path
     : `${path}${path.includes('?') ? '&' : '?'}library=${library}`
 
-export const home = (library?: number) =>
-  getJson<HomeLists>(narrowedTo('/api/library/home', library))
+export const home = (library?: number, isResponseCurrent?: () => boolean) =>
+  getJson<HomeLists>(
+    narrowedTo('/api/library/home', library),
+    isResponseCurrent,
+  )
 
-export const grid = (library?: number) =>
-  getJson<Grid>(narrowedTo('/api/library/series', library))
+export const grid = (library?: number, isResponseCurrent?: () => boolean) =>
+  getJson<Grid>(narrowedTo('/api/library/series', library), isResponseCurrent)
 
 /**
  * Series `id`, or only what `library` holds of it: a series opened from a

@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { runInNewContext } from 'node:vm'
+// @ts-expect-error jsdom does not ship declarations.
+import { JSDOM } from 'jsdom'
 import { expect, it, vi } from 'vitest'
 import type { DocumentStart } from '../src/documentStart'
 import { ABOUT } from './support/about'
@@ -49,6 +51,34 @@ const start: DocumentStart = {
     unfiled: [],
   },
   home: { continuing: [], added: [], read: [] },
+}
+
+async function expectStartupRecovery(html: string, earlyScript: string) {
+  const { window }: { window: Window & typeof globalThis } = new JSDOM(html, {
+    url: 'https://taiyaku.example/',
+    runScripts: 'outside-only',
+  })
+  try {
+    const { document } = window
+    const modules = document.querySelectorAll('script[type="module"][src]')
+    expect(modules).toHaveLength(1)
+    const early = document.querySelector('script[src="/theme.js"]')
+    expect(early?.compareDocumentPosition(modules[0])).toBe(
+      window.Node.DOCUMENT_POSITION_FOLLOWING,
+    )
+    const ready = once(document, 'DOMContentLoaded')
+    window.eval(earlyScript)
+    modules[0].dispatchEvent(new window.Event('error'))
+    await ready
+    const root = document.getElementById('root')
+    expect(root?.hidden).toBe(true)
+    const buttons = document.querySelectorAll('button')
+    expect(buttons).toHaveLength(1)
+    expect(buttons[0].textContent).toBe('Reload')
+    expect(buttons[0].closest('#root')).toBeNull()
+  } finally {
+    window.close()
+  }
 }
 
 it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
@@ -92,6 +122,7 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
   const template = await readFile(join(client, 'index.html'))
   const buildId = createHash('sha256').update(template).digest('hex')
   const theme = await readFile(join(client, 'theme.js'))
+  await expectStartupRecovery(template.toString('utf8'), theme.toString('utf8'))
   const themeSha256 = createHash('sha256').update(theme).digest('hex')
   const pair = JSON.parse(await readFile(join(renderer, 'pair.json'), 'utf8'))
   expect(pair).toMatchObject({

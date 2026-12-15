@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { coverSizeOf, useBrowsePrefs } from './browseModule'
 import { coverSizes, coverSources } from './library'
 
@@ -62,7 +62,32 @@ export function Cover({
    */
   eager?: boolean
 }) {
-  const [failed, setFailed] = useState<string>()
+  const [failed, setFailed] = useState<string | null>(null)
+  const attach = useCallback(
+    (image: HTMLImageElement | null) => {
+      // A server-rendered cover can finish before React attaches onError.
+      // A tiny responsive image can also round down to zero after density
+      // correction, so only a decode rejection confirms failure.
+      if (!image?.complete || image.naturalWidth !== 0) return
+      const candidate = image.currentSrc
+      let attached = true
+      void image.decode().catch(() => {
+        // A pending replacement may leave the old candidate in currentSrc.
+        if (
+          attached &&
+          image.currentSrc === candidate &&
+          image.complete &&
+          image.naturalWidth === 0
+        ) {
+          setFailed(src)
+        }
+      })
+      return () => {
+        attached = false
+      }
+    },
+    [src],
+  )
   const size = coverSizeOf(useBrowsePrefs())
   const byline = author?.trim()
   if (src === null || failed === src)
@@ -83,6 +108,9 @@ export function Cover({
   const sources = coverSources(src)
   return (
     <img
+      // A ref attaching for a new URL must not see the previous request.
+      key={src}
+      ref={attach}
       src={sources.src}
       srcSet={sources.srcSet}
       sizes={coverSizes(size)}

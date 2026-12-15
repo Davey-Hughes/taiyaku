@@ -88,6 +88,12 @@ type Client = keyof typeof clients
 const mocked = (client: Client) =>
   clients[client] as unknown as Mock<(...args: unknown[]) => Promise<unknown>>
 
+function clientArgs(f: { client: Client; args: readonly unknown[] }) {
+  return f.client === 'grid' || f.client === 'home'
+    ? [...f.args, expect.any(Function)]
+    : f.args
+}
+
 /** Each factory, the client function it calls, and that call's arguments. */
 const factories: readonly {
   name: string
@@ -188,7 +194,7 @@ describe('the Library view’s reads', () => {
       const answer = { from: f.name }
       mocked(f.client).mockResolvedValue(answer)
 
-      const got = f.read().fetch()
+      const got = f.read().fetch(() => true)
       await landed()
       expect(mocked(f.client)).not.toHaveBeenCalled()
 
@@ -198,7 +204,7 @@ describe('the Library view’s reads', () => {
       expect(mocked(f.client)).toHaveBeenCalledOnce()
       await expect(got).resolves.toBe(answer)
       expect(mocked(f.client)).toHaveBeenCalledOnce()
-      expect(mocked(f.client)).toHaveBeenCalledWith(...f.args)
+      expect(mocked(f.client)).toHaveBeenCalledWith(...clientArgs(f))
     },
   )
 
@@ -220,7 +226,7 @@ describe('the Library view’s reads', () => {
 
       await vi.advanceTimersByTimeAsync(1)
       expect(mocked(f.client)).toHaveBeenCalledOnce()
-      expect(mocked(f.client)).toHaveBeenCalledWith(...f.args)
+      expect(mocked(f.client)).toHaveBeenCalledWith(...clientArgs(f))
       await read
       expect(entryOf(f.read())?.answer).toBe(answer)
       expect(progressSavesOut()).toBe(1)
@@ -277,10 +283,12 @@ describe('the Library view’s reads', () => {
     /** The calls of `f`'s client function with `f`'s arguments. */
     const callsOf = (f: (typeof factories)[number]) =>
       mocked(f.client).mock.calls.filter(
-        (args) => JSON.stringify(args) === JSON.stringify(f.args),
+        (args) =>
+          JSON.stringify(args.slice(0, f.args.length)) ===
+          JSON.stringify(f.args),
       ).length
     for (const f of factories) {
-      expect(entryOf(f.read())?.answer, f.name).toEqual({ args: f.args })
+      expect(entryOf(f.read())?.answer, f.name).toEqual({ args: clientArgs(f) })
       expect(callsOf(f), f.name).toBe(1)
     }
 

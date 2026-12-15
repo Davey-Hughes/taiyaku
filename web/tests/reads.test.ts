@@ -3,6 +3,8 @@
  * answers by hand, so the order answers land in is the test's to choose.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Unauthenticated, whenSignedOut } from '../src/api'
+import { gridRead, homeRead } from '../src/pageReads'
 import {
   drawnAddresses,
   emptyReads,
@@ -20,6 +22,7 @@ import {
   readSet,
   subscribe,
 } from '../src/reads'
+import { deferred } from './support/async'
 import { address } from './support/reads'
 
 const subscriptions: (() => void)[] = []
@@ -77,16 +80,183 @@ function fetchesOf(r: Read<unknown>) {
 /** Lets every request already settled run its handlers. */
 const landed = () => new Promise((resolve) => setTimeout(resolve, 0))
 
-it('abandons prepared navigation reads when the account’s store is reset', async () => {
-  const a = address<string>('/api/old-session')
-  const prepared = prepareReads([a.read], () => true)
-  emptyReads()
-  a.requests[0].resolve('old session')
+describe.each([
+  {
+    name: 'grid',
+    makeRead: gridRead,
+    path: '/api/library/series?library=7',
+    fresh: { series: [], unfiled: [] },
+  },
+  {
+    name: 'home',
+    makeRead: homeRead,
+    path: '/api/library/home?library=7',
+    fresh: { continuing: [], read: [], added: [] },
+  },
+])('a delayed Library $name GET', ({ makeRead, path, fresh }) => {
+  function holdResponse() {
+    const response = deferred<Response>()
+    const fetchGet = vi.fn(() => response.promise)
+    vi.stubGlobal('fetch', fetchGet)
+    const signedOut = vi.fn()
+    whenSignedOut(signedOut)
+    const read: Read<unknown> = makeRead(7)
+    const arrival = prepareReads([read], () => true)
+    return { response, fetchGet, signedOut, read, arrival }
+  }
 
-  expect(await prepared).toBeUndefined()
-  expect(fetchesOf(a.read)).toBe(1)
-  expect(entryOf(a.read)).toBeUndefined()
-  expect(heldCounts().pinned).toBe(0)
+  afterEach(() => {
+    whenSignedOut(() => undefined)
+    vi.unstubAllGlobals()
+  })
+
+  it.each(['cancellation', 'store reset'])(
+    'cannot sign out after %s, even with a new read of the same address',
+    async (reason) => {
+      const { response, fetchGet, signedOut, read, arrival } = holdResponse()
+      await landed()
+      expect(fetchGet.mock.calls).toEqual([[path]])
+
+      // Reset must also retire a request that cancellation alone would keep.
+      const live = reason === 'store reset' ? readSet([read]) : undefined
+      if (reason === 'cancellation') arrival.cancel()
+      else emptyReads()
+      await expect(arrival.entries).resolves.toBeUndefined()
+
+      fetchGet.mockResolvedValueOnce(Response.json(fresh))
+      await readSet([read])
+      expect(fetchGet.mock.calls).toEqual([[path], [path]])
+      response.resolve(new Response(null, { status: 401 }))
+      await live
+      await landed()
+
+      expect(signedOut).not.toHaveBeenCalled()
+      expect(entryOf(read)?.answer).toEqual(fresh)
+    },
+  )
+
+  it.each(['the original arrival', 'an ordinary read', 'another arrival'])(
+    'signs out if the request still belongs to %s',
+    async (consumer) => {
+      const { response, fetchGet, signedOut, read, arrival } = holdResponse()
+      const live =
+        consumer === 'the original arrival'
+          ? arrival.entries
+          : consumer === 'an ordinary read'
+            ? readSet([read])
+            : prepareReads([read], () => true).entries
+      if (live !== arrival.entries) {
+        arrival.cancel()
+        await expect(arrival.entries).resolves.toBeUndefined()
+      }
+      await landed()
+      expect(fetchGet.mock.calls).toEqual([[path]])
+      response.resolve(new Response(null, { status: 401 }))
+      await live
+
+      expect(signedOut).toHaveBeenCalledOnce()
+      expect(entryOf(read)?.failure).toBeInstanceOf(Unauthenticated)
+    },
+  )
+})
+
+describe('prepared navigation reads', () => {
+  it('releases a cancelled arrival’s hold while its request is still out', async () => {
+    const a = address<string>('/api/a')
+    const arrival = prepareReads([a.read], () => true)
+    expect(heldCounts().pinned).toBe(1)
+
+    arrival.cancel()
+    expect(heldCounts().pinned).toBe(0)
+    await expect(arrival.entries).resolves.toBeUndefined()
+
+    a.requests[0].resolve('abandoned')
+    await landed()
+    expect(entryOf(a.read)).toBeUndefined()
+  })
+
+  it.each(['an ordinary read set', 'another arrival'])(
+    'keeps sharing a request with %s after cancellation',
+    async (consumer) => {
+      const a = address<string>('/api/a')
+      const arrival = prepareReads([a.read], () => true)
+      const live =
+        consumer === 'an ordinary read set'
+          ? readSet([a.read])
+          : prepareReads([a.read], () => true).entries
+      arrival.cancel()
+      await expect(arrival.entries).resolves.toBeUndefined()
+
+      const joined = readSet([a.read])
+      expect(fetchesOf(a.read)).toBe(1)
+      a.requests[0].resolve('shared answer')
+      await Promise.all([live, joined])
+      expect(entryOf(a.read)?.answer).toBe('shared answer')
+    },
+  )
+
+  it('abandons a held arrival on store reset and preserves the next account’s hold', async () => {
+    const a = address<string>('/api/a')
+    const old = prepareReads([a.read], () => true)
+    emptyReads()
+    expect(heldCounts().pinned).toBe(0)
+    await expect(old.entries).resolves.toBeUndefined()
+
+    const next = prepareReads([a.read], () => true)
+    expect(fetchesOf(a.read)).toBe(2)
+    a.requests[0].resolve('old session')
+    await landed()
+    expect(entryOf(a.read)).toBeUndefined()
+    expect(heldCounts().pinned).toBe(1)
+
+    a.requests[1].resolve('new session')
+    expect((await next.entries)?.get('/api/a')?.answer).toBe('new session')
+    expect(heldCounts().pinned).toBe(0)
+  })
+
+  it.each(['before', 'after'])(
+    'settles a marked live read when the arrival cancels %s the live answer',
+    async (order) => {
+      const a = address<string>('/api/a')
+      listen(a.read.address)
+      const live = invalidate(a.read).then(() => entryOf(a.read))
+      markStale(a.read)
+      const arrival = prepareReads([a.read], () => true)
+      expect(fetchesOf(a.read)).toBe(2)
+
+      if (order === 'after') {
+        a.requests[0].resolve('live answer')
+        await landed()
+      }
+      arrival.cancel()
+      await expect(arrival.entries).resolves.toBeUndefined()
+      if (order === 'before') a.requests[0].resolve('live answer')
+      await expect(live).resolves.toMatchObject({
+        answer: 'live answer',
+        stale: false,
+      })
+
+      a.requests[1].resolve('abandoned answer')
+      await landed()
+      expect(entryOf(a.read)?.answer).toBe('live answer')
+    },
+  )
+
+  it('keeps the newer answer when the arrival completes instead of cancelling', async () => {
+    const a = address<string>('/api/a')
+    listen(a.read.address)
+    const live = invalidate(a.read)
+    markStale(a.read)
+    const arrival = prepareReads([a.read], () => true)
+
+    a.requests[0].resolve('live answer')
+    await landed()
+    expect(entryOf(a.read)).toBeUndefined()
+
+    a.requests[1].resolve('newer answer')
+    await Promise.all([live, arrival.entries])
+    expect(entryOf(a.read)?.answer).toBe('newer answer')
+  })
 })
 
 /** Reads `path` and lands its own path as the answer: kept, and drawn by nothing. */

@@ -315,6 +315,10 @@ commit it built (main's tip when it started) with patched packages, so a pin
 to the current tip can change under you. To freeze an image, pin its digest
 instead (`image: forge.daveynet.xyz/davey/taiyaku@sha256:…`).
 
+If a page opened during an update cannot load the web app, it shows
+“taiyaku could not start”. Choose **Reload** to request the current page
+again with the updated app.
+
 ### Rolling back across a migration
 
 Rolling back across a database migration does not work by pinning alone: an

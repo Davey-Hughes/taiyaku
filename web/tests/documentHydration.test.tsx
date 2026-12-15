@@ -1,8 +1,11 @@
 /// <reference types="vitest/jsdom" />
 import { act } from 'react'
+import { hydrateRoot } from 'react-dom/client'
+import { renderToString } from 'react-dom/server'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import themeJs from '../public/theme.js?raw'
 import { getJson } from '../src/api'
+import { Cover } from '../src/Cover'
 import {
   type DocumentStart,
   hydrateDocument,
@@ -20,7 +23,7 @@ import { entryOf } from '../src/reads'
 import { renderDocument } from '../src/renderDocument'
 import { FEED_IDLE_MS, type ScanFeed } from '../src/scanFeed'
 import { ABOUT } from './support/about'
-import { deferred, land } from './support/async'
+import { deferred, flush, land } from './support/async'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
 
 const SCANS = '/api/library/scans'
@@ -157,6 +160,118 @@ it('hydrates_the_existing_grid_without_repeating_seeded_reads', async () => {
     entryOf(aboutRead),
   ]).toEqual([undefined, undefined, undefined, undefined])
 })
+
+it.each([
+  { state: 'failed', complete: true, naturalWidth: 0, shouldDecode: true },
+  { state: 'tiny', complete: true, naturalWidth: 0, shouldDecode: true },
+  { state: 'pending', complete: false, naturalWidth: 0, shouldDecode: false },
+  { state: 'loaded', complete: true, naturalWidth: 96, shouldDecode: false },
+])(
+  'reconciles a $state server-rendered cover on attachment',
+  async ({ state, complete, naturalWidth, shouldDecode }) => {
+    const cover = (
+      <Cover src="/cover/3" title="First series" author="An Author" />
+    )
+    const host = document.createElement('div')
+    host.innerHTML = renderToString(cover)
+    document.body.append(host)
+    const img = host.querySelector('img')!
+    const decode = vi.fn(async () => {
+      if (state === 'failed') throw new DOMException('broken', 'EncodingError')
+    })
+    Object.defineProperties(img, {
+      complete: { value: complete },
+      naturalWidth: { value: naturalWidth },
+      decode: { value: decode },
+    })
+
+    const client = await act(() => hydrateRoot(host, cover))
+    try {
+      const showsJacket = state === 'failed'
+      expect(host.querySelector('img')).toBe(showsJacket ? null : img)
+      expect(host.querySelector('.cover-missing')?.textContent).toBe(
+        showsJacket ? 'First seriesAn Author' : undefined,
+      )
+      expect(decode).toHaveBeenCalledTimes(shouldDecode ? 1 : 0)
+    } finally {
+      await act(() => client.unmount())
+    }
+  },
+)
+
+it('ignores a decode rejection from the cover replaced during confirmation', async () => {
+  const cover = <Cover src="/cover/3" title="First series" />
+  const host = document.createElement('div')
+  host.innerHTML = renderToString(cover)
+  document.body.append(host)
+  const old = host.querySelector('img')!
+  const decoding = deferred<void>()
+  // If confirmation was skipped, rejecting the fixture must not leak a promise.
+  const consumed = decoding.promise.catch(() => {})
+  Object.defineProperties(old, {
+    complete: { value: true },
+    naturalWidth: { value: 0 },
+    decode: { value: () => decoding.promise },
+  })
+  const client = await act(() => hydrateRoot(host, cover))
+  try {
+    expect(host.querySelector('img')).toBe(old)
+    await act(() => client.render(<Cover src="/cover/4" title="Next series" />))
+    const replacement = host.querySelector('img')
+    expect(replacement?.getAttribute('src')).toBe('/cover/4?w=256')
+    expect(host.querySelector('.cover-missing')).toBeNull()
+    await act(() => replacement?.dispatchEvent(new Event('error')))
+    expect(host.querySelector('img')).toBeNull()
+    await flush(() =>
+      decoding.reject(new DOMException('broken', 'EncodingError')),
+    )
+    await consumed
+    expect(host.querySelector('img')).toBeNull()
+    expect(host.querySelector('.cover-missing-title')?.textContent).toBe(
+      'Next series',
+    )
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it.each([
+  ['a different candidate', true, 0, '/cover/3?w=512'],
+  ['a pending replacement', false, 0, '/cover/3?w=256'],
+  ['a healthy image', true, 96, '/cover/3?w=256'],
+] as const)(
+  'ignores a decode rejection with %s',
+  async (_state, complete, naturalWidth, currentSrc) => {
+    const cover = <Cover src="/cover/3" title="First series" />
+    const host = document.createElement('div')
+    host.innerHTML = renderToString(cover)
+    document.body.append(host)
+    const img = host.querySelector('img')!
+    const decoding = deferred<void>()
+    const consumed = decoding.promise.catch(() => {})
+    let confirming = true
+    const decode = vi.fn(() => decoding.promise)
+    Object.defineProperties(img, {
+      complete: { get: () => confirming || complete },
+      naturalWidth: { get: () => (confirming ? 0 : naturalWidth) },
+      currentSrc: { get: () => (confirming ? '/cover/3?w=256' : currentSrc) },
+      decode: { value: decode },
+    })
+    const client = await act(() => hydrateRoot(host, cover))
+    try {
+      expect(decode).toHaveBeenCalledOnce()
+      confirming = false
+      await flush(() =>
+        decoding.reject(new DOMException('changed', 'EncodingError')),
+      )
+      await consumed
+      expect(host.querySelector('img')).toBe(img)
+      expect(host.querySelector('.cover-missing')).toBeNull()
+    } finally {
+      await act(() => client.unmount())
+    }
+  },
+)
 
 it('hydrates_account_without_repeating_initial_reads', async () => {
   const seed = {
