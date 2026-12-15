@@ -1469,6 +1469,10 @@ struct EndOfVolumeTests {
             chapterReadyEmissions[snapshot.chapterIndex, default: 0] += 1
         }
 
+        var firstContentReadyCount = 0
+        controller.onFirstContentReady = {
+            firstContentReadyCount += 1
+        }
         var window: UIWindow? = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
         window?.rootViewController = controller
         window?.makeKeyAndVisible()
@@ -1478,12 +1482,13 @@ struct EndOfVolumeTests {
             window = nil
         }
 
-        // Wait for initial chapter 0 to finish loading (viewDidLoad + loadChapter + handleChapterReady >= 3).
+        // Wait for initial chapter 0 to finish loading (viewDidLoad + handleChapterReady >= 2).
         for _ in 0..<150 {
-            if chapterReadyEmissions[0, default: 0] >= 3 { break }
+            if chapterReadyEmissions[0, default: 0] >= 2 && firstContentReadyCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(chapterReadyEmissions[0, default: 0] >= 3)
+        #expect(chapterReadyEmissions[0, default: 0] >= 2)
+        #expect(firstContentReadyCount == 1)
 
         var reachedEndCount = 0
         controller.onReachEndOfBook = nil
@@ -1491,7 +1496,7 @@ struct EndOfVolumeTests {
         // Advancing from chapter 0 moves to chapter 1 without triggering end-of-book.
         controller.turnToNextChapter()
         for _ in 0..<150 {
-            if controller.currentSnapshot.chapterIndex == 1 && chapterReadyEmissions[1, default: 0] >= 2 {
+            if controller.currentSnapshot.chapterIndex == 1 && chapterReadyEmissions[1, default: 0] >= 1 {
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -1512,8 +1517,6 @@ struct EndOfVolumeTests {
         #expect(notices == ["End of book"])
 
         // Advancing through non-final pages in paged mode must NOT trigger onReachEndOfBook.
-        let webView = try #require(controller.view.subviews.first { $0 is WKWebView } as? WKWebView)
-        let scrollView = webView.scrollView
         #expect(controller.currentSnapshot.pagesInChapter > 1)
         let lastPage = controller.currentSnapshot.pagesInChapter - 1
         for _ in 0..<lastPage {
@@ -1552,7 +1555,7 @@ struct EndOfVolumeTests {
         chapterReadyEmissions.removeAll()
         controller.turnToPreviousChapter(landAtEnd: false)
         for _ in 0..<150 {
-            if controller.currentSnapshot.chapterIndex == 0 && chapterReadyEmissions[0, default: 0] >= 2 {
+            if controller.currentSnapshot.chapterIndex == 0 && chapterReadyEmissions[0, default: 0] >= 1 {
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -1561,8 +1564,12 @@ struct EndOfVolumeTests {
 
         chapterReadyEmissions.removeAll()
         controller.applyPreferences(BookReaderPreferences(layoutMode: .scroll))
+        let webView = try #require(
+            controller.view.subviews.last { ($0 as? WKWebView)?.isUserInteractionEnabled == true } as? WKWebView
+        )
+        let scrollView = webView.scrollView
         for _ in 0..<150 {
-            if chapterReadyEmissions[0, default: 0] >= 2 && scrollView.contentSize.height > webView.bounds.height {
+            if chapterReadyEmissions[0, default: 0] >= 1 && scrollView.contentSize.height > webView.bounds.height {
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -1583,7 +1590,7 @@ struct EndOfVolumeTests {
         chapterReadyEmissions.removeAll()
         controller.turnToNextChapter()
         for _ in 0..<150 {
-            if controller.currentSnapshot.chapterIndex == 1 && chapterReadyEmissions[1, default: 0] >= 2 {
+            if controller.currentSnapshot.chapterIndex == 1 && chapterReadyEmissions[1, default: 0] >= 1 {
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -1997,10 +2004,10 @@ struct EndOfVolumeTests {
         }
 
         for _ in 0..<150 {
-            if emissions >= 3 && firstContentReadyCount >= 1 { break }
+            if emissions >= 2 && firstContentReadyCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(emissions >= 3)
+        #expect(emissions >= 2)
         #expect(firstContentReadyCount == 1)
 
         // Fallback notice when onReachVolumeBoundary == nil.
@@ -2028,7 +2035,9 @@ struct EndOfVolumeTests {
         #expect(events[1].2 == .keyboard)
 
         // Scroll-mode top overscroll triggers .previous with .swipe.
-        let webView = try #require(controller.view.subviews.first { $0 is WKWebView } as? WKWebView)
+        let webView = try #require(
+            controller.view.subviews.last { ($0 as? WKWebView)?.isUserInteractionEnabled == true } as? WKWebView
+        )
         let scrollView = webView.scrollView
         scrollView.contentOffset = .zero
         controller.scrollViewWillBeginDragging(scrollView)
