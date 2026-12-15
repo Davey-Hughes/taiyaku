@@ -969,10 +969,10 @@ describe('a first switch between Libraries', () => {
     expect(host.querySelector('.library-switch-loading')).toBeNull()
     expect(
       vi.mocked(library.grid).mock.calls.filter(([id]) => id === 1),
-    ).toEqual([[1]])
+    ).toEqual([[1, expect.any(Function)]])
     expect(
       vi.mocked(library.home).mock.calls.filter(([id]) => id === 1),
-    ).toEqual([[1]])
+    ).toEqual([[1, expect.any(Function)]])
   })
 
   it('cancels a stalled Library switch with Escape and ignores its late answer', async () => {
@@ -999,6 +999,42 @@ describe('a first switch between Libraries', () => {
     expect(need(host, '.sidebar a[aria-current="page"]').textContent).toBe(
       'Libraries',
     )
+  })
+
+  it('retries an Escape-cancelled Library switch before its first grid answers', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    const first = deferred<library.Grid>()
+    const retry = deferred<library.Grid>()
+    const requests = [first, retry]
+    vi.mocked(library.grid).mockImplementation((id) => {
+      if (id !== 1) return Promise.resolve({ series: SERIES, unfiled: [] })
+      const request = requests.shift()
+      if (request === undefined) throw new Error('Unexpected extra request')
+      return request.promise
+    })
+    const host = await at('/', 1440)
+    const destination = need<HTMLAnchorElement>(host, 'a[href="/?library=1"]')
+    await flush(() => destination.click())
+    await act(async () => userEvent.keyboard('{Escape}'))
+    expect(destination.hasAttribute('aria-busy')).toBe(false)
+
+    await flush(() => destination.click())
+    expect(requests).toHaveLength(0)
+    await flush(() =>
+      retry.resolve({ series: [series(30, 'Retried grid', 1)], unfiled: [] }),
+    )
+    await land()
+    expect(need(host, '.sidebar a[aria-current="page"]').textContent).toBe(
+      'Volumes',
+    )
+    expect(need(host, 'main .grid').textContent).toContain('Retried grid')
+
+    await flush(() =>
+      first.resolve({ series: [series(31, 'Abandoned grid', 1)], unfiled: [] }),
+    )
+    await land()
+    expect(need(host, 'main .grid').textContent).toContain('Retried grid')
+    expect(need(host, 'main .grid').textContent).not.toContain('Abandoned grid')
   })
 
   it('opens the latest choice even if it fails, and ignores the earlier answer', async () => {
@@ -1045,7 +1081,7 @@ describe('a first switch between Libraries', () => {
     )
     expect(
       vi.mocked(library.grid).mock.calls.filter(([id]) => id === 2),
-    ).toEqual([[2]])
+    ).toEqual([[2, expect.any(Function)]])
 
     await flush(() =>
       earlier.resolve({ series: [series(30, 'Earlier', 1)], unfiled: [] }),

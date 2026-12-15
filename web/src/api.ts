@@ -115,8 +115,14 @@ export async function revalidateResponse(
   return res.status === 304 ? res : checkedResponse(path, res)
 }
 
-export async function getJson<T>(path: string): Promise<T> {
-  const res = await checkedResponse(path, await request(path))
+export async function getJson<T>(
+  path: string,
+  isResponseCurrent?: () => boolean,
+): Promise<T> {
+  const res = await checkedResponse(
+    path,
+    await request(path, undefined, isResponseCurrent),
+  )
   return (await res.json()) as T
 }
 

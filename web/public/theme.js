@@ -9,9 +9,11 @@
  * Wrapped in a function called at once, so `choice` is a local and not a
  * global on `window`.
  */
-(function () {
+;(() => {
   try {
-    var choice = JSON.parse(localStorage.getItem('taiyaku.prefs.theme')).choice
+    const choice = JSON.parse(
+      localStorage.getItem('taiyaku.prefs.theme'),
+    ).choice
     if (choice === 'paper' || choice === 'ink') {
       document.documentElement.setAttribute('data-theme', choice)
     }
@@ -28,7 +30,45 @@
   }
 
   window.addEventListener('pagehide', conceal)
-  window.addEventListener('pageshow', function (event) {
+  window.addEventListener('pageshow', (event) => {
     if (conceal(event)) window.location.reload()
   })
+
+  function showStartupFailure() {
+    const message = document.createElement('main')
+    const heading = document.createElement('h1')
+    heading.textContent = 'taiyaku could not start'
+    const reload = document.createElement('button')
+    reload.type = 'button'
+    reload.textContent = 'Reload'
+    reload.addEventListener('click', () => {
+      window.location.reload()
+    })
+    message.append(heading, reload)
+
+    // Keep the history guard's marker while hiding controls that cannot work.
+    const root = document.getElementById('root')
+    if (root) root.hidden = true
+    document.body.prepend(message)
+  }
+
+  function startupFailed(event) {
+    // Vite emits the main entry in the head without custom attributes. In
+    // development the source entry is in the body, after the root.
+    const entry = document.querySelector(
+      'head > script[type="module"][src^="/assets/main-"][src$=".js"], ' +
+        'body > script[type="module"][src="/src/main.tsx"]',
+    )
+    if (event.target !== entry) return
+    window.removeEventListener('error', startupFailed, true)
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', showStartupFailure, {
+        once: true,
+      })
+    } else {
+      showStartupFailure()
+    }
+  }
+
+  window.addEventListener('error', startupFailed, true)
 })()

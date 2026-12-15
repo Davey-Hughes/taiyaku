@@ -144,10 +144,6 @@ describe('the browse client', () => {
     )
   })
 
-  // `home`'s one caller, `pageReads.ts`, is exercised only through mocks of
-  // this whole module (`Library.test.tsx`'s `vi.mock('../src/library', …
-  // home: vi.fn())`, and others like it) — the real implementation below is
-  // never reached from there, or from anywhere else.
   it('asks for the home lists without a library, and with one', async () => {
     const fetchMock = vi
       .fn()

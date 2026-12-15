@@ -67,14 +67,14 @@ async function afterSaves<T>(client: () => Promise<T>): Promise<T> {
 
 /** A library's series grid, or every library's: the Library view's grid. */
 export const gridRead = (library: number | undefined) =>
-  read(narrowedTo('/api/library/series', library), () =>
-    afterSaves(() => grid(library)),
+  read(narrowedTo('/api/library/series', library), (isResponseCurrent) =>
+    afterSaves(() => grid(library, isResponseCurrent)),
   )
 
 /** A library's Continue and Recently added lists, or every library's. */
 export const homeRead = (library: number | undefined) =>
-  read(narrowedTo('/api/library/home', library), () =>
-    afterSaves(() => home(library)),
+  read(narrowedTo('/api/library/home', library), (isResponseCurrent) =>
+    afterSaves(() => home(library, isResponseCurrent)),
   )
 
 export const libraryReads = (library: number | undefined) =>

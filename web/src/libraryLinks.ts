@@ -41,13 +41,19 @@ export function useLibraryLinks() {
   // necessarily commits a navigation's new location.
   const history =
     'location' in navigator ? (navigator as { location: Location }) : undefined
-  const pending = useRef<object | undefined>(undefined)
+  const pending = useRef<{ to: string; cancel: () => void } | undefined>(
+    undefined,
+  )
   const [waiting, setWaiting] = useState<{ from: Location; to: string }>()
   const [handoff, setHandoff] = useState<Handoff>()
-  const cancel = useCallback(() => {
+  const stopPending = useCallback(() => {
+    pending.current?.cancel()
     pending.current = undefined
-    setWaiting(undefined)
   }, [])
+  const cancel = useCallback(() => {
+    stopPending()
+    setWaiting(undefined)
+  }, [stopPending])
   useOnReveal(() => {
     cancel()
     setHandoff(undefined)
@@ -67,12 +73,7 @@ export function useLibraryLinks() {
   }
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the location is a cancellation signal, including when the slot is hidden under a reader.
-  useLayoutEffect(
-    () => () => {
-      pending.current = undefined
-    },
-    [location],
-  )
+  useLayoutEffect(() => stopPending, [location, stopPending])
 
   const switching = waitingFor !== undefined
   useEffect(() => {
@@ -97,13 +98,16 @@ export function useLibraryLinks() {
     ) {
       return
     }
-    const request = { from: location, to }
     if (pending.current !== undefined && to === address) {
       event.preventDefault()
       cancel()
       return
     }
-    pending.current = undefined
+    if (pending.current?.to === to) {
+      event.preventDefault()
+      return
+    }
+    stopPending()
     const id = libraryParam(
       new URLSearchParams(to.split('?')[1]).get('library'),
     )
@@ -126,11 +130,12 @@ export function useLibraryLinks() {
     }
 
     event.preventDefault()
+    const wanted = () => history.location.key === location.key
+    const arrival = prepareReads(reads, wanted)
+    const request = { to, cancel: arrival.cancel }
     pending.current = request
-    setWaiting(request)
-    const wanted = () =>
-      pending.current === request && history.location.key === location.key
-    void prepareReads(reads, wanted).then((entries) => {
+    setWaiting({ from: location, to })
+    void arrival.entries.then((entries) => {
       if (pending.current !== request) return
       const canShow =
         wanted() &&
@@ -141,7 +146,7 @@ export function useLibraryLinks() {
       pending.current = undefined
       setWaiting(undefined)
       if (!canShow) return
-      setHandoff({ ...request, entries })
+      setHandoff({ from: location, to, entries })
       void navigate(to, { state: TO_TOP })
     })
   }
