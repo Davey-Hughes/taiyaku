@@ -20,6 +20,39 @@ public struct BookViewportMetrics: Sendable, Equatable, Hashable {
         self.topInset = topInset.isFinite ? max(topInset, 16) : 52
         self.bottomInset = bottomInset.isFinite ? max(bottomInset, 24) : 44
     }
+
+    /// Resolves CSS pagination metrics from the current viewport bounds and safe-area insets.
+    /// When `previous` has the same viewport height (within 1pt), preserves `previous`'s top and
+    /// bottom reading insets so toggling the HUD, status bar, home indicator, or a horizontal side
+    /// panel never shifts or reflows the reading text.
+    public static func resolve(
+        width: Double,
+        height: Double,
+        safeAreaTop: Double,
+        safeAreaBottom: Double,
+        previous: BookViewportMetrics?
+    ) -> BookViewportMetrics {
+        let sanitizedWidth = width.isFinite ? max(width, 200) : 200
+        let sanitizedHeight = height.isFinite ? max(height, 200) : 200
+        if let previous, abs(previous.height - sanitizedHeight) <= 1.0 {
+            return BookViewportMetrics(
+                width: sanitizedWidth,
+                height: sanitizedHeight,
+                topInset: previous.topInset,
+                bottomInset: previous.bottomInset
+            )
+        }
+        let sanitizedTop = safeAreaTop.isFinite ? max(safeAreaTop, 0) : 0
+        let sanitizedBottom = safeAreaBottom.isFinite ? max(safeAreaBottom, 0) : 0
+        let topPad = max(sanitizedTop + 14.0, 40.0)
+        let bottomPad = max(sanitizedBottom + 34.0, 44.0)
+        return BookViewportMetrics(
+            width: sanitizedWidth,
+            height: sanitizedHeight,
+            topInset: topPad,
+            bottomInset: bottomPad
+        )
+    }
 }
 
 /// Pure-Swift stylesheet, bridge script, and zero-FOUC HTML injector for the EPUB reader.
@@ -43,6 +76,25 @@ public enum BookThemeCSSGenerator {
             return 1
         }
         return 2
+    }
+
+    /// Returns whether two preference snapshots produce identical chapter CSS and pagination
+    /// layout (ignoring `pageTransition`, which only controls transition animations).
+    public static func hasMatchingLayoutPreferences(
+        _ lhs: BookReaderPreferences,
+        _ rhs: BookReaderPreferences
+    ) -> Bool {
+        lhs.theme == rhs.theme
+            && lhs.fontFamily == rhs.fontFamily
+            && lhs.fontSize == rhs.fontSize
+            && lhs.lineSpacing == rhs.lineSpacing
+            && lhs.marginSize == rhs.marginSize
+            && lhs.textAlignment == rhs.textAlignment
+            && lhs.layoutMode == rhs.layoutMode
+            && lhs.twoColumnOnWideScreens == rhs.twoColumnOnWideScreens
+            && lhs.overridePublisherColors == rhs.overridePublisherColors
+            && lhs.writingDirection == rhs.writingDirection
+            && lhs.showFurigana == rhs.showFurigana
     }
 
     /// Generates the complete CSS stylesheet for the active reader preferences and viewport geometry.
@@ -1291,13 +1343,40 @@ public enum BookThemeCSSGenerator {
             return { found: true, metrics: computeMetrics() };
           }
 
+          function handleTapAt(clientX, clientY) {
+            var sel = window.getSelection && window.getSelection();
+            if (sel && String(sel).trim().length > 0) {
+              if (sel.removeAllRanges) {
+                sel.removeAllRanges();
+              }
+              return { kind: 'selection' };
+            }
+            if (typeof document.elementFromPoint === 'function') {
+              var target = document.elementFromPoint(clientX, clientY);
+              while (target && target !== document.body && target !== document.documentElement) {
+                if (target.tagName && target.tagName.toLowerCase() === 'a' && target.getAttribute && target.getAttribute('href')) {
+                  var rawHref = target.href;
+                  var resolvedHref = (typeof rawHref === 'string' && rawHref)
+                    ? rawHref
+                    : ((rawHref && typeof rawHref.baseVal === 'string' && rawHref.baseVal)
+                      ? rawHref.baseVal
+                      : target.getAttribute('href'));
+                  return { kind: 'link', href: String(resolvedHref) };
+                }
+                target = target.parentElement || target.parentNode;
+              }
+            }
+            return { kind: 'page' };
+          }
+
           window.__taiyakuReader = {
             computeMetrics: computeMetrics,
             applyStyle: applyStyle,
             scrollToProgress: scrollToProgress,
             scrollToFragment: scrollToFragment,
             clearSearchHighlight: clearSearchHighlight,
-            highlightSearchMatch: highlightSearchMatch
+            highlightSearchMatch: highlightSearchMatch,
+            handleTapAt: handleTapAt
           };
 
           function notifyReady() {
@@ -1322,24 +1401,6 @@ public enum BookThemeCSSGenerator {
               requestAnimationFrame(notifyReady);
             }, { once: true });
           }
-
-          document.addEventListener('click', function(ev) {
-            var sel = window.getSelection && window.getSelection();
-            if (sel && String(sel).trim().length > 0) { return; }
-            var target = ev.target;
-            while (target && target !== document.body) {
-              if (target.tagName && target.tagName.toLowerCase() === 'a' && target.getAttribute('href')) {
-                return;
-              }
-              target = target.parentElement;
-            }
-            var w = Math.max(1, window.innerWidth || state.viewportWidth || 1);
-            var h = Math.max(1, window.innerHeight || 1);
-            post('tap', {
-              xFraction: Math.min(1, Math.max(0, ev.clientX / w)),
-              yFraction: Math.min(1, Math.max(0, ev.clientY / h))
-            });
-          }, false);
         })();
         """
     }

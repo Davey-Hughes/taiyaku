@@ -4049,10 +4049,7 @@ private struct ReaderSessionHostView: View {
     }
 
     private var hostHidesStatusBar: Bool {
-        if activeIsBookSession {
-            return false
-        }
-        return !(hudVisibleBySessionID[handoffState.activeSessionID] ?? false)
+        !(hudVisibleBySessionID[handoffState.activeSessionID] ?? false)
     }
 
     private func shouldAnimateVolumeSwap(for session: ReaderSession) -> Bool {
@@ -4145,6 +4142,7 @@ private struct ReaderSessionHostView: View {
             }
         }
         .statusBarHidden(hostHidesStatusBar)
+        .persistentSystemOverlays((activeIsBookSession && hostHidesStatusBar) ? .hidden : .visible)
         .preferredColorScheme(hostColorScheme)
         .onDisappear {
             slowHandoffTask?.cancel()
@@ -4528,6 +4526,7 @@ private struct ReaderPresentationView: View {
             activeEditionKey: bookEditionKey,
             initialLocator: resolvedInitialLocator,
             isActiveSession: isActiveSession,
+            managesStatusBar: false,
             initialPreferences: environment.preferences.bookPreferences,
             currentVolumeShortLabel: currentShortLabel,
             nextVolumeHint: nextHint,
@@ -4554,6 +4553,9 @@ private struct ReaderPresentationView: View {
             },
             onFirstContentReady: {
                 onFirstContentReady()
+            },
+            onHUDVisibilityChange: { visible in
+                onHUDVisibilityChange(visible)
             },
             onDismiss: {
                 flushPendingUserProgressIfNeeded()

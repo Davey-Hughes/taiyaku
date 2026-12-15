@@ -15,6 +15,7 @@ private final class BookReaderBridge {
     var noticeMessage: String?
     var isScrubbing = false
     var scrubProgress: Double
+    var pendingScrubCommitProgress: Double?
 
     private var noticeDismissTask: Task<Void, Never>?
 
@@ -25,11 +26,28 @@ private final class BookReaderBridge {
     }
 
     func update(from newSnapshot: BookReaderSnapshot) {
+        let hadPendingCommit = pendingScrubCommitProgress != nil
+        if newSnapshot == snapshot && !hadPendingCommit {
+            return
+        }
         snapshot = newSnapshot
+        pendingScrubCommitProgress = nil
         if !isScrubbing {
             let rawProgress = newSnapshot.bookProgress
             scrubProgress = rawProgress.isFinite ? min(max(rawProgress, 0.0), 1.0) : 0.0
         }
+    }
+
+    func beginScrubbing() {
+        pendingScrubCommitProgress = nil
+        isScrubbing = true
+    }
+
+    func commitScrubbing(to progress: Double) {
+        let clamped = progress.isFinite ? min(max(progress, 0.0), 1.0) : 0.0
+        pendingScrubCommitProgress = clamped
+        scrubProgress = clamped
+        isScrubbing = false
     }
 
     func toggleHUD() {
@@ -66,6 +84,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
     let initialLocator: BookLocator?
     let isActiveSession: Bool
     let preferences: BookReaderPreferences
+    let isSystemChromeVisible: Bool
     let bridge: BookReaderBridge
     let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     let onSearchHighlightCleared: (@MainActor () -> Void)?
@@ -106,6 +125,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         controller.onReachVolumeBoundary = onReachVolumeBoundary
         controller.onFirstContentReady = onFirstContentReady
 
+        controller.setSystemChromeVisible(isSystemChromeVisible)
         return controller
     }
 
@@ -115,6 +135,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         uiViewController.onSearchHighlightCleared = onSearchHighlightCleared
         uiViewController.onReachVolumeBoundary = onReachVolumeBoundary
         uiViewController.onFirstContentReady = onFirstContentReady
+        uiViewController.setSystemChromeVisible(isSystemChromeVisible)
         uiViewController.applyPreferences(preferences)
 
         if context.coordinator.lastArchiveFileURL != archive.fileURL
@@ -145,6 +166,7 @@ public struct BookReaderView: View {
     private let activeEditionKey: String
     private let initialLocator: BookLocator?
     private let isActiveSession: Bool
+    private let managesStatusBar: Bool
     private let currentVolumeShortLabel: String
     private let nextVolumeHint: NextVolumeHint?
     private let previousVolumeHint: NextVolumeHint?
@@ -154,6 +176,7 @@ public struct BookReaderView: View {
     private let onAdvanceToNextVolume: (@MainActor () -> Void)?
     private let onRetreatToPreviousVolume: (@MainActor () -> Void)?
     private let onFirstContentReady: (@MainActor () -> Void)?
+    private let onHUDVisibilityChange: (@MainActor (Bool) -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -213,6 +236,10 @@ public struct BookReaderView: View {
         return archive.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var showSystemChrome: Bool {
+        bridge.showHUD || showSearchPanel || showAppearanceSheet || showTOCSheet || showEditionSheet
+    }
+
     public init(
         volume: Volume,
         archive: EPUBArchive,
@@ -220,6 +247,7 @@ public struct BookReaderView: View {
         activeEditionKey: String,
         initialLocator: BookLocator? = nil,
         isActiveSession: Bool = true,
+        managesStatusBar: Bool = true,
         initialPreferences: BookReaderPreferences = .default,
         currentVolumeShortLabel: String = "",
         nextVolumeHint: NextVolumeHint? = nil,
@@ -230,6 +258,7 @@ public struct BookReaderView: View {
         onAdvanceToNextVolume: (@MainActor () -> Void)? = nil,
         onRetreatToPreviousVolume: (@MainActor () -> Void)? = nil,
         onFirstContentReady: (@MainActor () -> Void)? = nil,
+        onHUDVisibilityChange: (@MainActor (Bool) -> Void)? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
     ) {
         self.volume = volume
@@ -238,6 +267,7 @@ public struct BookReaderView: View {
         self.activeEditionKey = activeEditionKey
         self.initialLocator = initialLocator
         self.isActiveSession = isActiveSession
+        self.managesStatusBar = managesStatusBar
         self.currentVolumeShortLabel = currentVolumeShortLabel
         self.nextVolumeHint = nextVolumeHint
         self.previousVolumeHint = previousVolumeHint
@@ -247,6 +277,7 @@ public struct BookReaderView: View {
         self.onAdvanceToNextVolume = onAdvanceToNextVolume
         self.onRetreatToPreviousVolume = onRetreatToPreviousVolume
         self.onFirstContentReady = onFirstContentReady
+        self.onHUDVisibilityChange = onHUDVisibilityChange
         self.onDismiss = onDismiss
 
         let activeEdition = editions.first(where: { $0.key == activeEditionKey })
@@ -311,6 +342,10 @@ public struct BookReaderView: View {
             keyboardShortcutButtons
         }
         .tint(TaiyakuTheme.accent)
+        .modifier(ConditionalBookSystemChrome(enabled: managesStatusBar, isChromeVisible: showSystemChrome))
+        .onChange(of: showSystemChrome, initial: true) { _, visible in
+            onHUDVisibilityChange?(visible)
+        }
         .preferredColorScheme(preferences.theme.isDark ? .dark : .light)
         .onChange(of: preferences) { _, updated in
             onPreferencesChange?(updated)
@@ -472,6 +507,7 @@ public struct BookReaderView: View {
                 initialLocator: initialLocator,
                 isActiveSession: isActiveSession,
                 preferences: preferences,
+                isSystemChromeVisible: showSystemChrome,
                 bridge: bridge,
                 onProgressChange: onProgressChange,
                 onSearchHighlightCleared: { [weak activeSearchController] in
@@ -806,14 +842,19 @@ public struct BookReaderView: View {
             Text(bridge.snapshot.chapterTitle ?? bridge.snapshot.bookTitle)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .contentTransition(.identity)
             Spacer(minLength: 8)
             Text(footerProgressText)
                 .monospacedDigit()
+                .contentTransition(.identity)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
         .font(.system(size: 11, weight: .regular))
         .foregroundStyle(themeMutedColor.opacity(0.85))
         .padding(.horizontal, 22)
         .padding(.bottom, 6)
+        .transaction { $0.animation = nil }
     }
 
     private var footerProgressText: String {
@@ -995,14 +1036,27 @@ public struct BookReaderView: View {
                         get: { bridge.scrubProgress },
                         set: { newValue in
                             bridge.scrubProgress = newValue
+                            if bridge.isScrubbing {
+                                bridge.controller?.previewScrubToBookProgress(newValue)
+                            } else {
+                                endOfVolume.disarm()
+                                searchController.clearActiveMatch()
+                                bridge.controller?.scrubToBookProgress(newValue)
+                            }
                         }
                     ),
                     in: 0.0...1.0,
                     onEditingChanged: { editing in
-                        bridge.isScrubbing = editing
-                        if !editing {
+                        if editing {
+                            endOfVolume.disarm()
+                            bridge.beginScrubbing()
                             searchController.clearActiveMatch()
-                            bridge.controller?.scrubToBookProgress(bridge.scrubProgress)
+                        } else {
+                            let committed = bridge.scrubProgress
+                            endOfVolume.disarm()
+                            bridge.commitScrubbing(to: committed)
+                            searchController.clearActiveMatch()
+                            bridge.controller?.scrubToBookProgress(committed)
                         }
                     }
                 )
@@ -1028,11 +1082,16 @@ public struct BookReaderView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .contentTransition(.identity)
                 Spacer()
                 Text(scrubPositionReadout)
                     .font(.caption.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .contentTransition(.identity)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
+            .transaction { $0.animation = nil }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -1045,9 +1104,22 @@ public struct BookReaderView: View {
         .padding(.bottom, bottomFloat)
     }
 
+    private var displayedHUDProgress: Double {
+        BookProgressDisplayResolver.displayedBookProgress(
+            isScrubbing: bridge.isScrubbing,
+            liveScrubProgress: bridge.scrubProgress,
+            pendingCommitProgress: bridge.pendingScrubCommitProgress,
+            snapshotBookProgress: bridge.snapshot.bookProgress
+        )
+    }
+
+    private var isScrubbingOrPendingCommit: Bool {
+        bridge.isScrubbing || bridge.pendingScrubCommitProgress != nil
+    }
+
     private var scrubChapterLabel: String {
-        if bridge.isScrubbing {
-            let loc = archive.location(forBookProgress: bridge.scrubProgress)
+        if isScrubbingOrPendingCommit {
+            let loc = archive.location(forBookProgress: displayedHUDProgress)
             return archive.chapterTitle(forSpineIndex: loc.chapterIndex)
                 ?? "Chapter \(loc.chapterIndex + 1) of \(archive.spine.count)"
         }
@@ -1056,13 +1128,19 @@ public struct BookReaderView: View {
     }
 
     private var scrubPositionReadout: String {
-        let raw = bridge.isScrubbing ? bridge.scrubProgress : bridge.snapshot.bookProgress
-        let clamped = raw.isFinite ? min(max(raw, 0.0), 1.0) : 0.0
-        let pct = Int((clamped * 100.0).rounded())
-        if !bridge.isScrubbing && preferences.layoutMode == .paged && bridge.snapshot.pagesInChapter > 1 {
-            return "Page \(bridge.snapshot.pageInChapter + 1) of \(bridge.snapshot.pagesInChapter) • \(pct)%"
-        }
-        return "\(pct)%"
+        let progress = displayedHUDProgress
+        let displayedChapterIndex = isScrubbingOrPendingCommit
+            ? archive.location(forBookProgress: progress).chapterIndex
+            : bridge.snapshot.chapterIndex
+        return BookProgressDisplayResolver.scrubPositionReadout(
+            isPaged: preferences.layoutMode == .paged,
+            isScrubbingOrPending: isScrubbingOrPendingCommit,
+            displayedBookProgress: progress,
+            displayedChapterIndex: displayedChapterIndex,
+            snapshotChapterIndex: bridge.snapshot.chapterIndex,
+            pageInChapter: bridge.snapshot.pageInChapter,
+            pagesInChapter: bridge.snapshot.pagesInChapter
+        )
     }
 }
 
@@ -1512,6 +1590,22 @@ private struct BookEditionSwitcherSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct ConditionalBookSystemChrome: ViewModifier {
+    let enabled: Bool
+    let isChromeVisible: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .statusBarHidden(!isChromeVisible)
+                .persistentSystemOverlays(isChromeVisible ? .visible : .hidden)
+        } else {
+            content
         }
     }
 }
