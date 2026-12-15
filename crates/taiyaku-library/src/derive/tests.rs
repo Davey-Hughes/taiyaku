@@ -3627,6 +3627,479 @@ pub(crate) fn a_book(tree: &std::path::Path, rel: &str, title: Option<&str>) {
     let _ = taiyaku_read::test_support::epub_with(dir, &name, &dc, &[rel]);
 }
 
+fn rewrite_book(tree: &std::path::Path, rel: &str, title: Option<&str>) {
+    let path = tree.join(rel);
+    let later = path.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(10);
+    a_book(tree, rel, title);
+    std::fs::File::open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(later))
+        .expect("advance the modified time");
+}
+
+fn book_titles(conn: &Connection) -> (String, String) {
+    conn.query_row("SELECT title_derived, title FROM work", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+    .expect("the book's derived and displayed titles")
+}
+
+fn assert_book_titles(conn: &Connection, derived: &str, shown: &str) {
+    let (actual_derived, actual_shown) = book_titles(conn);
+    assert_eq!(
+        (actual_derived.as_str(), actual_shown.as_str()),
+        (derived, shown)
+    );
+}
+
+#[test]
+fn epub_title_refresh_repairs_an_already_scanned_book() {
+    let tree = crate::tests::tempdir("derive-epub-stale-title");
+    a_book(tree.path(), "Poe.epub", Some("Essays and Reviews"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    conn.execute("UPDATE work SET title_derived = 'test', title = 'test'", [])
+        .expect("a stale catalog title");
+    let scanned: String = conn
+        .query_row(
+            "SELECT title FROM scan_entry WHERE rel_path = 'Poe.epub'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the title already recorded by the scan");
+    assert_eq!(scanned, "Essays and Reviews");
+
+    derive::derive(&conn).expect("derive without a rescan");
+    assert_book_titles(&conn, "Essays and Reviews", "Essays and Reviews");
+
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derive again");
+    assert_eq!(conn.total_changes(), changes, "no rows written");
+}
+
+#[test]
+fn epub_title_refresh_follows_a_changed_book() {
+    let tree = crate::tests::tempdir("derive-epub-changed-title");
+    a_book(tree.path(), "Melville.epub", Some("test"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let identity = || {
+        conn.query_row("SELECT id, slug FROM work", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .expect("the work and slug")
+    };
+    let before = identity();
+    read_on(&conn, before.0);
+    assert_book_titles(&conn, "test", "test");
+
+    rewrite_book(tree.path(), "Melville.epub", Some("The Confidence-Man"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    let scanned: String = conn
+        .query_row(
+            "SELECT title FROM scan_entry WHERE rel_path = 'Melville.epub'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the new title recorded by the scan");
+    assert_eq!(scanned, "The Confidence-Man");
+    derive::derive(&conn).expect("derive again");
+
+    assert_book_titles(&conn, "The Confidence-Man", "The Confidence-Man");
+    assert_eq!(every_work(&conn), [before.0]);
+    assert_eq!(identity(), before);
+    assert_eq!(read_rows(&conn), all_on(before.0));
+    assert_eq!(scalar(&conn, "SELECT slot FROM progress"), 2);
+}
+
+#[test]
+fn epub_title_refresh_keeps_a_renumbered_volume() {
+    epub_title_refresh_keeps_a_hand_number("Series/1 - Book.epub", Some(1.0));
+}
+
+#[test]
+fn epub_title_refresh_keeps_a_hand_number_on_a_standalone_book() {
+    epub_title_refresh_keeps_a_hand_number("Book.epub", None);
+}
+
+#[test]
+fn epub_title_refresh_leaves_a_claimed_hand_number_to_the_later_volume() {
+    epub_title_refresh_leaves_a_claimed_hand_number(1, 2);
+}
+
+#[test]
+fn epub_title_refresh_leaves_a_claimed_hand_number_to_the_earlier_volume() {
+    epub_title_refresh_leaves_a_claimed_hand_number(2, 1);
+}
+
+fn epub_title_refresh_leaves_a_claimed_hand_number(original_number: u32, other_number: u32) {
+    let tree = crate::tests::tempdir("derive-epub-title-volume-contest");
+    let original = format!("Series/{original_number} - Original.epub");
+    let other = format!("Series/{other_number} - Other.epub");
+    a_book(tree.path(), &original, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let existing = scalar(&conn, "SELECT id FROM work");
+    let mut doc = crate::librarydoc::of(&conn, existing).expect("project the hand document");
+    doc.volume = Some(f64::from(other_number));
+    crate::librarydoc::apply(&conn, existing, &doc).expect("renumber the original");
+
+    rewrite_book(tree.path(), &original, Some("Corrected original"));
+    a_book(tree.path(), &other, Some("Other"));
+    scan::scan_root(&conn, &root).expect("rescan");
+
+    let active = |rel_path: &str| -> Vec<i64> {
+        conn.prepare(
+            "SELECT e.work_id FROM edition e JOIN member m ON m.edition_id = e.id
+               JOIN scan_entry s ON s.root_id = m.root_id AND s.sha256 = m.sha256
+              WHERE s.rel_path = ?1 AND m.path = ?2",
+        )
+        .and_then(|mut q| {
+            q.query_map(
+                [rel_path, &tree.path().join(rel_path).to_string_lossy()],
+                |r| r.get(0),
+            )?
+            .collect()
+        })
+        .expect("current work at this path")
+    };
+    for pass in 1..=2 {
+        derive::derive(&conn).expect("derive the competing volumes");
+        let original_owners = active(&original);
+        assert_eq!(
+            original_owners.len(),
+            1,
+            "the original is active on pass {pass}"
+        );
+        assert_eq!(
+            active(&other),
+            [existing],
+            "the ordinary address match on pass {pass}"
+        );
+        assert_ne!(
+            original_owners,
+            [existing],
+            "two distinct works on pass {pass}"
+        );
+    }
+}
+
+fn epub_title_refresh_keeps_a_hand_number(file: &str, volume: Option<f64>) {
+    let tree = crate::tests::tempdir("derive-epub-title-renumbered");
+    a_book(tree.path(), file, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let address = |work| {
+        conn.query_row("SELECT slug, volume FROM work WHERE id = ?1", [work], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+        })
+        .expect("read the work's address")
+    };
+    let work = scalar(&conn, "SELECT id FROM work");
+    let (slug, before_volume) = address(work);
+    assert_eq!(before_volume, volume, "the file-derived volume");
+    read_on(&conn, work);
+    let old_key = key_of(&conn, work);
+    let mut doc = crate::librarydoc::of(&conn, work).expect("project the hand document");
+    doc.volume = Some(8.0);
+    doc.title = Some("By hand".to_owned());
+    crate::librarydoc::apply(&conn, work, &doc).expect("renumber and retitle by hand");
+
+    rewrite_book(tree.path(), file, Some("Corrected"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+
+    assert_eq!(every_work(&conn), [work], "the same row owns the file");
+    assert_ne!(key_of(&conn, work), old_key, "the hub was rekeyed");
+    assert_eq!(address(work), (slug, Some(8.0)));
+    assert_book_titles(&conn, "Corrected", "By hand");
+    assert_eq!(read_rows(&conn), all_on(work));
+    assert_eq!(scalar(&conn, "SELECT slot FROM progress"), 2);
+}
+
+#[test]
+fn epub_title_refresh_does_not_take_a_row_claimed_by_the_old_bytes() {
+    let tree = crate::tests::tempdir("derive-epub-title-claimed");
+    let file = "Series/1 - Book.epub";
+    let moved = "Series/2 - Old book.epub";
+    a_book(tree.path(), file, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let work = scalar(&conn, "SELECT id FROM work");
+    let old_key = key_of(&conn, work);
+    let mut doc = crate::librarydoc::of(&conn, work).expect("project the hand document");
+    doc.volume = Some(8.0);
+    crate::librarydoc::apply(&conn, work, &doc).expect("renumber by hand");
+    read_on(&conn, work);
+
+    std::fs::copy(tree.path().join(file), tree.path().join(moved)).expect("keep the old bytes");
+    rewrite_book(tree.path(), file, Some("Replacement"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+
+    assert_eq!(every_work(&conn).len(), 2);
+    assert_eq!(holder(&conn, "2 - Old book.epub"), work);
+    assert_ne!(holder(&conn, "1 - Book.epub"), work);
+    assert_eq!(key_of(&conn, work), old_key);
+    assert_eq!(read_rows(&conn), all_on(work));
+}
+
+#[test]
+fn epub_title_refresh_leaves_competing_editions_to_content_matching() {
+    let tree = crate::tests::tempdir("derive-epub-title-competing-editions");
+    let original = "Series/1 - Original.epub";
+    let translation = "Series/2 - Translation.epub";
+    let moved = "Series/1 - Translation.epub";
+    a_book(tree.path(), original, Some("Original"));
+    a_book(tree.path(), translation, Some("Translation"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'regex', '^[12] - Translation\\.epub$', 'name', 'en')",
+        [],
+    )
+    .expect("the translation's edition stays the same");
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let original_work = holder(&conn, "1 - Original.epub");
+    let translation_work = holder(&conn, "2 - Translation.epub");
+    assert_ne!(original_work, translation_work);
+    let hub: String = conn
+        .query_row(
+            "SELECT hub FROM work WHERE id = ?1",
+            [translation_work],
+            |r| r.get(0),
+        )
+        .expect("the translation's hub");
+    assert_eq!(hub, "en");
+    let mut doc = crate::librarydoc::of(&conn, original_work).expect("project the hand document");
+    doc.volume = Some(8.0);
+    crate::librarydoc::apply(&conn, original_work, &doc).expect("renumber the original");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (1, ?1, 'en', 0)",
+        [translation_work],
+    )
+    .expect("a reader's position in the translation");
+
+    std::fs::rename(tree.path().join(translation), tree.path().join(moved))
+        .expect("move the translation unchanged");
+    rewrite_book(tree.path(), original, Some("Corrected original"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+
+    let active: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT e.work_id, e.key FROM edition e JOIN member m ON m.edition_id = e.id
+               JOIN scan_entry s ON s.root_id = m.root_id AND s.sha256 = m.sha256
+              WHERE (s.rel_path = ?1 AND m.path = ?2)
+                 OR (s.rel_path = ?3 AND m.path = ?4)
+              ORDER BY e.key, e.work_id",
+        )
+        .and_then(|mut q| {
+            q.query_map(
+                rusqlite::params![
+                    original,
+                    tree.path().join(original).to_string_lossy(),
+                    moved,
+                    tree.path().join(moved).to_string_lossy(),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect()
+        })
+        .expect("works holding the current scan readings");
+    assert_eq!(
+        active,
+        [
+            (translation_work, "en".to_owned()),
+            (translation_work, "raw".to_owned()),
+        ]
+    );
+    let progress = crate::state::progress(&conn, active[0].0, 1).expect("read progress");
+    assert_eq!(progress.len(), 1);
+    assert_eq!((progress[0].edition.as_str(), progress[0].slot), ("en", 0));
+}
+
+#[test]
+fn epub_title_refresh_updates_the_fallback_under_a_hand_title() {
+    let tree = crate::tests::tempdir("derive-epub-hand-title");
+    a_book(tree.path(), "Book.epub", Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let work = scalar(&conn, "SELECT id FROM work");
+    let mut doc = crate::librarydoc::of(&conn, work).expect("project the hand document");
+    doc.title = Some("By hand".to_owned());
+    crate::librarydoc::apply(&conn, work, &doc).expect("set a hand title");
+
+    rewrite_book(tree.path(), "Book.epub", Some("Corrected"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+    assert_book_titles(&conn, "Corrected", "By hand");
+
+    doc.title = None;
+    crate::librarydoc::apply(&conn, work, &doc).expect("clear the hand title");
+    assert_book_titles(&conn, "Corrected", "Corrected");
+}
+
+#[test]
+fn epub_title_refresh_uses_the_hub_edition() {
+    let tree = crate::tests::tempdir("derive-epub-title-editions");
+    let hub = "Series/1 - Original.epub";
+    let other = "Series/1 - Translation.epub";
+    a_book(tree.path(), hub, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive the original edition");
+    a_book(tree.path(), other, Some("Translation"));
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'prefix', '1 - Translation', 'name', 'en')",
+        [],
+    )
+    .expect("set the translation's edition");
+    scan::scan_root(&conn, &root).expect("scan the translation");
+    derive::derive(&conn).expect("derive");
+    assert_eq!(
+        works_under(&conn, tree.path()),
+        [(
+            Some("Series".to_owned()),
+            Some(1.0),
+            vec![edition("en", &[other]), edition("raw", &[hub]),]
+        )]
+    );
+
+    rewrite_book(tree.path(), other, Some("New translation title"));
+    scan::scan_root(&conn, &root).expect("rescan the translation");
+    derive::derive(&conn).expect("derive the translation");
+    assert_book_titles(&conn, "Original", "Original");
+
+    rewrite_book(tree.path(), hub, Some("New hub title"));
+    scan::scan_root(&conn, &root).expect("rescan the hub");
+    derive::derive(&conn).expect("derive the hub");
+    assert_book_titles(&conn, "New hub title", "New hub title");
+
+    std::fs::remove_file(tree.path().join(hub)).expect("the hub file goes");
+    scan::scan_root(&conn, &root).expect("rescan without the hub");
+    derive::derive(&conn).expect("derive without the hub");
+    assert_book_titles(&conn, "New hub title", "New hub title");
+}
+
+#[test]
+fn epub_title_refresh_preserves_a_rules_title() {
+    let tree = crate::tests::tempdir("derive-epub-title-rule");
+    let file = "Series/1 - New Rule title.epub";
+    a_book(tree.path(), file, Some("Metadata"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on)
+         VALUES (99, 'regex', '^1 - New (?<title>Rule title)\\.epub$', 'name')",
+        [],
+    )
+    .expect("set a title capture");
+    derive::derive(&conn).expect("derive");
+    assert_book_titles(&conn, "Rule title", "Rule title");
+
+    conn.execute(
+        "UPDATE rule SET pattern = '^1 - (?<title>New Rule title)\\.epub$' WHERE ordinal = 99",
+        [],
+    )
+    .expect("change the rule capture");
+    rewrite_book(tree.path(), file, Some("Corrected metadata"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+    assert_book_titles(&conn, "Rule title", "Rule title");
+
+    let work = scalar(&conn, "SELECT id FROM work");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("remove the title capture");
+    derive::derive(&conn).expect("derive without a rescan");
+    assert_book_titles(&conn, "Corrected metadata", "Corrected metadata");
+    assert_eq!(every_work(&conn), [work]);
+}
+
+#[test]
+fn epub_title_refresh_keeps_the_title_when_metadata_is_missing() {
+    let tree = crate::tests::tempdir("derive-epub-title-missing");
+    a_book(tree.path(), "Book.epub", Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+
+    rewrite_book(tree.path(), "Book.epub", None);
+    scan::scan_root(&conn, &root).expect("rescan");
+    let scanned: Option<String> = conn
+        .query_row(
+            "SELECT title FROM scan_entry WHERE rel_path = 'Book.epub'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the scan entry");
+    assert_eq!(scanned, None);
+    derive::derive(&conn).expect("derive again");
+    assert_book_titles(&conn, "Original", "Original");
+}
+
+#[test]
+fn epub_title_refresh_preserves_an_imported_sidecar_title() {
+    let tree = crate::tests::tempdir("derive-epub-title-imported");
+    a_book(tree.path(), "Book.epub", Some("Metadata"));
+    let digest =
+        taiyaku_read::member_digest(&tree.path().join("Book.epub")).expect("hashes the book");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let doc = taiyaku_core::Sidecar::from_json(&format!(
+        r#"{{"taiyaku":1,"work":{{"title":"Imported","reading":"rtl"}},
+            "editions":{{"raw":{{"label":"raw","members":[
+              {{"path":"Book.epub","sha256":"{digest}","pages":1}}]}}}},
+            "hub":"raw","alignments":[]}}"#
+    ))
+    .expect("parses the sidecar");
+    let imported = crate::import::sidecar(&conn, &doc, &tree.path().join("taiyaku.json"))
+        .expect("import the sidecar");
+    scanned_root(&conn, tree.path(), None);
+
+    derive::derive(&conn).expect("derive");
+    assert_eq!(every_work(&conn), [imported]);
+    assert_book_titles(&conn, "Imported", "Imported");
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derive again");
+    assert_eq!(conn.total_changes(), changes, "no rows written");
+}
+
+#[test]
+fn epub_title_refresh_preserves_a_volume_range_title() {
+    let tree = crate::tests::tempdir("derive-epub-title-range");
+    let file = "Series/Series v01-03.epub";
+    a_book(tree.path(), file, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    assert_book_titles(&conn, "Volumes 1–3", "Volumes 1–3");
+
+    rewrite_book(tree.path(), file, Some("Corrected"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+    assert_book_titles(&conn, "Volumes 1–3", "Volumes 1–3");
+}
+
 /// One work as [`works_under`] lists it: its series, its volume, and each
 /// edition's key with its members' paths under the tree, in member order.
 type Shelf = (Option<String>, Option<f64>, Vec<(String, Vec<String>)>);
