@@ -15,9 +15,9 @@ export const WRITING_DIRECTIONS: readonly WritingDirection[] = [
  * as a multiple of that size, the column's width in ems, the typeface, whether
  * lines are justified and hyphenated, whether a paragraph opens indented
  * rather than spaced from the last, whether a ruby's reading is drawn over
- * its base, the page's colours, and how a Japanese edition's writing direction
+ * its base, the page's colours, how a Japanese edition's writing direction
  * is chosen (`auto` sets RTL Japanese EPUBs vertically; `vertical` and
- * `horizontal` override).
+ * `horizontal` override), and how much room is left around the column.
  */
 export interface BookTextPrefs {
   textSize: number
@@ -29,6 +29,7 @@ export interface BookTextPrefs {
   furigana: boolean
   page: string
   writingDirection: WritingDirection
+  margins: string
 }
 
 export const LARGER_INTENT = 'book-text:larger'
@@ -44,7 +45,7 @@ export const TEXT_SIZE_INTENTS: ReadonlySet<string> = new Set([
 
 /** How far one press moves the text size, and the sizes it stays between, in pixels. */
 const STEP = 2
-const SMALLEST = 12
+export const SMALLEST = 12
 export const LARGEST = 40
 
 export const bookTextModule: ReaderModule<BookTextPrefs> = {
@@ -60,17 +61,41 @@ export const bookTextModule: ReaderModule<BookTextPrefs> = {
     textSize: 18,
     lineSpacing: 1.6,
     columnWidth: 34,
-    typeface: 'serif',
+    typeface: 'lora',
     justify: true,
     indent: true,
     furigana: true,
-    page: 'dark',
+    page: 'oledBlack',
     writingDirection: 'auto',
+    margins: 'normal',
   },
   options: {
-    typeface: ['serif', 'sans'],
-    page: ['dark', 'paper'],
+    typeface: [
+      'publisher',
+      'literata',
+      'ebGaramond',
+      'libreBaskerville',
+      'lora',
+      'sourceSerif4',
+      'inter',
+      'dmSans',
+      'atkinsonHyperlegible',
+      'shipporiMincho',
+      'zenKakuGothic',
+      'jetbrainsMono',
+    ],
+    page: [
+      'paper',
+      'warmPaper',
+      'sepia',
+      'sage',
+      'slate',
+      'dusk',
+      'midnight',
+      'oledBlack',
+    ],
     writingDirection: [...WRITING_DIRECTIONS],
+    margins: ['narrow', 'normal', 'wide'],
   },
   fieldRanges: { textSize: [SMALLEST, LARGEST] },
 }

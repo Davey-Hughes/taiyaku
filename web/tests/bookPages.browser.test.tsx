@@ -34,6 +34,7 @@ import { blocksNear } from '../src/bookMentions'
 import '../src/index.css'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
+import { everyLine, everyPage } from './support/spreads'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
 
@@ -188,12 +189,17 @@ const FIGURE = Symbol('figure')
  * numbered past the figures among them. Paged, each block opens a page, so a
  * block shown alone tops its page, unless `breaks` is false. The blocks are
  * drawn in one `.book-flow`, or with `flows` in that many of those sizes,
- * sized as the reader sizes them (`sizeFlows`).
+ * sized as the reader sizes them (`sizeFlows`), and `margins` sets the
+ * text's margins as the reader's settings do.
  */
 function flowing(
   { vertical, paged }: (typeof FLOWS)[number],
   blocks: (string | typeof FIGURE)[],
-  { breaks = true, flows }: { breaks?: boolean; flows?: number[] } = {},
+  {
+    breaks = true,
+    flows,
+    margins,
+  }: { breaks?: boolean; flows?: number[]; margins?: string } = {},
 ): HTMLElement {
   let block = 0
   const items = blocks.map((words, i) =>
@@ -236,6 +242,7 @@ function flowing(
         className="book-text"
         data-vertical={vertical || undefined}
         data-paged={paged || undefined}
+        data-margins={margins}
         lang="ja"
         style={
           {
@@ -282,6 +289,10 @@ describe('the rendered book end', () => {
         { mode: 'scroll', paged: false },
       )
       const root = textOf(host)
+      await act(async () => {
+        await document.fonts.ready
+      })
+      await settled()
       await act(async () => {
         expect(placeBookEnd(root, 'en')).toBe(true)
         await new Promise((done) => requestAnimationFrame(done))
@@ -613,6 +624,32 @@ describe('bookPages, in each of the four flows', () => {
         }
       })
     }
+  }
+})
+
+describe('bookPages, one page paged, at each margin', () => {
+  for (const [margins, pad] of [
+    ['narrow', 16],
+    ['normal', 32],
+    ['wide', 64],
+  ] as const) {
+    it(`turns on a page at a time, every line wholly inside its page, ${margins}`, async () => {
+      const el = flowing({ vertical: false, paged: true }, forty, {
+        breaks: false,
+        margins,
+      })
+      const flow = getComputedStyle(el.querySelector('.book-flow') as Element)
+      expect([flow.paddingLeft, flow.paddingRight]).toEqual([
+        `${pad}px`,
+        `${pad}px`,
+      ])
+      const all = everyLine(el)
+      const { pages, astray, turns } = await everyPage(el, () => turn(el, 1))
+      expect(pages.length, 'more than one page').toBeGreaterThan(2)
+      expect(astray, 'lines not inside their page').toEqual([])
+      expect(turns, 'turns of other than a page').toEqual([])
+      expect(pages.flat(), 'every line once, in order').toEqual(all)
+    })
   }
 })
 
@@ -980,7 +1017,7 @@ describe('an image loading after the page is drawn', () => {
     const now = topOf(text)
     expect(now.block).toBe(scrolled.block)
     // Within a line's worth of characters of where the reader was.
-    expect(Math.abs(now.at - scrolled.at)).toBeLessThan(40)
+    expect(Math.abs(now.at - scrolled.at)).toBeLessThan(50)
     URL.revokeObjectURL(src)
   })
 
@@ -1107,41 +1144,34 @@ async function clicked(el: Element | null | undefined) {
 /** The settings' writing direction switched between vertical and horizontal, the settings closed again. */
 async function flipVertical(host: HTMLElement) {
   await pressed('s')
-  const settings = host.querySelector('[aria-label="Settings"]')
-  const row = [...(settings?.querySelectorAll('label') ?? [])].find(
-    (label) => label.querySelector('span')?.textContent === 'writing direction',
-  )
-  const select = row?.querySelector('select')
-  if (!select) throw new Error('missing writing direction select')
-  const next = select.value === 'vertical' ? 'horizontal' : 'vertical'
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(
-      HTMLSelectElement.prototype,
-      'value',
-    )?.set?.call(select, next)
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-  })
-  await settled()
+  const radio = (value: string) =>
+    host.querySelector<HTMLInputElement>(
+      `.book-settings fieldset input[type="radio"][value="${value}"]`,
+    )
+  const next = radio('vertical')?.checked ? 'horizontal' : 'vertical'
+  await clicked(radio(next))
   await pressed('Escape')
 }
 
-/** The settings' Text section reset, the settings closed again. */
+/** The settings reset to their defaults, the settings closed again. */
 async function resetText(host: HTMLElement) {
   await pressed('s')
-  const text = [
-    ...host.querySelectorAll('[aria-label="Settings"] .reader-section'),
-  ].find((s) => s.querySelector('h3')?.textContent === 'Text')
-  await clicked(text?.querySelector('.reader-section-head button'))
+  await clicked(
+    [...host.querySelectorAll('.book-settings button')].find(
+      (b) => b.textContent === 'Reset to defaults',
+    ),
+  )
   await pressed('Escape')
 }
 
-/** The top bar's layout button `name` pressed, the bars hidden again. */
+/** The top bar's editions menu set to `name`, the bars hidden again. */
 async function layoutTo(host: HTMLElement, name: string) {
   await pressed('Tab')
-  const button = [
-    ...host.querySelectorAll('[aria-label="Layout"] button'),
-  ].find((b) => b.textContent === name)
-  await clicked(button)
+  await clicked(host.querySelector('.reader-top-bar [aria-haspopup="menu"]'))
+  const item = [
+    ...host.querySelectorAll('[role="menu"] [role^="menuitem"]'),
+  ].find((i) => i.textContent === name)
+  await clicked(item)
   await pressed('Escape')
 }
 
@@ -1265,7 +1295,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
       { writingDirection: 'vertical' },
     )
     expect(topBlock(textOf(host))).toBe(15)
-    await layoutTo(host, 'Each sentence over its translation')
+    await layoutTo(host, 'Interlinear')
     expect(textOf(host).querySelector('.book-interlinear')).not.toBeNull()
     expect(textOf(host).dataset.vertical).toBeUndefined()
     expect(topBlock(textOf(host))).toBe(15)

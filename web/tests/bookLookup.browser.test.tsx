@@ -1485,12 +1485,12 @@ describe('a tap on a number set upright', () => {
       ),
       [
         'the leading right of 12',
-        () => [upright(0).right + 3, on(0, 0, 0.5)[1]],
+        () => [upright(0).right + 2, on(0, 0, 0.5)[1]],
         2,
       ],
       [
         'the leading left of 12',
-        () => [upright(0).left - 3, on(0, 0, 0.5)[1]],
+        () => [upright(0).left - 2, on(0, 0, 0.5)[1]],
         2,
       ],
       ['the middle of 7', () => on(1, 0.5, 0.5), 6],
@@ -2612,9 +2612,13 @@ describe('a look-up that opens under the finger', () => {
       await tapThenWait(6, 350)
       await tapThenWait(...inMiddle(text, 300, 120))
       await wait(150)
-      const compare = [...host.querySelectorAll('.reader-layout button')].find(
-        (b) => /compar|side|column/i.test(b.textContent ?? ''),
+      const editions = host.querySelector(
+        '.reader-top-bar [aria-haspopup="menu"]',
       ) as HTMLElement
+      await tapThenWait(...across(editions.getBoundingClientRect(), 0.5))
+      const compare = [
+        ...host.querySelectorAll('[role="menu"] [role="menuitemradio"]'),
+      ].find((b) => b.textContent === 'Compare editions') as HTMLElement
       await tapThenWait(...across(compare.getBoundingClientRect(), 0.5))
       expect(lookUpTitle()).toBe('猫')
       act(() => {

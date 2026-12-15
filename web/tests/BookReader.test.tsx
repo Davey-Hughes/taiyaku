@@ -562,6 +562,32 @@ function layoutButton(host: HTMLElement, name: string): HTMLElement {
   return button
 }
 
+/** The top bar's editions menu opened by its button, where it is not open. */
+function editionsOpened(host: HTMLElement) {
+  const opener = host.querySelector<HTMLElement>(
+    '.reader-top-bar [aria-haspopup="menu"]',
+  )
+  if (!opener) throw new Error('no editions menu in the top bar')
+  if (opener.getAttribute('aria-expanded') !== 'true') act(() => opener.click())
+}
+
+/**
+ * The editions menu's item of these words chosen. It throws on a miss, as
+ * `layoutButton` does.
+ */
+function layoutTo(host: HTMLElement, name: string) {
+  editionsOpened(host)
+  const item = [
+    ...host.querySelectorAll<HTMLElement>('[role="menu"] [role^="menuitem"]'),
+  ].find((i) => i.textContent === name)
+  if (!item) throw new Error(`no editions menu item named "${name}"`)
+  act(() => item.click())
+}
+
+/** The settings dialog, while it is open. */
+const settingsOf = (host: ParentNode) =>
+  host.querySelector('.book-settings')?.closest('[role="dialog"]') ?? null
+
 /**
  * A speech engine that speaks nothing: what it was asked to say, each
  * utterance's `start` and `end` fired when a test says, and the voices it has.
@@ -852,12 +878,10 @@ describe('BookReader', () => {
     const layouts = host.querySelectorAll('[aria-label="Layout"] button')
     expect(
       [...layouts].map((b) => [b.textContent, b.getAttribute('aria-pressed')]),
-    ).toEqual([
-      ['One edition', 'true'],
-      ['Compare editions', 'false'],
-      ['Each sentence over its translation', 'false'],
-      ['Page turning', 'false'],
-    ])
+    ).toEqual([['Page turning', 'false']])
+    expect(
+      host.querySelector('.reader-top-bar [aria-haspopup="menu"]')?.textContent,
+    ).toBe('Editions: One edition')
     tap(host)
     expect(host.querySelector('.reader-top-bar')).toBeNull()
   })
@@ -922,45 +946,62 @@ describe('BookReader', () => {
   /**
    * `styles/reader.css` lays the row out by these marks rather than by what
    * the row holds: `data-buttons` always, as Contents, Search and Look up
-   * words are always there, and `data-help` exactly where Help is drawn.
+   * words are always there, and `data-help` with Help, which is always drawn.
    */
-  it.each([
-    ['on', ['', true, '']],
-    ['off', [null, false, '']],
-  ] as const)(
-    'marks its readout row as holding buttons, and as holding Help with the help module %s',
-    async (help, marks) => {
-      if (help === 'off') {
-        localStorage.setItem(
-          'taiyaku.prefs.help',
-          JSON.stringify({ enabled: false }),
-        )
-      }
-      const { host } = await opened()
-      tap(host)
-      const row = host.querySelector('.reader-readout') as HTMLElement
-      expect([
-        row.getAttribute('data-help'),
-        row.querySelector('.reader-help') !== null,
-        row.getAttribute('data-buttons'),
-      ]).toEqual(marks)
-    },
-  )
+  it('marks its readout row as holding buttons and Help', async () => {
+    const { host } = await opened()
+    tap(host)
+    const row = host.querySelector('.reader-readout') as HTMLElement
+    expect([
+      row.getAttribute('data-help'),
+      row.querySelector('.reader-help') !== null,
+      row.getAttribute('data-buttons'),
+    ]).toEqual(['', true, ''])
+  })
 
   it('opens settings on s and help on ?, and Escape closes the panel before the bars', async () => {
     const { host } = await opened()
     tap(host)
     press('s')
-    expect(host.querySelector('[aria-label="Settings"]')).not.toBeNull()
+    expect(settingsOf(host)).not.toBeNull()
     press('?')
     const help = host.querySelector('[aria-label="Keyboard help"]')
     expect(help?.textContent).toContain(
       'switch to the next edition, at the same place',
     )
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
+    expect(settingsOf(host)).toBeNull()
     press('Escape')
     expect(host.querySelector('[aria-label="Keyboard help"]')).toBeNull()
     expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+  })
+
+  it('closes settings on Escape with focus on a slider or a radio in them, whose arrows stay their own', async () => {
+    const { host } = await opened()
+    for (const pick of [
+      'input[type="range"]',
+      'input[type="radio"]',
+    ] as const) {
+      press('s')
+      const control = settingsOf(host)?.querySelector<HTMLInputElement>(pick)
+      if (!control) throw new Error(`no ${pick} in the settings`)
+      act(() => control.focus())
+      const arrow = new KeyboardEvent('keydown', {
+        key: 'ArrowRight',
+        bubbles: true,
+        cancelable: true,
+      })
+      act(() => {
+        control.dispatchEvent(arrow)
+      })
+      expect(arrow.defaultPrevented).toBe(false)
+      expect(settingsOf(host)).not.toBeNull()
+      act(() => {
+        control.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        )
+      })
+      expect(settingsOf(host)).toBeNull()
+    }
   })
 
   it('opens and closes settings from the bar, where the text is set and reset', async () => {
@@ -969,26 +1010,85 @@ describe('BookReader', () => {
     const button = (text: string) =>
       [...host.querySelectorAll('button')].find((b) => b.textContent === text)
     act(() => button('Settings')?.click())
-    const settings = host.querySelector('[aria-label="Settings"]')
+    const settings = settingsOf(host)
     expect(settings).not.toBeNull()
+    expect(
+      [...(settings?.querySelectorAll('h2, h3, legend') ?? [])].map(
+        (h) => h.textContent,
+      ),
+    ).not.toContain('Motion')
     const size = [...(settings?.querySelectorAll('label') ?? [])].find(
-      (label) => label.textContent?.includes('text size'),
+      (label) => label.textContent === 'Size',
     )
-    const box = size?.querySelector('input') as HTMLInputElement
+    const box = host.querySelector<HTMLInputElement>(
+      `#${CSS.escape(size?.htmlFor ?? '')}`,
+    ) as HTMLInputElement
+    expect(box.type).toBe('range')
     await typeInto(box, '24')
     const style = () => host.querySelector<HTMLElement>('.book-text')?.style
     expect(style()?.getPropertyValue('--book-text-size')).toBe('24px')
-    const text = [...(settings?.querySelectorAll('section') ?? [])].find((s) =>
-      s.textContent?.startsWith('Text'),
-    )
-    act(() => text?.querySelector('button')?.click())
+    act(() => button('Reset to defaults')?.click())
     expect(style()?.getPropertyValue('--book-text-size')).toBe('18px')
     act(() => button('Account…')?.click())
     expect(host.querySelector('[data-testid="account"]')).not.toBeNull()
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
+    expect(settingsOf(host)).toBeNull()
     press('s')
     act(() => button('Close')?.click())
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
+    expect(settingsOf(host)).toBeNull()
+  })
+
+  it('closes the editions menu on Escape, leaving the bars and the reader as they were', async () => {
+    const { host, onLeave } = await opened()
+    tap(host)
+    editionsOpened(host)
+    act(() => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    })
+    expect(host.querySelector('[role="menu"]')).toBeNull()
+    expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+  })
+
+  it('keeps the editions compared through a Reset in settings', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-layout',
+      JSON.stringify({ mode: 'compare', paged: false }),
+    )
+    const { host } = await opened()
+    expect(host.querySelector('[data-compared]')).not.toBeNull()
+    press('s')
+    const button = (text: string) =>
+      [...host.querySelectorAll('button')].find((b) => b.textContent === text)
+    act(() => button('Reset to defaults')?.click())
+    expect(host.querySelector('[data-compared]')).not.toBeNull()
+    expect(
+      JSON.parse(localStorage.getItem('taiyaku.prefs.book-layout') ?? '{}')
+        .mode,
+    ).toBe('compare')
+  })
+
+  it('switches editions from the menu, which offers Hide translation only while interlinear', async () => {
+    const { host } = await opened()
+    tap(host)
+    editionsOpened(host)
+    const names = () =>
+      [...host.querySelectorAll('[role="menu"] [role^="menuitem"]')].map(
+        (i) => i.textContent,
+      )
+    expect(names()).not.toContain('Hide translation')
+    layoutTo(host, 'Interlinear')
+    expect(host.querySelector('.book-interlinear')).not.toBeNull()
+    layoutTo(host, 'Hide translation')
+    expect(
+      JSON.parse(localStorage.getItem('taiyaku.prefs.book-layout') ?? '{}')
+        .hideTranslation,
+    ).toBe(true)
   })
 
   // O431: by the "Back from reading" value the route read as the book
@@ -1078,7 +1178,10 @@ describe('BookReader', () => {
     const { host } = await opened()
     const text = host.querySelector<HTMLElement>('.book-text')
     expect(text?.lang).toBe('en')
-    expect(text?.dataset).toMatchObject({ typeface: 'sans', page: 'paper' })
+    expect(text?.dataset).toMatchObject({
+      typeface: 'inter',
+      page: 'paper',
+    })
     expect(text?.dataset.justify).toBeUndefined()
     expect(text?.dataset.indent).toBe('true')
     press(' ')
@@ -1089,8 +1192,8 @@ describe('BookReader', () => {
     const { host } = await opened()
     const text = host.querySelector<HTMLElement>('.book-text')
     expect(text?.dataset).toMatchObject({
-      typeface: 'serif',
-      page: 'dark',
+      typeface: 'lora',
+      page: 'oledBlack',
       justify: 'true',
       indent: 'true',
     })
@@ -1200,17 +1303,58 @@ describe('BookReader', () => {
     expect(lit(host)).toEqual([])
   })
 
-  it('fades the light as motion does, and not at all with motion off', async () => {
+  it('fades the light as motion does, and not at all where the device asks for reduced motion', async () => {
     const fade = (host: HTMLElement) =>
       host
         .querySelector<HTMLElement>('.book-text')
         ?.style.getPropertyValue('--book-lit-fade')
     expect(fade((await opened()).host)).toBe('600ms')
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+    }))
+    try {
+      expect(fade((await opened()).host)).toBe('0ms')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('draws the Help button, and lists help’s own keys, though a stored help setting says it is off', async () => {
     localStorage.setItem(
-      'taiyaku.prefs.motion',
-      JSON.stringify({ animate: false, ms: 120 }),
+      'taiyaku.prefs.help',
+      JSON.stringify({ enabled: false }),
     )
-    expect(fade((await opened()).host)).toBe('0ms')
+    const { host } = await opened()
+    tap(host)
+    expect(host.querySelector('.reader-help')).not.toBeNull()
+    press('?')
+    const keys = [
+      ...host.querySelectorAll('[aria-label="Keyboard help"] dt kbd'),
+    ].flatMap((kbd) => kbd.textContent?.split(' / '))
+    expect(keys).toContain('?')
+  })
+
+  it('puts no transition on the bars where the device asks for reduced motion', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }))
+    try {
+      const { host } = await opened()
+      tap(host)
+      const bars = [
+        ...host.querySelectorAll<HTMLElement>(
+          '.reader-top-bar, .reader-readout',
+        ),
+      ]
+      expect(bars.length).toBeGreaterThan(0)
+      expect(bars.map((b) => b.style.transition)).toEqual(bars.map(() => ''))
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('peeks on p at the next edition under the block at the top, until p again', async () => {
@@ -1252,20 +1396,18 @@ describe('BookReader', () => {
     expect(host.querySelector('.reader-top-bar')).toBeNull()
   })
 
-  it('waits 200 ms before a tap acts, and a second tap in that time stops it', async () => {
+  it('acts immediately on a middle tap, and a second tap within the double-tap window undoes the bars and peeks', async () => {
     const { host } = await opened()
     const on = host.querySelector('.book-text [data-block="1"]')
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     touch(host, { on, at: 60_000 }, false)
-    act(() => vi.advanceTimersByTime(199))
-    expect(host.querySelector('.reader-top-bar')).toBeNull()
+    expect(host.querySelector('.reader-top-bar')).not.toBeNull()
     touch(host, { on, at: 60_199 }, false)
     expect(host.querySelector('.reader-top-bar')).toBeNull()
     act(() => vi.advanceTimersByTime(1000))
     expect(host.querySelector('.reader-top-bar')).toBeNull()
     expect(peeked(host)?.[0]).toBe('1')
     touch(host, { on, at: 70_000 }, false)
-    act(() => vi.advanceTimersByTime(200))
     expect(host.querySelector('.reader-top-bar')).not.toBeNull()
     vi.useRealTimers()
   })
@@ -1425,6 +1567,157 @@ describe('BookReader', () => {
     expect(litSentences(host)).toEqual([])
   })
 
+  describe('the Read aloud panel', () => {
+    const words = [
+      'One',
+      'Two',
+      'Three',
+      'Four',
+      'Five',
+      'Six',
+      'Seven',
+      'Eight',
+      'Nine',
+    ]
+    const said = words.map((w) => `${w}.`)
+    const starts = said.map(
+      (_, i) => said.slice(0, i).join(' ').length + (i && 1),
+    )
+    // Sentence 0 the heading, so sentence 7 is the block's seventh, "Seven."
+    const nine = {
+      ...sentenced,
+      editions: {
+        en: {
+          ...sentenced.editions.en,
+          blocks: [
+            sentenced.editions.en.blocks[0],
+            {
+              text: said.join(' '),
+              heading: false,
+              sentences: said.map((s, i) => [starts[i], starts[i] + s.length]),
+            },
+          ],
+        },
+      },
+      alignments: [],
+    }
+    const topButton = (host: HTMLElement, name: string) => {
+      const found = [
+        ...host.querySelectorAll<HTMLElement>('.reader-top-bar button'),
+      ].find((b) => b.textContent === name)
+      if (!found) throw new Error(`no top bar button named ${name}`)
+      return found
+    }
+    const panelOf = (host: HTMLElement) =>
+      host.querySelector<HTMLElement>(
+        '[role="dialog"][aria-label="Read aloud"]',
+      )
+    const inPanel = (host: HTMLElement, name: string) => {
+      const found = [...(panelOf(host)?.querySelectorAll('button') ?? [])].find(
+        (b) => b.textContent === name,
+      )
+      if (!found) throw new Error(`no Read aloud panel button named ${name}`)
+      return found
+    }
+    const opening = async () => {
+      const speech = voices([{ lang: 'en-GB', name: 'Daniel' }])
+      const { host } = await opened(undefined, nine)
+      scrolledPast(1)
+      press('Tab')
+      const button = topButton(host, 'Read aloud')
+      expect(button.title).toBe('Read aloud (r)')
+      expect(button.getAttribute('aria-expanded')).toBe('false')
+      act(() => button.click())
+      expect(panelOf(host)).not.toBeNull()
+      expect(button.getAttribute('aria-expanded')).toBe('true')
+      return { host, speech }
+    }
+
+    it('opens from the top bar, and Play reads from the sentence at the top as r does', async () => {
+      const { host, speech } = await opening()
+      act(() => inPanel(host, 'Play').click())
+      expect(speech.spoken.map((u) => [u.text, u.rate])).toEqual([['One.', 1]])
+      speech.starts()
+      expect(litSentences(host)).toEqual(['One.'])
+      act(() => inPanel(host, 'Stop').click())
+      expect(speech.cancel).toHaveBeenCalledTimes(1)
+      expect(litSentences(host)).toEqual([])
+      expect(inPanel(host, 'Play')).toBeTruthy()
+    })
+
+    it('reads on from the sentence being spoken at a speed changed while reading, and keeps it', async () => {
+      const { host, speech } = await opening()
+      act(() => inPanel(host, 'Play').click())
+      speech.starts()
+      for (let i = 1; i < 7; i++) {
+        speech.ends()
+        speech.starts()
+      }
+      expect(litSentences(host)).toEqual(['Seven.'])
+      const slider = panelOf(host)?.querySelector<HTMLInputElement>(
+        'input[type="range"]',
+      )
+      if (!slider) throw new Error('no speed slider')
+      await typeInto(slider, '1.5')
+      expect(speech.cancel).toHaveBeenCalledTimes(1)
+      expect(speech.spoken.at(-1)?.text).toBe('Seven.')
+      expect(speech.spoken.at(-1)?.rate).toBe(1.5)
+      expect(
+        JSON.parse(localStorage.getItem('taiyaku.prefs.read-aloud') ?? '{}'),
+      ).toEqual({ rate: 1.5 })
+      expect(panelOf(host)?.querySelector('output')?.textContent).toBe('1.5×')
+      speech.starts()
+      expect(litSentences(host)).toEqual(['Seven.'])
+    })
+
+    it('changes only the speed while nothing is read', async () => {
+      const { host, speech } = await opening()
+      const slider = panelOf(host)?.querySelector<HTMLInputElement>(
+        'input[type="range"]',
+      )
+      if (!slider) throw new Error('no speed slider')
+      await typeInto(slider, '0.75')
+      expect(speech.spoken).toEqual([])
+      press('r')
+      expect(speech.spoken.at(-1)?.rate).toBe(0.75)
+    })
+
+    it('takes Escape on the speed slider as anywhere else in it: a reading stopped first, then the panel closed', async () => {
+      const { host, speech } = await opening()
+      const slider = () => {
+        const found = panelOf(host)?.querySelector<HTMLInputElement>(
+          'input[type="range"]',
+        )
+        if (!found) throw new Error('no speed slider')
+        return found
+      }
+      const escapeOn = (target: HTMLElement) =>
+        act(() => {
+          target.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+          )
+        })
+      act(() => inPanel(host, 'Play').click())
+      speech.starts()
+      act(() => slider().focus())
+      escapeOn(slider())
+      expect(speech.cancel).toHaveBeenCalledTimes(1)
+      expect(panelOf(host)).not.toBeNull()
+      escapeOn(slider())
+      expect(panelOf(host)).toBeNull()
+    })
+
+    it('goes on reading once closed', async () => {
+      const { host, speech } = await opening()
+      act(() => inPanel(host, 'Play').click())
+      speech.starts()
+      act(() => inPanel(host, 'Close').click())
+      expect(panelOf(host)).toBeNull()
+      expect(speech.cancel).not.toHaveBeenCalled()
+      expect(litSentences(host)).toEqual(['One.'])
+    })
+  })
+
   it('moves nothing while reading aloud, compared or not, every sentence read being on the screen', async () => {
     for (const mode of ['scroll', 'compare']) {
       localStorage.setItem(
@@ -1564,6 +1857,32 @@ describe('BookReader', () => {
     expect(litSentences(host)).toEqual([])
   })
 
+  it('clears a read-aloud notice automatically after a few seconds and lets the reader dismiss it early', async () => {
+    const speech = voices()
+    const { host } = await opened(undefined, sentenced)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('r')
+    const failed = new Event('error') as SpeechSynthesisErrorEvent
+    Object.defineProperty(failed, 'error', { value: 'synthesis-failed' })
+    act(() => speech.spoken[0]?.onerror?.(failed))
+    expect(host.querySelector('.book-notice')?.textContent).toBe(
+      'This device could not read en aloud.',
+    )
+    act(() => vi.advanceTimersByTime(4000))
+    expect(host.querySelector('.book-notice')).toBeNull()
+
+    press('r')
+    act(() => speech.spoken[1]?.onerror?.(failed))
+    expect(host.querySelector('.book-notice')).not.toBeNull()
+    const dismiss = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dismiss notice"]',
+    )
+    expect(dismiss).not.toBeNull()
+    act(() => dismiss?.click())
+    expect(host.querySelector('.book-notice')).toBeNull()
+    vi.useRealTimers()
+  })
+
   it('says a browser with no speech at all has no voice, and Escape still closes a panel', async () => {
     vi.stubGlobal('speechSynthesis', undefined)
     const { host } = await opened(undefined, sentenced)
@@ -1571,9 +1890,9 @@ describe('BookReader', () => {
     press('r')
     expect(notice()).toBe('This device has no voice for en.')
     press('s')
-    expect(host.querySelector('[aria-label="Settings"]')).not.toBeNull()
+    expect(settingsOf(host)).not.toBeNull()
     press('Escape')
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
+    expect(settingsOf(host)).toBeNull()
     press('r')
     expect(notice()).toBe('This device has no voice for en.')
   })
@@ -1599,7 +1918,7 @@ describe('BookReader', () => {
     )
     press('s')
     press('Escape')
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
+    expect(settingsOf(host)).toBeNull()
     press('r')
     expect(spoken).toHaveLength(2)
   })
@@ -1719,13 +2038,13 @@ describe('BookReader', () => {
     press('p')
     expect(host.querySelector('.book-peek')).not.toBeNull()
     press('Tab')
-    act(() => layoutButton(host, 'Compare editions').click())
+    layoutTo(host, 'Compare editions')
     press('s')
-    expect(host.querySelector('[aria-label="Settings"]')).not.toBeNull()
+    expect(settingsOf(host)).not.toBeNull()
     press('p')
     press('Escape')
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
-    act(() => layoutButton(host, 'One edition').click())
+    expect(settingsOf(host)).toBeNull()
+    layoutTo(host, 'One edition')
     expect(host.querySelector('.book-peek')).toBeNull()
   })
 
@@ -1736,7 +2055,7 @@ describe('BookReader', () => {
     press('p')
     press('Escape')
     expect(peeked(host)).toBeNull()
-    expect(host.querySelector('[aria-label="Settings"]')).not.toBeNull()
+    expect(settingsOf(host)).not.toBeNull()
     press('p')
     expect(peeked(host)?.[0]).toBe('1')
     press(' ')
@@ -1778,13 +2097,13 @@ describe('BookReader', () => {
     const { host } = await opened()
     tap(host)
     scrolledPast(2)
-    act(() => layoutButton(host, 'Compare editions').click())
+    layoutTo(host, 'Compare editions')
     expect(host.querySelectorAll('.book-row')).toHaveLength(4)
     expect(scrolledTo().at(-1)).toBe('2')
     expect(localStorage.getItem('taiyaku.prefs.book-layout')).toContain(
       'compare',
     )
-    act(() => layoutButton(host, 'One edition').click())
+    layoutTo(host, 'One edition')
     expect(host.querySelectorAll('.book-row')).toHaveLength(0)
     expect(edition(host)).toBe('CHAPTER ONE')
     expect(scrolledTo().at(-1)).toBe('2')
@@ -1839,10 +2158,15 @@ describe('BookReader', () => {
     const { host } = await opened()
     press('s')
     scrolledPast(3)
-    const size = [...host.querySelectorAll('label')].find((label) =>
-      label.textContent?.includes('text size'),
+    const size = [...host.querySelectorAll('label')].find(
+      (label) => label.textContent === 'Size',
     )
-    await typeInto(size?.querySelector('input') as HTMLInputElement, '24')
+    await typeInto(
+      host.querySelector(
+        `#${CSS.escape(size?.htmlFor ?? '')}`,
+      ) as HTMLInputElement,
+      '24',
+    )
     expect(scrolledTo().at(-1)).toBe('3')
   })
 
@@ -1872,6 +2196,7 @@ describe('BookReader', () => {
         (b) => b.textContent,
       ),
     ).toEqual(['Page turning'])
+    expect(host.querySelector('[aria-haspopup="menu"]')).toBeNull()
   })
 
   it('lays a paged book out in pages, and opens on the page its saved block is on', async () => {
@@ -2109,6 +2434,7 @@ describe('BookReader', () => {
         twoPages: false,
         chapterBreaks: true,
         hideTranslation: false,
+        pageTransition: 'instant',
       }),
     )
     act(() => switched().click())
@@ -2145,6 +2471,7 @@ describe('BookReader', () => {
         twoPages: true,
         chapterBreaks: true,
         hideTranslation: false,
+        pageTransition: 'instant',
       })
       expect(spreadIn(host)).toBe('true')
       expect(switches()).toEqual([
@@ -2158,6 +2485,7 @@ describe('BookReader', () => {
         twoPages: false,
         chapterBreaks: true,
         hideTranslation: false,
+        pageTransition: 'instant',
       })
       expect(spreadIn(host)).toBeUndefined()
     })
@@ -2247,7 +2575,169 @@ describe('BookReader', () => {
         twoPages: false,
         chapterBreaks: true,
         hideTranslation: false,
+        pageTransition: 'instant',
       })
+    })
+
+    it('holds Two pages in the bar and ignores f while comparing editions', async () => {
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ mode: 'compare', paged: true, twoPages: false }),
+      )
+      paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened()
+      press('Tab')
+      const two = layoutButton(host, 'Two pages')
+      expect(two.getAttribute('aria-disabled')).toBe('true')
+      act(() => two.click())
+      expect(savedLayout().twoPages).toBe(false)
+      press('f')
+      expect(savedLayout().twoPages).toBe(false)
+    })
+
+    it('closes Help when ? or h is pressed while focus is inside Help', async () => {
+      const { host } = await opened()
+      const helpDialog = () =>
+        host.querySelector('[role="dialog"][aria-label="Keyboard help"]')
+      press('?')
+      expect(helpDialog()).not.toBeNull()
+      // Focus moves inside the dialog; pressing ? again still closes Help.
+      const inside = helpDialog() as HTMLElement
+      inside.focus()
+      act(() => {
+        inside.dispatchEvent(
+          new KeyboardEvent('keydown', { key: '?', bubbles: true }),
+        )
+      })
+      expect(helpDialog()).toBeNull()
+      press('h')
+      expect(helpDialog()).not.toBeNull()
+      const insideAgain = helpDialog() as HTMLElement
+      insideAgain.focus()
+      act(() => {
+        insideAgain.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'h', bubbles: true }),
+        )
+      })
+      expect(helpDialog()).toBeNull()
+    })
+
+    it('uses the chosen page transition when turning pages', async () => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened()
+      const scrollTo = vi.mocked(Element.prototype.scrollTo)
+      const flow = host.querySelector('.book-flow') as HTMLElement
+      const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation)
+      flow.animate = animate
+      scrollTo.mockClear()
+      // Default is instant: omits smooth scroll and animation.
+      press('ArrowRight')
+      expect(scrollTo).toHaveBeenLastCalledWith({ left: 600 })
+      expect(animate).not.toHaveBeenCalled()
+      // Switch to Slide in Settings: does not re-scroll, and passes behavior: 'smooth'.
+      scrollTo.mockClear()
+      press('s')
+      act(() => {
+        host
+          .querySelector<HTMLInputElement>(
+            '.book-settings input[type="radio"][value="slide"]',
+          )
+          ?.click()
+      })
+      expect(scrollTo).not.toHaveBeenCalled()
+      act(() => {
+        settingsOf(host)?.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 's', bubbles: true }),
+        )
+      })
+      expect(settingsOf(host)).toBeNull()
+      press('ArrowRight')
+      expect(scrollTo).toHaveBeenLastCalledWith({
+        left: 1200,
+        behavior: 'smooth',
+      })
+      // Switch to Fade in Settings: does not re-scroll, jumps and animates each flow's opacity.
+      scrollTo.mockClear()
+      press('s')
+      act(() => {
+        host
+          .querySelector<HTMLInputElement>(
+            '.book-settings input[type="radio"][value="fade"]',
+          )
+          ?.click()
+      })
+      expect(scrollTo).not.toHaveBeenCalled()
+      press('Escape')
+      press('ArrowLeft')
+      expect(scrollTo).toHaveBeenLastCalledWith({ left: 600 })
+      expect(animate).toHaveBeenCalledWith(
+        [{ opacity: 0 }, { opacity: 1 }],
+        expect.objectContaining({ duration: 160, easing: 'ease-out' }),
+      )
+      // Switch back to Instant in Settings: cancels prior fade, does not re-scroll, and turns instantly.
+      animate.mockClear()
+      scrollTo.mockClear()
+      press('s')
+      act(() => {
+        host
+          .querySelector<HTMLInputElement>(
+            '.book-settings input[type="radio"][value="instant"]',
+          )
+          ?.click()
+      })
+      expect(scrollTo).not.toHaveBeenCalled()
+      act(() => {
+        settingsOf(host)?.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 's', bubbles: true }),
+        )
+      })
+      expect(settingsOf(host)).toBeNull()
+      press('ArrowRight')
+      expect(scrollTo).toHaveBeenLastCalledWith({ left: 1200 })
+      expect(animate).not.toHaveBeenCalled()
+    })
+
+    it('applies the chosen page colour to the entire book reader background without re-scrolling', async () => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened()
+      const reader = host.querySelector('.book-reader') as HTMLElement
+      const text = host.querySelector('.book-text') as HTMLElement
+      const scrollTo = vi.mocked(Element.prototype.scrollTo)
+      expect(reader.dataset.page).toBe('oledBlack')
+      expect(text.dataset.page).toBe('oledBlack')
+      scrollTo.mockClear()
+      press('s')
+      act(() => {
+        host
+          .querySelector<HTMLInputElement>(
+            '.book-settings input[type="radio"][value="sepia"]',
+          )
+          ?.click()
+      })
+      expect(reader.dataset.page).toBe('sepia')
+      expect(text.dataset.page).toBe('sepia')
+      expect(scrollTo).not.toHaveBeenCalled()
+    })
+
+    it('turns immediately on an outer-third click right after closing Settings or toggling bars', async () => {
+      paged()
+      const page = paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened()
+      // Open Settings, close it by clicking the page, then click right third within DOUBLE_TAP_MS.
+      press('s')
+      expect(host.querySelector('.book-settings')).not.toBeNull()
+      touch(host, { x: 100, at: 100 })
+      expect(host.querySelector('.book-settings')).toBeNull()
+      touch(host, { x: 500, at: 200 })
+      expect(page()).toBe(1)
+      // Toggle bars in the middle third, then click right third within DOUBLE_TAP_MS.
+      touch(host, { x: 300, at: 1000 })
+      expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+      touch(host, { x: 500, at: 1100 })
+      expect(page()).toBe(2)
+      expect(host.querySelector('.reader-top-bar')).not.toBeNull()
     })
 
     it('marks a cover only where the edition opens on a page image', async () => {
@@ -4518,18 +5008,46 @@ describe('BookReader', () => {
         const { host, characters } = await withCharacters(cast, inEnglish)
         await tapOn(host, 2, 6)
         expect(characters()).toEqual([asksFor('en', 2, fromNed, 1, 'Then ')])
-        press('s')
-        const box = [...host.querySelectorAll('[aria-label="Settings"] label')]
-          .find((label) => label.textContent === 'include earlier books')
+        const box = [...host.querySelectorAll('[aria-label="Look up"] label')]
+          .find((label) => label.textContent === 'Include earlier books')
           ?.querySelector<HTMLInputElement>('input[type="checkbox"]')
         expect(box?.checked).toBe(true)
         act(() => box?.click())
+        await land()
+        // The open word's characters are asked again at once, so the
+        // switch's change shows.
+        expect(characters()).toEqual([
+          asksFor('en', 2, fromNed, 1, 'Then '),
+          asksFor('en', 2, fromNed, 0, 'Then '),
+        ])
+        expect(
+          JSON.parse(localStorage.getItem('taiyaku.prefs.lookup') ?? '{}'),
+        ).toMatchObject({ includeEarlierBooks: false })
         press('Escape')
         await tapOn(host, 2, 6)
         expect(characters()).toEqual([
           asksFor('en', 2, fromNed, 1, 'Then '),
           asksFor('en', 2, fromNed, 0, 'Then '),
+          asksFor('en', 2, fromNed, 0, 'Then '),
         ])
+      })
+
+      it('offers Include earlier books only in an edition with character data', async () => {
+        on()
+        const { host } = await withCharacters(cast, inEnglish)
+        const offered = () =>
+          [...host.querySelectorAll('[aria-label="Look up"] label')].some(
+            (label) => label.textContent === 'Include earlier books',
+          )
+        await tapOn(host, 2, 6)
+        expect(offered()).toBe(true)
+        press('Escape')
+        press(' ')
+        await land()
+        expect(edition(host)).toBe('하나')
+        await tapOn(host, 2, 4)
+        expect(lookUpTitle()).toBe('네드')
+        expect(offered()).toBe(false)
       })
 
       /** The cards the look-up draws, by their headings. */
@@ -5828,10 +6346,10 @@ describe('BookReader', () => {
     press('c')
     expect(host.querySelector('.book-pinning')).toBeNull()
     press('Tab')
-    act(() => layoutButton(host, 'Compare editions').click())
+    layoutTo(host, 'Compare editions')
     press('c')
     expect(host.querySelector('.book-pinning')).not.toBeNull()
-    act(() => layoutButton(host, 'One edition').click())
+    layoutTo(host, 'One edition')
     expect(host.querySelector('.book-pinning')).toBeNull()
   })
 
@@ -5850,6 +6368,9 @@ describe('BookReader', () => {
       'Who asked. Nobody knew.',
       'Qui demanda. Personne.',
     ])
+    // Column labels stay hidden while reading and appear when the bars open.
+    expect(host.querySelector('.book-columns')).toBeNull()
+    press('Tab')
     const add = host.querySelector<HTMLElement>('[aria-label="Add a column"]')
     act(() => add?.click())
     expect(cells()[1]).toEqual([
@@ -5859,7 +6380,8 @@ describe('BookReader', () => {
     ])
     expect(localStorage.getItem('taiyaku.book-columns.w')).toBe('["fr","ko"]')
     expect(host.querySelector('[aria-label="Add a column"]')).toBeNull()
-    press('Tab')
+    // With all editions shown, no column has an alternative to pick so no select renders.
+    expect(host.querySelector('.book-columns select')).toBeNull()
     expect(host.querySelector('.reader-title-edition')?.textContent).toBe(
       'English · French · Korean',
     )
@@ -5872,6 +6394,34 @@ describe('BookReader', () => {
       '누가 물었다.아무도 몰랐다.',
     ])
     expect(host.querySelector('[aria-label="Remove Korean"]')).toBeNull()
+    // Once an edition is unshown again, the dropdown returns with its custom chevron.
+    expect(
+      host.querySelector(
+        '.book-column-select-wrap > select.book-column-select',
+      ),
+    ).not.toBeNull()
+    expect(
+      host.querySelector(
+        '.book-column-select-wrap > svg.book-column-select-chevron',
+      ),
+    ).not.toBeNull()
+  })
+
+  it('draws a plain label rather than a dropdown when only two editions exist, only while bars are open', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const { host } = await opened()
+    expect(host.querySelector('.book-columns')).toBeNull()
+    press('Tab')
+    const names = [
+      ...host.querySelectorAll('.book-columns > .book-column-name'),
+    ].map((el) => el.textContent)
+    expect(names).toEqual(['English', 'Korean'])
+    expect(host.querySelector('.book-columns select')).toBeNull()
+    press('Escape')
+    expect(host.querySelector('.book-columns')).toBeNull()
   })
 
   it('changes a column’s edition from its choice in the bar', async () => {
@@ -5880,6 +6430,7 @@ describe('BookReader', () => {
       JSON.stringify({ mode: 'compare' }),
     )
     const { host } = await opened(undefined, three)
+    press('Tab')
     const choice = host.querySelector<HTMLSelectElement>(
       '[aria-label="Column 2"]',
     ) as HTMLSelectElement
@@ -6026,11 +6577,7 @@ describe('BookReader', () => {
     // Compared, no block's light is drawn: it is seen once compare is left
     // before it fades.
     press('Tab')
-    act(() =>
-      [...host.querySelectorAll<HTMLElement>('[aria-label="Layout"] button')]
-        .find((b) => b.textContent === 'One edition')
-        ?.click(),
-    )
+    layoutTo(host, 'One edition')
     expect(lit(host)).toEqual(['3', '4', '5'])
   })
 
@@ -6079,11 +6626,7 @@ describe('BookReader', () => {
     const { host } = await opened(undefined, three)
     press(' ')
     press('Tab')
-    act(() =>
-      [...host.querySelectorAll<HTMLElement>('[aria-label="Layout"] button')]
-        .find((b) => b.textContent === 'Compare editions')
-        ?.click(),
-    )
+    layoutTo(host, 'Compare editions')
     // French is read, swapped to from English, and Korean is the edition
     // after it.
     expect(
@@ -6098,15 +6641,15 @@ describe('BookReader', () => {
   it('lets go of a lit pair of sentences when compare is left', async () => {
     const { host } = await opened(undefined, sentenced)
     press('Tab')
-    act(() => layoutButton(host, 'Compare editions').click())
+    layoutTo(host, 'Compare editions')
     const second = host.querySelector(
       '[data-pick="left:1"] [data-sentence="2"]',
     )
     touch(host, { on: second, at: 80_000 })
     touch(host, { on: second, at: 80_150 })
     expect(host.querySelectorAll('[data-sentence][data-lit]')).toHaveLength(2)
-    act(() => layoutButton(host, 'One edition').click())
-    act(() => layoutButton(host, 'Compare editions').click())
+    layoutTo(host, 'One edition')
+    layoutTo(host, 'Compare editions')
     expect(host.querySelectorAll('[data-sentence][data-lit]')).toHaveLength(0)
   })
 
@@ -6150,7 +6693,7 @@ describe('BookReader', () => {
         new KeyboardEvent('keydown', { key: 's', bubbles: true }),
       )
     })
-    expect(host.querySelector('[aria-label="Settings"]')).toBeNull()
+    expect(settingsOf(host)).toBeNull()
     act(() => {
       entry?.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
@@ -6786,43 +7329,66 @@ describe('vertical Japanese', () => {
     const text = () => host.querySelector<HTMLElement>('.book-text')
     expect(text()?.dataset.vertical).toBe('true')
     press('s')
-    const settings = host.querySelector('[aria-label="Settings"]')
+    const settings = settingsOf(host)
     const row = (name: string) =>
-      [...(settings?.querySelectorAll('label') ?? [])].find(
-        (label) => label.querySelector('span')?.textContent === name,
+      [...(settings?.querySelectorAll('label') ?? [])]
+        .find((label) => label.textContent === name)
+        ?.querySelector<HTMLInputElement>('input')
+    expect(row('Justify text')?.checked).toBe(true)
+    const direction = (value: string) =>
+      settings?.querySelector<HTMLInputElement>(
+        `fieldset input[type="radio"][value="${value}"]`,
       )
-    expect(
-      row('justify')?.querySelector<HTMLInputElement>('input[type="checkbox"]')
-        ?.checked,
-    ).toBe(true)
-    const select = row('writing direction')?.querySelector('select')
-    expect(select?.value).toBe('auto')
-    const pick = (value: string) =>
-      act(() => {
-        if (!select) throw new Error('missing writing direction select')
-        Object.getOwnPropertyDescriptor(
-          HTMLSelectElement.prototype,
-          'value',
-        )?.set?.call(select, value)
-        select.dispatchEvent(new Event('change', { bubbles: true }))
-      })
-    pick('horizontal')
+    expect(direction('auto')?.checked).toBe(true)
+    act(() => direction('horizontal')?.click())
     expect(text()?.dataset.vertical).toBeUndefined()
-    pick('vertical')
+    act(() => direction('vertical')?.click())
     expect(text()?.dataset.vertical).toBe('true')
-    pick('horizontal')
+    act(() => direction('horizontal')?.click())
     expect(text()?.dataset.vertical).toBeUndefined()
-    const textSection = [
-      ...(settings?.querySelectorAll('.reader-section') ?? []),
-    ].find((section) => section.querySelector('h3')?.textContent === 'Text')
-    act(() => {
-      textSection
-        ?.querySelector<HTMLButtonElement>('.reader-section-head button')
-        ?.click()
-    })
-    expect(select?.value).toBe('auto')
+    act(() =>
+      [...(settings?.querySelectorAll<HTMLElement>('button') ?? [])]
+        .find((b) => b.textContent === 'Reset to defaults')
+        ?.click(),
+    )
+    expect(direction('auto')?.checked).toBe(true)
     expect(text()?.dataset.vertical).toBe('true')
   })
+
+  it.each([
+    ['jpn', 'jpn'],
+    ['untagged', null],
+  ])(
+    'shows Writing direction and Furigana in settings for a %s Japanese edition',
+    async (_name, language) => {
+      const base = twoEditions(japaneseMarks)
+      const book = {
+        ...base,
+        editions: {
+          ...base.editions,
+          ja: {
+            ...base.editions.ja,
+            language,
+            blocks: [
+              {
+                text: '吾輩は猫である。',
+                heading: false,
+                sentences: [[0, 8]],
+              },
+            ],
+          },
+        },
+      }
+      const { host } = await opened({ edition: 'ja', slot: 0 }, book)
+      press('s')
+      const settings = settingsOf(host)
+      const names = [
+        ...(settings?.querySelectorAll('.book-settings-name') ?? []),
+      ].map((el) => el.textContent?.trim())
+      expect(names).toContain('Writing direction')
+      expect(names).toContain('Furigana')
+    },
+  )
 
   const NEXT = 'the next page or screen'
   const BEFORE = 'the page or screen before'
@@ -8434,7 +9000,7 @@ describe('a book’s links', () => {
     host.querySelector<HTMLElement>('.book-text')!.scrollTo = vi.fn()
     touch(host, { on: linkIn(host, 2) })
     expect(scrolledTo().at(-1)).toBe('3')
-    act(() => layoutButton(host, 'Compare editions').click())
+    layoutTo(host, 'Compare editions')
     act(() => backButton(host)?.click())
     // Placed by the row holding block 0, not by a fraction of a line's
     // height taken into a row's.

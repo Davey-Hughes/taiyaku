@@ -1,0 +1,228 @@
+{
+  "themes": [
+    {
+      "id": "paper",
+      "label": "Paper",
+      "isDark": false,
+      "background": [255, 255, 255],
+      "ink": [26, 26, 26]
+    },
+    {
+      "id": "warmPaper",
+      "label": "Warm",
+      "isDark": false,
+      "background": [251, 248, 241],
+      "ink": [38, 33, 28]
+    },
+    {
+      "id": "sepia",
+      "label": "Sepia",
+      "isDark": false,
+      "background": [244, 236, 216],
+      "ink": [59, 46, 30]
+    },
+    {
+      "id": "sage",
+      "label": "Sage",
+      "isDark": false,
+      "background": [235, 242, 234],
+      "ink": [31, 45, 34]
+    },
+    {
+      "id": "slate",
+      "label": "Slate",
+      "isDark": false,
+      "background": [232, 234, 237],
+      "ink": [31, 35, 40]
+    },
+    {
+      "id": "dusk",
+      "label": "Dusk",
+      "isDark": true,
+      "background": [30, 34, 42],
+      "ink": [216, 222, 233]
+    },
+    {
+      "id": "midnight",
+      "label": "Midnight",
+      "isDark": true,
+      "background": [23, 22, 20],
+      "ink": [214, 207, 194]
+    },
+    {
+      "id": "oledBlack",
+      "label": "Black",
+      "isDark": true,
+      "background": [0, 0, 0],
+      "ink": [207, 207, 207]
+    }
+  ],
+  "iosFonts": [
+    {
+      "id": "publisher",
+      "label": "Publisher Default",
+      "category": "Book CSS",
+      "cssFontFamily": null
+    },
+    {
+      "id": "iowanOldStyle",
+      "label": "Iowan Old Style",
+      "category": "Serif",
+      "cssFontFamily": "\"Iowan Old Style\", \"Palatino\", Georgia, serif"
+    },
+    {
+      "id": "palatino",
+      "label": "Palatino",
+      "category": "Serif",
+      "cssFontFamily": "\"Palatino\", \"Palatino Linotype\", Georgia, serif"
+    },
+    {
+      "id": "baskerville",
+      "label": "Baskerville",
+      "category": "Serif",
+      "cssFontFamily": "\"Baskerville\", Georgia, serif"
+    },
+    {
+      "id": "charter",
+      "label": "Charter",
+      "category": "Serif",
+      "cssFontFamily": "\"Charter\", Georgia, serif"
+    },
+    {
+      "id": "georgia",
+      "label": "Georgia",
+      "category": "Serif",
+      "cssFontFamily": "\"Georgia\", serif"
+    },
+    {
+      "id": "newYork",
+      "label": "New York",
+      "category": "Serif",
+      "cssFontFamily": "ui-serif, \"New York\", Georgia, serif"
+    },
+    {
+      "id": "sanFrancisco",
+      "label": "San Francisco",
+      "category": "Sans-Serif",
+      "cssFontFamily": "-apple-system, ui-sans-serif, sans-serif"
+    },
+    {
+      "id": "avenirNext",
+      "label": "Avenir Next",
+      "category": "Sans-Serif",
+      "cssFontFamily": "\"Avenir Next\", -apple-system, sans-serif"
+    },
+    {
+      "id": "verdana",
+      "label": "Verdana",
+      "category": "Sans-Serif",
+      "cssFontFamily": "\"Verdana\", -apple-system, sans-serif"
+    },
+    {
+      "id": "hiraginoMincho",
+      "label": "Hiragino Mincho",
+      "category": "Japanese Serif",
+      "cssFontFamily": "\"Hiragino Mincho ProN\", \"YuMincho\", serif"
+    },
+    {
+      "id": "hiraginoSans",
+      "label": "Hiragino Sans",
+      "category": "Japanese Sans",
+      "cssFontFamily": "\"Hiragino Sans\", \"Hiragino Kaku Gothic ProN\", sans-serif"
+    },
+    {
+      "id": "sfMono",
+      "label": "SF Mono",
+      "category": "Monospace",
+      "cssFontFamily": "ui-monospace, \"SF Mono\", Menlo, monospace"
+    }
+  ],
+  "webFonts": [
+    {
+      "id": "publisher",
+      "label": "Publisher Default",
+      "category": "Book CSS",
+      "cssFontFamily": null
+    },
+    {
+      "id": "literata",
+      "label": "Literata",
+      "category": "Serif",
+      "cssFontFamily": "\"Literata\", Georgia, serif"
+    },
+    {
+      "id": "ebGaramond",
+      "label": "EB Garamond",
+      "category": "Serif",
+      "cssFontFamily": "\"EB Garamond\", Georgia, serif"
+    },
+    {
+      "id": "libreBaskerville",
+      "label": "Libre Baskerville",
+      "category": "Serif",
+      "cssFontFamily": "\"Libre Baskerville\", Georgia, serif"
+    },
+    {
+      "id": "lora",
+      "label": "Lora",
+      "category": "Serif",
+      "cssFontFamily": "\"Lora\", Georgia, serif"
+    },
+    {
+      "id": "sourceSerif4",
+      "label": "Source Serif 4",
+      "category": "Serif",
+      "cssFontFamily": "\"Source Serif 4\", Georgia, serif"
+    },
+    {
+      "id": "inter",
+      "label": "Inter",
+      "category": "Sans-Serif",
+      "cssFontFamily": "\"Inter\", system-ui, sans-serif"
+    },
+    {
+      "id": "dmSans",
+      "label": "DM Sans",
+      "category": "Sans-Serif",
+      "cssFontFamily": "\"DM Sans\", system-ui, sans-serif"
+    },
+    {
+      "id": "atkinsonHyperlegible",
+      "label": "Atkinson Hyperlegible",
+      "category": "Sans-Serif",
+      "cssFontFamily": "\"Atkinson Hyperlegible\", system-ui, sans-serif"
+    },
+    {
+      "id": "shipporiMincho",
+      "label": "Shippori Mincho",
+      "category": "Japanese Serif",
+      "cssFontFamily": "\"Shippori Mincho B1\", serif"
+    },
+    {
+      "id": "zenKakuGothic",
+      "label": "Zen Kaku Gothic",
+      "category": "Japanese Sans",
+      "cssFontFamily": "\"Zen Kaku Gothic New\", sans-serif"
+    },
+    {
+      "id": "jetbrainsMono",
+      "label": "JetBrains Mono",
+      "category": "Monospace",
+      "cssFontFamily": "\"JetBrains Mono\", ui-monospace, monospace"
+    }
+  ],
+  "pageTransitions": [
+    {
+      "id": "slide",
+      "label": "Slide"
+    },
+    {
+      "id": "fade",
+      "label": "Fade"
+    },
+    {
+      "id": "instant",
+      "label": "Instant"
+    }
+  ]
+}

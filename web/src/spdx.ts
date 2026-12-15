@@ -15,7 +15,7 @@ export const FONT_LICENCE = 'OFL-1.1'
 export const TAIYAKU_FRAGMENT = 'taiyaku'
 
 /**
- * The licence page's fragment for the first of the three fonts, whose
+ * The licence page's fragment for the first of the bundled fonts, whose
  * licences follow one another there: where a link to the fonts' licence
  * lands.
  */

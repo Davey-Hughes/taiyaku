@@ -98,6 +98,7 @@ export async function opened(
   ) {
     await act(() => new Promise((done) => setTimeout(done, 10)))
   }
+  await act(() => document.fonts.ready)
   await settled()
   return host.querySelector('.book-text') as HTMLElement
 }

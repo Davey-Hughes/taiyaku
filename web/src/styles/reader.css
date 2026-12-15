@@ -246,10 +246,129 @@
   color: var(--bg);
 }
 
+.reader-layout button:is(:disabled, [aria-disabled="true"]) {
+  background: none;
+  color: var(--muted);
+  opacity: 0.4;
+  cursor: default;
+}
+
 .reader-icon-button {
   min-width: 40px;
   min-height: 40px;
   color: var(--text);
+}
+
+/* The book reader's editions menu (`TopBar.tsx`). The title shrinks first,
+   down to its floor of 4.5rem; past that the menu's words are cut, since at
+   375–390 px the bar's other buttons and the longest view's words would
+   leave the title nothing. */
+.reader-layout-menu {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.reader-top-bar:has(> .reader-layout-menu) > .reader-title {
+  min-width: 4.5rem;
+}
+
+@media (width < 900px) or (height < 500px) {
+  .reader-top-bar:has(> .reader-layout-menu) {
+    --reader-bar-gap: var(--space-1);
+  }
+}
+
+.reader-layout-menu > button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  max-width: min(100%, 18rem, 40vw);
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--reader-hair);
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-ui);
+  cursor: pointer;
+}
+
+.reader-layout-menu-words {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.reader-layout-menu > button svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+}
+
+.reader-layout-menu-list {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  max-width: calc(100vw - 2 * var(--space-3));
+  padding: var(--space-1) 0;
+  border: 1px solid var(--reader-hair);
+  background: var(--reader-panel);
+  color: var(--text);
+  font-size: var(--text-ui);
+}
+
+.reader-layout-menu-list button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+/* The check a chosen item shows, drawn from borders rather than a Unicode
+ * glyph so opening the menu never triggers a lazy font subset download. */
+.reader-layout-menu-list button::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 0.7em;
+  height: 0.4em;
+  margin-top: -0.15em;
+  border-left: 1.75px solid transparent;
+  border-bottom: 1.75px solid transparent;
+  transform: rotate(-45deg);
+}
+
+.reader-layout-menu-list button[aria-checked="true"]::before {
+  border-left-color: currentColor;
+  border-bottom-color: currentColor;
+}
+
+.reader-layout-menu-list button:hover,
+.reader-layout-menu-list button:focus-visible {
+  background: var(--reader-hair);
+}
+
+.reader-layout-menu-list hr {
+  width: 100%;
+  margin: var(--space-1) 0;
+  border: 0;
+  border-top: 1px solid var(--reader-hair);
 }
 
 .reader :focus-visible {
@@ -274,8 +393,14 @@
 @media (pointer: coarse) {
   .reader-back,
   .reader-layout button,
+  .reader-layout-menu-list button,
   .reader-icon-button {
     min-width: 44px;
+    min-height: 44px;
+  }
+
+  .reader-layout-menu > button {
+    min-width: min(100%, 44px);
     min-height: 44px;
   }
 
@@ -452,6 +577,7 @@
   min-width: 32px;
   height: 100%;
   margin-inline-start: auto;
+  margin-inline-end: -12px;
   padding: 0;
   border: 0;
   background: none;
@@ -657,6 +783,556 @@
   margin: var(--space-1) 0 0;
 }
 
+/* The book's settings (`BookSettings.tsx`), drawn as a reading app's rather
+ * than as a form: rows parted by hairlines, a choice of a few as a segmented
+ * row, the page colours as swatches of the page itself. */
+/* Book settings open to the side without dimming the reading area whenever
+ * the window has room, matching iOS's floating appearance sheet so visual
+ * changes read live beside the controls. On narrower screens it keeps the
+ * centred modal scrim above. */
+.book-settings {
+  --bs-pad-y: clamp(12px, calc(12px + (100vh - 900px) * 0.04), 22px);
+  --bs-pad-x: clamp(16px, 1.8vw, 24px);
+  --bs-row-gap: clamp(7px, calc(7.5px + (100vh - 900px) * 0.018), 13px);
+  --bs-control-h: clamp(28px, calc(30px + (100vh - 900px) * 0.025), 36px);
+  --bs-swatch-h: clamp(32px, calc(33px + (100vh - 900px) * 0.04), 42px);
+  --bs-switch-pad: clamp(2px, calc(3px + (100vh - 900px) * 0.01), 5px);
+}
+
+@media (width >= 900px) and (height >= 500px) {
+  .book-settings-dialog {
+    position: absolute;
+    z-index: 3;
+    display: block;
+    background: transparent;
+    pointer-events: none;
+  }
+
+  .book-settings-dialog > .book-settings {
+    position: absolute;
+    top: var(--panel-top);
+    right: calc(var(--space-4) + var(--safe-right));
+    width: clamp(384px, 34vw, 480px);
+    max-width: calc(
+      100% -
+      2 *
+      var(--space-4) -
+      var(--safe-left) -
+      var(--safe-right)
+    );
+    max-height: max(8rem, calc(100% - var(--panel-top) - var(--panel-bottom)));
+    padding: var(--bs-pad-y) var(--bs-pad-x);
+    box-shadow: 0 12px 32px var(--scrim);
+    pointer-events: auto;
+  }
+
+  .book-reader[data-vertical] .book-settings-dialog > .book-settings {
+    right: auto;
+    left: calc(var(--space-4) + var(--safe-left));
+  }
+}
+
+.book-settings-row {
+  min-inline-size: 0;
+  margin: var(--bs-row-gap) 0 0;
+  padding: var(--bs-row-gap) 0 0;
+  border: 0;
+  border-top: 1px solid var(--reader-hair);
+}
+
+.book-settings-sliders {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(12px, 1.5vw, 20px);
+}
+
+.book-settings-slider-group {
+  min-inline-size: 0;
+}
+
+.book-settings-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.book-settings-name {
+  font-weight: 600;
+}
+
+/* Floated, so the legend sits inside the row's box under its hairline rather
+ * than on the border, where a fieldset draws it. */
+.book-settings-choices legend {
+  float: left;
+  width: 100%;
+  margin-bottom: clamp(6px, 0.8vh, 10px);
+  padding: 0;
+}
+
+.book-settings-choices-inline legend {
+  width: auto;
+  margin-bottom: 0;
+  margin-inline-end: var(--space-3);
+  line-height: var(--bs-control-h);
+}
+
+.book-settings-choices .reader-note {
+  clear: both;
+  margin-top: 3px;
+  line-height: 1.3;
+}
+
+.book-settings-slider-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.book-settings-slider-head output {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.book-settings-slider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-family: ui-serif, Georgia, serif;
+}
+
+.book-settings-slider input {
+  flex: 1;
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.book-settings-large {
+  font-size: 1.35em;
+}
+
+/* As `ThemeControl`'s row: the radios stay over their labels at zero
+ * opacity, so a tap and the arrow keys reach the real control. */
+.book-settings-segments,
+.book-settings-swatches {
+  clear: both;
+}
+
+.book-settings-choices-inline .book-settings-segments {
+  clear: none;
+  float: right;
+  max-width: 100%;
+}
+
+.book-settings-segments {
+  display: flex;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+}
+
+.book-settings-segments label,
+.book-settings-swatches label {
+  position: relative;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.book-settings-segments label {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-height: var(--bs-control-h);
+  padding: 0 clamp(10px, 1vw, 14px);
+  white-space: nowrap;
+  text-align: center;
+}
+
+.book-settings-segments label + label {
+  border-left: 1px solid var(--line-strong);
+}
+
+.book-settings :is(.book-settings-segments, .book-settings-swatches) input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.book-settings-segments label:has(input:checked) {
+  background: var(--text);
+  color: var(--bg);
+}
+
+:is(.book-settings-segments, .book-settings-swatches)
+  label:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.book-settings-select-wrap {
+  position: relative;
+  flex: 1;
+  min-inline-size: 0;
+  max-inline-size: 260px;
+}
+
+.book-settings-select {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--bs-control-h);
+  margin: 0;
+  padding: 4px var(--space-6) 4px var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.book-settings-select-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.book-settings-select-chevron {
+  position: absolute;
+  inset-inline-end: 10px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.book-settings-font-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  inset-inline: 0;
+  z-index: 5;
+  max-height: min(320px, 45vh);
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 8px 24px var(--scrim);
+}
+
+.book-settings-font-group + .book-settings-font-group {
+  margin-top: var(--space-1);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--reader-hair);
+}
+
+.book-settings-font-group-label {
+  padding: var(--space-1) var(--space-3);
+  color: var(--muted);
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.book-settings-font-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 30px;
+  padding: var(--space-1) var(--space-3);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.book-settings-font-option::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 0.7em;
+  height: 0.4em;
+  margin-top: -0.15em;
+  border-left: 1.75px solid transparent;
+  border-bottom: 1.75px solid transparent;
+  transform: rotate(-45deg);
+}
+
+.book-settings-font-option[aria-selected="true"]::before {
+  border-left-color: currentColor;
+  border-bottom-color: currentColor;
+}
+
+.book-settings-font-option:hover,
+.book-settings-font-option:focus-visible {
+  background: var(--reader-hair);
+}
+
+.book-settings-font-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.book-settings-swatches {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: clamp(6px, 0.9vh, 10px) clamp(10px, 1vw, 14px);
+}
+
+.book-settings-swatches label {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-meta);
+}
+
+.book-settings-swatches label:has(input:checked) {
+  color: var(--text);
+}
+
+.book-settings-swatch {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  inline-size: 100%;
+  block-size: var(--bs-swatch-h);
+  border: 1px solid var(--reader-hair);
+  border-radius: 7px;
+  font-family: ui-serif, Georgia, serif;
+  font-size: var(--text-body);
+}
+
+.book-settings-swatches label:has(input:checked) .book-settings-swatch {
+  box-shadow:
+    0 0 0 2px var(--reader-panel),
+    0 0 0 3.5px var(--text);
+}
+
+.book-settings-swatch[data-page="paper"] {
+  background: var(--book-paper);
+  color: var(--book-paper-ink);
+}
+
+.book-settings-swatch[data-page="warmPaper"] {
+  background: var(--book-warm-paper);
+  color: var(--book-warm-paper-ink);
+}
+
+.book-settings-swatch[data-page="sepia"] {
+  background: var(--book-sepia);
+  color: var(--book-sepia-ink);
+}
+
+.book-settings-swatch[data-page="sage"] {
+  background: var(--book-sage);
+  color: var(--book-sage-ink);
+}
+
+.book-settings-swatch[data-page="slate"] {
+  background: var(--book-slate);
+  color: var(--book-slate-ink);
+}
+
+.book-settings-swatch[data-page="dusk"] {
+  background: var(--book-dusk);
+  color: var(--book-dusk-ink);
+}
+
+.book-settings-swatch[data-page="midnight"] {
+  background: var(--book-midnight);
+  color: var(--book-midnight-ink);
+}
+
+.book-settings-swatch[data-page="oledBlack"] {
+  background: var(--book-oled-black);
+  color: var(--book-oled-black-ink);
+}
+
+.book-settings-switches {
+  margin-top: var(--bs-row-gap);
+  border-top: 1px solid var(--reader-hair);
+}
+
+.book-settings-switch {
+  padding: var(--bs-switch-pad) 0;
+  border-bottom: 1px solid var(--reader-hair);
+}
+
+.book-settings-switch .reader-note {
+  margin-top: 2px;
+  line-height: 1.25;
+}
+
+.book-settings-switch label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: var(--bs-control-h);
+  cursor: pointer;
+}
+
+.book-settings-switch label:has(input:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
+
+.book-settings-choices:disabled .book-settings-segments {
+  opacity: 0.5;
+}
+
+.book-settings-choices:disabled label {
+  cursor: default;
+}
+
+/* A switch, as a phone draws one: a track whose knob slides across. */
+.book-settings-switch input {
+  flex: none;
+  position: relative;
+  inline-size: 40px;
+  block-size: 22px;
+  margin: 0;
+  border-radius: 11px;
+  background: var(--line-strong);
+  appearance: none;
+  cursor: inherit;
+  transition: background-color 0.15s;
+}
+
+.book-settings-switch input::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 3px;
+  inset-inline-start: 3px;
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform 0.15s;
+}
+
+.book-settings-switch input:checked {
+  background: var(--accent);
+}
+
+.book-settings-switch input:checked::before {
+  transform: translateX(18px);
+}
+
+.book-settings-switch input:disabled {
+  opacity: 0.5;
+}
+
+.book-settings-switch input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Touch targets keep 44 px height and stacked layout on coarse pointers. */
+@media (pointer: coarse) {
+  .book-settings-sliders {
+    grid-template-columns: 1fr;
+    gap: var(--space-2);
+  }
+
+  .book-settings-inline {
+    display: block;
+  }
+
+  .book-settings-select-wrap {
+    max-inline-size: none;
+    margin-top: var(--space-2);
+  }
+
+  .book-settings-select {
+    min-height: 44px;
+    padding: var(--space-2) var(--space-6) var(--space-2) var(--space-3);
+  }
+
+  .book-settings-font-option {
+    min-height: 44px;
+  }
+
+  .book-settings-choices-inline legend {
+    width: 100%;
+    margin-bottom: var(--space-2);
+    margin-inline-end: 0;
+    line-height: inherit;
+  }
+
+  .book-settings-choices-inline .book-settings-segments {
+    clear: both;
+    float: none;
+  }
+
+  .book-settings-segments label {
+    min-height: 44px;
+  }
+
+  .book-settings-switch label {
+    min-height: 44px;
+  }
+
+  .book-settings-switch input {
+    inline-size: 44px;
+    block-size: 26px;
+    border-radius: 13px;
+  }
+
+  .book-settings-switch input::before {
+    inline-size: 20px;
+    block-size: 20px;
+  }
+
+  .book-settings-switch input:checked::before {
+    transform: translateX(18px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .book-settings-switch input,
+  .book-settings-switch input::before {
+    transition: none;
+  }
+}
+
+/* The system's palette drops every background above, which is all that
+ * marks a chosen segment or swatch and a switch's state; the browser's own
+ * checkbox and an outline say them instead. */
+@media (forced-colors: active) {
+  .book-settings-switch input {
+    appearance: auto;
+    inline-size: auto;
+    block-size: auto;
+  }
+
+  .book-settings-switch input::before {
+    content: none;
+  }
+
+  .book-settings-segments label:has(input:checked),
+  .book-settings-swatches label:has(input:checked) .book-settings-swatch {
+    outline: 3px solid var(--accent);
+    outline-offset: -3px;
+  }
+}
+
 /* A panel's own button — Close, Reset, Export, Delete, a gap's offers.
  * `base.css`'s element rules reach only `.library` and `.login`. */
 .reader-button {
@@ -681,7 +1357,8 @@
  * held by `aria-disabled` is drawn so here, by `--forced-held`, as `base.css`
  * draws one in the library's screens. */
 @media (forced-colors: active) {
-  .reader-button[aria-disabled="true"] {
+  .reader-button[aria-disabled="true"],
+  .reader-layout button[aria-disabled="true"] {
     color: var(--forced-held);
     border-color: var(--forced-held);
   }
@@ -767,6 +1444,10 @@
   display: block;
   width: 100%;
   margin-top: var(--space-3);
+}
+
+.book-settings .reader-button-wide {
+  margin-top: max(var(--space-3), var(--bs-row-gap));
 }
 
 /* The one-time API key secret. `admin.css`'s `.account .secret` is the

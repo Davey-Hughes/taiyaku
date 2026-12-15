@@ -36,22 +36,22 @@ const GPL = local('../../LICENSE')
 const SHIPPORI = read(resolve('@fontsource/shippori-mincho-b1/LICENSE'))
 const ZEN = read(resolve('@fontsource/zen-kaku-gothic-new/LICENSE'))
 const MARKS = local('../src/styles/fonts/OFL.txt')
+const LITERATA = read(resolve('@fontsource/literata/LICENSE'))
+const EB_GARAMOND = read(resolve('@fontsource/eb-garamond/LICENSE'))
+const LIBRE_BASKERVILLE = read(resolve('@fontsource/libre-baskerville/LICENSE'))
+const LORA = read(resolve('@fontsource/lora/LICENSE'))
+const SOURCE_SERIF_4 = read(resolve('@fontsource/source-serif-4/LICENSE'))
+const INTER = read(resolve('@fontsource/inter/LICENSE'))
+const DM_SANS = read(resolve('@fontsource/dm-sans/LICENSE'))
+const ATKINSON = read(resolve('@fontsource/atkinson-hyperlegible/LICENSE'))
+const JETBRAINS_MONO = read(resolve('@fontsource/jetbrains-mono/LICENSE'))
 const HAYRO = local('../src/licences/hayro-LICENSE-MIT.txt')
 const FOXIT = local('../src/licences/foxit-fonts-LICENSE.txt')
 const CMAPS = local('../src/licences/adobe-cmaps-LICENSE.txt')
 const LIBARCHIVE = local('../src/licences/libarchive-COPYING.txt')
 
 /** What the page draws after its header and contents: a section per work. */
-const WORKS_DRAWN = [
-  'settings-section',
-  'settings-section',
-  'settings-section',
-  'settings-section',
-  'settings-section',
-  'settings-section',
-  'settings-section',
-  'settings-section',
-]
+const WORKS_DRAWN = Array.from({ length: 17 }, () => 'settings-section')
 
 /**
  * The licence page as a first visit in this tab draws it: a module of its
@@ -199,6 +199,15 @@ describe('Licence', () => {
       'Shippori Mincho B1',
       'Zen Kaku Gothic New',
       'taiyaku marks',
+      'Literata',
+      'EB Garamond',
+      'Libre Baskerville',
+      'Lora',
+      'Source Serif 4',
+      'Inter',
+      'DM Sans',
+      'Atkinson Hyperlegible',
+      'JetBrains Mono',
       'hayro',
       'Foxit fonts',
       'Adobe CMaps',
@@ -241,6 +250,60 @@ describe('Licence', () => {
       `Seven characters cut from Zen Kaku Gothic New, ${OFL}`,
       'The Zen Project Authors',
       MARKS,
+    ],
+    [
+      'Literata',
+      `A face offered by the book reader, ${OFL}`,
+      'The Literata Project Authors',
+      LITERATA,
+    ],
+    [
+      'EB Garamond',
+      `A face offered by the book reader, ${OFL}`,
+      'The EB Garamond Project Authors',
+      EB_GARAMOND,
+    ],
+    [
+      'Libre Baskerville',
+      `A face offered by the book reader, ${OFL}`,
+      'The Libre Baskerville Project Authors',
+      LIBRE_BASKERVILLE,
+    ],
+    [
+      'Lora',
+      `A face offered by the book reader, ${OFL}`,
+      'The Lora Project Authors',
+      LORA,
+    ],
+    [
+      'Source Serif 4',
+      `A face offered by the book reader, ${OFL}`,
+      'Google Inc.',
+      SOURCE_SERIF_4,
+    ],
+    [
+      'Inter',
+      `A face offered by the book reader, ${OFL}`,
+      'The Inter Project Authors',
+      INTER,
+    ],
+    [
+      'DM Sans',
+      `A face offered by the book reader, ${OFL}`,
+      'The DM Sans Project Authors',
+      DM_SANS,
+    ],
+    [
+      'Atkinson Hyperlegible',
+      `A face offered by the book reader, ${OFL}`,
+      'Braille Institute of America',
+      ATKINSON,
+    ],
+    [
+      'JetBrains Mono',
+      `A face offered by the book reader, ${OFL}`,
+      'The JetBrains Mono Project Authors',
+      JETBRAINS_MONO,
     ],
   ])(
     'says what %s is for and that it is OFL-1.1, above its own licence’s full text',
@@ -327,6 +390,15 @@ describe('Licence', () => {
       ['Shippori Mincho B1 (OFL-1.1)', '#shippori-mincho-b1'],
       ['Zen Kaku Gothic New (OFL-1.1)', '#zen-kaku-gothic-new'],
       ['taiyaku marks (OFL-1.1)', '#taiyaku-marks'],
+      ['Literata (OFL-1.1)', '#literata'],
+      ['EB Garamond (OFL-1.1)', '#eb-garamond'],
+      ['Libre Baskerville (OFL-1.1)', '#libre-baskerville'],
+      ['Lora (OFL-1.1)', '#lora'],
+      ['Source Serif 4 (OFL-1.1)', '#source-serif-4'],
+      ['Inter (OFL-1.1)', '#inter'],
+      ['DM Sans (OFL-1.1)', '#dm-sans'],
+      ['Atkinson Hyperlegible (OFL-1.1)', '#atkinson-hyperlegible'],
+      ['JetBrains Mono (OFL-1.1)', '#jetbrains-mono'],
       ['hayro (MIT OR Apache-2.0)', '#hayro'],
       ['Foxit fonts (BSD-3-Clause)', '#foxit-fonts'],
       ['Adobe CMaps (BSD-3-Clause)', '#adobe-cmaps'],
@@ -347,6 +419,15 @@ describe('Licence', () => {
       [1, true, 'Shippori Mincho B1'],
       [1, true, 'Zen Kaku Gothic New'],
       [1, true, 'taiyaku marks'],
+      [1, true, 'Literata'],
+      [1, true, 'EB Garamond'],
+      [1, true, 'Libre Baskerville'],
+      [1, true, 'Lora'],
+      [1, true, 'Source Serif 4'],
+      [1, true, 'Inter'],
+      [1, true, 'DM Sans'],
+      [1, true, 'Atkinson Hyperlegible'],
+      [1, true, 'JetBrains Mono'],
       [1, true, 'hayro'],
       [1, true, 'Foxit fonts'],
       [1, true, 'Adobe CMaps'],
@@ -424,6 +505,15 @@ describe('Licence', () => {
     ['#shippori-mincho-b1', 'Shippori Mincho B1'],
     ['#zen-kaku-gothic-new', 'Zen Kaku Gothic New'],
     ['#taiyaku-marks', 'taiyaku marks'],
+    ['#literata', 'Literata'],
+    ['#eb-garamond', 'EB Garamond'],
+    ['#libre-baskerville', 'Libre Baskerville'],
+    ['#lora', 'Lora'],
+    ['#source-serif-4', 'Source Serif 4'],
+    ['#inter', 'Inter'],
+    ['#dm-sans', 'DM Sans'],
+    ['#atkinson-hyperlegible', 'Atkinson Hyperlegible'],
+    ['#jetbrains-mono', 'JetBrains Mono'],
     ['#hayro', 'hayro'],
     ['#foxit-fonts', 'Foxit fonts'],
     ['#adobe-cmaps', 'Adobe CMaps'],
@@ -558,6 +648,15 @@ describe('Licence', () => {
         ['Shippori Mincho B1', 'shippori-mincho-b1'],
         ['Zen Kaku Gothic New', 'zen-kaku-gothic-new'],
         ['taiyaku marks', 'taiyaku-marks'],
+        ['Literata', 'literata'],
+        ['EB Garamond', 'eb-garamond'],
+        ['Libre Baskerville', 'libre-baskerville'],
+        ['Lora', 'lora'],
+        ['Source Serif 4', 'source-serif-4'],
+        ['Inter', 'inter'],
+        ['DM Sans', 'dm-sans'],
+        ['Atkinson Hyperlegible', 'atkinson-hyperlegible'],
+        ['JetBrains Mono', 'jetbrains-mono'],
         ['hayro', 'hayro'],
         ['Foxit fonts', 'foxit-fonts'],
         ['Adobe CMaps', 'adobe-cmaps'],

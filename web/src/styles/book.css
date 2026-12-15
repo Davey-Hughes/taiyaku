@@ -1,3 +1,46 @@
+/* Bundled OFL reading faces offered by the book reader's font picker
+ * (`bookSettings.ts`). Shippori Mincho B1's 600/700 weights and Zen Kaku
+ * Gothic New's 400/500/700 weights are already imported in `tokens.css`; only
+ * Shippori Mincho B1's body weight (400) is added here alongside the Latin
+ * and monospace reading faces. */
+@import "@fontsource/literata/400.css";
+@import "@fontsource/literata/400-italic.css";
+@import "@fontsource/literata/700.css";
+@import "@fontsource/literata/700-italic.css";
+@import "@fontsource/eb-garamond/400.css";
+@import "@fontsource/eb-garamond/400-italic.css";
+@import "@fontsource/eb-garamond/700.css";
+@import "@fontsource/eb-garamond/700-italic.css";
+@import "@fontsource/libre-baskerville/400.css";
+@import "@fontsource/libre-baskerville/400-italic.css";
+@import "@fontsource/libre-baskerville/700.css";
+@import "@fontsource/libre-baskerville/700-italic.css";
+@import "@fontsource/lora/400.css";
+@import "@fontsource/lora/400-italic.css";
+@import "@fontsource/lora/700.css";
+@import "@fontsource/lora/700-italic.css";
+@import "@fontsource/source-serif-4/400.css";
+@import "@fontsource/source-serif-4/400-italic.css";
+@import "@fontsource/source-serif-4/700.css";
+@import "@fontsource/source-serif-4/700-italic.css";
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/400-italic.css";
+@import "@fontsource/inter/700.css";
+@import "@fontsource/inter/700-italic.css";
+@import "@fontsource/dm-sans/400.css";
+@import "@fontsource/dm-sans/400-italic.css";
+@import "@fontsource/dm-sans/700.css";
+@import "@fontsource/dm-sans/700-italic.css";
+@import "@fontsource/atkinson-hyperlegible/400.css";
+@import "@fontsource/atkinson-hyperlegible/400-italic.css";
+@import "@fontsource/atkinson-hyperlegible/700.css";
+@import "@fontsource/atkinson-hyperlegible/700-italic.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/400-italic.css";
+@import "@fontsource/jetbrains-mono/700.css";
+@import "@fontsource/jetbrains-mono/700-italic.css";
+@import "@fontsource/shippori-mincho-b1/400.css";
+
 /* A book read as text, inside the page reader's `.reader` root: the same
  * ground, bars and panels, with no filmstrip in its bottom bar. */
 .book-reader {
@@ -14,25 +57,137 @@
   min-height: 0;
 }
 
+/* The side margins the reader's settings choose, scrolled and paged; the
+ * compared columns' bar takes them too, to line up with the columns.
+ * Scrolled, each grows with the text, so a phone's text, which is past the
+ * pixel step, still has three margins to choose from; never under the text's
+ * size, the 0.9em a note's mark sits out from its block, a heading's too, or
+ * a large text filling the line clips the mark. Paged, that floor is set
+ * where the margin is used. The width of a row of compared columns, and of a
+ * page holding them, is reckoned once here for the text and the bar alike. */
+:is(.book-text, .book-columns) {
+  --book-margin-scroll: max(var(--space-4), 1.5 * var(--book-text-size, 1em));
+  --book-margin-page: var(--space-6);
+  --book-row-width: calc(
+    var(--columns, 2) *
+    var(--book-column-width) +
+    (var(--columns, 2) - 1) *
+    var(--space-6)
+  );
+  --book-compared-page-width: calc(
+    var(--book-row-width) +
+    2 *
+    var(--book-margin-page)
+  );
+}
+
+:is(.book-text, .book-columns)[data-margins="narrow"] {
+  --book-margin-scroll: max(var(--space-2), var(--book-text-size, 1em));
+  --book-margin-page: var(--space-4);
+}
+
+:is(.book-text, .book-columns)[data-margins="wide"] {
+  --book-margin-scroll: max(var(--space-6), 2.5 * var(--book-text-size, 1em));
+  --book-margin-page: calc(2 * var(--space-6));
+}
+
 .book-text {
+  --book-ink: var(--text);
   flex: 1;
   overflow-y: auto;
   padding-block: var(--space-6);
-  /* At least the 0.9em a note's mark sits out from its block, a heading's
-   * too, or a large text filling the line clips the mark. */
-  padding-inline: max(var(--space-4), 1em);
-  font-family: ui-serif, Georgia, serif;
+  padding-inline: var(--book-margin-scroll);
+  font-family: var(--book-font-family, ui-serif, Georgia, serif);
   font-size: var(--book-text-size);
   line-height: var(--book-line-spacing);
 }
 
-.book-text[data-typeface="sans"] {
-  font-family: ui-sans-serif, system-ui, sans-serif;
+.book-reader[data-page="paper"] {
+  --book-ink: var(--book-paper-ink);
+  background: var(--book-paper);
+}
+
+.book-reader[data-page="warmPaper"] {
+  --book-ink: var(--book-warm-paper-ink);
+  background: var(--book-warm-paper);
+}
+
+.book-reader[data-page="sepia"] {
+  --book-ink: var(--book-sepia-ink);
+  background: var(--book-sepia);
+}
+
+.book-reader[data-page="sage"] {
+  --book-ink: var(--book-sage-ink);
+  background: var(--book-sage);
+}
+
+.book-reader[data-page="slate"] {
+  --book-ink: var(--book-slate-ink);
+  background: var(--book-slate);
+}
+
+.book-reader[data-page="dusk"] {
+  --book-ink: var(--book-dusk-ink);
+  background: var(--book-dusk);
+}
+
+.book-reader[data-page="midnight"] {
+  --book-ink: var(--book-midnight-ink);
+  background: var(--book-midnight);
+}
+
+.book-reader[data-page="oledBlack"] {
+  --book-ink: var(--book-oled-black-ink);
+  background: var(--book-oled-black);
 }
 
 .book-text[data-page="paper"] {
+  --book-ink: var(--book-paper-ink);
   background: var(--book-paper);
-  color: var(--book-paper-ink);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="warmPaper"] {
+  --book-ink: var(--book-warm-paper-ink);
+  background: var(--book-warm-paper);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="sepia"] {
+  --book-ink: var(--book-sepia-ink);
+  background: var(--book-sepia);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="sage"] {
+  --book-ink: var(--book-sage-ink);
+  background: var(--book-sage);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="slate"] {
+  --book-ink: var(--book-slate-ink);
+  background: var(--book-slate);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="dusk"] {
+  --book-ink: var(--book-dusk-ink);
+  background: var(--book-dusk);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="midnight"] {
+  --book-ink: var(--book-midnight-ink);
+  background: var(--book-midnight);
+  color: var(--book-ink);
+}
+
+.book-text[data-page="oledBlack"] {
+  --book-ink: var(--book-oled-black-ink);
+  background: var(--book-oled-black);
+  color: var(--book-ink);
 }
 
 /* A flow holds a run of the book's items (`flowsIn` in `bookPages.ts`).
@@ -100,9 +255,22 @@
   display: flex;
   box-sizing: border-box;
   align-self: center;
-  width: min(100%, calc(var(--book-column-width) + 2 * var(--space-6)));
+  width: min(
+    100%,
+    calc(var(--book-column-width) + 2 * var(--book-margin-page))
+  );
   padding: 0;
   overflow: hidden;
+}
+
+/* On tall desktop screens, cap horizontal paged height to a comfortable book
+ * proportion and centre the page vertically in `.book-area`, matching
+ * vertical paged mode's vertical centring. */
+@media (width >= 900px) and (height >= 500px) {
+  .book-text[data-paged]:not([data-vertical]) {
+    max-height: 52rem;
+    margin-block: auto;
+  }
 }
 
 .book-text[data-paged] > .book-flow {
@@ -112,10 +280,10 @@
   inline-size: 100%;
   block-size: 100%;
   padding: var(--space-6);
-  padding-inline: max(var(--space-6), 1em);
+  padding-inline: max(var(--book-margin-page), 1em);
   column-count: 1;
   column-fill: auto;
-  column-gap: calc(2 * max(var(--space-6), 1em));
+  column-gap: calc(2 * max(var(--book-margin-page), 1em));
 }
 
 /* Vertical, its columns stack down the screen, a page each, so the width
@@ -123,20 +291,12 @@
 .book-text[data-paged][data-vertical] {
   align-self: stretch;
   width: auto;
-  max-inline-size: calc(var(--book-column-width) + 2 * var(--space-6));
+  max-inline-size: calc(var(--book-column-width) + 2 * var(--book-margin-page));
   margin-inline: auto;
 }
 
 .book-text[data-paged][data-compared] {
-  width: min(
-    100%,
-    calc(
-      var(--columns, 2) *
-      var(--book-column-width) +
-      (var(--columns, 2) + 1) *
-      var(--space-6)
-    )
-  );
+  width: min(100%, var(--book-compared-page-width));
 }
 
 /* Two pages side by side (`data-spread`), each as wide as one page alone,
@@ -159,11 +319,14 @@
   );
   background-position: center;
   background-repeat: no-repeat;
-  background-size: calc(2 * max(var(--space-6), 1em)) 100%;
+  background-size: calc(2 * max(var(--book-margin-page), 1em)) 100%;
 }
 
 .book-text[data-paged][data-spread]:not([data-vertical]) {
-  width: min(100%, calc(2 * (var(--book-column-width) + 2 * var(--space-6))));
+  width: min(
+    100%,
+    calc(2 * (var(--book-column-width) + 2 * var(--book-margin-page)))
+  );
 }
 
 .book-text[data-paged][data-spread]:not([data-vertical]) > .book-flow {
@@ -212,7 +375,7 @@
 
 .book-text[data-paged][data-spread][data-vertical] {
   --spread-width: calc(100cqw - var(--beside-panel, 0px));
-  --spread-pad: max(var(--space-6), 1em);
+  --spread-pad: max(var(--book-margin-page), 1em);
   flex-direction: column;
   width: var(--spread-width);
 }
@@ -536,10 +699,45 @@
   line-height: 1.5;
 }
 
-/* Outside `.book-text`, so it takes the paper page as the text does. */
+/* Outside `.book-text`, so it takes the page as the text does. */
 .book-footnote[data-page="paper"] .book-footnote-card {
   background: var(--book-paper);
   color: var(--book-paper-ink);
+}
+
+.book-footnote[data-page="warmPaper"] .book-footnote-card {
+  background: var(--book-warm-paper);
+  color: var(--book-warm-paper-ink);
+}
+
+.book-footnote[data-page="sepia"] .book-footnote-card {
+  background: var(--book-sepia);
+  color: var(--book-sepia-ink);
+}
+
+.book-footnote[data-page="sage"] .book-footnote-card {
+  background: var(--book-sage);
+  color: var(--book-sage-ink);
+}
+
+.book-footnote[data-page="slate"] .book-footnote-card {
+  background: var(--book-slate);
+  color: var(--book-slate-ink);
+}
+
+.book-footnote[data-page="dusk"] .book-footnote-card {
+  background: var(--book-dusk);
+  color: var(--book-dusk-ink);
+}
+
+.book-footnote[data-page="midnight"] .book-footnote-card {
+  background: var(--book-midnight);
+  color: var(--book-midnight-ink);
+}
+
+.book-footnote[data-page="oledBlack"] .book-footnote-card {
+  background: var(--book-oled-black);
+  color: var(--book-oled-black-ink);
 }
 
 /* With no reference to set it by, one that leaves it room on neither side,
@@ -571,7 +769,7 @@
  * for. Quieter by colour, not opacity, so no sentence's translation is a
  * layer of its own (notes: "No per-block layers"); all it draws from its
  * ink dims with it. Hidden, it keeps its length as a bar, so the reader sees
- * where one waits for a tap, a wash of the paper's ink at the translation's
+ * where one waits for a tap, a wash of the page's ink at the translation's
  * 65% of 12%, as quiet as the words it stands for. */
 .book-interlinear {
   display: block;
@@ -586,7 +784,11 @@
 
 .book-interlinear[data-hidden] {
   color: transparent;
-  background: color-mix(in srgb, var(--book-paper-ink) 7.8%, transparent);
+  background: color-mix(
+    in srgb,
+    var(--book-ink, var(--text)) 7.8%,
+    transparent
+  );
   border-radius: 2px;
   cursor: pointer;
 }
@@ -844,33 +1046,106 @@
   display: grid;
   grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
   gap: var(--space-6);
-  max-width: calc(
-    var(--columns, 2) *
-    var(--book-column-width) +
-    (var(--columns, 2) - 1) *
-    var(--space-6)
-  );
+  max-width: var(--book-row-width);
 }
 
 .book-cell > * {
   margin: 0 0 0.9em;
 }
 
+/* Shown only while the bars are open, docked directly beneath the top bar so
+ * toggling the bars never resizes `.book-area` or reflows the text. `z-index: 2`
+ * keeps it above the text while letting the top bar's editions menu and docked
+ * panels (`z-index: 3`) paint cleanly over it. */
+.book-columns-bar {
+  position: absolute;
+  top: calc(var(--reader-top-bar) + var(--safe-top));
+  left: 0;
+  right: 0;
+  z-index: 2;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--reader-hair);
+  background: var(--reader-panel);
+  color: var(--text);
+}
+
+@media (width >= 900px) and (height >= 500px) {
+  .book-reader[data-panel] .book-columns-bar {
+    --beside-panel: calc(384px + 2 * var(--space-4) + var(--safe-right));
+    padding-right: var(--beside-panel);
+  }
+}
+
 /* Over the text, not in it: it stays in view as the text scrolls or turns,
- * and a press on it is never a tap on the page. */
+ * and a press on it is never a tap on the page. Its sides are the text's,
+ * scrolled or paged, so each name stands over its column: the text's own
+ * size for the paged floor, as the bar is set smaller. */
 .book-columns {
+  --bar-side: var(--book-margin-scroll);
   box-sizing: border-box;
   width: 100%;
+  max-width: calc(var(--book-row-width) + 2 * var(--bar-side));
   margin: 0 auto;
-  padding: var(--space-2) var(--space-6);
+  padding: var(--space-2) var(--bar-side);
   align-items: center;
+  color: var(--text);
   font-size: 0.85em;
+}
+
+.book-columns[data-paged] {
+  --bar-side: max(var(--book-margin-page), var(--book-text-size));
+  max-width: var(--book-compared-page-width);
 }
 
 .book-column-name {
   display: flex;
   gap: var(--space-2);
   align-items: center;
+}
+
+.book-column-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text);
+}
+
+.book-column-select {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px var(--space-5) 2px var(--space-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  appearance: none;
+  cursor: pointer;
+}
+
+.book-column-select-chevron {
+  position: absolute;
+  inset-inline-end: 8px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+@media (pointer: coarse) {
+  .book-column-select {
+    min-height: 44px;
+    font-size: max(16px, 0.85em);
+  }
 }
 
 .book-column-add {
@@ -958,7 +1233,7 @@
 
 /* Pinning, and what a write of the notes or a pin said, set over the text. */
 .book-pinning,
-.book-notice {
+.book-notice-bar {
   position: absolute;
   top: calc(var(--reader-top-bar) + var(--safe-top) + var(--space-2));
   left: 50%;
@@ -971,6 +1246,29 @@
   border: 1px solid var(--reader-hair);
   background: var(--reader-panel);
   transform: translateX(-50%);
+}
+
+.book-notice {
+  margin: 0;
+}
+
+.book-notice-dismiss {
+  display: inline-grid;
+  place-items: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 1.1em;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.book-notice-dismiss:hover {
+  color: var(--text);
 }
 
 .book-flow > .book-row[data-pinned] > :first-child {
@@ -1043,4 +1341,31 @@
 .book-search-chapter {
   font-weight: 400;
   color: var(--muted);
+}
+
+/* Read aloud: Play or Stop at its own width rather than across the panel,
+ * the speed's value in a fixed width so the slider does not shift under the
+ * thumb as it goes from 1× to 1.25×. */
+.read-aloud-play {
+  align-self: flex-start;
+}
+
+.read-aloud-speed {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.read-aloud-speed input {
+  flex: 1;
+  min-inline-size: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.read-aloud-speed output {
+  min-inline-size: 3.5ch;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
 }

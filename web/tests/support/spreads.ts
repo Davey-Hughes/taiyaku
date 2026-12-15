@@ -1,8 +1,8 @@
 /**
- * What a two-page spread shows, measured on the screen: the two pages' boxes,
- * what each holds, the line boxes in sight and the characters a place names.
- * Never computed from `bookPages.ts`, so a test of that arithmetic does not
- * grade it by itself.
+ * What a two-page spread, or a page alone, shows, measured on the screen: the
+ * two pages' boxes, what each holds, the line boxes in sight and the
+ * characters a place names. Never computed from `bookPages.ts`, so a test of
+ * that arithmetic does not grade it by itself.
  */
 
 /** A line box of a block's own words: its id, the same on every spread it might show on, and whether it is a reading. */
@@ -264,6 +264,52 @@ export function firstShown(text: HTMLElement): Spot {
     }
   }
   throw new Error('no words showing')
+}
+
+/**
+ * One page paged, turned on by `step` from the page showing until a turn
+ * moves nothing: the lines each page shows, every line shown that is not
+ * wholly inside the page's content box (the text's box less its first
+ * flow's padding), and every turn that moved the scroll by anything but one
+ * page, the text's own width, or its height where vertical pages run down.
+ */
+export async function everyPage(
+  text: HTMLElement,
+  step: () => void | Promise<void>,
+): Promise<{ pages: string[][]; astray: string[]; turns: string[] }> {
+  const vertical = getComputedStyle(text).writingMode.startsWith('vertical')
+  const along = () => (vertical ? text.scrollTop : text.scrollLeft)
+  const length = vertical ? text.clientHeight : text.clientWidth
+  const flow = text.querySelector<HTMLElement>(':scope > .book-flow') ?? text
+  const style = getComputedStyle(flow)
+  const pad = (side: 'Left' | 'Right' | 'Top' | 'Bottom') =>
+    Number.parseFloat(style[`padding${side}`])
+  const pages: string[][] = []
+  const astray: string[] = []
+  const turns: string[] = []
+  for (let k = 0; k < 1000; k++) {
+    const box = text.getBoundingClientRect()
+    const page = new DOMRect(
+      box.left + pad('Left'),
+      box.top + pad('Top'),
+      box.width - pad('Left') - pad('Right'),
+      box.height - pad('Top') - pad('Bottom'),
+    )
+    const shown = linesShown(text)
+    pages.push(shown.map((line) => line.id))
+    astray.push(
+      ...shown
+        .filter((line) => !inside(line.rect, page))
+        .map((line) => `${line.id} at ${at(line.rect)}, page ${at(page)}`),
+    )
+    const from = along()
+    await step()
+    if (along() === from) return { pages, astray, turns }
+    if (along() - from !== length) {
+      turns.push(`from ${from} to ${along()}, a page ${length}`)
+    }
+  }
+  throw new Error('the scroll moved on every one of 1000 turns')
 }
 
 /**

@@ -1,0 +1,72 @@
+{
+  "languageTags": [
+    { "tag": "ja", "expected": true },
+    { "tag": "ja-JP", "expected": true },
+    { "tag": "ja_JP", "expected": true },
+    { "tag": "JA", "expected": true },
+    { "tag": "jpn", "expected": true },
+    { "tag": "jpn-JP", "expected": true },
+    { "tag": "  ja-JP  ", "expected": true },
+    { "tag": null, "expected": null },
+    { "tag": "", "expected": null },
+    { "tag": "   ", "expected": null },
+    { "tag": "und", "expected": null },
+    { "tag": "UND", "expected": null },
+    { "tag": "en", "expected": false },
+    { "tag": "en-US", "expected": false },
+    { "tag": "jav", "expected": false },
+    { "tag": "jam", "expected": false },
+    { "tag": "zh", "expected": false },
+    { "tag": "zh-Hant", "expected": false }
+  ],
+  "textSamples": [
+    {
+      "name": "japanese sentence with kana and kanji",
+      "sample": "吾輩は猫である。名前はまだ無い。",
+      "expected": true
+    },
+    {
+      "name": "kana only",
+      "sample": "ひらがなとカタカナ",
+      "expected": true
+    },
+    {
+      "name": "chinese kanji only",
+      "sample": "天地玄黃宇宙洪荒",
+      "expected": false
+    },
+    {
+      "name": "english prose",
+      "sample": "It was the best of times, it was the worst of times.",
+      "expected": false
+    },
+    {
+      "name": "majority latin with minor kana",
+      "sample": "This book mentions あ once in an English paragraph.",
+      "expected": false
+    },
+    {
+      "name": "empty string",
+      "sample": "",
+      "expected": false
+    }
+  ],
+  "writingDirections": [
+    { "id": "auto", "label": "Auto" },
+    { "id": "horizontal", "label": "Horizontal" },
+    { "id": "vertical", "label": "Vertical" }
+  ],
+  "verticalResolution": [
+    { "direction": "auto", "isJapanese": true, "prefersVertical": true, "expected": true },
+    { "direction": "auto", "isJapanese": true, "prefersVertical": false, "expected": false },
+    { "direction": "auto", "isJapanese": false, "prefersVertical": true, "expected": false },
+    { "direction": "auto", "isJapanese": false, "prefersVertical": false, "expected": false },
+    { "direction": "horizontal", "isJapanese": true, "prefersVertical": true, "expected": false },
+    { "direction": "horizontal", "isJapanese": true, "prefersVertical": false, "expected": false },
+    { "direction": "horizontal", "isJapanese": false, "prefersVertical": true, "expected": false },
+    { "direction": "vertical", "isJapanese": true, "prefersVertical": false, "expected": true },
+    { "direction": "vertical", "isJapanese": true, "prefersVertical": true, "expected": true },
+    { "direction": "vertical", "isJapanese": false, "prefersVertical": true, "expected": false },
+    { "direction": "vertical", "isJapanese": false, "prefersVertical": false, "expected": false }
+  ]
+}

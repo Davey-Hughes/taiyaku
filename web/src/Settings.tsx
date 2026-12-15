@@ -3,6 +3,7 @@ import { usePanelFocus } from './focus'
 import { type ReaderModule, sliceFor } from './module'
 import { fieldsOf } from './settingsPanel'
 import { FieldControl } from './settingsFields'
+import { useScrimDismiss } from './useScrimDismiss'
 
 // A field's row, handed to `FieldControl`, which takes its layout as an
 // object because the library's own settings pass theirs (`settingsFields.tsx`).
@@ -89,69 +90,21 @@ export function Settings({
 }: SettingsProps) {
   // Declared before the `if (!visible) return null` guard below — a hook
   // after an early return does not run on every render.
-  const fromScrim = useRef(false)
-  const upOnScrim = useRef(false)
+  const scrim = useScrimDismiss(onClose)
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, visible)
   if (!visible) return null
   return (
-    // The scrim dismisses on a press that goes down *and* comes up on its own
-    // scrim (spec §9.2). This element's box is the whole viewport, so the tap ④
-    // gives every other panel — a press on the page area, which `gestures.ts`
-    // answers with `close-panels` — cannot reach the page at all while this is
-    // open. Without this, Settings is the one panel that tap cannot reach. Its
-    // Close button below is already a pointer exit; the scrim adds the
-    // tap-outside ④ gives every other panel.
-    //
-    // **Both ends are recorded from `pointerdown`/`pointerup` rather than read
-    // off `click`.** A DOM `click` fires on the nearest common ancestor of the
-    // down and up targets, which for *either* mixed direction — down on a
-    // control and up on the scrim, or down on the scrim and up on a control —
-    // is this element either way, so `click`'s own target cannot tell the two
-    // apart. A press that begins on a control and releases on the scrim is
-    // correctly refused by `fromScrim` alone, but `fromScrim` alone would not
-    // guard the reverse: a press down on the scrim and up on a control would
-    // close the dialog and lose the panel under it. `fromScrim` and `upOnScrim`
-    // are each set from the real `pointerdown`/`pointerup` target — which does
-    // not go through `click`'s ancestor collapse — and `onClick` requires both
-    // before it dismisses.
-    //
-    // **`upOnScrim` cannot be read off `pointerup`'s target, and the obvious
-    // form above — `event.target === event.currentTarget`, exactly like
-    // `fromScrim` — is wrong on a touch screen.** A touch pointer gets implicit
-    // pointer capture on `pointerdown`, so the browser dispatches every later
-    // event for that pointer — `pointerup` included — at the *capture* element
-    // rather than at whatever is really under the finger. For a press down on
-    // the scrim and up over the panel, `pointerup`'s target is still the scrim
-    // on a touch screen, so the obvious form reads `upOnScrim` as true and that
-    // press — down on the dim background, sweep onto the panel, lift — would
-    // still close the dialog and lose the panel under it. A mouse does not
-    // retarget, so only a touch-shaped test can see this. `upOnScrim` is
-    // instead read by a hit test against where the pointer actually is on
-    // release, which capture does not move.
-    //
-    // biome-ignore lint/a11y/useKeyWithClickEvents: the keyboard's ways out are the panel's own Close button, Escape and s (keyPlan, spec 2026-09-26 §3.3).
+    // This element's box is the whole viewport, so the tap ④ gives every other
+    // panel — a press on the page area, which `gestures.ts` answers with
+    // `close-panels` — cannot reach the page while this is open; the scrim
+    // gives Settings that tap-outside instead.
     <div
       className="reader-dialog"
       role="dialog"
       aria-label="Settings"
       aria-modal="true"
-      onPointerDown={(event) => {
-        fromScrim.current = event.target === event.currentTarget
-      }}
-      onPointerUp={(event) => {
-        upOnScrim.current =
-          document.elementFromPoint(event.clientX, event.clientY) ===
-          event.currentTarget
-      }}
-      onClick={(event) => {
-        if (
-          fromScrim.current &&
-          upOnScrim.current &&
-          event.target === event.currentTarget
-        )
-          onClose()
-      }}
+      {...scrim}
     >
       <div className="reader-dialog-panel" ref={panelRef} tabIndex={-1}>
         <div className="reader-panel-head">

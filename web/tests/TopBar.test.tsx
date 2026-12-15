@@ -5,6 +5,7 @@ import { mount, rerender } from './support/mount'
 import {
   BOOK_LAYOUT_WORDS,
   BOOK_LAYOUTS,
+  type BookLayout,
   PAGE_LAYOUT_WORDS,
   PAGE_LAYOUTS,
   PAGE_LAYOUTS_COMPARED,
@@ -236,11 +237,7 @@ describe('TopBar', () => {
     expect(layoutButtons(host)).toEqual([
       ['One edition', 'One edition', 'true'],
       ['Compare editions', 'Compare editions', 'false'],
-      [
-        'Each sentence over its translation',
-        'Each sentence over its translation',
-        'false',
-      ],
+      ['Interlinear', 'Interlinear', 'false'],
       ['Page turning', 'Page turning: off', 'false'],
     ])
     // The name stays put as the switch turns on; only its pressed state and
@@ -345,7 +342,8 @@ describe('TopBar', () => {
     ])
   })
 
-  it('says why the switch does nothing, before its key', () => {
+  it('says why the switch does nothing, holds it, and ignores clicks', () => {
+    const onTwoPages = vi.fn()
     const host = mount(
       <TopBar
         {...props({
@@ -353,7 +351,7 @@ describe('TopBar', () => {
           paged: true,
           onPaged: vi.fn(),
           twoPages: true,
-          onTwoPages: vi.fn(),
+          onTwoPages,
           twoPagesIdle: 'not while editions are compared',
           twoPagesKey: 'f',
         })}
@@ -364,6 +362,10 @@ describe('TopBar', () => {
       'Two pages: on, not while editions are compared (f)',
       'true',
     ])
+    const two = button(host, 'Two pages')
+    expect(two.getAttribute('aria-disabled')).toBe('true')
+    act(() => two.click())
+    expect(onTwoPages).not.toHaveBeenCalled()
   })
 
   it('shows ⚙ its name and its key as hover text', () => {
@@ -434,5 +436,169 @@ describe('TopBar', () => {
     expect(host.querySelector('[aria-label="Layout"]')).toBeNull()
     expect(button(host, 'Library')).toBeDefined()
     expect(button(host, 'Settings')).toBeDefined()
+  })
+})
+
+describe('TopBar, its layouts as a menu', () => {
+  const menuBar = (over: Partial<TopBarProps<BookLayout>> = {}) => (
+    <TopBar<BookLayout>
+      editionLine="English"
+      layouts={BOOK_LAYOUTS}
+      layoutWords={BOOK_LAYOUT_WORDS}
+      layoutMenu
+      mode="scroll"
+      onMode={vi.fn()}
+      paged={false}
+      onPaged={vi.fn()}
+      settingsOpen={false}
+      onSettings={vi.fn()}
+      onLeave={vi.fn()}
+      {...over}
+    />
+  )
+  const menuButton = (host: ParentNode) =>
+    host.querySelector('[aria-haspopup="menu"]') as HTMLButtonElement
+  const menu = (host: ParentNode) => host.querySelector('[role="menu"]')
+  const items = (host: ParentNode) => [
+    ...(menu(host)?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? []),
+  ]
+  const item = (host: ParentNode, words: string) =>
+    items(host).find((i) => i.textContent === words) as HTMLElement
+  const opened = (host: ParentNode) => {
+    act(() => menuButton(host).click())
+  }
+  const key = (on: Element, name: string) => {
+    const event = new KeyboardEvent('keydown', {
+      key: name,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      on.dispatchEvent(event)
+    })
+    return event
+  }
+
+  it('names its button by the layout on screen, and draws its menu closed', () => {
+    const host = mount(menuBar({ mode: 'compare' }))
+    const button = menuButton(host)
+    // Named in context for a screen reader; shown as the layout alone.
+    expect(button.textContent).toBe('Editions: Compare editions')
+    expect(button.querySelector('.visually-hidden')?.textContent).toBe(
+      'Editions: ',
+    )
+    expect(button.querySelector('.reader-layout-menu-words')?.textContent).toBe(
+      'Compare editions',
+    )
+    expect(button.getAttribute('aria-expanded')).toBe('false')
+    expect(menu(host)).toBeNull()
+    // The paged switch stays an icon of its own beside it.
+    expect(layoutButtons(host)).toEqual([
+      ['Page turning', 'Page turning: off', 'false'],
+    ])
+  })
+
+  it('lists the layouts in their order, the one on screen checked, focus on it', () => {
+    const host = mount(menuBar())
+    expect(menuButton(host).textContent).toBe('Editions: One edition')
+    opened(host)
+    expect(menuButton(host).getAttribute('aria-expanded')).toBe('true')
+    expect(
+      items(host).map((i) => [
+        i.getAttribute('role'),
+        i.textContent,
+        i.getAttribute('aria-checked'),
+      ]),
+    ).toEqual([
+      ['menuitemradio', 'One edition', 'true'],
+      ['menuitemradio', 'Compare editions', 'false'],
+      ['menuitemradio', 'Interlinear', 'false'],
+    ])
+    expect(document.activeElement).toBe(item(host, 'One edition'))
+  })
+
+  it('asks for the layout chosen, and closes', () => {
+    const onMode = vi.fn()
+    const host = mount(menuBar({ onMode }))
+    opened(host)
+    act(() => item(host, 'Compare editions').click())
+    expect(onMode).toHaveBeenCalledWith('compare')
+    expect(menu(host)).toBeNull()
+    expect(document.activeElement).toBe(menuButton(host))
+  })
+
+  it('moves among its items by arrow, round from the last to the first', () => {
+    const host = mount(menuBar())
+    opened(host)
+    const at = () => document.activeElement?.textContent
+    key(document.activeElement as Element, 'ArrowDown')
+    expect(at()).toBe('Compare editions')
+    key(document.activeElement as Element, 'End')
+    expect(at()).toBe('Interlinear')
+    key(document.activeElement as Element, 'ArrowDown')
+    expect(at()).toBe('One edition')
+    key(document.activeElement as Element, 'ArrowUp')
+    expect(at()).toBe('Interlinear')
+    key(document.activeElement as Element, 'Home')
+    expect(at()).toBe('One edition')
+  })
+
+  it('opens on an arrow from its button', () => {
+    const host = mount(menuBar({ mode: 'compare' }))
+    menuButton(host).focus()
+    key(menuButton(host), 'ArrowDown')
+    expect(document.activeElement).toBe(item(host, 'Compare editions'))
+  })
+
+  it('closes on Escape, focus back on its button, and keeps the key from the reader', () => {
+    const host = mount(menuBar())
+    const heard = vi.fn()
+    window.addEventListener('keydown', heard)
+    try {
+      opened(host)
+      key(document.activeElement as Element, 'Escape')
+    } finally {
+      window.removeEventListener('keydown', heard)
+    }
+    expect(menu(host)).toBeNull()
+    expect(document.activeElement).toBe(menuButton(host))
+    expect(heard).not.toHaveBeenCalled()
+  })
+
+  it('stands over a docked panel while open, which the bar is level with', () => {
+    const host = mount(menuBar())
+    const bar = host.firstElementChild as HTMLElement
+    opened(host)
+    expect(Number(bar.style.zIndex)).toBe(4)
+    key(document.activeElement as Element, 'Escape')
+    expect(Number(bar.style.zIndex)).toBe(3)
+  })
+
+  it('closes on a press outside it', () => {
+    const host = mount(menuBar())
+    opened(host)
+    act(() => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    })
+    expect(menu(host)).toBeNull()
+  })
+
+  it('lists Hide translation where it is handed it, checked as it is, and toggles it', () => {
+    const onToggle = vi.fn()
+    const host = mount(
+      menuBar({ mode: 'interlinear', hideTranslation: { on: true, onToggle } }),
+    )
+    opened(host)
+    const hide = item(host, 'Hide translation')
+    expect(hide.getAttribute('role')).toBe('menuitemcheckbox')
+    expect(hide.getAttribute('aria-checked')).toBe('true')
+    act(() => hide.click())
+    expect(onToggle).toHaveBeenCalledOnce()
+  })
+
+  it('lists no Hide translation where it is handed none', () => {
+    const host = mount(menuBar({ mode: 'interlinear' }))
+    opened(host)
+    expect(item(host, 'Hide translation')).toBeUndefined()
   })
 })

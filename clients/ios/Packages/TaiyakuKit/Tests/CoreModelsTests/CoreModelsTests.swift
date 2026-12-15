@@ -371,3 +371,154 @@ import Testing
     #expect(try JSONDecoder().decode(TaiyakuLibrarySeriesMembership.self, from: JSONEncoder().encode(sm)) == sm)
     #expect(try JSONDecoder().decode(TaiyakuLibraryVolumeMembership.self, from: JSONEncoder().encode(vm)) == vm)
 }
+
+private struct BookReaderPaletteContract: Decodable {
+    struct BookPages: Decodable {
+        struct PagePalette: Decodable {
+            let background: [Int]
+            let ink: [Int]
+        }
+
+        let sepia: PagePalette
+    }
+
+    let bookPages: BookPages
+}
+
+private struct BookJapaneseWritingContract: Decodable {
+    struct WritingDirection: Decodable, Equatable {
+        let id: String
+        let label: String
+    }
+
+    struct VerticalResolution: Decodable {
+        let direction: String
+        let isJapanese: Bool
+        let prefersVertical: Bool
+        let expected: Bool
+    }
+
+    let writingDirections: [WritingDirection]
+    let verticalResolution: [VerticalResolution]
+}
+
+private func loadCoreModelsContract<T: Decodable>(
+    _ name: String,
+    as type: T.Type,
+    filePath: StaticString = #filePath
+) throws -> T {
+    var cursor = URL(fileURLWithPath: "\(filePath)").deletingLastPathComponent()
+    var foundURL: URL?
+    for _ in 0..<12 {
+        let candidate = cursor.appendingPathComponent("docs/contracts/\(name).json")
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            foundURL = candidate
+            break
+        }
+        let parent = cursor.deletingLastPathComponent()
+        if parent.path == cursor.path {
+            break
+        }
+        cursor = parent
+    }
+    let contractURL = try #require(
+        foundURL,
+        "Missing cross-client contract file docs/contracts/\(name).json"
+    )
+    let data = try Data(contentsOf: contractURL)
+    return try JSONDecoder().decode(T.self, from: data)
+}
+
+private func parseHexRGB(_ hex: String) throws -> [Int] {
+    let cleaned = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+    try #require(cleaned.count == 6, "Expected 6-digit hex color, got \(hex)")
+    let value = try #require(UInt64(cleaned, radix: 16), "Invalid hex color: \(hex)")
+    return [
+        Int((value >> 16) & 0xFF),
+        Int((value >> 8) & 0xFF),
+        Int(value & 0xFF),
+    ]
+}
+
+@Test("Book sepia palette matches docs/contracts/reader-palette.json")
+func bookSepiaPaletteMatchesContract() throws {
+    let contract = try loadCoreModelsContract("reader-palette", as: BookReaderPaletteContract.self)
+    #expect(try parseHexRGB(BookTheme.sepia.backgroundHex) == contract.bookPages.sepia.background)
+    #expect(try parseHexRGB(BookTheme.sepia.textHex) == contract.bookPages.sepia.ink)
+}
+
+@Test("Writing direction options and resolution match docs/contracts/book-japanese.json")
+func writingDirectionOptionsAndResolutionMatchContract() throws {
+    let contract = try loadCoreModelsContract("book-japanese", as: BookJapaneseWritingContract.self)
+    let actualOptions = BookWritingDirection.allCases.map {
+        BookJapaneseWritingContract.WritingDirection(id: $0.rawValue, label: $0.displayName)
+    }
+    #expect(actualOptions == contract.writingDirections)
+
+    for vector in contract.verticalResolution {
+        let resolved = BookWritingDirection(rawValue: vector.direction)?.resolvesToVertical(
+            isJapanese: vector.isJapanese,
+            prefersVertical: vector.prefersVertical
+        )
+        #expect(
+            resolved == vector.expected,
+            "direction=\(vector.direction) isJapanese=\(vector.isJapanese) prefersVertical=\(vector.prefersVertical)"
+        )
+    }
+}
+
+private struct BookAppearanceContract: Decodable {
+    struct Theme: Decodable, Equatable {
+        let id: String
+        let label: String
+        let isDark: Bool
+        let background: [Int]
+        let ink: [Int]
+    }
+    struct Font: Decodable, Equatable {
+        let id: String
+        let label: String
+        let category: String
+        let cssFontFamily: String?
+    }
+    struct PageTransition: Decodable, Equatable {
+        let id: String
+        let label: String
+    }
+    let themes: [Theme]
+    let iosFonts: [Font]
+    let pageTransitions: [PageTransition]
+}
+
+@Test("Book themes, font options, and page transitions match docs/contracts/book-appearance.json")
+func bookThemesAndFontsMatchContract() throws {
+    let contract = try loadCoreModelsContract("book-appearance", as: BookAppearanceContract.self)
+    let actualThemes = try BookTheme.allCases.map {
+        BookAppearanceContract.Theme(
+            id: $0.rawValue,
+            label: $0.displayName,
+            isDark: $0.isDark,
+            background: try parseHexRGB($0.backgroundHex),
+            ink: try parseHexRGB($0.textHex)
+        )
+    }
+    #expect(actualThemes == contract.themes)
+
+    let actualFonts = BookFontFamily.allCases.map {
+        BookAppearanceContract.Font(
+            id: $0.rawValue,
+            label: $0.displayName,
+            category: $0.categoryLabel,
+            cssFontFamily: $0.cssFontFamily
+        )
+    }
+    #expect(actualFonts == contract.iosFonts)
+
+    let actualTransitions = BookPageTransition.allCases.map {
+        BookAppearanceContract.PageTransition(
+            id: $0.rawValue,
+            label: $0.displayName
+        )
+    }
+    #expect(actualTransitions == contract.pageTransitions)
+}

@@ -401,8 +401,11 @@ describe('a finger’s tap on the book’s text', () => {
     await settled()
 
     prevented.length = 0
-    const words = host.querySelector('[data-block="1"] [data-sentence]')
-    const line = (words as Element).getClientRects()[0]
+    const words = host.querySelector(
+      '[data-block="1"] [data-sentence]',
+    ) as Element
+    words.scrollIntoView({ block: 'center' })
+    const line = words.getClientRects()[0]
     const at = { x: line.left + line.width / 2, y: line.top + line.height / 2 }
     const first = Date.now() / 1000
     await tapAt(at.x, at.y, first)
@@ -454,9 +457,12 @@ describe('a finger’s tap on the book’s text', () => {
 
   it('sends the click of a double tap’s second tap, which can redraw the bars, nowhere', async () => {
     const host = await reader()
-    const words = host.querySelector('[data-block="1"] [data-sentence]')
+    const words = host.querySelector(
+      '[data-block="1"] [data-sentence]',
+    ) as Element
+    words.scrollIntoView({ block: 'center' })
     // Its first line, on the screen where the sentence runs on below it.
-    const line = (words as Element).getClientRects()[0]
+    const line = words.getClientRects()[0]
     const at = { x: line.left + line.width / 2, y: line.top + line.height / 2 }
     const { aimed, reached } = clicks()
     await tapAt(at.x, at.y)
@@ -2354,7 +2360,7 @@ describe('a tap on a paged book’s cover, as on a page of words', () => {
     ['words', false],
     ['a cover', true],
   ] as const)(
-    'shows the bars from a finger’s tap in the middle third of a page of %s only after the wait a double tap needs, turning nothing and opening nothing',
+    'shows the bars from a finger’s tap in the middle third of a page of %s immediately, turning nothing and opening nothing',
     async (_, onCover) => {
       pagedWith(true)
       const host = await reader(onCover ? covered : edged(false))
@@ -2373,12 +2379,10 @@ describe('a tap on a paged book’s cover, as on a page of words', () => {
       await until(() => barsUp(host) || full(host) !== null)
       const waited = performance.now() - heard[0].at
       await settled()
-      // THE STATE THIS TEST NAMES: nothing done at the pointerup, and the
-      // bars shown, the page kept and nothing opened, once most of the
-      // reader's 200 ms wait had passed.
-      expect(heard.map(({ page, bars }) => [page, bars])).toEqual([[0, false]])
+      // THE STATE THIS TEST NAMES: the bars shown at once (without the old
+      // 200 ms double-tap wait), the page kept, and nothing opened.
       expect([pageOf(text), barsUp(host), full(host)]).toEqual([0, true, null])
-      expect(waited).toBeGreaterThanOrEqual(180)
+      expect(waited).toBeLessThan(180)
     },
   )
 
@@ -2892,29 +2896,15 @@ describe('Help in the book’s bottom bar, with real clicks (O425)', () => {
     expect(helps(host).map((help) => help.checkVisibility())).toEqual([drawn])
   })
 
-  it('draws no Help once Keyboard help is switched off in Settings', async () => {
+  it('draws Help where an earlier Keyboard help setting was stored off', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.help',
+      JSON.stringify({ enabled: false }),
+    )
     onTestFinished(() => localStorage.removeItem('taiyaku.prefs.help'))
     const host = await reader(book)
     await tapForBars(host)
-    const on = helps(host).length
-    const gear = [...host.querySelectorAll('.reader-top-bar button')].find(
-      (b) => b.textContent === 'Settings',
-    ) as HTMLElement
-    await real(() => userEvent.click(gear))
-    const settings = () =>
-      host.querySelector('[role="dialog"][aria-label="Settings"]')
-    await until(() => settings() !== null)
-    const section = [
-      ...(settings() as Element).querySelectorAll('.reader-section'),
-    ].find((s) => s.querySelector('h3')?.textContent === 'Keyboard help')
-    const enabled = section?.querySelector(
-      'input[type="checkbox"]',
-    ) as HTMLInputElement
-    await real(() => userEvent.click(enabled))
-    await until(() => !enabled.checked)
-    await real(() => userEvent.keyboard('{Escape}'))
-    await until(() => settings() === null)
-    expect([on, barsUp(host), helps(host).length]).toEqual([1, true, 0])
+    expect([barsUp(host), helps(host).length]).toEqual([true, 1])
   })
 })
 
@@ -3029,17 +3019,18 @@ describe('the book’s readout row at a phone’s width, with Back drawn (O425)'
   /**
    * Where the row fits, from the first button's start to the readout's end,
    * centred between the row's start and Help, less the row's 4 px gap, or
-   * the row's end where Help is switched off or not drawn.
+   * the row's end where Help is not drawn. Help is drawn even where an
+   * earlier setting stored it off.
    */
   it.each([
     ['on', 'Help', 'mouse'],
-    ['off', undefined, 'mouse'],
+    ['stored off', 'Help', 'mouse'],
     ['on, undrawn under a touch screen alone', undefined, 'phone'],
   ] as const)(
     'centres its buttons and readout where they fit, at 1280×800, with Help %s',
     async (help, last, device) => {
       onTestFinished(pointerRulesAs(device))
-      if (help === 'off') {
+      if (help === 'stored off') {
         localStorage.setItem(
           'taiyaku.prefs.help',
           JSON.stringify({ enabled: false }),
@@ -3054,10 +3045,10 @@ describe('the book’s readout row at a phone’s width, with Back drawn (O425)'
       const from = (group[0] as HTMLElement).getBoundingClientRect().left
       const to = (group.at(-1) as HTMLElement).getBoundingClientRect().right
       const at = row.getBoundingClientRect()
-      // Help, where it is on, stands at the row's end.
+      // Help, where it is on, tucks flush into the row's trailing edge.
       if (last) {
         expect(
-          Math.abs(end.getBoundingClientRect().right - (at.right - 12)),
+          Math.abs(end.getBoundingClientRect().right - at.right),
         ).toBeLessThanOrEqual(1)
       }
       const roomEnd = last
@@ -3070,4 +3061,117 @@ describe('the book’s readout row at a phone’s width, with Back drawn (O425)'
       expect(from).toBeGreaterThan(at.left + 12 + 100)
     },
   )
+})
+
+/**
+ * The book's top bar at a phone's width at its fullest: two editions, so the
+ * editions menu, and paged, so Page turning and Two pages, with Read aloud
+ * and Settings. The title gives way, and every button stays whole inside the
+ * bar and the window, under a mouse's rules and a finger's.
+ */
+describe('the book’s top bar at a phone’s width, at its fullest', () => {
+  afterAll(() => vi.unstubAllGlobals())
+
+  const bilingual = {
+    ...book,
+    title: 'A Title Long Enough to Have to Give Way',
+    editions: {
+      ...book.editions,
+      ko: { ...book.editions.en, label: 'Korean', language: 'ko' },
+    },
+  }
+
+  for (const device of ['mouse', 'tablet with trackpad', 'phone'] as const) {
+    it.each([
+      [390, 844],
+      [375, 667],
+    ])(
+      `keeps every button whole inside the bar at %i×%i, ${device}`,
+      async (width, height) => {
+        onTestFinished(pointerRulesAs(device))
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ paged: true }),
+        )
+        onTestFinished(() =>
+          localStorage.removeItem('taiyaku.prefs.book-layout'),
+        )
+        await page.viewport(width, height)
+        const host = await reader(bilingual)
+        act(() => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))
+        })
+        await settled()
+        await document.fonts.ready
+        const bar = host.querySelector('.reader-top-bar') as HTMLElement
+        const at = bar.getBoundingClientRect()
+        const buttons = [...bar.querySelectorAll<HTMLElement>('button')].filter(
+          (b) => b.checkVisibility() && !b.closest('[role="menu"]'),
+        )
+        const fits = buttons.map((button) => {
+          const box = button.getBoundingClientRect()
+          return [
+            button.textContent,
+            box.left >= Math.max(at.left, 0) &&
+              box.right <= Math.min(at.right, window.innerWidth),
+          ]
+        })
+        expect(fits.map(([name]) => name)).toEqual([
+          'Library',
+          'Editions: One edition',
+          'Page turning',
+          'Two pages',
+          'Read aloud',
+          'Settings',
+        ])
+        expect(fits.every(([, inside]) => inside)).toBe(true)
+        // Adjacent buttons never overlap when the editions menu shrinks on a phone.
+        const boxes = buttons.map((b) => b.getBoundingClientRect())
+        for (let i = 1; i < boxes.length; i++) {
+          expect(
+            boxes[i - 1].right,
+            `${buttons[i - 1].textContent} overlaps ${buttons[i].textContent}`,
+          ).toBeLessThanOrEqual(boxes[i].left + 0.5)
+        }
+        expect(bar.scrollWidth).toBeLessThanOrEqual(bar.clientWidth)
+        // The editions menu's words are cut before the title goes below
+        // its floor of 4.5rem.
+        const title = bar.querySelector('.reader-title') as HTMLElement
+        const rem = Number.parseFloat(
+          getComputedStyle(document.documentElement).fontSize,
+        )
+        expect(title.getBoundingClientRect().width).toBeGreaterThanOrEqual(
+          4.5 * rem - 0.5,
+        )
+      },
+    )
+
+    it('keeps the longest editions label from overlapping neighbouring buttons at 390×844', async () => {
+      onTestFinished(pointerRulesAs(device))
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ mode: 'compare', paged: true }),
+      )
+      onTestFinished(() => localStorage.removeItem('taiyaku.prefs.book-layout'))
+      await page.viewport(390, 844)
+      const host = await reader(bilingual)
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))
+      })
+      await settled()
+      await document.fonts.ready
+      const bar = host.querySelector('.reader-top-bar') as HTMLElement
+      const buttons = [...bar.querySelectorAll<HTMLElement>('button')].filter(
+        (b) => b.checkVisibility() && !b.closest('[role="menu"]'),
+      )
+      const boxes = buttons.map((b) => b.getBoundingClientRect())
+      for (let i = 1; i < boxes.length; i++) {
+        expect(
+          boxes[i - 1].right,
+          `${buttons[i - 1].textContent} overlaps ${buttons[i].textContent}`,
+        ).toBeLessThanOrEqual(boxes[i].left + 0.5)
+      }
+      expect(bar.scrollWidth).toBeLessThanOrEqual(bar.clientWidth)
+    })
+  }
 })
