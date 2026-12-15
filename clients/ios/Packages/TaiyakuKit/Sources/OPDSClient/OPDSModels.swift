@@ -232,6 +232,17 @@ public struct OPDSPublication: Sendable, Hashable, Codable {
         self.readingOrder = readingOrder
     }
 
+    /// Primary display author with internal whitespace collapsed, skipping blank entries.
+    public var primaryAuthor: String? {
+        for raw in authors {
+            let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if !collapsed.isEmpty {
+                return collapsed
+            }
+        }
+        return nil
+    }
+
     /// All OPDS acquisition links on this publication.
     public var acquisitionLinks: [OPDSLink] {
         links.filter(\.isAcquisition)

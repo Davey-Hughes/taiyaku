@@ -260,7 +260,8 @@ public struct TaiyakuClient: Sendable {
             updatedAt: Date(),
             itemKind: .series,
             editionCount: max(1, detail.series.editions),
-            standaloneVolumeID: nil
+            standaloneVolumeID: nil,
+            author: normalizedAuthor(detail.series.author)
         )
         return (series: series, volumes: volumes, editions: editions)
     }
@@ -540,7 +541,8 @@ public struct TaiyakuClient: Sendable {
                     updatedAt: syncTimestamp,
                     itemKind: .series,
                     editionCount: max(1, card.editions),
-                    standaloneVolumeID: nil
+                    standaloneVolumeID: nil,
+                    author: normalizedAuthor(card.author)
                 )
             )
         }
@@ -565,7 +567,8 @@ public struct TaiyakuClient: Sendable {
                         updatedAt: syncTimestamp,
                         itemKind: .book,
                         editionCount: max(1, workCard.editions.count),
-                        standaloneVolumeID: volume.id
+                        standaloneVolumeID: volume.id,
+                        author: volume.author
                     )
                 )
             }
@@ -583,6 +586,7 @@ public struct TaiyakuClient: Sendable {
             for card in grid.series {
                 let seriesID = "\(sourceID):series:\(card.id)"
                 let coverURL = resolveRelativeURL(card.cover)
+                let author = normalizedAuthor(card.author)
                 if seenSeriesIDs.insert(seriesID).inserted {
                     seriesList.append(
                         Series(
@@ -595,7 +599,8 @@ public struct TaiyakuClient: Sendable {
                             updatedAt: syncTimestamp,
                             itemKind: .series,
                             editionCount: max(1, card.editions),
-                            standaloneVolumeID: nil
+                            standaloneVolumeID: nil,
+                            author: author
                         )
                     )
                 }
@@ -609,7 +614,8 @@ public struct TaiyakuClient: Sendable {
                             volumeCount: card.works,
                             editionCount: max(1, card.editions),
                             unreadCount: card.unread,
-                            sortOrder: sortOrder
+                            sortOrder: sortOrder,
+                            author: author
                         )
                     )
                     sortOrder += 1
@@ -620,6 +626,7 @@ public struct TaiyakuClient: Sendable {
                 let seriesID = "\(sourceID):unfiled:\(workCard.slug)"
                 let volumeID = Self.volumeID(sourceID: sourceID, slug: workCard.slug)
                 let coverURL: URL?
+                let author: String?
                 if seenSlugs.insert(workCard.slug).inserted {
                     let (volume, editions) = buildVolume(
                         from: workCard,
@@ -627,6 +634,7 @@ public struct TaiyakuClient: Sendable {
                         seriesID: seriesID
                     )
                     coverURL = volume.coverURL
+                    author = volume.author
                     if seenSeriesIDs.insert(seriesID).inserted {
                         seriesList.append(
                             Series(
@@ -639,7 +647,8 @@ public struct TaiyakuClient: Sendable {
                                 updatedAt: syncTimestamp,
                                 itemKind: .book,
                                 editionCount: max(1, workCard.editions.count),
-                                standaloneVolumeID: volume.id
+                                standaloneVolumeID: volume.id,
+                                author: volume.author
                             )
                         )
                     }
@@ -650,6 +659,7 @@ public struct TaiyakuClient: Sendable {
                     let preferredCover = workCard.editions.first(where: { $0.key == workCard.opens })?.cover
                         ?? workCard.editions.compactMap(\.cover).first
                     coverURL = resolveRelativeURL(preferredCover)
+                    author = preferredAuthor(for: workCard)
                 }
 
                 if seenLibrarySeriesIDs.insert(seriesID).inserted {
@@ -662,7 +672,8 @@ public struct TaiyakuClient: Sendable {
                             volumeCount: 1,
                             editionCount: max(1, workCard.editions.count),
                             unreadCount: workCard.unread ? 1 : 0,
-                            sortOrder: sortOrder
+                            sortOrder: sortOrder,
+                            author: author
                         )
                     )
                     sortOrder += 1
@@ -673,7 +684,8 @@ public struct TaiyakuClient: Sendable {
                         TaiyakuLibraryVolumeMembership(
                             libraryID: library.id,
                             volumeID: volumeID,
-                            sourceID: sourceID
+                            sourceID: sourceID,
+                            authorProjection: .init(author)
                         )
                     )
                 }
@@ -716,9 +728,31 @@ public struct TaiyakuClient: Sendable {
             volumeNumber: workCard.volume,
             coverURL: resolveRelativeURL(preferredCover),
             mediaKind: mediaKind,
-            editions: editions
+            editions: editions,
+            author: preferredAuthor(for: workCard)
         )
         return (volume, editions)
+    }
+
+    private func normalizedAuthor(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func preferredAuthor(for workCard: TaiyakuWorkCardDTO) -> String? {
+        if let opensEdition = workCard.editions.first(where: { $0.key == workCard.opens }),
+           let opensAuthor = normalizedAuthor(opensEdition.author)
+        {
+            return opensAuthor
+        }
+        if let editionAuthor = workCard.editions.lazy.compactMap({ normalizedAuthor($0.author) }).first {
+            return editionAuthor
+        }
+        return normalizedAuthor(workCard.author)
     }
 
     private func buildCatalogSnapshotFromWorkSummaries(

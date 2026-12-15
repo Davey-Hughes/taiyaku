@@ -1606,6 +1606,210 @@ struct OPDSClientTests {
         #expect(regularSeries.volumeCount == 1)
     }
 
+    // MARK: - 13. Author Normalization and Series/Volume Propagation
+
+    @Test func testOPDSNormalizationPropagatesAuthorToSeriesAndVolumes() async throws {
+        let authorFeedJSON = """
+        {
+          "metadata": { "title": "Author Test Catalog" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "series-a-v1",
+                "title": "Monster Vol. 1",
+                "belongsTo": {
+                  "series": { "name": "Monster", "identifier": "series-a", "position": 1 }
+                }
+              },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/a1.cbz", "type": "application/vnd.comicbook+zip" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "series-a-v2",
+                "title": "Monster Vol. 2",
+                "author": [{ "name": "   " }, { "name": "  Naoki Urasawa  " }, { "name": "Co-Author" }],
+                "belongsTo": {
+                  "series": { "name": "Monster", "identifier": "series-a", "position": 2 }
+                }
+              },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/a2.cbz", "type": "application/vnd.comicbook+zip" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "series-a-v3",
+                "title": "Monster Vol. 3",
+                "author": [{ "name": "Later Override Attempt" }],
+                "belongsTo": {
+                  "series": { "name": "Monster", "identifier": "series-a", "position": 3 }
+                }
+              },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/a3.cbz", "type": "application/vnd.comicbook+zip" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "standalone-with-author",
+                "title": "Kokoro",
+                "author": [{ "name": "  Natsume Soseki  " }]
+              },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/kokoro.epub", "type": "application/epub+zip" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "standalone-blank-author",
+                "title": "Blank Author Book",
+                "author": [{ "name": "   \\n  " }]
+              },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/blank.epub", "type": "application/epub+zip" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "standalone-no-author",
+                "title": "No Author Book"
+              },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/none.epub", "type": "application/epub+zip" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let opds1XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:opds1:catalog</id>
+          <title>OPDS 1.2 Catalog</title>
+          <entry>
+            <id>urn:opds1:series:csm</id>
+            <title>Chainsaw Man</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="/opds/v1.2/series/csm"/>
+          </entry>
+        </feed>
+        """
+
+        let opds1SeriesXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:opds1:series:csm</id>
+          <title>Chainsaw Man</title>
+          <entry>
+            <id>csm-1</id>
+            <title>Chainsaw Man Vol. 1</title>
+            <author><name>  Tatsuki Fujimoto  </name></author>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/files/csm1.cbz"/>
+          </entry>
+          <entry>
+            <id>csm-2</id>
+            <title>Chainsaw Man Vol. 2</title>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/files/csm2.cbz"/>
+          </entry>
+        </feed>
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if url.path == "/opds/v2/catalog" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(authorFeedJSON.utf8))
+            }
+            if url.path == "/opds/v1.2/feed" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/atom+xml"]
+                )!
+                return (response, Data(opds1XML.utf8))
+            }
+            if url.path == "/opds/v1.2/series/csm" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/atom+xml"]
+                )!
+                return (response, Data(opds1SeriesXML.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let index2 = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "opds-author-2",
+            authHeader: nil
+        )
+
+        let monsterSeries = try #require(index2.series.first { $0.id == "opds-author-2:series:series-a" })
+        #expect(monsterSeries.author == "Naoki Urasawa")
+
+        let monsterV1 = try #require(index2.volumes.first { $0.id == "opds-author-2:vol:series-a-v1" })
+        let monsterV2 = try #require(index2.volumes.first { $0.id == "opds-author-2:vol:series-a-v2" })
+        let monsterV3 = try #require(index2.volumes.first { $0.id == "opds-author-2:vol:series-a-v3" })
+        #expect(monsterV1.author == nil)
+        #expect(monsterV2.author == "Naoki Urasawa")
+        #expect(monsterV3.author == "Later Override Attempt")
+
+        let kokoroSeries = try #require(index2.series.first { $0.id == "opds-author-2:standalone:standalone-with-author" })
+        let kokoroVol = try #require(index2.volumes.first { $0.id == "opds-author-2:vol:standalone-with-author" })
+        #expect(kokoroSeries.author == "Natsume Soseki")
+        #expect(kokoroVol.author == "Natsume Soseki")
+
+        let blankSeries = try #require(index2.series.first { $0.id == "opds-author-2:standalone:standalone-blank-author" })
+        let blankVol = try #require(index2.volumes.first { $0.id == "opds-author-2:vol:standalone-blank-author" })
+        #expect(blankSeries.author == nil)
+        #expect(blankVol.author == nil)
+
+        let noAuthorSeries = try #require(index2.series.first { $0.id == "opds-author-2:standalone:standalone-no-author" })
+        let noAuthorVol = try #require(index2.volumes.first { $0.id == "opds-author-2:vol:standalone-no-author" })
+        #expect(noAuthorSeries.author == nil)
+        #expect(noAuthorVol.author == nil)
+
+        let index1 = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v1.2/feed")!,
+            sourceID: "opds-author-1",
+            authHeader: nil
+        )
+        let csmSeries = try #require(index1.series.first { $0.id == "opds-author-1:series:urn:opds1:series:csm" })
+        let csmVol1 = try #require(index1.volumes.first { $0.id == "opds-author-1:vol:csm-1" })
+        let csmVol2 = try #require(index1.volumes.first { $0.id == "opds-author-1:vol:csm-2" })
+        #expect(csmSeries.author == "Tatsuki Fujimoto")
+        #expect(csmVol1.author == "Tatsuki Fujimoto")
+        #expect(csmVol2.author == nil)
+    }
+
+    @Test func testOPDSPublicationPrimaryAuthorSkipsBlankAndCollapsesWhitespace() {
+        let pub = OPDSPublication(
+            id: "pub-1",
+            title: "Book",
+            authors: ["   \n\t ", "  Marcel\n\tProust  ", "Second Author"]
+        )
+        #expect(pub.primaryAuthor == "Marcel Proust")
+
+        let blankPub = OPDSPublication(
+            id: "pub-2",
+            title: "Book 2",
+            authors: ["", "   \n "]
+        )
+        #expect(blankPub.primaryAuthor == nil)
+    }
+
     // MARK: - Test Helpers
 
     private func makeMockSession(

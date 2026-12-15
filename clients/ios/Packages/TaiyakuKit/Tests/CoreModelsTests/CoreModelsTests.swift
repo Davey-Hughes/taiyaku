@@ -522,3 +522,53 @@ func bookThemesAndFontsMatchContract() throws {
     }
     #expect(actualTransitions == contract.pageTransitions)
 }
+
+@Test func testCatalogModelsRoundTripOptionalAuthor() throws {
+    let defaultSeries = Series(id: "s-default", sourceID: "src", title: "Default Series")
+    let defaultVolume = Volume(id: "v-default", sourceID: "src", seriesID: "s-default", title: "Default Volume")
+    let defaultMembership = TaiyakuLibrarySeriesMembership(
+        libraryID: "src:library:1",
+        seriesID: "s-default",
+        sourceID: "src"
+    )
+    #expect(defaultSeries.author == nil)
+    #expect(defaultVolume.author == nil)
+    #expect(defaultMembership.author == nil)
+
+    let series = Series(
+        id: "s-author",
+        sourceID: "src",
+        title: "Swann's Way",
+        author: "Marcel Proust"
+    )
+    let volume = Volume(
+        id: "v-author",
+        sourceID: "src",
+        seriesID: "s-author",
+        title: "Volume 1",
+        author: "Marcel Proust"
+    )
+    let membership = TaiyakuLibrarySeriesMembership(
+        libraryID: "src:library:1",
+        seriesID: "s-author",
+        sourceID: "src",
+        author: "Marcel Proust"
+    )
+
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+
+    let decodedSeries = try decoder.decode(Series.self, from: encoder.encode(series))
+    let decodedVolume = try decoder.decode(Volume.self, from: encoder.encode(volume))
+    let decodedMembership = try decoder.decode(
+        TaiyakuLibrarySeriesMembership.self,
+        from: encoder.encode(membership)
+    )
+
+    #expect(decodedSeries == series)
+    #expect(decodedSeries.author == "Marcel Proust")
+    #expect(decodedVolume == volume)
+    #expect(decodedVolume.author == "Marcel Proust")
+    #expect(decodedMembership == membership)
+    #expect(decodedMembership.author == "Marcel Proust")
+}

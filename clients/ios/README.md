@@ -16,6 +16,17 @@ All `TaiyakuKit` modules (`CoreModels`, `TaiyakuDesign`, `Storage`, `ArchiveRead
 swift test --package-path clients/ios/Packages/TaiyakuKit
 ```
 
+Run the UIKit cover-rendering test on an iPhone simulator from the package directory:
+
+```bash
+cd clients/ios/Packages/TaiyakuKit
+xcodebuild test -scheme TaiyakuKit-Package \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  -parallel-testing-enabled NO \
+  -only-testing:AppUITests/AuthenticatedCoverImageTests \
+  CODE_SIGNING_ALLOWED=NO
+```
+
 ## Xcode Project Generation
 
 `clients/ios/Taiyaku.xcodeproj` is generated from `clients/ios/project.yml` and gitignored:
@@ -63,6 +74,7 @@ All new iOS/iPadOS screens (including the upcoming EPUB reader) must carry forwa
 - **Use `TaiyakuDesign` primitives:** Import `TaiyakuDesign` for Paper/Ink/Vermilion-Coral tokens (`TaiyakuPalette`, `TaiyakuTheme`), concentric float geometry (`TaiyakuChromeMetrics`), and glass modifiers (`TaiyakuGlassGroup`, `.taiyakuGlassSurface`, `.taiyakuEmbeddedControlPill`, `.taiyakuCoverBadge`, `.taiyakuGlassButtonStyle`). Do not duplicate palette or glass helpers inside feature modules.
 - **Floating HUDs over media:** Use `.taiyakuGlassSurface(in: ..., role: .mediaOverlay())` (`Glass.clear` + Ink tint) over manga/book pages and live camera feeds so chrome stays genuinely translucent while keeping contrast over bright pages. Align floating bottom chrome to `TaiyakuChromeMetrics` (`14pt` horizontal, `12pt` regular / `20pt` compact bottom, `24pt` continuous corner radius).
 - **Floating app chrome & navigation:** Group adjacent floating glass controls inside `TaiyakuGlassGroup`, use `.taiyakuGlassSurface(in: ..., role: .regularChrome, interactive: true)` for floating filter/section chips, `.taiyakuGlassButtonStyle(prominent:)` for standalone/floating CTAs, and keep root navigation on iOS 18+ `TabView` + `.tabViewStyle(.sidebarAdaptable)` (with iOS 17 fallback).
+- **Cover placeholders:** Show the title and, at 64 pt wide or more, the item's author when artwork is missing. Individual volume covers in Series Detail and Downloads show only the volume's own author; an authorless volume shows its title only. The Series Detail header can use the first authored volume when the series has no author.
 - **Never nest glass-on-glass & keep scrolling grids fast:**
   - Controls embedded inside a glass HUD must use `.taiyakuEmbeddedControlPill(active:)` (smoked translucent Ink pill, never nested `.glassEffect` or vanishing low-opacity white fills).
   - Repeating cover badges inside `LazyVGrid` / scrolling collections must use `.taiyakuCoverBadge(in:)` (lightweight smoked Ink pill with light foreground) rather than per-cell live `.glassEffect` lenses, keeping adaptive sidebar/grid animations smooth on all devices.

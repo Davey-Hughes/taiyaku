@@ -972,6 +972,283 @@ struct EPUBArchiveTests {
         }
     }
 
+    @Test func testPrimaryAuthorPrefersEPUB2AutRoleOverEarlierIllustrator() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let prefixedURL = tempDir.appendingPathComponent("epub2-prefixed-aut.epub")
+        try makeEPUB(
+            at: prefixedURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Swann's Way</dc:title>
+                    <dc:creator opf:role="ill">Illustrator Name</dc:creator>
+                    <dc:creator opf:role="aut">  Marcel
+                  Proust  </dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>For a long time I used to go to bed early.</p></body></html>".utf8)),
+            ]
+        )
+
+        let prefixedEPUB = try EPUBArchive(fileURL: prefixedURL)
+        #expect(prefixedEPUB.metadata.primaryAuthor == "Marcel Proust")
+        #expect(prefixedEPUB.metadata.authors == ["Illustrator Name", "Marcel Proust"])
+
+        let unprefixedURL = tempDir.appendingPathComponent("epub2-unprefixed-aut.epub")
+        try makeEPUB(
+            at: unprefixedURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Unprefixed Role</dc:title>
+                    <dc:creator role="trl">Translator Name</dc:creator>
+                    <dc:creator role="AUT">  Primary\tAuthor  </dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("ch1.xhtml", Data("<html><body><p>Body</p></body></html>".utf8)),
+            ]
+        )
+
+        let unprefixedEPUB = try EPUBArchive(fileURL: unprefixedURL)
+        #expect(unprefixedEPUB.metadata.primaryAuthor == "Primary Author")
+        #expect(unprefixedEPUB.metadata.authors == ["Translator Name", "Primary Author"])
+    }
+
+    @Test func testPrimaryAuthorPrefersEPUB3RefinesAutRole() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let epub3URL = tempDir.appendingPathComponent("epub3-refines-aut.epub")
+        try makeEPUB(
+            at: epub3URL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>EPUB 3 Refines</dc:title>
+                    <dc:identifier id="uid">urn:uuid:refines-1</dc:identifier>
+                    <dc:creator id="c1">Translator Name</dc:creator>
+                    <dc:creator id="c2">Author Name</dc:creator>
+                    <meta refines="#c1" property="role">trl</meta>
+                    <meta refines="#c2" property="role">AUT</meta>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>Chapter</p></body></html>".utf8)),
+            ]
+        )
+
+        let epub3 = try EPUBArchive(fileURL: epub3URL)
+        #expect(epub3.metadata.primaryAuthor == "Author Name")
+        #expect(epub3.metadata.authors == ["Translator Name", "Author Name"])
+
+        let metaBeforeURL = tempDir.appendingPathComponent("epub3-refines-before.epub")
+        try makeEPUB(
+            at: metaBeforeURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Meta Before Creator</dc:title>
+                    <dc:identifier id="uid">urn:uuid:refines-2</dc:identifier>
+                    <meta refines=" #c1 " property="ROLE">trl</meta>
+                    <meta refines="#c2" property="ROLE"><![CDATA[  aut  ]]></meta>
+                    <dc:creator id="c1">Translator Name</dc:creator>
+                    <dc:creator id="c2">Before<![CDATA[ & 共同著者 ]]>Author</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("ch1.xhtml", Data("<html><body><p>Chapter</p></body></html>".utf8)),
+            ]
+        )
+
+        let metaBefore = try EPUBArchive(fileURL: metaBeforeURL)
+        #expect(metaBefore.metadata.primaryAuthor == "Before & 共同著者 Author")
+        #expect(metaBefore.metadata.authors == ["Translator Name", "Before & 共同著者 Author"])
+    }
+
+    @Test func testPrimaryAuthorFallsBackToFirstCreatorOrNil() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let plainURL = tempDir.appendingPathComponent("plain-creator.epub")
+        try makeEPUB(
+            at: plainURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Plain Creators</dc:title>
+                    <dc:creator>   </dc:creator>
+                    <dc:creator>  First\n  Creator  </dc:creator>
+                    <dc:creator>Second Creator</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("ch1.xhtml", Data("<html><body><p>Chapter</p></body></html>".utf8)),
+            ]
+        )
+
+        let plain = try EPUBArchive(fileURL: plainURL)
+        #expect(plain.metadata.primaryAuthor == "First Creator")
+        #expect(plain.metadata.authors == ["First Creator", "Second Creator"])
+
+        let nonAutOnlyURL = tempDir.appendingPathComponent("non-aut-only.epub")
+        try makeEPUB(
+            at: nonAutOnlyURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Non-Aut Only</dc:title>
+                    <dc:creator opf:role="ill">Illustrator Only</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("ch1.xhtml", Data("<html><body><p>Chapter</p></body></html>".utf8)),
+            ]
+        )
+
+        let nonAutOnly = try EPUBArchive(fileURL: nonAutOnlyURL)
+        #expect(nonAutOnly.metadata.primaryAuthor == "Illustrator Only")
+
+        let noCreatorURL = tempDir.appendingPathComponent("no-creator.epub")
+        try makeEPUB(
+            at: noCreatorURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Anonymous Book</dc:title>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("ch1.xhtml", Data("<html><body><p>Chapter</p></body></html>".utf8)),
+            ]
+        )
+
+        let noCreator = try EPUBArchive(fileURL: noCreatorURL)
+        #expect(noCreator.metadata.primaryAuthor == nil)
+        #expect(noCreator.metadata.authors.isEmpty)
+
+        // Direct EPUBMetadata initialization without explicit primaryAuthor falls back to authors.first.
+        let fallbackMeta = EPUBMetadata(title: "Direct", authors: ["Fallback Author", "Second"])
+        #expect(fallbackMeta.primaryAuthor == "Fallback Author")
+        let emptyMeta = EPUBMetadata(title: "Empty")
+        #expect(emptyMeta.primaryAuthor == nil)
+    }
+
     private func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-epub-tests-\(UUID().uuidString)", isDirectory: true)

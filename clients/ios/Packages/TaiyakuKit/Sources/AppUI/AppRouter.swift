@@ -1760,6 +1760,7 @@ public final class AppEnvironment {
             let mediaKind: MediaKind
             let archiveURL: URL
             let title: String
+            let author: String?
             let pageCount: Int
             let hasCover: Bool
         }
@@ -1796,6 +1797,7 @@ public final class AppEnvironment {
                     let mediaKind: MediaKind
                     let archiveURL: URL
                     let title: String
+                    let author: String?
                     let pageCount: Int
                     let coverData: Data?
 
@@ -1828,6 +1830,7 @@ public final class AppEnvironment {
                             title = "Imported Book"
                         }
                         mediaKind = .epub
+                        author = epub.metadata.primaryAuthor
                         pageCount = 0
                         coverData = try? await epub.coverImageData()
                     } else {
@@ -1851,6 +1854,7 @@ public final class AppEnvironment {
 
                         mediaKind = .comic
                         title = rawFilename.isEmpty ? "Imported Comic" : rawFilename
+                        author = nil
                         pageCount = reader.pageCount
                         coverData = try? await reader.pageData(at: 0)
                     }
@@ -1866,6 +1870,7 @@ public final class AppEnvironment {
                         mediaKind: mediaKind,
                         archiveURL: archiveURL,
                         title: title,
+                        author: author,
                         pageCount: pageCount,
                         hasCover: wroteCover
                     )
@@ -1893,7 +1898,8 @@ public final class AppEnvironment {
                 updatedAt: Date(),
                 itemKind: isStandaloneBook ? .book : .series,
                 editionCount: 1,
-                standaloneVolumeID: isStandaloneBook ? volumeID : nil
+                standaloneVolumeID: isStandaloneBook ? volumeID : nil,
+                author: existingSeries?.author ?? imported.author
             )
             batchSeriesByID[seriesID] = seriesEntry
             let edition = Edition(
@@ -1915,7 +1921,8 @@ public final class AppEnvironment {
                 volumeNumber: Double(existingVolumes.count + 1),
                 coverURL: resolvedCoverURL,
                 mediaKind: imported.mediaKind,
-                editions: [edition]
+                editions: [edition],
+                author: imported.author
             )
 
             try catalogStore.upsertCatalog(
@@ -2707,7 +2714,8 @@ public final class AppEnvironment {
                 volumeNumber: publication.series?.position,
                 coverURL: publication.coverURL,
                 mediaKind: .epub,
-                editions: [edition]
+                editions: [edition],
+                author: publication.primaryAuthor
             )
 
             let saved = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: "default")
@@ -2771,7 +2779,8 @@ public final class AppEnvironment {
             volumeNumber: resolvedPublication.series?.position,
             coverURL: resolvedPublication.coverURL,
             mediaKind: .comic,
-            editions: [edition]
+            editions: [edition],
+            author: resolvedPublication.primaryAuthor
         )
 
         let saved = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: "default")
@@ -2814,11 +2823,18 @@ public final class AppEnvironment {
         }
 
         let existingSeries = series.first { $0.id == seriesID }
+            ?? (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
         let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         let alreadyIndexed = existingVolumes.contains { $0.id == volumeID }
         let volumeCount = max(existingSeries?.volumeCount ?? 0, existingVolumes.count + (alreadyIndexed ? 0 : 1))
         let unreadCount = max(existingSeries?.unreadCount ?? 0, existingVolumes.filter { $0.progress?.isCompleted != true }.count + (alreadyIndexed ? 0 : 1))
         let isStandaloneBook = !hasSeriesMetadata && volumeCount == 1
+        let primaryAuthor = publication.primaryAuthor
+        let seriesAuthor = if isStandaloneBook {
+            primaryAuthor ?? existingSeries?.author
+        } else {
+            existingSeries?.author ?? primaryAuthor
+        }
 
         let resolvedSeries = Series(
             id: seriesID,
@@ -2830,7 +2846,8 @@ public final class AppEnvironment {
             updatedAt: publication.updatedAt ?? existingSeries?.updatedAt ?? Date(),
             itemKind: isStandaloneBook ? .book : .series,
             editionCount: max(1, existingSeries?.editionCount ?? 1),
-            standaloneVolumeID: isStandaloneBook ? volumeID : nil
+            standaloneVolumeID: isStandaloneBook ? volumeID : nil,
+            author: seriesAuthor
         )
         let editionLabel: String
         if let media = primaryAcquisition.normalizedMediaType {
@@ -2870,7 +2887,8 @@ public final class AppEnvironment {
             volumeNumber: publication.series?.position,
             coverURL: publication.coverURL,
             mediaKind: mediaKind,
-            editions: [edition]
+            editions: [edition],
+            author: primaryAuthor
         )
 
         try catalogStore.upsertCatalog(
@@ -2878,7 +2896,8 @@ public final class AppEnvironment {
             series: [resolvedSeries],
             volumes: [volume],
             editions: [edition],
-            pruneMissing: false
+            pruneMissing: false,
+            volumeAuthorUpdate: .preserveIfMissing
         )
         try enqueueDownload(volume: volume, editions: [edition])
         reloadFromStore()
@@ -3359,7 +3378,8 @@ public final class AppEnvironment {
                     series: [],
                     volumes: volumesToPersist,
                     editions: editionsToPersist,
-                    pruneMissing: false
+                    pruneMissing: false,
+                    volumeAuthorUpdate: .preserveExisting
                 )
             }
         } else {

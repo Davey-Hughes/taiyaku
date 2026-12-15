@@ -420,8 +420,14 @@ struct TaiyakuAPITests {
 
         // Library volume memberships record unfiled works per library.
         #expect(Set(snapshot.libraryVolumes) == [
-            TaiyakuLibraryVolumeMembership(libraryID: "src-1:library:1", volumeID: "src-1:work:oneshot-manga", sourceID: "src-1"),
-            TaiyakuLibraryVolumeMembership(libraryID: "src-1:library:2", volumeID: "src-1:work:kokoro-epub", sourceID: "src-1"),
+            TaiyakuLibraryVolumeMembership(
+                libraryID: "src-1:library:1", volumeID: "src-1:work:oneshot-manga", sourceID: "src-1",
+                authorProjection: .init(nil)
+            ),
+            TaiyakuLibraryVolumeMembership(
+                libraryID: "src-1:library:2", volumeID: "src-1:work:kokoro-epub", sourceID: "src-1",
+                authorProjection: .init(nil)
+            ),
         ])
 
         // prunableVolumeSeriesIDs contains ONLY unfiled book seriesIDs.
@@ -738,6 +744,468 @@ struct TaiyakuAPITests {
             "/api/library/series/7",
             "/api/library/series/999",
         ])
+    }
+
+    @Test func testLibraryCatalogDecodesAuthorAcrossSeriesWorkAndEditionCards() async throws {
+        let statusJSON = """
+        {
+          "libraries": [
+            { "id": 1, "name": "Books", "scanned": true }
+          ],
+          "restricted": false
+        }
+        """
+
+        let globalGridJSON = """
+        {
+          "series": [
+            {
+              "id": 1,
+              "title": "In Search of Lost Time",
+              "author": "Marcel Proust",
+              "works": 7,
+              "editions": 7,
+              "aligned": 0,
+              "added": 10,
+              "unread": 7,
+              "cover": null
+            },
+            {
+              "id": 2,
+              "title": "Legacy Series",
+              "works": 1,
+              "editions": 1,
+              "aligned": 0,
+              "added": 11,
+              "unread": 1,
+              "cover": null
+            },
+            {
+              "id": 3,
+              "title": "Whitespace Series",
+              "author": "  \\t ",
+              "works": 1,
+              "editions": 1,
+              "aligned": 0,
+              "added": 12,
+              "unread": 1,
+              "cover": null
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 10,
+              "slug": "dual-ed-work",
+              "title": "Dual Edition Book",
+              "author": "Work Author",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 320,
+              "opens": "en",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "jp",
+                  "label": "Japanese",
+                  "members": 1,
+                  "pages": 320,
+                  "missing": 0,
+                  "book": true,
+                  "author": "JP Ed Author",
+                  "cover": null
+                },
+                {
+                  "key": "en",
+                  "label": "English",
+                  "members": 1,
+                  "pages": 310,
+                  "missing": 0,
+                  "book": true,
+                  "author": "Ed Author",
+                  "cover": null
+                }
+              ]
+            },
+            {
+              "id": 11,
+              "slug": "fallback-ed-work",
+              "title": "Fallback Edition Book",
+              "author": "Work Author Fallback",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 250,
+              "opens": "jp",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "jp",
+                  "label": "Japanese",
+                  "members": 1,
+                  "pages": 250,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                },
+                {
+                  "key": "en",
+                  "label": "English",
+                  "members": 1,
+                  "pages": 240,
+                  "missing": 0,
+                  "book": true,
+                  "author": "  Fallback Ed Author  ",
+                  "cover": null
+                }
+              ]
+            },
+            {
+              "id": 12,
+              "slug": "blank-author-work",
+              "title": "Blank Author Book",
+              "author": "  ",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 120,
+              "opens": "book",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "book",
+                  "label": "EPUB",
+                  "members": 1,
+                  "pages": 120,
+                  "missing": 0,
+                  "book": true,
+                  "author": "   ",
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let booksGridJSON = """
+        {
+          "series": [
+            {
+              "id": 1,
+              "title": "In Search of Lost Time",
+              "author": "Library Scoped Author",
+              "works": 5,
+              "editions": 5,
+              "aligned": 0,
+              "added": 10,
+              "unread": 5,
+              "cover": null
+            },
+            {
+              "id": 2,
+              "title": "Legacy Series",
+              "works": 1,
+              "editions": 1,
+              "aligned": 0,
+              "added": 11,
+              "unread": 1,
+              "cover": null
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 10,
+              "slug": "dual-ed-work",
+              "title": "Dual Edition Book",
+              "author": "Work Author",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 320,
+              "opens": "en",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "jp",
+                  "label": "Japanese",
+                  "members": 1,
+                  "pages": 320,
+                  "missing": 0,
+                  "book": true,
+                  "author": "JP Ed Author",
+                  "cover": null
+                },
+                {
+                  "key": "en",
+                  "label": "English",
+                  "members": 1,
+                  "pages": 310,
+                  "missing": 0,
+                  "book": true,
+                  "author": "Ed Author",
+                  "cover": null
+                }
+              ]
+            },
+            {
+              "id": 13,
+              "slug": "lib-only-work",
+              "title": "Library Only Book",
+              "author": "Lib Only Work Author",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 180,
+              "opens": "epub",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "epub",
+                  "label": "EPUB",
+                  "members": 1,
+                  "pages": 180,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let pathWithQuery = url.query.map { "\(url.path)?\($0)" } ?? url.path
+            let body: String
+            switch pathWithQuery {
+            case "/api/library/status":
+                body = statusJSON
+            case "/api/library/series":
+                body = globalGridJSON
+            case "/api/library/series?library=1":
+                body = booksGridJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src")
+
+        let series1 = try #require(snapshot.series.first { $0.id == "src:series:1" })
+        #expect(series1.author == "Marcel Proust")
+        let series2 = try #require(snapshot.series.first { $0.id == "src:series:2" })
+        #expect(series2.author == nil)
+        let series3 = try #require(snapshot.series.first { $0.id == "src:series:3" })
+        #expect(series3.author == nil)
+
+        let dualSeries = try #require(snapshot.series.first { $0.id == "src:unfiled:dual-ed-work" })
+        #expect(dualSeries.author == "Ed Author")
+        let fallbackSeries = try #require(snapshot.series.first { $0.id == "src:unfiled:fallback-ed-work" })
+        #expect(fallbackSeries.author == "Fallback Ed Author")
+        let blankSeries = try #require(snapshot.series.first { $0.id == "src:unfiled:blank-author-work" })
+        #expect(blankSeries.author == nil)
+        let libOnlySeries = try #require(snapshot.series.first { $0.id == "src:unfiled:lib-only-work" })
+        #expect(libOnlySeries.author == "Lib Only Work Author")
+
+        let dualVolume = try #require(snapshot.volumes.first { $0.id == "src:work:dual-ed-work" })
+        #expect(dualVolume.author == "Ed Author")
+        let fallbackVolume = try #require(snapshot.volumes.first { $0.id == "src:work:fallback-ed-work" })
+        #expect(fallbackVolume.author == "Fallback Ed Author")
+        let blankVolume = try #require(snapshot.volumes.first { $0.id == "src:work:blank-author-work" })
+        #expect(blankVolume.author == nil)
+        let libOnlyVolume = try #require(snapshot.volumes.first { $0.id == "src:work:lib-only-work" })
+        #expect(libOnlyVolume.author == "Lib Only Work Author")
+
+        let libSeries1 = try #require(snapshot.librarySeries.first { $0.seriesID == "src:series:1" })
+        #expect(libSeries1.author == "Library Scoped Author")
+        let libSeries2 = try #require(snapshot.librarySeries.first { $0.seriesID == "src:series:2" })
+        #expect(libSeries2.author == nil)
+        let libDual = try #require(snapshot.librarySeries.first { $0.seriesID == "src:unfiled:dual-ed-work" })
+        #expect(libDual.author == "Ed Author")
+        let libOnly = try #require(snapshot.librarySeries.first { $0.seriesID == "src:unfiled:lib-only-work" })
+        #expect(libOnly.author == "Lib Only Work Author")
+    }
+
+    @Test func testFetchSeriesVolumesPropagatesSeriesAndVolumeAuthor() async throws {
+        let detailWithAuthorJSON = """
+        {
+          "series": {
+            "id": 42,
+            "title": "Collected Novels",
+            "author": "  Natsume Soseki  ",
+            "works": 3,
+            "editions": 4,
+            "aligned": 0,
+            "added": 20,
+            "unread": 3,
+            "cover": null
+          },
+          "works": [
+            {
+              "id": 1,
+              "slug": "work-opens-ed",
+              "title": "Kokoro",
+              "author": "Work Author",
+              "volume": 1.0,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 320,
+              "opens": "en",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "jp",
+                  "label": "Japanese",
+                  "members": 1,
+                  "pages": 320,
+                  "missing": 0,
+                  "book": true,
+                  "author": "JP Ed Author",
+                  "cover": null
+                },
+                {
+                  "key": "en",
+                  "label": "English",
+                  "members": 1,
+                  "pages": 300,
+                  "missing": 0,
+                  "book": true,
+                  "author": "En Ed Author",
+                  "cover": null
+                }
+              ]
+            },
+            {
+              "id": 2,
+              "slug": "work-fallback",
+              "title": "Sanshiro",
+              "author": "Work Fallback Author",
+              "volume": 2.0,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 280,
+              "opens": "epub",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "epub",
+                  "label": "EPUB",
+                  "members": 1,
+                  "pages": 280,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                }
+              ]
+            },
+            {
+              "id": 3,
+              "slug": "work-blank",
+              "title": "Untitled Sketch",
+              "author": "   ",
+              "volume": 3.0,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 20,
+              "opens": "raw",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "raw",
+                  "label": "Raw",
+                  "members": 1,
+                  "pages": 20,
+                  "missing": 0,
+                  "book": false,
+                  "author": null,
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let detailWithoutSeriesAuthorJSON = """
+        {
+          "series": {
+            "id": 43,
+            "title": "Series Without Author",
+            "works": 1,
+            "editions": 1,
+            "aligned": 0,
+            "added": 21,
+            "unread": 1,
+            "cover": null
+          },
+          "works": [
+            {
+              "id": 4,
+              "slug": "work-series-fallback",
+              "title": "Vol 1",
+              "author": "Volume Author",
+              "volume": 1.0,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 150,
+              "opens": "epub",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "epub",
+                  "label": "EPUB",
+                  "members": 1,
+                  "pages": 150,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let body: String
+            switch url.path {
+            case "/api/library/series/42":
+                body = detailWithAuthorJSON
+            case "/api/library/series/43":
+                body = detailWithoutSeriesAuthorJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+
+        let detail42 = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 42))
+        #expect(detail42.series.author == "Natsume Soseki")
+        let volOpensEd = try #require(detail42.volumes.first { $0.id == "src:work:work-opens-ed" })
+        #expect(volOpensEd.author == "En Ed Author")
+        let volFallback = try #require(detail42.volumes.first { $0.id == "src:work:work-fallback" })
+        #expect(volFallback.author == "Work Fallback Author")
+        let volBlank = try #require(detail42.volumes.first { $0.id == "src:work:work-blank" })
+        #expect(volBlank.author == nil)
+
+        let detail43 = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 43))
+        #expect(detail43.series.author == nil)
+        #expect(detail43.volumes.first?.author == "Volume Author")
     }
 
     @Test func testWorksFallbackOn404AndNamespacedIDsAcrossMultipleServers() async throws {
