@@ -36,6 +36,22 @@ such a directory is refused, since no library is named to link it into.
 The first scan reads every archive once to hash it, so on a large library it
 takes as long as reading the whole share.
 
+A rescan picks up a corrected EPUB title from the first file in natural order
+of the work's hub edition. The work keeps its link and reading progress. If
+you set a title by hand, it stays visible; clearing it reveals the updated
+title. A missing EPUB title leaves the existing title in place. Title rules,
+imported sidecars, chapter entries and volume ranges keep their naming rules.
+
+If a volume number was set by hand, the rescan can keep an EPUB at the same
+path on its original work when it has one edition with one shown member both
+before and after the scan. If the scan finds another book at that volume
+in the series, or editions compete, the usual matching rules apply. Giving
+two books the same number by hand does not by itself create a conflict.
+
+Use a different path for an unrelated replacement book. At the same path,
+the scanner can treat the replacement as a correction and carry over the
+original book's reading progress.
+
 ## Copies and spares
 
 The derive that follows a scan reads every directory whichever library holds
