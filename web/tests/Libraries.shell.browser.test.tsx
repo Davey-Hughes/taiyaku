@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 // **Required**, the same reason `Config.browser.test.tsx` gives.
 import '../src/index.css'
-import { Config } from '../src/Config'
+import { Config } from '../src/Config.tsx'
 import * as config from '../src/config'
 import * as curation from '../src/curation'
 import { GateContext } from '../src/gate'
@@ -12,7 +12,7 @@ import * as librariesApi from '../src/libraries'
 import * as library from '../src/library'
 import { LibraryPage } from '../src/LibraryPage'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
-import { Shell } from '../src/Shell'
+import { Shell } from '../src/Shell.tsx'
 import { deferred, flush, settleUntil } from './support/async'
 import {
   type Channels,

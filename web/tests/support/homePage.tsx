@@ -8,9 +8,9 @@ import { page } from 'vitest/browser'
 import type { Me } from '../../src/api'
 import { browseModule } from '../../src/browseModule'
 import { GateContext } from '../../src/gate'
-import { Library } from '../../src/Library'
+import { Library } from '../../src/Library.tsx'
 import { NAMESPACE } from '../../src/prefs'
-import { Shell } from '../../src/Shell'
+import { Shell } from '../../src/Shell.tsx'
 import { mount } from './mount'
 
 /** Where the shell keeps the browse preferences, the cover size among them. */

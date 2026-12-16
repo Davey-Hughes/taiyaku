@@ -121,7 +121,7 @@ export const LazyBookReader = chunk<ComponentProps<typeof BookReader>>(
 )
 
 export const LazyConfig = chunk(
-  () => import('./Config').then((module) => module.Config),
+  () => import('./Config.tsx').then((module) => module.Config),
   PageNotLoaded,
 )
 
@@ -136,7 +136,7 @@ export const LazyAccount = chunk(
 )
 
 export const LazyAbout = chunk(
-  () => import('./About').then((module) => module.About),
+  () => import('./About.tsx').then((module) => module.About),
   PageNotLoaded,
 )
 

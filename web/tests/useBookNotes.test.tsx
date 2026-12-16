@@ -2,7 +2,7 @@ import { act } from 'react'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Account } from '../src/Account'
 import { getJson, OPENING_SAVE_WAIT_MS } from '../src/api'
-import { Gate } from '../src/Gate'
+import { Gate } from '../src/Gate.tsx'
 import { useGate } from '../src/gate'
 import type { Note } from '../src/notes'
 import {

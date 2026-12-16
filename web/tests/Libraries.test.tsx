@@ -14,7 +14,7 @@ import * as curation from '../src/curation'
 import { useFitsPair } from '../src/fitsPair'
 import { GateContext } from '../src/gate'
 import { emptyDerive } from './support/derive'
-import { Libraries } from '../src/Libraries'
+import { Libraries } from '../src/Libraries.tsx'
 import * as api from '../src/libraries'
 import * as status from '../src/library'
 import {
@@ -25,7 +25,7 @@ import {
   USERS as USER_LIST,
 } from '../src/pageReads'
 import { RuleEditor } from '../src/RuleEditor'
-import { SplitEditions } from '../src/SplitEditions'
+import { SplitEditions } from '../src/SplitEditions.tsx'
 import * as splitApi from '../src/splitEditions'
 import * as rulesApi from '../src/rules'
 import { deferred, flush, settleUntil } from './support/async'
@@ -52,7 +52,7 @@ import {
 } from './support/wait'
 import { usePage } from '../src/usePage'
 import * as usersApi from '../src/users'
-import { Users } from '../src/Users'
+import { Users } from '../src/Users.tsx'
 
 // Whether the list and an open page fit side by side is the width's, which
 // jsdom does not lay out. Narrow by default, as the real hook answers in

@@ -45,7 +45,7 @@ import { ViewMenu } from './ViewMenu'
 import { useVolumePanel } from './volumePanel'
 import { VolumeReaderLink } from './VolumeReaderLink'
 import { followTile, tileFocusTarget } from './volumeTile'
-import { VolumeTile } from './VolumeTile'
+import { VolumeTile } from './VolumeTile.tsx'
 
 /** What this page's View panel offers: the preferences that act here. */
 const SERIES_VIEW: readonly (keyof BrowsePrefs)[] = [

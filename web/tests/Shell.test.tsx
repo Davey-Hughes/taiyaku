@@ -8,12 +8,12 @@ import * as curation from '../src/curation'
 import { GateContext } from '../src/gate'
 import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as library from '../src/library'
-import { Library } from '../src/Library'
+import { Library } from '../src/Library.tsx'
 import { LIBRARY_STATUS } from '../src/pageReads'
 import { invalidate } from '../src/reads'
 import { Series } from '../src/Series'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
-import { Shell } from '../src/Shell'
+import { Shell } from '../src/Shell.tsx'
 import {
   useInboxRefresh,
   useLibraryStatus,
