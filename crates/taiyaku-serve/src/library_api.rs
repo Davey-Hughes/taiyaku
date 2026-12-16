@@ -526,10 +526,9 @@ pub(crate) struct SearchQuery {
     library: Option<i64>,
 }
 
-/// `GET /api/library/search?q=` — trigram FTS5 over series titles and work
-/// titles, with a `LIKE` scan underneath for a query too short for trigram to
-/// answer at all. See `browse::search`. `?library=` narrows it as it narrows
-/// the grid.
+/// `GET /api/library/search?q=` — `?library=` narrows matches as it narrows
+/// the grid. `searchVersion: 2` tells clients the answer includes all visible
+/// title and author matches, so cached hits cannot override the server's scope.
 ///
 /// **The query is echoed back**, because spec C1 §8 wants the empty state to
 /// name what was searched: a reader looking at zero results cannot tell "no
@@ -550,6 +549,7 @@ pub(crate) async fn search(
         ) {
             Ok(hits) => Json(serde_json::json!({
                 "query": query.q,
+                "searchVersion": 2,
                 "series": hits.series.iter().map(series_json).collect::<Vec<_>>(),
                 "unfiled": hits.unfiled.iter().map(work_json).collect::<Vec<_>>(),
             }))

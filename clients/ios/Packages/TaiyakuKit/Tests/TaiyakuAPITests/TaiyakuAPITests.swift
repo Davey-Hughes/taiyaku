@@ -51,6 +51,59 @@ struct TaiyakuAPITests {
         #expect(progress.isEmpty)
     }
 
+    @Test(arguments: [7, nil] as [Int?], [2, nil] as [Int?])
+    func librarySearchEncodesQueryAndDecodesBothCardKinds(libraryID: Int?, searchVersion: Int?) async throws {
+        let versionField = searchVersion.map { "\"searchVersion\":\($0), \"query\":\"花嫁 + &?#\"," } ?? ""
+        let json = """
+        {
+          \(versionField)
+          "series": [{"id":9,"title":"Canonical title","works":2,"editions":3,"aligned":0,"added":42,"unread":1}],
+          "unfiled": [{"id":99,"slug":"kokoro","title":"Kokoro","aligned":false,"pages":320,"opens":"jp","unread":true,"editions":[]}]
+        }
+        """
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let parts = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            #expect(request.httpMethod == "GET")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Basic OnR5a190ZXN0")
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            #expect(url.path == "/base/api/library/search")
+            #expect(parts.queryItems == [URLQueryItem(name: "q", value: "花嫁 + &?#")]
+                + (libraryID == nil ? [] : [URLQueryItem(name: "library", value: "7")]))
+            #expect(parts.percentEncodedQuery?.contains("%2B") == true)
+            #expect(parts.percentEncodedQuery?.contains("+") == false)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        defer { cleanup() }
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)/base/")!, credentials: .apiKey("tyk_test"), session: session)
+
+        let result = try #require(await client.searchLibrary(query: "花嫁 + &?#", libraryID: libraryID))
+        #expect(result.series.map(\.id) == [9])
+        #expect(result.unfiled.map(\.slug) == ["kokoro"])
+        #expect(result.searchVersion == searchVersion)
+    }
+
+    @Test(arguments: [404, 401, 503, 200])
+    func librarySearchOnlyFallsBackOn404(status: Int) async throws {
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, Data("unavailable".utf8))
+        }
+        defer { cleanup() }
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+
+        switch status {
+        case 404:
+            #expect(try await client.searchLibrary(query: "test") == nil)
+        case 401:
+            await #expect(throws: TaiyakuAPIError.unauthorized) { try await client.searchLibrary(query: "test") }
+        case 503:
+            await #expect(throws: TaiyakuAPIError.httpStatus(503, "unavailable")) { try await client.searchLibrary(query: "test") }
+        default:
+            await #expect(throws: DecodingError.self) { try await client.searchLibrary(query: "test") }
+        }
+    }
+
     @Test func testLibrarySeriesCatalogFetch() async throws {
         let librarySeriesJSON = """
         {

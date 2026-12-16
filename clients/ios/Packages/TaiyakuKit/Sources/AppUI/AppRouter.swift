@@ -347,6 +347,16 @@ public enum SidebarDestination: Sendable, Hashable {
     case downloads
     case sources
     case settings
+
+    /// Detail stack identity kept stable across library scope switches so `LibraryView` and its search bar stay mounted.
+    var detailStackID: AppTab {
+        switch self {
+        case .library: return .library
+        case .downloads: return .downloads
+        case .sources: return .sources
+        case .settings: return .settings
+        }
+    }
 }
 
 /// Errors surfaced by `AppEnvironment` user actions.
@@ -641,6 +651,9 @@ public final class AppEnvironment {
 
     public var selectedLibraryScope: LibraryScope = .all {
         didSet {
+            if oldValue != selectedLibraryScope {
+                searchAllLibraries = false
+            }
             if case .library(let currentScope) = selectedDestination,
                currentScope != selectedLibraryScope
             {
@@ -650,14 +663,7 @@ public final class AppEnvironment {
     }
 
     public var selectedTab: AppTab {
-        get {
-            switch selectedDestination {
-            case .library: return .library
-            case .downloads: return .downloads
-            case .sources: return .sources
-            case .settings: return .settings
-            }
-        }
+        get { selectedDestination.detailStackID }
         set {
             switch newValue {
             case .library:
@@ -687,6 +693,32 @@ public final class AppEnvironment {
     public var autoRefreshCooldown: TimeInterval = 60
     public private(set) var lastAutoRefreshDate: Date?
     public private(set) var dataVersion: Int = 0
+    private var libraryMembershipVersion = 0
+    private var librarySearchSourceVersion = 0
+    var librarySearchText = "" {
+        didSet {
+            if searchAllLibraries && librarySearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchAllLibraries = false
+            }
+        }
+    }
+
+    // Widen the results without changing the sidebar destination that clearing should restore.
+    var searchAllLibraries = false
+    var displayedLibraryScope: LibraryScope {
+        searchAllLibraries ? .all : selectedLibraryScope
+    }
+
+    let librarySearch = LibrarySearch()
+    var librarySearchRequest: LibrarySearch.Request {
+        LibrarySearch.Request(
+            query: librarySearchText,
+            scope: displayedLibraryScope,
+            dataVersion: dataVersion,
+            membershipVersion: libraryMembershipVersion,
+            sourceVersion: librarySearchSourceVersion
+        )
+    }
     public var lastErrorMessage: String?
     public var activeReaderSession: ReaderSession?
     public var progressSyncDebounceInterval: Duration
@@ -1041,14 +1073,25 @@ public final class AppEnvironment {
     // MARK: - Store Reload & Lookup
 
     public func reloadFromStore() {
+        reloadFromStore(preservingLibraryMembership: false)
+    }
+
+    private func reloadFromStore(preservingLibraryMembership: Bool) {
         credentialsCache.removeAll(keepingCapacity: true)
+        if !preservingLibraryMembership {
+            libraryMembershipVersion &+= 1
+        }
+        dataVersion &+= 1
         do {
-            sources = try catalogStore.fetchSources()
+            let updatedSources = try catalogStore.fetchSources()
+            if sources != updatedSources {
+                librarySearchSourceVersion &+= 1
+            }
+            sources = updatedSources
             taiyakuLibraries = try catalogStore.fetchTaiyakuLibraries()
             series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)
             continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: true)
             reconcileSelectedLibraryScope()
-            dataVersion &+= 1
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -1060,12 +1103,14 @@ public final class AppEnvironment {
             break
         case .source(let sourceID):
             if !sources.contains(where: { $0.id == sourceID }) {
+                librarySearchText = ""
                 selectedLibraryScope = .all
             }
         case .taiyakuLibrary(let sourceID, let libraryID):
             let hasSource = sources.contains { $0.id == sourceID }
             let hasLibrary = taiyakuLibraries.contains { $0.id == libraryID && $0.sourceID == sourceID }
             if !hasSource || !hasLibrary {
+                librarySearchText = ""
                 selectedLibraryScope = .all
             }
         }
@@ -1075,12 +1120,29 @@ public final class AppEnvironment {
         sources.first { $0.id == id }
     }
 
+    func gridSource(for item: Series) -> Source? {
+        guard displayedLibraryScope == .all, sources.count > 1 else { return nil }
+        return source(id: item.sourceID)
+    }
+
     public func taiyakuLibraries(for sourceID: String) -> [TaiyakuLibrary] {
         taiyakuLibraries.filter { $0.sourceID == sourceID }
     }
 
     public func taiyakuLibrary(id: String) -> TaiyakuLibrary? {
         taiyakuLibraries.first { $0.id == id }
+    }
+
+    func searchLibrary(target: LibrarySearchLookup.Target, query: String) async throws -> TaiyakuLibraryGridDTO? {
+        guard let source = source(id: target.sourceID), source.kind == .taiyaku, let baseURL = source.baseURL else {
+            throw AppEnvironmentError.invalidURL
+        }
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: source)?.taiyakuCredentials,
+            session: urlSession
+        )
+        return try await client.searchLibrary(query: query, libraryID: target.libraryID)
     }
 
     public func scopedSeries(for scope: LibraryScope) -> [Series] {
@@ -1425,6 +1487,9 @@ public final class AppEnvironment {
         } else {
             authRef = existingID.flatMap { source(id: $0)?.authRef }
         }
+        if replaceCredentials {
+            librarySearchSourceVersion &+= 1
+        }
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? (baseURL?.host ?? kind.rawValue.capitalized) : trimmedName
@@ -1516,7 +1581,7 @@ public final class AppEnvironment {
     }
 
     public func refreshCurrentScope() async {
-        await refresh(scope: selectedLibraryScope)
+        await refresh(scope: displayedLibraryScope)
     }
 
     public func refreshOnForegroundIfNeeded(now: Date = Date()) async {
@@ -1656,7 +1721,7 @@ public final class AppEnvironment {
                 editions: hydrated.editions,
                 taiyakuLibraryID: resolvedLibraryID
             )
-            reloadFromStore()
+            reloadFromStore(preservingLibraryMembership: true)
         } catch {
             guard !Self.isCancellationError(error) else { return }
             let hasCachedVolumes = ((try? catalogStore.fetchVolumes(
@@ -3733,6 +3798,7 @@ public struct RootNavigationView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var environment: AppEnvironment
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var libraryNavigationPath = NavigationPath()
 
     public init(environment: AppEnvironment) {
         _environment = State(initialValue: environment)
@@ -3922,10 +3988,13 @@ public struct RootNavigationView: View {
                 sidebarFooter
             }
         } detail: {
-            NavigationStack {
-                detailView(for: environment.selectedDestination)
-            }
-            .id(environment.selectedDestination)
+            detailStack(for: environment.selectedDestination)
+                .id(environment.selectedDestination.detailStackID)
+                .onChange(of: environment.selectedDestination) { _, _ in
+                    if !libraryNavigationPath.isEmpty {
+                        libraryNavigationPath = NavigationPath()
+                    }
+                }
         }
     }
 
@@ -4023,16 +4092,24 @@ public struct RootNavigationView: View {
     }
 
     @ViewBuilder
-    private func detailView(for destination: SidebarDestination) -> some View {
+    private func detailStack(for destination: SidebarDestination) -> some View {
         switch destination {
         case .library:
-            LibraryView()
+            NavigationStack(path: $libraryNavigationPath) {
+                LibraryView()
+            }
         case .downloads:
-            DownloadsView()
+            NavigationStack {
+                DownloadsView()
+            }
         case .sources:
-            SourcesView()
+            NavigationStack {
+                SourcesView()
+            }
         case .settings:
-            SettingsView()
+            NavigationStack {
+                SettingsView()
+            }
         }
     }
 

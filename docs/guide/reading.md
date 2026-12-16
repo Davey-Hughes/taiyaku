@@ -80,7 +80,15 @@ app starts.
 
 A search runs over the library the page shows, every library on `/`, and
 replaces the grid with its hits while the box holds a query; an old
-`/search?q=` link lands there with its query.
+`/search?q=` link lands there with its query. Search includes alternate titles
+and authors. A volume’s title or author can bring up its series only where
+that volume is visible to your account in the current library view.
+
+You can omit spaces and common punctuation: `oshinoko` finds `[Oshi no Ko]`.
+Half-width and full-width Japanese text match (`ｶﾞﾗｽ` finds `ガラス`), but
+`カ` and `ガ` stay distinct. A query made only of punctuation looks for those
+characters. To find a Japanese title by its romanization, the library needs
+that spelling as a title or alias.
 
 The sidebar lists the libraries under a **Libraries** heading that leads to
 all of them, as the wordmark above it does too, and keeps at its foot the

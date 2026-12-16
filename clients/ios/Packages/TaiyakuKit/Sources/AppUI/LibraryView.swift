@@ -268,6 +268,8 @@ public enum BrowseLabelFormatter: Sendable {
 /// Pure empty-state model separating active search/media filters from an empty library or source.
 public enum LibraryEmptyState: Equatable, Sendable {
     case searchNoMatches(query: String)
+    case searchUnavailable(query: String)
+    case searchNeedsRefresh
     case mediaFilterNoMatches
     case emptyScope(isAllLibraries: Bool, canRefresh: Bool)
 
@@ -292,6 +294,10 @@ public enum LibraryEmptyState: Equatable, Sendable {
         switch self {
         case .searchNoMatches, .mediaFilterNoMatches:
             return "No Matching Items"
+        case .searchUnavailable:
+            return "No Available Matches"
+        case .searchNeedsRefresh:
+            return "Matches Need a Refresh"
         case .emptyScope:
             return "No Items Yet"
         }
@@ -299,7 +305,7 @@ public enum LibraryEmptyState: Equatable, Sendable {
 
     public var systemImage: String {
         switch self {
-        case .searchNoMatches, .mediaFilterNoMatches:
+        case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .mediaFilterNoMatches:
             return "magnifyingglass"
         case .emptyScope:
             return "book.closed"
@@ -310,6 +316,10 @@ public enum LibraryEmptyState: Equatable, Sendable {
         switch self {
         case .searchNoMatches(let query):
             return "No items match “\(query)”."
+        case .searchUnavailable(let query):
+            return "No available items match “\(query)”."
+        case .searchNeedsRefresh:
+            return "The server found matches that aren’t in the app’s library yet."
         case .mediaFilterNoMatches:
             return "No items match the selected filters."
         case .emptyScope(let isAllLibraries, let canRefresh):
@@ -324,10 +334,31 @@ public enum LibraryEmptyState: Equatable, Sendable {
     }
 }
 
+enum LibrarySearchBarSync {
+    static func targetText(
+        query: String,
+        displayedText: String?,
+        isEditing: Bool,
+        hasMarkedText: Bool = false,
+        lastSyncedText: String?
+    ) -> String? {
+        let current = displayedText ?? ""
+        if !query.isEmpty {
+            guard !isEditing else { return nil }
+            return current.isEmpty ? query : nil
+        }
+        if !hasMarkedText, let lastSyncedText, current == lastSyncedText {
+            return ""
+        }
+        return nil
+    }
+}
+
 #if canImport(UIKit)
 import DownloadEngine
 import SwiftUI
 import TaiyakuDesign
+import UIKit
 
 /// Cover-first editorial library view featuring a Continue Reading shelf, library-scoped filter chips,
 /// media-type chips, and an adaptive grid of series and standalone book tiles.
@@ -351,8 +382,6 @@ public struct LibraryView: View {
     }
 
     private struct BrowseSnapshot {
-        let scopedSeries: [Series]
-        let scopedContinueReading: [Volume]
         let showMediaFilterChips: Bool
         let filteredContinueReading: [Volume]
         let filteredSeries: [Series]
@@ -364,7 +393,6 @@ public struct LibraryView: View {
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
     @State private var mediaKindsBySeriesID: [String: Set<MediaKind>] = [:]
     @State private var standaloneVolumesBySeriesID: [String: Volume] = [:]
-    @State private var searchText = ""
     @State private var bookPickerRequest: BookPickerRequest?
     @State private var activeBookModalID: UUID?
 
@@ -379,7 +407,7 @@ public struct LibraryView: View {
     }
 
     private var activeScope: LibraryScope {
-        environment.selectedLibraryScope
+        environment.displayedLibraryScope
     }
 
     private var activeTaiyakuLibraryID: String? {
@@ -390,7 +418,7 @@ public struct LibraryView: View {
     }
 
     private var activeScopeTitle: String {
-        switch activeScope {
+        switch environment.selectedLibraryScope {
         case .all:
             return BrowseLabelFormatter.sidebarHeading
         case .taiyakuLibrary(_, let libraryID):
@@ -415,13 +443,15 @@ public struct LibraryView: View {
     }
 
     public var body: some View {
-        let snapshot = buildSnapshot()
+        @Bindable var environment = environment
+        let request = environment.librarySearchRequest
+        let snapshot = request.query.isEmpty ? buildSnapshot() : nil
 
         Group {
-            if environment.sources.isEmpty && environment.series.isEmpty {
+            if snapshot != nil && environment.sources.isEmpty && environment.series.isEmpty {
                 emptyNoSourcesView
             } else {
-                libraryScrollView(snapshot: snapshot)
+                libraryScrollView(snapshot: snapshot, request: request)
             }
         }
         .navigationTitle(navigationTitleText)
@@ -429,10 +459,13 @@ public struct LibraryView: View {
             SeriesDetailView(series: series, taiyakuLibraryID: activeTaiyakuLibraryID)
         }
         .searchable(
-            text: $searchText,
-            placement: .navigationBarDrawer(displayMode: .automatic),
+            text: $environment.librarySearchText,
+            placement: .navigationBarDrawer(displayMode: .always),
             prompt: "Search library"
         )
+        .background(LibrarySearchBarTextSync(text: environment.librarySearchText))
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -469,10 +502,29 @@ public struct LibraryView: View {
                 }
             )
         }
-        .onChange(of: snapshot.showMediaFilterChips) { _, shouldShow in
-            if !shouldShow && selectedMediaFilter != .all {
+        .onChange(of: environment.selectedLibraryScope) { _, _ in
+            if selectedMediaFilter != .all {
                 selectedMediaFilter = .all
             }
+        }
+        .onChange(of: snapshot?.showMediaFilterChips) { _, shouldShow in
+            if shouldShow == false && selectedMediaFilter != .all {
+                selectedMediaFilter = .all
+            }
+        }
+        .task(id: request) {
+            await environment.librarySearch.run(request, load: {
+                [sources = environment.sources, libraries = environment.taiyakuLibraries,
+                 catalog = environment.catalogStore] in
+                try LibrarySearchLookup(
+                    scope: request.scope,
+                    sources: sources,
+                    libraries: libraries,
+                    catalog: catalog
+                )
+            }, fetch: { [environment] target, query in
+                try await environment.searchLibrary(target: target, query: query)
+            })
         }
         .task(id: environment.dataVersion) {
             refreshCachedMetadata()
@@ -491,38 +543,21 @@ public struct LibraryView: View {
         let effectiveMediaFilter = showMediaChips ? selectedMediaFilter : .all
 
         let filteredContinueReading = scopedContinueReading.filter { volume in
-            if showMediaChips && !LibraryMediaClassifier.matches(effectiveMediaFilter, volume: volume) {
-                return false
-            }
-            if !searchText.isEmpty {
-                return volume.title.localizedCaseInsensitiveContains(searchText)
-            }
-            return true
+            LibraryMediaClassifier.matches(effectiveMediaFilter, volume: volume)
         }
 
         let filteredSeries = scopedSeries.filter { item in
-            if showMediaChips && effectiveMediaFilter != .all {
-                let kinds = mediaKindsBySeriesID[item.id] ?? []
-                if !LibraryMediaClassifier.matches(effectiveMediaFilter, kinds: kinds) {
-                    return false
-                }
-            }
-            if !searchText.isEmpty {
-                return item.title.localizedCaseInsensitiveContains(searchText)
-            }
-            return true
+            LibraryMediaClassifier.matches(effectiveMediaFilter, kinds: mediaKindsBySeriesID[item.id] ?? [])
         }
 
         return BrowseSnapshot(
-            scopedSeries: scopedSeries,
-            scopedContinueReading: scopedContinueReading,
             showMediaFilterChips: showMediaChips,
             filteredContinueReading: filteredContinueReading,
             filteredSeries: filteredSeries
         )
     }
 
-    private var compactScopeChips: [ScopeChipItem] {
+    private func compactScopeChips(searching: Bool) -> [ScopeChipItem] {
         var sourceIDsByLibraryName: [String: Set<String>] = [:]
         for source in environment.sources where source.kind == .taiyaku {
             for library in environment.taiyakuLibraries(for: source.id) {
@@ -558,7 +593,10 @@ public struct LibraryView: View {
                             )
                         )
                     }
-                    continue
+                    // A refresh can discover libraries while the search still belongs to their source.
+                    if !searching || environment.selectedLibraryScope != .source(sourceID: source.id) {
+                        continue
+                    }
                 }
             }
             chips.append(
@@ -576,33 +614,49 @@ public struct LibraryView: View {
 
     // MARK: - Main Content
 
-    private func libraryScrollView(snapshot: BrowseSnapshot) -> some View {
+    private func libraryScrollView(snapshot: BrowseSnapshot?, request: LibrarySearch.Request) -> some View {
+        @Bindable var environment = environment
         let showCompactScopeBar = !isRegularWidth && !environment.sources.isEmpty
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if !snapshot.filteredContinueReading.isEmpty && searchText.isEmpty {
+                if let snapshot, !snapshot.filteredContinueReading.isEmpty {
                     continueReadingSection(volumes: snapshot.filteredContinueReading)
                 }
 
-                if showCompactScopeBar || snapshot.showMediaFilterChips {
+                if isRegularWidth, snapshot == nil, environment.selectedLibraryScope != .all {
+                    Picker("Search in", selection: $environment.searchAllLibraries) {
+                        if case .source = environment.selectedLibraryScope {
+                            Text("This Source").tag(false)
+                        } else {
+                            Text("This Library").tag(false)
+                        }
+                        Text("All Libraries").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                } else if showCompactScopeBar || snapshot?.showMediaFilterChips == true {
                     VStack(alignment: .leading, spacing: 10) {
                         if showCompactScopeBar {
-                            scopeFilterBar
+                            scopeFilterBar(searching: snapshot == nil)
                         }
-                        if snapshot.showMediaFilterChips {
+                        if snapshot?.showMediaFilterChips == true {
                             mediaFilterBar
                         }
                     }
                 }
 
-                if snapshot.filteredSeries.isEmpty {
-                    filteredEmptyView(showMediaFilterChips: snapshot.showMediaFilterChips)
+                if let snapshot {
+                    if snapshot.filteredSeries.isEmpty {
+                        filteredEmptyView(showMediaFilterChips: snapshot.showMediaFilterChips)
+                    } else {
+                        seriesGridSection(
+                            items: snapshot.filteredSeries,
+                            heading: sectionHeading(showMediaFilterChips: snapshot.showMediaFilterChips)
+                        )
+                    }
                 } else {
-                    seriesGridSection(
-                        items: snapshot.filteredSeries,
-                        showMediaFilterChips: snapshot.showMediaFilterChips
-                    )
+                    searchResults(for: request)
                 }
             }
             .padding(.top, 8)
@@ -611,6 +665,55 @@ public struct LibraryView: View {
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
             await environment.refreshCurrentScope()
+        }
+    }
+
+    @ViewBuilder
+    private func searchResults(for request: LibrarySearch.Request) -> some View {
+        let result = environment.librarySearch.presentation(for: request)
+        if result.isSearching {
+            if result.items.isEmpty {
+                ProgressView("Searching Library…")
+                    .frame(maxWidth: .infinity)
+                    .containerRelativeFrame(.vertical) { height, _ in
+                        max(height * 0.65, 220)
+                    }
+            } else {
+                ProgressView("Searching Library…")
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+            }
+        }
+        if !result.isSearching && result.isIncomplete {
+            Label("Some sources couldn’t be searched. Showing available matches.", systemImage: "exclamationmark.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+        }
+        if result.showsInlineRefresh {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Refresh your library to see more matches from the server.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                refreshLibraryButton("Refresh Library")
+            }
+            .padding(.horizontal, 16)
+        }
+        if !result.items.isEmpty {
+            if let rows = result.sourceRows(scope: request.scope, sources: environment.sources) {
+                ForEach(rows) { row in
+                    SourceSearchRow(row: row, columns: gridColumns) { item in
+                        libraryTile(item, source: nil)
+                            .accessibilityHint("Source: \(row.source.name)")
+                    }
+                }
+                .id(request.query)
+            } else {
+                seriesGridSection(items: result.items, heading: "Search Results")
+            }
+        } else if let state = result.emptyState(query: request.query) {
+            emptyView(state)
         }
     }
 
@@ -650,18 +753,22 @@ public struct LibraryView: View {
 
     // MARK: - Filter Chips
 
-    private var scopeFilterBar: some View {
+    private func scopeFilterBar(searching: Bool) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             TaiyakuGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
-                    ForEach(compactScopeChips) { chip in
+                    ForEach(compactScopeChips(searching: searching)) { chip in
+                        let expandsSearch = searching && chip.scope == .all && environment.selectedLibraryScope != .all
                         FilterChip(
-                            title: chip.title,
+                            title: expandsSearch ? "All Libraries" : chip.title,
                             systemImage: chip.systemImage,
                             isSelected: activeScope == chip.scope
                         ) {
                             withAnimation(.easeInOut(duration: 0.15)) {
-                                environment.selectedLibraryScope = chip.scope
+                                environment.searchAllLibraries = expandsSearch
+                                if !expandsSearch {
+                                    environment.selectedLibraryScope = chip.scope
+                                }
                             }
                         }
                     }
@@ -696,13 +803,12 @@ public struct LibraryView: View {
 
     // MARK: - Series Grid
 
-    private func seriesGridSection(items: [Series], showMediaFilterChips: Bool) -> some View {
+    private func seriesGridSection(items: [Series], heading: String) -> some View {
         let countSummary = BrowseLabelFormatter.gridCountSummary(for: items)
-        let showSourceSuffix = activeScope == .all && environment.sources.count > 1
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(sectionHeading(showMediaFilterChips: showMediaFilterChips))
+                Text(heading)
                     .font(.title3.weight(.bold))
                 Spacer()
                 if !countSummary.isEmpty {
@@ -715,45 +821,46 @@ public struct LibraryView: View {
 
             LazyVGrid(columns: gridColumns, spacing: 18) {
                 ForEach(items) { item in
-                    let sourceName = showSourceSuffix
-                        ? environment.source(id: item.sourceID)?.name
-                        : nil
-
-                    if item.itemKind == .book {
-                        let standaloneVolume = resolvedStandaloneVolume(for: item)
-                        let bookCoverURL = environment.standaloneBookTileCoverURL(
-                            for: item, volume: standaloneVolume, scope: activeScope
-                        )
-                        Button {
-                            environment.openStandaloneBook(series: item)
-                        } label: {
-                            SeriesGridTile(
-                                series: item,
-                                coverURL: bookCoverURL,
-                                authHeader: environment.authHeader(for: item.sourceID),
-                                sourceName: sourceName,
-                                isOffline: isStandaloneBookOffline(standaloneVolume)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            standaloneBookContextMenu(for: item)
-                        }
-                    } else {
-                        NavigationLink(value: item) {
-                            SeriesGridTile(
-                                series: item,
-                                coverURL: item.coverURL,
-                                authHeader: environment.authHeader(for: item.sourceID),
-                                sourceName: sourceName,
-                                isOffline: false
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    libraryTile(item, source: environment.gridSource(for: item))
                 }
             }
             .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func libraryTile(_ item: Series, source: Source?) -> some View {
+        if item.itemKind == .book {
+            let standaloneVolume = resolvedStandaloneVolume(for: item)
+            let bookCoverURL = environment.standaloneBookTileCoverURL(
+                for: item, volume: standaloneVolume, scope: activeScope
+            )
+            Button {
+                environment.openStandaloneBook(series: item)
+            } label: {
+                SeriesGridTile(
+                    series: item,
+                    coverURL: bookCoverURL,
+                    authHeader: environment.authHeader(for: item.sourceID),
+                    source: source,
+                    isOffline: isStandaloneBookOffline(standaloneVolume)
+                )
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                standaloneBookContextMenu(for: item)
+            }
+        } else {
+            NavigationLink(value: item) {
+                SeriesGridTile(
+                    series: item,
+                    coverURL: item.coverURL,
+                    authHeader: environment.authHeader(for: item.sourceID),
+                    source: source,
+                    isOffline: false
+                )
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -969,25 +1076,29 @@ public struct LibraryView: View {
     }
 
     private func filteredEmptyView(showMediaFilterChips: Bool) -> some View {
-        let state = LibraryEmptyState.resolve(
-            searchText: searchText,
+        emptyView(LibraryEmptyState.resolve(
+            searchText: "",
             activeScope: activeScope,
             showMediaFilterChips: showMediaFilterChips,
             selectedMediaFilter: selectedMediaFilter,
             canRefreshScope: canRefreshCurrentScope
-        )
+        ))
+    }
 
-        return ContentUnavailableView {
+    private func emptyView(_ state: LibraryEmptyState) -> some View {
+        ContentUnavailableView {
             Label(state.title, systemImage: state.systemImage)
         } description: {
             Text(state.message)
         } actions: {
             switch state {
-            case .searchNoMatches:
+            case .searchNoMatches, .searchUnavailable:
                 Button("Clear Search") {
-                    searchText = ""
+                    environment.librarySearchText = ""
                 }
                 .taiyakuGlassButtonStyle(prominent: false)
+            case .searchNeedsRefresh:
+                refreshLibraryButton("Refresh Library")
             case .mediaFilterNoMatches:
                 Button("Clear Filters") {
                     selectedMediaFilter = .all
@@ -995,17 +1106,21 @@ public struct LibraryView: View {
                 .taiyakuGlassButtonStyle(prominent: false)
             case .emptyScope(_, let canRefresh):
                 if canRefresh {
-                    Button("Refresh") {
-                        Task {
-                            await environment.refreshCurrentScope()
-                        }
-                    }
-                    .taiyakuGlassButtonStyle(prominent: false)
-                    .disabled(environment.isRefreshing)
+                    refreshLibraryButton("Refresh")
                 }
             }
         }
         .padding(.top, 36)
+    }
+
+    private func refreshLibraryButton(_ title: String) -> some View {
+        Button(title) {
+            Task {
+                await environment.refreshCurrentScope()
+            }
+        }
+        .taiyakuGlassButtonStyle(prominent: false)
+        .disabled(environment.isRefreshing)
     }
 
     private func refreshCachedMetadata() {
@@ -1020,17 +1135,9 @@ public struct LibraryView: View {
             }
         }
         standaloneVolumesBySeriesID = bookVolumes
-
-        let scoped = environment.scopedSeries(for: activeScope)
-        if !LibraryMediaClassifier.shouldShowMediaFilterChips(
-            for: scoped,
-            mediaKindsBySeriesID: mediaKindsBySeriesID
-        ) {
-            selectedMediaFilter = .all
-        }
     }
 
-    private static func icon(for kind: SourceKind) -> String {
+    fileprivate static func icon(for kind: SourceKind) -> String {
         switch kind {
         case .taiyaku: return "books.vertical.fill"
         case .opds: return "globe"
@@ -1040,6 +1147,64 @@ public struct LibraryView: View {
 }
 
 // MARK: - Subviews
+
+@MainActor
+private struct SourceSearchRow<Tile: View>: View {
+    let row: LibrarySearch.SourceRow
+    let columns: [GridItem]
+    @ViewBuilder let tile: (Series) -> Tile
+
+    @State private var isExpanded = false
+    @State private var availableWidth: CGFloat = 0
+    private let tileWidth: CGFloat = 132
+    private let spacing: CGFloat = 14
+
+    var body: some View {
+        let overflows = CGFloat(row.items.count) * (tileWidth + spacing) > availableWidth + spacing
+        let canExpand = availableWidth > 0 && row.items.count > 1 && overflows
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Label(row.source.name, systemImage: LibraryView.icon(for: row.source.kind))
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(row.items.count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if canExpand {
+                    Button(isExpanded ? "Show Row" : "Show Grid") {
+                        isExpanded.toggle()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .layoutPriority(1)
+                    .accessibilityLabel(isExpanded ? "Show \(row.source.name) as a row" : "Show \(row.source.name) as a grid")
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+            .padding(.horizontal, 16)
+
+            if canExpand && isExpanded {
+                LazyVGrid(columns: columns, spacing: 18) {
+                    ForEach(row.items) { tile($0) }
+                }
+                .padding(.horizontal, 16)
+            } else {
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .top, spacing: spacing) {
+                        ForEach(row.items) { item in
+                            tile(item).frame(width: tileWidth)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.horizontal, 16, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            }
+        }
+    }
+}
 
 @MainActor
 private struct ContinueReadingCard: View {
@@ -1172,7 +1337,7 @@ private struct SeriesGridTile: View {
     let series: Series
     let coverURL: URL?
     let authHeader: String?
-    let sourceName: String?
+    let source: Source?
     let isOffline: Bool
 
     var body: some View {
@@ -1217,25 +1382,140 @@ private struct SeriesGridTile: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
 
-                HStack(spacing: 4) {
-                    if let subtitle {
-                        Text(subtitle)
-                            .monospacedDigit()
+                if let source {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Image(systemName: LibraryView.icon(for: source.kind))
+                        Text(source.name)
+                            .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    if let sourceName {
-                        if subtitle != nil {
-                            Text("·")
-                        }
-                        Text(sourceName)
-                            .lineLimit(1)
-                    }
+                    .font(.caption.weight(.medium))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Source: \(source.name)")
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Restores a non-empty query into a freshly attached `UISearchBar` when SwiftUI mounts `.searchable` with an existing binding value.
+private struct LibrarySearchBarTextSync: UIViewControllerRepresentable {
+    let text: String
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(queryText: text)
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.queryText = text
+        uiViewController.handleTextUpdate()
+    }
+
+    @MainActor
+    final class Controller: UIViewController {
+        var queryText: String
+        private var lastSyncedText: String?
+        private var pendingAppearanceSync = true
+
+        init(queryText: String) {
+            self.queryText = queryText
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func loadView() {
+            let emptyView = UIView()
+            emptyView.isUserInteractionEnabled = false
+            emptyView.isHidden = true
+            view = emptyView
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            pendingAppearanceSync = true
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            pendingAppearanceSync = true
+            syncOnAppear()
+            DispatchQueue.main.async { [weak self] in
+                self?.syncOnAppear()
+            }
+        }
+
+        func handleTextUpdate() {
+            if !queryText.isEmpty, queryText != lastSyncedText {
+                lastSyncedText = nil
+            }
+            if pendingAppearanceSync {
+                syncOnAppear()
+            } else if queryText.isEmpty {
+                clearSyncedTextIfNeeded()
+            }
+        }
+
+        private func syncOnAppear() {
+            guard view.window != nil, let searchBar = findSearchBar() else { return }
+            pendingAppearanceSync = false
+            let isEditing = searchBar.isFirstResponder || searchBar.searchTextField.isFirstResponder
+            let hasMarkedText = searchBar.searchTextField.markedTextRange != nil
+            if let target = LibrarySearchBarSync.targetText(
+                query: queryText,
+                displayedText: searchBar.text,
+                isEditing: isEditing,
+                hasMarkedText: hasMarkedText,
+                lastSyncedText: lastSyncedText
+            ) {
+                searchBar.text = target
+                lastSyncedText = target.isEmpty ? nil : target
+            }
+        }
+
+        private func clearSyncedTextIfNeeded() {
+            guard let searchBar = findSearchBar() else { return }
+            let isEditing = searchBar.isFirstResponder || searchBar.searchTextField.isFirstResponder
+            let hasMarkedText = searchBar.searchTextField.markedTextRange != nil
+            if let target = LibrarySearchBarSync.targetText(
+                query: queryText,
+                displayedText: searchBar.text,
+                isEditing: isEditing,
+                hasMarkedText: hasMarkedText,
+                lastSyncedText: lastSyncedText
+            ) {
+                searchBar.text = target
+                lastSyncedText = nil
+            }
+        }
+
+        private func findSearchBar() -> UISearchBar? {
+            var current: UIViewController? = self
+            while let candidate = current {
+                if let searchBar = candidate.navigationItem.searchController?.searchBar {
+                    return searchBar
+                }
+                current = candidate.parent
+            }
+            if let top = navigationController?.topViewController,
+               let searchBar = top.navigationItem.searchController?.searchBar {
+                return searchBar
+            }
+            return navigationController?.viewControllers.first?.navigationItem.searchController?.searchBar
+        }
     }
 }
 #endif

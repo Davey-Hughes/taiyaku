@@ -24,14 +24,16 @@ public struct TaiyakuLibraryStatusDTO: Codable, Sendable, Equatable {
     }
 }
 
-/// Response body of `GET /api/library/series`.
+/// Response body of `GET /api/library/series` and `GET /api/library/search`.
 public struct TaiyakuLibraryGridDTO: Codable, Sendable, Equatable {
     public let series: [TaiyakuSeriesCardDTO]
     public let unfiled: [TaiyakuWorkCardDTO]
+    public let searchVersion: Int?
 
-    public init(series: [TaiyakuSeriesCardDTO], unfiled: [TaiyakuWorkCardDTO]) {
+    public init(series: [TaiyakuSeriesCardDTO], unfiled: [TaiyakuWorkCardDTO], searchVersion: Int? = nil) {
         self.series = series
         self.unfiled = unfiled
+        self.searchVersion = searchVersion
     }
 }
 

@@ -7,6 +7,7 @@ Shared JSON fixtures in this directory keep Taiyaku Web (`web/`), iOS (`clients/
 | File | Governs | Verified by |
 | --- | --- | --- |
 | `browse-terminology.json` | Sidebar heading, series volume count labels, book edition count labels, volume number formatting | Web `web/tests/contracts.test.ts`; iOS `AppUITests` |
+| `library-search.json` | Multilingual substring matches, character width, spacing, punctuation and literal symbol queries | Rust `taiyaku-library` and iOS `AppUITests` check matches; Web `web/tests/contracts.test.ts` checks the query and library sent to the server |
 | `reader-palette.json` | Ink dark-chrome RGB tokens and shared book page palettes (Sepia background + ink) | Web `web/tests/contracts.test.ts`; iOS `TaiyakuDesignTests` and `CoreModelsTests` |
 | `cover-geometry.json` | Cover aspect ratio (`2:3`) and responsive cover long edges (`256`, `512`, `768`) | Rust `crates/taiyaku-serve` (`cover::tests`); Web `web/tests/contracts.test.ts`; iOS `TaiyakuDesignTests` |
 | `connect-payload.json` | `taiyaku://connect` QR / deep-link URI encoding, normalization, and rejection cases | Web `web/tests/contracts.test.ts`; iOS `TaiyakuAPITests` |

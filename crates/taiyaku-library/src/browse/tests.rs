@@ -656,7 +656,7 @@ fn series_and_unfiled_works_list_by_the_numbers_in_their_titles() {
 }
 
 #[test]
-fn dotted_titles_sort_by_separate_digit_runs_before_the_search_cutoff() {
+fn dotted_titles_sort_by_separate_digit_runs_in_every_search_hit() {
     let library = Library::open_in_memory().expect("in-memory");
     let earlier: Vec<_> = (1..=19).map(|n| format!("Vol 0 Part {n}")).collect();
     let dotted = ["Vol 1.10", "Vol 1.5"];
@@ -685,27 +685,132 @@ fn dotted_titles_sort_by_separate_digit_runs_before_the_search_cutoff() {
         .into_iter()
         .map(|w| w.title)
         .collect();
+    STATEMENTS.with(|count| count.set(0));
+    let one = search(&conn, &Access::Every, 1, "Vol 1.5", None).expect("searches");
+    let one_cost = STATEMENTS.with(|count| count.replace(0));
+    assert_eq!((one.series.len(), one.unfiled.len()), (1, 1));
     let hits = search(&conn, &Access::Every, 1, "Vol", None).expect("searches");
+    assert_eq!(STATEMENTS.with(std::cell::Cell::get), one_cost);
     let hit_series = titles(hits.series);
     let hit_unfiled: Vec<_> = hits.unfiled.into_iter().map(|w| w.title).collect();
 
     for list in [&grid_series, &grid_unfiled, &hit_series, &hit_unfiled] {
+        assert_eq!(list.len(), 21);
         assert_eq!(list.get(..19), Some(earlier.as_slice()));
+        assert_eq!(&list[19..], ["Vol 1.5", "Vol 1.10"]);
     }
     assert_eq!(
-        (
-            &grid_series[19..],
-            &grid_unfiled[19..],
-            &hit_series[19..],
-            &hit_unfiled[19..],
-        ),
-        (
-            ["Vol 1.5".to_owned(), "Vol 1.10".to_owned()].as_slice(),
-            ["Vol 1.5".to_owned(), "Vol 1.10".to_owned()].as_slice(),
-            ["Vol 1.5".to_owned()].as_slice(),
-            ["Vol 1.5".to_owned()].as_slice(),
-        ),
-        "the grid keeps both dotted titles; search keeps only the first in each kind (hit 20)"
+        home(&conn, &Access::Every, 1, None)
+            .expect("home")
+            .added
+            .len(),
+        20
+    );
+}
+
+#[test]
+fn search_matches_the_shared_multilingual_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        title: String,
+        query: String,
+        matches: bool,
+    }
+    let vectors: Vec<Vector> = serde_json::from_str(include_str!(
+        "../../../../docs/contracts/library-search.json"
+    ))
+    .expect("reads shared search contract");
+    let library = Library::open_in_memory().expect("in-memory");
+    import_a_work(&library, "Unfiled", "/unfiled/taiyaku.json");
+    import_a_work(&library, "Filed", "/filed/taiyaku.json");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'Fallback');
+         UPDATE work SET series_id = 1 WHERE title = 'Filed';",
+    )
+    .expect("files one work");
+
+    for Vector {
+        title,
+        query,
+        matches,
+    } in vectors
+    {
+        conn.execute(
+            "UPDATE work SET title = ? WHERE series_id IS NULL",
+            [&title],
+        )
+        .expect("sets the standalone title");
+        conn.execute("UPDATE series SET sort_title = ?", [&title])
+            .expect("sets the series' fallback display title");
+        let hits = search(&conn, &Access::Every, 1, &query, None).expect("searches");
+        assert_eq!(
+            (hits.series.len(), hits.unfiled.len()),
+            (usize::from(matches), usize::from(matches)),
+            "{query:?} against {title:?}"
+        );
+    }
+}
+
+#[test]
+fn search_matches_normalized_aliases_and_display_titles() {
+    let (library, _, _, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    let series = the_series(&conn);
+    conn.execute(
+        "INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (?, '[Oshi no Ko]', 'english', 0), (?, 'ｶﾞﾗｽの森', 'native', 1)",
+        [series, series],
+    )
+    .expect("adds titles");
+    for query in ["oshinoko", "ガラス"] {
+        let hits = search(&conn, &Access::Every, 1, query, None).expect("searches");
+        assert_eq!(titles(hits.series), ["ｶﾞﾗｽの森"], "{query}");
+    }
+}
+
+#[test]
+fn search_does_not_match_unvoiced_kana_against_nfd_voiced_titles() {
+    let library = Library::open_in_memory().expect("in-memory");
+    import_a_work(&library, "カ\u{3099}ラスの森", "/unfiled/taiyaku.json");
+    import_a_work(&library, "Filed", "/filed/taiyaku.json");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'Fallback');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'アサカ\u{3099}オ', 'native', 1);
+         UPDATE work SET series_id = 1 WHERE title = 'Filed';",
+    )
+    .expect("files one work with an NFD series title");
+
+    for query in ["カ", "アサカ"] {
+        let hits = search(&conn, &Access::Every, 1, query, None).expect("searches");
+        assert!(
+            hits.series.is_empty() && hits.unfiled.is_empty(),
+            "{query:?} must not match an NFD voiced kana title"
+        );
+    }
+    let unfiled = search(&conn, &Access::Every, 1, "ガラス", None).expect("searches");
+    assert_eq!(unfiled.unfiled.len(), 1);
+    let series = search(&conn, &Access::Every, 1, "アサガオ", None).expect("searches");
+    assert_eq!(series.series.len(), 1);
+}
+
+#[test]
+fn search_ignores_sort_title_when_series_title_exists() {
+    let (library, _, _, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    let series = the_series(&conn);
+    conn.execute(
+        "UPDATE series SET sort_title = 'LegacySortOnly' WHERE id = ?",
+        [series],
+    )
+    .expect("sets a distinct sort_title");
+
+    let stale = search(&conn, &Access::Every, 1, "LegacySortOnly", None).expect("searches");
+    assert!(
+        stale.series.is_empty(),
+        "sort_title is only a fallback when a series has no series_title rows"
     );
 }
 
@@ -1534,14 +1639,9 @@ fn the_cover_names_a_visible_edition_rather_than_the_hub() {
     );
 }
 
-/// Search caps **after** the grant filter, so a restricted reader still finds
-/// what they can see even when many hits lie outside their grant.
 #[test]
-fn search_does_not_lose_a_visible_hit_to_the_cap() {
+fn search_finds_one_work_among_similar_titles() {
     let (library, _, _, _en, _raw) = two_root_library();
-    // Thirty imported works all matching "Volume", none under any root, plus
-    // the visible series. Capping before the filter would let these twenty
-    // crowd the real hit out.
     for n in 0..30 {
         import_a_work(
             &library,
@@ -1615,17 +1715,12 @@ fn one_series_returns_the_series_and_its_works() {
     );
 }
 
-/// Search reads **two** indexes, and this tells them apart.
-///
-/// `two_root_library`'s series and its work share the word "Series", so with
-/// that fixture either index alone would still produce the hit and cover for
-/// the other's absence.
 #[test]
-fn each_search_index_is_load_bearing_on_its_own() {
+fn either_a_series_alias_or_a_work_title_can_match_a_series() {
     let (library, _, _, _en, _raw) = two_root_library();
     let conn = library.conn();
 
-    // A name only the SERIES has — reachable through `series_fts` alone.
+    // A name only the series has.
     conn.execute(
         "INSERT INTO series_title (series_id, title, kind, is_primary)
          SELECT id, 'Quintessential', 'english', 0 FROM series LIMIT 1",
@@ -1633,8 +1728,7 @@ fn each_search_index_is_load_bearing_on_its_own() {
     )
     .expect("gives the series an alias no work carries");
 
-    // A name only the WORK has — reachable through `work_fts` alone, and it
-    // must still drag its series into the results.
+    // A name only the work has.
     conn.execute(
         "UPDATE work SET title = 'Nakano' WHERE series_id IS NOT NULL",
         [],
@@ -1642,18 +1736,10 @@ fn each_search_index_is_load_bearing_on_its_own() {
     .expect("gives the work a title the series does not carry");
 
     let by_series = search(&conn, &Access::Every, 1, "Quintessential", None).expect("searches");
-    assert_eq!(
-        by_series.series.len(),
-        1,
-        "a series alias is found through the series index"
-    );
+    assert_eq!(by_series.series.len(), 1, "a series alias finds the series");
 
     let by_work = search(&conn, &Access::Every, 1, "Nakano", None).expect("searches");
-    assert_eq!(
-        by_work.series.len(),
-        1,
-        "a work title drags its series in through the work index"
-    );
+    assert_eq!(by_work.series.len(), 1, "a work title finds its series");
 }
 
 #[test]
@@ -2625,38 +2711,7 @@ fn a_query_too_short_for_trigram_is_answered_by_like() {
     );
 }
 
-/// `match_for` is pinned directly, not only through what `search` returns.
-///
-/// `LIKE '%q%'` is a superset of what trigram `MATCH` answers for every
-/// fixture above it in this file — pin `TRIGRAM_MIN` at `100` instead of `3`
-/// and every one of those tests still passes, because the `LIKE` scan quietly
-/// answers what the index was supposed to. A result-shaped assertion cannot
-/// tell the two paths apart; asserting on `match_for`'s own return is a direct
-/// unit test of the decision rather than of a consequence the wrong path also
-/// produces, and simpler than proving the same thing through
-/// `EXPLAIN QUERY PLAN`.
-#[test]
-fn match_for_switches_paths_exactly_at_trigram_min() {
-    // Fixed lengths, not `TRIGRAM_MIN - 1` / `TRIGRAM_MIN`: building the
-    // fixture from the constant under test would make this test move with
-    // any mutation to it and never fail. `TRIGRAM_MIN` is 3, measured
-    // against the tokeniser; a change to that measurement should break this
-    // pin, not glide past it.
-    assert!(
-        matches!(match_for("ab"), Match::Like(_)),
-        "two characters is below TRIGRAM_MIN and must take the LIKE path"
-    );
-
-    assert!(
-        matches!(match_for("abc"), Match::Fts(_)),
-        "three characters is TRIGRAM_MIN and must take the FTS path"
-    );
-}
-
-/// The `LIKE` path escapes the reader's own wildcards.
-///
-/// **Without `ESCAPE`, a search for `%` returns the whole library.** That turns
-/// a search box into a table dump, and it is one character long.
+/// Wildcards typed into the search box are literals rather than pattern operators.
 #[test]
 fn a_wildcard_typed_into_the_search_box_is_a_literal() {
     let (library, _, _, _en, _raw) = two_root_library();
@@ -2669,6 +2724,14 @@ fn a_wildcard_typed_into_the_search_box_is_a_literal() {
             "`{wildcard}` is a character to look for, not an operator"
         );
     }
+    drop(conn);
+
+    import_a_work(&library, "100％ Real", "/literal/taiyaku.json");
+    let conn = library.conn();
+    let hits = search(&conn, &Access::Every, 1, "%", None).expect("searches");
+    assert!(hits.series.is_empty());
+    assert_eq!(hits.unfiled.len(), 1);
+    assert_eq!(hits.unfiled[0].title, "100％ Real");
 }
 
 /// A backslash typed into the search box is a literal too — pinned
@@ -2724,18 +2787,7 @@ fn a_short_query_finds_an_unfiled_work_by_its_own_title() {
     );
 }
 
-/// A short query matching a *work's* title must still drag its parent series
-/// into the results — `series_of_matching_works`'s `LIKE` arm, pinned on its
-/// own.
-///
-/// `each_search_index_is_load_bearing_on_its_own` above already proves
-/// `series_of_matching_works` is load-bearing, but only on the FTS path: its
-/// fixture renames the work to `Nakano`, five characters, well above
-/// `TRIGRAM_MIN`, so that test never reaches `Match::Like` at all. This one
-/// gives the work a two-character title its series does not carry and
-/// searches for the whole thing, which is short enough that `match_for` can
-/// only produce `Match::Like` — so it is the `LIKE` arm on trial here, not
-/// the `MATCH` one.
+/// A query below the trigram minimum still finds a series by its work's title.
 #[test]
 fn a_short_query_matching_a_works_title_drags_its_series_in() {
     let (library, _, _, _en, _raw) = two_root_library();
@@ -2754,12 +2806,7 @@ fn a_short_query_matching_a_works_title_drags_its_series_in() {
     );
 }
 
-/// The grant still decides, whichever path answered.
-///
-/// **A `LIMIT` before the grant filter could make a search that matched
-/// visible rows report nothing found**, once every row the `LIMIT` kept is
-/// one the grant hides. A second query path is a second chance to make that
-/// mistake, so it is pinned on both.
+/// A series alias never makes a series outside the grant visible.
 #[test]
 fn a_short_query_is_filtered_by_the_grant_like_a_long_one() {
     let (library, _en_root, raw_root, _en, _raw) = two_root_library();
@@ -5645,6 +5692,106 @@ fn a_library_page_lists_only_that_librarys_entry() {
             want,
             "library {library}'s page: its volumes, then its own entry"
         );
+    }
+}
+
+/// A visible series must not match a volume title from outside the listing.
+#[test]
+fn a_volume_title_matches_its_series_only_where_the_volume_is_visible() {
+    let s = chapters_in_two_libraries();
+    let conn = s.library.conn();
+    conn.execute(
+        "UPDATE work SET title = '五等分の花嫁' WHERE volume = 1",
+        [],
+    )
+    .expect("gives A's first volume a distinct title");
+    let b_only = Access::Only {
+        roots: vec![s.b_root],
+        libraries: vec![s.b],
+    };
+    let series = the_series(&conn);
+
+    let hits = |access: &Access, library, query| {
+        search(&conn, access, 1, query, library)
+            .expect("searches")
+            .series
+            .into_iter()
+            .map(|card| card.id)
+            .collect::<Vec<_>>()
+    };
+    let results = ["花嫁", "分の花嫁", "分・の　花 嫁"].map(|query| {
+        (
+            hits(&Access::Every, None, query),
+            hits(&Access::Every, Some(s.a), query),
+            hits(&Access::Every, Some(s.b), query),
+            hits(&b_only, None, query),
+        )
+    });
+    let expected = || (vec![series], vec![series], vec![], vec![]);
+    assert_eq!(
+        results,
+        [expected(), expected(), expected()],
+        "LIKE, FTS and normalized: (all, library A, library B, an account with only B)"
+    );
+    assert_eq!(hits(&b_only, None, "S - v03"), [series]);
+}
+
+#[test]
+fn an_author_matches_its_series_only_where_the_author_is_visible() {
+    let s = chapters_in_two_libraries();
+    let conn = s.library.conn();
+    let series = the_series(&conn);
+    conn.execute(
+        "UPDATE scan_entry SET author = 'L. Élodie' WHERE rel_path = 'S/S - v02.cbz'",
+        [],
+    )
+    .expect("credits an author only on A's second volume");
+    let b_only = Access::Only {
+        roots: vec![s.b_root],
+        libraries: vec![s.b],
+    };
+    for (access, library, want) in [
+        (&Access::Every, None, Some(series)),
+        (&Access::Every, Some(s.a), Some(series)),
+        (&Access::Every, Some(s.b), None),
+        (&b_only, None, None),
+    ] {
+        let hits = search(&conn, access, 1, "lelodie", library).expect("searches");
+        assert_eq!(
+            hits.series.iter().map(|card| card.id).collect::<Vec<_>>(),
+            want.into_iter().collect::<Vec<_>>(),
+            "{access:?}, library {library:?}"
+        );
+    }
+}
+
+#[test]
+fn an_author_in_a_hidden_edition_cannot_match_a_visible_standalone_work() {
+    let (library, en, raw, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    conn.execute_batch(
+        "UPDATE work SET series_id = NULL;
+         INSERT INTO library (id, name) VALUES (80, 'Raw');",
+    )
+    .expect("unfiles and creates another library");
+    conn.execute(
+        "UPDATE library_root SET library_id = 80 WHERE root_id = ?",
+        [raw],
+    )
+    .expect("moves the raw edition outside the English library");
+    conn.execute(
+        "UPDATE scan_entry SET author = 'ガラス・の森' WHERE root_id = ?",
+        [en],
+    )
+    .expect("credits only the English edition");
+    for (access, library, want) in [
+        (Access::roots(vec![en]), None, 1),
+        (Access::roots(vec![raw]), None, 0),
+        (Access::Every, Some(70), 1),
+        (Access::Every, Some(80), 0),
+    ] {
+        let hits = search(&conn, &access, 1, "ｶﾞﾗｽ の森", library).expect("searches");
+        assert_eq!(hits.unfiled.len(), want, "{access:?}, library {library:?}");
     }
 }
 
