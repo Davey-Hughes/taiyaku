@@ -84,6 +84,9 @@ use crate::account::Access;
 use crate::finished::Newest;
 use crate::next_volume::Next;
 
+mod search;
+pub use search::search;
+
 #[cfg(test)]
 thread_local! {
     /// Counts every statement here, [`crate::finished`]'s and [`crate::next_volume`]'s.
@@ -314,7 +317,7 @@ pub struct Home {
     pub read: Vec<WorkCard>,
 }
 
-/// What the home lists and search return at most.
+/// What each home list returns at most.
 ///
 /// Not a parameter, because no caller has a reason to differ and a cap the
 /// caller chooses is a cap the caller forgets. Spec C1 §7 declines
@@ -753,35 +756,42 @@ pub fn series(
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(Vec::new());
     };
-    series_cards(conn, &listed, access, user_id)
+    series_cards(conn, &listed, access, user_id, None)
 }
 
 /// [`series`] over the directories `access` lists, each cover versioned as
 /// `account` is served it (see [`page_zero_member`]).
 ///
 /// [`taiyaku_read::digit_run_cmp`] reads each digit run independently so
-/// `Vol 1.5` comes before `Vol 1.10` in the grid and at search's [`LIST_CAP`].
+/// `Vol 1.5` comes before `Vol 1.10` in the grid and search results.
 /// Stable sorting lets the query decide ties (`Cover` and `cover`, `v02` and `v2`).
+/// `hits` optionally restricts the listing to a JSON array of matching ids.
 fn series_cards(
     conn: &Connection,
     access: &Access,
     account: &Access,
     user_id: i64,
+    hits: Option<&str>,
 ) -> Result<Vec<SeriesCard>, String> {
     let aligned = aligned_clause(access, account);
     let clause = root_clause(access);
     let cover = cover_edition(access);
     let page = page_zero_member("ce", account);
     let author = edition_author("ce", account);
+    let filter = if hits.is_some() {
+        "WHERE s.id IN (SELECT value FROM json_each(?))"
+    } else {
+        ""
+    };
     // Placeholders bind in text order, all anonymous — `account`'s directory
     // list twice for `{page}`, once for `{author}`, the `aligned` count's,
-    // the listed one, `user_id`, and `cover_edition_bound` twice for `{cover}`:
+    // the listed one, `user_id`, optional `hits`, and `cover_edition_bound`:
     //
     //   0. the cover's two `{page}` columns and `{author}`, first in the outer `SELECT` list;
     //   1. the `aligned` count's [`pair_bound`], in the inner `SELECT` list;
     //   2. the edition join's `{clause}`;
     //   3. `user_id`, in the progress join below;
-    //   4. the cover edition's `{cover}`, joined to each grouped row `g`.
+    //   4. `hits` when searching, then `{cover}` joined to each grouped row `g`.
     //
     // The cover is joined outside the grouping, so its subquery runs once per
     // series rather than once per joined work, edition, position and title, and
@@ -813,19 +823,25 @@ fn series_cards(
                    JOIN edition e ON e.work_id = w.id{clause}
                    LEFT JOIN progress p ON p.work_id = w.id AND p.user_id = ?
                    LEFT JOIN series_title st ON st.series_id = s.id
+                   {filter}
                   GROUP BY s.id) g
            JOIN series s ON s.id = g.id
            LEFT JOIN edition ce ON ce.id = {cover}
            LEFT JOIN work cw ON cw.id = ce.work_id
           ORDER BY 2 COLLATE NOCASE"
     );
-    let mut params: Vec<i64> = account.bound().to_vec();
-    params.extend(account.bound().iter().copied());
-    params.extend(account.bound().iter().copied());
-    params.extend(pair_bound(access, account));
-    params.extend(access.bound().iter().copied());
-    params.push(user_id);
-    params.extend(cover_edition_bound(access));
+    let mut params_before_filter: Vec<i64> = account.bound().to_vec();
+    params_before_filter.extend(account.bound().iter().copied());
+    params_before_filter.extend(account.bound().iter().copied());
+    params_before_filter.extend(pair_bound(access, account));
+    params_before_filter.extend(access.bound().iter().copied());
+    params_before_filter.push(user_id);
+    let cover_roots: Vec<i64> = cover_edition_bound(access).collect();
+    let params = params_before_filter
+        .iter()
+        .map(|r| r as &dyn rusqlite::ToSql)
+        .chain(hits.as_ref().map(|ids| ids as &dyn rusqlite::ToSql))
+        .chain(cover_roots.iter().map(|r| r as &dyn rusqlite::ToSql));
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the series listing: {e}"))?;
     let rows = stmt
@@ -861,12 +877,8 @@ fn series_cards(
 /// question and keeps `WorkCard::editions`' "never empty" contract readable at
 /// the one place that fills it.
 ///
-/// **The `IN` list is bounded by SQLite's parameter ceiling, which this trades
-/// one unbounded thing for another against.** `unfiled` takes no `LIMIT`, so
-/// `work_ids` is as long as the caller's set, and this issues one query with
-/// one placeholder per work, where a query per work could never exceed a
-/// parameter count. The image's ceiling is 250000 (the `Dockerfile`'s `server`
-/// stage); every other build keeps SQLite's default of 32766.
+/// The id set binds as JSON so even a listing with more hits than SQLite has
+/// parameters needs only one placeholder.
 ///
 /// Placeholders bind in text order, anonymous: `account`'s roots for page 0
 /// (twice) and the member join, `access`'s for `EXISTS`, then `work_ids`.
@@ -885,14 +897,14 @@ fn editions_by_work(
     // fewer pages than they give (spec §3.6, decision 15).
     let joined = member_clause(account);
     let clause = root_clause(access);
-    let wanted = holes(work_ids.len());
+    let wanted = serde_json::to_string(work_ids).map_err(|e| format!("encoding work ids: {e}"))?;
     let page = page_zero_member("e", account);
     let sql = format!(
         "SELECT e.work_id, e.id, e.key, e.label, COUNT(m.id), COALESCE(SUM(m.pages), 0),
                 {page}
            FROM edition e
            LEFT JOIN member m ON m.edition_id = e.id{joined}
-          WHERE 1 = 1{clause} AND e.work_id IN ({wanted})
+          WHERE 1 = 1{clause} AND e.work_id IN (SELECT value FROM json_each(?))
           GROUP BY e.id
           ORDER BY e.work_id, e.key"
     );
@@ -904,7 +916,7 @@ fn editions_by_work(
     params.extend(account.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
     params.extend(account.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
-    params.extend(work_ids.iter().map(|w| w as &dyn rusqlite::ToSql));
+    params.push(&wanted);
 
     let mut stmt =
         prepare(conn, &sql).map_err(|e| format!("preparing the edition listing: {e}"))?;
@@ -1015,15 +1027,13 @@ fn edition_meta_among(
                 se.author
            FROM member m
            {MEMBER_SCAN}
-          WHERE m.edition_id IN ({}){members}
-          ORDER BY m.edition_id, m.ordinal",
-        holes(edition_ids.len())
+          WHERE m.edition_id IN (SELECT value FROM json_each(?)){members}
+          ORDER BY m.edition_id, m.ordinal"
     );
     let token = taiyaku_read::Format::EpubReflow.token();
-    let mut params: Vec<&dyn rusqlite::ToSql> =
-        Vec::with_capacity(1 + edition_ids.len() + access.bound().len());
-    params.push(&token);
-    params.extend(edition_ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+    let wanted =
+        serde_json::to_string(edition_ids).map_err(|e| format!("encoding edition ids: {e}"))?;
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&token, &wanted];
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
 
     let mut stmt =
@@ -1164,11 +1174,10 @@ pub fn missing_by_edition(
     if edition_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    // Parameter order is text order (the module header, and `alignments_of`'s
-    // doc): the `IN` list's `?`s precede `{members}`'s anonymous `?`s in the
-    // SQL text, matching the order `params` below pushes them in.
+    // The edition IDs bind before the account roots in `{members}`.
     let members = member_clause(access);
-    let wanted = holes(edition_ids.len());
+    let wanted =
+        serde_json::to_string(edition_ids).map_err(|e| format!("encoding edition ids: {e}"))?;
     let sql = format!(
         "SELECT m.edition_id, COUNT(*)
            FROM member m
@@ -1176,11 +1185,11 @@ pub fn missing_by_edition(
            LEFT JOIN scan_entry se
                   ON se.root_id  = m.root_id
                  AND se.rel_path = ltrim(substr(m.path, length(r.path) + 1), '/')
-          WHERE m.edition_id IN ({wanted}) AND se.rel_path IS NULL{members}
+          WHERE m.edition_id IN (SELECT value FROM json_each(?)) AND se.rel_path IS NULL{members}
           GROUP BY m.edition_id"
     );
-    let mut params: Vec<i64> = edition_ids.to_vec();
-    params.extend(access.bound().iter().copied());
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&wanted];
+    params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
 
     let mut stmt =
         prepare(conn, &sql).map_err(|e| format!("preparing the missing-member count: {e}"))?;
@@ -1375,20 +1384,16 @@ fn opens_by_work(
     if work_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let wanted = holes(work_ids.len());
-    let sql = format!(
-        "SELECT p.work_id, p.edition
+    let wanted = serde_json::to_string(work_ids).map_err(|e| format!("encoding work ids: {e}"))?;
+    let sql = "SELECT p.work_id, p.edition
            FROM progress p
-          WHERE p.user_id = ? AND p.work_id IN ({wanted})
-          ORDER BY p.work_id, p.updated DESC, p.edition"
-    );
-    let mut params: Vec<i64> = vec![user_id];
-    params.extend(work_ids.iter().copied());
+          WHERE p.user_id = ? AND p.work_id IN (SELECT value FROM json_each(?))
+          ORDER BY p.work_id, p.updated DESC, p.edition";
 
     let mut stmt =
-        prepare(conn, &sql).map_err(|e| format!("preparing the position listing: {e}"))?;
+        prepare(conn, sql).map_err(|e| format!("preparing the position listing: {e}"))?;
     let rows = stmt
-        .query_map(params_from_iter(params), |row| {
+        .query_map(rusqlite::params![user_id, wanted], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(|e| format!("listing positions: {e}"))?
@@ -1425,7 +1430,7 @@ pub fn one_series(
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(None);
     };
-    let Some(card) = series_cards(conn, &listed, access, user_id)?
+    let Some(card) = series_cards(conn, &listed, access, user_id, None)?
         .into_iter()
         .find(|c| c.id == id)
     else {
@@ -1538,7 +1543,7 @@ pub fn unfiled(
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(Vec::new());
     };
-    unfiled_cards(conn, &listed, access, user_id)
+    unfiled_cards(conn, &listed, access, user_id, None)
 }
 
 /// [`unfiled`] over the directories `access` lists, as [`series_cards`] is
@@ -1549,14 +1554,21 @@ fn unfiled_cards(
     access: &Access,
     account: &Access,
     user_id: i64,
+    hits: Option<&str>,
 ) -> Result<Vec<WorkCard>, String> {
+    let ids = [&hits as &dyn rusqlite::ToSql];
+    let (filter, params): (_, &[_]) = if hits.is_some() {
+        (" AND w.id IN (SELECT value FROM json_each(?))", &ids)
+    } else {
+        ("", &[])
+    };
     let mut cards = works_of(
         conn,
         access,
         account,
         user_id,
-        "w.series_id IS NULL AND w.missing_since IS NULL",
-        &[],
+        &format!("w.series_id IS NULL AND w.missing_since IS NULL{filter}"),
+        params,
         "w.title COLLATE NOCASE, w.id",
     )?;
     cards.sort_by(|a, b| taiyaku_read::digit_run_cmp(&a.title, &b.title));
@@ -1565,216 +1577,6 @@ fn unfiled_cards(
 
 /// The shortest query FTS5's `trigram` tokeniser can answer.
 ///
-/// A trigram index over `五等分の花嫁` answers `五` and `五等` with nothing,
-/// and `五等分` with the row — the `*` prefix operator does not change that,
-/// because trigram has no prefix to operate on. Below this length the index
-/// is not slow, it is silent, which is a different failure and needs a
-/// different answer.
-const TRIGRAM_MIN: usize = 3;
-
-/// How one query is going to be asked, chosen by its length alone.
-///
-/// **Two paths rather than one widened one.** `LIKE '%q%'` would answer every
-/// query correctly at this library's size (§7), but the index is the part that
-/// still holds at ten times that, and the scan is the only thing that answers
-/// the first two keystrokes at all.
-enum Match {
-    /// An FTS5 string literal, quotes doubled, for `MATCH`.
-    Fts(String),
-    /// A `LIKE` needle with `%`, `_` and `\` escaped, for `LIKE … ESCAPE '\'`.
-    Like(String),
-}
-
-/// Which path a query takes, by `chars().count()` rather than `len()`.
-///
-/// **Bytes would be wrong in exactly the case this exists for**: `花嫁` is two
-/// characters and six UTF-8 bytes, so a byte length would send it to trigram,
-/// which is the silence this function is avoiding. Every Japanese query short
-/// enough to need the fallback is long enough in bytes to miss it.
-fn match_for(trimmed: &str) -> Match {
-    if trimmed.chars().count() < TRIGRAM_MIN {
-        Match::Like(escape_like(trimmed))
-    } else {
-        Match::Fts(format!("\"{}\"", trimmed.replace('"', "\"\"")))
-    }
-}
-
-/// A `LIKE` needle in which the reader's own `%`, `_` and `\` are literals.
-///
-/// Without this, `title LIKE '%' || '%' || '%'` would match every row — a
-/// one-character search that dumps the library. `ESCAPE '\'` is what makes
-/// the backslash meaningful, and so what makes a typed backslash need one of
-/// its own.
-fn escape_like(q: &str) -> String {
-    let mut out = String::with_capacity(q.len());
-    for ch in q.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Search titles through FTS5 — **over both indexes, and past it when the
-/// query is too short for one.**
-///
-/// **A query of three characters or more is quoted as an FTS5 string
-/// literal**, doubling any `"`, so a reader typing `AND`, `*` or `-` gets a
-/// search for those characters rather than a syntax error or an operator they
-/// did not ask for. **A shorter one is a `LIKE` scan**, because migration 8's
-/// `trigram` tokeniser has no term shorter than three characters to match and
-/// answers such a query with silence rather than slowness — and `花嫁`, two
-/// characters, is an ordinary Japanese word and the second half of a title
-/// this library holds. See [`TRIGRAM_MIN`] and [`escape_like`].
-///
-/// Searching series alone leaves an imported work unfindable by its own title,
-/// which is spec C1 §5.4.
-///
-/// `library` narrows the search as it narrows [`series`] and [`unfiled`].
-///
-/// # Errors
-///
-/// Returns an error if a query fails.
-pub fn search(
-    conn: &Connection,
-    access: &Access,
-    user_id: i64,
-    q: &str,
-    library: Option<i64>,
-) -> Result<SearchResults, String> {
-    let trimmed = q.trim();
-    if trimmed.is_empty() {
-        return Ok(SearchResults {
-            series: Vec::new(),
-            unfiled: Vec::new(),
-        });
-    }
-    let Some(listed) = narrowed(conn, access, library)? else {
-        return Ok(SearchResults {
-            series: Vec::new(),
-            unfiled: Vec::new(),
-        });
-    };
-    let matcher = match_for(trimmed);
-
-    let mut series_ids = matching_series(conn, &matcher, trimmed)?;
-    series_ids.extend(series_of_matching_works(conn, &matcher, trimmed)?);
-
-    // Filtered through `series` and `unfiled` rather than joined into the FTS
-    // queries, so a hit this caller may not see is dropped by exactly the same
-    // code that decides every other screen — one filter, one place to read.
-    let cap = usize::try_from(LIST_CAP).unwrap_or(usize::MAX);
-    let series_hits = series_cards(conn, &listed, access, user_id)?
-        .into_iter()
-        .filter(|c| series_ids.contains(&c.id))
-        .take(cap)
-        .collect();
-
-    let unfiled_ids = matching_unfiled_works(conn, &matcher, trimmed)?;
-    let unfiled_hits = unfiled_cards(conn, &listed, access, user_id)?
-        .into_iter()
-        .filter(|w| unfiled_ids.contains(&w.id))
-        .take(cap)
-        .collect();
-
-    Ok(SearchResults {
-        series: series_hits,
-        unfiled: unfiled_hits,
-    })
-}
-
-/// Series ids whose own titles match.
-fn matching_series(conn: &Connection, m: &Match, shown: &str) -> Result<Vec<i64>, String> {
-    let (sql, needle) = match m {
-        Match::Fts(q) => (
-            "SELECT DISTINCT st.series_id FROM series_fts f
-               JOIN series_title st ON st.rowid = f.rowid
-              WHERE series_fts MATCH ?",
-            q,
-        ),
-        Match::Like(q) => (
-            "SELECT DISTINCT st.series_id FROM series_title st
-              WHERE st.title LIKE '%' || ? || '%' ESCAPE '\\'",
-            q,
-        ),
-    };
-    ids(
-        conn,
-        sql,
-        needle,
-        &format!("searching series for `{shown}`"),
-    )
-}
-
-/// Series ids dragged in by a *work* whose title matches — searching
-/// "Hanayome" should find the shelf, not only the volume that spells it.
-fn series_of_matching_works(conn: &Connection, m: &Match, shown: &str) -> Result<Vec<i64>, String> {
-    let (sql, needle) = match m {
-        Match::Fts(q) => (
-            "SELECT DISTINCT w.series_id FROM work_fts f
-               JOIN work w ON w.id = f.rowid
-              WHERE work_fts MATCH ? AND w.series_id IS NOT NULL
-                AND w.missing_since IS NULL",
-            q,
-        ),
-        Match::Like(q) => (
-            "SELECT DISTINCT w.series_id FROM work w
-              WHERE w.title LIKE '%' || ? || '%' ESCAPE '\\'
-                AND w.series_id IS NOT NULL
-                AND w.missing_since IS NULL",
-            q,
-        ),
-    };
-    ids(conn, sql, needle, &format!("searching works for `{shown}`"))
-}
-
-/// Work ids matching, among those belonging to no series.
-fn matching_unfiled_works(conn: &Connection, m: &Match, shown: &str) -> Result<Vec<i64>, String> {
-    let (sql, needle) = match m {
-        Match::Fts(q) => (
-            "SELECT f.rowid FROM work_fts f
-               JOIN work w ON w.id = f.rowid
-              WHERE work_fts MATCH ? AND w.series_id IS NULL",
-            q,
-        ),
-        Match::Like(q) => (
-            "SELECT w.id FROM work w
-              WHERE w.title LIKE '%' || ? || '%' ESCAPE '\\'
-                AND w.series_id IS NULL",
-            q,
-        ),
-    };
-    ids(
-        conn,
-        sql,
-        needle,
-        &format!("searching unfiled works for `{shown}`"),
-    )
-}
-
-/// One column of ids from a title query, which the three above differ only in.
-///
-/// **Unbounded, deliberately, and the cap is the caller's.** A `LIMIT` of
-/// twenty here would apply before the grant does, so if the twenty rows SQLite
-/// happened to return were all outside the caller's roots, a search that
-/// genuinely matched visible series would report nothing found. That is the
-/// "filter after the query" failure the module header argues against.
-///
-/// Unbounded is affordable because these return ids from a query over title
-/// columns, and [`search`] caps the filtered result instead. It stays
-/// affordable on the `LIKE` path for the same reason §7 declines
-/// virtualisation, the size of the library, and that path is only ever reached
-/// by a query of one or two characters.
-fn ids(conn: &Connection, sql: &str, needle: &str, doing: &str) -> Result<Vec<i64>, String> {
-    let mut stmt = prepare(conn, sql).map_err(|e| format!("preparing: {doing}: {e}"))?;
-    let rows = stmt
-        .query_map(rusqlite::params![needle], |row| row.get(0))
-        .map_err(|e| format!("{doing}: {e}"))?;
-    rows.collect::<rusqlite::Result<Vec<i64>>>()
-        .map_err(|e| format!("{doing}: {e}"))
-}
-
 /// The three lists the library screen opens on, for one reader.
 ///
 /// `read` is every present work the reader holds a position on and has

@@ -157,6 +157,14 @@ public struct TaiyakuClient: Sendable {
         "\(sourceID):library:\(remoteID)"
     }
 
+    public static func seriesID(sourceID: String, remoteID: Int) -> String {
+        "\(sourceID):series:\(remoteID)"
+    }
+
+    public static func unfiledSeriesID(sourceID: String, slug: String) -> String {
+        "\(sourceID):unfiled:\(slug)"
+    }
+
     /// Extracts the numeric remote series ID from a source-scoped `Series.id` (`"\(sourceID):series:\(id)"`).
     public static func remoteSeriesID(fromSeriesID seriesID: String, sourceID: String? = nil) -> Int? {
         if let sourceID {
@@ -184,7 +192,20 @@ public struct TaiyakuClient: Sendable {
     /// Fetches `GET /api/library/series` (with optional `?library=\(libraryID)`), returning `nil` on `404`.
     public func fetchLibraryGrid(libraryID: Int? = nil) async throws -> TaiyakuLibraryGridDTO? {
         let queryItems = libraryID.map { [URLQueryItem(name: "library", value: String($0))] } ?? []
-        let url = buildEndpointURL(encodedPath: "/api/library/series", queryItems: queryItems)
+        return try await fetchGrid(path: "/api/library/series", queryItems: queryItems)
+    }
+
+    /// Searches server-indexed titles in the selected library, returning `nil` on `404`.
+    public func searchLibrary(query: String, libraryID: Int? = nil) async throws -> TaiyakuLibraryGridDTO? {
+        var queryItems = [URLQueryItem(name: "q", value: query)]
+        if let libraryID {
+            queryItems.append(URLQueryItem(name: "library", value: String(libraryID)))
+        }
+        return try await fetchGrid(path: "/api/library/search", queryItems: queryItems)
+    }
+
+    private func fetchGrid(path: String, queryItems: [URLQueryItem]) async throws -> TaiyakuLibraryGridDTO? {
+        let url = buildEndpointURL(encodedPath: path, queryItems: queryItems)
         let (data, response) = try await performRawRequest(authorizedRequest(for: url))
         if response.statusCode == 404 {
             return nil
@@ -234,7 +255,7 @@ public struct TaiyakuClient: Sendable {
         guard let detail = try await fetchSeriesDetail(id: remoteSeriesID, libraryID: libraryRemoteID) else {
             return nil
         }
-        let seriesID = "\(sourceID):series:\(detail.series.id)"
+        let seriesID = Self.seriesID(sourceID: sourceID, remoteID: detail.series.id)
         var volumes: [Volume] = []
         var editions: [Edition] = []
         var seenSlugs: Set<String> = []
@@ -528,7 +549,7 @@ public struct TaiyakuClient: Sendable {
         var libraryVolumes: [TaiyakuLibraryVolumeMembership] = []
 
         for card in globalGrid.series {
-            let seriesID = "\(sourceID):series:\(card.id)"
+            let seriesID = Self.seriesID(sourceID: sourceID, remoteID: card.id)
             guard seenSeriesIDs.insert(seriesID).inserted else { continue }
             seriesList.append(
                 Series(
@@ -549,7 +570,7 @@ public struct TaiyakuClient: Sendable {
 
         for workCard in globalGrid.unfiled {
             guard seenSlugs.insert(workCard.slug).inserted else { continue }
-            let seriesID = "\(sourceID):unfiled:\(workCard.slug)"
+            let seriesID = Self.unfiledSeriesID(sourceID: sourceID, slug: workCard.slug)
             let (volume, editions) = buildVolume(
                 from: workCard,
                 sourceID: sourceID,
@@ -584,7 +605,7 @@ public struct TaiyakuClient: Sendable {
             var seenLibraryVolumeIDs: Set<String> = []
 
             for card in grid.series {
-                let seriesID = "\(sourceID):series:\(card.id)"
+                let seriesID = Self.seriesID(sourceID: sourceID, remoteID: card.id)
                 let coverURL = resolveRelativeURL(card.cover)
                 let author = normalizedAuthor(card.author)
                 if seenSeriesIDs.insert(seriesID).inserted {
@@ -623,7 +644,7 @@ public struct TaiyakuClient: Sendable {
             }
 
             for workCard in grid.unfiled {
-                let seriesID = "\(sourceID):unfiled:\(workCard.slug)"
+                let seriesID = Self.unfiledSeriesID(sourceID: sourceID, slug: workCard.slug)
                 let volumeID = Self.volumeID(sourceID: sourceID, slug: workCard.slug)
                 let coverURL: URL?
                 let author: String?
@@ -867,6 +888,8 @@ public struct TaiyakuClient: Sendable {
         components.percentEncodedPath = basePath + encodedPath
         if !queryItems.isEmpty {
             components.queryItems = queryItems
+            // The server's form decoder interprets a literal plus as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         } else {
             components.queryItems = nil
         }
@@ -952,7 +975,7 @@ public struct TaiyakuClient: Sendable {
             return synthesizedID
         }
 
-        let standaloneID = "\(sourceID):unfiled:\(fallbackSlug)"
+        let standaloneID = Self.unfiledSeriesID(sourceID: sourceID, slug: fallbackSlug)
         if seriesIndexByID[standaloneID] == nil {
             let standalone = Series(
                 id: standaloneID,

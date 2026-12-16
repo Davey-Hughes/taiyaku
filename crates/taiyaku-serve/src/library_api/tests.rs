@@ -1453,6 +1453,63 @@ async fn search_narrows_to_the_library_the_query_names() {
     );
 }
 
+#[tokio::test]
+async fn complete_search_scopes_volume_titles_and_authors_but_shares_series_aliases() {
+    let (router, state, _fixture, _) =
+        test_support::router_over_two_scanned_volumes_of_one_series_across_two_roots();
+    let second = test_support::second_root_id(&state);
+    let (first_library, second_library, series_id) = {
+        let conn = state.library.conn();
+        let first_library = library_of(&conn, second);
+        conn.execute("INSERT INTO library (name) VALUES ('Other')", [])
+            .expect("creates another library");
+        let second_library = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE library_root SET library_id = ?1 WHERE root_id = ?2",
+            [second_library, second],
+        )
+        .expect("moves the second volume into its own library");
+        conn.execute(
+            "UPDATE scan_entry SET author = 'Zoë García' WHERE root_id = ?1",
+            [second],
+        )
+        .expect("credits the second volume only");
+        conn.execute("UPDATE work SET title = 'Moon-Light' WHERE volume = 2", [])
+            .expect("renames the second volume only");
+        conn.execute(
+            "INSERT INTO series_title (series_id, title, kind, is_primary)
+             SELECT id, 'ガラス・の森', 'native', 0 FROM series",
+            [],
+        )
+        .expect("adds a Japanese alternate title");
+        let series_id: i64 = conn
+            .query_row("SELECT id FROM series", [], |r| r.get(0))
+            .expect("one shared series");
+        (first_library, second_library, series_id)
+    };
+
+    for (query, shared) in [
+        ("ｶﾞﾗｽ の森", true),
+        ("moonlight", false),
+        ("zoegarcia", false),
+    ] {
+        let encoded = crate::opds::percent_encode(query);
+        for (library, found) in [(first_library, shared), (second_library, true)] {
+            let url = format!("/api/library/search?q={encoded}&library={library}");
+            let hits = get_json(&router, &url).await;
+            assert_eq!(hits["query"], query);
+            assert_eq!(hits["searchVersion"], 2);
+            assert_eq!(hits["unfiled"].as_array().map(Vec::len), Some(0));
+            let series = hits["series"].as_array().expect("series hits");
+            assert_eq!(series.len(), usize::from(found), "{url}: {hits}");
+            if found {
+                assert_eq!(series[0]["id"], series_id);
+                assert_eq!(series[0]["works"], 1);
+            }
+        }
+    }
+}
+
 /// The volumes a response's `works` lists, in its order.
 fn volumes_in(works: &serde_json::Value) -> Vec<f64> {
     works

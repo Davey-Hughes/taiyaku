@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Edition } from '../src/book'
 import { isJapanese } from '../src/bookSearch'
 import {
@@ -25,6 +25,7 @@ import {
   type WritingDirection,
   isVertical,
 } from '../src/modules/bookText'
+import { searchRead } from '../src/pageReads'
 import { connectUri } from '../src/qr'
 import { volumeWords } from '../src/readerTitle'
 import sidebarSource from '../src/Sidebar.tsx?raw'
@@ -152,6 +153,31 @@ function editionWith(language: string | null, text: string): Edition {
 }
 
 describe('cross-client parity contracts', () => {
+  it('sends each library search query intact under its scoped cache key', async ({
+    onTestFinished,
+  }) => {
+    const cases = loadContract<Array<{ query: string }>>('library-search')
+    const fetchMock = vi.fn((_url: string) =>
+      Promise.resolve(Response.json({ series: [], unfiled: [] })),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    for (const { query } of cases) {
+      const request = searchRead(query, 7)
+      await request.fetch(() => true)
+      const address = fetchMock.mock.lastCall?.[0]
+      expect(address).toBe(request.address)
+      const url = new URL(request.address, 'https://example.org')
+      expect(url.pathname).toBe('/api/library/search')
+      expect([...url.searchParams]).toEqual([
+        ['q', query],
+        ['library', '7'],
+      ])
+    }
+  })
+
   it('matches docs/contracts/browse-terminology.json', () => {
     const contract =
       loadContract<BrowseTerminologyContract>('browse-terminology')
