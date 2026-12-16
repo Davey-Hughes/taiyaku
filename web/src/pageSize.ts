@@ -57,17 +57,18 @@ export function requestedLongEdge(
  * The long edge of the box one page is drawn into, from the window and the
  * layout mode.
  *
- * `two` mode halves the width, because each of its cells holds one page; every
- * other mode gives a page the whole area. Deliberately an over-estimate — it
- * ignores the chrome, the seam padding and any letterboxing, so the number is
- * never smaller than what is really drawn. Erring high costs at most one rung;
- * erring low is a soft page.
+ * `two` mode halves the width unless `wide` is set, because each of its cells
+ * holds one page while a joined spread spans the whole width; every other mode
+ * gives a page the whole area. Deliberately an over-estimate — ignoring
+ * chrome, seam padding and letterboxing — so the number is never smaller than
+ * what is really drawn.
  */
 export function pageBoxLongEdge(
   windowWidth: number,
   windowHeight: number,
   mode: 'single' | 'two' | 'scroll',
+  wide = false,
 ): number {
-  const width = mode === 'two' ? windowWidth / 2 : windowWidth
+  const width = mode === 'two' && !wide ? windowWidth / 2 : windowWidth
   return Math.max(width, windowHeight)
 }

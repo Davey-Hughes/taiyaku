@@ -521,6 +521,7 @@ export function PageAnnotations({
   match,
   version,
   hug,
+  drawn,
   ...rest
 }: Omit<AnnotationsProps, 'box'> & {
   match?: string
@@ -533,6 +534,12 @@ export function PageAnnotations({
    * real two-page pair's two cells pass anything else.
    */
   hug?: ArtworkHug
+  /**
+   * What `GroupView`'s two cells have painted (`useDrawnSrcs`). Included in the
+   * subscribing effect so a buffered turn onto a mirrored solo re-targets the
+   * visible cell once `aria-hidden` moves off or onto a cell.
+   */
+  drawn?: unknown
 }) {
   const anchor = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState<Box>()
@@ -542,16 +549,23 @@ export function PageAnnotations({
   const remeasure = useRef<(() => void) | undefined>(undefined)
 
   // Subscribing: which element is watched, and how it is measured. Keyed on
-  // `match` alone, so this runs when the page it watches changes and at no
-  // other time.
+  // `match`, `hug`, and `drawn`, so this runs when the target page, its hug, or
+  // which mirrored cell is hidden changes.
+  //
+  // biome-ignore lint/correctness/useExhaustiveDependencies: drawn is a trigger, not a closure read — see above. Removing it leaves the overlay attached to an outgoing hidden cell when a buffered solo decode settles.
   useLayoutEffect(() => {
     const host = anchor.current?.parentElement
     if (!host) return
     const images = [...host.querySelectorAll('img')]
+    const visible = images.filter((candidate) => {
+      const hidden = candidate.closest('[aria-hidden="true"]')
+      return !hidden || hidden === host || !host.contains(hidden)
+    })
+    const candidates = visible.length > 0 ? visible : images
     const img =
       (match
-        ? images.find((candidate) => candidate.src.endsWith(match))
-        : undefined) ?? images[0]
+        ? candidates.find((candidate) => candidate.src.endsWith(match))
+        : undefined) ?? candidates[0]
     if (!img) {
       setBox(undefined)
       return
@@ -624,13 +638,11 @@ export function PageAnnotations({
       img.removeEventListener('load', measure)
       remeasure.current = undefined
     }
-    // `hug` joins `match` because it is part of *how* the element is measured,
-    // not of how often: it changes when the reader turns onto a page that sits
-    // in the other cell, or flips the reading direction under a page that
-    // stays put — at most once per keystroke, nothing like `version`'s sixty
-    // times a second, which is the whole reason that one has an effect of its
-    // own below.
-  }, [match, hug])
+    // `hug` and `drawn` join `match` because they govern *how* and *which*
+    // cell is measured when a turn moves a mirrored solo page or flips
+    // direction — at most once per turn, unlike `version`'s sixty times a
+    // second.
+  }, [match, hug, drawn])
 
   // Re-measuring, which is a different event from re-subscribing.
   //

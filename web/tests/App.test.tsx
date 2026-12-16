@@ -219,6 +219,32 @@ function corpus(
   }
 }
 
+/**
+ * Two ordinary pairs around one joined spread at page 2 (slots 2 and 3),
+ * aligned one-for-one with `en`.
+ */
+function spreadCorpus() {
+  const pairs: Record<string, number> = {}
+  for (let i = 0; i < 6; i++) {
+    pairs[`raw|en|${i}`] = i
+    pairs[`en|raw|${i}`] = i
+  }
+  return fakeResolver(
+    {
+      raw: [
+        { page: 0 },
+        { page: 1 },
+        { page: 2, half: 'R' },
+        { page: 2, half: 'L' },
+        { page: 3 },
+        { page: 4 },
+      ],
+      en: whole(6),
+    },
+    pairs,
+  )
+}
+
 const emptyNotes = (): NotesDoc => ({ work: WORK, notes: [] })
 
 /** `/api/library/works/{slug}` for `WORK`, as far as the top bar reads it. */
@@ -2518,6 +2544,96 @@ describe('the preference keys', () => {
     expect(hidden()).toEqual([false, false])
   })
 
+  it('in two mode on an rtl edition, a solo page hides the left cell and shows the right', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver({ raw: whole(5) }, {}),
+    )
+    const host = await open()
+    const cellImgs = () =>
+      [...pageArea(host).querySelectorAll('img')] as HTMLImageElement[]
+    const hidden = () =>
+      cellImgs().map(
+        (img) =>
+          img.parentElement?.parentElement?.getAttribute('aria-hidden') ===
+          'true',
+      )
+    expect(hidden()).toEqual([false, false])
+
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      expect.stringContaining('/raw/pages/4'),
+      expect.stringContaining('/raw/pages/4'),
+    ])
+    expect(hidden()).toEqual([true, false])
+    const cellBox = (index: number) =>
+      cellImgs()[index].parentElement?.parentElement as HTMLElement | null
+    expect(cellBox(0)?.style.visibility).toBe('hidden')
+    expect(cellBox(1)?.style.visibility).toBe('')
+    expect(cellImgs()[1].style.objectPosition).toBe('0% 50%')
+  })
+
+  it('on an rtl solo page, the annotation overlay measures the right cell and puts its tab on the right', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver({ raw: whole(5) }, {}),
+    )
+    ports.getNotes.mockResolvedValue({
+      doc: {
+        work: WORK,
+        notes: [
+          {
+            id: 'note-rtl-solo',
+            edition: 'raw',
+            slot: 4,
+            body: 'rtl solo note',
+            created: '2026-01-01T00:00:00.000Z',
+            updated: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+      etag: 'n1',
+    })
+    const host = await open()
+    press('ArrowLeft')
+    await settle()
+
+    const area = pageArea(host)
+    const [leftImg, rightImg] = [
+      ...area.querySelectorAll('img'),
+    ] as HTMLImageElement[]
+    area.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 900)
+    leftImg.getBoundingClientRect = () => new DOMRect(0, 0, 600, 900)
+    rightImg.getBoundingClientRect = () => new DOMRect(600, 0, 600, 900)
+    decoded(leftImg, { w: 400, h: 900 })
+    decoded(rightImg, { w: 400, h: 900 })
+    act(() => {
+      leftImg.dispatchEvent(new Event('load'))
+      rightImg.dispatchEvent(new Event('load'))
+    })
+
+    const tab = host.querySelector(
+      'button[aria-label="Note: rtl solo note"]',
+    ) as HTMLButtonElement
+    expect(tab.style.left).toBe('100%')
+    expect(tab.style.right).toBe('')
+    const layer = tab.parentElement?.parentElement as HTMLElement
+    expect(layer.style.left).toBe('600px')
+    expect(layer.style.width).toBe('400px')
+
+    click(tab)
+    expect(
+      dialog(host, 'Note')?.querySelector('p.reader-meta')?.textContent,
+    ).toBe('raw slot 5 · whole page')
+  })
+
   it('the settings panel writes the same slice the key does', async () => {
     const host = await open()
     press('s')
@@ -4512,6 +4628,139 @@ describe('prefetch', () => {
       ]),
     )
   })
+
+  it('draws and warms a joined spread at the full-viewport rung in two-page mode while ordinary pairs keep the half-width rung', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('innerHeight', 900)
+    vi.stubGlobal('devicePixelRatio', 1)
+    resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+    const { urls: requested } = recordImages()
+    const host = await open()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/1?w=1024',
+      '/api/works/vol-01/raw/pages/0?w=1024',
+    ])
+    await drawFirstView(host)
+    const warmedBeforeTurn = [...requested]
+    expect(warmedBeforeTurn).toContain('/api/works/vol-01/raw/pages/2?w=1536')
+    expect(warmedBeforeTurn).not.toContain(
+      '/api/works/vol-01/raw/pages/2?w=1024',
+    )
+
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/2?w=1536',
+      '/api/works/vol-01/raw/pages/2?w=1536',
+    ])
+    expect(warmedBeforeTurn).toContain(pages(host)[0])
+
+    const warmedFromSpread = [...requested]
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/4?w=1024',
+      '/api/works/vol-01/raw/pages/3?w=1024',
+    ])
+    expect(warmedFromSpread).toContain('/api/works/vol-01/raw/pages/4?w=1024')
+    expect(warmedFromSpread).toContain('/api/works/vol-01/raw/pages/3?w=1024')
+  })
+
+  it('re-warms a joined spread in two-page mode when a resize moves only the spread rung', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('innerHeight', 900)
+    vi.stubGlobal('devicePixelRatio', 1)
+    resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+    const { urls: requested } = recordImages()
+    const host = await open()
+    await drawFirstView(host)
+    expect(requested).toContain('/api/works/vol-01/raw/pages/2?w=1536')
+
+    const beforeResize = requested.length
+    // Half of 1600 stays below 900, so `pageLongEdge` holds at 1024 while `spreadLongEdge` climbs to 2048.
+    vi.stubGlobal('innerWidth', 1600)
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+    await settle()
+    const warmedAfterResize = requested.slice(beforeResize)
+    expect(warmedAfterResize).toContain('/api/works/vol-01/raw/pages/2?w=2048')
+
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/2?w=2048',
+      '/api/works/vol-01/raw/pages/2?w=2048',
+    ])
+    expect(warmedAfterResize).toContain(pages(host)[0])
+  })
+
+  it('re-warms a joined spread in two-page mode when a zoom moves its rung', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('innerHeight', 900)
+    vi.stubGlobal('devicePixelRatio', 1)
+    resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+    const { urls: requested } = recordImages()
+    const host = await open()
+    await drawFirstView(host)
+    expect(requested).toContain('/api/works/vol-01/raw/pages/2?w=1536')
+
+    const beforeZoom = requested.length
+    measure(pageArea(host), { w: 1440, h: 900 })
+    press('=')
+    await settle()
+    const warmedAfterZoom = requested.slice(beforeZoom)
+    expect(warmedAfterZoom).toContain('/api/works/vol-01/raw/pages/2?w=2048')
+
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/2?w=2048',
+      '/api/works/vol-01/raw/pages/2?w=2048',
+    ])
+    expect(warmedAfterZoom).toContain(pages(host)[0])
+  })
+
+  it('warms a joined spread at the half-width rung in compare mode', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('innerHeight', 900)
+    vi.stubGlobal('devicePixelRatio', 1)
+    resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 1 })
+    const { urls: requested } = recordImages()
+    const host = await open()
+    await drawFirstView(host)
+    const warmed = [...requested]
+    expect(warmed).toContain('/api/works/vol-01/raw/pages/2?w=1024')
+    expect(warmed).not.toContain('/api/works/vol-01/raw/pages/2?w=1536')
+
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/en/pages/2?w=1024',
+      '/api/works/vol-01/raw/pages/2?w=1024',
+    ])
+    expect(warmed).toContain(pages(host)[1])
+  })
 })
 
 // ---- a page's address, kept for good ----------------------------------------
@@ -5543,13 +5792,43 @@ describe('the last pages on screen write the last slot — O809', () => {
     await advance(400)
     expect(drawn(host)).toEqual([4, 4])
     expect(ports.putProgress).not.toHaveBeenCalled()
-    settleArtwork(host)
+    settleArtwork(host, 1)
     await advance(400)
     const at = { sha256: 'raw', nth: 0, page: 5, half: 'left' }
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
     expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
       edition: 'raw',
       slot: 6,
+      at,
+      end: { kind: 'comic', at },
+    })
+  })
+
+  it('on an odd rtl volume, the final solo page puts data-comic-end-cell on the right cell and completes there', async () => {
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver({ raw: whole(5) }, {}),
+    )
+    const host = await open()
+    press('ArrowLeft')
+    await settle()
+    expect(drawn(host)).toEqual([4, 4])
+
+    const imgs = [...pageArea(host).querySelectorAll('img')]
+    expect(imgs.map((img) => img.hasAttribute('data-comic-end-cell'))).toEqual([
+      false,
+      true,
+    ])
+
+    settleArtwork(host, 0)
+    await advance(400)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+
+    settleArtwork(host, 1)
+    await advance(400)
+    const at = { sha256: 'raw', nth: 0, page: 4 }
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, {
+      edition: 'raw',
+      slot: 4,
       at,
       end: { kind: 'comic', at },
     })
@@ -6091,6 +6370,20 @@ describe('two editions compared', () => {
     const single = width(await open())
     expect(compared).toBe(two)
     expect(compared).not.toBe(single)
+  })
+
+  it('keeps a joined spread at the half-width rung beside its companion in compare mode', async () => {
+    compare()
+    vi.stubGlobal('innerWidth', 1440)
+    vi.stubGlobal('innerHeight', 900)
+    vi.stubGlobal('devicePixelRatio', 1)
+    resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+    const host = await open()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/en/pages/2?w=1024',
+      '/api/works/vol-01/raw/pages/2?w=1024',
+    ])
   })
 
   it('offers compare in the top bar of a work of two editions', async () => {

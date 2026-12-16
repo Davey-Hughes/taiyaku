@@ -72,4 +72,21 @@ describe('pageBoxLongEdge', () => {
     expect(pageBoxLongEdge(900, 1600, 'two')).toBe(1600)
     expect(pageBoxLongEdge(900, 1600, 'single')).toBe(1600)
   })
+
+  it('uses the full width in two-page mode when wide is true, so joined spreads keep full resolution', () => {
+    const narrow = pageBoxLongEdge(1440, 900, 'two', false)
+    const wide = pageBoxLongEdge(1440, 900, 'two', true)
+    expect(narrow).toBe(900)
+    expect(requestedLongEdge(narrow, 1, 1)).toBe(1024)
+    expect(wide).toBe(1440)
+    expect(requestedLongEdge(wide, 1, 1)).toBe(1536)
+    expect(pageBoxLongEdge(1385, 512, 'two', true)).toBe(1385)
+  })
+
+  it('keeps height as the long edge in a portrait window even when wide is true', () => {
+    expect(pageBoxLongEdge(390, 844, 'two', true)).toBe(
+      pageBoxLongEdge(390, 844, 'two', false),
+    )
+    expect(pageBoxLongEdge(390, 844, 'two', true)).toBe(844)
+  })
 })

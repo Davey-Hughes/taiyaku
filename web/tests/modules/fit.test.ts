@@ -60,10 +60,12 @@ describe('hugForCell', () => {
   })
 
   // An unpartnered page keeps its own half-width cell (`cellsFor`'s `alone`
-  // without `wide`), so it is a `'first'` and hugs the seam like any other
-  // first cell; a real spread is `'only'` and does not.
-  it('hugs a solo slot but not a spread', () => {
-    expect(hugForCell(cellOf({ slots: [7] }, 'rtl', 7))).toBe('right-edge')
+  // without `wide`), so it hugs the seam from whichever cell holds it
+  // (`'second'` in rtl -> `'left-edge'`, `'first'` in ltr -> `'right-edge'`);
+  // a real spread is `'only'` and stays centred.
+  it('hugs a solo slot toward the seam in both reading directions, but not a spread', () => {
+    expect(hugForCell(cellOf({ slots: [7] }, 'rtl', 7))).toBe('left-edge')
+    expect(hugForCell(cellOf({ slots: [7] }, 'ltr', 7))).toBe('right-edge')
     expect(hugForCell(cellOf({ slots: [2, 3], spread: true }, 'rtl', 2))).toBe(
       'centre',
     )

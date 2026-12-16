@@ -208,6 +208,51 @@ describe('prefetchTargets', () => {
       ).map((t) => t.slot),
     ).toEqual([2, 4, 5])
   })
+
+  it('marks targets from a spread group with spread: true and omits spread on ordinary pairs', () => {
+    const withSpread = [
+      { slots: [0, 1] },
+      { slots: [2, 3], spread: true as const },
+      { slots: [4, 5] },
+    ]
+    const atStart: Display = {
+      kind: 'at',
+      edition: 'en',
+      slot: 0,
+      via: 'identity',
+    }
+    const targets = prefetchTargets(
+      withSpread,
+      atStart,
+      { ...prefs, ahead: 2, behind: 0 },
+      'two',
+      slotAt,
+    )
+    expect(targets).toEqual([
+      { slot: 2, page: 12, spread: true },
+      { slot: 3, page: 13, spread: true },
+      { slot: 4, page: 14 },
+      { slot: 5, page: 15 },
+    ])
+    expect('spread' in targets[2]).toBe(false)
+    expect('spread' in targets[3]).toBe(false)
+
+    // Stepping into the spread leaves ordinary pairs on both sides without `spread`.
+    const fromSpread = prefetchTargets(
+      withSpread,
+      { kind: 'at', edition: 'en', slot: 2, via: 'identity' },
+      prefs,
+      'two',
+      slotAt,
+    )
+    expect(fromSpread).toEqual([
+      { slot: 0, page: 10 },
+      { slot: 1, page: 11 },
+      { slot: 4, page: 14 },
+      { slot: 5, page: 15 },
+    ])
+    for (const target of fromSpread) expect('spread' in target).toBe(false)
+  })
 })
 
 describe('superseded', () => {

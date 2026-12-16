@@ -1,9 +1,9 @@
-import type { ReactElement } from 'react'
+import type { CSSProperties, ReactElement } from 'react'
 import type { Cohort } from './cohort'
 import type { DecodeQueue } from './decode'
 import type { Direction } from './modules/direction'
 import { seamStyle, type ArtworkHug, type FitPrefs } from './modules/fit'
-import { cellsFor, secondCellAlone, type Group, type Mode } from './pairing'
+import { cellsFor, hiddenCell, type Group, type Mode } from './pairing'
 import { PageView } from './PageView'
 
 /**
@@ -23,7 +23,7 @@ import { PageView } from './PageView'
  * `drawn` and `onShown` are props rather than state held here, and that is
  * load-bearing rather than a style choice: `App` renders this from two
  * different arms of the same ternary, so a `two` → `scroll` → `two` excursion
- * unmounts it. Component-local state would come back empty, `secondCellAlone`
+ * unmounts it. Component-local state would come back empty, `hiddenCell`
  * would fall to the target's own answer, and the layout would be keyed on the
  * prediction for exactly the frame that keying is what makes it flap. Held
  * above, the record survives the excursion.
@@ -100,29 +100,38 @@ export function GroupView({
   // `docs/notes.md`'s two-page flicker measurement.
   const cells = cellsFor(group, reading)
   const { wide, first, second } = cells
-  // Whether the second cell shows a real page or a mirror of the first, read
-  // off what is drawn rather than off the target — `secondCellAlone` carries
-  // the whole argument for why this one question follows the pixels and
-  // `wide` above does not.
-  const alone = secondCellAlone(cells, drawn)
+  // Which cell holds a mirror rather than a real page, read off what is drawn
+  // rather than off the target — `hiddenCell` and `secondCellAlone` carry the
+  // argument for why visibility follows the pixels and `wide` above does not.
+  const hidden = hiddenCell(cells, drawn, reading)
+  const alone = hidden !== undefined
+  const firstHidden = !wide && hidden === 'first'
+  const secondHidden = !wide && hidden === 'second'
+  const cellStyle = (
+    cell: 'first' | 'second',
+    cellHidden: boolean,
+  ): CSSProperties => ({
+    flex: 1,
+    minWidth: 0,
+    height: '100%',
+    // Keeps its half-width box while `alone` so a solo turn does not flex the
+    // visible cell to full width, and omits seam padding where no seam exists.
+    ...(cellHidden
+      ? { visibility: 'hidden' }
+      : alone
+        ? {}
+        : seamStyle(fit, cell)),
+  })
   return (
     <div style={{ display: 'flex', width: '100%', height: '100%' }}>
       <div
-        style={{
-          flex: 1,
-          minWidth: 0,
-          height: '100%',
-          // Not while `wide`: the second cell is collapsed to zero width and
-          // gets no seam padding, so padding this one narrows the box the
-          // single drawn page centres in and shifts it `gap / 4` off centre. A
-          // joined spread or a solo slot has no seam to open.
-          ...(alone ? {} : seamStyle(fit, 'first')),
-        }}
+        style={cellStyle('first', firstHidden)}
+        aria-hidden={firstHidden || undefined}
       >
         <PageView
           src={src(first)}
           alt={alt(first)}
-          endCell={observeEnd}
+          endCell={observeEnd && cells.hidden !== 'first'}
           buffered={buffered}
           decodeQueue={decodeQueue}
           cohort={cohort}
@@ -134,11 +143,11 @@ export function GroupView({
       {/*
         Collapsed to zero width and hidden, not unmounted, when `wide`: a
         spread or solo group has only one real image to show, but keeping
-        this cell's `PageView` mounted — with `cellsFor`'s mirrored `src`,
-        the same URL `first` is already fetching, a harmless duplicate
-        request for a cell nothing paints — is what lets it stay
-        decode-gated too. The moment pairing resumes and this cell becomes
-        the visible second half of a real pair, its `src` prop changing is
+        both cells' `PageView`s mounted — with `cellsFor`'s mirrored `src`,
+        the same URL the visible cell is already fetching, a harmless
+        duplicate request for a cell nothing paints — is what lets both stay
+        decode-gated too. The moment pairing resumes and the hidden cell
+        becomes the visible half of a real pair, its `src` prop changing is
         a plain update on a surviving instance, the ordinary case
         `decode.ts` already handles, not a fresh mount with nothing
         decoded yet.
@@ -166,27 +175,14 @@ export function GroupView({
                 height: '100%',
                 overflow: 'hidden',
               }
-            : {
-                flex: 1,
-                minWidth: 0,
-                height: '100%',
-                // Keeps its width while merely `alone`: an unpartnered page is
-                // an ordinary page, so the group stays two cells wide and only
-                // this half goes empty. Collapsing here, as conflating `alone`
-                // with `wide` would, lets the first cell flex to full width and
-                // back on consecutive turns wherever the aligned pairing leaves
-                // a page without a partner.
-                ...(alone
-                  ? { visibility: 'hidden' as const }
-                  : seamStyle(fit, 'second')),
-              }
+            : cellStyle('second', secondHidden)
         }
-        aria-hidden={alone || undefined}
+        aria-hidden={(wide ? alone : secondHidden) || undefined}
       >
         <PageView
           src={src(second)}
           alt={alt(second)}
-          endCell={observeEnd && !cells.alone}
+          endCell={observeEnd && cells.hidden !== 'second'}
           buffered={buffered}
           decodeQueue={decodeQueue}
           cohort={cohort}

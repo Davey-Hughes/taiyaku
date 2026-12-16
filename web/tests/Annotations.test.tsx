@@ -896,4 +896,144 @@ describe('PageAnnotations', () => {
     const button = host.querySelector('button') as HTMLButtonElement
     expect(button.getAttribute('aria-label')).toBe('Note: threaded through')
   })
+
+  it('skips a mirrored cell hidden behind aria-hidden="true" when matching src', () => {
+    const host = mount(
+      <div data-testid="pagebox" style={{ position: 'relative' }}>
+        <div aria-hidden="true">
+          <img src="page.jpg" alt="" />
+        </div>
+        <div>
+          <img src="page.jpg" alt="" />
+        </div>
+        <PageAnnotations
+          match="page.jpg"
+          hug="left-edge"
+          here={[]}
+          prefs={prefs({ markers: false, reveal: false })}
+          pending={{ x: 0, y: 0, w: 1, h: 1 }}
+          onOpen={vi.fn()}
+        />
+      </div>,
+    )
+    const pageBox = host.querySelector('[data-testid="pagebox"]') as HTMLElement
+    const [first, second] = [
+      ...pageBox.querySelectorAll('img'),
+    ] as HTMLImageElement[]
+    stubRect(pageBox, { left: 0, top: 0, width: 1000, height: 400 })
+    stubRect(first, { left: 0, top: 0, width: 400, height: 400 })
+    stubNatural(first, 200, 200)
+    stubRect(second, { left: 500, top: 0, width: 400, height: 400 })
+    stubNatural(second, 200, 200)
+    act(() => {
+      first.dispatchEvent(new Event('load'))
+      second.dispatchEvent(new Event('load'))
+    })
+    const layer = host.querySelector(
+      '[data-testid="pagebox"] > div:last-child > div',
+    ) as HTMLElement
+    expect(layer.style.left).toBe('500px')
+  })
+
+  it('ignores an aria-hidden="true" ancestor above host when skipping the inner mirror', () => {
+    const host = mount(
+      <div aria-hidden="true">
+        <div data-testid="pagebox" style={{ position: 'relative' }}>
+          <div aria-hidden="true">
+            <img src="page.jpg" alt="" />
+          </div>
+          <div>
+            <img src="page.jpg" alt="" />
+          </div>
+          <PageAnnotations
+            match="page.jpg"
+            hug="left-edge"
+            here={[]}
+            prefs={prefs({ markers: false, reveal: false })}
+            pending={{ x: 0, y: 0, w: 1, h: 1 }}
+            onOpen={vi.fn()}
+          />
+        </div>
+      </div>,
+    )
+    const pageBox = host.querySelector('[data-testid="pagebox"]') as HTMLElement
+    const [first, second] = [
+      ...pageBox.querySelectorAll('img'),
+    ] as HTMLImageElement[]
+    stubRect(pageBox, { left: 0, top: 0, width: 1000, height: 400 })
+    stubRect(first, { left: 0, top: 0, width: 400, height: 400 })
+    stubNatural(first, 200, 200)
+    stubRect(second, { left: 500, top: 0, width: 400, height: 400 })
+    stubNatural(second, 200, 200)
+    act(() => {
+      first.dispatchEvent(new Event('load'))
+      second.dispatchEvent(new Event('load'))
+    })
+    const layer = host.querySelector(
+      '[data-testid="pagebox"] > div:last-child > div',
+    ) as HTMLElement
+    expect(layer.style.left).toBe('500px')
+  })
+
+  it('re-targets the visible cell when drawn settles and hides the mirror', () => {
+    const host = mount(
+      <div data-testid="pagebox" style={{ position: 'relative' }}>
+        <div>
+          <img src="prev-left.jpg" alt="" />
+        </div>
+        <div>
+          <img src="prev-right.jpg" alt="" />
+        </div>
+        <PageAnnotations
+          match="page.jpg"
+          hug="left-edge"
+          drawn={{ first: 'prev-left.jpg', second: 'prev-right.jpg' }}
+          here={[]}
+          prefs={prefs({ markers: false, reveal: false })}
+          pending={{ x: 0, y: 0, w: 1, h: 1 }}
+          onOpen={vi.fn()}
+        />
+      </div>,
+    )
+    const pageBox = host.querySelector('[data-testid="pagebox"]') as HTMLElement
+    const [first, second] = [
+      ...pageBox.querySelectorAll('img'),
+    ] as HTMLImageElement[]
+    stubRect(pageBox, { left: 0, top: 0, width: 1000, height: 400 })
+    stubRect(first, { left: 0, top: 0, width: 400, height: 400 })
+    stubNatural(first, 200, 200)
+    stubRect(second, { left: 500, top: 0, width: 400, height: 400 })
+    stubNatural(second, 200, 200)
+    act(() => {
+      first.dispatchEvent(new Event('load'))
+    })
+    const layerBefore = host.querySelector(
+      '[data-testid="pagebox"] > div:last-child > div',
+    ) as HTMLElement
+    expect(layerBefore.style.left).toBe('0px')
+
+    rerender(
+      <div data-testid="pagebox" style={{ position: 'relative' }}>
+        <div aria-hidden="true">
+          <img src="page.jpg" alt="" />
+        </div>
+        <div>
+          <img src="page.jpg" alt="" />
+        </div>
+        <PageAnnotations
+          match="page.jpg"
+          hug="left-edge"
+          drawn={{ first: 'page.jpg', second: 'page.jpg' }}
+          here={[]}
+          prefs={prefs({ markers: false, reveal: false })}
+          pending={{ x: 0, y: 0, w: 1, h: 1 }}
+          onOpen={vi.fn()}
+        />
+      </div>,
+    )
+    const layerAfter = host.querySelector(
+      '[data-testid="pagebox"] > div:last-child > div',
+    ) as HTMLElement
+    expect(layerAfter.style.left).toBe('500px')
+  })
 })
