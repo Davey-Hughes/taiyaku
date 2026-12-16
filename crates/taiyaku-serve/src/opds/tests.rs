@@ -8,7 +8,7 @@ use super::*;
 /// this very list. Building the guarded router here would test the guard
 /// again and the feed no better.
 ///
-/// Each request carries [`as_an_administrator`]'s principal in the guard's
+/// Each request carries [`an_administrator`]'s principal in the guard's
 /// place, because a request with none sees nothing (`auth::access_of`).
 fn feed_router() -> axum::Router<std::sync::Arc<ServeState>> {
     super::routes()
@@ -33,6 +33,7 @@ fn an_administrator() -> crate::auth::Principal {
 }
 
 /// [`an_administrator`], as the extensions of a handler called directly.
+#[cfg(target_os = "linux")]
 fn as_an_administrator() -> axum::http::Extensions {
     let mut extensions = axum::http::Extensions::new();
     extensions.insert(an_administrator());
