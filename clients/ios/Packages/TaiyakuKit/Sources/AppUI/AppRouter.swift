@@ -3833,17 +3833,29 @@ private final class InFlightEPUBCacheDownload: @unchecked Sendable {
 @MainActor
 public struct RootNavigationView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var environment: AppEnvironment
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var libraryNavigationPath = NavigationPath()
 
-    public init(environment: AppEnvironment) {
+    private var usesPadLayout: Bool {
+        TaiyakuChromeMetrics.usesPadLayout(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isRegularHeight: verticalSizeClass == .regular
+        )
+    }
+
+    public init(
+        environment: AppEnvironment,
+        initialColumnVisibility: NavigationSplitViewVisibility = .automatic
+    ) {
         _environment = State(initialValue: environment)
+        _columnVisibility = State(initialValue: initialColumnVisibility)
     }
 
     public var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesPadLayout {
                 splitViewShell
             } else {
                 tabViewShell
@@ -4021,6 +4033,11 @@ public struct RootNavigationView: View {
             }
             .navigationTitle("Taiyaku")
             .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(
+                min: TaiyakuChromeMetrics.sidebarMinWidth,
+                ideal: TaiyakuChromeMetrics.sidebarIdealWidth,
+                max: TaiyakuChromeMetrics.sidebarMaxWidth
+            )
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 sidebarFooter
             }
@@ -4038,6 +4055,8 @@ public struct RootNavigationView: View {
     private var allLibrariesRow: some View {
         NavigationLink(value: SidebarDestination.library(.all)) {
             Label("All Libraries", systemImage: "books.vertical")
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 
@@ -4048,12 +4067,16 @@ public struct RootNavigationView: View {
             )
         ) {
             Label(library.name, systemImage: "tray.full")
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 
     private func otherSourceRow(_ source: Source) -> some View {
         NavigationLink(value: SidebarDestination.library(.source(sourceID: source.id))) {
             Label(source.name, systemImage: Self.sidebarIcon(for: source.kind))
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 
@@ -4103,11 +4126,14 @@ public struct RootNavigationView: View {
                     .frame(width: 24)
                 Text(title)
                     .font(.body.weight(isSelected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer()
                 if badgeCount > 0 {
                     Text("\(badgeCount)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.white)
+                        .fixedSize()
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(TaiyakuTheme.accent, in: Capsule())

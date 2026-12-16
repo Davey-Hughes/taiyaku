@@ -441,6 +441,7 @@ import UIKit
 @MainActor
 struct ReaderFilmstripView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     let slots: [PageSlot]
     let activeSlot: PageSlot?
@@ -456,7 +457,12 @@ struct ReaderFilmstripView: View {
     let onRegroupAction: (FilmstripRegroupActionKind) -> Void
 
     private var metrics: FilmstripMetrics {
-        FilmstripMetrics(isRegularWidth: horizontalSizeClass == .regular)
+        FilmstripMetrics(
+            isRegularWidth: TaiyakuChromeMetrics.usesPadLayout(
+                isRegularWidth: horizontalSizeClass == .regular,
+                isRegularHeight: verticalSizeClass == .regular
+            )
+        )
     }
 
     private var flowsRightToLeft: Bool {

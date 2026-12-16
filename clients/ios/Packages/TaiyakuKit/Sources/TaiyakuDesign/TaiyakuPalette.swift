@@ -32,9 +32,30 @@ public enum TaiyakuChromeMetrics: Sendable {
     public static let regularBottomFloatMargin: CGFloat = 12
     public static let compactBottomFloatMargin: CGFloat = 20
     public static let hudCornerRadius: CGFloat = 24
+    public static let sidebarMinWidth: CGFloat = 200
+    public static let sidebarIdealWidth: CGFloat = 268
+    public static let sidebarMaxWidth: CGFloat = 292
+    public static let maxQRViewfinderSide: CGFloat = 240
 
     public static func bottomFloatMargin(isRegularWidth: Bool) -> CGFloat {
         isRegularWidth ? regularBottomFloatMargin : compactBottomFloatMargin
+    }
+
+    /// Distinguishes full iPad-class regular layouts from large iPhones in landscape
+    /// (`regular` width × `compact` height), which should retain compact phone chrome.
+    public static func usesPadLayout(isRegularWidth: Bool, isRegularHeight: Bool) -> Bool {
+        isRegularWidth && isRegularHeight
+    }
+
+    /// Computes a square QR scanner viewfinder side that caps at 240pt on roomy screens
+    /// and scales down on short landscape phone viewports to stay clear of navigation chrome and hints.
+    public static func qrViewfinderSide(for containerSize: CGSize) -> CGFloat {
+        guard containerSize.width > 0, containerSize.height > 0 else {
+            return 0
+        }
+        let widthBudget = containerSize.width * 0.65
+        let heightBudget = containerSize.height * 0.46
+        return min(maxQRViewfinderSide, widthBudget, heightBudget)
     }
 }
 
