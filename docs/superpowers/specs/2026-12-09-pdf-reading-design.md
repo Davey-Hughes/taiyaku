@@ -435,7 +435,11 @@ sent immutable under its `?v=`. The reader builds a page's and a strip tile's
 tile asked for there does not match the server's tagged version: it is sent
 `private, no-cache` and revalidated against its tagged `ETag`, never stale, at
 one 304 a request. The owner accepted that for PR 2 on 2026-12-13, and O886
-has the web add the tag.
+has the web add the tag. O886 closed on 2026-12-14: `GET /api/me` sends
+`asset_versions.render_tags`, `taiyaku-wasm` exposes `WasmSidecar::memberPath`,
+and `web/src/assetVersion.ts` appends the matching tag so PDF pages and strip
+tiles are sent `immutable`
+(`docs/superpowers/specs/2026-12-14-o886-pdf-image-version-design.md`).
 
 ### 6. The signature
 

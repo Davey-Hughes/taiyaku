@@ -25,6 +25,7 @@
 //! serving the cover generated under the old contents until the cache
 //! directory is cleared by hand.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -110,6 +111,38 @@ fn has_ascii_extension(member_path: &str, suffix: &str) -> bool {
         .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
 }
 
+const RENDERED_FORMATS: [(&str, &str); 2] = [(".pdf", "pdf"), (".epub", "epub-reflow")];
+
+fn tag_for_signature(signature: &str) -> String {
+    let digest = sha2::Sha256::digest(signature.as_bytes());
+    format!(
+        "x{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+fn active_render_tags() -> &'static [(&'static str, String)] {
+    static TAGS: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
+        RENDERED_FORMATS
+            .iter()
+            .filter_map(|&(ext, format)| {
+                taiyaku_read::reader_signature(format)
+                    .map(|signature| (ext, tag_for_signature(&signature)))
+            })
+            .collect()
+    });
+    &TAGS
+}
+
+/// Active extension-to-render-tag map sent on `GET /api/me`, shared with
+/// [`render_tag`] so the reader appends the same suffix the server checks.
+pub(crate) fn render_tags() -> BTreeMap<&'static str, String> {
+    active_render_tags()
+        .iter()
+        .map(|(ext, tag)| (*ext, tag.clone()))
+        .collect()
+}
+
 /// A member's render tag: `x` + 8 hex digits of `sha256(reader_signature)` for
 /// `.pdf` or `.epub` (case-insensitive) when supported; `None` otherwise.
 ///
@@ -118,30 +151,22 @@ fn has_ascii_extension(member_path: &str, suffix: &str) -> bool {
 /// path so `304` reads no file; misnamed files stay untagged (accepted residual)
 /// and remain stale until evicted or cleared.
 pub(crate) fn render_tag(member_path: &str) -> Option<String> {
-    static PDF_SIGNATURE: LazyLock<Option<String>> =
-        LazyLock::new(|| taiyaku_read::reader_signature("pdf"));
-    static EPUB_SIGNATURE: LazyLock<Option<String>> =
-        LazyLock::new(|| taiyaku_read::reader_signature("epub-reflow"));
-    let signature = if has_ascii_extension(member_path, ".pdf") {
-        PDF_SIGNATURE.as_deref()
-    } else if has_ascii_extension(member_path, ".epub") {
-        EPUB_SIGNATURE.as_deref()
-    } else {
-        return None;
-    };
-    render_tag_at(member_path, signature)
+    active_render_tags()
+        .iter()
+        .find(|(ext, _)| has_ascii_extension(member_path, ext))
+        .map(|(_, tag)| tag.clone())
 }
 
 /// `render_tag`, with the signature as an argument, for `keyed_path`'s
 /// reason: a test can change the signature, and hold one in a build with none.
+#[cfg(test)]
 fn render_tag_at(member_path: &str, signature: Option<&str>) -> Option<String> {
-    let tagged_extension =
-        has_ascii_extension(member_path, ".pdf") || has_ascii_extension(member_path, ".epub");
-    let digest = sha2::Sha256::digest(signature.filter(|_| tagged_extension)?.as_bytes());
-    Some(format!(
-        "x{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    ))
+    let tagged_extension = RENDERED_FORMATS
+        .iter()
+        .any(|(ext, _)| has_ascii_extension(member_path, ext));
+    signature
+        .filter(|_| tagged_extension)
+        .map(tag_for_signature)
 }
 
 /// `key` ended by `tag`, a member's [`render_tag`], where it has one: the one

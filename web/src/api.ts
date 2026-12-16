@@ -184,14 +184,17 @@ export interface Me {
 }
 
 /**
- * The reader uses `page` and `tile` after `{sha256}-{offset}-` in asset URLs.
- * The response also carries `jxl`, the server's version for the JPEG it makes
- * from a JPEG XL page; the reader doesn't read that field separately.
+ * The reader uses `page` and `tile` after `{sha256}-{offset}-` in asset URLs,
+ * appending the matching `render_tags` value (keyed by lowercase dot-prefixed
+ * extension) so rendered formats match server cache keys. The response also
+ * carries `jxl`, the server's version for the JPEG it makes from a JPEG XL
+ * page; the reader doesn't read that field separately.
  */
 export interface AssetVersions {
   page: string
   tile: string
   jxl: string
+  render_tags?: Record<string, string>
 }
 
 export async function me(): Promise<Me> {

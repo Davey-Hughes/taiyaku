@@ -1,32 +1,60 @@
 import type { Resolver } from './resolver'
 
+interface SlotMember {
+  prefix: string
+  path: string | undefined
+}
+
 /**
- * Each slot's member page, as `{sha256}-{offset}`, or `null` where the slot
- * shows none: asked of the resolver once per resolver, edition and slot. A
- * render builds the address of every page and tile it draws, and every
- * `memberPage` crosses the wasm boundary. Keyed by the resolver object, which
- * a correction landing or a stale-`ETag` re-read replaces, so no answer
- * outlives the document it was read from.
+ * Each slot's member page (`{sha256}-{offset}`) and archive path, or `null`
+ * where the slot shows none: asked once per resolver, edition, and slot so
+ * renders avoid repeated wasm crossings. Keyed by the resolver so replacing
+ * it after a correction or stale `ETag` drops stale entries automatically.
  */
 const memberPages = new WeakMap<
   Resolver,
-  Map<string, Map<number, string | null>>
+  Map<string, Map<number, SlotMember | null>>
 >()
 
+// Mirrors cover::has_ascii_extension so .PDF and .pdf match identically
+// without Unicode case-folding falsely matching non-ASCII characters.
+function hasAsciiExtension(path: string, suffix: string): boolean {
+  if (suffix.length === 0 || path.length < suffix.length) return false
+  const offset = path.length - suffix.length
+  for (let i = 0; i < suffix.length; i++) {
+    let a = path.charCodeAt(offset + i)
+    let b = suffix.charCodeAt(i)
+    if (a >= 65 && a <= 90) a += 32
+    if (b >= 65 && b <= 90) b += 32
+    if (a !== b) return false
+  }
+  return true
+}
+
+function renderTagFor(
+  path: string | undefined,
+  renderTags: Record<string, string> | undefined,
+): string | undefined {
+  if (path === undefined || renderTags === undefined) return undefined
+  for (const [ext, tag] of Object.entries(renderTags)) {
+    if (tag && hasAsciiExtension(path, ext)) return tag
+  }
+  return undefined
+}
+
 /**
- * The `?v=` of the page or tile `slot` of `edition` shows: the server's
- * `cover::cover_version` (a page) or `tile_version` (a tile), spelt
- * `{sha256}-{offset}-{suffix}` with `suffix` the matching half of
- * `GET /api/me`'s `asset_versions`. The member and offset are the core's
- * `memberPage` (O240), as the server locates the page, never worked out here
- * from page counts: a version spelt differently names no bytes, and every
- * address goes on being revalidated. `undefined` without a `suffix` or a page.
+ * The `?v=` of the page or tile `slot` of `edition`: `{sha256}-{offset}-{suffix}`,
+ * plus `-{tag}` when the member's path matches an entry in `renderTags`.
+ * Uses `Resolver.memberPage` (O240) and `Resolver.memberPath` rather than JS
+ * arithmetic so the version matches the server's cache key; `undefined`
+ * without a `suffix` or a page.
  */
 export function assetVersion(
   resolver: Resolver,
   edition: string,
   slot: number,
   suffix: string | undefined,
+  renderTags?: Record<string, string>,
 ): string | undefined {
   if (suffix === undefined) return undefined
   let editions = memberPages.get(resolver)
@@ -39,11 +67,18 @@ export function assetVersion(
     slots = new Map()
     editions.set(edition, slots)
   }
-  let page = slots.get(slot)
-  if (page === undefined) {
+  let entry = slots.get(slot)
+  if (entry === undefined) {
     const at = resolver.memberPage(edition, slot)
-    page = at ? `${at.sha256}-${at.page}` : null
-    slots.set(slot, page)
+    entry = at
+      ? {
+          prefix: `${at.sha256}-${at.page}`,
+          path: resolver.memberPath?.(edition, slot),
+        }
+      : null
+    slots.set(slot, entry)
   }
-  return page === null ? undefined : `${page}-${suffix}`
+  if (entry === null) return undefined
+  const tag = renderTagFor(entry.path, renderTags)
+  return tag ? `${entry.prefix}-${suffix}-${tag}` : `${entry.prefix}-${suffix}`
 }
