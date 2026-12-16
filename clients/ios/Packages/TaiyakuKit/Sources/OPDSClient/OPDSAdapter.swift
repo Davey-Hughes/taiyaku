@@ -9,7 +9,7 @@ public struct OPDSAdapter: Sendable {
         "application/opds+json, application/atom+xml;q=0.9, application/xml;q=0.8, */*;q=0.5"
     private static let maxChildCrawlConcurrency = 6
 
-    private let session: URLSession
+    private let session: URLSession?
     private let maxDepth: Int
     private let maxFeeds: Int
     private let maxPagesPerFeed: Int
@@ -17,7 +17,7 @@ public struct OPDSAdapter: Sendable {
     private let v1Parser = OPDS1Parser()
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         maxDepth: Int = 4,
         maxFeeds: Int = 200,
         maxPagesPerFeed: Int = 50
@@ -80,17 +80,30 @@ public struct OPDSAdapter: Sendable {
     /// Fetches and parses a single OPDS feed, auto-detecting OPDS 2.0 vs OPDS 1.2.
     public func detectAndFetchFeed(
         url: URL,
-        authHeader: String?
+        authHeader: String?,
+        allowCookies: Bool = true
     ) async throws -> (version: OPDSVersion, feed: OPDSFeed) {
+        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
+        let useCookies = allowCookies && hasAuth
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = useCookies
         request.setValue(Self.acceptHeader, forHTTPHeaderField: "Accept")
         if let authHeader, !authHeader.isEmpty {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        if let session {
+            (data, response) = try await session.data(for: request)
+        } else {
+            (data, response) = try await AuthenticatedSessionPool.shared.data(
+                for: request,
+                authHeader: authHeader,
+                allowCookies: useCookies
+            )
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw OPDSError.invalidResponse
         }
@@ -118,9 +131,11 @@ public struct OPDSAdapter: Sendable {
         url: URL,
         authHeader: String?
     ) async throws -> OPDSPublication {
+        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = hasAuth
         request.setValue(
             "application/opds-publication+json, application/divina+json, application/webpub+json, application/json;q=0.8, */*;q=0.5",
             forHTTPHeaderField: "Accept"
@@ -129,7 +144,15 @@ public struct OPDSAdapter: Sendable {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        if let session {
+            (data, response) = try await session.data(for: request)
+        } else {
+            (data, response) = try await AuthenticatedSessionPool.shared.data(
+                for: request,
+                authHeader: authHeader
+            )
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw OPDSError.invalidResponse
         }
@@ -864,13 +887,13 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
 
     private let mode: Mode
     private let authHeader: String?
-    private let session: URLSession
+    private let session: URLSession?
 
     /// Initializes a provider backed by an ordered list of OPDS 2.0 page image links.
     public init(
         pageLinks: [OPDSLink],
         authHeader: String? = nil,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) {
         self.mode = .pageLinks(pageLinks)
         self.authHeader = authHeader
@@ -883,7 +906,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         pageCount: Int,
         zeroBased: Bool = true,
         authHeader: String? = nil,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) {
         self.mode = .pseTemplate(
             template: pseStreamTemplate,
@@ -900,7 +923,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
     public init(
         publication: OPDSPublication,
         authHeader: String? = nil,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) throws {
         if !publication.readingOrder.isEmpty {
             self.init(pageLinks: publication.readingOrder, authHeader: authHeader, session: session)
@@ -929,7 +952,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         streamMetadata: OPDSStreamMetadata,
         fallbackPageCount: Int = 0,
         authHeader: String? = nil,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) throws {
         if !streamMetadata.readingOrder.isEmpty {
             let links = streamMetadata.readingOrder.map { entry in
@@ -963,13 +986,24 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
 
     public func pageData(at index: Int) async throws -> Data {
         let url = try pageURL(at: index)
+        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = hasAuth
         if let authHeader, !authHeader.isEmpty {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        if let session {
+            (data, response) = try await session.data(for: request)
+        } else {
+            (data, response) = try await AuthenticatedSessionPool.shared.data(
+                for: request,
+                authHeader: authHeader
+            )
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw OPDSError.invalidResponse
         }

@@ -659,7 +659,7 @@ public struct OPDSCatalogBrowserView: View {
         }
 
         do {
-            let adapter = OPDSAdapter()
+            let adapter = environment.makeOPDSAdapter()
             let (version, loaded) = try await adapter.detectAndFetchFeed(
                 url: targetURL,
                 authHeader: environment.authHeader(for: source)
@@ -706,7 +706,7 @@ public struct OPDSCatalogBrowserView: View {
         }
 
         do {
-            let adapter = OPDSAdapter()
+            let adapter = environment.makeOPDSAdapter()
             let (_, loaded) = try await adapter.detectAndFetchFeed(
                 url: url,
                 authHeader: environment.authHeader(for: source)
