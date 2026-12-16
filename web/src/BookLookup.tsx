@@ -7,7 +7,7 @@ import { useRef } from 'react'
 import type { DictionaryEntry } from './api'
 import type { CharacterCard } from './book'
 import { BookCharacters } from './BookCharacters'
-import { Switch } from './BookSettings'
+import { Switch } from './BookSettings.tsx'
 import { usePanelFocus } from './focus'
 
 /** Where a lookup stands. */

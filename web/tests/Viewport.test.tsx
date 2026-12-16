@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from './support/mount'
-import { Viewport } from '../src/Viewport'
+import { Viewport } from '../src/Viewport.tsx'
 
 const transformOf = (host: HTMLElement) =>
   (host.firstElementChild as HTMLElement).style.transform

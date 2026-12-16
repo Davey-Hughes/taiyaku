@@ -14,7 +14,7 @@ import {
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
 import { Series } from '../src/Series'
-import { Shell } from '../src/Shell'
+import { Shell } from '../src/Shell.tsx'
 import { ABOUT } from './support/about'
 import { settleUntil } from './support/async'
 import { columnsOf, rowsOf } from './support/columns'

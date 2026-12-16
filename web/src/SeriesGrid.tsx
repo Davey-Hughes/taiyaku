@@ -6,7 +6,7 @@ import { Cover } from './Cover'
 import { firstScreenCovers, narrowedTo, type Tile } from './library'
 import { useReseat } from './reseat'
 import type { PanelState } from './volumePanel'
-import { SeveralEditions, VolumeTile } from './VolumeTile'
+import { SeveralEditions, VolumeTile } from './VolumeTile.tsx'
 
 /**
  * The library's tiles: a series as a stack of covers, and a work in no

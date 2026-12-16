@@ -96,7 +96,7 @@ import { inRowView, layUnderRow } from './tilePanel'
 import { usePage } from './usePage'
 import { useVolumePanel } from './volumePanel'
 import { useGridPanel } from './volumeTile'
-import { VolumePanel } from './VolumePanel'
+import { VolumePanel } from './VolumePanel.tsx'
 
 /** What this page's View panel offers: the preferences that act here. */
 const LIBRARY_VIEW: readonly (keyof BrowsePrefs)[] = [

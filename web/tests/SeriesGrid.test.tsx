@@ -10,7 +10,7 @@ import {
 } from '../src/browseModule'
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
-import { VolumeTile } from '../src/VolumeTile'
+import { VolumeTile } from '../src/VolumeTile.tsx'
 import { useGridPanel } from '../src/volumeTile'
 import { flush, land } from './support/async'
 import { GridWithPanel } from './support/grid'

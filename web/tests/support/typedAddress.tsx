@@ -3,7 +3,7 @@ import { BrowserRouter, Route, Routes } from 'react-router'
 import { onTestFinished } from 'vitest'
 import { type Locator, page, userEvent } from 'vitest/browser'
 import type { Me } from '../../src/api'
-import { Config } from '../../src/Config'
+import { Config } from '../../src/Config.tsx'
 import { GateContext } from '../../src/gate'
 import { mount } from './mount'
 

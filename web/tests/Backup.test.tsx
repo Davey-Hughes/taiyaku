@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as backupApi from '../src/backup'
-import { Backup } from '../src/Backup'
+import { Backup } from '../src/Backup.tsx'
 import { deferred, flush } from './support/async'
 import { holdOf } from './support/held'
 import { mount, rerender } from './support/mount'

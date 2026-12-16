@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { About } from '../src/About'
+import { About } from '../src/About.tsx'
 import * as aboutApi from '../src/about'
 import { Licence } from '../src/Licence'
 import { ABOUT, DIRTY_BUILD, UNKNOWN_BUILD } from './support/about'
