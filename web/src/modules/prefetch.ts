@@ -90,9 +90,10 @@ export function window(
   return result
 }
 
-/** The shape `groupWindow` needs from `pairing.ts`'s `Group` — its slots, and nothing else. */
+/** The shape `groupWindow` and `prefetchTargets` need from `pairing.ts`'s `Group`. */
 export interface SlotGroup {
   slots: number[]
+  spread?: true
 }
 
 /**
@@ -154,10 +155,11 @@ export function groupWindow(
   return [...new Set(result)]
 }
 
-/** One page to warm: the slot, and the page index its URL is built from. */
+/** One page to warm: the slot, the page index its URL is built from, and whether it spans full width. */
 export interface PrefetchTarget {
   slot: number
   page: number
+  spread?: true
 }
 
 /**
@@ -194,6 +196,12 @@ export function prefetchTargets(
 ): PrefetchTarget[] {
   if (mode === 'scroll' || !prefs.enabled || !grouping) return []
   if (at.kind !== 'at') return []
+  const spreadSlots = new Set<number>()
+  for (const group of grouping) {
+    if (group.spread) {
+      for (const slot of group.slots) spreadSlots.add(slot)
+    }
+  }
   const targets: PrefetchTarget[] = []
   for (const slot of groupWindow(
     grouping,
@@ -203,7 +211,11 @@ export function prefetchTargets(
   )) {
     const position = slotAt(at.edition, slot)
     if (!position) continue
-    targets.push({ slot, page: position.page })
+    targets.push(
+      spreadSlots.has(slot)
+        ? { slot, page: position.page, spread: true }
+        : { slot, page: position.page },
+    )
   }
   return targets
 }

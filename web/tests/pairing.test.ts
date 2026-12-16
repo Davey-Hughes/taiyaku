@@ -5,6 +5,7 @@ import {
   correctionTiles,
   type Group,
   groups,
+  hiddenCell,
   savedSlot,
   secondCellAlone,
   stepToGroup,
@@ -160,6 +161,7 @@ describe('cellsFor', () => {
     expect(cellsFor({ slots: [4, 5], spread: true }, 'ltr')).toEqual({
       wide: true,
       alone: true,
+      hidden: 'second',
       first: 4,
       second: 5,
     })
@@ -169,6 +171,7 @@ describe('cellsFor', () => {
     expect(cellsFor({ slots: [4, 5], spread: true }, 'rtl')).toEqual({
       wide: true,
       alone: true,
+      hidden: 'second',
       first: 4,
       second: 5,
     })
@@ -177,21 +180,23 @@ describe('cellsFor', () => {
   // An unpartnered page is not a spread: it is an ordinary page that happens
   // to have no partner, and drawing it full width would collapse the layout and
   // expand it again on consecutive turns wherever the aligned pairing left
-  // one. It keeps its own cell; until both cells have drawn, `alone` is what
-  // tells `GroupView.tsx` the other one holds nothing but a mirror.
-  it('mirrors a solo slot (no pairing partner) into both cells, but is not wide', () => {
+  // one. It keeps its own cell; until both cells have drawn, `alone` and
+  // `hidden` tell `GroupView.tsx` which cell holds nothing but a mirror.
+  it('mirrors a solo slot (no pairing partner) into both cells, hiding the right cell in ltr', () => {
     expect(cellsFor({ slots: [7] }, 'ltr')).toEqual({
       wide: false,
       alone: true,
+      hidden: 'second',
       first: 7,
       second: 7,
     })
   })
 
-  it('mirrors a solo slot the same way regardless of reading direction', () => {
+  it('mirrors a solo slot into both cells, hiding the left cell in rtl', () => {
     expect(cellsFor({ slots: [7] }, 'rtl')).toEqual({
       wide: false,
       alone: true,
+      hidden: 'first',
       first: 7,
       second: 7,
     })
@@ -206,7 +211,13 @@ describe('cellsFor', () => {
     const pair = cellsFor({ slots: [2, 3] }, 'ltr')
     const spread = cellsFor({ slots: [4, 5], spread: true }, 'ltr')
     expect(pair).toEqual({ wide: false, alone: false, first: 2, second: 3 })
-    expect(spread).toEqual({ wide: true, alone: true, first: 4, second: 5 })
+    expect(spread).toEqual({
+      wide: true,
+      alone: true,
+      hidden: 'second',
+      first: 4,
+      second: 5,
+    })
   })
 
   // The property the split exists for: crossing an unpartnered page must not
@@ -267,6 +278,43 @@ describe('secondCellAlone', () => {
   })
 })
 
+describe('hiddenCell', () => {
+  const pairLtr = cellsFor({ slots: [2, 3] }, 'ltr')
+  const pairRtl = cellsFor({ slots: [2, 3] }, 'rtl')
+  const soloLtr = cellsFor({ slots: [7] }, 'ltr')
+  const soloRtl = cellsFor({ slots: [7] }, 'rtl')
+  const spread = cellsFor({ slots: [4, 5], spread: true }, 'rtl')
+
+  it('follows the target on initial mount before both cells report', () => {
+    expect(hiddenCell(soloRtl, {}, 'rtl')).toBe('first')
+    expect(hiddenCell(soloLtr, {}, 'ltr')).toBe('second')
+    expect(hiddenCell(spread, {}, 'rtl')).toBe('second')
+    expect(hiddenCell(spread, {}, 'ltr')).toBe('second')
+    expect(hiddenCell(pairRtl, {}, 'rtl')).toBeUndefined()
+    expect(hiddenCell(pairLtr, {}, 'ltr')).toBeUndefined()
+  })
+
+  // Leaving a solo page onto a pair keeps the mirrored solo side hidden until
+  // the incoming pair decodes, so an RTL solo page never jumps left for a frame.
+  it('keeps the reading-direction mirror cell hidden mid-flick onto a pair', () => {
+    expect(
+      hiddenCell(pairRtl, { first: 'a.png', second: 'a.png' }, 'rtl'),
+    ).toBe('first')
+    expect(
+      hiddenCell(pairLtr, { first: 'a.png', second: 'a.png' }, 'ltr'),
+    ).toBe('second')
+  })
+
+  it('leaves both cells visible mid-flick onto a solo page while two pages remain drawn', () => {
+    expect(
+      hiddenCell(soloRtl, { first: 'a.png', second: 'b.png' }, 'rtl'),
+    ).toBeUndefined()
+    expect(
+      hiddenCell(soloLtr, { first: 'a.png', second: 'b.png' }, 'ltr'),
+    ).toBeUndefined()
+  })
+})
+
 describe('cellOf', () => {
   it('names the cell an ordinary pair puts a slot in, ltr', () => {
     expect(cellOf({ slots: [2, 3] }, 'ltr', 2)).toBe('first')
@@ -290,10 +338,11 @@ describe('cellOf', () => {
 
   // `'only'` is the joined spread alone. `viewport.ts`'s `cellBox` reads
   // `'only'` as *the page fills the group* and returns `WHOLE`; an unpartnered
-  // page keeps its own half-width cell, so `'only'` for it would map a zoom
-  // rect against twice the width the page actually covers.
-  it('is `first` for an unpartnered page, which occupies one cell rather than the group', () => {
-    expect(cellOf({ slots: [7] }, 'rtl', 7)).toBe('first')
+  // page keeps its own half-width cell (`'second'` in rtl, `'first'` in ltr),
+  // so `'only'` for it would map a zoom rect against twice the width the page
+  // actually covers.
+  it('places an unpartnered page in the reading-order cell rather than the whole group', () => {
+    expect(cellOf({ slots: [7] }, 'rtl', 7)).toBe('second')
     expect(cellOf({ slots: [7] }, 'ltr', 7)).toBe('first')
   })
 

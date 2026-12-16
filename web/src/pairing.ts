@@ -196,15 +196,21 @@ export interface Cells {
    */
   wide: boolean
   /**
-   * Whether `second` names a real second slot or is `first` mirrored into it.
+   * Whether the group has one page to draw, mirrored across `first` and
+   * `second` (`hidden` marks which cell is the hidden mirror).
    *
-   * `GroupView.tsx` hides the cell either way. Until both cells have drawn,
-   * this is what tells it apart from a pair, since `wide` does not;
-   * `secondCellAlone` has the rule. A mirrored cell is drawing the same URL
-   * as its neighbour, which is why it must not also be *counted* as a page
-   * on screen.
+   * `GroupView.tsx` hides `first` for `rtl` solo (`hidden: 'first'`) and
+   * `second` for `ltr` solo and `wide` spreads (`hidden: 'second'`). Until
+   * both cells draw, this tells it apart from a pair; `secondCellAlone` has
+   * the rule. The hidden mirror must not also be *counted* on screen.
    */
   alone: boolean
+  /**
+   * Which cell holds a mirror rather than a real page (`'first'` for an
+   * unpartnered `rtl` page, `'second'` for an unpartnered `ltr` page or a
+   * joined spread, omitted for an ordinary pair).
+   */
+  hidden?: 'first' | 'second'
   first: number
   second: number
 }
@@ -232,22 +238,17 @@ export interface Cells {
  * `<PageView>`s across the change, so React reconciles by position and only
  * updates `src` props — exactly the case the decode gate already handles.
  *
- * `second` mirrors `first` (`group.slots[1] ?? group.slots[0]`) whenever
- * `group` has no real second slot — every `wide` group, spread or solo
- * alike. A spread's own two slots already share one URL (`groups`' own
- * `joined` check requires `next.page === here.page`), so for a spread this
- * is simply its real second half; a solo group has no second slot at all,
- * so mirroring the first is a harmless, always-valid filler for a position
- * `App.tsx` renders collapsed and hidden regardless of what it holds. The
- * point either way is that the second cell's `PageView` always has a valid
- * `src`, so it stays mounted with something already decoded through every
- * `wide` group, ready to swap the moment pairing resumes and it becomes the
- * visible second half of a real pair — a plain `src` prop change on an
- * instance that never unmounted, not a fresh mount with nothing decoded.
+ * Both `first` and `second` carry that single slot whenever `group` has
+ * only one page to draw — spreads and solo groups alike. A spread's two
+ * slots already share one URL (`groups`' `joined` check requires
+ * `next.page === here.page`), and a solo group has no second slot, so
+ * filling both cells keeps both `PageView`s mounted with a valid, decoded
+ * `src`, ready to swap via a plain `src` prop change when pairing resumes.
  *
- * `reading` only reorders which physical slot lands in `first` vs. `second`
- * for an ordinary pair; a `wide` group has no left/right to reorder — its
- * one visible image is `first` regardless of reading direction.
+ * `hidden` marks which cell is the hidden mirror: for unpartnered `rtl` solo
+ * pages `first` is hidden and `second` is visible (`hidden: 'first'`),
+ * placing the page in the right-hand reading cell; `ltr` solo pages and
+ * `wide` spreads keep `first` visible (`hidden: 'second'`).
  */
 export function cellsFor(group: Group, reading: 'rtl' | 'ltr'): Cells {
   const spread = group.spread === true
@@ -262,7 +263,15 @@ export function cellsFor(group: Group, reading: 'rtl' | 'ltr'): Cells {
   // wide page and back on consecutive turns. An unpartnered page keeps its own
   // cell and leaves the other empty, so the geometry changes at genuine
   // spreads and nowhere else.
-  if (alone) return { wide: spread, alone: true, first: a, second: b }
+  if (alone) {
+    return {
+      wide: spread,
+      alone: true,
+      hidden: !spread && reading === 'rtl' ? 'first' : 'second',
+      first: a,
+      second: b,
+    }
+  }
   const [first, second] = reading === 'rtl' ? [b, a] : [a, b]
   return { wide: false, alone: false, first, second }
 }
@@ -302,6 +311,24 @@ export function secondCellAlone(
 }
 
 /**
+ * Which cell holds a mirror rather than a distinct page on screen, read off
+ * what is drawn while both cells have reported and off `target` before then.
+ *
+ * Falling back to `reading` when `target` is an ordinary pair (`target.hidden`
+ * omitted) keeps an outgoing `rtl` solo page in the right cell until the
+ * incoming pair finishes decoding.
+ */
+export function hiddenCell(
+  target: Cells,
+  drawn: { first?: string; second?: string },
+  reading: 'rtl' | 'ltr',
+): 'first' | 'second' | undefined {
+  const alone = secondCellAlone(target, drawn)
+  if (!alone) return undefined
+  return target.hidden ?? (reading === 'rtl' ? 'first' : 'second')
+}
+
+/**
  * Which of `two` mode's two drawing positions holds `slot` — `viewport.ts`'s
  * `Cell`, for the group `cellsFor` has just laid out.
  *
@@ -329,18 +356,12 @@ export function cellOf(
   slot: number,
 ): Cell {
   const cells = cellsFor(group, reading)
-  // **`wide`, not `alone`, and the distinction is geometric rather than
-  // linguistic.** `Cell` is consumed by `viewport.ts`'s `cellBox`, where
-  // `'only'` means *the page fills the group* — it returns `WHOLE`. That is
-  // true of a joined spread and false of an unpartnered page: it occupies the
-  // first cell, half the width.
-  //
-  // Keying on `alone` would reason that an unpartnered page "is still the only
-  // page in the group, and `'only'` is what says so". That is the wrong sense
-  // of the word for this consumer: a zoom on such a page would be mapped
-  // against the whole group while the page covered half of it, putting a
-  // swap's rect about twice as far across as it belonged.
+  // **`wide`, not `alone`: geometric rather than linguistic.** `viewport.ts`'s
+  // `cellBox` reads `'only'` as *fills the group* (`WHOLE`). An unpartnered
+  // page occupies one half-width cell (`'second'` in `rtl`, `'first'` in `ltr`),
+  // so `'only'` would map zoom/swap rects across twice the width it covers.
   if (cells.wide) return 'only'
+  if (cells.alone) return cells.hidden === 'first' ? 'second' : 'first'
   return cells.first === slot ? 'first' : 'second'
 }
 

@@ -1945,6 +1945,17 @@ function App({
     window.devicePixelRatio,
     1 / view.w,
   )
+  // Joined spreads span the whole viewport in `two` mode, so their box is not
+  // halved; in `compare` mode (`mode === 'single'`) each edition holds half the
+  // viewport even for a spread, so keeping `pageLongEdge` preserves half width.
+  const spreadLongEdge =
+    mode === 'two'
+      ? requestedLongEdge(
+          pageBoxLongEdge(viewportWidth, window.innerHeight, 'two', true),
+          window.devicePixelRatio,
+          1 / view.w,
+        )
+      : pageLongEdge
 
   // Whether a view has settled for the first time, latched by the effect
   // beside `toldDrawn`'s. Declared here because fetch-ahead depends on it.
@@ -1964,9 +1975,9 @@ function App({
   // while disabled (`prefetchPrefs.enabled`) or mid-gap (nothing paired to
   // prefetch around).
   //
-  // Each URL carries `pageLongEdge`, the size a cell asks for, and the window
-  // is warmed again whenever a resize or a zoom moves it a rung: the page a
-  // turn lands on is drawn at the new size, so the old one warms nothing.
+  // Each URL carries `spreadLongEdge` for spreads and `pageLongEdge` otherwise,
+  // and the window re-warms whenever a resize or zoom moves either rung: the
+  // page a turn lands on draws at the new size, so the old one warms nothing.
   //
   // Declared here, ahead of the `if (!session) return null` below, for the
   // same reason `currentGroupRef`'s effect above is: hooks must run in
@@ -2013,7 +2024,7 @@ function App({
         current.work,
         queuedFor.edition,
         target.page,
-        pageLongEdge,
+        target.spread ? spreadLongEdge : pageLongEdge,
         assetVersion(
           current.resolver,
           queuedFor.edition,
@@ -2034,6 +2045,7 @@ function App({
   }, [
     mode,
     pageLongEdge,
+    spreadLongEdge,
     pageSuffix,
     renderTags,
     session?.state.authority,
@@ -2791,6 +2803,12 @@ function App({
     window.devicePixelRatio,
     1,
   )
+  const spreadSlots = new Set<number>()
+  for (const group of grouped) {
+    if (group.spread) {
+      for (const slot of group.slots) spreadSlots.add(slot)
+    }
+  }
   // `pageUrl` takes a page index, not a slot index — they diverge from the
   // first joined spread onward, so every slot is converted through the
   // `Resolver`-derived `slots` array before it reaches a URL.
@@ -2799,7 +2817,7 @@ function App({
       work,
       shown.edition,
       slots[slot].page,
-      pageLongEdge,
+      spreadSlots.has(slot) ? spreadLongEdge : pageLongEdge,
       assetVersion(resolver, shown.edition, slot, pageSuffix, renderTags),
     )
   const finalGroup = grouped.at(-1)
@@ -3664,6 +3682,7 @@ function App({
             // scroll-mode overlays below sit under no `Viewport` and cannot go
             // stale for this reason.
             version={view}
+            drawn={drawnSrcs}
             onOpen={openNote}
           />
         )}

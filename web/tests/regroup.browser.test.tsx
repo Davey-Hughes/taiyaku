@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { GateContext, type Gated } from '../src/gate'
+import type { Position } from '../src/resolver'
 import { fakeResolver, whole } from './support/fixtures'
 import { focused } from './support/focused'
 import '../src/index.css'
@@ -102,7 +103,7 @@ const administrator: Gated = {
 }
 
 /** The volume's details, its English edition `english` pages long. */
-const volume = (english: number) => {
+const volume = (english: number, raw = PAGES) => {
   const edition = (key: string, label: string, pages: number) => ({
     key,
     label,
@@ -117,12 +118,24 @@ const volume = (english: number) => {
     title: 'Volume One',
     volume: 1,
     aligned: true,
-    pages: PAGES,
-    editions: [edition('raw', 'Raw', PAGES), edition('en', 'English', english)],
+    pages: raw,
+    editions: [edition('raw', 'Raw', raw), edition('en', 'English', english)],
     opens: 'raw',
     alignments: [],
     series: null,
   }
+}
+
+function useEdition(rawSlots: Position[], rawPages = rawSlots.length) {
+  ports.workDetail.mockResolvedValue(volume(rawSlots.length, rawPages))
+  const pairs: Record<string, number> = {}
+  for (let i = 0; i < rawSlots.length; i++) {
+    pairs[`raw|en|${i}`] = i
+    pairs[`en|raw|${i}`] = i
+  }
+  ports.wasmResolver.mockImplementation(async () =>
+    fakeResolver({ raw: rawSlots, en: whole(rawSlots.length) }, pairs),
+  )
 }
 
 beforeEach(() => {
@@ -382,12 +395,12 @@ describe('b realigns two-page pairs from the pair on screen, with real keys (O42
         'the arrow lands on the pair at slots 4 and 5',
       )
       await userEvent.keyboard('b')
-      await reads('page 5 | (page 5)', 'b')
+      await reads('(page 5) | page 5', 'b')
       expect(stored(), 'b').toEqual({ [WORK]: { raw: [5] } })
       await userEvent.keyboard('{ArrowLeft}')
       await reads('page 7 | page 6', '←')
       await userEvent.keyboard('{ArrowRight}')
-      await reads('page 5 | (page 5)', '→')
+      await reads('(page 5) | page 5', '→')
       await userEvent.keyboard('b')
       await reads('page 6 | page 5', 'b again')
       expect(stored(), 'b again').toEqual({ [WORK]: { raw: [] } })
@@ -545,6 +558,135 @@ describe('b realigns two-page pairs from the pair on screen, with real keys (O42
       await userEvent.keyboard('{ArrowRight}')
       await reads('page 10 | page 9', '→')
       await saves(1, { edition: 'raw', slot: 8 }, '→')
+    })
+  })
+})
+
+describe('two-page spread sizing and RTL solo placement (O892, O893)', () => {
+  it('places an odd-length RTL volume’s final solo page in the right cell, hides the left, and completes at slot 2 (O893)', async () => {
+    ports.pageArtwork = true
+    useEdition(whole(3))
+    await reader('rtl', 0)
+    await outsideAct(async () => {
+      await reads('page 2 | page 1', 'start')
+      await userEvent.keyboard('{ArrowLeft}')
+      await reads('(page 3) | page 3', 'solo final page')
+      const imgs = [
+        ...document.querySelectorAll<HTMLImageElement>(
+          '[data-reader-page] img',
+        ),
+      ].sort(
+        (a, b) =>
+          a.getBoundingClientRect().left - b.getBoundingClientRect().left,
+      )
+      expect(imgs).toHaveLength(2)
+      const [leftImg, rightImg] = imgs
+      await until(
+        () =>
+          rightImg.complete &&
+          rightImg.naturalWidth > 0 &&
+          /page%202%3C%2Ftitle/.test(rightImg.currentSrc),
+      )
+      const leftCell = leftImg.closest(
+        '[aria-hidden="true"]',
+      ) as HTMLElement | null
+      expect(leftCell).not.toBeNull()
+      expect(getComputedStyle(leftCell!).visibility).toBe('hidden')
+      expect(rightImg.closest('[aria-hidden="true"]')).toBeNull()
+      expect(getComputedStyle(rightImg).visibility).toBe('visible')
+      expect(rightImg.getBoundingClientRect().left).toBeGreaterThanOrEqual(700)
+      expect(leftImg.hasAttribute('data-comic-end-cell')).toBe(false)
+      expect(rightImg.hasAttribute('data-comic-end-cell')).toBe(true)
+      await saves(0, { edition: 'raw', slot: 2 }, 'completes slot 2')
+      expect(ports.putProgress.mock.calls[0]?.[1]).toMatchObject({
+        edition: 'raw',
+        slot: 2,
+        end: { kind: 'comic', at: { sha256: 'raw', nth: 0, page: 2 } },
+      })
+    })
+  })
+
+  it('draws the annotation region and margin tab inside the right half on an RTL solo page (O893)', async () => {
+    ports.pageArtwork = true
+    useEdition(whole(3))
+    ports.getNotes.mockResolvedValue({
+      doc: {
+        work: WORK,
+        notes: [
+          {
+            id: 'note-rtl-solo',
+            edition: 'raw',
+            slot: 2,
+            region: { x: 0.1, y: 0.2, w: 0.4, h: 0.3 },
+            body: 'rtl solo note',
+            created: '2026-01-01T00:00:00.000Z',
+            updated: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+      etag: 'n1',
+    })
+    await reader('rtl', 0)
+    await outsideAct(async () => {
+      await reads('page 2 | page 1', 'start')
+      await userEvent.keyboard('{ArrowLeft}')
+      await reads('(page 3) | page 3', 'solo final page')
+      await userEvent.keyboard('r')
+      await until(
+        () =>
+          document.querySelector('button[aria-label="Note: rtl solo note"]') !==
+            null &&
+          [...document.querySelectorAll('[data-reader-page] p')].some(
+            (p) => p.textContent === 'rtl solo note',
+          ),
+      )
+      const tab = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Note: rtl solo note"]',
+      )!
+      const tabRect = tab.getBoundingClientRect()
+      const regionRect = [...document.querySelectorAll('[data-reader-page] p')]
+        .find((p) => p.textContent === 'rtl solo note')!
+        .parentElement!.getBoundingClientRect()
+      expect(tabRect.left).toBeGreaterThanOrEqual(700)
+      expect(tabRect.right).toBeLessThanOrEqual(1440)
+      expect(regionRect.left).toBeGreaterThanOrEqual(700)
+      expect(regionRect.right).toBeLessThanOrEqual(1440)
+    })
+  })
+
+  it('fetches an ordinary pair at ?w=1024 and a joined spread at ?w=1536 spanning full width in two-page mode (O892)', async () => {
+    useEdition(
+      [
+        { page: 0 },
+        { page: 1 },
+        { page: 2, half: 'L' },
+        { page: 2, half: 'R' },
+      ],
+      3,
+    )
+    await reader('ltr', 0)
+    await outsideAct(async () => {
+      await reads('page 1 | page 2', 'ordinary pair')
+      const pairImgs = [
+        ...document.querySelectorAll<HTMLImageElement>(
+          '[data-reader-page] img',
+        ),
+      ]
+      expect(pairImgs).toHaveLength(2)
+      for (const img of pairImgs) {
+        expect(img.getAttribute('src')).toContain('?w=1024')
+      }
+      await userEvent.keyboard('{ArrowRight}')
+      await reads('page 3 L | (page 3 R)', 'joined spread')
+      const spreadImg = [
+        ...document.querySelectorAll<HTMLImageElement>(
+          '[data-reader-page] img',
+        ),
+      ].find((img) => img.closest('[aria-hidden="true"]') === null)!
+      expect(spreadImg.getAttribute('src')).toContain('?w=1536')
+      expect(spreadImg.getBoundingClientRect().width).toBeGreaterThanOrEqual(
+        1400,
+      )
     })
   })
 })
