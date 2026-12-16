@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import ImageIO
 import Observation
@@ -66,6 +65,7 @@ public extension DownloadTransport {
 /// Production download transport backed by a background `URLSession`.
 public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, URLSessionDownloadDelegate, @unchecked Sendable {
     public static let defaultSessionIdentifier = "dev.taiyaku.downloads"
+    static let interruptedReason = "Download interrupted before completion"
 
     public let sessionIdentifier: String
     private let stagingDirectory: URL
@@ -148,40 +148,56 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         }
     }
 
-    /// Queries the underlying background `URLSession` for running or suspended download tasks
-    /// surviving from a previous launch and repopulates internal tracking maps so pause/cancel
-    /// can control them.
+    /// Whether a task found in the background session has yet to report its outcome.
+    ///
+    /// A transfer that finished while the app was not running is already `.completed` here, and its
+    /// file arrives in `didFinishDownloadingTo` afterwards; leaving it out would fetch the file again.
+    /// One that ended with an error has no file to wait for.
+    private static func awaitsOutcome(state: URLSessionTask.State, error: (any Error)?) -> Bool {
+        switch state {
+        case .running, .suspended:
+            return true
+        case .completed:
+            return error == nil
+        default:
+            return false
+        }
+    }
+
+    /// Queries the underlying background `URLSession` for download tasks surviving from a previous
+    /// launch that have yet to report their outcome, and repopulates internal tracking maps so
+    /// pause/cancel can control them.
     public func reconnectActiveDownloads(completion: @escaping @Sendable ([String]) -> Void) {
         let activeSession: URLSession = lock.withLock {
             ensureSessionLocked()
         }
         activeSession.getAllTasks { [weak self] tasks in
-            guard let self else {
-                completion([])
-                return
-            }
-            let activeIDs: [String] = self.lock.withLock {
-                var discovered: [String] = []
-                for task in tasks {
-                    guard let downloadTask = task as? URLSessionDownloadTask,
-                          downloadTask.state == .running || downloadTask.state == .suspended,
-                          let id = self.idsByTaskIdentifier[downloadTask.taskIdentifier] ?? downloadTask.taskDescription,
-                          !self.suppressedCancelTaskIdentifiers.contains(downloadTask.taskIdentifier),
-                          !self.finishedTaskIdentifiers.contains(downloadTask.taskIdentifier)
-                    else {
-                        continue
-                    }
-                    if self.tasksByID[id] == nil {
-                        self.tasksByID[id] = downloadTask
-                    }
-                    self.idsByTaskIdentifier[downloadTask.taskIdentifier] = id
-                    if !discovered.contains(id) {
-                        discovered.append(id)
-                    }
+            completion(self?.reconnect(to: tasks) ?? [])
+        }
+    }
+
+    /// Takes up the listed tasks that have yet to report their outcome, and returns their download IDs.
+    func reconnect(to tasks: [URLSessionTask]) -> [String] {
+        lock.withLock {
+            var discovered: [String] = []
+            for task in tasks {
+                guard let downloadTask = task as? URLSessionDownloadTask,
+                      Self.awaitsOutcome(state: downloadTask.state, error: downloadTask.error),
+                      let id = idsByTaskIdentifier[downloadTask.taskIdentifier] ?? downloadTask.taskDescription,
+                      !suppressedCancelTaskIdentifiers.contains(downloadTask.taskIdentifier),
+                      !finishedTaskIdentifiers.contains(downloadTask.taskIdentifier)
+                else {
+                    continue
                 }
-                return discovered
+                if tasksByID[id] == nil {
+                    tasksByID[id] = downloadTask
+                }
+                idsByTaskIdentifier[downloadTask.taskIdentifier] = id
+                if !discovered.contains(id) {
+                    discovered.append(id)
+                }
             }
-            completion(activeIDs)
+            return discovered
         }
     }
 
@@ -367,7 +383,15 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             return (resolvedID, attempt, eventHandler, finished, suppressed)
         }
 
-        guard let error, let id, !alreadyFinished else { return }
+        guard let id, !alreadyFinished else { return }
+        guard let error else {
+            // The file was handed to an earlier launch that ended before it could record it, and the
+            // session has no second copy to give.
+            if !suppressedCancel {
+                handler?(.failed(id: id, attempt: attempt, reason: Self.interruptedReason, resumeData: nil))
+            }
+            return
+        }
         let nsError = error as NSError
         if suppressedCancel, nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
             return
@@ -460,9 +484,10 @@ public final class DownloadManager {
         authHeaderProvider: (@Sendable (String) -> String?)? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
-        self.downloadStore = downloadStore
+        let directory = downloadsDirectory ?? Self.defaultDownloadsDirectory()
+        self.downloadStore = downloadStore.resolvingFiles(in: AppFileDirectories(downloads: directory))
         self.transport = transport ?? BackgroundURLSessionTransport()
-        self.downloadsDirectory = downloadsDirectory ?? Self.defaultDownloadsDirectory()
+        self.downloadsDirectory = directory
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.progressPersistInterval = max(0, progressPersistInterval)
         self.progressPublishInterval = max(0, progressPublishInterval)
@@ -470,7 +495,7 @@ public final class DownloadManager {
         self.now = now
 
         var persistedDownloadingIDs: [String] = []
-        if let persisted = try? downloadStore.fetchAll() {
+        if let persisted = try? self.downloadStore.fetchAll() {
             // `fetchAll()` is ordered newest-first; sort oldest-first for FIFO queue restoration.
             let fifoRecords = persisted.sorted { lhs, rhs in
                 if lhs.updatedAt != rhs.updatedAt {
@@ -541,37 +566,8 @@ public final class DownloadManager {
     }
 
     /// Sanitizes an arbitrary identifier for safe use as a single path component.
-    ///
-    /// Safe ASCII strings stay verbatim; whenever sanitization alters `raw` (non-ASCII or special
-    /// punctuation), a deterministic 8-hex-character SHA-256 suffix prevents collisions.
     public nonisolated static func sanitizePathComponent(_ raw: String) -> String {
-        var sanitized = String(raw.unicodeScalars.map { scalar -> Character in
-            let v = scalar.value
-            let isAllowed =
-                (v >= 0x30 && v <= 0x39) || // 0-9
-                (v >= 0x41 && v <= 0x5A) || // A-Z
-                (v >= 0x61 && v <= 0x7A) || // a-z
-                v == 0x2D || // -
-                v == 0x5F || // _
-                v == 0x2E    // .
-            return isAllowed ? Character(scalar) : "_"
-        })
-        while sanitized.contains("..") {
-            sanitized = sanitized.replacingOccurrences(of: "..", with: "__")
-        }
-        while sanitized.hasPrefix(".") {
-            sanitized = "_" + sanitized.dropFirst()
-        }
-        if sanitized.isEmpty {
-            sanitized = "_"
-        }
-        if sanitized == raw {
-            return sanitized
-        }
-        let digest = SHA256.hash(data: Data(raw.utf8))
-        let suffix = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
-        let prefix = sanitized.count > 180 ? String(sanitized.prefix(180)) : sanitized
-        return "\(prefix)-\(suffix)"
+        AppFileDirectories.sanitizePathComponent(raw)
     }
 
     /// Returns the deterministic local archive destination inside `downloadsDirectory`
@@ -598,14 +594,13 @@ public final class DownloadManager {
         editionKey: String,
         mediaKind: MediaKind = .comic
     ) -> URL {
-        let safeSource = sanitizePathComponent(sourceID)
-        let safeVolume = sanitizePathComponent(volumeID)
-        let safeEdition = sanitizePathComponent(editionKey)
-        let ext = fileExtension(for: mediaKind)
-        return downloadsDirectory
-            .appendingPathComponent(safeSource, isDirectory: true)
-            .appendingPathComponent(safeVolume, isDirectory: true)
-            .appendingPathComponent("\(safeEdition).\(ext)", isDirectory: false)
+        let path = AppFileDirectories.downloadPath(
+            sourceID: sourceID,
+            volumeID: volumeID,
+            editionKey: editionKey,
+            fileExtension: fileExtension(for: mediaKind)
+        )
+        return downloadsDirectory.appendingPathComponent(path, isDirectory: false)
     }
 
     private nonisolated static func fileExtension(for mediaKind: MediaKind) -> String {
@@ -1024,13 +1019,15 @@ public final class DownloadManager {
                         if !self.activeIDs.contains(id) {
                             self.activeIDs.append(id)
                         }
+                    } else if self.adoptArchiveInPlace(for: record) {
+                        continue
                     } else if self.metadata(for: id) != nil {
                         self.lastProgressPublishAtByID.removeValue(forKey: id)
                         try? self.persistState(.queued, for: record)
                         orphanedToRequeue.append(id)
                     } else {
                         self.lastProgressPublishAtByID.removeValue(forKey: id)
-                        try? self.persistState(.failed(reason: "Download interrupted before completion"), for: record)
+                        self.settle(.failed(reason: BackgroundURLSessionTransport.interruptedReason), for: record)
                     }
                 }
 
@@ -1143,7 +1140,7 @@ public final class DownloadManager {
                 _ = removeActiveTracking(for: id)
                 lastProgressPersistAtByID.removeValue(forKey: id)
                 lastProgressPublishAtByID.removeValue(forKey: id)
-                try? persistState(.failed(reason: "HTTP error \(statusCode)"), for: record)
+                settle(.failed(reason: "HTTP error \(statusCode)"), for: record)
                 startNextQueuedIfPossible()
                 return
             }
@@ -1234,7 +1231,7 @@ public final class DownloadManager {
                     _ = self.removeActiveTracking(for: id)
                     self.lastProgressPersistAtByID.removeValue(forKey: id)
                     self.lastProgressPublishAtByID.removeValue(forKey: id)
-                    try? self.persistState(
+                    self.settle(
                         .failed(reason: "Downloaded file failed ZIP archive verification"),
                         for: currentRecord
                     )
@@ -1244,7 +1241,7 @@ public final class DownloadManager {
                     _ = self.removeActiveTracking(for: id)
                     self.lastProgressPersistAtByID.removeValue(forKey: id)
                     self.lastProgressPublishAtByID.removeValue(forKey: id)
-                    try? self.persistState(
+                    self.settle(
                         .failed(reason: "Failed to save download: \(reason)"),
                         for: currentRecord
                     )
@@ -1293,12 +1290,12 @@ public final class DownloadManager {
                     self.lastProgressPublishAtByID.removeValue(forKey: id)
                     switch commitResult {
                     case let .success(byteSize):
-                        try? self.persistState(
+                        self.settle(
                             .completed(localPath: destination.path, byteSize: byteSize),
                             for: latestRecord
                         )
                     case let .failure(error):
-                        try? self.persistState(
+                        self.settle(
                             .failed(reason: "Failed to save download: \(error.localizedDescription)"),
                             for: latestRecord
                         )
@@ -1318,7 +1315,10 @@ public final class DownloadManager {
             _ = removeActiveTracking(for: id)
             lastProgressPersistAtByID.removeValue(forKey: id)
             lastProgressPublishAtByID.removeValue(forKey: id)
-            try? persistState(.failed(reason: reason), for: record)
+            // An earlier launch may have put the archive of a reconnected transfer in place.
+            if attempt != 0 || !adoptArchiveInPlace(for: record) {
+                settle(.failed(reason: reason), for: record)
+            }
             startNextQueuedIfPossible()
         }
     }
@@ -1391,6 +1391,63 @@ public final class DownloadManager {
             state: state
         )
         updateInMemoryState(state, for: record, timestamp: timestamp)
+    }
+
+    /// Records the outcome of a transfer that has ended. The state shown follows it even when the row
+    /// cannot be written, as on a full disk: nothing is running that could report it again.
+    private func settle(_ state: DownloadState, for record: DownloadRecord) {
+        try? downloadStore.updateState(
+            sourceID: record.sourceID,
+            volumeID: record.volumeID,
+            editionKey: record.editionKey,
+            state: state
+        )
+        updateInMemoryState(state, for: record)
+    }
+
+    /// Completes a download whose row still says `.downloading` when its archive is in place.
+    ///
+    /// The archive has to have been put there after the row was last written, or it is the one that the
+    /// interrupted transfer was going to replace.
+    private func adoptArchiveInPlace(for record: DownloadRecord) -> Bool {
+        for mediaKind in [MediaKind.comic, .epub] {
+            let archiveURL = destinationURL(
+                sourceID: record.sourceID,
+                volumeID: record.volumeID,
+                editionKey: record.editionKey,
+                mediaKind: mediaKind
+            )
+            guard let values = try? archiveURL.resourceValues(forKeys: [.addedToDirectoryDateKey, .fileSizeKey]),
+                  let added = values.addedToDirectoryDate,
+                  let byteSize = values.fileSize,
+                  // The file system stamps this date itself, so allow a second's difference.
+                  added >= record.updatedAt.addingTimeInterval(-1),
+                  ZIPVerifier.isValidZIPHeader(at: archiveURL)
+            else {
+                continue
+            }
+            settle(.completed(localPath: archiveURL.path, byteSize: Int64(byteSize)), for: record)
+            makeCoverIfMissing(for: record.id, archiveURL: archiveURL)
+            return true
+        }
+        return false
+    }
+
+    /// Draws the cover of an adopted archive. It counts as a pending commit, because no later launch draws it
+    /// once the row is completed.
+    private func makeCoverIfMissing(for id: String, archiveURL: URL) {
+        let coverURL = Self.thumbnailURL(forArchiveURL: archiveURL)
+        guard !FileManager.default.fileExists(atPath: coverURL.path) else { return }
+        let token = UUID()
+        pendingCommitTasksByToken[token] = Task(priority: .utility) { [weak self] in
+            await Self.generateCoverThumbnailIfPossible(forArchiveAt: archiveURL)
+            guard let self else { return }
+            self.pendingCommitTasksByToken.removeValue(forKey: token)
+            // A download deleted meanwhile leaves no cover behind. A commit under way makes its own.
+            if self.downloads[id]?.state.isCompleted != true, self.activeCommitTokenByID[id] == nil {
+                try? FileManager.default.removeItem(at: coverURL)
+            }
+        }
     }
 
     private func metadata(for id: String) -> DownloadMetadata? {

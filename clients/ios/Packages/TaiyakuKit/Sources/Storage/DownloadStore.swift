@@ -39,7 +39,13 @@ enum DownloadStateCodec {
         let errorReason: String?
     }
 
-    static func encode(_ state: DownloadState) -> Columns {
+    static func encode(
+        _ state: DownloadState,
+        sourceID: String,
+        volumeID: String,
+        editionKey: String,
+        files: AppFileDirectories
+    ) -> Columns {
         switch state {
         case .remote:
             return Columns(
@@ -82,7 +88,12 @@ enum DownloadStateCodec {
                 stateKind: "completed",
                 bytesReceived: byteSize,
                 totalBytes: byteSize,
-                localPath: localPath,
+                localPath: files.storedDownloadPath(
+                    localPath,
+                    sourceID: sourceID,
+                    volumeID: volumeID,
+                    editionKey: editionKey
+                ),
                 byteSize: byteSize,
                 errorReason: nil
             )
@@ -98,7 +109,7 @@ enum DownloadStateCodec {
         }
     }
 
-    static func decode(from row: Row) -> DownloadState {
+    static func decode(from row: Row, files: AppFileDirectories) -> DownloadState {
         let kind: String = row["stateKind"]
         switch kind {
         case "remote":
@@ -114,7 +125,13 @@ enum DownloadStateCodec {
         case "completed":
             let localPath: String = row["localPath"] ?? ""
             let byteSize: Int64 = row["byteSize"]
-            return .completed(localPath: localPath, byteSize: byteSize)
+            return files.completedDownload(
+                storedPath: localPath,
+                byteSize: byteSize,
+                sourceID: row["sourceID"],
+                volumeID: row["volumeID"],
+                editionKey: row["editionKey"]
+            )
         case "failed":
             let reason: String = row["errorReason"] ?? "Download failed"
             return .failed(reason: reason)
@@ -127,9 +144,31 @@ enum DownloadStateCodec {
 /// Manages the persistent download queue and offline storage accounting.
 public struct DownloadStore: Sendable {
     private let database: DatabaseManager
+    private let files: AppFileDirectories
 
-    public init(database: DatabaseManager) {
+    /// Without `files`, paths are read and written exactly as given.
+    public init(database: DatabaseManager, files: AppFileDirectories = AppFileDirectories()) {
         self.database = database
+        self.files = files
+    }
+
+    /// The same store, reading and writing the paths of downloads that live in `files`.
+    public func resolvingFiles(in files: AppFileDirectories) -> DownloadStore {
+        DownloadStore(database: database, files: files)
+    }
+
+    /// Rewrites the app's own download paths that are still stored as absolute ones.
+    ///
+    /// Reading resolves both forms, so nothing is lost when this fails or never runs.
+    public func storeRelativePaths() throws {
+        try database.rewrite("localPath", of: "downloads", startingWith: "/") { path, row in
+            files.storedDownloadPath(
+                path,
+                sourceID: row["sourceID"],
+                volumeID: row["volumeID"],
+                editionKey: row["editionKey"]
+            )
+        }
     }
 
     /// Enqueues an edition download (or resets an existing entry to `.queued`).
@@ -139,7 +178,13 @@ public struct DownloadStore: Sendable {
         editionKey: String,
         remoteURL: URL? = nil
     ) throws {
-        let cols = DownloadStateCodec.encode(.queued)
+        let cols = DownloadStateCodec.encode(
+            .queued,
+            sourceID: sourceID,
+            volumeID: volumeID,
+            editionKey: editionKey,
+            files: files
+        )
         let now = Date().timeIntervalSince1970
         try database.dbQueue.write { db in
             try db.execute(
@@ -182,7 +227,13 @@ public struct DownloadStore: Sendable {
         editionKey: String,
         state: DownloadState
     ) throws {
-        let cols = DownloadStateCodec.encode(state)
+        let cols = DownloadStateCodec.encode(
+            state,
+            sourceID: sourceID,
+            volumeID: volumeID,
+            editionKey: editionKey,
+            files: files
+        )
         let now = Date().timeIntervalSince1970
         try database.dbQueue.write { db in
             try db.execute(
@@ -250,7 +301,7 @@ public struct DownloadStore: Sendable {
                 """,
                 arguments: [sourceID, volumeID, editionKey]
             )
-            return row.map(Self.decodeRecord(from:))
+            return row.map(decodeRecord(from:))
         }
     }
 
@@ -266,7 +317,7 @@ public struct DownloadStore: Sendable {
                 ORDER BY updatedAt DESC, sourceID ASC, volumeID ASC, editionKey ASC
                 """
             )
-            return rows.map(Self.decodeRecord(from:))
+            return rows.map(decodeRecord(from:))
         }
     }
 
@@ -293,14 +344,14 @@ public struct DownloadStore: Sendable {
         }
     }
 
-    private static func decodeRecord(from row: Row) -> DownloadRecord {
+    private func decodeRecord(from row: Row) -> DownloadRecord {
         let remoteURLString: String? = row["remoteURL"]
         return DownloadRecord(
             sourceID: row["sourceID"],
             volumeID: row["volumeID"],
             editionKey: row["editionKey"],
             remoteURL: remoteURLString.flatMap(URL.init(string:)),
-            state: DownloadStateCodec.decode(from: row),
+            state: DownloadStateCodec.decode(from: row, files: files),
             updatedAt: Date(timeIntervalSince1970: row["updatedAt"])
         )
     }
