@@ -81,6 +81,12 @@ export interface Resolver {
    */
   memberPage(edition: string, index: number): At | undefined
   /**
+   * The sidecar path of the member archive holding a slot, or `undefined`
+   * where the slot has no page. Optional so test doubles that do not inspect
+   * member paths stay valid; `wasmResolver` always implements it.
+   */
+  memberPath?(edition: string, index: number): string | undefined
+  /**
    * The edition's credit pages, as **page** indices — the sidecar's own
    * `credits` field, which is the page-sequence kind like `spreads`.
    * `modules/credits.ts` converts to slots where it draws.
@@ -194,6 +200,7 @@ export async function wasmResolver(json: string): Promise<Resolver> {
       a.free()
       return at
     },
+    memberPath: (edition, index) => sc.memberPath(edition, index),
     credits: (edition) => Array.from(sc.credits(edition)),
     dispose: () => sc.free(),
   }

@@ -2442,6 +2442,37 @@ fn the_versions_the_reader_builds_from_api_me_are_the_ones_the_routes_check() {
     );
 }
 
+/// `render_tags` matches `render_tag` case-insensitively and completes the
+/// reader's page and tile versions identically to `cover_version`/`tile_version`.
+#[test]
+fn render_tags_match_render_tag_and_complete_reader_versions() {
+    let tags = render_tags();
+    let expected_keys: Vec<&str> = if taiyaku_read::reader_signature("pdf").is_some() {
+        vec![".epub", ".pdf"]
+    } else {
+        vec![".epub"]
+    };
+    assert_eq!(tags.keys().copied().collect::<Vec<_>>(), expected_keys);
+    for (ext, tag) in &tags {
+        assert_eq!(
+            render_tag(&format!("v/a{ext}")).as_deref(),
+            Some(tag.as_str())
+        );
+        assert_eq!(
+            render_tag(&format!("v/a{}", ext.to_uppercase())).as_deref(),
+            Some(tag.as_str())
+        );
+        assert_eq!(
+            format!("abc-7-{}-{tag}", page_version_suffix()),
+            cover_version("abc", 7, Some(tag))
+        );
+        assert_eq!(
+            format!("abc-7-{}-{tag}", tile_version_suffix()),
+            tile_version("abc", 7, Some(tag))
+        );
+    }
+}
+
 /// Row 11's first half (PDF spec §5): a member whose path ends `.pdf`, in any
 /// case, is tagged with its renderer's signature, `x` and eight lowercase hex
 /// digits, a new one for a new signature; a CBZ, a PDF not named `.pdf` (the

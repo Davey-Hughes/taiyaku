@@ -166,6 +166,16 @@ impl WasmSidecar {
         })
     }
 
+    /// The sidecar path of the member archive holding a flat slot index, or
+    /// `undefined`.
+    ///
+    /// Exposed separately from `memberPage` so render-tag lookup does not widen
+    /// `WasmAt` or `MemberPage` on the wire.
+    #[wasm_bindgen(js_name = memberPath)]
+    pub fn member_path(&self, edition: &str, index: u32) -> Option<String> {
+        self.inner.member_path(edition, index)
+    }
+
     /// The flat slot index of a page and half, or `undefined`.
     ///
     /// # Errors

@@ -4374,6 +4374,7 @@ async fn whoami_includes_asset_versions() {
             "page": crate::cover::page_version_suffix(),
             "tile": crate::cover::tile_version_suffix(),
             "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
+            "render_tags": crate::cover::render_tags(),
         })
     );
 }

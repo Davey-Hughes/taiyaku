@@ -1081,8 +1081,8 @@ async fn serve_page(
     // before its member changed is answered `PAGE_CACHE_CONTROL`, and its
     // address is never kept over the new bytes. The `304` carries the same
     // policy as the `200`: RFC 9111 §4.3.4 has the client store a `304`'s
-    // headers as its answer's. A PDF page's `v` as the reader builds it has
-    // no render tag, so it is revalidated until the reader adds one (O886).
+    // headers as its answer's. Untagged `v` on a rendered format is revalidated
+    // so stale renderer bytes are never kept.
     let freshness = image_cache_control(
         version.is_some_and(|v| v == crate::cover::cover_version(&sha256, offset, render_tag)),
     );

@@ -89,4 +89,8 @@ check(
 check('chapterAt volume 999', chaptered.chapterAt('volume', 999), undefined)
 check('chapterAt nope 0', chaptered.chapterAt('nope', 0), undefined)
 
+check('memberPath chapters 3', chaptered.memberPath('chapters', 3), 'c002.cbz')
+check('memberPath chapters 999', chaptered.memberPath('chapters', 999), undefined)
+check('memberPath nope 0', chaptered.memberPath('nope', 0), undefined)
+
 console.log('\nthe module runs.')

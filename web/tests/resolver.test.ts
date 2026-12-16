@@ -58,6 +58,7 @@ interface FakeSidecar {
   resolveSlot: ReturnType<typeof vi.fn>
   chapterAt: ReturnType<typeof vi.fn>
   memberPage: ReturnType<typeof vi.fn>
+  memberPath: ReturnType<typeof vi.fn>
   credits: ReturnType<typeof vi.fn>
   free: ReturnType<typeof vi.fn>
 }
@@ -76,6 +77,7 @@ function fakeSidecar(overrides: Partial<FakeSidecar> = {}): FakeSidecar {
     resolveSlot: vi.fn(() => undefined),
     chapterAt: vi.fn(() => undefined),
     memberPage: vi.fn(() => undefined),
+    memberPath: vi.fn(() => undefined),
     credits: vi.fn(() => new Uint32Array()),
     free: vi.fn(),
     ...overrides,
@@ -383,6 +385,30 @@ describe('wasmResolver', () => {
       expect(JSON.stringify(resolver.memberPage('en-mono', 2))).toBe(
         '{"sha256":"d1","nth":0,"page":2}',
       )
+    })
+  })
+
+  describe('memberPath', () => {
+    it('forwards edition and index to WasmSidecar.memberPath', async () => {
+      const memberPath = vi.fn((edition: string, index: number) =>
+        edition === 'en-mono' && index === 9 ? 'v01/c01.pdf' : undefined,
+      )
+      hoisted.fromJson.mockReturnValue(fakeSidecar({ memberPath }))
+      const resolver = await wasmResolver('{}')
+      expect(resolver.memberPath).toBeDefined()
+      if (!resolver.memberPath) return
+      expect(resolver.memberPath('en-mono', 9)).toBe('v01/c01.pdf')
+      expect(memberPath).toHaveBeenCalledExactlyOnceWith('en-mono', 9)
+    })
+
+    it('is undefined where the sidecar has no path for the slot', async () => {
+      const memberPath = vi.fn(() => undefined)
+      hoisted.fromJson.mockReturnValue(fakeSidecar({ memberPath }))
+      const resolver = await wasmResolver('{}')
+      expect(resolver.memberPath).toBeDefined()
+      if (!resolver.memberPath) return
+      expect(resolver.memberPath('en-mono', 999)).toBeUndefined()
+      expect(memberPath).toHaveBeenCalledExactlyOnceWith('en-mono', 999)
     })
   })
 

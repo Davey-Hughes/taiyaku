@@ -17,7 +17,8 @@ export function fakeResolver(
   pairs: Record<string, number>,
   chapters: Record<string, Chapter> = {},
   credits: Record<string, number[]> = {},
-): Resolver {
+  memberPaths: Record<string, string> = {},
+): Resolver & { memberPath: NonNullable<Resolver['memberPath']> } {
   const key = (from: string, to: string, index: number) =>
     `${from}|${to}|${index}`
   const chapterKey = (edition: string, index: number) => `${edition}|${index}`
@@ -53,6 +54,8 @@ export function fakeResolver(
       if (slot.half) at.half = slot.half === 'L' ? 'left' : 'right'
       return at
     },
+    memberPath: (edition, index) =>
+      slots[edition]?.[index] ? memberPaths[edition] : undefined,
     credits: (edition) => credits[edition] ?? [],
   }
 }

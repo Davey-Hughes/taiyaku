@@ -214,6 +214,43 @@ fn member_page_names_the_copy_and_the_half_as_the_core_does() {
     assert_eq!(b.member_page("nope", 0), None, "an unknown edition");
 }
 
+/// Render tags depend on the file extension of the member holding the slot;
+/// zero-page members must be stepped over via `Edition::locate` so they never
+/// absorb a later member's slot.
+#[test]
+fn member_path_names_the_member_holding_each_slot() {
+    let json = r#"{
+      "taiyaku": 1,
+      "work": { "title": "T", "reading": "rtl" },
+      "editions": {
+        "e": {
+          "label": "E",
+          "members": [
+            { "path": "ch01.cbz", "sha256": "aa", "pages": 2 },
+            { "path": "empty.cbz", "sha256": "bb", "pages": 0 },
+            { "path": "ch02.PDF", "sha256": "cc", "pages": 2 }
+          ],
+          "spreads": [2]
+        }
+      },
+      "hub": "e",
+      "alignments": []
+    }"#;
+    let b = Binding::from_json(json).expect("parses");
+
+    for (slot, expected) in [
+        (0, Some("ch01.cbz")),
+        (1, Some("ch01.cbz")),
+        (2, Some("ch02.PDF")),
+        (3, Some("ch02.PDF")),
+        (4, Some("ch02.PDF")),
+        (5, None),
+    ] {
+        assert_eq!(b.member_path("e", slot).as_deref(), expected, "slot {slot}");
+    }
+    assert_eq!(b.member_path("nope", 0), None, "an unknown edition");
+}
+
 /// The document's reading direction is the one input `member_page` and
 /// `slot_at` add to the core's call: read left to right, a spread's left half
 /// comes first, so an anchor taken in `rtl` order names the other half.

@@ -422,6 +422,7 @@ type ComicEndView = {
     layout: Layout,
     reading: Direction,
     pageVersion: string | undefined,
+    renderTags: Record<string, string> | undefined,
     group: string,
     spread: boolean | undefined,
   ]
@@ -1372,6 +1373,7 @@ function App({
   // The server's half of every page's and tile's `?v=` (`assetVersion.ts`).
   const pageSuffix = gate?.who.asset_versions?.page
   const tileSuffix = gate?.who.asset_versions?.tile
+  const renderTags = gate?.who.asset_versions?.render_tags
 
   // The four reads, what waits on which, and the notes read's own fallback
   // are `startup.ts`'s `openWork`, where they can be tested. What is left
@@ -2017,6 +2019,7 @@ function App({
           queuedFor.edition,
           target.slot,
           pageSuffix,
+          renderTags,
         ),
       )
       void prefetchQueue.run(() => {
@@ -2032,6 +2035,7 @@ function App({
     mode,
     pageLongEdge,
     pageSuffix,
+    renderTags,
     session?.state.authority,
     session?.state.slot,
     session?.state.viewing,
@@ -2796,7 +2800,7 @@ function App({
       shown.edition,
       slots[slot].page,
       pageLongEdge,
-      assetVersion(resolver, shown.edition, slot, pageSuffix),
+      assetVersion(resolver, shown.edition, slot, pageSuffix, renderTags),
     )
   const finalGroup = grouped.at(-1)
   let comicEndView: ComicEndView | undefined
@@ -2826,6 +2830,7 @@ function App({
         layout,
         effectiveReading,
         pageSuffix,
+        renderTags,
         finalGroup.slots.join(','),
         finalGroup.spread,
       ],
@@ -3425,7 +3430,7 @@ function App({
           edition,
           at.page,
           pageLongEdge,
-          assetVersion(resolver, edition, slot, pageSuffix),
+          assetVersion(resolver, edition, slot, pageSuffix, renderTags),
         )}
         alt={`${label}, page ${at.page + 1}`}
         hug={hugForCell(readCell === 'first' ? 'second' : 'first')}
@@ -3489,7 +3494,13 @@ function App({
           lender.edition,
           page,
           borrowedLongEdge,
-          assetVersion(resolver, lender.edition, lender.slot, pageSuffix),
+          assetVersion(
+            resolver,
+            lender.edition,
+            lender.slot,
+            pageSuffix,
+            renderTags,
+          ),
         )}
         fit={fitPrefs}
         offers={gapView(edition, from)}
@@ -3813,7 +3824,7 @@ function App({
         edition={stripEdition}
         slots={correcting ? correcting.slots : slots}
         tileVersion={(slot) =>
-          assetVersion(resolver, stripEdition, slot, tileSuffix)
+          assetVersion(resolver, stripEdition, slot, tileSuffix, renderTags)
         }
         groups={correcting ? correcting.tiles : grouped}
         // No group of `pending.to`'s own is "current" while correcting — the
