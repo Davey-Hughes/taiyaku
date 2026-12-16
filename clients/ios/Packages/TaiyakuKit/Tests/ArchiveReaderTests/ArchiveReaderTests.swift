@@ -26,7 +26,7 @@ struct ArchiveReaderTests {
             ]
         )
 
-        let reader = try CBZArchiveReader(fileURL: cbzURL)
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server)
         #expect(reader.pageCount == 3)
         #expect(reader.pagePaths == ["ch1/page1.png", "ch1/page2.jpg", "ch1/page10.jpg"])
 
@@ -50,11 +50,11 @@ struct ArchiveReaderTests {
                 ("001.jpg", Data("first".utf8)),
                 ("002.webp", Data("second".utf8)),
                 ("003.jpeg", expectedPage2),
-                ("004.heic", Data("fourth".utf8)),
+                ("004.avif", Data("fourth".utf8)),
             ]
         )
 
-        let reader = try CBZArchiveReader(fileURL: cbzURL)
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server)
         #expect(reader.pageCount == 4)
 
         let extracted = try await reader.pageData(at: 2)
@@ -81,7 +81,7 @@ struct ArchiveReaderTests {
         #expect(ZIPVerifier.isValidZIPHeader(at: fakePKURL) == false)
 
         #expect(throws: Error.self) {
-            _ = try CBZArchiveReader(fileURL: htmlURL)
+            _ = try CBZArchiveReader(fileURL: htmlURL, listing: .server)
         }
 
         let missingURL = tempDir.appendingPathComponent("missing.cbz")
@@ -106,7 +106,7 @@ struct ArchiveReaderTests {
             ]
         )
 
-        let reader = try CBZArchiveReader(fileURL: cbzURL)
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server)
         let dims0 = try await reader.pageDimensions(at: 0)
         #expect(dims0?.width == 24)
         #expect(dims0?.height == 36)
@@ -119,14 +119,14 @@ struct ArchiveReaderTests {
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let extensions = ["jpg", "jpeg", "png", "webp", "jxl", "gif", "heic"]
+        let extensions = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tif", "tiff", "jxl"]
         let entries = extensions.enumerated().map { idx, ext in
             ("page_\(idx + 1).\(ext.uppercased())", Data("payload-\(idx)".utf8))
         }
         let cbzURL = tempDir.appendingPathComponent("formats.cbz")
         try makeZIP(at: cbzURL, entries: entries)
 
-        let reader = try CBZArchiveReader(fileURL: cbzURL)
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server)
         #expect(reader.pageCount == extensions.count)
 
         try await withThrowingTaskGroup(of: (Int, Data).self) { group in
@@ -140,6 +140,89 @@ struct ArchiveReaderTests {
                 #expect(data == Data("payload-\(idx)".utf8))
             }
         }
+    }
+
+    private struct ArchivePagesContract: Decodable {
+        struct PagePath: Decodable {
+            let path: String
+            let isPage: Bool
+        }
+        struct NameList: Decodable {
+            let name: String
+            let names: [String]
+        }
+        let imageExtensions: [String]
+        let pagePaths: [PagePath]
+        let naturalOrder: [NameList]
+        let archiveOrder: [NameList]
+    }
+
+    @Test func testPageListMatchesServerContract() async throws {
+        let contract = try loadArchiveContract("archive-pages", as: ArchivePagesContract.self)
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Every contract path through a real archive, so the reader's filter and sort are the ones tested.
+        let pageCases = contract.pagePaths
+        let cbzURL = tempDir.appendingPathComponent("pages.cbz")
+        try makeZIP(at: cbzURL, entries: pageCases.map { ($0.path, Data($0.path.utf8)) })
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server)
+        let expectedPages = Set(pageCases.filter(\.isPage).map(\.path))
+        #expect(Set(reader.pagePaths) == expectedPages)
+
+        let sorted = contract.naturalOrder.map { (name: $0.name, stored: Array($0.names.reversed()), listed: $0.names) }
+        let tied = contract.archiveOrder.flatMap { order in
+            [order.names, order.names.reversed()].map { (name: order.name, stored: $0, listed: $0) }
+        }
+        for (index, order) in (sorted + tied).enumerated() {
+            let url = tempDir.appendingPathComponent("order-\(index).cbz")
+            try makeZIP(at: url, entries: order.stored.map { ($0, Data($0.utf8)) })
+            let ordered = try CBZArchiveReader(fileURL: url, listing: .server)
+            let pages = order.listed.filter { ArchivePageRules.isPagePath($0, listing: .server) }
+            #expect(ordered.pagePaths == pages, "\(order.name)")
+        }
+    }
+
+    @Test func testPagePathRulesMatchContract() throws {
+        let contract = try loadArchiveContract("archive-pages", as: ArchivePagesContract.self)
+        #expect(ArchivePageRules.serverImageExtensions == Set(contract.imageExtensions))
+        for item in contract.pagePaths {
+            #expect(ArchivePageRules.isPagePath(item.path, listing: .server) == item.isPage, "\(item.path)")
+        }
+        for order in contract.naturalOrder {
+            let sorted = ArchivePageRules.sortedNaturally(order.names.reversed(), path: { $0 })
+            #expect(sorted == order.names, "\(order.name)")
+        }
+        for order in contract.archiveOrder {
+            for names in [order.names, order.names.reversed()] {
+                #expect(ArchivePageRules.sortedNaturally(names, path: { $0 }) == names, "\(order.name)")
+            }
+        }
+    }
+
+    @Test func testSortingReadsEachNameOnce() {
+        let names = (0..<200).map { "Series v\($0 % 7)/page \($0 * 37 % 200).jpg" }
+        var reads = 0
+        _ = ArchivePageRules.sortedNaturally(names, path: { name in
+            reads += 1
+            return name
+        })
+        #expect(reads == names.count)
+    }
+
+    @Test func testHEICPagesAreLeftOutOnlyOfAServersList() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mixed = tempDir.appendingPathComponent("mixed.cbz")
+        try makeZIP(at: mixed, entries: ["001.jpg", "002.heic", "003.jpg"].map { ($0, Data($0.utf8)) })
+        #expect(try CBZArchiveReader(fileURL: mixed, listing: .server).pagePaths == ["001.jpg", "003.jpg"])
+        #expect(try CBZArchiveReader(fileURL: mixed, listing: .device).pagePaths == ["001.jpg", "002.heic", "003.jpg"])
+
+        let heicOnly = tempDir.appendingPathComponent("heic.cbz")
+        try makeZIP(at: heicOnly, entries: ["001.heic", "002.HEIC", "._003.heic"].map { ($0, Data($0.utf8)) })
+        #expect(try CBZArchiveReader(fileURL: heicOnly, listing: .server).pagePaths == [])
+        #expect(try CBZArchiveReader(fileURL: heicOnly, listing: .device).pagePaths == ["001.heic", "002.HEIC"])
     }
 
     private func makeTempDirectory() throws -> URL {

@@ -192,7 +192,7 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 6692 tests, plus 7,566 in `web/`'s TypeScript — 2,605 in the `node`
+Six crates, 6694 tests, plus 7,566 in `web/`'s TypeScript — 2,605 in the `node`
 project and 4,961 in the `jsdom` one — and 3,815 cases run across 85 files
 (97 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 56 skipped cases excluded), no dependencies beyond
@@ -279,7 +279,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Twenty-six of the 6692 are standing checks in
+`rayon` exactly as `align` already did. Twenty-six of the 6694 are standing checks in
 the corpus run (`corpus::`) — seventeen in `crates/taiyaku-cli` (ten in `src/corpus.rs`,
 three in `src/corpus/tests.rs` and four in `src/score_corpus.rs`; the three in
 `corpus/tests.rs` and two of `score_corpus.rs`'s, which run on fixtures, need
