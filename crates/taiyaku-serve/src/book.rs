@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use axum::{
@@ -268,6 +268,9 @@ pub(crate) async fn get_book_image(
             return Ok(image_unavailable(format!("there is no {description}")));
         };
         let freshness = crate::routes::image_cache_control(names_bytes);
+        // The tag carries the read version, as `?v=` does: `index` is a place in
+        // `ReadBook::images`, which a read bump may renumber. The alignment
+        // version is not in it, since no alignment numbers an image.
         let tag = version.map(|version| format!("\"{version}-p{index}\""));
         let image = if let Some((_, stamp)) = read.archive {
             if FileStamp::of_path(&path)? != stamp {
@@ -424,7 +427,7 @@ enum SentBook {
 /// [`get_book`]'s answer, `sidecar` the caller's view of `work`: `304` where
 /// `headers` hold the tag ([`book_tag`]), else the document `sent` (always
 /// [`response_cache`] but in a test) keeps under it, else the document built.
-/// A document kept goes in [`coding_of`]'s coding, any other as built.
+/// A verified document of every edition can go in [`coding_of`]'s coding.
 ///
 /// Take the tag before reading any book, so a cache hit needs no archive
 /// read. A document whose file identities or catalog revisions moved during
@@ -489,69 +492,160 @@ fn sent_projection(
         // The catalog can wait for a reader. Check the files after that wait,
         // just before using the response tied to their stamps.
         (inputs.revisions.is_empty() || read_revisions().as_ref() == Ok(inputs.revisions))
-            && editions
-                .iter()
-                .all(|(_, _, path, stamp)| *stamp == FileStamp::of_path(path).ok())
+            && editions.iter().all(|(key, _, path, stamp)| {
+                if stamp.is_none() && gone.contains(key) {
+                    matches!(path.try_exists(), Ok(false))
+                } else {
+                    *stamp == FileStamp::of_path(path).ok()
+                }
+            })
     };
     let cached = if crate::routes::if_none_match_hits(headers, &tag) {
-        Some(SentBook::Unchanged(tag.clone()))
+        let files = sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .files(&tag);
+        Some((SentBook::Unchanged(tag.clone()), files))
     } else {
         let kept = sent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&tag)
-            .cloned();
+            .get(&tag);
         kept.map(|kept| {
             let coding = coding_of(&kept.body, headers);
-            SentBook::Document {
-                body: kept.in_coding(coding),
-                coding,
-                tag: Some(tag.clone()),
-            }
+            let body = kept.in_coding(sent, &tag, coding);
+            (
+                SentBook::Document {
+                    body,
+                    coding,
+                    tag: Some(tag.clone()),
+                },
+                Arc::clone(&kept.files),
+            )
         })
     };
+    let books_dir = state.book_cache_dir();
     let was_cached = cached.is_some();
-    // A cache hit can spend time producing its coding; even a 304 must
-    // confirm both the files and the catalog before renewing evidence.
-    if let Some(cached) = cached
+    if let Some((cached, files)) = cached
         && current()
     {
-        return Ok(cached);
-    }
-    let (mut document, left_out, verified) = document(&state.book_cache_dir(), inputs, &editions)?;
-    // Parsing and alignment can outlast a scan. Confirm after a cold build;
-    // a rejected cache candidate already ruled out tagging this response.
-    let stable = !was_cached && current();
-    if !stable && let Some(editions) = document["editions"].as_object_mut() {
-        for edition in editions
-            .values_mut()
-            .filter_map(serde_json::Value::as_object_mut)
-        {
-            edition.remove("progress_revision");
+        // A validator can outlive its verified keys. It can still answer
+        // unchanged without reading archives or crediting catalog guesses.
+        let mut checked_disk = false;
+        for key in files.iter() {
+            checked_disk |= record_kept_use(&books_dir.join(key));
+        }
+        // A recency refresh can block after validation, as compression can
+        // before it. Confirm again only when the refresh went to disk.
+        if !checked_disk || current() {
+            return Ok(cached);
         }
     }
-    let body = bytes::Bytes::from(serde_json::to_vec(&document).map_err(|why| why.to_string())?);
-    if left_out != gone || !stable || !verified {
-        return Ok(SentBook::Document {
+    let Projection {
+        json: mut document,
+        left_out,
+        files,
+    } = document(&books_dir, inputs, &editions)?;
+    let complete = left_out.is_empty();
+    let files = files.filter(|_| !was_cached && left_out == gone);
+    let body = serde_json::to_vec(&document).map_err(|why| why.to_string())?;
+    #[cfg(test)]
+    run_test_hook(&AFTER_COLD_SERIALIZATION);
+    let coding = if complete && files.is_some() {
+        coding_of(&body, headers)
+    } else {
+        Coding::Identity
+    };
+    let coded = (coding != Coding::Identity).then(|| {
+        let coded = compressed(&body, coding);
+        #[cfg(test)]
+        run_test_hook(&BEFORE_CODING_ADMISSION);
+        coded
+    });
+    let mut unconfirmed = |body: bytes::Bytes| {
+        let body = if let Some(editions) = document["editions"].as_object_mut() {
+            for edition in editions
+                .values_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                edition.remove("progress_revision");
+            }
+            bytes::Bytes::from(serde_json::to_vec(&document).map_err(|why| why.to_string())?)
+        } else {
+            body
+        };
+        Ok(SentBook::Document {
             body,
             coding: Coding::Identity,
             tag: None,
-        });
+        })
+    };
+    // A cold build can outlast a scan or replacement, including while it
+    // serializes or compresses. Publish only after the last check.
+    if was_cached || !current() {
+        return unconfirmed(bytes::Bytes::from(body));
     }
-    if !left_out.is_empty() {
+    let Some(files) = files else {
         return Ok(SentBook::Document {
-            body,
+            body: bytes::Bytes::from(body),
+            coding: Coding::Identity,
+            tag: None,
+        });
+    };
+    let files: Arc<[_]> = files.into();
+    if !complete {
+        sent.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remember_files(&tag, &files);
+        return Ok(SentBook::Document {
+            body: bytes::Bytes::from(body),
             coding: Coding::Identity,
             tag: Some(tag),
         });
     }
-    let coding = coding_of(&body, headers);
-    let kept = Arc::new(Kept::new(body));
-    sent.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(tag.clone(), Arc::clone(&kept));
+    let fresh = Arc::new(Kept {
+        files,
+        ..Kept::new(body)
+    });
+    let mut cache = sent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Another cold request can publish while this one encodes. Keep its
+    // recency: promoting it here would let this coding evict newer entries.
+    let (kept, cache) = if let Some(kept) = cache.kept.peek(&tag).cloned() {
+        drop(cache);
+        #[cfg(test)]
+        run_test_hook(&BEFORE_COLD_COMPARISON);
+        let same_body = kept.body == fresh.body;
+        if !current() {
+            return unconfirmed(fresh.body.clone());
+        }
+        if !same_body {
+            return Ok(SentBook::Document {
+                body: coded.unwrap_or_else(|| fresh.body.clone()),
+                coding,
+                tag: None,
+            });
+        }
+        (kept, None)
+    } else {
+        cache.remember_files(&tag, &fresh.files);
+        cache.keep(&tag, &fresh);
+        (fresh, Some(cache))
+    };
+    let body = if let Some(coded) = coded {
+        // Admission checks that the compared allocation is still held.
+        cache
+            .unwrap_or_else(|| {
+                sent.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .admit(&tag, &kept, coding, &coded)
+    } else {
+        kept.body.clone()
+    };
     Ok(SentBook::Document {
-        body: kept.in_coding(coding),
+        body,
         coding,
         tag: Some(tag),
     })
@@ -578,6 +672,11 @@ const BOOK_RESPONSE_VERSION: u32 = 8;
 
 /// The serialized cache and `304` must share the file identity and catalog
 /// eligibility of the response that supplied the revision.
+///
+/// A book's text, language and images are its file's, so its digest and
+/// `BOOK_READ_VERSION` stand for them, and its links `BOOK_ALIGN_VERSION`.
+/// The build is in it too: a change to the reading or the aligner that left
+/// the versions as they were still moves every tag once it is deployed.
 fn book_tag(
     inputs: &Inputs<'_>,
     editions: &[(&str, &taiyaku_core::Edition, bool, Option<FileStamp>)],
@@ -606,7 +705,8 @@ fn book_tag(
         .collect();
     let stamp = serde_json::json!([
         BOOK_RESPONSE_VERSION,
-        BOOK_CACHE_VERSION,
+        BOOK_READ_VERSION,
+        BOOK_ALIGN_VERSION,
         crate::about::this_build(),
         inputs.sidecar.work.title,
         inputs.sidecar.hub,
@@ -634,36 +734,216 @@ fn hex_digest(bytes: &[u8]) -> String {
 /// not measured.
 const RESPONSE_KEPT: usize = 16;
 
-/// Documents sent, by tag.
-type ResponseCache = crate::lru::LruCache<String, Arc<Kept>>;
+/// The bytes [`response_cache`] keeps, every coding of every document kept
+/// counted. `docs/notes.md`, "The book response cache's budget", has the
+/// documents it was chosen against.
+const RESPONSE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Documents sent, by tag, kept to at most `budget` bytes ([`Kept::size`])
+/// as well as to a count. A document larger than the budget is sent and not
+/// kept, and the oldest go first to make room, an older pin revision's with
+/// them.
+struct ResponseCache {
+    kept: crate::lru::LruCache<String, Arc<Kept>>,
+    // Verified names also survive when the body is oversized, incomplete,
+    // or evicted. Each list is bounded to USES_KEPT.
+    files: crate::lru::LruCache<String, Arc<[std::path::PathBuf]>>,
+    budget: usize,
+}
+
+impl ResponseCache {
+    fn new(count: usize, budget: usize) -> Self {
+        Self {
+            kept: crate::lru::LruCache::new(count),
+            files: crate::lru::LruCache::new(count),
+            budget,
+        }
+    }
+
+    fn get(&mut self, tag: &str) -> Option<Arc<Kept>> {
+        self.kept.get(&tag.to_string()).cloned()
+    }
+
+    fn files(&mut self, tag: &str) -> Arc<[std::path::PathBuf]> {
+        let tag = tag.to_string();
+        self.kept
+            .peek(&tag)
+            .map(|kept| Arc::clone(&kept.files))
+            .or_else(|| self.files.get(&tag).cloned())
+            .unwrap_or_default()
+    }
+
+    fn remember_files(&mut self, tag: &str, files: &Arc<[std::path::PathBuf]>) {
+        self.files.insert(tag.to_string(), Arc::clone(files));
+    }
+
+    /// Keeps `kept` under `tag` where it fits the budget at all.
+    fn keep(&mut self, tag: &str, kept: &Arc<Kept>) {
+        if kept.size() <= self.budget {
+            self.kept.insert(tag.to_string(), Arc::clone(kept));
+            self.trim();
+        }
+    }
+
+    /// Use the published coding if present; otherwise consider this one for
+    /// admission and trim in the same critical section.
+    fn admit(
+        &mut self,
+        tag: &str,
+        kept: &Arc<Kept>,
+        coding: Coding,
+        bytes: &bytes::Bytes,
+    ) -> bytes::Bytes {
+        let tag = tag.to_string();
+        let still_held = self
+            .kept
+            .peek(&tag)
+            .is_some_and(|held| Arc::ptr_eq(held, kept));
+        if !still_held {
+            return bytes.clone();
+        }
+        // Trimming cannot make room from newer entries without evicting
+        // this document first. Decide what fits before evicting anything.
+        let newer: usize = self.kept.newer_values(&tag).map(|kept| kept.size()).sum();
+        let available = self.budget - newer;
+        let grown = kept.body.len() + bytes.len();
+        {
+            let mut codings = kept
+                .codings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (this, other) = codings.pair(coding);
+            if let Some(ready) = &this.ready {
+                return ready.clone();
+            }
+            if grown > available {
+                return bytes.clone();
+            }
+            if let Some(other_bytes) = &other.ready
+                && grown + other_bytes.len() > available
+            {
+                // Keep the smaller coding if only one fits beside identity.
+                if bytes.len() > other_bytes.len()
+                    || (bytes.len() == other_bytes.len() && coding == Coding::Gzip)
+                {
+                    return bytes.clone();
+                }
+                other.ready = None;
+            }
+            this.ready = Some(bytes.clone());
+        }
+        self.trim();
+        bytes.clone()
+    }
+
+    /// Evicts the oldest documents until what is kept fits the budget.
+    fn trim(&mut self) {
+        while self.size() > self.budget && self.kept.evict_oldest() {}
+    }
+
+    fn size(&self) -> usize {
+        self.kept.values().map(|kept| kept.size()).sum()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+}
 
 /// A document sent, serialized, and in each coding a request has taken it
 /// in: compressed once, by the first such request, rather than by the
 /// compression layer for every `200`.
 struct Kept {
     body: bytes::Bytes,
-    gzip: OnceLock<bytes::Bytes>,
-    brotli: OnceLock<bytes::Bytes>,
+    files: Arc<[std::path::PathBuf]>,
+    codings: Mutex<Codings>,
+}
+
+#[derive(Default)]
+struct Codings {
+    gzip: Coded,
+    brotli: Coded,
+}
+
+impl Codings {
+    fn pair(&mut self, coding: Coding) -> (&mut Coded, &mut Coded) {
+        match coding {
+            Coding::Identity => unreachable!("identity needs no encoder"),
+            Coding::Gzip => (&mut self.gzip, &mut self.brotli),
+            Coding::Brotli => (&mut self.brotli, &mut self.gzip),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Coded {
+    ready: Option<bytes::Bytes>,
+    // Requests own pending results, so the cache retains only admitted bytes.
+    pending: Weak<OnceLock<bytes::Bytes>>,
 }
 
 impl Kept {
-    const fn new(body: bytes::Bytes) -> Self {
+    /// Boxed, as [`compressed`]'s copies are, so `size` is what it holds: a
+    /// `Bytes` made from a `Vec` keeps the whole capacity it grew to.
+    fn new(body: Vec<u8>) -> Self {
         Self {
-            body,
-            gzip: OnceLock::new(),
-            brotli: OnceLock::new(),
+            body: bytes::Bytes::from(body.into_boxed_slice()),
+            files: Arc::default(),
+            codings: Mutex::default(),
         }
     }
 
-    /// The document in `coding`; requests that take a coding at once wait
-    /// for the one compressing it.
-    fn in_coding(&self, coding: Coding) -> bytes::Bytes {
-        let slot = match coding {
-            Coding::Identity => return self.body.clone(),
-            Coding::Gzip => &self.gzip,
-            Coding::Brotli => &self.brotli,
+    /// The retained bytes: identity and each admitted coding.
+    fn size(&self) -> usize {
+        let codings = self
+            .codings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let size = |slot: &Coded| slot.ready.as_ref().map_or(0, bytes::Bytes::len);
+        self.body.len() + size(&codings.gzip) + size(&codings.brotli)
+    }
+
+    /// Requests for the same coding share compression, outside both locks.
+    fn in_coding(
+        self: &Arc<Self>,
+        sent: &Mutex<ResponseCache>,
+        tag: &str,
+        coding: Coding,
+    ) -> bytes::Bytes {
+        if coding == Coding::Identity {
+            return self.body.clone();
+        }
+        let pending = {
+            let mut codings = self
+                .codings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (slot, _) = codings.pair(coding);
+            if let Some(pending) = slot.pending.upgrade() {
+                pending
+            } else if let Some(body) = &slot.ready {
+                return body.clone();
+            } else {
+                let pending = Arc::new(OnceLock::new());
+                slot.pending = Arc::downgrade(&pending);
+                pending
+            }
         };
-        slot.get_or_init(|| compressed(&self.body, coding)).clone()
+        #[cfg(test)]
+        run_test_hook(&BEFORE_CODING_WAIT);
+        pending
+            .get_or_init(|| {
+                let body = compressed(&self.body, coding);
+                #[cfg(test)]
+                run_test_hook(&BEFORE_CODING_ADMISSION);
+                // Account for the coding even if validation later rejects
+                // this hit, and before waking requests waiting for it.
+                sent.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit(tag, self, coding, &body)
+            })
+            .clone()
     }
 }
 
@@ -839,12 +1119,39 @@ const fn counted_compression() {}
 /// ([`book_tag`]).
 fn response_cache() -> &'static Mutex<ResponseCache> {
     static RESPONSE_CACHE: OnceLock<Mutex<ResponseCache>> = OnceLock::new();
-    RESPONSE_CACHE.get_or_init(|| Mutex::new(ResponseCache::new(RESPONSE_KEPT)))
+    RESPONSE_CACHE.get_or_init(|| Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET)))
 }
 
-/// The document [`get_book`] sends, and the keys of the editions it left out:
-/// a book of none, `hub` null, for a work with no book edition, which a
-/// reader can then say rather than guess.
+/// Which of `keys`, the editions [`document`] builds from in order, it takes
+/// as its hub: the sidecar's hub where it is among them, else the first.
+fn hub_of<'k>(keys: impl IntoIterator<Item = &'k str>, sidecar: &Sidecar) -> usize {
+    keys.into_iter()
+        .position(|key| key == sidecar.hub)
+        .unwrap_or(0)
+}
+
+/// The pins [`document`] aligns edition `key` to the hub `hub_key` through:
+/// those set on `key`, where the hub is the one they were pinned to, else
+/// none.
+fn pinned_for(inputs: &Inputs<'_>, hub_key: &str, key: &str) -> Vec<(usize, usize)> {
+    inputs
+        .pins
+        .iter()
+        .filter(|pin| hub_key == inputs.pinned_to && pin.edition == key)
+        .map(|pin| (pin.hub_block as usize, pin.block as usize))
+        .collect()
+}
+
+struct Projection<'a> {
+    json: serde_json::Value,
+    left_out: Vec<&'a str>,
+    // Names relative to the requesting state's book cache directory.
+    files: Option<Vec<std::path::PathBuf>>,
+}
+
+/// The document [`get_book`] sends, the editions it left out, and the
+/// cache file names if every included archive was verified. A work with
+/// no book edition has a book of none, `hub` null.
 ///
 /// Each book is read through [`read`], kept in `books_dir`. `Err` where a
 /// book's file is there and does not read, or where no book reads.
@@ -852,12 +1159,10 @@ fn document<'a>(
     books_dir: &std::path::Path,
     inputs: &Inputs<'a>,
     editions: &[BookEdition<'a>],
-) -> Result<(serde_json::Value, Vec<&'a str>, bool), String> {
+) -> Result<Projection<'a>, String> {
     let Inputs {
         work,
         sidecar,
-        pinned_to,
-        pins,
         characters,
         revisions,
         ..
@@ -899,10 +1204,7 @@ fn document<'a>(
     {
         return Err(why);
     }
-    let hub = books
-        .iter()
-        .position(|(key, ..)| *key == sidecar.hub)
-        .unwrap_or(0);
+    let hub = hub_of(books.iter().map(|(key, ..)| *key), sidecar);
     let Some((hub_key, _, hub_book, _)) = books.get(hub) else {
         let none = serde_json::json!({
             "title": sidecar.work.title,
@@ -910,23 +1212,43 @@ fn document<'a>(
             "editions": {},
             "alignments": [],
         });
-        return Ok((none, left_out, verified));
+        return Ok(Projection {
+            json: none,
+            left_out,
+            files: verified.then(Vec::new),
+        });
     };
 
+    let relative = std::path::Path::new("");
+    let mut seen = HashSet::new();
+    let mut files: Vec<_> = books
+        .iter()
+        .filter_map(|(_, edition, book, _)| {
+            let (digest, _) = book.archive.as_ref()?;
+            // A read opened with an obsolete hint bypasses disk entirely.
+            (digest == &edition.members[0].sha256)
+                .then(|| read_file(relative, digest))
+                .flatten()
+        })
+        .filter(|file| seen.insert(file.clone()))
+        .take(USES_KEPT)
+        .collect();
     let mut alignments = Vec::new();
     for (key, _, book, _) in &books {
         if key == hub_key {
             continue;
         }
-        let pinned: Vec<(usize, usize)> = pins
-            .iter()
-            .filter(|pin| *hub_key == pinned_to && pin.edition == *key)
-            .map(|pin| (pin.hub_block as usize, pin.block as usize))
-            .collect();
+        let pinned = pinned_for(inputs, hub_key, key);
         let a = &hub_book.book.blocks;
         let b = &book.book.blocks;
         let found = match (&hub_book.archive, &book.archive) {
             (Some((a_sha, _)), Some((b_sha, _))) => {
+                if files.len() < USES_KEPT
+                    && let Some(file) = align_file(relative, a_sha, b_sha, &pinned)
+                    && seen.insert(file.clone())
+                {
+                    files.push(file);
+                }
                 aligned(books_dir, (a_sha, a), (b_sha, b), &pinned)
             }
             _ => align_afresh(a, b, &pinned),
@@ -1048,7 +1370,11 @@ fn document<'a>(
         "editions": editions,
         "alignments": alignments,
     });
-    Ok((document, left_out, verified))
+    Ok(Projection {
+        json: document,
+        left_out,
+        files: verified.then_some(files),
+    })
 }
 
 /// Where each spine document of a book starts, and the number of the one each
@@ -1199,16 +1525,43 @@ fn linked(
 const KEPT: usize = 32;
 
 /// The version of how a book is read into a [`ReadBook`], its `images` order
-/// included, and how two are aligned into a [`Found`], naming the files
-/// [`read`] and [`aligned`] keep on disk. A change to either output (which
-/// `tests::a_change_to_the_output_kept_on_disk_bumps_book_cache_version` fails
-/// on), or to how [`get_book_image`] sends an image, bumps it and leaves the
-/// old files to the sweep. A book image's `?v=` and tag carry it, since an
-/// index is a place in `images`: a renumbering gives an image a new address
-/// rather than other bytes at one a browser keeps for good.
-pub(crate) const BOOK_CACHE_VERSION: u32 = 6;
+/// included, naming the files [`read`] keeps and, with the alignment version,
+/// those [`aligned`] keeps ([`align_file_at`]). A change to that output
+/// (`tests::a_change_to_the_reading_kept_on_disk_bumps_book_read_version`), or
+/// to how [`get_book_image`] sends an image, bumps it. A book image's `?v=`
+/// and tag carry it, since an index is a place in `images`. It continues the
+/// numbers of the single version O781 split in two, and only ever rises: a
+/// browser keeps each `-b{n}` image for good, and an older build's files stay.
+pub(crate) const BOOK_READ_VERSION: u32 = 6;
 /// Earlier image URLs could be cached with the wrong archive's bytes.
 const FIRST_VERIFIED_IMAGE_VERSION: u32 = 4;
+
+/// The version of how two read books are aligned into a [`Found`], naming,
+/// with [`BOOK_READ_VERSION`], the files [`aligned`] keeps on disk. A change
+/// to the aligner alone (which
+/// `tests::a_change_to_the_aligner_kept_on_disk_bumps_book_align_version`
+/// fails on) bumps this one, so each pair is aligned again while no book is
+/// read again and no book image's address moves (O781). Its numbers are its
+/// own: no `-align-r{read}-v{align}` name can be an older build's `-align-v{n}`.
+pub(crate) const BOOK_ALIGN_VERSION: u32 = 1;
+
+/// The two versions of what the book route keeps under `<cache_root>/books/`,
+/// together, so each `_at` form ([`read_file_at`], [`align_file_at`],
+/// `cover::book_image_version_at`) picks the ones it names and a test can
+/// vary either.
+#[derive(Clone, Copy)]
+pub(crate) struct BookVersions {
+    /// [`BOOK_READ_VERSION`]'s place.
+    pub(crate) read: u32,
+    /// [`BOOK_ALIGN_VERSION`]'s place.
+    pub(crate) align: u32,
+}
+
+/// The versions this build keeps its books and alignments under.
+pub(crate) const BOOK_VERSIONS: BookVersions = BookVersions {
+    read: BOOK_READ_VERSION,
+    align: BOOK_ALIGN_VERSION,
+};
 
 /// An edition's book as [`taiyaku_read::read_book`] reads it, with each
 /// block's sentences and marks in UTF-16 units ([`utf16_ranges`]), as
@@ -1236,6 +1589,80 @@ struct ReadBook {
     /// number, or to `None` where two distinct names fold alike (O329).
     #[serde(skip)]
     folded: HashMap<String, Option<usize>>,
+}
+
+/// How many files kept in `books` [`record_kept_use`] remembers the last
+/// recorded use of, chosen and not measured. A file it has forgotten costs
+/// one look at the file on its next use.
+const USES_KEPT: usize = 1024;
+
+/// When each file kept in `books` last recorded a use for the cache sweep, as
+/// far as this process knows, so a hit within `cover::USE_REFRESH_AFTER` of
+/// it checks no file.
+fn recorded_uses() -> &'static Mutex<crate::lru::LruCache<std::path::PathBuf, std::time::SystemTime>>
+{
+    static USES: OnceLock<Mutex<crate::lru::LruCache<std::path::PathBuf, std::time::SystemTime>>> =
+        OnceLock::new();
+    USES.get_or_init(|| Mutex::new(crate::lru::LruCache::new(USES_KEPT)))
+}
+
+/// Notes that `file` last recorded a use at `at`, as a write or refresh
+/// leaves it.
+fn note_recorded_use(file: &std::path::Path, at: std::time::SystemTime) {
+    recorded_uses()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(file.to_path_buf(), at);
+}
+
+#[cfg(test)]
+type TestHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_COLD_SERIALIZATION: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_COLD_COMPARISON: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_CODING_ADMISSION: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_CODING_WAIT: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_USE_REFRESH: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_SLOT_PUBLICATION: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_RESTORE_READ: TestHook = const { std::cell::RefCell::new(None) };
+    static ARCHIVE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Records a hit or restore of a book or alignment for the cache sweep.
+/// Returns whether it took the disk path. A recent use skips the check
+/// even if the previous attempt failed.
+fn record_kept_use(file: &std::path::Path) -> bool {
+    let now = std::time::SystemTime::now();
+    {
+        let mut uses = recorded_uses()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A last use ahead of now, as a clock set back leaves, is young, as
+        // `cover::record_use` takes an mtime ahead of now.
+        if uses.get(&file.to_path_buf()).is_some_and(|last| {
+            !now.duration_since(*last)
+                .is_ok_and(|age| age > crate::cover::USE_REFRESH_AFTER)
+        }) {
+            return false;
+        }
+        // Taken before the file is touched, so the hits meanwhile pass.
+        uses.insert(file.to_path_buf(), now);
+    }
+    #[cfg(test)]
+    run_test_hook(&BEFORE_USE_REFRESH);
+    if let Ok(recorded) = crate::cover::record_use(file) {
+        note_recorded_use(file, recorded);
+    }
+    true
+}
+
+#[cfg(test)]
+fn run_test_hook(hook: &'static std::thread::LocalKey<TestHook>) {
+    if let Some(run) = hook.take() {
+        run();
+    }
 }
 
 impl ReadBook {
@@ -1478,8 +1905,7 @@ fn read_in(
 ) -> Result<Arc<ReadBook>, String> {
     let stamp = FileStamp::of_path(path).ok();
     let key = (sha256.to_string(), path.to_path_buf(), stamp);
-    // The lock is never held while a slot fills, so one book's read holds up
-    // no other book's.
+    // The cache lock is never held for the read or restore.
     let slot = Arc::clone(
         cache
             .lock()
@@ -1495,37 +1921,65 @@ fn read_in(
     let mut filled = false;
     let mut save = false;
     let mut retry = false;
+    let mut publishing = None;
     let read = slot
         .get_or_init(|| {
             filled = true;
-            let opened = std::fs::File::open(path);
-            let verified = opened
-                .as_ref()
-                .ok()
-                .and_then(|opened| verified_archive(opened, stamp, FileStamp::of_file));
-            // The digest on the edition is only a cache lookup hint. An
-            // EPUB replaced before a scan must neither restore nor overwrite
-            // the old digest's projection on disk.
-            let matching = verified
-                .as_ref()
-                .is_some_and(|(digest, _)| digest == sha256);
-            if matching && let Some(mut kept) = file.as_deref().and_then(restore::<ReadBook>) {
-                kept.archive = verified;
-                return Ok(Arc::new(kept.indexed()));
-            }
-            reading(sha256);
-            let opened = opened.map_err(|e| format!("{}: {e}", path.display()))?;
-            let (mut book, listed) = read_afresh(path, &opened)?;
-            let unchanged = stamp == FileStamp::of_file(&opened).ok();
-            retry =
-                stamp.is_some_and(FileStamp::identifies_file) && (!unchanged || verified.is_none());
-            if unchanged && listed {
-                book.archive = verified;
-                save = matching;
-            }
+            let book = 'fill: {
+                let opened = std::fs::File::open(path);
+                let verified = opened
+                    .as_ref()
+                    .ok()
+                    .and_then(|opened| verified_archive(opened, stamp, FileStamp::of_file));
+                // The digest on the edition is only a cache lookup hint. An
+                // EPUB replaced before a scan must neither restore nor
+                // overwrite the old digest's projection on disk.
+                let matching = verified
+                    .as_ref()
+                    .is_some_and(|(digest, _)| digest == sha256);
+                if matching && let Some(mut kept) = file.as_deref().and_then(restore::<ReadBook>) {
+                    kept.archive = verified;
+                    break 'fill kept.indexed();
+                }
+                reading(sha256);
+                let opened = opened.map_err(|e| format!("{}: {e}", path.display()))?;
+                let (mut book, listed) = read_afresh(path, &opened)?;
+                let unchanged = stamp == FileStamp::of_file(&opened).ok();
+                retry = stamp.is_some_and(FileStamp::identifies_file)
+                    && (!unchanged || verified.is_none());
+                if unchanged && listed {
+                    book.archive = verified;
+                    save = matching;
+                }
+                book
+            };
+            // A use as of the moment it filled, taken while the slot is
+            // still spared, so no other fill's eviction takes it first.
+            // Left at the age its request began, a slow read would be the
+            // oldest book once it filled, and evicted by its own fill. A
+            // failed read returns above, untouched.
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.touch_where(&key, |kept| Arc::ptr_eq(kept, &slot));
+            // Keep the touch and publication in the same critical section.
+            publishing = Some(held);
+            #[cfg(test)]
+            run_test_hook(&BEFORE_SLOT_PUBLICATION);
             Ok(Arc::new(book))
         })
         .clone();
+    drop(publishing);
+    if !filled
+        && let (Ok(book), Some(file)) = (&read, &file)
+        && book
+            .archive
+            .as_ref()
+            .is_some_and(|(digest, _)| digest == sha256)
+    {
+        // A hit, a waiter's included, is a use of the book kept on disk too.
+        record_kept_use(file);
+    }
     // Written once the slot is filled, so those waiting on it are not held
     // up by the write. A book whose images did not list is not written: on
     // disk the failure would outlast the moment it happened in.
@@ -1585,6 +2039,8 @@ fn read_spared(slot: &Slot) -> bool {
 
 /// Hash the open file without keeping its compressed contents in memory.
 fn archive_digest(mut file: &std::fs::File) -> Option<String> {
+    #[cfg(test)]
+    ARCHIVE_HASHES.with(|count| count.set(count.get() + 1));
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     use std::io::Read;
@@ -1644,25 +2100,52 @@ fn read_afresh(path: &std::path::Path, opened: &std::fs::File) -> Result<(ReadBo
 
 /// Where [`read`] keeps the book of digest `sha256` on disk in `books`.
 fn read_file(books: &std::path::Path, sha256: &str) -> Option<std::path::PathBuf> {
-    kept_file(books, format!("{sha256}-read-v{BOOK_CACHE_VERSION}.zst"))
+    read_file_at(books, sha256, BOOK_VERSIONS)
+}
+
+/// [`read_file`] under `versions`: named by the read version alone, so an
+/// alignment-only bump leaves every read book where it is.
+fn read_file_at(
+    books: &std::path::Path,
+    sha256: &str,
+    versions: BookVersions,
+) -> Option<std::path::PathBuf> {
+    kept_file(books, format!("{sha256}-read-v{}.zst", versions.read))
 }
 
 /// Where [`aligned`] keeps on disk in `books` the alignment of the books of
-/// digests `a_sha` and `b_sha`, in that order, through `pins`: named by
-/// the pins' digest, taken sorted as `taiyaku_core::align_texts_pinned` takes
-/// them, so one set of pins listed in another order names one file.
+/// digests `a_sha` and `b_sha`, in that order, through `pins`.
 fn align_file(
     books: &std::path::Path,
     a_sha: &str,
     b_sha: &str,
     pins: &[(usize, usize)],
 ) -> Option<std::path::PathBuf> {
+    align_file_at(books, a_sha, b_sha, pins, BOOK_VERSIONS)
+}
+
+/// [`align_file`] under `versions`: named by the pins' digest, taken sorted
+/// as `taiyaku_core::align_texts_pinned` takes them, so one set of pins
+/// listed in another order names one file, and by both versions,
+/// `-align-r{read}-v{align}`. The read version is there because an alignment
+/// is made from two read books' block texts: a read bump renames every
+/// alignment by construction, rather than by a rule each bump must remember.
+fn align_file_at(
+    books: &std::path::Path,
+    a_sha: &str,
+    b_sha: &str,
+    pins: &[(usize, usize)],
+    versions: BookVersions,
+) -> Option<std::path::PathBuf> {
     let mut sorted = pins.to_vec();
     sorted.sort_unstable();
     let pins = hex_digest(&serde_json::to_vec(&sorted).ok()?);
     kept_file(
         books,
-        format!("{a_sha}-{b_sha}-{pins}-align-v{BOOK_CACHE_VERSION}.zst"),
+        format!(
+            "{a_sha}-{b_sha}-{pins}-align-r{}-v{}.zst",
+            versions.read, versions.align
+        ),
     )
 }
 
@@ -1679,15 +2162,17 @@ fn kept_file(books: &std::path::Path, name: String) -> Option<std::path::PathBuf
 }
 
 /// What `file` keeps, where it is there and whole, its use recorded for the
-/// cache sweep (`cover::record_use`). A file that does not decompress, fails
-/// its checksum or does not parse, as a write cut short or a damaged disk
+/// cache sweep ([`record_kept_use`]). A file that does not decompress, fails its
+/// checksum or does not parse, as a write cut short or a damaged disk
 /// leaves, is no file: the caller makes the value again and [`keep`] writes
 /// it over this one.
 fn restore<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> Option<T> {
+    #[cfg(test)]
+    run_test_hook(&BEFORE_RESTORE_READ);
     let compressed = std::fs::read(file).ok()?;
     let json = zstd::stream::decode_all(compressed.as_slice()).ok()?;
     let value = serde_json::from_slice(&json).ok()?;
-    let _ = crate::cover::record_use(file);
+    record_kept_use(file);
     Some(value)
 }
 
@@ -1697,6 +2182,7 @@ fn restore<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> Option<T> 
 /// `taiyaku_read::atomic::write` under the `zst` extension, so a staging file
 /// a crash leaves is one the cache sweep reads as a leftover.
 fn keep<T: serde::Serialize>(file: &std::path::Path, value: &T) {
+    keeping(file);
     let Some(dir) = file.parent() else {
         return;
     };
@@ -1710,8 +2196,10 @@ fn keep<T: serde::Serialize>(file: &std::path::Path, value: &T) {
     });
     if let Ok(compressed) = compressed
         && std::fs::create_dir_all(dir).is_ok()
+        && taiyaku_read::atomic::write(file, &compressed, "zst").is_ok()
     {
-        let _ = taiyaku_read::atomic::write(file, &compressed, "zst");
+        // Written now, so a hit records no use for a day.
+        note_recorded_use(file, std::time::SystemTime::now());
     }
 }
 
@@ -1869,9 +2357,10 @@ fn failed(sha256: &str) {
     }
 }
 
-/// Waits on `changed`, [`HELD_READS`]'s or [`HELD_ALIGNMENTS`]'s, while
-/// `held` is true of `key`'s entry, until the test lets go or drops it. At
-/// most 10 s, so a mistake fails a test rather than hangs it.
+/// Waits on `changed`, [`HELD_READS`]'s, [`HELD_ALIGNMENTS`]'s or
+/// [`HELD_KEEPS`]'s, while `held` is true of `key`'s entry, until the test
+/// lets go or drops it. At most 10 s, so a mistake fails a test rather than
+/// hangs it.
 #[cfg(test)]
 fn wait_while<T>(
     changed: &std::sync::Condvar,
@@ -1905,6 +2394,47 @@ const fn reading(_: &str) {}
 /// [`read`] counts and holds nothing outside a test.
 #[cfg(not(test))]
 const fn failed(_: &str) {}
+
+/// What a test holds of [`keep`]'s writes of one file (`tests::HeldKeeps`):
+/// whether a write is held before it starts, and how many have reached it.
+#[cfg(test)]
+struct HeldKeep {
+    held: bool,
+    reached: usize,
+}
+
+/// The files, by name, tests hold [`keep`]'s writes of, and the condition
+/// [`keeping`] waits on. Only a name a test registers is touched.
+#[cfg(test)]
+static HELD_KEEPS: (
+    Mutex<std::collections::BTreeMap<String, HeldKeep>>,
+    std::sync::Condvar,
+) = (
+    Mutex::new(std::collections::BTreeMap::new()),
+    std::sync::Condvar::new(),
+);
+
+/// [`keep`] is about to write `file`: counted for a held name, then waiting
+/// while the test holds it ([`wait_while`]), so a test can have other
+/// requests run while a fill is written.
+#[cfg(test)]
+fn keeping(file: &std::path::Path) {
+    let Some(name) = file.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return;
+    };
+    let (held, changed) = &HELD_KEEPS;
+    let mut keeps = held.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(keep) = keeps.get_mut(name) else {
+        return;
+    };
+    keep.reached += 1;
+    changed.notify_all();
+    wait_while(changed, keeps, name, |keep| keep.held);
+}
+
+/// [`keep`] holds nothing outside a test.
+#[cfg(not(test))]
+const fn keeping(_: &std::path::Path) {}
 
 /// Two books' links, block by block and, inside those, sentence by sentence,
 /// each sentence numbered through its book.
@@ -1961,8 +2491,7 @@ fn aligned_in(
     pins: &[(usize, usize)],
 ) -> Arc<Found> {
     let key = (a_sha.to_string(), b_sha.to_string(), pins.to_vec());
-    // The lock is never held while a slot fills, so one pair's alignment
-    // holds up no other pair's.
+    // The cache lock is never held for the alignment or restore.
     let slot = Arc::clone(
         cache
             .lock()
@@ -1975,18 +2504,35 @@ fn aligned_in(
     let file = books.and_then(|books| align_file(books, a_sha, b_sha, pins));
     let mut filled = false;
     let mut afresh = false;
+    let mut publishing = None;
     let found = Arc::clone(slot.get_or_init(|| {
         filled = true;
-        if let Some(kept) = file.as_deref().and_then(restore::<Found>) {
-            return Arc::new(kept);
-        }
-        afresh = true;
-        aligning(a_sha);
-        align_afresh(a, b, pins)
+        let found = if let Some(kept) = file.as_deref().and_then(restore::<Found>) {
+            Arc::new(kept)
+        } else {
+            afresh = true;
+            aligning(a_sha);
+            align_afresh(a, b, pins)
+        };
+        // A use as of the moment it filled, while the slot is still spared,
+        // as [`read_in`] takes a book's.
+        let mut held = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.touch_where(&key, |kept| Arc::ptr_eq(kept, &slot));
+        publishing = Some(held);
+        #[cfg(test)]
+        run_test_hook(&BEFORE_SLOT_PUBLICATION);
+        found
     }));
+    drop(publishing);
     // Written once the slot is filled, as [`read_in`] writes a book.
     if afresh && let Some(file) = &file {
         keep(file, &*found);
+    }
+    if !filled && let Some(file) = &file {
+        // A hit is a use of the alignment kept on disk too, as of a book.
+        record_kept_use(file);
     }
     if filled {
         // Past `KEPT` alignments, the least recently used go. A slot still

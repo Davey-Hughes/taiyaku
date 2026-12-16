@@ -40938,3 +40938,156 @@ owner's (ruling 8), and none is made yet.
   volumes; §6's extras and ranges as items between volumes; copies linking two
   series with no anchor; and decision 1's question.
 
+## The book response cache's budget (2026-12-15)
+
+`book::response_cache` keeps each book document `GET /api/works/{work}/book`
+has sent, by tag, with the gzip and Brotli copies requests have taken it in.
+It was bounded at sixteen documents and nothing else, and a document is
+every book of a work, whole, so sixteen as large as the largest measured
+below would be about 188 MiB. It is now held to 64 MiB as well
+(`book::RESPONSE_BUDGET`), on the owner's approval of that figure.
+
+### What the figure was chosen against
+
+The owner's ebook measurement, taken at `638bb52` (#373), is not in this
+repository; these are the figures it reports:
+
+- Seven documents, each kept with all three copies, took 1.41 to 11.73 MiB
+  apiece and 36.96 MiB together.
+- With an older pin revision of one of them still kept beside the newer,
+  48.69 MiB.
+- A document's own copy could hold more than its length: `Bytes` made from
+  the `Vec` `serde_json::to_vec` returns keeps the whole capacity the `Vec`
+  grew to.
+
+64 MiB holds that working set with room to spare, and the measurement
+recommended it.
+
+### What is counted, and how
+
+- **Every retained copy.** `Kept::size` counts the document and its admitted
+  codings. Concurrent requests for the same retained document and coding
+  share compression outside the cache lock. The cache holds only a weak
+  reference to that work, and waiters see the result after admission.
+  `ResponseCache::admit` checks that the document is still retained, then
+  subtracts the bytes of more recent entries from the budget. The target
+  and the codings to be retained must fit in the remainder: otherwise
+  oldest-first trim would eventually evict the very document being grown.
+  The choice and any trim of strictly older entries happen under the same
+  lock, without making the target newer. A refused coding evicts nothing.
+  The sizes are summed afresh on each trim; the cache holds at most sixteen
+  documents.
+- **The bytes held, not the capacity.** `Kept::new` boxes the document
+  before keeping it, as `book::compressed` already boxed the codings, so
+  what is counted is what is held.
+- **Oldest first.** Trimming evicts the least recently used document until
+  what is kept fits. An older pin revision is evicted the same way, when it
+  is the oldest, and not before.
+- **Never refused.** A document larger than the budget is sent, tagged and
+  in the coding negotiated, and not kept, and keeping it does not push out
+  what is kept. If both codings cannot fit beside the document and more
+  recent entries, the smaller one is preferred (Brotli on a tie). A later
+  request may have to recompress a refused coding.
+- **Response behavior.** The budget change itself leaves tag calculation,
+  conditional requests, coding negotiation and restricted-edition views
+  unchanged. A document that left an edition out or is sent untagged is
+  ineligible for retention. Separately, deploying the split cache versions
+  changes the document ETag because both versions enter it, so an old tag
+  revalidates once with a new document. Alignment names start at `r6-v1`;
+  each pair aligns again on first use. The kept reads and the image URLs
+  and validators stay at version 6.
+
+The sixteen-document bound stays beside the byte budget. A separate
+sixteen-entry LRU holds verified file keys for validators whose bodies were
+not retained or have been evicted, with at most 1,024 distinct keys per
+projection. Editions sharing a read or alignment spend one slot per name.
+
+### What is not counted
+
+The budget is what the cache keeps. A request also holds memory of its own
+while it is answered, and none of it is counted:
+
+- compression state and output held by active requests, including completed
+  bytes refused by the cache;
+- a document sent and not kept: one that left an edition out or is sent
+  untagged goes out in the `Vec` it was serialized into, spare capacity and
+  all; one larger than the budget is boxed, and coded again for each request
+  that asks for a coding;
+- a document or coding evicted while a response still sends it;
+- the bounded validator metadata, decoded books and alignments;
+- allocator rounding.
+
+### What holds it
+
+`book/tests.rs`:
+
+- `a_kept_document_counts_the_bytes_it_holds_not_the_capacity_it_grew_to`,
+  for the document and each coding;
+- `the_book_response_cache_holds_at_most_64_mib_and_sixteen_documents`, at
+  `RESPONSE_BUDGET` and `RESPONSE_KEPT`;
+- `a_document_larger_than_the_budget_is_sent_whole_and_not_kept`;
+- `a_coding_made_after_a_document_was_kept_makes_room_from_the_oldest` and
+  `a_coding_made_by_the_request_that_kept_its_document_makes_room_from_the_oldest`;
+- `a_document_grown_past_the_budget_by_itself_is_kept_without_that_coding`
+  and `a_document_grown_past_the_budget_keeps_the_codings_that_fit`;
+- `a_document_replaced_under_its_tag_is_not_trimmed_for_the_one_it_replaced`;
+- `keeping_a_document_makes_room_from_the_oldest_and_one_of_the_budget_fits`;
+- `an_older_pin_revision_is_kept_until_the_budget_needs_its_room`;
+- `requests_at_once_are_each_sent_their_document_and_leave_the_budget_kept`,
+  with thirty-six threads at once, three rounds of four documents in every
+  coding;
+- `inserting_during_coding_admission_never_trims_for_a_refused_coding`,
+  which inserts a third document while a finished coding awaits admission;
+- `a_coding_cannot_evict_its_own_document_after_a_newer_insert`, for both
+  admission orders when a third identity moves ahead of the target;
+- `a_same_coding_waiter_shares_the_result_through_admission`, for sharing a
+  coding without making its result available before it is accounted for.
+
+### Publication and disk recency
+
+A successful read or alignment takes its newest place under the cache lock
+and holds that lock until its `OnceLock` publishes. Reads, alignment, disk
+restores and writes run outside that lock. A failed read removes its slot
+for retry without evicting a successful book. The competing-fill
+tests reach the publication boundary; the slow-restore tests pause a real
+disk restore with a bounded test hook and join the workers.
+
+The read and alignment paths share a per-file daily reservation between
+restores and hits. A warm response touches only keys from a verified
+projection, including the alignment actually used before a catalog rescan,
+and skips an obsolete read key when the archive digest has changed. After
+recency I/O it checks freshness again before returning a cached 200 or 304.
+
+A cold response confirms the catalog and archive stamps after serialization
+and any negotiated coding, before publishing a body or verified keys. A
+partial response still requires its omitted paths to be absent. If the
+check fails, the built document is returned untagged and without progress
+evidence.
+
+Overlapping cold renders can encode separately. The later render takes a
+reference to the first body without moving its entry in the LRU, compares
+the serialized bytes outside the response-cache lock, and confirms freshness
+again. If the bytes match, it can reuse the first allocation; it can reuse
+or admit a coding only while that same entry is still held. A displaced
+entry is not republished. If the bytes differ and the inputs are still
+current, the later render sends its own encoding without an ETag or cache
+admission.
+
+A validator without remembered keys still takes the ordinary fast 304
+path, without guessing recency or hashing the archive. Recency already
+recorded cannot be undone if replacement races the refresh, and the final
+freshness check and response are separate operations.
+
+The sweep orders candidates by its listing and checks ownership against a
+single read of the catalog's held digests after listing. It compares each
+proposed deletion to current file metadata. A detected refresh or replacement
+spares that path for the pass and updates its counted size. A missing file or a
+non-regular replacement no longer counts as a regular file left, and is
+not counted as a deletion by the sweep. Stat and unlink are not atomic.
+An equal-size, same-time replacement can evade detection on platforms
+without strong file identity. A new file outside the listing and changes
+to paths the sweep never checks are outside this tally.
+
+### Not measured
+
+What the server holds with the budget in place, on the NAS or anywhere.

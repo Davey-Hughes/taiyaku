@@ -66,3 +66,44 @@ fn get_or_insert_with_never_evicts_and_makes_the_entry_newest() {
     assert_eq!(cache.get(&"a"), Some(&1));
     assert_eq!(cache.get(&"c"), Some(&3));
 }
+
+#[test]
+fn evict_oldest_takes_the_least_recently_used_live_entry_and_peek_moves_nothing() {
+    let mut cache = LruCache::new(8);
+    for (key, value) in [("a", 1), ("b", 2), ("c", 3)] {
+        cache.insert(key, value);
+    }
+    assert_eq!(cache.get(&"a"), Some(&1));
+    assert_eq!(cache.peek(&"b"), Some(&2));
+    assert_eq!(cache.remove(&"c"), Some(3));
+    let mut values: Vec<i32> = cache.values().copied().collect();
+    values.sort_unstable();
+    assert_eq!(values, [1, 2]);
+
+    assert!(
+        cache.evict_oldest(),
+        "b, peeked and not used, is the oldest"
+    );
+    assert_eq!(cache.peek(&"b"), None);
+    assert!(cache.evict_oldest());
+    assert_eq!(cache.len(), 0);
+    assert!(!cache.evict_oldest(), "nothing is left to evict");
+}
+
+#[test]
+fn touch_where_makes_an_entry_newest_only_where_it_holds() {
+    let mut cache = LruCache::new(8);
+    for (key, value) in [("a", 1), ("b", 2), ("c", 3)] {
+        cache.insert(key, value);
+    }
+    assert!(!cache.touch_where(&"a", |v| *v == 9), "a is not 9, so left");
+    assert!(!cache.touch_where(&"z", |_| true), "no entry, nothing made");
+    assert_eq!(cache.len(), 3);
+    cache.evict_oldest_where(2, |_| false);
+    assert_eq!(cache.get(&"a"), None, "a stayed the oldest");
+
+    assert!(cache.touch_where(&"b", |v| *v == 2));
+    cache.evict_oldest_where(1, |_| false);
+    assert_eq!(cache.get(&"c"), None, "c is older than b once b is touched");
+    assert_eq!(cache.get(&"b"), Some(&2));
+}

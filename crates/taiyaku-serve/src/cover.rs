@@ -341,9 +341,17 @@ pub(crate) fn tile_version(sha256: &str, offset: u32, tag: Option<&str>) -> Stri
 /// `sha256`: one per edition rather than per image, because the index is
 /// already in the address. The images go out as the book holds them, so the
 /// `sha256` names an image's bytes only while the numbering and the sending
-/// stay as they are, which `crate::book::BOOK_CACHE_VERSION` names.
+/// stay as they are, which `crate::book::BOOK_READ_VERSION` names. The
+/// alignment version is left out: no alignment numbers or sends an image, so
+/// an aligner-only bump moves no image's address (O781).
 pub(crate) fn book_image_version(sha256: &str) -> String {
-    format!("{sha256}-b{}", crate::book::BOOK_CACHE_VERSION)
+    book_image_version_at(sha256, crate::book::BOOK_VERSIONS)
+}
+
+/// `book_image_version` under `versions`, of which it takes the read
+/// version alone, so a test can vary either.
+pub(crate) fn book_image_version_at(sha256: &str, versions: crate::book::BookVersions) -> String {
+    format!("{sha256}-b{}", versions.read)
 }
 
 /// `cover_version`, with the versions as arguments, for `page_key_at`'s
@@ -720,15 +728,16 @@ fn whole_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9")
 }
 
-/// How stale a rendering's recorded use may grow before a hit sets it to now.
+/// How stale a cache file's recorded use may grow before a hit sets it to now.
 ///
 /// A day, so a warm read becomes a write at most once a day per file; the
 /// sweep then sees a use up to a day late.
-const USE_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_hours(24);
+pub(crate) const USE_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_hours(24);
 
-/// Sets `path`'s mtime to now when it is more than [`USE_REFRESH_AFTER`] old.
-/// An mtime ahead of now, as a clock set back leaves, is young.
-pub(crate) fn record_use(path: &Path) -> std::io::Result<()> {
+/// Sets `path`'s mtime to now when it is more than [`USE_REFRESH_AFTER`] old,
+/// and gives the mtime it leaves. An mtime ahead of now, as a clock set back
+/// leaves, is young.
+pub(crate) fn record_use(path: &Path) -> std::io::Result<std::time::SystemTime> {
     let now = std::time::SystemTime::now();
     let modified = std::fs::metadata(path)?.modified()?;
     if now
@@ -739,8 +748,9 @@ pub(crate) fn record_use(path: &Path) -> std::io::Result<()> {
             .write(true)
             .open(path)?
             .set_modified(now)?;
+        return Ok(now);
     }
-    Ok(())
+    Ok(modified)
 }
 
 /// How many generations may decode at once: a cover or a tile, fetching its
