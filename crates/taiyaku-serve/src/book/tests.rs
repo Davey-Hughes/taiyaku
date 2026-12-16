@@ -42,18 +42,26 @@ fn books_in(
     fr: bool,
     library: Arc<taiyaku_library::Library>,
 ) -> crate::ServeState {
-    let shelf = dir.to_string_lossy().into_owned();
-    let _ = taiyaku_read::test_support::epub(
+    books_reading(
         dir,
-        "en.epub",
+        (hub, fr, library),
         &["CHAPTER ONE", "“Who?” he asked.", "Nobody."],
-    );
-    let _ = taiyaku_read::test_support::epub_with(
-        dir,
-        "ko.epub",
-        "<dc:language>ko</dc:language>",
         &["1장", "“누구?”", "그가 물었다.", "아무도."],
-    );
+    )
+}
+
+/// [`books_in`], its English and Korean books reading `en` and `ko`: a work
+/// of a test's own, whose document no other test's request sends or keeps.
+fn books_reading(
+    dir: &std::path::Path,
+    (hub, fr, library): (&str, bool, Arc<taiyaku_library::Library>),
+    en: &[&str],
+    ko: &[&str],
+) -> crate::ServeState {
+    let shelf = dir.to_string_lossy().into_owned();
+    let _ = taiyaku_read::test_support::epub(dir, "en.epub", en);
+    let _ =
+        taiyaku_read::test_support::epub_with(dir, "ko.epub", "<dc:language>ko</dc:language>", ko);
     let _ = taiyaku_read::test_support::cbz_pages(dir, "raw.cbz", 2, 0);
     let digest = |file: &str| crate::test_support::sha256_of(&dir.join(file));
     let (en, ko, raw) = (digest("en.epub"), digest("ko.epub"), digest("raw.cbz"));
@@ -534,8 +542,11 @@ async fn pins_hold_only_against_the_works_own_hub() {
         characters: &characters,
         revisions: &HashMap::new(),
     };
-    let (book, left_out, _) =
-        document(&tmp.join("books"), &inputs, &book_editions(&inputs)).unwrap();
+    let Projection {
+        json: book,
+        left_out,
+        ..
+    } = document(&tmp.join("books"), &inputs, &book_editions(&inputs)).unwrap();
     assert!(left_out.is_empty(), "{left_out:?}");
     assert_eq!(book["hub"], "fr");
     let to_ko = book["alignments"]
@@ -1235,7 +1246,7 @@ fn book_after_late_change(reply: BookReply, change: LateChange) {
     let (state, slug) = crate::test_support::one_book(&tmp, &["Still readable."]);
     let work = state.works.get(&slug).unwrap();
     let sidecar = work.sidecar();
-    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let mut headers = accepting("identity");
     let SentBook::Document {
         body,
@@ -1272,7 +1283,7 @@ fn book_after_late_change(reply: BookReply, change: LateChange) {
     if matches!(reply, BookReply::Conditional) {
         headers.insert(axum::http::header::IF_NONE_MATCH, tag.parse().unwrap());
     }
-    let cold = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let cold = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let cache = if matches!(reply, BookReply::Cold) {
         &cold
     } else {
@@ -2216,6 +2227,7 @@ async fn an_image_whose_src_differs_from_its_entry_only_by_case_is_sent_and_serv
     assert_eq!(served_bytes(&state, "1").await, map);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn figure_sizes_are_restored_from_disk_with_the_jpeg_orientation_applied() {
     use crate::test_support::{marked_jpeg, with_exif_orientation};
@@ -3544,7 +3556,7 @@ async fn book_image_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
         header_of(&mismatched, header::CACHE_CONTROL).as_deref(),
         Some(crate::routes::PAGE_CACHE_CONTROL)
     );
-    let legacy = en.replace(&format!("-b{BOOK_CACHE_VERSION}"), "-b1");
+    let legacy = en.replace(&format!("-b{BOOK_READ_VERSION}"), "-b1");
     for version in [Some("stale"), Some(legacy.as_str()), None] {
         let response = ask(version, None).await;
         assert_eq!(response.status(), StatusCode::OK, "{version:?}");
@@ -3741,16 +3753,14 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
         );
         (read_en, read_fr, found)
     };
-    let version = BOOK_CACHE_VERSION;
+    let (read, align) = (BOOK_READ_VERSION, BOOK_ALIGN_VERSION);
     for sha256 in [&en_sha, &fr_sha] {
         assert!(
-            books
-                .join(format!("{sha256}-read-v{version}.zst"))
-                .is_file(),
+            books.join(format!("{sha256}-read-v{read}.zst")).is_file(),
             "{sha256}'s read is kept on disk"
         );
     }
-    let kept_en = books.join(format!("{en_sha}-read-v{version}.zst"));
+    let kept_en = books.join(format!("{en_sha}-read-v{read}.zst"));
     // Old enough to pass the one-day use refresh interval.
     let old_use = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
     std::fs::File::options()
@@ -3763,7 +3773,7 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
     let kept: Vec<String> = std::fs::read_dir(&books)
         .expect("the books directory")
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(&format!("-align-v{version}.zst")))
+        .filter(|name| name.ends_with(&format!("-align-r{read}-v{align}.zst")))
         .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(
@@ -3778,7 +3788,8 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
         "the sweep reads the alignment's name as the hub's: {kept:?}"
     );
 
-    // Caches of their own, empty, as a restarted server's are.
+    // A restarted server has forgotten the use recorded when it wrote the file.
+    recorded_uses().lock().unwrap().remove(&kept_en);
     let (reads, aligns) = (read_cache(), align_cache());
     let again_en = read_in(&reads, Some(&books), &en_sha, &en).expect("en is restored");
     assert!(
@@ -3946,6 +3957,1298 @@ fn an_alignment_is_kept_on_disk_by_its_pins_in_any_order() {
         align_file(books, &b, &a, &[]),
         "the pair the other way round is aligned on its own"
     );
+}
+
+/// The read version names the read books and every book image's address; the
+/// alignment version names the alignments alone, which carry the read
+/// version too. Through the `_at` forms, each handed both versions to pick
+/// from, so a form that took the wrong one fails here while both are equal.
+/// Each bump is one past the current versions, so a real bump moves nothing.
+#[test]
+fn an_alignment_only_bump_renames_only_alignments_and_a_read_bump_renames_all() {
+    let books = std::path::Path::new("/nowhere/books");
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let names = |read: u32, align: u32| {
+        let versions = BookVersions { read, align };
+        (
+            read_file_at(books, &a, versions).expect("a read file"),
+            crate::cover::book_image_version_at(&a, versions),
+            align_file_at(books, &a, &b, &[(1, 1)], versions).expect("an alignment file"),
+        )
+    };
+    let (now_read, now_align) = (BOOK_READ_VERSION, BOOK_ALIGN_VERSION);
+    let (read, image, alignment) = names(now_read, now_align);
+    assert_eq!(
+        (read.clone(), image.clone(), alignment.clone()),
+        (
+            read_file(books, &a).expect("a read file"),
+            crate::cover::book_image_version(&a),
+            align_file(books, &a, &b, &[(1, 1)]).expect("an alignment file"),
+        ),
+        "the wrappers name the current versions"
+    );
+
+    let (read_after, image_after, alignment_after) = names(now_read, now_align + 1);
+    assert_eq!(
+        read_after, read,
+        "an alignment bump leaves the read book's name"
+    );
+    assert_eq!(image_after, image, "and every image's address");
+    assert_ne!(alignment_after, alignment, "and renames the alignment");
+
+    let (read_after, image_after, alignment_after) = names(now_read + 1, now_align);
+    assert_ne!(read_after, read, "a read bump renames the read book");
+    assert_ne!(image_after, image, "moves every image's address");
+    assert_ne!(
+        alignment_after, alignment,
+        "and renames the alignment made from it"
+    );
+}
+
+/// `n` books in `dir`, each with its [`HeldReads`] let evict as outside a
+/// test. `label` is in each book's text, so two tests' books never share a
+/// hash.
+fn passing_books(
+    dir: &std::path::Path,
+    label: &str,
+    n: usize,
+) -> Vec<(String, std::path::PathBuf, HeldReads)> {
+    (0..n)
+        .map(|n| {
+            let path = taiyaku_read::test_support::epub(
+                dir,
+                &format!("{label}-{n}.epub"),
+                &[&format!("Book {n}, {label}.")],
+            );
+            let sha256 = crate::test_support::sha256_of(&path);
+            let reads = HeldReads::of(&sha256, 0).evicting();
+            (sha256, path, reads)
+        })
+        .collect()
+}
+
+/// A slow read into a cache of its own, `KEPT` newer books read while it
+/// runs, a waiter for it sent before them where `waiter`; then whether it was
+/// read again, and whether the oldest newer book was evicted for it.
+fn slow_read_past_kept_newer_books(label: &str, waiter: bool) -> (usize, usize) {
+    let tmp = crate::test_support::Fixture::new(label);
+    let cache = read_cache();
+    let slow = taiyaku_read::test_support::epub(&tmp, "slow.epub", &[&format!("Slow, {label}.")]);
+    let slow_sha = crate::test_support::sha256_of(&slow);
+    let passing = passing_books(&tmp, label, KEPT);
+    let read_slow = || read_in(&cache, None, &slow_sha, &slow);
+    std::thread::scope(|scope| {
+        // Held until released: three callers are wanted, and at most two come.
+        let held = HeldReads::of(&slow_sha, 3).evicting();
+        let first = scope.spawn(read_slow);
+        wait_until(|| held.reads() == 1, "the slow read never began");
+        let second = waiter.then(|| {
+            let second = scope.spawn(read_slow);
+            wait_until(|| held.missed() == 2, "the waiter never missed");
+            second
+        });
+        for (sha256, path, _) in &passing {
+            read_in(&cache, None, sha256, path).expect("each book reads");
+        }
+        held.release();
+        let first = first
+            .join()
+            .expect("a read does not panic")
+            .expect("it reads");
+        if let Some(second) = second {
+            let second = second.join().expect("a read does not panic");
+            assert!(
+                Arc::ptr_eq(&first, &second.expect("it reads")),
+                "the waiter is handed the one read"
+            );
+        }
+        let again = read_slow().expect("it reads");
+        assert_eq!(Arc::ptr_eq(&first, &again), held.reads() == 1);
+        let slow_reads = held.reads();
+        let (oldest_sha, oldest, oldest_reads) = &passing[0];
+        read_in(&cache, None, oldest_sha, oldest).expect("it reads");
+        (slow_reads, oldest_reads.reads())
+    })
+}
+
+#[test]
+fn a_slow_read_is_the_newest_book_once_it_fills_past_kept_newer_ones() {
+    assert_eq!(
+        slow_read_past_kept_newer_books("book-read-slow", false),
+        (1, 2),
+        "the slow read is kept, and the oldest newer book went in its place"
+    );
+}
+
+#[test]
+fn a_slow_read_with_a_waiter_from_before_newer_books_is_kept_once_it_fills() {
+    assert_eq!(
+        slow_read_past_kept_newer_books("book-read-slow-waited", true),
+        (1, 2),
+        "the slow read is kept, and the oldest newer book went in its place"
+    );
+}
+
+#[test]
+fn a_slow_read_that_fails_past_kept_newer_books_evicts_none_and_reads_again() {
+    let tmp = crate::test_support::Fixture::new("book-read-slow-fails");
+    let cache = read_cache();
+    let broken = tmp.join("broken.epub");
+    std::fs::write(&broken, b"no zip: a slow read that fails past newer books").unwrap();
+    let broken_sha = crate::test_support::sha256_of(&broken);
+    let passing = passing_books(&tmp, "past a slow failure", KEPT);
+    std::thread::scope(|scope| {
+        // Held until released: two callers are wanted, and one comes.
+        let held = HeldReads::of(&broken_sha, 2).evicting();
+        let failing = scope.spawn(|| read_in(&cache, None, &broken_sha, &broken));
+        wait_until(|| held.reads() == 1, "the slow read never began");
+        for (sha256, path, _) in &passing {
+            read_in(&cache, None, sha256, path).expect("each book reads");
+        }
+        held.release();
+        assert!(
+            failing.join().expect("a read does not panic").is_err(),
+            "the file does not read"
+        );
+        assert_eq!(cache.lock().unwrap().len(), KEPT, "the failure left");
+        for (n, (sha256, path, reads)) in passing.iter().enumerate() {
+            read_in(&cache, None, sha256, path).expect("the book reads");
+            assert_eq!(reads.reads(), 1, "a failed fill evicts nothing: book {n}");
+        }
+
+        // The scan's hash is kept, as after a file repaired under it.
+        let _ = taiyaku_read::test_support::epub(&tmp, "broken.epub", &["Read after it failed."]);
+        read_in(&cache, None, &broken_sha, &broken).expect("the file reads again");
+        assert_eq!(held.reads(), 2, "a failed read is not kept");
+    });
+}
+
+/// A slow alignment into a cache of its own, `KEPT` newer pairs aligned while
+/// it runs, a waiter for it sent before them where `waiter`; then whether it
+/// is still in the cache, and whether the oldest newer pair is.
+fn slow_alignment_past_kept_newer_pairs(label: &str, waiter: bool) -> (bool, bool) {
+    let cache = align_cache();
+    let (en, fr) = (blocks(&["Aligned slowly."]), blocks(&["Aligné lentement."]));
+    let (slow, other) = (format!("{label}-en"), format!("{label}-fr"));
+    let align = || aligned_in(&cache, None, (&slow, &en), (&other, &fr), &[]);
+    let key = |a: &str| (a.to_string(), other.clone(), Vec::new());
+    std::thread::scope(|scope| {
+        // Held until released: three callers are wanted, and at most two come.
+        let held = HeldAlignments::of(&slow, 3);
+        let first = scope.spawn(align);
+        wait_until(|| held.alignments() == 1, "the slow alignment never began");
+        let second = waiter.then(|| {
+            let second = scope.spawn(align);
+            wait_until(|| held.missed() == 2, "the waiter never missed");
+            second
+        });
+        for n in 0..KEPT {
+            aligned_in(
+                &cache,
+                None,
+                (&format!("{label}-passing-{n}"), &en),
+                (&other, &fr),
+                &[],
+            );
+        }
+        held.release();
+        let first = first.join().expect("an alignment does not panic");
+        if let Some(second) = second {
+            let second = second.join().expect("an alignment does not panic");
+            assert!(Arc::ptr_eq(&first, &second), "the waiter is handed it");
+        }
+        assert_eq!(held.alignments(), 1, "aligned once");
+        let mut cached = cache.lock().unwrap();
+        (
+            cached
+                .get(&key(&slow))
+                .is_some_and(|kept| kept.get().is_some_and(|found| Arc::ptr_eq(found, &first))),
+            cached.get(&key(&format!("{label}-passing-0"))).is_some(),
+        )
+    })
+}
+
+#[test]
+fn a_slow_alignment_is_the_newest_once_it_fills_past_kept_newer_ones() {
+    assert_eq!(
+        slow_alignment_past_kept_newer_pairs("align-slow", false),
+        (true, false),
+        "the slow alignment is kept, and the oldest newer pair went in its place"
+    );
+}
+
+#[test]
+fn a_slow_alignment_with_a_waiter_from_before_newer_pairs_is_kept_once_it_fills() {
+    assert_eq!(
+        slow_alignment_past_kept_newer_pairs("align-slow-waited", true),
+        (true, false),
+        "the slow alignment is kept, and the oldest newer pair went in its place"
+    );
+}
+
+/// Run competing fills only if they can advance the LRU in the publication
+/// window. Once the first fill is visible, newer fills can evict it normally.
+fn fill_with_competitors<C: Send + 'static, T>(
+    cache: &Arc<Mutex<C>>,
+    fill: impl FnOnce() -> T,
+    compete: impl FnOnce() + Send + 'static,
+) -> T {
+    let cache = Arc::clone(cache);
+    BEFORE_SLOT_PUBLICATION.set(Some(Box::new(move || {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    if let Ok(held) = cache.try_lock() {
+                        drop(held);
+                        compete();
+                    }
+                })
+                .join()
+                .expect("the competing fills finish");
+        });
+    })));
+    let filled = fill();
+    assert!(
+        BEFORE_SLOT_PUBLICATION.take().is_none(),
+        "the fill reached publication"
+    );
+    filled
+}
+
+#[test]
+fn a_read_slot_cannot_age_past_competing_fills_between_touch_and_publication() {
+    let tmp = crate::test_support::Fixture::new("book-read-publication");
+    let cache = Arc::new(read_cache());
+    let path = taiyaku_read::test_support::epub(&tmp, "first.epub", &["Read publication."]);
+    let sha = crate::test_support::sha256_of(&path);
+    let _evicting = HeldReads::of(&sha, 0).evicting();
+    let passing = passing_books(&tmp, "beside read publication", KEPT);
+    let incoming = Arc::clone(&cache);
+    let read = || read_in(&cache, None, &sha, &path).unwrap();
+    let first = fill_with_competitors(&cache, read, move || {
+        for (sha, path, _) in &passing {
+            read_in(&incoming, None, sha, path).unwrap();
+        }
+    });
+    assert!(
+        Arc::ptr_eq(&first, &read()),
+        "the just-published book stays"
+    );
+}
+
+#[test]
+fn an_alignment_slot_cannot_age_past_competing_fills_between_touch_and_publication() {
+    let cache = Arc::new(align_cache());
+    let incoming = Arc::clone(&cache);
+    let (en, fr) = (blocks(&["Published."]), blocks(&["Publié."]));
+    let align = || aligned_in(&cache, None, ("first", &en), ("other", &fr), &[]);
+    let (other_en, other_fr) = (en.clone(), fr.clone());
+    let first = fill_with_competitors(&cache, align, move || {
+        for n in 0..KEPT {
+            aligned_in(
+                &incoming,
+                None,
+                (&format!("publication-passing-{n}"), &other_en),
+                ("other", &other_fr),
+                &[],
+            );
+        }
+    });
+    assert!(
+        Arc::ptr_eq(&first, &align()),
+        "the just-published alignment stays"
+    );
+}
+
+/// While one is held, [`keep`]'s write of the file of its name waits before
+/// it starts, until [`HeldKeeps::release`], or 10 s at most. Dropped, it
+/// lets go.
+struct HeldKeeps(String);
+
+impl HeldKeeps {
+    fn of(file: &std::path::Path) -> Self {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        HELD_KEEPS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                name.clone(),
+                HeldKeep {
+                    held: true,
+                    reached: 0,
+                },
+            );
+        Self(name)
+    }
+
+    /// How many writes of the file have reached [`keeping`].
+    fn reached(&self) -> usize {
+        HELD_KEEPS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.0)
+            .map_or(0, |keep| keep.reached)
+    }
+
+    fn release(&self) {
+        let (held, changed) = &HELD_KEEPS;
+        if let Some(keep) = held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.0)
+        {
+            keep.held = false;
+        }
+        changed.notify_all();
+    }
+}
+
+impl Drop for HeldKeeps {
+    fn drop(&mut self) {
+        let (held, changed) = &HELD_KEEPS;
+        held.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        changed.notify_all();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_is_the_newest_book_from_when_it_fills_while_it_is_written() {
+    let tmp = crate::test_support::Fixture::new("book-read-newest-while-written");
+    let books = tmp.join("books");
+    let cache = read_cache();
+    let slow = taiyaku_read::test_support::epub(&tmp, "slow.epub", &["Newest while written."]);
+    let slow_sha = crate::test_support::sha256_of(&slow);
+    let passing = passing_books(&tmp, "beside a book being written", KEPT + 1);
+    let (last, passing) = passing.split_last().expect("books");
+    std::thread::scope(|scope| {
+        // Taken inside the scope, so a failure lets both go before it joins.
+        let held = HeldReads::of(&slow_sha, 2).evicting();
+        let writing = HeldKeeps::of(&read_file(&books, &slow_sha).expect("a file"));
+        let first = scope.spawn(|| read_in(&cache, Some(&books), &slow_sha, &slow));
+        wait_until(|| held.reads() == 1, "the slow read never began");
+        for (sha256, path, _) in passing {
+            read_in(&cache, None, sha256, path).expect("each book reads");
+        }
+        held.release();
+        wait_until(|| writing.reached() == 1, "the slow read was never written");
+
+        // Read while the slow book is written, past `KEPT` with it.
+        read_in(&cache, None, &last.0, &last.1).expect("the book reads");
+        assert!(!first.is_finished(), "the slow book is still being written");
+        writing.release();
+        let first = first
+            .join()
+            .expect("a read does not panic")
+            .expect("it reads");
+        let again = read_in(&cache, Some(&books), &slow_sha, &slow).expect("it reads");
+        assert!(Arc::ptr_eq(&first, &again), "the slow book is still kept");
+        assert_eq!(held.reads(), 1, "read once");
+    });
+}
+
+#[test]
+fn an_alignment_is_the_newest_from_when_it_fills_while_it_is_written() {
+    let tmp = crate::test_support::Fixture::new("align-newest-while-written");
+    let books = tmp.join("books");
+    let cache = align_cache();
+    let (en, fr) = (blocks(&["Newest while written."]), blocks(&["Écrit."]));
+    let (a_sha, b_sha) = ("c".repeat(64), "d".repeat(64));
+    let align = || aligned_in(&cache, Some(&books), (&a_sha, &en), (&b_sha, &fr), &[]);
+    let passing = |n: usize| {
+        aligned_in(
+            &cache,
+            None,
+            (&format!("written-passing-{n}"), &en),
+            (&b_sha, &fr),
+            &[],
+        )
+    };
+    std::thread::scope(|scope| {
+        // Taken inside the scope, so a failure lets both go before it joins.
+        let held = HeldAlignments::of(&a_sha, 2);
+        let writing = HeldKeeps::of(&align_file(&books, &a_sha, &b_sha, &[]).expect("a file"));
+        let first = scope.spawn(align);
+        wait_until(|| held.alignments() == 1, "the slow alignment never began");
+        for n in 0..KEPT {
+            passing(n);
+        }
+        held.release();
+        wait_until(|| writing.reached() == 1, "it was never written");
+
+        // Aligned while the slow pair is written, past `KEPT` with it.
+        passing(KEPT);
+        assert!(!first.is_finished(), "the slow pair is still being written");
+        writing.release();
+        let first = first.join().expect("an alignment does not panic");
+        assert!(Arc::ptr_eq(&first, &align()), "the slow pair is still kept");
+        assert_eq!(held.alignments(), 1, "aligned once");
+    });
+}
+
+/// Dropping `resume` also releases the worker so a failing scoped test
+/// can join it.
+fn pause_worker() -> (
+    impl FnOnce() + Send + 'static,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (reached, paused) = channel();
+    let (resume, released) = channel();
+    let pause = move || {
+        if reached.send(()).is_ok()
+            && released.recv_timeout(std::time::Duration::from_secs(10))
+                == Err(RecvTimeoutError::Timeout)
+        {
+            panic!("the worker was not released");
+        }
+    };
+    (pause, paused, resume)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_restore_is_the_newest_book_once_it_fills_past_kept_newer_ones() {
+    let tmp = crate::test_support::Fixture::new("book-restore-slow");
+    let books = tmp.join("books");
+    let slow = taiyaku_read::test_support::epub(&tmp, "slow.epub", &["Restored slowly."]);
+    let slow_sha = crate::test_support::sha256_of(&slow);
+    read_in(&read_cache(), Some(&books), &slow_sha, &slow).expect("it reads");
+    let cache = read_cache();
+    let passing = passing_books(&tmp, "past a slow restore", KEPT);
+    std::thread::scope(|scope| {
+        let (pause, paused, resume) = pause_worker();
+        let held = HeldReads::of(&slow_sha, 0).evicting();
+        let (cache, books, slow_sha, slow) = (&cache, &books, &slow_sha, &slow);
+        let first = scope.spawn(move || {
+            BEFORE_RESTORE_READ.set(Some(Box::new(pause)));
+            read_in(cache, Some(books), slow_sha, slow)
+        });
+        paused
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the restore reached its read");
+        for (sha256, path, _) in &passing {
+            read_in(cache, None, sha256, path).expect("each book reads");
+        }
+        resume.send(()).unwrap();
+        let first = first
+            .join()
+            .expect("a restore does not panic")
+            .expect("it is restored");
+        let again = read_in(cache, Some(books), slow_sha, slow).expect("it reads");
+        assert_eq!(held.reads(), 0, "restored, never read");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the slow restore is kept, not evicted by its own fill"
+        );
+    });
+}
+
+#[test]
+fn a_slow_alignment_restore_is_the_newest_once_it_fills_past_kept_newer_ones() {
+    let tmp = crate::test_support::Fixture::new("align-restore-slow");
+    let books = tmp.join("books");
+    let (en, fr) = (
+        blocks(&["Restored slowly."]),
+        blocks(&["Restauré lentement."]),
+    );
+    let (a_sha, b_sha) = ("7".repeat(64), "8".repeat(64));
+    let align =
+        |cache: &Mutex<Aligned>| aligned_in(cache, Some(&books), (&a_sha, &en), (&b_sha, &fr), &[]);
+    align(&align_cache());
+    let cache = align_cache();
+    std::thread::scope(|scope| {
+        let (pause, paused, resume) = pause_worker();
+        let held = HeldAlignments::of(&a_sha, 0);
+        let align = &align;
+        let cache = &cache;
+        let first = scope.spawn(move || {
+            BEFORE_RESTORE_READ.set(Some(Box::new(pause)));
+            align(cache)
+        });
+        paused
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the restore reached its read");
+        for n in 0..KEPT {
+            aligned_in(
+                cache,
+                None,
+                (&format!("restore-passing-{n}"), &en),
+                (&b_sha, &fr),
+                &[],
+            );
+        }
+        resume.send(()).unwrap();
+        let first = first.join().expect("an alignment does not panic");
+        assert_eq!(held.alignments(), 0, "restored, never aligned");
+        assert!(
+            Arc::ptr_eq(&first, &align(cache)),
+            "the slow restore is kept, not evicted by its own fill"
+        );
+    });
+}
+
+/// Two days before now: past the one-day use refresh interval.
+fn two_days_ago() -> std::time::SystemTime {
+    std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)
+}
+
+fn backdate(file: &std::path::Path, to: std::time::SystemTime) {
+    std::fs::File::open(file)
+        .and_then(|opened| opened.set_modified(to))
+        .expect("backdates the file");
+}
+
+fn modified(file: &std::path::Path) -> std::time::SystemTime {
+    std::fs::metadata(file).unwrap().modified().unwrap()
+}
+
+/// The use [`record_kept_use`] last knows `file` to have recorded.
+#[cfg(unix)]
+fn recorded(file: &std::path::Path) -> Option<std::time::SystemTime> {
+    recorded_uses()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&file.to_path_buf())
+        .copied()
+}
+
+/// A book of `text` read into a cache of its own and kept in `books`, and
+/// its file. Each test's text is its own, so no other test's book shares
+/// its digest, which [`HeldReads`] counts by.
+#[cfg(unix)]
+fn kept_book(
+    tmp: &std::path::Path,
+    books: &std::path::Path,
+    cache: &Mutex<ReadCache>,
+    text: &str,
+) -> (
+    Arc<ReadBook>,
+    String,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let path = taiyaku_read::test_support::epub(tmp, "en.epub", &[text]);
+    let sha256 = crate::test_support::sha256_of(&path);
+    let read = read_in(cache, Some(books), &sha256, &path).expect("the book reads");
+    let file = read_file(books, &sha256).expect("a digest names a file");
+    assert!(file.is_file(), "the book is kept on disk");
+    (read, sha256, path, file)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_hit_within_a_day_of_the_use_last_recorded_touches_no_file() {
+    let tmp = crate::test_support::Fixture::new("book-hit-within-a-day");
+    let books = tmp.join("books");
+    let cache = read_cache();
+    let (read, sha256, path, file) = kept_book(&tmp, &books, &cache, "Hit within a day.");
+    // Older on disk than a day, so a hit that looked would record its use.
+    let old = two_days_ago();
+    backdate(&file, old);
+
+    let hit = read_in(&cache, Some(&books), &sha256, &path).expect("the book is hit");
+    assert!(Arc::ptr_eq(&hit, &read), "a hit");
+    assert_eq!(
+        modified(&file),
+        old,
+        "a hit within a day of the use the fill recorded looks at no file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_hit_a_day_after_the_use_last_recorded_records_it_once_a_day() {
+    let tmp = crate::test_support::Fixture::new("book-hit-after-a-day");
+    let books = tmp.join("books");
+    let cache = read_cache();
+    let (read, sha256, path, file) = kept_book(&tmp, &books, &cache, "Hit after a day.");
+    let old = two_days_ago();
+    backdate(&file, old);
+    note_recorded_use(&file, old);
+
+    let before = std::time::SystemTime::now();
+    let hit = read_in(&cache, Some(&books), &sha256, &path).expect("the book is hit");
+    assert!(Arc::ptr_eq(&hit, &read), "a hit");
+    assert!(
+        modified(&file) >= before,
+        "a hit a day after the use last recorded records it on disk"
+    );
+
+    backdate(&file, old);
+    read_in(&cache, Some(&books), &sha256, &path).expect("the book is hit");
+    assert_eq!(
+        modified(&file),
+        old,
+        "the use that hit recorded holds the next hit's for a day"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_hit_whose_kept_file_is_gone_or_cannot_be_touched_is_still_answered() {
+    let tmp = crate::test_support::Fixture::new("book-hit-file-gone");
+    let books = tmp.join("books");
+    let cache = read_cache();
+    let (read, sha256, path, file) = kept_book(&tmp, &books, &cache, "Hit, its file gone.");
+    let old = two_days_ago();
+    let hit = || {
+        note_recorded_use(&file, old);
+        let hit = read_in(&cache, Some(&books), &sha256, &path).expect("the book is hit");
+        assert!(Arc::ptr_eq(&hit, &read), "a hit");
+    };
+
+    std::fs::remove_file(&file).unwrap();
+    hit();
+    assert!(!file.exists(), "a hit makes no file");
+    assert!(recorded(&file) > Some(old), "the look is recorded");
+    // The look at a gone file holds the next hit's for a day too.
+    std::fs::write(&file, b"put back since").unwrap();
+    backdate(&file, old);
+    read_in(&cache, Some(&books), &sha256, &path).expect("the book is hit");
+    assert_eq!(modified(&file), old, "the next hit looked at no file");
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    backdate(&file, old);
+    hit();
+    assert_eq!(modified(&file), old, "a directory is not written to");
+    assert!(recorded(&file) > Some(old), "the look is recorded");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_book_restored_takes_the_use_its_file_holds_as_the_last_recorded() {
+    let tmp = crate::test_support::Fixture::new("book-restored-use");
+    let books = tmp.join("books");
+    let (_, sha256, path, file) = kept_book(&tmp, &books, &read_cache(), "Restored.");
+    // Within a day, so the restore leaves it.
+    let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(23 * 60 * 60);
+    backdate(&file, recent);
+    note_recorded_use(&file, two_days_ago());
+    let reads = HeldReads::of(&sha256, 0);
+
+    read_in(&read_cache(), Some(&books), &sha256, &path).expect("restored");
+    assert_eq!(reads.reads(), 0, "restored, not read");
+    assert_eq!(modified(&file), recent, "a use within a day is left");
+    assert_eq!(
+        recorded(&file),
+        Some(recent),
+        "the next hit records a use a day after the file's, not after the restore"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_restores_of_the_same_file_share_the_daily_refresh() {
+    let tmp = crate::test_support::Fixture::new("book-restore-refresh");
+    let books = tmp.join("books");
+    let (_, sha, path, file) = kept_book(&tmp, &books, &read_cache(), "Two copies restore.");
+    let copy = tmp.join("copy.epub");
+    std::fs::copy(&path, &copy).unwrap();
+    let cache = read_cache();
+    let reads = HeldReads::of(&sha, 0);
+    let old = two_days_ago();
+    backdate(&file, old);
+    note_recorded_use(&file, old);
+
+    std::thread::scope(|scope| {
+        let (pause, paused, resume) = pause_worker();
+        let (cache, books, sha) = (&cache, &books, &sha);
+        let first = scope.spawn(move || {
+            BEFORE_USE_REFRESH.set(Some(Box::new(pause)));
+            read_in(cache, Some(books), sha, &path).expect("the original is restored")
+        });
+        paused
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first restore reached refresh");
+        let second = read_in(cache, Some(books), sha, &copy).expect("the copy is restored");
+        let during = modified(&file);
+        resume.send(()).unwrap();
+        let first = first.join().unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "the copies used separate slots"
+        );
+        assert_eq!(reads.reads(), 0, "both copies restored");
+        assert_eq!(during, old, "the second restore skips the pending refresh");
+        assert!(
+            modified(&file) > old,
+            "the first restore refreshes the file"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_hit_a_day_after_the_use_last_recorded_keeps_its_file_past_the_sweep() {
+    let tmp = crate::test_support::Fixture::new("book-hit-swept");
+    let tree = tmp.join("tree");
+    let books = tmp.join("books");
+    std::fs::create_dir_all(&tree).unwrap();
+    let cache = read_cache();
+    let mut kept = ["Hit, then swept past.", "Swept, never hit."].map(|text| {
+        let path = taiyaku_read::test_support::epub(&tree, &format!("{text}.epub"), &[text]);
+        let sha256 = crate::test_support::sha256_of(&path);
+        let read = read_in(&cache, Some(&books), &sha256, &path).expect("the book reads");
+        let file = read_file(&books, &sha256).expect("a digest names a file");
+        (read, sha256, path, file)
+    });
+    let library = crate::test_support::library();
+    {
+        let conn = library.conn();
+        let root = taiyaku_library::scan::add_root(&conn, &tree).unwrap();
+        taiyaku_library::scan::scan_root(&conn, &root).unwrap();
+        taiyaku_library::derive::derive(&conn).unwrap();
+        let held: i64 = conn
+            .query_row("SELECT COUNT(DISTINCT sha256) FROM member", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            held, 2,
+            "the library holds both books, so the sweep may only evict"
+        );
+    }
+    // The hit book's file is the older, so unless the hit records a use the
+    // sweep evicts it first.
+    let [(_, hit_sha, hit_path, hit_file), (_, _, _, other_file)] = &mut kept;
+    backdate(
+        hit_file,
+        two_days_ago() - std::time::Duration::from_secs(60 * 60),
+    );
+    backdate(other_file, two_days_ago());
+    note_recorded_use(hit_file, two_days_ago());
+
+    read_in(&cache, Some(&books), hit_sha, hit_path).expect("the book is hit");
+    let cap = std::fs::metadata(&*hit_file).unwrap().len();
+    crate::cache_sweep::sweep_with(
+        std::slice::from_ref(&books),
+        &library,
+        cap,
+        std::time::SystemTime::now(),
+        || {},
+    )
+    .expect("sweeps");
+    assert!(hit_file.is_file(), "the book hit is kept");
+    assert!(!other_file.exists(), "the book not hit since is evicted");
+}
+
+#[test]
+fn an_alignment_hit_a_day_after_the_use_last_recorded_records_it_once_a_day() {
+    let tmp = crate::test_support::Fixture::new("align-hit-after-a-day");
+    let books = tmp.join("books");
+    let cache = align_cache();
+    let (en, fr) = (blocks(&["Aligned, then hit warm."]), blocks(&["Aligné."]));
+    let (a_sha, b_sha) = ("e".repeat(64), "f".repeat(64));
+    let align = || aligned_in(&cache, Some(&books), (&a_sha, &en), (&b_sha, &fr), &[]);
+    let first = align();
+    let file = align_file(&books, &a_sha, &b_sha, &[]).expect("a digest names a file");
+    let old = two_days_ago();
+    backdate(&file, old);
+    assert!(Arc::ptr_eq(&align(), &first), "a hit");
+    assert_eq!(
+        modified(&file),
+        old,
+        "a hit within a day of the write looks at no file"
+    );
+
+    note_recorded_use(&file, old);
+    let before = std::time::SystemTime::now();
+    assert!(Arc::ptr_eq(&align(), &first), "a hit");
+    assert!(
+        modified(&file) >= before,
+        "a hit a day after the use last recorded records it on disk"
+    );
+    backdate(&file, old);
+    align();
+    assert_eq!(modified(&file), old, "and holds the next hit's for a day");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_book_answered_unchanged_or_from_the_response_cache_records_its_files_use_once_a_day() {
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let tmp = crate::test_support::Fixture::new("book-sent-again-recorded");
+    // Its hub not the first edition.
+    let state = Arc::new(books_reading(
+        &tmp,
+        ("ko", false, crate::test_support::library()),
+        &["Sent again.", "Answered unchanged."],
+        &["다시 보냄.", "바뀌지 않음."],
+    ));
+    let listed = || -> std::collections::BTreeSet<std::path::PathBuf> {
+        std::fs::read_dir(state.book_cache_dir())
+            .expect("books are kept")
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    // Sent once before the pin, so the alignment the pin replaces is kept
+    // too, and stands for nothing sent since.
+    sent_through(&sent, &state, None);
+    let unpinned = listed();
+    let pin = r#"{"edition": "en", "hub": "ko", "hub_block": 1, "block": 1}"#;
+    assert_eq!(put(&state, reader(), pin).await, StatusCode::NO_CONTENT);
+    let (_, tag) = sent_through(&sent, &state, None);
+    let tag = tag.expect("the book's tag");
+    let all = listed();
+    let replaced: Vec<_> = unpinned
+        .iter()
+        .filter(|file| file.to_string_lossy().contains("-align-"))
+        .collect();
+    assert_eq!(
+        (all.len(), replaced.len()),
+        (4, 1),
+        "two books and two alignments: {all:?}"
+    );
+    let used: Vec<_> = all.iter().filter(|file| !replaced.contains(file)).collect();
+
+    let old = two_days_ago();
+    let aged = || {
+        for file in &all {
+            backdate(file, old);
+            note_recorded_use(file, old);
+        }
+    };
+    let recorded_since = |before: std::time::SystemTime, what: &str| {
+        for file in &used {
+            assert!(modified(file) >= before, "{what} records {file:?}'s use");
+        }
+        assert_eq!(modified(replaced[0]), old, "{what} records no other file's");
+    };
+
+    aged();
+    let before = std::time::SystemTime::now();
+    let (body, _) = sent_through(&sent, &state, Some(&tag));
+    assert!(body.is_none(), "answered 304");
+    recorded_since(before, "a 304");
+
+    aged();
+    let before = std::time::SystemTime::now();
+    let (body, _) = sent_through(&sent, &state, None);
+    assert!(body.is_some(), "sent again from `sent`");
+    recorded_since(before, "a document sent again");
+
+    for file in &used {
+        backdate(file, old);
+    }
+    sent_through(&sent, &state, Some(&tag));
+    sent_through(&sent, &state, None);
+    for file in &used {
+        assert_eq!(modified(file), old, "a use within a day holds {file:?}'s");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_book_answered_unchanged_with_its_hub_gone_records_the_files_of_the_hub_it_falls_to() {
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let tmp = crate::test_support::Fixture::new("book-unchanged-hub-gone");
+    let state = books_reading(
+        &tmp,
+        ("ko", true, crate::test_support::library()),
+        &["Its hub gone.", "Fallen to the first."],
+        &["허브가 없음."],
+    );
+    std::fs::remove_file(tmp.join("ko.epub")).unwrap();
+    let (_, tag) = sent_through(&sent, &state, None);
+    let tag = tag.expect("tagged, ko known gone");
+    let files: Vec<std::path::PathBuf> = std::fs::read_dir(state.book_cache_dir())
+        .expect("books are kept")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    // French is a copy of the English file, so one book and its alignment.
+    assert_eq!(
+        files.len(),
+        2,
+        "en's book and en's alignment to fr: {files:?}"
+    );
+    let old = two_days_ago();
+    for file in &files {
+        backdate(file, old);
+        note_recorded_use(file, old);
+    }
+
+    let before = std::time::SystemTime::now();
+    let (body, _) = sent_through(&sent, &state, Some(&tag));
+    assert!(body.is_none(), "answered 304");
+    for file in &files {
+        assert!(modified(file) >= before, "a 304 records {file:?}'s use");
+    }
+}
+
+/// A `304` its last check finds stale, its archive swapped during the
+/// catalog's confirmation, is not sent, so it records no use of the files it
+/// stood for: the cold build after it reads the new bytes afresh and leaves
+/// the old book's file as it was.
+#[cfg(unix)]
+#[test]
+fn a_304_its_last_check_finds_stale_records_no_use_of_its_files() {
+    let tmp = crate::test_support::Fixture::new("book-stale-304-unrecorded");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Stale at the last check."]);
+    let work = state.works.get(&slug).unwrap();
+    let sidecar = work.sidecar();
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let mut headers = accepting("identity");
+    let SentBook::Document { tag: Some(tag), .. } =
+        sent_book(&sent, &state, &work, &sidecar, &Access::Every, &headers).unwrap()
+    else {
+        panic!("expected a tagged document");
+    };
+    let kept: Vec<std::path::PathBuf> = std::fs::read_dir(state.book_cache_dir())
+        .expect("books are kept")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept.len(), 1, "the book's read file: {kept:?}");
+    let old = two_days_ago();
+    backdate(&kept[0], old);
+    note_recorded_use(&kept[0], old);
+
+    let book_keys = books_of(&state.library.read(), &work).unwrap();
+    let revisions = catalog_revisions(&state, &work, &Access::Every, &book_keys).unwrap();
+    let inputs = Inputs {
+        work: &work,
+        sidecar: &sidecar,
+        pinned_to: &sidecar.hub,
+        pins: &[],
+        book_keys: &book_keys,
+        characters: &HashSet::new(),
+        revisions: &revisions,
+    };
+    headers.insert(axum::http::header::IF_NONE_MATCH, tag.parse().unwrap());
+    let mut replacement = Some(taiyaku_read::test_support::epub(
+        &tmp,
+        "replacement.epub",
+        &["The replacement text."],
+    ));
+    let mut checked = 0;
+    let answered = sent_projection(&sent, &state, &inputs, &headers, || {
+        checked += 1;
+        if let Some(replacement) = replacement.take() {
+            std::fs::rename(replacement, tmp.join("tree/Book/Book v01.epub")).unwrap();
+        }
+        catalog_revisions(&state, &work, &Access::Every, &book_keys)
+    })
+    .unwrap();
+    assert!(checked > 0, "the 304 was checked against the catalog");
+    assert!(
+        matches!(answered, SentBook::Document { tag: None, .. }),
+        "built afresh and untagged, not answered 304"
+    );
+    assert_eq!(modified(&kept[0]), old, "a 304 found stale records no use");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_response_cache_hit_checks_for_replacement_during_recency_refresh() {
+    replacement_during_response_refresh(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_304_checks_for_replacement_during_recency_refresh() {
+    replacement_during_response_refresh(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_coding_checks_for_replacement_before_retaining_the_response() {
+    let tmp = crate::test_support::Fixture::new("book-cold-replaced");
+    let path = taiyaku_read::test_support::epub(&tmp, "en.epub", &["Before coding."]);
+    let state = confirmed_one_block_book(&tmp, "en.epub");
+    let replacement =
+        taiyaku_read::test_support::epub(&tmp, "replacement.epub", &["After coding."]);
+    check_cold_response_race(&state, "gzip", &BEFORE_CODING_ADMISSION, move || {
+        std::fs::rename(replacement, path).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_partial_response_checks_missing_editions_after_serialization() {
+    let tmp = crate::test_support::Fixture::new("book-cold-partial");
+    let state = shelf(&tmp, &[("en", &["The hub."]), ("ja", &["The edition."])]);
+    let hub_digest = crate::test_support::sha256_of(&tmp.join("en.epub"));
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE scan_entry SET sha256 = ?1, pages = 1 WHERE rel_path = 'en.epub'",
+            [&hub_digest],
+        )
+        .unwrap();
+    let path = tmp.join("ja.epub");
+    let away = tmp.join("away.epub");
+    for returns in [true, false] {
+        std::fs::rename(&path, &away).unwrap();
+        let (path, away) = (path.clone(), away.clone());
+        check_cold_response_race(&state, "gzip", &AFTER_COLD_SERIALIZATION, move || {
+            if returns {
+                std::fs::rename(away, path).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&path, &path).unwrap();
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+fn check_cold_response_race(
+    state: &crate::ServeState,
+    accept: &str,
+    hook: &'static std::thread::LocalKey<TestHook>,
+    change: impl FnOnce() + 'static,
+) {
+    let probe = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (body, tag) = sent_through(&probe, state, None);
+    assert!(tag.is_some(), "the stable document is tagged");
+    let before: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    assert!(
+        before["editions"]["en"]["progress_revision"].is_string(),
+        "the stable document has progress evidence"
+    );
+
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    hook.set(Some(Box::new(change)));
+    let (body, coding, tag) = sent_in(&sent, state, accept);
+    assert!(hook.take().is_none(), "the archive changed at the boundary");
+    assert!(tag.is_none(), "a stale cold response cannot claim a tag");
+    assert_eq!(coding, Coding::Identity);
+    let after: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut expected = before;
+    expected["editions"]["en"]
+        .as_object_mut()
+        .unwrap()
+        .remove("progress_revision");
+    assert_eq!(
+        after, expected,
+        "the document drops its stale progress evidence"
+    );
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 0, "the stale body is not retained");
+    assert_eq!(
+        sent.files.len(),
+        0,
+        "no stale validator keys are remembered"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn duplicate_verified_names_do_not_crowd_out_distinct_reads_or_alignments() {
+    let tmp = crate::test_support::Fixture::new("book-verified-dedup");
+    let state = shelf(
+        &tmp,
+        &[
+            ("en", &["The shared archive."]),
+            ("ja", &["The other archive."]),
+        ],
+    );
+    let work = state.works.get("t").unwrap();
+    let mut sidecar = (*work.sidecar()).clone();
+    for n in 0..USES_KEPT {
+        sidecar
+            .editions
+            .insert(format!("en-{n}"), sidecar.editions["en"].clone());
+    }
+    let inputs = Inputs {
+        work: &work,
+        sidecar: &sidecar,
+        pinned_to: "en",
+        pins: &[],
+        book_keys: &sidecar.editions.keys().cloned().collect(),
+        characters: &HashSet::new(),
+        revisions: &HashMap::new(),
+    };
+    let editions = book_editions(&inputs);
+    assert_eq!(editions.len(), USES_KEPT + 2, "aliases and both originals");
+    let projected = document(&state.book_cache_dir(), &inputs, &editions).unwrap();
+    let files = projected.files.expect("all archives were verified");
+    let relative = std::path::Path::new("");
+    let en = &sidecar.editions["en"].members[0].sha256;
+    let ja = &sidecar.editions["ja"].members[0].sha256;
+    let expected = [
+        read_file(relative, en).unwrap(),
+        read_file(relative, ja).unwrap(),
+        align_file(relative, en, en, &[]).unwrap(),
+        align_file(relative, en, ja, &[]).unwrap(),
+    ];
+    for key in expected {
+        assert!(files.contains(&key), "{key:?} survived the cap");
+    }
+    assert_eq!(files.len(), 4, "each verified name uses only one slot");
+}
+
+#[cfg(unix)]
+fn replacement_during_response_refresh(conditional: bool) {
+    let tmp = crate::test_support::Fixture::new("book-replaced-during-refresh");
+    let path = taiyaku_read::test_support::epub(&tmp, "en.epub", &["Before the refresh."]);
+    let state = confirmed_one_block_book(&tmp, "en.epub");
+    let books = state.book_cache_dir();
+    let kept = read_file(&books, &crate::test_support::sha256_of(&path)).unwrap();
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (body, tag) = sent_through(&sent, &state, None);
+    let tag = tag.expect("tagged before replacement");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&body.unwrap()).unwrap()["editions"]["en"]
+            ["progress_revision"]
+            .is_string(),
+        "the original edition has progress evidence"
+    );
+    let old = two_days_ago();
+    backdate(&kept, old);
+    note_recorded_use(&kept, old);
+    let replacement =
+        taiyaku_read::test_support::epub(&tmp, "replacement.epub", &["After the refresh."]);
+    BEFORE_USE_REFRESH.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            std::fs::rename(replacement, path).unwrap();
+        })));
+    });
+
+    let (body, tag) = sent_through(&sent, &state, conditional.then_some(tag.as_str()));
+    assert!(tag.is_none(), "a hit that goes stale cannot renew the tag");
+    let body = body.expect("the stale hit must send replacement text");
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("After the refresh.")
+    );
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["editions"]["en"]
+            .get("progress_revision")
+            .is_none(),
+        "the stale hit cannot supply progress evidence"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_read_of_a_replacement_does_not_credit_the_scanned_digest() {
+    let tmp = crate::test_support::Fixture::new("warm-replacement");
+    let books = tmp.join("books");
+    let cache = read_cache();
+    let (_, scanned, path, file) = kept_book(&tmp, &books, &cache, "Scanned before warm hit.");
+    let replacement =
+        taiyaku_read::test_support::epub(&tmp, "replacement.epub", &["Warm replacement."]);
+    let actual = crate::test_support::sha256_of(&replacement);
+    std::fs::rename(replacement, &path).unwrap();
+    let read = read_in(&cache, Some(&books), &scanned, &path).unwrap();
+    assert_eq!(read.archive.as_ref().unwrap().0, actual);
+    let old = two_days_ago();
+    backdate(&file, old);
+    note_recorded_use(&file, old);
+
+    let warm = read_in(&cache, Some(&books), &scanned, &path).unwrap();
+    assert!(Arc::ptr_eq(&read, &warm));
+    assert_eq!(modified(&file), old, "a different book was kept there");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_edition_response_hit_credits_only_verified_files() {
+    replacement_response_recency(false, RESPONSE_BUDGET, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_edition_304_without_a_retained_body_credits_only_verified_files() {
+    replacement_response_recency(true, 0, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_304_without_verified_keys_does_not_guess_files_from_the_catalog() {
+    replacement_response_recency(true, 0, true);
+}
+
+#[cfg(unix)]
+fn replacement_response_recency(conditional: bool, budget: usize, forget: bool) {
+    let tmp = crate::test_support::Fixture::new("response-replacement-recency");
+    let scanned_text = format!("Scanned hub for recency: {tmp:?}.");
+    let actual_text = format!("Actual hub for recency: {tmp:?}.");
+    let state = books_reading(
+        &tmp,
+        ("en", false, crate::test_support::library()),
+        &[&scanned_text],
+        &["그대로."],
+    );
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, budget));
+    let books = state.book_cache_dir();
+    let path = tmp.join("en.epub");
+    let scanned = crate::test_support::sha256_of(&path);
+    let ko = crate::test_support::sha256_of(&tmp.join("ko.epub"));
+    sent_through(&sent, &state, None);
+    let replacement = taiyaku_read::test_support::epub(&tmp, "replacement.epub", &[&actual_text]);
+    let actual = crate::test_support::sha256_of(&replacement);
+    // Another path populated the replacement's read projection. This
+    // request bypasses it because it was opened with the scanned digest.
+    read_in(&read_cache(), Some(&books), &actual, &replacement).unwrap();
+    std::fs::rename(replacement, path).unwrap();
+    let (body, tag) = sent_through(&sent, &state, None);
+    let (body, tag) = (body.unwrap(), tag.expect("the replacement is verified"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Actual hub for recency:")
+    );
+    assert_eq!(holds(&sent, &tag).1, budget != 0);
+
+    let unused = [
+        read_file(&books, &scanned).unwrap(),
+        read_file(&books, &actual).unwrap(),
+        align_file(&books, &scanned, &ko, &[]).unwrap(),
+    ];
+    let used = [
+        read_file(&books, &ko).unwrap(),
+        align_file(&books, &actual, &ko, &[]).unwrap(),
+    ];
+    let old = two_days_ago();
+    for file in unused.iter().chain(&used) {
+        backdate(file, old);
+        note_recorded_use(file, old);
+    }
+    let reads = HeldReads::of(&scanned, 0);
+    let hashes = ARCHIVE_HASHES.with(std::cell::Cell::get);
+    let empty = Mutex::new(ResponseCache::new(RESPONSE_KEPT, budget));
+    let before = std::time::SystemTime::now();
+    let (again, again_tag) = sent_through(
+        if forget { &empty } else { &sent },
+        &state,
+        conditional.then_some(tag.as_str()),
+    );
+    assert_eq!(again_tag.as_ref(), Some(&tag));
+    if conditional {
+        assert!(again.is_none(), "answered 304");
+    } else {
+        assert_eq!(again.unwrap().as_ptr(), body.as_ptr(), "served from memory");
+    }
+    assert_eq!(
+        reads.missed(),
+        0,
+        "the fast path does not read the replacement"
+    );
+    assert_eq!(
+        ARCHIVE_HASHES.with(std::cell::Cell::get),
+        hashes,
+        "the fast path does not hash archives"
+    );
+    for file in &unused {
+        assert_eq!(modified(file), old, "the response did not use {file:?}");
+    }
+    for file in &used {
+        if forget {
+            assert_eq!(modified(file), old, "no verified keys for the validator");
+        } else {
+            assert!(modified(file) >= before, "the response used {file:?}");
+        }
+    }
 }
 
 #[test]
@@ -4139,7 +5442,7 @@ fn sent_editions(body: &[u8]) -> Vec<String> {
 #[cfg(unix)]
 #[test]
 fn a_document_kept_under_its_tag_is_sent_without_reading_a_book() {
-    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let tmp = crate::test_support::Fixture::new("book-sent-kept");
     let paragraphs: &[&str] = &["Sent again without a read."];
     let state = shelf(&tmp, &[("en", paragraphs)]);
@@ -4161,7 +5464,7 @@ fn a_document_kept_under_its_tag_is_sent_without_reading_a_book() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_document_that_left_an_edition_out_is_not_kept_and_its_tag_moves_when_the_file_returns() {
-    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let tmp = crate::test_support::Fixture::new("book-sent-file-back");
     let state = three_pinned(&tmp, "left out, then back").await;
     let ko = tmp.join("ko.epub");
@@ -4194,7 +5497,7 @@ async fn a_document_that_left_an_edition_out_is_not_kept_and_its_tag_moves_when_
 #[tokio::test]
 async fn a_cached_document_cannot_revalidate_after_an_edition_goes_missing() {
     let _whole = KeptWhole::hold();
-    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let tmp = crate::test_support::Fixture::new("book-sent-untagged");
     let state = three_pinned(&tmp, "read, then gone").await;
     let (_, tag) = sent_through(&sent, &state, None);
@@ -4271,15 +5574,29 @@ async fn a_book_images_tag_carries_its_format_version() {
     assert!(tag.contains(&version), "{tag} carries {version}");
 }
 
-/// The digest [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
-/// expects of its fixture under [`BOOK_CACHE_VERSION`].
-const KEPT_OUTPUT: (u32, &str) = (
+/// The digest [`a_change_to_the_reading_kept_on_disk_bumps_book_read_version`]
+/// expects of its two books under [`BOOK_READ_VERSION`].
+const KEPT_READ: (u32, &str) = (
     6,
-    "fc97337c03813e1fe3537ed07dd8074eb937ec23e3344138f8fa4fa4c6df5188",
+    "0708f71b38e8aa96dbf1ffdbdab1a15b1fe6c47f38dd7f398c8cc253080ca9e6",
 );
 
-/// The aligner-only pair [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
-/// aligns: a 1:2 split (3), a 2:1 merge (4, 5), a block the translation lacks
+/// The digest [`a_change_to_the_aligner_kept_on_disk_bumps_book_align_version`]
+/// expects of its alignments under [`BOOK_ALIGN_VERSION`].
+const KEPT_ALIGNMENT: (u32, &str) = (
+    1,
+    "98999f188e7dd776c59aa51c70d0d59de13c2e6f984a96eaaa8c52cd423f4bb9",
+);
+
+/// The pin [`a_change_to_the_aligner_kept_on_disk_bumps_book_align_version`]
+/// aligns [`LONG_EN`] through, as well as with none: the translator's note,
+/// which the translation lacks, held to the line after it, so the alignment
+/// through it differs from the one without and both paths are digested.
+const LONG_PIN: (usize, usize) = (6, 6);
+
+/// The pair [`a_change_to_the_aligner_kept_on_disk_bumps_book_align_version`]
+/// aligns, built from block texts alone so that no change to the reading
+/// moves it: a 1:2 split (3), a 2:1 merge (4, 5), a block the translation lacks
 /// (6) and every anchor kind, set where the variance, the skip cost and the
 /// straight-quote rule each decide a link.
 const LONG_EN: [&str; 15] = [
@@ -4319,7 +5636,7 @@ const LONG_FR: [&str; 15] = [
     "Ils partirent ensemble.",
 ];
 
-/// The French book of [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]:
+/// The French book of [`a_change_to_the_reading_kept_on_disk_bumps_book_read_version`]:
 /// a page of its own, then a heading, bold, a superscript and a subscript, a
 /// note reference, an image in a link, two numbered verse lines and the note.
 const KEPT_FR: &str = concat!(
@@ -4335,11 +5652,12 @@ const KEPT_FR: &str = concat!(
 );
 
 #[test]
-fn a_change_to_the_output_kept_on_disk_bumps_book_cache_version() {
+fn a_change_to_the_reading_kept_on_disk_bumps_book_read_version() {
     use taiyaku_read::{LinkTarget, MarkKind};
-    // Books and alignments are restored from disk under the version alone, so
-    // a reading or an aligner that now makes something else of a file would
-    // go unseen until the version moves.
+    // Books are restored from disk under the read version alone, so a reading
+    // that now makes something else of a file would go unseen until the
+    // version moves. The digest is over what is read alone: an aligner change
+    // leaves it as it is, and bumps only the alignment version (O781).
     let tmp = crate::test_support::Fixture::new("book-kept-output");
     let en = illustrated_epub(
         &tmp,
@@ -4366,21 +5684,19 @@ fn a_change_to_the_output_kept_on_disk_bumps_book_cache_version() {
             .0
     };
     let (en, fr) = (read(&en), read(&fr));
-    let found = align_afresh(&en.book.blocks, &fr.book.blocks, &[(1, 1)]);
-    let long = align_afresh(&blocks(&LONG_EN), &blocks(&LONG_FR), &[]);
-    let output = serde_json::to_string(&(&en, &fr, &*found, &*long)).expect("serializes");
+    let output = serde_json::to_string(&(&en, &fr)).expect("serializes");
     assert_eq!(
-        (BOOK_CACHE_VERSION, hex_digest(output.as_bytes()).as_str()),
-        KEPT_OUTPUT,
-        "what the reading or the aligner makes of this fixture has changed: bump \
-         BOOK_CACHE_VERSION, so the books and alignments kept on disk under the old version \
-         are read and aligned again, and set KEPT_OUTPUT to the new version and digest in the \
-         same commit"
+        (BOOK_READ_VERSION, hex_digest(output.as_bytes()).as_str()),
+        KEPT_READ,
+        "what the reading makes of this fixture has changed: bump BOOK_READ_VERSION, so the \
+         books kept on disk under the old version are read again (and, as their names carry \
+         it, every alignment aligned again), and set KEPT_READ to the new version and digest \
+         in the same commit"
     );
 
-    // Then what the fixture holds, so a reading or an aligner that changed
-    // fails on the version first, and a fixture that no longer holds a
-    // feature after the bump says which.
+    // Then what the fixture holds, so a reading that changed fails on the
+    // version first, and a fixture that no longer holds a feature after the
+    // bump says which.
     let marks: Vec<&MarkKind> = [&en, &fr]
         .iter()
         .flat_map(|read| &read.book.blocks)
@@ -4446,11 +5762,36 @@ fn a_change_to_the_output_kept_on_disk_bumps_book_cache_version() {
         "a title and a language",
         fr.book.title.is_some() && fr.book.language.is_some(),
     );
+}
 
+#[test]
+fn a_change_to_the_aligner_kept_on_disk_bumps_book_align_version() {
+    // Alignments are restored from disk under the two versions alone, so an
+    // aligner that now links these blocks otherwise would go unseen until the
+    // alignment version moves. The blocks are built here, not read, so a
+    // change to the reading leaves this digest as it is (O781).
+    let (en, fr) = (blocks(&LONG_EN), blocks(&LONG_FR));
+    let long = align_afresh(&en, &fr, &[]);
+    let pinned = align_afresh(&en, &fr, &[LONG_PIN]);
+    let output = serde_json::to_string(&(&*long, &*pinned)).expect("serializes");
+    assert_eq!(
+        (BOOK_ALIGN_VERSION, hex_digest(output.as_bytes()).as_str()),
+        KEPT_ALIGNMENT,
+        "what the aligner makes of this fixture has changed: bump BOOK_ALIGN_VERSION, so the \
+         alignments kept on disk under the old version are aligned again, and set \
+         KEPT_ALIGNMENT to the new version and digest in the same commit"
+    );
+
+    // Then what the fixture holds, as the reading's test checks its own.
+    let holds = |what: &str, found: bool| assert!(found, "the fixture holds {what}");
     let shaped = |a: usize, b: usize| long.blocks.iter().any(|l| (l.a.len(), l.b.len()) == (a, b));
     holds(
         "a split, a merge and a block one side lacks",
         shaped(1, 2) && shaped(2, 1) && shaped(1, 0),
+    );
+    holds(
+        "a pin that moves the alignment",
+        pinned.blocks != long.blocks,
     );
 }
 
@@ -4598,7 +5939,7 @@ fn header_of_any(
 #[cfg(unix)]
 #[test]
 fn a_kept_document_is_compressed_once_in_each_coding_it_is_asked_in() {
-    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let tmp = crate::test_support::Fixture::new("book-sent-compressed-once");
     let state = a_long_book(&tmp, 40);
     let count = || COMPRESSIONS.with(std::cell::Cell::get);
@@ -4628,7 +5969,7 @@ fn a_kept_document_is_compressed_once_in_each_coding_it_is_asked_in() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_document_sent_compressed_decodes_to_the_document_and_is_what_the_layer_sends() {
-    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
     let tmp = crate::test_support::Fixture::new("book-sent-decodes");
     let state = a_long_book(&tmp, 400);
     let (plain, coding, _) = sent_in(&sent, &state, "identity");
@@ -4898,4 +6239,909 @@ fn gunzipped(gzip: &[u8]) -> Vec<u8> {
     std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gzip), &mut plain)
         .expect("a gzip stream");
     plain
+}
+
+/// One edition of `paragraphs` paragraphs that compress poorly, so a coding
+/// of it is a good part of its size.
+#[cfg(unix)]
+fn a_noisy_book(dir: &std::path::Path, paragraphs: usize) -> Arc<crate::ServeState> {
+    let text: Vec<String> = (0..paragraphs)
+        .map(|n| hex_digest(format!("{dir:?} {n}").as_bytes()))
+        .collect();
+    let text: Vec<&str> = text.iter().map(String::as_str).collect();
+    shelf(dir, &[("en", &text)])
+}
+
+/// `body` decoded from `coding`.
+#[cfg(unix)]
+fn decoded(body: &[u8], coding: Coding) -> Vec<u8> {
+    let mut out = Vec::new();
+    match coding {
+        Coding::Identity => out.extend_from_slice(body),
+        Coding::Gzip => {
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(body), &mut out)
+                .expect("a gzip stream");
+        }
+        Coding::Brotli => {
+            std::io::Read::read_to_end(
+                &mut brotli_decompressor::Decompressor::new(body, 4096),
+                &mut out,
+            )
+            .expect("a brotli stream");
+        }
+    }
+    out
+}
+
+/// What `sent` keeps, in bytes, and whether it keeps a document under `tag`.
+#[cfg(unix)]
+fn holds(sent: &Mutex<ResponseCache>, tag: &str) -> (usize, bool) {
+    let sent = sent.lock().unwrap();
+    (sent.size(), sent.kept.peek(&tag.to_string()).is_some())
+}
+
+#[test]
+fn a_kept_document_counts_the_bytes_it_holds_not_the_capacity_it_grew_to() {
+    let mut body = Vec::with_capacity(1 << 20);
+    body.extend_from_slice(&[b'x'; 100]);
+    let kept = Arc::new(Kept::new(body));
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    sent.lock().unwrap().keep("tag", &kept);
+    assert_eq!(kept.size(), 100);
+    let gzip = kept.in_coding(&sent, "tag", Coding::Gzip);
+    assert_eq!(kept.size(), 100 + gzip.len(), "a coding made since counts");
+    assert_eq!(
+        kept.in_coding(&sent, "tag", Coding::Gzip).as_ptr(),
+        gzip.as_ptr(),
+        "and is made once"
+    );
+    let brotli = kept.in_coding(&sent, "tag", Coding::Brotli).len();
+    assert_eq!(kept.size(), 100 + gzip.len() + brotli, "as does each");
+    drop(gzip);
+    drop(sent);
+    let Kept { body, codings, .. } = Arc::try_unwrap(kept).ok().expect("held once");
+    let Codings { gzip, brotli } = codings.into_inner().unwrap();
+    assert_eq!(
+        body.try_into_mut().expect("held once").capacity(),
+        100,
+        "the document kept holds its own bytes and no spare capacity"
+    );
+    for (coding, coded) in [("gzip", gzip), ("brotli", brotli)] {
+        let coded = coded.ready.expect("retained");
+        let len = coded.len();
+        assert_eq!(
+            coded.try_into_mut().expect("held once").capacity(),
+            len,
+            "its {coding} holds its own bytes too"
+        );
+    }
+}
+
+/// A document larger than the budget is sent, tagged and in the coding asked
+/// for, and is not kept; its tag still answers `304`.
+#[cfg(unix)]
+#[test]
+fn a_document_larger_than_the_budget_is_sent_whole_and_not_kept() {
+    let tmp = crate::test_support::Fixture::new("book-sent-over-budget");
+    let state = a_long_book(&tmp, 400);
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, 1024));
+    let (plain, coding, tag) = sent_in(&sent, &state, "identity");
+    assert_eq!(coding, Coding::Identity);
+    assert!(plain.len() > 1024, "the book is larger than the budget");
+    let tag = tag.expect("a document not kept is still tagged");
+    assert_eq!(holds(&sent, &tag), (0, false), "nor is it kept");
+
+    for (accept, coding) in [("br", Coding::Brotli), ("gzip", Coding::Gzip)] {
+        let (body, sent_coding, sent_tag) = sent_in(&sent, &state, accept);
+        assert_eq!(sent_coding, coding, "{accept}");
+        assert_eq!(sent_tag.as_ref(), Some(&tag), "{accept}");
+        assert!(decoded(&body, coding) == plain, "{accept} decodes to it");
+        assert_eq!(holds(&sent, &tag), (0, false), "{accept}");
+    }
+    assert_eq!(
+        sent_through(&sent, &state, Some(&tag)),
+        (None, Some(tag)),
+        "a document not kept is answered 304 all the same"
+    );
+}
+
+/// A coding made after a document was kept counts against the budget: the
+/// oldest document makes room for it, and it is sent again from what was
+/// kept while its document is.
+#[cfg(unix)]
+#[test]
+fn a_coding_made_after_a_document_was_kept_makes_room_from_the_oldest() {
+    let (one, two) = (
+        crate::test_support::Fixture::new("book-sent-budget-older"),
+        crate::test_support::Fixture::new("book-sent-budget-newer"),
+    );
+    let (older, newer) = (a_noisy_book(&one, 60), a_noisy_book(&two, 60));
+    let roomy = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (a, b) = (
+        sent_in(&roomy, &older, "identity").0.len(),
+        sent_in(&roomy, &newer, "identity").0.len(),
+    );
+    let brotli = sent_in(&roomy, &newer, "br").0.len();
+
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, a + b + brotli - 1));
+    let (_, _, older_tag) = sent_in(&sent, &older, "identity");
+    let (plain, _, newer_tag) = sent_in(&sent, &newer, "identity");
+    let (older_tag, newer_tag) = (older_tag.unwrap(), newer_tag.unwrap());
+    assert_eq!(
+        holds(&sent, &older_tag),
+        (a + b, true),
+        "both fit as they are"
+    );
+
+    let count = || COMPRESSIONS.with(std::cell::Cell::get);
+    let before = count();
+    let (first, coding, _) = sent_in(&sent, &newer, "br");
+    assert_eq!(coding, Coding::Brotli);
+    assert!(decoded(&first, coding) == plain);
+    assert_eq!(
+        holds(&sent, &older_tag),
+        (b + brotli, false),
+        "the coding pushed the older document out"
+    );
+    assert!(holds(&sent, &newer_tag).1, "and the newer is kept with it");
+    let (again, ..) = sent_in(&sent, &newer, "br");
+    assert_eq!(count() - before, 1, "the coding kept is sent again");
+    assert_eq!(again, first);
+}
+
+/// The request that builds and keeps a document, and makes its coding, trims
+/// for that coding too: the oldest document makes room for it.
+#[cfg(unix)]
+#[test]
+fn a_coding_made_by_the_request_that_kept_its_document_makes_room_from_the_oldest() {
+    let (one, two) = (
+        crate::test_support::Fixture::new("book-sent-budget-first-older"),
+        crate::test_support::Fixture::new("book-sent-budget-first-newer"),
+    );
+    let (older, newer) = (a_noisy_book(&one, 60), a_noisy_book(&two, 60));
+    let roomy = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (a, b) = (
+        sent_in(&roomy, &older, "identity").0.len(),
+        sent_in(&roomy, &newer, "identity").0.len(),
+    );
+    let brotli = sent_in(&roomy, &newer, "br").0.len();
+
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, a + b + brotli - 1));
+    let (_, _, older_tag) = sent_in(&sent, &older, "identity");
+    let (body, coding, newer_tag) = sent_in(&sent, &newer, "br");
+    assert_eq!((coding, body.len()), (Coding::Brotli, brotli));
+    assert_eq!(
+        holds(&sent, &older_tag.unwrap()),
+        (b + brotli, false),
+        "the coding made beside the newer document pushed the older out"
+    );
+    assert!(
+        holds(&sent, &newer_tag.unwrap()).1,
+        "and the newer is kept with it"
+    );
+}
+
+/// A coding made by a hit that its last check finds stale stays with its
+/// document, so that request trims for it all the same: the oldest document
+/// makes room, and what is kept fits the budget.
+#[cfg(unix)]
+#[test]
+fn a_coding_made_by_a_hit_found_stale_makes_room_from_the_oldest() {
+    let (one, two) = (
+        crate::test_support::Fixture::new("book-sent-budget-stale-older"),
+        crate::test_support::Fixture::new("book-sent-budget-stale-newer"),
+    );
+    // Books scanned, so each has catalog revisions for the last check to read.
+    let noisy = |dir: &std::path::Path| {
+        let text: Vec<String> = (0..60)
+            .map(|n| hex_digest(format!("{dir:?} {n}").as_bytes()))
+            .collect();
+        let text: Vec<&str> = text.iter().map(String::as_str).collect();
+        crate::test_support::one_book(dir, &text)
+    };
+    let (older, newer) = (noisy(&one), noisy(&two));
+    let sent_of =
+        |sent: &Mutex<ResponseCache>, (state, slug): &(Arc<crate::ServeState>, String), accept| {
+            let work = state.works.get(slug).unwrap();
+            match sent_book(
+                sent,
+                state,
+                &work,
+                &work.sidecar(),
+                &Access::Every,
+                &accepting(accept),
+            )
+            .expect("the book is sent")
+            {
+                SentBook::Document { body, tag, .. } => (body.len(), tag.expect("tagged")),
+                SentBook::Unchanged(tag) => panic!("no tag was sent, yet {tag} was answered 304"),
+            }
+        };
+    let roomy = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (a, b) = (
+        sent_of(&roomy, &older, "identity").0,
+        sent_of(&roomy, &newer, "identity").0,
+    );
+    let brotli = sent_of(&roomy, &newer, "br").0;
+
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, a + b + brotli - 1));
+    let older_tag = sent_of(&sent, &older, "identity").1;
+    let newer_tag = sent_of(&sent, &newer, "identity").1;
+    assert_eq!(
+        holds(&sent, &older_tag),
+        (a + b, true),
+        "both fit as they are"
+    );
+
+    let (state, slug) = &newer;
+    let work = state.works.get(slug).unwrap();
+    let sidecar = work.sidecar();
+    let book_keys = books_of(&state.library.read(), &work).unwrap();
+    let revisions = catalog_revisions(state, &work, &Access::Every, &book_keys).unwrap();
+    let inputs = Inputs {
+        work: &work,
+        sidecar: &sidecar,
+        pinned_to: &sidecar.hub,
+        pins: &[],
+        book_keys: &book_keys,
+        characters: &HashSet::new(),
+        revisions: &revisions,
+    };
+    let mut replacement = Some(taiyaku_read::test_support::epub(
+        &two,
+        "replacement.epub",
+        &["The replacement text."],
+    ));
+    let mut checked = 0;
+    let count = || COMPRESSIONS.with(std::cell::Cell::get);
+    let before = count();
+    let answered = sent_projection(&sent, state, &inputs, &accepting("br"), || {
+        checked += 1;
+        if let Some(replacement) = replacement.take() {
+            std::fs::rename(replacement, two.join("tree/Book/Book v01.epub")).unwrap();
+        }
+        catalog_revisions(state, &work, &Access::Every, &book_keys)
+    })
+    .unwrap();
+    assert!(checked > 0, "the hit was checked against the catalog");
+    assert_eq!(count() - before, 1, "the hit made its coding");
+    assert!(
+        matches!(
+            answered,
+            SentBook::Document {
+                tag: None,
+                coding: Coding::Identity,
+                ..
+            }
+        ),
+        "built afresh and untagged, not sent from the hit"
+    );
+    assert_eq!(
+        holds(&sent, &older_tag),
+        (b + brotli, false),
+        "the coding the stale hit made pushed the older document out"
+    );
+    assert!(holds(&sent, &newer_tag).1, "and the newer is kept with it");
+}
+
+/// A document whose coding takes it past the budget by itself is kept
+/// without that coding, so the older documents stay and it is not built
+/// again; the coding is made for each request that takes it.
+#[cfg(unix)]
+#[test]
+fn a_document_grown_past_the_budget_by_itself_is_kept_without_that_coding() {
+    let (one, two) = (
+        crate::test_support::Fixture::new("book-sent-budget-small"),
+        crate::test_support::Fixture::new("book-sent-budget-grown"),
+    );
+    let (small, large) = (a_long_book(&one, 2), a_noisy_book(&two, 200));
+    let roomy = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (a, c) = (
+        sent_in(&roomy, &small, "identity").0.len(),
+        sent_in(&roomy, &large, "identity").0.len(),
+    );
+    let brotli = sent_in(&roomy, &large, "br").0.len();
+    assert!(a < brotli, "the small document is smaller than the coding");
+
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, c + brotli - 1));
+    let (_, _, small_tag) = sent_in(&sent, &small, "identity");
+    let (plain, _, large_tag) = sent_in(&sent, &large, "identity");
+    let (small_tag, large_tag) = (small_tag.unwrap(), large_tag.unwrap());
+    assert_eq!(holds(&sent, &large_tag), (a + c, true));
+
+    let held = || {
+        let sent = sent.lock().unwrap();
+        sent.kept.peek(&large_tag).map(|kept| kept.body.as_ptr())
+    };
+    let built = held().expect("the large document is kept");
+    let count = || COMPRESSIONS.with(std::cell::Cell::get);
+    let before = count();
+    for round in 0..2 {
+        let (body, coding, tag) = sent_in(&sent, &large, "br");
+        assert_eq!((coding, tag.as_ref()), (Coding::Brotli, Some(&large_tag)));
+        assert!(
+            decoded(&body, coding) == plain,
+            "round {round}: sent all the same"
+        );
+        assert_eq!(
+            holds(&sent, &large_tag),
+            (a + c, true),
+            "round {round}: kept without the coding"
+        );
+        assert!(holds(&sent, &small_tag).1, "round {round}: the older stays");
+        assert_eq!(
+            held(),
+            Some(built),
+            "round {round}: and it is not built again"
+        );
+    }
+    assert_eq!(count() - before, 2, "the coding is made for each request");
+}
+
+/// Grown past the budget, a document keeps the codings that still fit: the
+/// smaller first, so as many as can are kept.
+#[test]
+fn a_document_grown_past_the_budget_keeps_the_codings_that_fit() {
+    let mut body = Vec::new();
+    for n in 0..400 {
+        body.extend_from_slice(hex_digest(n.to_string().as_bytes()).as_bytes());
+    }
+    let gzip = compressed(&body, Coding::Gzip);
+    let brotli = compressed(&body, Coding::Brotli);
+    let plain = body.len();
+    let (small, large) = if gzip.len() < brotli.len() {
+        ((Coding::Gzip, &gzip), (Coding::Brotli, &brotli))
+    } else {
+        ((Coding::Brotli, &brotli), (Coding::Gzip, &gzip))
+    };
+    let smaller = small.1.len();
+    for (budget, sizes) in [
+        (
+            plain + gzip.len() + brotli.len(),
+            plain + gzip.len() + brotli.len(),
+        ),
+        (plain + gzip.len() + brotli.len() - 1, plain + smaller),
+        (plain + smaller, plain + smaller),
+        (plain + smaller - 1, plain),
+    ] {
+        for order in [[large, small], [small, large]] {
+            let kept = Arc::new(Kept::new(body.clone()));
+            let mut sent = ResponseCache::new(RESPONSE_KEPT, budget);
+            sent.keep("tag", &kept);
+            for (coding, bytes) in order {
+                sent.admit("tag", &kept, coding, bytes);
+            }
+            assert_eq!(sent.size(), sizes, "a budget of {budget}");
+            let mut codings = kept.codings.lock().unwrap();
+            let (small, large) = codings.pair(small.0);
+            assert_eq!(small.ready.is_some(), sizes >= plain + smaller);
+            assert_eq!(
+                large.ready.is_some(),
+                sizes == plain + gzip.len() + brotli.len()
+            );
+        }
+    }
+}
+
+/// A coding made by a request for a document that has since been kept again
+/// under its tag, by another request that built it, leaves the newer one be.
+#[test]
+fn a_document_replaced_under_its_tag_is_not_trimmed_for_the_one_it_replaced() {
+    let older = Arc::new(Kept::new(vec![b'x'; 4000]));
+    let newer = Arc::new(Kept::new(vec![b'x'; 4000]));
+    let mut sent = ResponseCache::new(RESPONSE_KEPT, 5000);
+    sent.keep("\"t\"", &older);
+    sent.keep("\"t\"", &newer);
+    let sent = Mutex::new(sent);
+    let _ = older.in_coding(&sent, "\"t\"", Coding::Gzip);
+    let sent = sent.into_inner().unwrap();
+    let held = sent.kept.peek(&"\"t\"".to_string()).expect("kept");
+    assert!(Arc::ptr_eq(held, &newer), "the newer stays as it was");
+    assert_eq!(older.size(), 4000, "the displaced document admits nothing");
+}
+
+#[test]
+fn inserting_during_coding_admission_never_trims_for_a_refused_coding() {
+    let sent = Arc::new(Mutex::new(ResponseCache::new(16, 64_000)));
+    let plain: Vec<_> = (0_u32..969)
+        .flat_map(|n| hex_digest(&n.to_le_bytes()).into_bytes())
+        .take(62_000)
+        .collect();
+    let newer = Arc::new(Kept::new(plain));
+    {
+        let mut sent = sent.lock().unwrap();
+        sent.keep("older", &Arc::new(Kept::new(vec![b'o'; 1000])));
+        sent.keep("newer", &newer);
+    }
+    let inserting = Arc::clone(&sent);
+    BEFORE_CODING_ADMISSION.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            std::thread::spawn(move || {
+                inserting
+                    .try_lock()
+                    .expect("compression holds no response cache lock")
+                    .keep("third", &Arc::new(Kept::new(vec![b't'; 1000])));
+            })
+            .join()
+            .unwrap();
+        })));
+    });
+    let coded = newer.in_coding(&sent, "newer", Coding::Gzip);
+    assert!(
+        coded.len() > 2000,
+        "the coding cannot fit beside its document"
+    );
+    let sent = sent.lock().unwrap();
+    assert_eq!((sent.size(), sent.len()), (64_000, 3), "all identities fit");
+}
+
+#[test]
+fn a_coding_cannot_evict_its_own_document_after_a_newer_insert() {
+    // Both cases leave space for the smaller coding. In the first the larger
+    // could evict its own document; in the second only their sum would.
+    for (plain, small) in [(61_000, 1000), (59_000, 2000)] {
+        let gzip = (Coding::Gzip, bytes::Bytes::from(vec![0; 3000]));
+        let br = (Coding::Brotli, bytes::Bytes::from(vec![0; small]));
+        for order in [[&gzip, &br], [&br, &gzip]] {
+            let mut sent = ResponseCache::new(RESPONSE_KEPT, 64_000);
+            sent.keep("older", &Arc::new(Kept::new(vec![b'o'; 1000])));
+            let target = Arc::new(Kept::new(vec![b'x'; plain]));
+            sent.keep("target", &target);
+            let requested = sent.get("target").unwrap();
+            sent.keep("newest", &Arc::new(Kept::new(vec![b'n'; 1000])));
+            let _ = sent.get("newest");
+            let _ = sent.get("newest");
+
+            for (coding, body) in order {
+                sent.admit("target", &requested, *coding, body);
+                assert_eq!(
+                    sent.len(),
+                    3,
+                    "{plain} bytes, {coding:?}: all identities stay"
+                );
+            }
+            assert_eq!(sent.size(), plain + small + 2000);
+            let codings = target.codings.lock().unwrap();
+            assert_eq!(codings.brotli.ready.as_ref(), Some(&br.1));
+            assert!(codings.gzip.ready.is_none());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn overlapping_cold_responses_keep_the_first_publication_and_its_recency() {
+    let tmp = crate::test_support::Fixture::new("book-cold-publication");
+    let state = a_noisy_book(&tmp, 60);
+    let probe = Mutex::new(ResponseCache::new(RESPONSE_KEPT, 0));
+    let (plain, _, _) = sent_in(&probe, &state, "identity");
+    let (gzip, _, _) = sent_in(&probe, &state, "gzip");
+    let (br, _, _) = sent_in(&probe, &state, "br");
+    let newest_bytes = gzip.len() - br.len();
+    assert!(
+        newest_bytes > 1,
+        "gzip cannot fit beside both the target and the newest document"
+    );
+    let identities_and_br = plain.len() + br.len() + newest_bytes + 1;
+    for (accept, hook, extra_budget, retained_gzip) in [
+        ("gzip", &BEFORE_CODING_ADMISSION, 0, 0),
+        ("identity", &AFTER_COLD_SERIALIZATION, 0, 0),
+        ("br", &BEFORE_CODING_ADMISSION, 0, 0),
+        ("gzip", &BEFORE_CODING_ADMISSION, br.len() - 1, 0),
+        ("gzip", &BEFORE_CODING_ADMISSION, gzip.len(), gzip.len()),
+    ] {
+        let budget = identities_and_br + extra_budget;
+        let sent = Arc::new(Mutex::new(ResponseCache::new(RESPONSE_KEPT, budget)));
+        sent.lock()
+            .unwrap()
+            .keep("older", &Arc::new(Kept::new(vec![b'o'])));
+        let first = Arc::new(OnceLock::new());
+        let publish = Arc::clone(&first);
+        let (other, state_for_other) = (Arc::clone(&sent), Arc::clone(&state));
+        hook.set(Some(Box::new(move || {
+            assert_eq!(
+                other.try_lock().unwrap().len(),
+                1,
+                "the late request has not published"
+            );
+            let (br, coding, tag) = sent_in(&other, &state_for_other, "br");
+            let tag = tag.expect("the first publication has a validator");
+            assert_eq!(coding, Coding::Brotli);
+            let mut other = other.try_lock().unwrap();
+            let kept = Arc::clone(other.kept.peek(&tag).unwrap());
+            publish.set((tag, kept, br)).ok().unwrap();
+            other.keep("newest", &Arc::new(Kept::new(vec![b'n'; newest_bytes])));
+        })));
+        let lookup = Arc::clone(&sent);
+        BEFORE_COLD_COMPARISON.set(Some(Box::new(move || {
+            std::thread::spawn(move || {
+                let mut lookup = lookup
+                    .try_lock()
+                    .expect("body comparison holds no response cache lock");
+                assert!(lookup.get("newest").is_some(), "an unrelated lookup works");
+            })
+            .join()
+            .unwrap();
+        })));
+        let (body, coding, tag) = sent_in(&sent, &state, accept);
+        assert!(BEFORE_COLD_COMPARISON.take().is_none());
+        let (first_tag, first_kept, first_br) = first.get().expect("the first request published");
+        assert_eq!(tag.as_ref(), Some(first_tag));
+        assert_eq!(decoded(&body, coding), plain);
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            (sent.len(), sent.size()),
+            (3, identities_and_br + retained_gzip),
+            "{accept} with {extra_budget} extra bytes: all identities and Brotli stay"
+        );
+        let held = sent.kept.peek(first_tag).unwrap();
+        assert!(
+            Arc::ptr_eq(held, first_kept),
+            "{accept}: the first entry stays"
+        );
+        assert_eq!(
+            sent.kept.newer_values(first_tag).count(),
+            1,
+            "{accept}: no promotion"
+        );
+        let codings = held.codings.lock().unwrap();
+        assert_eq!(
+            codings.brotli.ready.as_ref().unwrap().as_ptr(),
+            first_br.as_ptr()
+        );
+        assert_eq!(
+            codings.gzip.ready.as_ref().map_or(0, bytes::Bytes::len),
+            retained_gzip
+        );
+        if coding == Coding::Identity {
+            assert_eq!(body.as_ptr(), first_kept.body.as_ptr());
+        }
+        if coding == Coding::Brotli {
+            assert_eq!(body.as_ptr(), first_br.as_ptr());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_comparison_cannot_admit_into_or_republish_over_a_replacement() {
+    let tmp = crate::test_support::Fixture::new("book-cold-displaced");
+    let state = a_long_book(&tmp, 10);
+    let probe = Mutex::new(ResponseCache::new(RESPONSE_KEPT, 0));
+    let (plain, _, tag) = sent_in(&probe, &state, "identity");
+    let tag = tag.unwrap();
+    for replace in [true, false] {
+        let sent = Arc::new(Mutex::new(ResponseCache::new(2, RESPONSE_BUDGET)));
+        let first = Arc::new(Kept::new(plain.to_vec()));
+        let replacement = Arc::new(Kept::new(b"replacement".to_vec()));
+        let (publish, held, first_tag) = (Arc::clone(&sent), Arc::clone(&first), tag.clone());
+        BEFORE_CODING_ADMISSION.set(Some(Box::new(move || {
+            publish.try_lock().unwrap().keep(&first_tag, &held);
+        })));
+        let (publish, next, first_tag) = (Arc::clone(&sent), Arc::clone(&replacement), tag.clone());
+        BEFORE_COLD_COMPARISON.set(Some(Box::new(move || {
+            let mut publish = publish
+                .try_lock()
+                .expect("a writer can displace the snapshot during comparison");
+            if replace {
+                publish.keep(&first_tag, &next);
+            } else {
+                publish.keep("other", &next);
+            }
+            publish.keep("newest", &Arc::new(Kept::new(b"newest".to_vec())));
+        })));
+
+        let (body, coding, late_tag) = sent_in(&sent, &state, "gzip");
+        assert!(BEFORE_COLD_COMPARISON.take().is_none());
+        assert_eq!(coding, Coding::Gzip);
+        assert_eq!(decoded(&body, coding), plain);
+        assert_eq!(
+            late_tag.as_ref(),
+            Some(&tag),
+            "the inputs are still current"
+        );
+        let sent = sent.lock().unwrap();
+        let replacement_tag = if replace { tag.clone() } else { "other".into() };
+        assert!(Arc::ptr_eq(
+            sent.kept
+                .peek(&replacement_tag)
+                .expect("the competing entry is still held"),
+            &replacement
+        ));
+        assert_eq!(sent.kept.peek(&tag).is_some(), replace);
+        assert_eq!(
+            first.size(),
+            plain.len(),
+            "the displaced body gained no coding"
+        );
+        assert_eq!(sent.size(), b"replacement".len() + b"newest".len());
+        assert_eq!(sent.kept.newer_values(&replacement_tag).count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_comparison_rechecks_archive_freshness_before_admission() {
+    let tmp = crate::test_support::Fixture::new("book-cold-comparison-stale");
+    let path = taiyaku_read::test_support::epub(&tmp, "en.epub", &["Before comparison."]);
+    let state = confirmed_one_block_book(&tmp, "en.epub");
+    let replacement =
+        taiyaku_read::test_support::epub(&tmp, "replacement.epub", &["After comparison."]);
+    let probe = Mutex::new(ResponseCache::new(RESPONSE_KEPT, 0));
+    let (plain, _, tag) = sent_in(&probe, &state, "identity");
+    let tag = tag.unwrap();
+    let mut expected: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    assert!(
+        expected["editions"]["en"]
+            .as_object_mut()
+            .unwrap()
+            .remove("progress_revision")
+            .is_some()
+    );
+    let sent = Arc::new(Mutex::new(ResponseCache::new(
+        RESPONSE_KEPT,
+        RESPONSE_BUDGET,
+    )));
+    let first = Arc::new(Kept::new(plain.to_vec()));
+    let (publish, held, first_tag) = (Arc::clone(&sent), Arc::clone(&first), tag.clone());
+    BEFORE_CODING_ADMISSION.set(Some(Box::new(move || {
+        publish.try_lock().unwrap().keep(&first_tag, &held);
+    })));
+    BEFORE_COLD_COMPARISON.set(Some(Box::new(move || {
+        std::fs::rename(replacement, path).unwrap();
+    })));
+
+    let (body, coding, late_tag) = sent_in(&sent, &state, "gzip");
+    assert!(BEFORE_COLD_COMPARISON.take().is_none());
+    assert!(late_tag.is_none(), "the archive changed during comparison");
+    assert_eq!(coding, Coding::Identity);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        expected
+    );
+    let sent = sent.lock().unwrap();
+    assert!(Arc::ptr_eq(sent.kept.peek(&tag).unwrap(), &first));
+    assert_eq!(sent.size(), plain.len(), "no stale coding was retained");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_cold_coding_does_not_attach_to_different_serialized_bytes() {
+    let tmp = crate::test_support::Fixture::new("book-cold-different-bytes");
+    let state = a_long_book(&tmp, 10);
+    let probe = Mutex::new(ResponseCache::new(RESPONSE_KEPT, 0));
+    let (plain, _, tag) = sent_in(&probe, &state, "identity");
+    let tag = tag.unwrap();
+    let sent = Arc::new(Mutex::new(ResponseCache::new(
+        RESPONSE_KEPT,
+        RESPONSE_BUDGET,
+    )));
+    let original = Arc::new(Kept::new(br#"{"title":"First publication"}"#.to_vec()));
+    let (insert, held, first_tag) = (Arc::clone(&sent), Arc::clone(&original), tag.clone());
+    BEFORE_CODING_ADMISSION.set(Some(Box::new(move || {
+        insert.try_lock().unwrap().keep(&first_tag, &held);
+    })));
+
+    let (body, coding, late_tag) = sent_in(&sent, &state, "gzip");
+    assert_eq!(coding, Coding::Gzip);
+    assert_eq!(
+        decoded(&body, coding),
+        plain,
+        "the coding matches the late body"
+    );
+    assert!(
+        late_tag.is_none(),
+        "different bytes do not share the first validator"
+    );
+    let sent = sent.lock().unwrap();
+    assert!(Arc::ptr_eq(sent.kept.peek(&tag).unwrap(), &original));
+    assert_eq!(
+        sent.size(),
+        original.body.len(),
+        "no incompatible coding was retained"
+    );
+}
+
+#[test]
+fn a_same_coding_waiter_shares_the_result_through_admission() {
+    use std::time::Duration;
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, 8000));
+    let kept = Arc::new(Kept::new(vec![b'x'; 4000]));
+    sent.lock().unwrap().keep("tag", &kept);
+    std::thread::scope(|scope| {
+        let (pause, paused, resume) = pause_worker();
+        let (sent, kept) = (&sent, &kept);
+        let maker = scope.spawn(move || {
+            BEFORE_CODING_ADMISSION.set(Some(Box::new(pause)));
+            let body = kept.in_coding(sent, "tag", Coding::Gzip);
+            assert_eq!(COMPRESSIONS.with(std::cell::Cell::get), 1);
+            body
+        });
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (joined, waiting) = std::sync::mpsc::channel();
+        let waiter = scope.spawn(move || {
+            BEFORE_CODING_WAIT.set(Some(Box::new(move || joined.send(()).unwrap())));
+            let body = kept.in_coding(sent, "tag", Coding::Gzip);
+            assert_eq!(COMPRESSIONS.with(std::cell::Cell::get), 0);
+            assert_eq!(sent.lock().unwrap().size(), 4000 + body.len());
+            body
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The waiter reached the very slot the maker is filling, but it
+        // cannot see a result until that coding has been accounted for.
+        let pending = kept
+            .codings
+            .try_lock()
+            .unwrap()
+            .gzip
+            .pending
+            .upgrade()
+            .unwrap();
+        assert!(
+            pending.get().is_none(),
+            "no result published before admission"
+        );
+        assert_eq!(
+            sent.try_lock().unwrap().size(),
+            4000,
+            "only identity counts"
+        );
+        resume.send(()).unwrap();
+        let made = maker.join().unwrap();
+        let shared = waiter.join().unwrap();
+        assert_eq!(
+            made.as_ptr(),
+            shared.as_ptr(),
+            "the output allocation is shared"
+        );
+    });
+}
+
+/// What is kept is held to the budget as each document is kept, the oldest
+/// going first, and a document that fits exactly is kept.
+#[test]
+fn keeping_a_document_makes_room_from_the_oldest_and_one_of_the_budget_fits() {
+    let mut sent = ResponseCache::new(RESPONSE_KEPT, 3000);
+    for tag in ["a", "b", "c"] {
+        sent.keep(tag, &Arc::new(Kept::new(vec![b'x'; 1000])));
+    }
+    assert_eq!(
+        (sent.size(), sent.len()),
+        (3000, 3),
+        "three of the budget fit"
+    );
+    let _ = sent.get("a");
+    sent.keep("d", &Arc::new(Kept::new(vec![b'x'; 1000])));
+    assert_eq!((sent.size(), sent.len()), (3000, 3));
+    assert!(
+        sent.kept.peek(&"b".to_string()).is_none(),
+        "b, the oldest, went"
+    );
+    sent.keep("e", &Arc::new(Kept::new(vec![b'x'; 3000])));
+    assert_eq!(
+        sent.len(),
+        1,
+        "a document of the whole budget is kept alone"
+    );
+    sent.keep("f", &Arc::new(Kept::new(vec![b'x'; 3001])));
+    assert!(
+        sent.kept.peek(&"f".to_string()).is_none(),
+        "one over it is not"
+    );
+    assert!(
+        sent.kept.peek(&"e".to_string()).is_some(),
+        "nor does it push out what is kept"
+    );
+}
+
+/// The cache [`get_book`] keeps holds at most 64 MiB, each coding made since
+/// a document was kept counted, and at most sixteen documents however small.
+#[test]
+fn the_book_response_cache_holds_at_most_64_mib_and_sixteen_documents() {
+    const MIB: usize = 1024 * 1024;
+    let mut sent = ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET);
+    for n in 0..16 {
+        let (tag, kept) = (n.to_string(), Arc::new(Kept::new(vec![b'x'; 3 * MIB])));
+        sent.keep(&tag, &kept);
+        // Codings of a set size, as a request makes them after the keep.
+        for coding in [Coding::Gzip, Coding::Brotli] {
+            sent.admit(&tag, &kept, coding, &bytes::Bytes::from(vec![0; MIB]));
+        }
+        assert!(sent.size() <= 64 * MIB, "{} kept after {n}", sent.size());
+    }
+    assert_eq!(
+        (sent.size(), sent.len()),
+        (60 * MIB, 12),
+        "twelve documents of 5 MiB with their codings, and no thirteenth"
+    );
+
+    let mut small = ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET);
+    for n in 0..17 {
+        small.keep(&n.to_string(), &Arc::new(Kept::new(vec![b'x'; 100])));
+    }
+    assert_eq!(small.len(), 16, "sixteen documents at most");
+}
+
+/// A pin moves the tag and leaves the document of the pins before it kept,
+/// as any older document is, until the budget needs its room.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_older_pin_revision_is_kept_until_the_budget_needs_its_room() {
+    let tmp = crate::test_support::Fixture::new("book-sent-budget-pins");
+    let state = three_pinned(&tmp, "pinned twice").await;
+    let pin = r#"{"edition": "ja", "hub": "en", "hub_block": 2, "block": 2}"#;
+    let unpin = r#"{"edition": "ja", "hub": "en", "hub_block": 2}"#;
+    let roomy = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let (old, _, old_tag) = sent_in(&roomy, &state, "identity");
+    assert_eq!(put(&state, reader(), pin).await, StatusCode::NO_CONTENT);
+    let (new, _, new_tag) = sent_in(&roomy, &state, "identity");
+    let gzip = sent_in(&roomy, &state, "gzip").0.len();
+    let (old_tag, new_tag) = (old_tag.unwrap(), new_tag.unwrap());
+    assert_ne!(new_tag, old_tag, "the pin moved the tag");
+    assert_eq!(put(&state, reader(), unpin).await, StatusCode::NO_CONTENT);
+
+    let sent = Mutex::new(ResponseCache::new(
+        RESPONSE_KEPT,
+        old.len() + new.len() + gzip - 1,
+    ));
+    assert_eq!(
+        sent_in(&sent, &state, "identity").2.as_ref(),
+        Some(&old_tag)
+    );
+    assert_eq!(put(&state, reader(), pin).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        sent_in(&sent, &state, "identity").2.as_ref(),
+        Some(&new_tag)
+    );
+    assert_eq!(
+        holds(&sent, &old_tag),
+        (old.len() + new.len(), true),
+        "the older revision is kept beside the newer"
+    );
+
+    let (body, coding, _) = sent_in(&sent, &state, "gzip");
+    assert!(decoded(&body, coding) == new);
+    assert!(!holds(&sent, &old_tag).1, "the older revision made room");
+    assert!(holds(&sent, &new_tag).1, "for the newer one's coding");
+}
+
+/// Requests at once, for several documents in every coding, under a budget
+/// with room for about two: each is sent its own document, and what is kept
+/// once they are done fits the budget.
+#[cfg(unix)]
+#[test]
+fn requests_at_once_are_each_sent_their_document_and_leave_the_budget_kept() {
+    let dirs: Vec<_> = (0..4)
+        .map(|n| crate::test_support::Fixture::new(&format!("book-sent-budget-at-once-{n}")))
+        .collect();
+    let states: Vec<_> = dirs.iter().map(|dir| a_noisy_book(dir, 40)).collect();
+    let roomy = Mutex::new(ResponseCache::new(RESPONSE_KEPT, RESPONSE_BUDGET));
+    let plains: Vec<bytes::Bytes> = states
+        .iter()
+        .map(|state| sent_in(&roomy, state, "identity").0)
+        .collect();
+    let budget = plains.iter().map(bytes::Bytes::len).max().unwrap() * 3;
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT, budget));
+    std::thread::scope(|scope| {
+        for round in 0..3 {
+            for (state, plain) in states.iter().zip(&plains) {
+                for (accept, coding) in [
+                    ("identity", Coding::Identity),
+                    ("gzip", Coding::Gzip),
+                    ("br", Coding::Brotli),
+                ] {
+                    let sent = &sent;
+                    scope.spawn(move || {
+                        let (body, sent_coding, tag) = sent_in(sent, state, accept);
+                        assert_eq!(sent_coding, coding, "round {round}, {accept}");
+                        assert!(tag.is_some(), "round {round}, {accept}");
+                        assert!(decoded(&body, coding) == *plain, "round {round}, {accept}");
+                    });
+                }
+            }
+        }
+    });
+    let sent = sent.into_inner().unwrap();
+    assert!(sent.size() <= budget, "{} kept over {budget}", sent.size());
+    assert!(sent.len() >= 1, "and the newest is kept");
 }

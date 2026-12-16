@@ -2578,12 +2578,13 @@ fn a_tile_tag_is_its_cache_file_name() {
     }
 }
 
-/// A book image's version names its member and how book images are sent.
+/// A book image's version names its member and how book images are read and
+/// sent, the read version, and not the alignment version (O781).
 #[test]
 fn a_book_image_version_names_the_member_and_the_format() {
     assert_eq!(
         book_image_version("abc"),
-        format!("abc-b{}", crate::book::BOOK_CACHE_VERSION)
+        format!("abc-b{}", crate::book::BOOK_READ_VERSION)
     );
     assert_ne!(book_image_version("abc"), book_image_version("abd"));
 }

@@ -183,9 +183,12 @@ fn untagged(stem: &str) -> &str {
 }
 
 /// The first digest of a book cache file's stem: a parsed book
-/// `{digest}-read-v{n}`, or an alignment of two books
-/// `{digest}-{digest_b}-{pins}-align-v{n}`, `pins` the digest of its pinned
-/// anchors. An alignment goes with its first book.
+/// `{digest}-read-v{n}`, named by the read version, or an alignment of two
+/// books `{digest}-{digest_b}-{pins}-align-r{n}-v{m}`, `pins` the digest of
+/// its pinned anchors, named by the read version and the alignment version
+/// (`book::align_file_at`). An alignment goes with its first book. The shape
+/// before the versions split, `…-align-v{n}`, is read too, so the files an
+/// older build kept are swept like any other key rather than left unparsed.
 fn book_key(stem: &str) -> Option<&str> {
     let (digest, rest) = split_digest(stem)?;
     let rest = rest.strip_prefix('-')?;
@@ -194,7 +197,17 @@ fn book_key(stem: &str) -> Option<&str> {
     }
     let (_, rest) = split_digest(rest)?;
     let (_, rest) = split_digest(rest.strip_prefix('-')?)?;
-    let version = rest.strip_prefix("-align-v")?;
+    let versions = rest.strip_prefix("-align-")?;
+    let version = match versions.strip_prefix('r') {
+        Some(both) => {
+            let (read, align) = both.split_once("-v")?;
+            if !digits(read) {
+                return None;
+            }
+            align
+        }
+        None => versions.strip_prefix('v')?,
+    };
     digits(version).then_some(digest)
 }
 
@@ -242,11 +255,12 @@ pub(crate) struct Swept {
     /// Keyed files deleted, least recently used first, to bring `left` to the
     /// cap.
     evicted: Tally,
-    /// Every regular file still in the cache, whatever its name.
+    /// Regular files left from the listing, with updated sizes for candidates
+    /// found changed.
     left: Tally,
     /// The files of `left` whose name does not parse.
     unrecognised: u64,
-    /// The files of `left` that were to go and could not be deleted.
+    /// The files of `left` that could not be checked or deleted.
     undeleted: u64,
     /// The first of those failures, naming its file.
     first_failure: Option<String>,
@@ -262,20 +276,48 @@ impl Swept {
 /// A regular file the listing found.
 struct Listed {
     path: PathBuf,
+    stamp: FileStamp,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
     bytes: u64,
     modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn of(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        })
+    }
 }
 
 /// Sweep `dirs` against the digests `library`'s members hold, then evict keyed
-/// files down to `cap`, 0 for none, counting every file left ([`evict`]).
+/// files down to `cap`, 0 for none, against the listing's tally ([`evict`]).
 ///
-/// The listing comes before the digest read. A rendering is written for a
-/// digest the store already holds, so a listed file's digest is in the read
-/// that follows unless its member has gone since. Read first, a member added
-/// and rendered between the read and the listing would lose its new file.
+/// Read the digests after listing so files made for just-added members
+/// cannot be mistaken for orphans.
 ///
 /// A failed listing or digest read ends the sweep before any delete: an unread
-/// store is not an empty one. A failed delete stays in `left`, passed over.
+/// store is not an empty one. A candidate that cannot be checked or deleted
+/// stays in `left`, passed over.
 pub(crate) fn sweep_with(
     dirs: &[PathBuf],
     library: &taiyaku_library::Library,
@@ -299,27 +341,29 @@ pub(crate) fn sweep_with(
             Some(Parsed::Key { digest }) if !held.contains(digest) => &mut swept.orphans,
             // Told by age, as the pid cannot: in the container the server is
             // PID 1 on every start. A staging file of this process is younger
-            // than `started`, but one reusing a listed leftover's name goes.
-            Some(Parsed::Staging) if file.modified < started => &mut swept.leftovers,
+            // than `started`, including one reusing a listed leftover's name.
+            Some(Parsed::Staging) if file.stamp.modified < started => &mut swept.leftovers,
             Some(Parsed::Key { .. }) => {
                 kept_keys.push(file);
-                swept.left.add(file.bytes);
+                swept.left.add(file.stamp.bytes);
                 continue;
             }
             Some(Parsed::Staging) => {
-                swept.left.add(file.bytes);
+                swept.left.add(file.stamp.bytes);
                 continue;
             }
             None => {
                 swept.unrecognised += 1;
-                swept.left.add(file.bytes);
+                swept.left.add(file.stamp.bytes);
                 continue;
             }
         };
         match delete(file) {
-            Ok(()) => tally.add(file.bytes),
+            Ok(Removal::Deleted) => tally.add(file.stamp.bytes),
+            Ok(Removal::Gone) => {}
+            Ok(Removal::Changed(bytes)) => swept.left.add(bytes),
             Err(failure) => {
-                swept.left.add(file.bytes);
+                swept.left.add(file.stamp.bytes);
                 swept.failed(failure);
             }
         }
@@ -331,14 +375,13 @@ pub(crate) fn sweep_with(
 }
 
 /// Deletes keyed files, least recently used first, until `left` is at or
-/// under `cap` or none is left. Every regular file counts in `left`, since
-/// each takes the disk, but only a keyed file is the cache's to remake: so
-/// files it may not evict that are over the cap alone leave the sweep over it.
-/// Ties go by name, so the order is total. A failed delete is passed over.
+/// under `cap` or none is left. The tally includes files the cache cannot
+/// evict, so it can remain above the cap. Ties go by name.
 fn evict(swept: &mut Swept, mut keys: Vec<&Listed>, cap: u64) {
     keys.sort_by(|a, b| {
-        a.modified
-            .cmp(&b.modified)
+        a.stamp
+            .modified
+            .cmp(&b.stamp.modified)
             .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
     });
     let mut oldest_first = keys.into_iter();
@@ -347,22 +390,44 @@ fn evict(swept: &mut Swept, mut keys: Vec<&Listed>, cap: u64) {
             break;
         };
         match delete(file) {
-            Ok(()) => {
-                swept.evicted.add(file.bytes);
-                swept.left.take(file.bytes);
+            Ok(Removal::Deleted) => {
+                swept.evicted.add(file.stamp.bytes);
+                swept.left.take(file.stamp.bytes);
+            }
+            Ok(Removal::Gone) => swept.left.take(file.stamp.bytes),
+            Ok(Removal::Changed(bytes)) => {
+                swept.left.take(file.stamp.bytes);
+                swept.left.add(bytes);
             }
             Err(failure) => swept.failed(failure),
         }
     }
 }
 
-/// Deletes `file`. One already gone counts as deleted: what the sweep wanted
-/// is done.
-fn delete(file: &Listed) -> Result<(), String> {
+enum Removal {
+    Deleted,
+    Gone,
+    Changed(u64),
+}
+
+/// Recheck the listed file just before unlinking. A refresh or a replacement
+/// belongs to a later sweep. The check and unlink are separate operations.
+fn delete(file: &Listed) -> Result<Removal, String> {
+    let failed = |error| format!("{}: {error}", file.path.display());
+    let metadata = match std::fs::symlink_metadata(&file.path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(Removal::Gone),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Removal::Gone),
+        Err(error) => return Err(failed(error)),
+    };
+    let stamp = FileStamp::of(&metadata).map_err(failed)?;
+    if stamp != file.stamp {
+        return Ok(Removal::Changed(stamp.bytes));
+    }
     match std::fs::remove_file(&file.path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("{}: {error}", file.path.display())),
+        Ok(()) => Ok(Removal::Deleted),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Removal::Gone),
+        Err(error) => Err(failed(error)),
     }
 }
 
@@ -389,14 +454,9 @@ fn list(dirs: &[PathBuf]) -> Result<Vec<Listed>, String> {
             if !metadata.is_file() {
                 continue;
             }
-            let modified = metadata
-                .modified()
+            let stamp = FileStamp::of(&metadata)
                 .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-            listed.push(Listed {
-                path,
-                bytes: metadata.len(),
-                modified,
-            });
+            listed.push(Listed { path, stamp });
         }
     }
     Ok(listed)

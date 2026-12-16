@@ -115,16 +115,32 @@ answers `persisted: false`.
 
 ## The cache
 
-The server looks after `/cache` itself. Once it is listening, and every 24
-hours after that, it deletes what nothing will read again: the renderings of
-files the library no longer holds, and any half-written file a crash left.
-Then, while the cache is over its cap, it deletes the renderings least
-recently used first; a hit records its use at most once a day. The cap is 10
-GiB. `TAIYAKU_CACHE_MAX`, or `--cache-max`, which wins over it, sets another:
-a byte count, optionally followed by `K`, `M`, `G` or `T` (powers of 1024), or
-`0` for no cap. The cap holds at each sweep, so between two sweeps the cache
-can grow past it by what a day's reading writes. Each sweep prints one line
-saying what it deleted and what is left, or why it could not sweep.
+At startup and every 24 hours, the server sweeps `/cache`. It first looks
+for files keyed to digests the library no longer holds and for staging files
+left by older processes. It then evicts the least recently used renderings,
+books and alignments while the cache is over its cap. Books and alignments
+share a daily refresh per tracked cache file across disk restores and
+memory hits. A cached book response or an unchanged (`304`) response can
+also refresh its files when the server still has their verified keys; a
+validator can outlive those keys, for example after a restart. When an
+archive or its catalog revision changes during a fresh render, the server
+can send the rendered book without a validator or progress evidence.
+
+The cap is 10 GiB. `TAIYAKU_CACHE_MAX`, or
+`--cache-max`, which wins over it, sets another: a byte count, optionally
+followed by `K`, `M`, `G` or `T` (powers of 1024), or `0` for no cap. The
+sweep orders candidates from its initial listing, then rechecks each
+before deleting it. A file found refreshed or replaced is left for a later
+sweep. The check and deletion are separate operations, and paths absent
+from the listing are outside that sweep's tally. Changed files, unrecognised
+files, young staging files and files that could not be checked or deleted
+can leave the result above the cap. Each sweep prints one line saying what
+it deleted and what its tally leaves, or why it could not sweep.
+
+On upgrading to the split book cache versions, browsers revalidate book
+documents once with new ETags, and the server recomputes each alignment the
+first time its pair is opened. Kept read books still use version 6, as do
+book image URLs and validators.
 
 Each library database needs a cache root of its own. Every server started
 without `--cache` uses the default, `$XDG_CACHE_HOME/taiyaku`, and every one

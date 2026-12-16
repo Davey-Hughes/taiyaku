@@ -147,7 +147,7 @@ pub struct Book {
     /// The package's first `dc:title`, or `None` if it has none.
     pub title: Option<String>,
     /// The package's primary `dc:creator` (preferring role `"aut"`), or `None` if it has none.
-    // Skipped in `ReadBook`'s disk cache (`BOOK_CACHE_VERSION`): the reader never uses it, so cached readings stay valid.
+    // Skipped in `ReadBook`'s disk cache (`BOOK_READ_VERSION`): the reader never uses it, so cached readings stay valid.
     #[serde(skip)]
     pub author: Option<String>,
     /// The package's first `dc:language`, as written, or `None` if it has none.
