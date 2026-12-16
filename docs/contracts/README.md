@@ -13,7 +13,17 @@ Shared JSON fixtures in this directory keep Taiyaku Web (`web/`), iOS (`clients/
 | `connect-payload.json` | `taiyaku://connect` QR / deep-link URI encoding, normalization, and rejection cases | Web `web/tests/contracts.test.ts`; iOS `TaiyakuAPITests` |
 | `progress-protocol.json` | Spread slot expansion (`rtl`/`ltr`) and EPUB revision strings (`epub-v1:<sha256>:<pages>`) | Rust `crates/taiyaku-core` (`slot::tests`), `crates/taiyaku-library` (`end_observation`); iOS `TaiyakuAPITests` |
 | `book-japanese.json` | Japanese language-tag classification (`ja`/`jpn`/`und`), kana+kanji text heuristic, writing-direction options/labels (`Auto`/`Horizontal`/`Vertical`), and vertical resolution matrix | Web `web/tests/contracts.test.ts`; iOS `EPUBArchiveTests` and `CoreModelsTests` |
+| `archive-pages.json` | Which archive entries are pages (image extensions, `__MACOSX`, dotfiles), the natural order of page paths and the names that tie in it, so a copy downloaded from a Taiyaku server lists the server's pages in the server's order | Rust `taiyaku-read` (`pages::tests`); iOS `ArchiveReaderTests` |
 | `book-appearance.json` | Book reader theme catalog (8 shared themes: IDs, labels, dark/light flags, background & ink RGB), shared page transitions (`slide`/`fade`/`instant`), and platform font catalogs (13 native iOS families, 12 bundled OFL web families) | Web `web/tests/contracts.test.ts`; iOS `CoreModelsTests` |
+
+`archive-pages.json` covers names alone. The iOS client also follows the server's zip reader on what an entry's headers say (its name's encoding, the Info-ZIP Unicode Path field, repeated names, the compression method, directories and links), which `ArchiveDirectoryTests` covers. These differences remain in a copy downloaded from a Taiyaku server. The last comes from the iOS client's own limit, the others from ZIPFoundation, which reads the archive there:
+
+- The list ends at an encrypted entry, or at one whose local header cannot be read. The server leaves out the encrypted entry, lists the damaged one, and goes on to the pages after it.
+- No page is listed when data precedes the archive and its offsets do not count it, or when the directory's offset is only in a ZIP64 end record that carries extra data. An archive whose comment holds an end record's signature may not open at all.
+- A page that has a directory attribute, or a compression method other than stored or Deflate (bzip2, LZMA, Zstandard and others the server reads), is listed on both but does not load on iOS.
+- An archive whose directory is larger than 64 MiB is listed by ZIPFoundation's own reading of the headers.
+
+A local import or an OPDS download has no server's page numbers to keep, so its list differs by design: it adds HEIC pages, keeps every page of a repeated name, and leaves out a page that iOS cannot load.
 
 ## When to use a contract
 

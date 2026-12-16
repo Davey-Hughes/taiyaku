@@ -135,8 +135,8 @@ public actor EPUBArchive {
     private nonisolated let totalWeight: Double
 
     private let archive: Archive
-    private let entriesByPath: [String: Entry]
-    private let entriesByLowerPath: [String: Entry]
+    private let entriesByPath: [String: ArchiveItem]
+    private let entriesByLowerPath: [String: ArchiveItem]
 
     /// Fast structural probe returning `true` when `url` is a ZIP archive containing an EPUB container or OPF package.
     public nonisolated static func isEPUBArchive(at url: URL) -> Bool {
@@ -146,7 +146,7 @@ public actor EPUBArchive {
         do {
             let archive = try Archive(url: url, accessMode: .read)
             for entry in archive where entry.type == .file {
-                let lower = Self.normalizePath(entry.path).lowercased()
+                let lower = Self.normalizePath(Entry.decodedName(entry.nameBytes)).lowercased()
                 if lower == "meta-inf/container.xml" || lower.hasSuffix(".opf") {
                     return true
                 }
@@ -159,14 +159,14 @@ public actor EPUBArchive {
 
     public init(fileURL: URL) throws {
         let archive = try Archive(url: fileURL, accessMode: .read)
-        var byPath: [String: Entry] = [:]
-        var byLowerPath: [String: Entry] = [:]
-        for entry in archive where entry.type == .file {
-            let normalized = Self.normalizePath(entry.path)
-            byPath[normalized] = entry
+        var byPath: [String: ArchiveItem] = [:]
+        var byLowerPath: [String: ArchiveItem] = [:]
+        for item in archive.items() where item.isFile {
+            let normalized = Self.normalizePath(item.path)
+            byPath[normalized] = item
             let lower = normalized.lowercased()
             if byLowerPath[lower] == nil {
-                byLowerPath[lower] = entry
+                byLowerPath[lower] = item
             }
         }
 
@@ -216,7 +216,7 @@ public actor EPUBArchive {
                     index: spineItems.count,
                     path: normalizedEntryPath,
                     mediaType: item.mediaType.isEmpty ? Self.mimeType(forPath: normalizedEntryPath) : item.mediaType,
-                    uncompressedSize: max(entry.uncompressedSize, 1),
+                    uncompressedSize: max(entry.entry.uncompressedSize, 1),
                     linear: ref.linear
                 )
             )
@@ -710,9 +710,9 @@ public actor EPUBArchive {
 
     private nonisolated static func lookupEntry(
         path: String,
-        byPath: [String: Entry],
-        byLowerPath: [String: Entry]
-    ) -> Entry? {
+        byPath: [String: ArchiveItem],
+        byLowerPath: [String: ArchiveItem]
+    ) -> ArchiveItem? {
         let normalized = normalizePath(path)
         if let exact = byPath[normalized] {
             return exact
@@ -727,10 +727,10 @@ public actor EPUBArchive {
     private nonisolated static func extractEntry(
         path: String,
         archive: Archive,
-        byPath: [String: Entry],
-        byLowerPath: [String: Entry]
+        byPath: [String: ArchiveItem],
+        byLowerPath: [String: ArchiveItem]
     ) throws -> Data? {
-        guard let entry = lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) else {
+        guard let entry = lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath)?.entry else {
             return nil
         }
         var data = Data()

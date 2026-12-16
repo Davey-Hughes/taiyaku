@@ -1432,6 +1432,43 @@ struct DownloadEngineTests {
         )
     }
 
+    /// A download does not know its source's kind: the cover is the server's first page, or the
+    /// device's when the server would list none or its first does not load.
+    @Test @MainActor func testCoverThumbnailDrawsTheServersFirstPageElseTheDevices() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        )
+        let wide = try makePNGData(width: 40, height: 20)
+        let tall = try makePNGData(width: 20, height: 40)
+
+        for (volumeID, directories, entries, size) in [
+            ("vol-mixed", [], [("001.heic", wide), ("002.png", tall)], [20, 40]),
+            ("vol-heic", [], [("001.heic", wide), ("002.heic", tall)], [40, 20]),
+            ("vol-no-first", ["000.png"], [("001.png", wide), ("002.png", tall)], [40, 20]),
+        ] {
+            let id = try manager.enqueue(
+                sourceID: "src-1",
+                volumeID: volumeID,
+                editionKey: "raw",
+                remoteURL: URL(string: "https://example.com/\(volumeID).cbz")!
+            )
+            let staged = tempDir.appendingPathComponent("\(volumeID).tmp")
+            try makeValidZIP(at: staged, directories: directories, entries: entries)
+            transport.emitFinished(id: id, temporaryFileURL: staged, statusCode: 200)
+            await manager.waitForPendingCommits()
+
+            let thumbnail = try #require(manager.thumbnailURL(sourceID: "src-1", volumeID: volumeID, editionKey: "raw"))
+            let source = try #require(CGImageSourceCreateWithURL(thumbnail as CFURL, nil))
+            let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            #expect([image.width, image.height] == size, "\(volumeID)")
+        }
+    }
+
     // MARK: - Test 16: Batch deleteDownloads removes CBZ + thumbnail and skips missing IDs
 
     @Test @MainActor func testBatchDeleteDownloadsRemovesArchivesThumbnailsAndSkipsMissingIDs() async throws {
@@ -1667,8 +1704,11 @@ struct DownloadEngineTests {
         return mutableData as Data
     }
 
-    private func makeValidZIP(at url: URL, entries: [(String, Data)]) throws {
+    private func makeValidZIP(at url: URL, directories: [String] = [], entries: [(String, Data)]) throws {
         let archive = try Archive(url: url, accessMode: .create)
+        for path in directories {
+            try archive.addEntry(with: path, type: .directory, uncompressedSize: Int64(0), provider: { _, _ in Data() })
+        }
         for (path, data) in entries {
             try archive.addEntry(
                 with: path,

@@ -67,6 +67,9 @@ rlimit = { version = "0.12.0", optional = true }
 # skip it without a word wherever the feature is off.
 [dev-dependencies]
 taiyaku-read = { path = ".", features = ["test-support"] }
+# Reads docs/contracts/archive-pages.json, the page rules the iOS client shares.
+# The version `taiyaku-serve` names, so the lock holds one copy.
+serde_json = "1.0.151"
 
 [build-dependencies]
 # Optional, with the libarchive backend: `build.rs` asks it for the libarchive

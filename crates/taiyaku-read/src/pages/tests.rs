@@ -1866,3 +1866,66 @@ fn hot_reads_follow_an_edit_inside_a_nested_directory() {
     let past = member_page(&work, 1).unwrap_err();
     assert!(past.contains("no page 1"), "{past}");
 }
+
+/// The cross-client page rules (docs/contracts/archive-pages.json): the iOS client
+/// lists a downloaded copy's pages by the same file, so a case moved here moves there.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchivePagesContract {
+    image_extensions: Vec<String>,
+    page_paths: Vec<PagePathCase>,
+    natural_order: Vec<NameListCase>,
+    archive_order: Vec<NameListCase>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PagePathCase {
+    path: String,
+    is_page: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct NameListCase {
+    name: String,
+    names: Vec<String>,
+}
+
+fn archive_pages_contract() -> ArchivePagesContract {
+    serde_json::from_str(include_str!(
+        "../../../../docs/contracts/archive-pages.json"
+    ))
+    .expect("valid archive-pages contract JSON")
+}
+
+#[test]
+fn listed_pages_match_the_cross_client_contract() {
+    let contract = archive_pages_contract();
+    assert_eq!(contract.image_extensions, IMAGE_EXTENSIONS);
+    assert!(!contract.page_paths.is_empty());
+    for case in contract.page_paths {
+        assert_eq!(is_listed_page(&case.path), case.is_page, "{}", case.path);
+    }
+}
+
+#[test]
+fn natural_order_matches_the_cross_client_contract() {
+    let contract = archive_pages_contract();
+    assert!(!contract.natural_order.is_empty());
+    for case in contract.natural_order {
+        let mut shuffled = case.names.clone();
+        shuffled.reverse();
+        shuffled.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(shuffled, case.names, "{}", case.name);
+    }
+    // Names that compare equal keep the archive's order, whichever it is.
+    assert!(!contract.archive_order.is_empty());
+    for case in contract.archive_order {
+        let reversed: Vec<String> = case.names.iter().rev().cloned().collect();
+        for stored in [case.names, reversed] {
+            let mut sorted = stored.clone();
+            sorted.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(sorted, stored, "{}", case.name);
+        }
+    }
+}

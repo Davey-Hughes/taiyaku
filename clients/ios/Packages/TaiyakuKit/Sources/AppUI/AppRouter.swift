@@ -1128,6 +1128,12 @@ public final class AppEnvironment {
         sources.first { $0.id == id }
     }
 
+    /// How a comic archive on this device lists its pages. An archive whose source is not
+    /// configured has no server to agree with, so it keeps every page the device can draw.
+    func pageListing(forSourceID sourceID: String) -> ArchivePageListing {
+        source(id: sourceID)?.kind == .taiyaku ? .server : .device
+    }
+
     func gridSource(for item: Series) -> Source? {
         guard displayedLibraryScope == .all, sources.count > 1 else { return nil }
         return source(id: item.sourceID)
@@ -1949,7 +1955,7 @@ public final class AppEnvironment {
 
                         let reader: CBZArchiveReader
                         do {
-                            reader = try CBZArchiveReader(fileURL: archiveURL)
+                            reader = try CBZArchiveReader(fileURL: archiveURL, listing: .device)
                         } catch {
                             try? fm.removeItem(at: targetDir)
                             throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
@@ -2202,7 +2208,8 @@ public final class AppEnvironment {
         let archiveURL = URL(fileURLWithPath: resolvedPath)
         let isEPUB = EPUBArchive.isEPUBArchive(at: archiveURL)
         let mediaKind: MediaKind = isEPUB ? .epub : .comic
-        let pageCount = isEPUB ? 0 : ((try? CBZArchiveReader(fileURL: archiveURL).pageCount) ?? 0)
+        let listing = pageListing(forSourceID: record.sourceID)
+        let pageCount = isEPUB ? 0 : ((try? CBZArchiveReader(fileURL: archiveURL, listing: listing).pageCount) ?? 0)
         let defaultLabel = isEPUB ? "EPUB" : "CBZ"
         let edition = Edition(
             id: "\(record.volumeID):\(record.editionKey)",
@@ -3256,6 +3263,7 @@ public final class AppEnvironment {
             return directProvider
         }
 
+        let listing = pageListing(forSourceID: volume.sourceID)
         let liveState = downloadManager.state(
             sourceID: volume.sourceID,
             volumeID: volume.id,
@@ -3263,7 +3271,7 @@ public final class AppEnvironment {
         )
         let localPath = liveState.localPath ?? edition.downloadState.localPath
         if let localPath, FileManager.default.fileExists(atPath: localPath) {
-            if let archive = try? CBZArchiveReader(fileURL: URL(fileURLWithPath: localPath)) {
+            if let archive = try? CBZArchiveReader(fileURL: URL(fileURLWithPath: localPath), listing: listing) {
                 return archive
             }
         }
@@ -3271,7 +3279,7 @@ public final class AppEnvironment {
         if let remoteURL = edition.remoteURL,
            remoteURL.isFileURL,
            FileManager.default.fileExists(atPath: remoteURL.path),
-           let archive = try? CBZArchiveReader(fileURL: remoteURL)
+           let archive = try? CBZArchiveReader(fileURL: remoteURL, listing: listing)
         {
             return archive
         }

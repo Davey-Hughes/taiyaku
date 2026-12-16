@@ -8,9 +8,6 @@ public enum ArchiveReaderError: Error, Sendable, Equatable {
 
 /// Random-access reader for local CBZ/ZIP comic archives.
 public actor CBZArchiveReader: PageProvider {
-    private static let supportedImageExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "jxl", "gif", "heic",
-    ]
     private static let maxPreallocationBytes = 16 * 1024 * 1024
 
     public nonisolated let pageCount: Int
@@ -19,16 +16,21 @@ public actor CBZArchiveReader: PageProvider {
     private let archive: Archive
     private let entries: [Entry]
 
-    public init(fileURL: URL) throws {
+    public init(fileURL: URL, listing: ArchivePageListing) throws {
         let archive = try Archive(url: fileURL, accessMode: .read)
-        let imageEntries = archive
-            .filter(Self.isSupportedPageEntry)
-            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        let items = switch listing {
+        case .server: archive.items().filter { $0.isFile && $0.isReadable }
+        case .device: archive.items(mergingRepeatedNames: false).filter(\.isLoadable)
+        }
+        let pages = ArchivePageRules.sortedNaturally(
+            items.filter { ArchivePageRules.isPagePath($0.path, listing: listing) },
+            path: \.path
+        )
 
         self.archive = archive
-        self.entries = imageEntries
-        self.pagePaths = imageEntries.map(\.path)
-        self.pageCount = imageEntries.count
+        self.entries = pages.map(\.entry)
+        self.pagePaths = pages.map(\.path)
+        self.pageCount = pages.count
     }
 
     public func pageData(at index: Int) async throws -> Data {
@@ -65,24 +67,5 @@ public actor CBZArchiveReader: PageProvider {
             data.append(chunk)
         }
         return data
-    }
-
-    private static func isSupportedPageEntry(_ entry: Entry) -> Bool {
-        guard entry.type == .file else {
-            return false
-        }
-
-        let path = entry.path
-        if path.contains("__MACOSX/") {
-            return false
-        }
-
-        let filename = (path as NSString).lastPathComponent
-        if filename.hasPrefix(".") {
-            return false
-        }
-
-        let ext = (filename as NSString).pathExtension.lowercased()
-        return supportedImageExtensions.contains(ext)
     }
 }

@@ -3196,6 +3196,7 @@ dependencies = [
  "rlimit",
  "roxmltree",
  "serde",
+ "serde_json",
  "sha2",
  "taiyaku-read",
  "zip",

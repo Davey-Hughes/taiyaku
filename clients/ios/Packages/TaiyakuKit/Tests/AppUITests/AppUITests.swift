@@ -829,7 +829,7 @@ struct AppUITests {
         }
     }
 
-    private func makeMinimalCBZ(at url: URL) throws {
+    private func makeMinimalCBZ(at url: URL, names: [String] = ["001.png"]) throws {
         let archive = try Archive(url: url, accessMode: .create)
         let pngBytes = Data([
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -842,14 +842,16 @@ struct AppUITests {
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
             0x44, 0xAE, 0x42, 0x60, 0x82,
         ])
-        try archive.addEntry(
-            with: "001.png",
-            type: .file,
-            uncompressedSize: Int64(pngBytes.count),
-            provider: { position, size in
-                pngBytes.subdata(in: Int(position)..<Int(position) + size)
-            }
-        )
+        for name in names {
+            try archive.addEntry(
+                with: name,
+                type: .file,
+                uncompressedSize: Int64(pngBytes.count),
+                provider: { position, size in
+                    pngBytes.subdata(in: Int(position)..<Int(position) + size)
+                }
+            )
+        }
     }
 
     @Test("syncPendingProgress uses slot+end mapping and preserves needsSync when newer write lands in flight")
@@ -2315,6 +2317,75 @@ struct AppUITests {
         let provider = env.makePageProvider(for: unindexedSession.volume, edition: syntheticEdition)
         #expect(provider is CBZArchiveReader)
         #expect(provider?.pageCount == 1)
+    }
+
+    @Test("A comic on the device lists the server's pages only when a Taiyaku server is its source")
+    @MainActor
+    func testComicPageListFollowsItsSource() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-listing-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let archiveURL = tempRoot.appendingPathComponent("mixed.cbz")
+        try makeMinimalCBZ(at: archiveURL, names: ["001.png", "002.heic", "003.png"])
+
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let env = AppEnvironment(database: try DatabaseManager.inMemory(), userDefaults: defaults)
+        try env.catalogStore.upsertSources([
+            Source(id: "tyk", kind: .taiyaku, name: "Server", baseURL: URL(string: "https://taiyaku.example")!),
+            Source(id: "opds", kind: .opds, name: "Catalog", baseURL: URL(string: "https://opds.example")!),
+            Source(id: "local", kind: .local, name: "Local"),
+        ])
+        env.reloadFromStore()
+
+        for (sourceID, pages) in [("tyk", 2), ("opds", 3), ("local", 3), ("not-configured", 3)] {
+            let volumeID = "\(sourceID):vol"
+            let volume = Volume(id: volumeID, sourceID: sourceID, seriesID: "\(sourceID):series", title: "Mixed", editions: [])
+            let state = DownloadState.completed(localPath: archiveURL.path, byteSize: 1)
+            let downloaded = Edition(
+                id: "\(volumeID):a", key: "a", label: "A", pageCount: 0, isDefault: true, downloadState: state, volumeID: volumeID
+            )
+            let imported = Edition(
+                id: "\(volumeID):b", key: "b", label: "B", pageCount: 0, isDefault: false, volumeID: volumeID, remoteURL: archiveURL
+            )
+            #expect(env.makePageProvider(for: volume, edition: downloaded)?.pageCount == pages, "\(sourceID)")
+            #expect(env.makePageProvider(for: volume, edition: imported)?.pageCount == pages, "\(sourceID)")
+
+            env.openDownloadedRecord(DownloadRecord(sourceID: sourceID, volumeID: volumeID, editionKey: "a", state: state))
+            #expect(env.activeReaderSession?.editions.first?.pageCount == pages, "\(sourceID)")
+        }
+    }
+
+    @Test("Importing a comic keeps its HEIC pages")
+    @MainActor
+    func testImportedComicKeepsHEICPages() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-heic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let heicOnly = tempRoot.appendingPathComponent("Heic.cbz")
+        let mixed = tempRoot.appendingPathComponent("Mixed.cbz")
+        try makeMinimalCBZ(at: heicOnly, names: ["001.heic", "002.heic"])
+        try makeMinimalCBZ(at: mixed, names: ["001.png", "002.heic", "003.png"])
+
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            localStorageDirectory: tempRoot.appendingPathComponent("LocalStorage", isDirectory: true),
+            userDefaults: defaults
+        )
+
+        #expect(try await env.importLocalCBZFiles([heicOnly, mixed]) == 2)
+        var pageCounts: [String: Int] = [:]
+        for series in env.series {
+            let volume = try #require(try env.catalogStore.fetchVolumes(seriesID: series.id).first)
+            pageCounts[series.title] = volume.editions.first?.pageCount
+        }
+        #expect(pageCounts == ["Heic": 2, "Mixed": 3])
     }
 
     @Test("SourceEditorDraft.applyingConnectPayload populates API key auth, URL, and fallback name")
