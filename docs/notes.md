@@ -41091,3 +41091,99 @@ to paths the sweep never checks are outside this tally.
 ### Not measured
 
 What the server holds with the budget in place, on the NAS or anywhere.
+
+## O886: PDF page and tile image versioning (2026-12-14)
+
+O886 closes the browser-revalidation gap left by PDF reading PR 2
+(`docs/superpowers/specs/2026-12-14-o886-pdf-image-version-design.md`, plan
+`docs/superpowers/plans/2026-12-14-o886-pdf-image-version.md`). A PDF's cached
+pages, tiles and `ETag`s already carried the renderer tag on the server, while
+the web built `?v=` from `/api/me`'s `asset_versions` without a tag, so pages
+and strip tiles fell back to `PAGE_CACHE_CONTROL` (`private, no-cache`) and
+revalidated on every ask.
+
+### Server and WASM interface
+
+- **Single server extension table (`crates/taiyaku-serve/src/cover.rs`):**
+  `RENDERED_FORMATS` (`[(".pdf", "pdf"), (".epub", "epub-reflow")]`) and
+  `active_render_tags()` back both `cover::render_tag` and
+  `cover::render_tags() -> BTreeMap<&'static str, String>`, where each tag is
+  `x` plus the first eight lowercase hex digits of `sha256(reader_signature)`.
+  In builds without `pdf-hayro` (default features),
+  `taiyaku_read::reader_signature("pdf")` is `None`, so `".pdf"` is omitted from
+  `render_tags` while `".epub"` stays present.
+- **`GET /api/me` (`crates/taiyaku-serve/src/session.rs`):** `me_body` adds
+  `"render_tags": crate::cover::render_tags()` inside `"asset_versions"`. On
+  page and tile routes (`routes::serve_page`, `routes::get_thumb`), `?v=` values
+  matching `cover::cover_version` / `cover::tile_version` with the member's tag
+  receive `COVER_CACHE_CONTROL` (`private, max-age=31536000, immutable`), while
+  untagged `?v=` on a rendered format or stale `?v=` values keep
+  `PAGE_CACHE_CONTROL` (`private, no-cache`).
+- **WASM slot path (`crates/taiyaku-wasm/src/binding.rs`, `src/lib.rs`):**
+  `Binding::member_path(edition, index)` looks up the edition once, resolves
+  `Edition::slots(reading)` at `index` and `Edition::locate(slot.page)`,
+  stepping over zero-page members and returning
+  `ed.members.get(position).map(|m| m.path.clone())`. `WasmSidecar::memberPath`
+  exposes it to JS with `taiyaku-core`, wire `MemberPage`, and
+  `GET /api/works/{work}` untouched.
+
+### Web wiring (`web/`)
+
+- `web/src/api.ts` adds `render_tags?: Record<string, string>` to
+  `AssetVersions`; `web/src/resolver.ts` adds optional `memberPath?` on
+  `Resolver` and wires `wasmResolver` to `sc.memberPath`.
+- `web/src/assetVersion.ts` stores `{ prefix, path }` per
+  `(resolver, edition, slot)` in its `memberPages` `WeakMap` and appends
+  `-${tag}` when `hasAsciiExtension(path, ext)` matches a non-empty entry in
+  `renderTags`. Matching mirrors `cover::has_ascii_extension` on trailing UTF-16
+  code units (folding ASCII `A`–`Z` only), so `.PDF` and `.pdf` produce
+  identical tags while `doc.pdf.cbz`, `pdf`, and non-ASCII lookalikes stay
+  untagged; `memberPath` is called at most once alongside `memberPage` per slot
+  on a resolver and refreshes when a resolver is replaced.
+- `web/src/App.tsx` reads `gate?.who.asset_versions?.render_tags` and passes it
+  at all five `assetVersion` sites: prefetch `useEffect` (also in its
+  dependency array), `pageAt`, `companionPage`, `borrowedView`, and `Filmstrip`
+  `tileVersion`, and includes `renderTags` in `ComicEndView.scope`.
+
+### Verification and accepted residual
+
+- **Server (`taiyaku-serve`):** `cargo nextest run -p taiyaku-serve --all-features`
+  and default features, covering
+  `cover::tests::render_tags_match_render_tag_and_complete_reader_versions`,
+  `session::tests::whoami_includes_asset_versions`, and
+  `routes::tests::a_pdf_page_is_served_as_its_page_under_a_tagged_etag` (fitted
+  pages and page 0's tile at `TILE_LONG_EDGES[0]`). Hand-mutations omitting
+  `".pdf"` from `render_tags()` failed the cover and route tests; omitting
+  `"render_tags"` from `me_body` failed `whoami_includes_asset_versions`.
+- **WASM (`taiyaku-wasm`):** `cargo test -p taiyaku-wasm` (`26 passed; 0 failed`),
+  covering `binding::tests::member_path_names_the_member_holding_each_slot` and
+  `tests::member_path_forwards_the_bindings_answer_across_the_boundary`, plus
+  `./scripts/build-wasm.sh` confirming `memberPath` in `taiyaku_wasm.d.ts` and
+  `node scripts/smoke-wasm.mjs` (`13/13` checks including `memberPath`).
+  Hand-mutation returning `ed.members[0].path` in `Binding::member_path` failed
+  both new tests.
+- **Web (`web/`):** Vitest `node` (`2,512`) and `jsdom` (`4,805`) suites passed
+  (`228` files, `7,317` tests, `98.79%` line coverage), alongside
+  `pnpm -C web run typecheck` (`tsc -b`) and `pnpm -C web run lint`
+  (`biome check ./src ./tests`), covering `assetVersion.test.ts` (7 tests),
+  `resolver.test.ts` (`memberPath`), and `App.test.tsx` (all five `assetVersion`
+  call sites, prefetch re-warming on `renderTags` updates, `ComicEndView.scope`
+  clearing a pending comic-end candidate on `renderTags` change, and single
+  `memberPath` call per slot across re-renders). Hand-mutations dropping
+  `renderTags` at `App.tsx`'s `companionPage` failed `App.test.tsx`'s companion
+  test; dropping `renderTags` from `ComicEndView.scope` failed the comic-end
+  candidate test; replacing the ASCII case-folding comparison inside
+  `hasAsciiExtension` with `path.endsWith(suffix)` (keeping the empty-suffix
+  guard) failed three tests in `assetVersion.test.ts`.
+- **Live library PDF check:** Built `taiyaku` (`--all-features`) and `web/dist`,
+  scanned two real PDF fixtures (`r2l.pdf` as `.pdf` and `spreads.pdf` as
+  uppercase `.PDF`) into a fresh SQLite library, and drove both works in
+  headless Chromium. `GET /api/me` returned
+  `asset_versions.render_tags: {".epub":"x6ad514fa",".pdf":"x267c99f2"}`; all
+  4 PDF page requests and 2 strip-tile requests carried `?v=...-x267c99f2` and
+  were served `200` with `Cache-Control: private, max-age=31536000, immutable`,
+  while stripping `-x267c99f2` on the same page and tile URLs returned
+  `Cache-Control: private, no-cache`.
+- **Accepted residual:** PDFs not named `.pdf` (any ASCII case) stay untagged on
+  both server (`cover::render_tag`) and web (`assetVersion`), keeping PDF spec
+  §5's accepted residual so `304` and tag checks read no file bytes.

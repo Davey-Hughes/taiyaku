@@ -1694,8 +1694,8 @@ async fn fetch_accepting(
 /// that page, its middle its manifest colour, under `cover::page_key`'s tag
 /// with the member's render tag, and that with the JPEG variant's suffix for a
 /// client that names no JPEG XL. The full-size tag ends with the render tag, as
-/// a `304` to it shows, here and over OPDS. A reader-built `v` has no tag and
-/// is revalidated (O886); the tagged `cover_version` is kept for good. Each
+/// a `304` to it shows, here and over OPDS. A reader-built tagged `v` is kept
+/// for good on pages and tiles; untagged or stale-tagged `v` revalidates. Each
 /// fitted page, the tile, the copy thumb and the OPDS cover are cached under
 /// the render tag too. A build that reads no PDF makes no work of one.
 #[tokio::test]
@@ -1718,6 +1718,15 @@ async fn a_pdf_page_is_served_as_its_page_under_a_tagged_etag() {
         &taiyaku_read::test_support::sha256_hex(signature.as_bytes())[..8]
     );
     let tag = Some(render.as_str());
+    let pdf_tag = crate::cover::render_tags()
+        .get(".pdf")
+        .cloned()
+        .expect("pdf render tag");
+    let stale_tag = if pdf_tag == "x00000000" {
+        "x00000001"
+    } else {
+        "x00000000"
+    };
     let opds = crate::test_support::key_authenticating(crate::build_router(Arc::clone(&state)));
     // Wider than JPEG moves a flat colour by twice over, and far narrower than
     // the distance between any two of the fixture's colours.
@@ -1790,14 +1799,19 @@ async fn a_pdf_page_is_served_as_its_page_under_a_tagged_etag() {
             "page {offset} streamed over OPDS"
         );
 
-        let as_the_reader_builds =
-            format!("{sha}-{offset}-{}", crate::cover::page_version_suffix());
+        let untagged = format!("{sha}-{offset}-{}", crate::cover::page_version_suffix());
+        let stale = format!(
+            "{sha}-{offset}-{}-{stale_tag}",
+            crate::cover::page_version_suffix()
+        );
+        let as_the_reader_builds = format!(
+            "{sha}-{offset}-{}-{pdf_tag}",
+            crate::cover::page_version_suffix()
+        );
         for (v, policy) in [
-            (as_the_reader_builds, PAGE_CACHE_CONTROL),
-            (
-                crate::cover::cover_version(sha, offset, tag),
-                COVER_CACHE_CONTROL,
-            ),
+            (untagged, PAGE_CACHE_CONTROL),
+            (stale, PAGE_CACHE_CONTROL),
+            (as_the_reader_builds, COVER_CACHE_CONTROL),
         ] {
             let (status, headers, _) =
                 fetch_accepting(&router, &format!("{fitted}&v={v}"), None, None).await;
@@ -1808,6 +1822,32 @@ async fn a_pdf_page_is_served_as_its_page_under_a_tagged_etag() {
                 "page {offset} under {v}"
             );
         }
+    }
+    let edge = crate::cover::TILE_LONG_EDGES[0];
+    let tile_untagged = format!("{sha}-0-{}", crate::cover::tile_version_suffix());
+    let tile_stale = format!(
+        "{sha}-0-{}-{stale_tag}",
+        crate::cover::tile_version_suffix()
+    );
+    let tile_reader_built = format!("{sha}-0-{}-{pdf_tag}", crate::cover::tile_version_suffix());
+    for (v, policy) in [
+        (tile_untagged, PAGE_CACHE_CONTROL),
+        (tile_stale, PAGE_CACHE_CONTROL),
+        (tile_reader_built, COVER_CACHE_CONTROL),
+    ] {
+        let (status, headers, _) = fetch_accepting(
+            &router,
+            &format!("/api/works/{slug}/{key}/pages/0/thumb?w={edge}&v={v}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "page 0's tile under {v}");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            policy,
+            "page 0's tile under {v}"
+        );
     }
     let (status, headers, _) = fetch_accepting(
         &router,

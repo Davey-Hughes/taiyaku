@@ -1488,9 +1488,9 @@ fn shut() -> Response {
 /// on the answer rather than discovering it is signed out halfway through
 /// fetching a page.
 ///
-/// `asset_versions` is the server's half of a page's and a tile's `?v=`
-/// (`cover::page_version_suffix`, `cover::tile_version_suffix`), which the
-/// reader completes from the sidecar, so the sidecar carries no versions.
+/// `asset_versions` holds the server's parts of a page's and a tile's `?v=`
+/// (`cover::page_version_suffix`, `cover::tile_version_suffix`,
+/// `cover::render_tags`), completed on the client so sidecars stay clean.
 pub(crate) async fn whoami(request: Request) -> Response {
     let Some(principal) = request.extensions().get::<Principal>() else {
         // Unreachable behind the guard, which inserts one or refuses. Answered
@@ -1513,6 +1513,7 @@ pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
             "page": crate::cover::page_version_suffix(),
             "tile": crate::cover::tile_version_suffix(),
             "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
+            "render_tags": crate::cover::render_tags(),
         },
     })
 }

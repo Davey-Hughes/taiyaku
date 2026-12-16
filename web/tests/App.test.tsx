@@ -199,7 +199,9 @@ const sidecarJson = (verdict = 'sound') =>
  * the last page, which is the only way to drive `Gap` and the `shown.kind ===
  * 'gap'` half of this component at all.
  */
-function corpus(): Resolver {
+function corpus(
+  memberPaths: Record<string, string> = {},
+): Resolver & { memberPath: NonNullable<Resolver['memberPath']> } {
   const pairs: Record<string, number> = {}
   for (let i = 0; i < 5; i++) {
     pairs[`raw|en|${i}`] = i
@@ -207,7 +209,13 @@ function corpus(): Resolver {
   }
   pairs['en|raw|5'] = 5
   return {
-    ...fakeResolver({ raw: whole(6), en: whole(6) }, pairs, {}, { raw: [4] }),
+    ...fakeResolver(
+      { raw: whole(6), en: whole(6) },
+      pairs,
+      {},
+      { raw: [4] },
+      memberPaths,
+    ),
   }
 }
 
@@ -273,7 +281,10 @@ function fakeStorage(): Storage {
  * one only once a replacement exists, and never from inside `correction.ts` —
  * an ordering only a mounted component can be asked about.
  */
-const disposable = () => ({ ...corpus(), dispose: vi.fn<() => void>() })
+const disposable = (memberPaths: Record<string, string> = {}) => ({
+  ...corpus(memberPaths),
+  dispose: vi.fn<() => void>(),
+})
 
 let resolver: ReturnType<typeof disposable>
 
@@ -422,7 +433,12 @@ const versioned: Gated = {
   ...administrator,
   who: {
     ...administrator.who,
-    asset_versions: { page: '2-j1', tile: '1-j1', jxl: '1' },
+    asset_versions: {
+      page: '2-j1',
+      tile: '1-j1',
+      jxl: '1',
+      render_tags: { '.pdf': 'xdeadbeef' },
+    },
   },
 }
 
@@ -2891,6 +2907,23 @@ describe('a borrowed page where the viewed edition has none', () => {
     ])
   })
 
+  it('appends a matching render tag to a borrowed PDF lender’s page URL', async () => {
+    resolver = {
+      ...resolver,
+      memberPath: (edition, index) =>
+        edition === 'fan' && index === 5 ? 'fan.PDF' : undefined,
+    }
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    const host = await openVersioned()
+    press('2')
+    await settle()
+    expect(pages(host)).toEqual([
+      expect.stringMatching(
+        /\/vol-01\/fan\/pages\/5\?w=\d+&v=fan-5-2-j1-xdeadbeef$/,
+      ),
+    ])
+  })
+
   it('the mark reveals the Gap and its offers', async () => {
     const host = await swapOntoUnpaired()
     click(button(host, 'borrowed from fan page 6'))
@@ -4229,37 +4262,47 @@ describe('carrying the view across a swap', () => {
 
 // ---- prefetch ---------------------------------------------------------------
 
-describe('prefetch', () => {
-  /**
-   * Every request made by an off-screen `Image`, in order.
-   *
-   * Two things in the reader build one, `App.tsx`'s prefetch effect and
-   * `PageView`'s own decode, and the `<img>` elements on screen are React's,
-   * which never pass through the constructor. So before a keypress, a URL for
-   * any page other than the one on screen can only be prefetch's.
-   */
-  function recordImages() {
-    const urls: string[] = []
-    const requests: [string, string | undefined][] = []
-    class RecordingImage {
-      fetchPriority?: string
-      private url = ''
-      get src() {
-        return this.url
-      }
-      set src(value: string) {
-        this.url = value
-        urls.push(value)
-        requests.push([value, this.fetchPriority])
-      }
-      decode() {
-        return Promise.resolve()
-      }
+/**
+ * Every request made by an off-screen `Image`, in order. Shared with the
+ * asset-versioning tests below so both assert the exact prefetched URLs.
+ */
+function recordImages() {
+  const urls: string[] = []
+  const requests: [string, string | undefined][] = []
+  class RecordingImage {
+    fetchPriority?: string
+    private url = ''
+    get src() {
+      return this.url
     }
-    vi.stubGlobal('Image', RecordingImage)
-    return { urls, requests }
+    set src(value: string) {
+      this.url = value
+      urls.push(value)
+      requests.push([value, this.fetchPriority])
+    }
+    decode() {
+      return Promise.resolve()
+    }
   }
+  vi.stubGlobal('Image', RecordingImage)
+  return { urls, requests }
+}
 
+/**
+ * Fire `load` on every image in the page area, as the browser does once the
+ * current view has loaded. All its images must load or fail before that
+ * view can be the first to settle and release fetch-ahead.
+ */
+async function drawFirstView(host: HTMLElement) {
+  act(() => {
+    for (const image of pageArea(host).querySelectorAll('img')) {
+      image.dispatchEvent(new Event('load'))
+    }
+  })
+  await settle()
+}
+
+describe('prefetch', () => {
   /** The `?w=` a page URL asks for, or `null` for full size. */
   const rung = (url: string) =>
     new URL(url, 'http://reader.test').searchParams.get('w')
@@ -4275,20 +4318,6 @@ describe('prefetch', () => {
     await settle()
     const [drawn] = pages(host)
     return { warmed, drawn }
-  }
-
-  /**
-   * Fire `load` on every image in the page area, as the browser does once the
-   * current view has loaded. All its images must load or fail before that
-   * view can be the first to settle and release fetch-ahead.
-   */
-  async function drawFirstView(host: HTMLElement) {
-    act(() => {
-      for (const image of pageArea(host).querySelectorAll('img')) {
-        image.dispatchEvent(new Event('load'))
-      }
-    })
-    await settle()
   }
 
   it('warms the URL the next page is drawn at', async () => {
@@ -4567,6 +4596,165 @@ describe('a page’s address, kept for good', () => {
     expect(dialog(host, 'Keyboard help')).not.toBeNull()
     await advance(30_000)
     expect(memberPage.mock.calls.length).toBe(before)
+  })
+
+  it('appends the matching render tag to a PDF member’s main page URL', async () => {
+    resolver = disposable({ raw: 'BOOK.PDF', en: 'en.cbz' })
+    const host = await openVersioned()
+    expect(pages(host)).toEqual([
+      expect.stringMatching(/\/raw\/pages\/2\?w=\d+&v=raw-2-2-j1-xdeadbeef$/),
+    ])
+  })
+
+  it('appends the render tag to a PDF compared companion and leaves a cbz untagged', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    resolver = disposable({ raw: 'raw.cbz', en: 'en.PDF' })
+    const host = await openVersioned()
+    expect(
+      [...(host.querySelector('.compared')?.querySelectorAll('img') ?? [])]
+        .map((img) => img.getAttribute('src') ?? '')
+        .map((src) => new URL(src, 'http://reader.test').searchParams.get('v'))
+        .sort(),
+    ).toEqual(['en-2-2-j1-xdeadbeef', 'raw-2-2-j1'])
+  })
+
+  it('appends the render tag to PDF filmstrip tiles in normal mode', async () => {
+    resolver = disposable({ raw: 'book.pdf', en: 'en.cbz' })
+    const host = await openVersioned()
+    press('Tab')
+    const tiles = [...host.querySelectorAll('img')]
+      .map((img) => img.getAttribute('src') ?? '')
+      .filter((src) => src.includes('/thumb'))
+    expect(tiles).toHaveLength(6)
+    for (const [page, src] of tiles.entries()) {
+      expect(src).toMatch(
+        new RegExp(
+          `/raw/pages/${page}/thumb\\?w=\\d+&v=raw-${page}-1-j1-xdeadbeef$`,
+        ),
+      )
+    }
+  })
+
+  it('appends the render tag to PDF filmstrip tiles in correction mode', async () => {
+    resolver = disposable({ raw: 'raw.cbz', en: 'EN.PDF' })
+    const host = await openVersioned()
+    press('c')
+    const tiles = [...host.querySelectorAll('img')]
+      .map((img) => img.getAttribute('src') ?? '')
+      .filter((src) => src.includes('/thumb'))
+    expect(tiles).toHaveLength(6)
+    for (const [page, src] of tiles.entries()) {
+      expect(src).toMatch(
+        new RegExp(
+          `/en/pages/${page}/thumb\\?w=\\d+&v=en-${page}-1-j1-xdeadbeef$`,
+        ),
+      )
+    }
+  })
+
+  it('warms PDF prefetch URLs with the tag and re-warms when renderTags changes', async () => {
+    resolver = disposable({ raw: 'book.pdf', en: 'en.cbz' })
+    const { urls: requested } = recordImages()
+    const host = await openVersioned()
+    await drawFirstView(host)
+    expect(requested).toContainEqual(
+      expect.stringMatching(/\/raw\/pages\/3\?w=\d+&v=raw-3-2-j1-xdeadbeef$/),
+    )
+
+    const before = requested.length
+    const updated: Gated = {
+      ...versioned,
+      who: {
+        ...versioned.who,
+        asset_versions: {
+          page: '2-j1',
+          tile: '1-j1',
+          jxl: '1',
+          render_tags: { '.pdf': 'xcafebabe' },
+        },
+      },
+    }
+    rerender(
+      <GateContext value={updated}>
+        <App work={WORK} onLeave={noop} />
+      </GateContext>,
+    )
+    await settle()
+    expect(requested.slice(before)).toContainEqual(
+      expect.stringMatching(/\/raw\/pages\/3\?w=\d+&v=raw-3-2-j1-xcafebabe$/),
+    )
+  })
+
+  it('asks the resolver for a slot’s member path once, however many renders draw it', async () => {
+    resolver = disposable({ raw: 'book.pdf', en: 'en.cbz' })
+    const memberPath = vi.spyOn(resolver, 'memberPath')
+    const host = await openVersioned()
+    press('Tab')
+    const before = memberPath.mock.calls.length
+    expect(before).toBeGreaterThan(0)
+    press('?')
+    expect(dialog(host, 'Keyboard help')).not.toBeNull()
+    await advance(30_000)
+    expect(memberPath.mock.calls.length).toBe(before)
+  })
+
+  it('clears a pending comic-end candidate when renderTags changes before artwork loads', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+    resolver = disposable({ raw: 'book.pdf', en: 'en.cbz' })
+    const host = await openVersioned()
+    press('ArrowLeft')
+    await settle()
+    expect(pages(host)).toEqual([
+      expect.stringMatching(/\/raw\/pages\/5\?w=\d+&v=raw-5-2-j1-xdeadbeef$/),
+    ])
+    const updated: Gated = {
+      ...versioned,
+      who: {
+        ...versioned.who,
+        asset_versions: {
+          page: '2-j1',
+          tile: '1-j1',
+          jxl: '1',
+          render_tags: { '.pdf': 'xcafebabe' },
+        },
+      },
+    }
+    rerender(
+      <GateContext value={updated}>
+        <App work={WORK} onLeave={noop} />
+      </GateContext>,
+    )
+    await settle()
+    expect(pages(host)).toEqual([
+      expect.stringMatching(/\/raw\/pages\/5\?w=\d+&v=raw-5-2-j1-xcafebabe$/),
+    ])
+    const image = host.querySelector<HTMLImageElement>('.page-area img')
+    const area = host.querySelector<HTMLElement>('.page-area')
+    expect(image).not.toBeNull()
+    expect(area).not.toBeNull()
+    if (!image || !area) return
+    Object.defineProperties(image, {
+      currentSrc: { value: image.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: 600, configurable: true },
+      naturalHeight: { value: 900, configurable: true },
+    })
+    vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(100, 100, 300, 450),
+    )
+    vi.spyOn(area, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 900, 700),
+    )
+    act(() => image.dispatchEvent(new Event('load')))
+    await advance(400)
+    expect(ports.putProgress).not.toHaveBeenCalled()
   })
 })
 

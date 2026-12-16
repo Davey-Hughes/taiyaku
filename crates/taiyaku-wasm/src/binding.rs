@@ -203,6 +203,21 @@ impl Binding {
             .member_page(index, reading)
     }
 
+    /// The member path recorded for the archive holding `index`, or `None`
+    /// for an unknown edition or out-of-range slot.
+    ///
+    /// Resolves through `Edition::slots` and `Edition::locate` so the web
+    /// obtains the path's extension for render-tag versioning from the core's
+    /// slot geometry without changing `MemberPage` on the wire or duplicating
+    /// zero-page skipping in TypeScript.
+    pub fn member_path(&self, edition: &str, index: u32) -> Option<String> {
+        let reading = self.sidecar.work.reading;
+        let ed = self.sidecar.editions.get(edition)?;
+        let slot = ed.slots(reading).get(index as usize).copied()?;
+        let (position, _) = ed.locate(slot.page)?;
+        ed.members.get(position).map(|m| m.path.clone())
+    }
+
     /// The flat index of a `(page, half)` pair, or `None` where this edition
     /// presents no such slot.
     ///

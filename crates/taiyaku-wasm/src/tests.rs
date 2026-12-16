@@ -181,6 +181,36 @@ fn member_page_copies_every_field_across_the_boundary() {
     );
 }
 
+/// The shell forwards `memberPath` straight through without altering the
+/// binding's path string or missing-slot `None` semantics.
+#[allow(clippy::ok_expect)]
+#[test]
+fn member_path_forwards_the_bindings_answer_across_the_boundary() {
+    let s = WasmSidecar::from_json(crate::binding::TWICE_FIXTURE)
+        .ok()
+        .expect("the fixture parses");
+    let b = crate::binding::Binding::from_json(crate::binding::TWICE_FIXTURE).expect("parses");
+
+    for slot in 0..=9 {
+        assert_eq!(
+            s.member_path("twice", slot),
+            b.member_path("twice", slot),
+            "slot {slot}"
+        );
+    }
+    assert_eq!(
+        s.member_path("twice", 4).as_deref(),
+        Some("b.cbz"),
+        "spread slot inside second member"
+    );
+    assert_eq!(
+        s.member_path("no-such-edition", 0),
+        b.member_path("no-such-edition", 0),
+        "unknown edition"
+    );
+    assert_eq!(s.member_path("no-such-edition", 0), None);
+}
+
 /// The one piece of judgement this shell adds for `chapterAt`: `usize`
 /// does not cross the boundary, so `member` and `of` convert to `u32`.
 /// `binding`'s own test pins the lookup; this pins the conversion, the
