@@ -50,7 +50,9 @@ function props(over: Partial<GroupViewProps> = {}): GroupViewProps {
 }
 
 const imagesIn = (host: HTMLElement) => [...host.querySelectorAll('img')]
-/** The two-cell layout's second cell — the `<div>` whose style says whether it shows. */
+/** The two-cell layout's first (left) and second (right) cells. */
+const firstCell = (host: HTMLElement) =>
+  host.firstElementChild?.children[0] as HTMLElement
 const secondCell = (host: HTMLElement) =>
   host.firstElementChild?.children[1] as HTMLElement
 
@@ -68,6 +70,10 @@ describe('GroupView, reconciliation', () => {
     const [firstImg, secondImg] = imagesIn(host)
     expect(firstImg).toBeDefined()
     expect(secondImg).toBeDefined()
+
+    rerender(<GroupView {...props({ group: solo, reading: 'rtl' })} />)
+    expect(imagesIn(host)[0]).toBe(firstImg)
+    expect(imagesIn(host)[1]).toBe(secondImg)
 
     rerender(<GroupView {...props({ group: spread })} />)
     expect(imagesIn(host)[0]).toBe(firstImg)
@@ -108,44 +114,95 @@ describe('GroupView, reconciliation', () => {
   })
 })
 
-describe('GroupView, whether the second cell shows', () => {
+describe('GroupView, whether the mirrored cell shows', () => {
   // With nothing reported yet there is nothing on screen to read, so the
   // target's own answer stands — which is what a group's first frame is.
   it('follows the target while the cells have reported nothing', () => {
     const pair = mount(<GroupView {...props({ group: paired, drawn: {} })} />)
+    expect(firstCell(pair).style.visibility).toBe('')
+    expect(firstCell(pair).getAttribute('aria-hidden')).toBeNull()
     expect(secondCell(pair).style.visibility).toBe('')
     expect(secondCell(pair).getAttribute('aria-hidden')).toBeNull()
 
-    const one = mount(<GroupView {...props({ group: solo, drawn: {} })} />)
-    expect(secondCell(one).style.visibility).toBe('hidden')
-    expect(secondCell(one).getAttribute('aria-hidden')).toBe('true')
+    const oneRtl = mount(
+      <GroupView {...props({ group: solo, reading: 'rtl', drawn: {} })} />,
+    )
+    expect(firstCell(oneRtl).style.visibility).toBe('hidden')
+    expect(firstCell(oneRtl).getAttribute('aria-hidden')).toBe('true')
+    expect(secondCell(oneRtl).style.visibility).toBe('')
+    expect(secondCell(oneRtl).getAttribute('aria-hidden')).toBeNull()
+
+    const oneLtr = mount(
+      <GroupView {...props({ group: solo, reading: 'ltr', drawn: {} })} />,
+    )
+    expect(firstCell(oneLtr).style.visibility).toBe('')
+    expect(firstCell(oneLtr).getAttribute('aria-hidden')).toBeNull()
+    expect(secondCell(oneLtr).style.visibility).toBe('hidden')
+    expect(secondCell(oneLtr).getAttribute('aria-hidden')).toBe('true')
   })
 
-  // **Whether the second cell shows follows what is drawn.** State moves on
-  // the keypress and the pictures wait for their decode, so the target says
-  // "a pair" while both cells are still drawing one page. Keyed on the
-  // target, the layout would flap with the artwork never changing.
-  it('hides the second cell while both cells draw one page, whatever the target says', () => {
-    const host = mount(
+  // **Which cell hides follows what is drawn.** State moves on the keypress
+  // and the pictures wait for their decode, so the target says "a pair" while
+  // both cells are still drawing one page. Keeping the reading-order mirror
+  // cell hidden prevents an RTL solo page from jumping left for a frame.
+  it('hides the mirrored cell while both cells draw one page, whatever the target says', () => {
+    const rtl = mount(
       <GroupView
         {...props({
           group: paired,
+          reading: 'rtl',
           drawn: { first: 'a.png', second: 'a.png' },
         })}
       />,
     )
-    expect(secondCell(host).style.visibility).toBe('hidden')
-    expect(secondCell(host).getAttribute('aria-hidden')).toBe('true')
-  })
+    expect(firstCell(rtl).style.visibility).toBe('hidden')
+    expect(firstCell(rtl).getAttribute('aria-hidden')).toBe('true')
+    expect(secondCell(rtl).style.visibility).toBe('')
+    expect(secondCell(rtl).getAttribute('aria-hidden')).toBeNull()
 
-  it('shows the second cell while the cells draw two pages, whatever the target says', () => {
-    const host = mount(
+    const ltr = mount(
       <GroupView
-        {...props({ group: solo, drawn: { first: 'a.png', second: 'b.png' } })}
+        {...props({
+          group: paired,
+          reading: 'ltr',
+          drawn: { first: 'a.png', second: 'a.png' },
+        })}
       />,
     )
-    expect(secondCell(host).style.visibility).toBe('')
-    expect(secondCell(host).getAttribute('aria-hidden')).toBeNull()
+    expect(firstCell(ltr).style.visibility).toBe('')
+    expect(firstCell(ltr).getAttribute('aria-hidden')).toBeNull()
+    expect(secondCell(ltr).style.visibility).toBe('hidden')
+    expect(secondCell(ltr).getAttribute('aria-hidden')).toBe('true')
+  })
+
+  it('shows both cells while the cells draw two pages, whatever the target says', () => {
+    const rtl = mount(
+      <GroupView
+        {...props({
+          group: solo,
+          reading: 'rtl',
+          drawn: { first: 'a.png', second: 'b.png' },
+        })}
+      />,
+    )
+    expect(firstCell(rtl).style.visibility).toBe('')
+    expect(firstCell(rtl).getAttribute('aria-hidden')).toBeNull()
+    expect(secondCell(rtl).style.visibility).toBe('')
+    expect(secondCell(rtl).getAttribute('aria-hidden')).toBeNull()
+
+    const ltr = mount(
+      <GroupView
+        {...props({
+          group: solo,
+          reading: 'ltr',
+          drawn: { first: 'a.png', second: 'b.png' },
+        })}
+      />,
+    )
+    expect(firstCell(ltr).style.visibility).toBe('')
+    expect(firstCell(ltr).getAttribute('aria-hidden')).toBeNull()
+    expect(secondCell(ltr).style.visibility).toBe('')
+    expect(secondCell(ltr).getAttribute('aria-hidden')).toBeNull()
   })
 
   // **This is the test that pins `drawn` being a prop.** It is only passable
@@ -155,9 +212,14 @@ describe('GroupView, whether the second cell shows', () => {
   it('draws what a populated drawn says on the very first mount', () => {
     const host = mount(
       <GroupView
-        {...props({ group: solo, drawn: { first: 'a.png', second: 'b.png' } })}
+        {...props({
+          group: solo,
+          reading: 'rtl',
+          drawn: { first: 'a.png', second: 'b.png' },
+        })}
       />,
     )
+    expect(firstCell(host).style.visibility).toBe('')
     expect(secondCell(host).style.visibility).toBe('')
   })
 
@@ -180,18 +242,67 @@ describe('GroupView, whether the second cell shows', () => {
   })
 
   // The seam is padding on the cells, and a `wide` or `alone` group has no
-  // seam to open — padding the first cell then narrows the box its one page
+  // seam to open — padding the visible cell then narrows the box its one page
   // centres in and shifts it off centre.
   it('opens the seam only for a real pair', () => {
     const gap = { ...fitModule.defaults, gap: 40 }
     const pair = mount(<GroupView {...props({ fit: gap })} />)
-    const firstCell = pair.firstElementChild?.firstElementChild as HTMLElement
-    expect(firstCell.style.paddingRight).toBe('20px')
+    expect(firstCell(pair).style.paddingRight).toBe('20px')
     expect(secondCell(pair).style.paddingLeft).toBe('20px')
 
-    const one = mount(<GroupView {...props({ group: solo, fit: gap })} />)
-    const onlyCell = one.firstElementChild?.firstElementChild as HTMLElement
-    expect(onlyCell.style.paddingRight).toBe('')
+    const oneRtl = mount(
+      <GroupView {...props({ group: solo, reading: 'rtl', fit: gap })} />,
+    )
+    expect(firstCell(oneRtl).style.paddingRight).toBe('')
+    expect(secondCell(oneRtl).style.paddingLeft).toBe('')
+
+    const oneLtr = mount(
+      <GroupView {...props({ group: solo, reading: 'ltr', fit: gap })} />,
+    )
+    expect(firstCell(oneLtr).style.paddingRight).toBe('')
+    expect(secondCell(oneLtr).style.paddingLeft).toBe('')
+  })
+
+  it('marks data-comic-end-cell only on visible cells', () => {
+    const endOf = (host: HTMLElement) =>
+      imagesIn(host).map((img) => img.hasAttribute('data-comic-end-cell'))
+
+    expect(
+      endOf(
+        mount(
+          <GroupView
+            {...props({ group: solo, reading: 'rtl', observeEnd: true })}
+          />,
+        ),
+      ),
+    ).toEqual([false, true])
+    expect(
+      endOf(
+        mount(
+          <GroupView
+            {...props({ group: solo, reading: 'ltr', observeEnd: true })}
+          />,
+        ),
+      ),
+    ).toEqual([true, false])
+    expect(
+      endOf(
+        mount(
+          <GroupView
+            {...props({ group: spread, reading: 'rtl', observeEnd: true })}
+          />,
+        ),
+      ),
+    ).toEqual([true, false])
+    expect(
+      endOf(
+        mount(
+          <GroupView
+            {...props({ group: paired, reading: 'rtl', observeEnd: true })}
+          />,
+        ),
+      ),
+    ).toEqual([true, true])
   })
 })
 

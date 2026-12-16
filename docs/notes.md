@@ -41187,3 +41187,71 @@ revalidated on every ask.
 - **Accepted residual:** PDFs not named `.pdf` (any ASCII case) stay untagged on
   both server (`cover::render_tag`) and web (`assetVersion`), keeping PDF spec
   §5's accepted residual so `304` and tag checks read no file bytes.
+
+## Two-page spread sizing and RTL solo placement (2026-12-14)
+
+The PR closing O892 and O893 (`docs/superpowers/specs/2026-12-14-two-page-spread-size-and-rtl-solo-design.md`)
+keeps `wide: false` on unpartnered pages and sizes joined spreads in two-page
+mode by the full viewport width, while placing right-to-left unpartnered pages in
+the right cell (`second`) with the left cell (`first`) hidden.
+
+### Real-material before and after (`127.0.0.1:4399`)
+
+Checked with headless Chromium (`deviceScaleFactor = 1`) against the built web
+bundle (`dist/`) and `taiyaku serve` (pre-built `pdf-hayro` binary,
+`~/.local/state/agents/taiyaku/web-two-page-o892-o893/evidence/measurements.md`
+and `evidence/shots/`), comparing directly against PDF reading PR 2's baseline
+(`~/.local/state/agents/taiyaku/pdf-reading-pr2/evidence/pr2/t10/measurements.md`,
+F4 and F6):
+
+- **Dinomania page 4 spread (`pages/3`, O892):** at `1440 × 900`, PR 2 fetched
+  `?w=1024` (`1024 × 690`, drawn in `1336 × 900`, ~1.30× upscale); after O892
+  it requests `?w=1536` (`1536 × 1035`, left cell `[0,0 1440×900]`). Ordinary pair
+  `p1 | p2` stays `?w=1024` (`764 × 1024`). At `390 × 844`, the spread requests
+  `?w=1024` (`1024 × 690`).
+- **`spreads.pdf` (O892):** at `1440 × 900`, ordinary pairs (`p1 | p2` and
+  `p4 | p5`) request `?w=1024` (`768 × 1024` and `1024 × 341`), while the blue
+  (`p3`, `pages/2`) and cyan (`p6`, `pages/5`) spreads request `?w=1536`
+  (`1536 × 1024`, `[0,0 1440×900]`). At `390 × 844`, both the cyan spread
+  (`1024 × 683`) and the ordinary pair (`768 × 1024`, `1024 × 341`) request
+  `?w=1024`.
+- **`r2l.pdf` page 3 solo (`pages/2`, O893):** PR 2 drew page 3 alone in the
+  left cell (`x = 0`). After O893, at `1440 × 900` page 3 sits in the right cell
+  (`[720,0 720×900]`, `visibility: visible`, `aria-hidden` absent,
+  `data-comic-end-cell` present) while the left cell (`[0,0 720×900]`) keeps
+  `visibility: hidden`, `aria-hidden="true"`, and no `data-comic-end-cell`
+  (`?w=1024`, `768 × 1024`). At `390 × 844`, it sits in `[195,0 195×844]` with
+  the left cell `[0,0 195×844]` hidden.
+- **`berserk-v01` (CBZ, 219 pages, RTL, O893):** in two-page mode, pair
+  `p2 | p1` draws `p2` at `x = 0` and `p1` at `x = 720` (`?w=1024`,
+  `724 × 1024`). Splitting page 1 solo with `b` and jumping to odd final page
+  219 (`pages/218`) both draw the visible image in the right cell
+  (`[720,0 720×900]` at `1440 × 900`; `[195,0 195×844]` at `390 × 844`) with the
+  left cell hidden (`visibility: hidden`, `aria-hidden="true"`), and
+  `data-comic-end-cell` set only on the visible right cell at page 219.
+
+### Hand-mutation checks (Tasks 1–3)
+
+Every new test was verified to fail when its target fix was reverted on the
+working tree and pass once restored:
+
+- **O892 (`App.test.tsx`, `pnpm -C web exec vitest run tests/App.test.tsx -t "spread"`):**
+  reverting `pageAt`'s `spreadSlots` check (`3 failed`, receiving `?w=1024`
+  instead of `?w=1536`/`2048`), reverting the prefetch effect's `target.spread`
+  branch (`3 failed`), removing `spreadLongEdge` from the prefetch effect's
+  dependencies (`1 failed`, resize re-warm missed `?w=2048`), and dropping the
+  `mode === 'two'` guard on `spreadLongEdge` (`2 failed`, `compare` mode
+  received `?w=1536` instead of `?w=1024`).
+- **O893 (`pairing.test.ts`, `fit.test.ts`, `GroupView.test.tsx`,
+  `Annotations.test.tsx`, `App.test.tsx`):** reverting `cellsFor`'s RTL solo
+  branch to `hidden: 'second'` failed `7` targeted tests; removing
+  `PageAnnotations`'s `[aria-hidden="true"]` filter failed `3` tests (`0px` vs
+  `500px`/`600px`); reverting `GroupView`'s `endCell` filter to `observeEnd` on
+  `first` failed `3` tests (`data-comic-end-cell` `[true, true]` and `putProgress`
+  not called).
+- **Browser (`regroup.browser.test.tsx` in Chromium):** dropping `wide` in
+  `pageBoxLongEdge` failed the O892 test (`?w=1024` instead of `?w=1536`);
+  reverting `cellsFor` to `hidden: 'second'` failed both O893 tests (`'page 3 | (page 3)'`
+  instead of `'(page 3) | page 3'`); removing `PageAnnotations`'s
+  `[aria-hidden="true"]` filter failed the annotation overlay test (`tab` left
+  `604 < 700`).
