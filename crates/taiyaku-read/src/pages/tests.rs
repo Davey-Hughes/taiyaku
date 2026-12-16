@@ -730,6 +730,7 @@ fn listing_an_archive_reads_no_more_for_four_hundred_pages_than_for_four() {
 /// Each page carries 128 bytes so that even the smallest archive is longer
 /// than the 512-byte header `open_archive` sniffs: a shorter file costs that
 /// sniff a second read, at end of file, and the counts would differ by it.
+#[cfg(target_os = "linux")]
 fn numbered_cbz(dir: &Path, count: u32) -> PathBuf {
     use std::io::Write as _;
     let path = dir.join(format!("{count}.cbz"));
@@ -751,6 +752,7 @@ fn numbered_cbz(dir: &Path, count: u32) -> PathBuf {
 
 /// How many `read` and `pread64` calls in an `strace -y` log were made on
 /// `file`, whose path strace prints after the descriptor.
+#[cfg(target_os = "linux")]
 fn reads_of(log: &str, file: &Path) -> usize {
     let on_file = format!("<{}>", file.display());
     log.lines()

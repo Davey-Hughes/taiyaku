@@ -530,9 +530,9 @@ fn vint(bytes: &[u8], max: usize) -> Option<(u64, usize)> {
 
 /// The mode's file-type bits name a regular file.
 fn is_file(stat: &stat) -> bool {
-    const TYPE: u32 = 0o170_000;
-    const REGULAR: u32 = 0o100_000;
-    stat.st_mode & TYPE == REGULAR
+    const TYPE: u64 = 0o170_000;
+    const REGULAR: u64 = 0o100_000;
+    u64::from(stat.st_mode) & TYPE == REGULAR
 }
 
 /// Only a corrupt header gives a negative size; as 0, it fails the size check
