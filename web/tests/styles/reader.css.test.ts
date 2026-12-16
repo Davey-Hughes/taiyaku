@@ -48,6 +48,16 @@ const flat = (css: string, prelude: string, property: string) =>
       ].map((m) => m[1].replace(/\s+/g, '')),
     )
 
+describe('the volume loading pill', () => {
+  it('uses the HUD clearance and safe-area inset with a 20 px floor', () => {
+    expect(
+      declared(readerSource, '.volume-boundary-loading', 'bottom'),
+    ).toEqual([
+      'max(20px,calc(env(safe-area-inset-bottom,0px)+var(--volume-loading-bottom-clearance,0px)))',
+    ])
+  })
+})
+
 describe('the reader root', () => {
   it('is dark in both themes, on the black ground', () => {
     expect(declared(readerSource, '.reader', 'color-scheme')).toEqual(['dark'])

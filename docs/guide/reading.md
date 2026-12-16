@@ -127,6 +127,24 @@ bookmark where you were reading. If you scroll the text, turn a page, or go
 to a different place with the panel open, the reader keeps and saves your
 new position even if the font is still loading.
 
+### Moving between volumes
+
+At the last page of a comic or book, try to turn forward once more. If there
+is a next volume, the reader shows a pill naming it. Repeat the same action
+after a short pause, or activate the pill directly, to open that volume.
+At the start, turn backward the same way to open a previous volume at its
+end, if there is one. Going forward uses a saved place in the next volume
+if the reader can match it.
+
+The reader carries the edition you are viewing when that volume has it.
+Otherwise it uses the saved edition or a default edition the current reader
+can open. The current volume stays visible while the other opens. Moving on
+can mark the current volume finished if its ending is visible, including both
+pages of a comic spread or a book's closing illustration. You can still move
+on if the ending fails to load. Choose **Cancel** or press Escape to stay
+where you are. If the next volume fails to open, choose **Back to Vol. …**
+to keep reading, **Try again**, or go back to the series or library.
+
 ## Running the web app from a clone
 
 The container image ships the web app built. From a clone, build the

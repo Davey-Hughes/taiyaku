@@ -338,8 +338,13 @@ interface Flushable {
  * an early flush is a write sent a moment sooner, and an early cancel is a
  * reader's work deleted.
  */
-export function useFlushOnHide(position: Flushable, notes: Flushable): void {
+export function useFlushOnHide(
+  position: Flushable,
+  notes: Flushable,
+  enabled = true,
+): void {
   useEffect(() => {
+    if (!enabled) return
     function onVisibilityChange() {
       if (document.visibilityState === 'hidden') {
         position.flush()
@@ -358,7 +363,7 @@ export function useFlushOnHide(position: Flushable, notes: Flushable): void {
       position.flush()
       notes.flush()
     }
-  }, [position, notes])
+  }, [position, notes, enabled])
 }
 
 /**

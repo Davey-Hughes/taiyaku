@@ -590,9 +590,21 @@ export async function getProgress(
 export function putProgress(
   work: string,
   progress: StoredProgress,
+  { afterPending = false }: { afterPending?: boolean } = {},
 ): Promise<void> {
-  const save = sendProgress(work, progress)
-  savesOut.add(save)
+  // A volume handoff can flush a partial save and then send completion. The
+  // partial save must not reach storage after completion, or vice versa on
+  // a quick return and turn in the outgoing volume.
+  const prior = [...savesOut]
+    .filter(
+      ([, pending]) =>
+        pending.work === work && (afterPending || pending.ordered),
+    )
+    .map(([save]) => save)
+  const save = prior.length
+    ? Promise.allSettled(prior).then(() => sendProgress(work, progress))
+    : sendProgress(work, progress)
+  savesOut.set(save, { work, ordered: afterPending || prior.length > 0 })
   const settled = () => {
     savesOut.delete(save)
   }
@@ -615,7 +627,7 @@ async function sendProgress(
 }
 
 /** The progress saves sent and not yet settled. */
-const savesOut = new Set<Promise<void>>()
+const savesOut = new Map<Promise<void>, { work: string; ordered: boolean }>()
 
 /**
  * Settles once every progress save sent before the call has settled; never
@@ -626,7 +638,7 @@ const savesOut = new Set<Promise<void>>()
  * sent after the call is not this read's to wait for.
  */
 export async function progressSaved(): Promise<void> {
-  await Promise.allSettled([...savesOut])
+  await Promise.allSettled(savesOut.keys())
 }
 
 /**

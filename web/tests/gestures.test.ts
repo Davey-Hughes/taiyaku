@@ -54,8 +54,16 @@ describe('a tap', () => {
   it('turns back on the left third and forward on the right', () => {
     // Physical, before `stepFor`: the left third is `-1` whatever the work
     // reads like, and `App.tsx`'s `readerIntent` is what mirrors it.
-    expect(gestureOfPress(tapAt(10))).toEqual({ kind: 'turn', by: -1 })
-    expect(gestureOfPress(tapAt(890))).toEqual({ kind: 'turn', by: 1 })
+    expect(gestureOfPress(tapAt(10))).toEqual({
+      kind: 'turn',
+      by: -1,
+      via: 'tap',
+    })
+    expect(gestureOfPress(tapAt(890))).toEqual({
+      kind: 'turn',
+      by: 1,
+      via: 'tap',
+    })
   })
 
   it('toggles the chrome in the middle third', () => {
@@ -65,10 +73,18 @@ describe('a tap', () => {
   it('puts each boundary on the side away from the middle', () => {
     // 900/3 = 300. Just inside 300 turns; 300 itself is the middle, because
     // a reader aiming at the centre band should never turn by a pixel.
-    expect(gestureOfPress(tapAt(299.9))).toEqual({ kind: 'turn', by: -1 })
+    expect(gestureOfPress(tapAt(299.9))).toEqual({
+      kind: 'turn',
+      by: -1,
+      via: 'tap',
+    })
     expect(gestureOfPress(tapAt(300))).toEqual({ kind: 'toggle-chrome' })
     expect(gestureOfPress(tapAt(599.9))).toEqual({ kind: 'toggle-chrome' })
-    expect(gestureOfPress(tapAt(600))).toEqual({ kind: 'turn', by: 1 })
+    expect(gestureOfPress(tapAt(600))).toEqual({
+      kind: 'turn',
+      by: 1,
+      via: 'tap',
+    })
   })
 
   it('survives travel up to the slop and no further', () => {
@@ -150,10 +166,12 @@ describe('a swipe', () => {
     expect(gestureOfPress(drag(-SWIPE_MIN, 0, 200))).toEqual({
       kind: 'turn',
       by: 1,
+      via: 'swipe',
     })
     expect(gestureOfPress(drag(SWIPE_MIN, 0, 200))).toEqual({
       kind: 'turn',
       by: -1,
+      via: 'swipe',
     })
   })
 
@@ -166,7 +184,11 @@ describe('a swipe', () => {
   it('needs to be more across than down', () => {
     // 60 across, 40 down: 60 < 2 × 40, so it is a diagonal and turns nothing.
     expect(gestureOfPress(drag(-60, 40, 200))).toEqual({ kind: 'none' })
-    expect(gestureOfPress(drag(-100, 40, 200))).toEqual({ kind: 'turn', by: 1 })
+    expect(gestureOfPress(drag(-100, 40, 200))).toEqual({
+      kind: 'turn',
+      by: 1,
+      via: 'swipe',
+    })
   })
 
   it('has no time limit of its own', () => {
@@ -175,6 +197,7 @@ describe('a swipe', () => {
     expect(gestureOfPress(drag(-120, 0, 4_000))).toEqual({
       kind: 'turn',
       by: 1,
+      via: 'swipe',
     })
   })
 

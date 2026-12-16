@@ -9,6 +9,7 @@ import {
   kept,
   matchShows,
   movesAnchor,
+  pagedTurnEdges,
   pagesOf,
   placeBookEnd,
   readingAt,
@@ -21,9 +22,81 @@ import {
   topBlock,
   topOf,
   turn,
+  turnWithResult,
   whole,
   wordNodes,
 } from '../src/bookPages'
+
+describe('turn outcomes', () => {
+  function turnable(paged: boolean, pages: number) {
+    const text = document.createElement('div')
+    if (paged) text.dataset.paged = ''
+    Object.defineProperties(text, {
+      clientWidth: { value: 600 },
+      clientHeight: { value: 600 },
+      scrollWidth: { value: pages * 600 },
+      scrollHeight: { value: pages * 600 },
+    })
+    text.scrollTo = (options?: ScrollToOptions | number) => {
+      if (!options || typeof options === 'number') return
+      const { left, top, behavior } = options
+      if (behavior === 'smooth') return
+      if (left !== undefined) text.scrollLeft = left
+      if (top !== undefined) text.scrollTop = top
+    }
+    text.scrollBy = (options?: ScrollToOptions | number) => {
+      if (!options || typeof options === 'number') return
+      const { top = 0 } = options
+      text.scrollTop = Math.min((pages - 1) * 600, text.scrollTop + top)
+    }
+    return text
+  }
+
+  it('reports arrival separately from an attempt past either edge', () => {
+    const text = turnable(true, 2)
+    expect(turnWithResult(text, -1)).toBe('boundary')
+    expect(turnWithResult(text, 1)).toBe('moved')
+    expect(text.scrollLeft).toBe(600)
+    expect(turnWithResult(text, 1)).toBe('boundary')
+  })
+
+  it('reports the forward edge on a single page', () => {
+    expect(turnWithResult(turnable(true, 1), 1)).toBe('boundary')
+  })
+
+  it('reads the current spread edge without moving or counting the spacer', () => {
+    const text = turnable(true, 5)
+    text.dataset.spread = ''
+    const tail = document.createElement('p')
+    flowIn(text).append(tail)
+    let end = 660
+    tail.getBoundingClientRect = () =>
+      new DOMRect(end - text.scrollLeft - 30, 0, 30, 20)
+    tail.getClientRects = () =>
+      [tail.getBoundingClientRect()] as unknown as DOMRectList
+    text.scrollLeft = 600
+    expect(pagedTurnEdges(text)).toEqual({ atStart: false, atEnd: true })
+    end = 1260
+    expect(pagedTurnEdges(text)).toEqual({ atStart: false, atEnd: false })
+    expect(text.scrollLeft).toBe(600)
+  })
+
+  it('snaps a slide settling onto the edge without reporting a boundary', () => {
+    const text = turnable(true, 2)
+    expect(turnWithResult(text, 1, 'slide')).toBe('moved')
+    expect(turnWithResult(text, 1, 'slide')).toBe('in-flight')
+    expect(text.scrollLeft).toBe(600)
+    expect(turnWithResult(text, 1, 'slide')).toBe('boundary')
+  })
+
+  it('reports the edge from the scroll position before moving', () => {
+    const text = turnable(false, 2)
+    expect(turnWithResult(text, -1)).toBe('boundary')
+    expect(turnWithResult(text, 1)).toBe('moved')
+    expect(turnWithResult(text, 1)).toBe('moved')
+    expect(turnWithResult(text, 1)).toBe('boundary')
+  })
+})
 
 /**
  * `bookPages.ts`'s places, on a laid-out text jsdom cannot lay out: twenty
@@ -203,6 +276,16 @@ describe('EPUB end geometry', () => {
     glyph('[data-text]', 3, new DOMRect(12, 30, 0, 16))
     expect(bookEndView(root, 'en')).toBe('unavailable')
     expect(placeBookEnd(root, 'en')).toBe(false)
+  })
+
+  it('can place a staged ending without treating hidden text as end evidence', () => {
+    const { root, glyph } = endLayout(
+      '<p><span data-text style="visibility:hidden">End.</span></p>',
+    )
+    glyph('[data-text]', 3, new DOMRect(25, 242, 8, 15))
+    expect(placeBookEnd(root, 'en', { allowHidden: true })).toBe(true)
+    expect(root.scrollTop).toBe(151)
+    expect(bookEndView(root, 'en')).toBe('unavailable')
   })
 
   it('counts only chrome that is visible and overlaps the terminal glyph', () => {

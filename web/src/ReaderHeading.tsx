@@ -9,7 +9,13 @@ import { useDocumentTitle } from './title'
  * edition being shown, which `App` computes only below its `if (!session)
  * return null` — where no hook may be called.
  */
-export function ReaderHeading({ name }: { name: string }) {
-  useDocumentTitle(name)
+export function ReaderHeading({
+  name,
+  staged,
+}: {
+  name: string
+  staged?: boolean
+}) {
+  useDocumentTitle(name, !staged)
   return <h1 className="visually-hidden">{name}</h1>
 }

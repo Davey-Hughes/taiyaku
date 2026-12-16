@@ -25,6 +25,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -50,7 +51,12 @@ import {
 } from './api'
 import { type Destination, destination } from './back'
 import { useBackdropClose } from './backdropClose'
-import { bottomBarStyle, readoutStyle, readoutTextStyle } from './bars'
+import {
+  bottomBarStyle,
+  bottomChromeClearance,
+  readoutStyle,
+  readoutTextStyle,
+} from './bars'
 import {
   BOOK_KEYS,
   type Block,
@@ -113,6 +119,7 @@ import {
   onPageLink,
   onPicture,
   type Pages,
+  pagedTurnEdges,
   pagesOf,
   pageTurnedBy,
   placeBookEnd,
@@ -126,7 +133,7 @@ import {
   topBlock,
   topChild,
   topOf,
-  turn,
+  turnWithResult,
   whole,
 } from './bookPages'
 import {
@@ -171,7 +178,7 @@ import { type Here, isJapanese, type Match, stepFrom } from './bookSearch'
 import { Contents } from './Contents'
 import { debounce } from './debounce'
 import { useKeyboardBars } from './focus'
-import { useFullscreen } from './fullscreen'
+import { useReaderFullscreen } from './fullscreen'
 import { useGate } from './gate'
 import { TAP_HOLD, TAP_SLOP } from './gestures'
 import { Help } from './Help'
@@ -247,14 +254,39 @@ import {
 } from './modules/settings'
 import { DEFAULT_COLOUR, noteColour } from './palette'
 import { loadPrefs, savePrefs } from './prefs'
+import type { LoadFailure } from './ReaderFailed'
+import type { ReaderHostProps } from './ReaderSessionHost'
+import {
+  atScrollBoundary,
+  type BoundaryTrigger,
+  isSidewaysWheel,
+  leftBoundary,
+  pointerAnchor,
+  scrollEdges,
+  useScrollBoundary,
+} from './readerScrollBoundary'
 import { takeTapClick } from './tapClick'
 import { useDocumentTitle } from './title'
 import { wheelNotches } from './viewport'
 import { TopBar } from './TopBar'
 import { useBookNotes } from './useBookNotes'
+import { useVolumeBoundary } from './useVolumeBoundary'
+import { VolumeBoundaryBanner } from './VolumeBoundaryBanner'
+import type { AdjacentVolumeHint } from './nextVolume'
+import type { VolumeBoundaryDirection } from './volumeBoundary'
 import { beginsWord, headAt, isKorean, wordAt } from './wordAt'
 
-interface Props {
+interface Props
+  extends Pick<
+    ReaderHostProps,
+    | 'library'
+    | 'staged'
+    | 'inputLocked'
+    | 'handoff'
+    | 'onReady'
+    | 'onStageError'
+    | 'onVolumeTransition'
+  > {
   work: string
   /** The way out (`back.ts`), and what it is called: the library where none is given. */
   onLeave: () => void
@@ -413,6 +445,7 @@ const LIT_FADE_MS = 600
 
 /** How long a transient reader notice stays up before clearing itself. */
 const NOTICE_MS = 4000
+const NO_OPENING_FIGURES: ReadonlySet<string> = new Set()
 
 /**
  * What key `key`'s `intent` is in vertical text, which is read leftward: ←
@@ -678,15 +711,25 @@ export function BookReader({
   onSeries,
   putsSeriesUnder = true,
   onDrawn,
+  library,
+  staged = false,
+  inputLocked = false,
+  handoff,
+  onReady,
+  onStageError,
+  onVolumeTransition,
 }: Props) {
   const gate = useGate()
   const [book, setBook] = useState<Book>()
   const [failed, setFailed] = useState<string>()
+  const interactive = !staged && !inputLocked
+  const input = useRef({ staged, interactive })
+  input.current = { staged, interactive }
   const [place, setPlace] = useState<Place>()
   const [top, setTop] = useState(0)
   const [bars, setBars] = useState(false)
-  const keyboardBars = useKeyboardBars()
-  const fullscreen = useFullscreen()
+  const keyboardBars = useKeyboardBars(interactive)
+  const fullscreen = useReaderFullscreen(staged, interactive)
   const [panel, setPanel] = useState<Panel>()
   const docked = panel !== undefined && DOCKED.has(panel)
   const [peek, setPeek] = useState<Peeked>()
@@ -747,9 +790,15 @@ export function BookReader({
   const readingPlace = useRef<Place>(undefined)
   const freshPlace = useRef<Place>(undefined)
   const restoreEnd = useRef<StoredProgress>(undefined)
+  const landAtEnd = useRef(false)
   const savedPosition = useRef<StoredProgress>(undefined)
   const readingPosition = useRef<StoredProgress>(undefined)
-  const pressed = useRef<{ x: number; y: number; at: number }>(undefined)
+  const pressed = useRef<{
+    x: number
+    y: number
+    at: number
+    covered: boolean
+  }>(undefined)
   // Where the last press anywhere on the reader was, which `pressed` is only
   // for the text: the second tap of a double tap may land on anything.
   const pressedOnReader = useRef<{ x: number; y: number }>(undefined)
@@ -770,6 +819,14 @@ export function BookReader({
   }>(undefined)
   const tapWait = useRef<number>(undefined)
   useEffect(() => () => window.clearTimeout(tapWait.current), [])
+  useLayoutEffect(() => {
+    if (interactive) return
+    window.clearTimeout(tapWait.current)
+    tapWait.current = undefined
+    pressed.current = undefined
+    pressedOnReader.current = undefined
+    lastTap.current = undefined
+  }, [interactive])
   // A panel a tap opened can open under the finger. For as long as the next
   // tap could be that tap's second it lets taps through to the text, or the
   // second would press whatever the panel drew there, Save word among them.
@@ -916,7 +973,7 @@ export function BookReader({
   const animating = isAnimating(motion)
   const [shown, setShown] = useState(!animating)
   useEffect(() => scheduleFade(bars, animating, setShown), [bars, animating])
-  useDocumentTitle(book?.title)
+  useDocumentTitle(book?.title, !staged)
 
   // Warm the reader chrome fonts once the book loads so the first click that
   // opens the bars or editions menu after a hard refresh does not flash
@@ -1450,27 +1507,39 @@ export function BookReader({
     }
   }, [mentioned, edition, comparing, paragraphs])
 
-  // The series the top bar links to, from the library's answer for the work,
-  // asked once beside the load and never waited on: until it answers, if it
-  // fails, and for a work filed in no series, the bar links to none. No
-  // stale-answer guard: `Routes.tsx` keys this component by `work`.
-  const [series, setSeries] = useState<WorkDetail['series']>(null)
-  // The route hears the answer, never this state, whose `null` before the
-  // answer would tell it "in no series" (O431). A ref, so a new function
-  // from the route does not ask the library again.
+  // The work detail supplies both the series link and the neighbor lookup.
+  // This read runs beside opening the book: an unanswered or failed request
+  // leaves the chrome without a series link. Keep it distinct from a work
+  // filed in no series, which the route must hear about (O431). The staged
+  // reader can receive the answer, but only the active reader owns the route.
+  const [detailAnswer, setDetailAnswer] = useState<{
+    work: string
+    detail: WorkDetail | null
+  }>()
+  const currentDetail =
+    detailAnswer?.work === work ? detailAnswer.detail : undefined
+  const detail = currentDetail ?? undefined
+  const series = detail?.series
   const onSeriesRef = useRef(onSeries)
   onSeriesRef.current = onSeries
   useEffect(() => {
-    workDetail(work).then(
+    let live = true
+    void workDetail(work).then(
       (detail) => {
-        setSeries(detail.series)
-        onSeriesRef.current?.(detail.series)
+        if (live) setDetailAnswer({ work, detail })
       },
       (err: unknown) => {
+        if (live) setDetailAnswer({ work, detail: null })
         if (!(err instanceof Unauthenticated)) console.error(err)
       },
     )
+    return () => {
+      live = false
+    }
   }, [work])
+  useEffect(() => {
+    if (!staged && series !== undefined) onSeriesRef.current?.(series)
+  }, [series, staged])
 
   const openingBook = useRef<{
     work: string
@@ -1491,6 +1560,8 @@ export function BookReader({
     }
   }, [work])
 
+  const carriedEdition = handoff?.carriedEdition
+  const endsOnOpening = handoff?.landAtEnd === true
   useEffect(() => {
     const opening = openingBook.current
     if (!opening || opening.work !== work) return
@@ -1505,7 +1576,14 @@ export function BookReader({
     Promise.all([opening.book, stored.catch(() => null)])
       .then(([loaded, saved]) => {
         if (!live) return
-        const resumed = saved && saved.edition in loaded.editions
+        const resumed = saved && Object.hasOwn(loaded.editions, saved.edition)
+        const carried =
+          carriedEdition && Object.hasOwn(loaded.editions, carriedEdition)
+            ? carriedEdition
+            : undefined
+        const key = carried ?? (resumed ? saved.edition : loaded.hub)
+        const edition = loaded.editions[key]
+        const last = Math.max(0, (edition?.blocks.length ?? 1) - 1)
         setBook(loaded)
         // A saved block past the end is one a shorter copy of the book, read
         // again since, no longer has; its last block is the nearest. A book
@@ -1514,35 +1592,41 @@ export function BookReader({
         // on the block's own page or line, past the cover. A work with no
         // book edition has no hub edition, and says so once it is drawn.
         const leading =
-          loaded.editions[loaded.hub]?.figures?.filter(
-            (figure) => figure.before === 0,
-          ).length ?? 0
-        const opening: Place = resumed
-          ? {
-              edition: saved.edition,
-              block: Math.max(
-                0,
-                Math.min(
-                  saved.slot,
-                  loaded.editions[saved.edition].blocks.length - 1,
+          edition?.figures?.filter((figure) => figure.before === 0).length ?? 0
+        const sameEdition = resumed && saved.edition === key
+        const opening: Place = endsOnOpening
+          ? { edition: key, block: last }
+          : resumed
+            ? {
+                edition: key,
+                block: Math.max(
+                  0,
+                  Math.min(
+                    sameEdition
+                      ? saved.slot
+                      : counterpart(loaded, saved.edition, key, saved.slot),
+                    last,
+                  ),
                 ),
-              ),
-              saved: true,
-            }
-          : {
-              edition: loaded.hub,
-              block: 0,
-              figure: leading > 0 ? -leading : undefined,
-            }
+                saved: true,
+              }
+            : {
+                edition: key,
+                block: 0,
+                figure: leading > 0 ? -leading : undefined,
+              }
         savedPosition.current = saved ?? undefined
+        landAtEnd.current = endsOnOpening
         restoreEnd.current =
-          resumed &&
+          sameEdition &&
           saved.end?.kind === 'epub' &&
-          saved.end.revision ===
-            loaded.editions[saved.edition].progress_revision
+          saved.end.revision === edition?.progress_revision
             ? saved
             : undefined
-        freshPlace.current = saved === undefined ? opening : undefined
+        freshPlace.current =
+          !input.current.staged && !endsOnOpening && saved === undefined
+            ? opening
+            : undefined
         setPlace(opening)
       })
       .catch((why: unknown) => {
@@ -1551,11 +1635,12 @@ export function BookReader({
     return () => {
       live = false
     }
-  }, [work])
+  }, [work, carriedEdition, endsOnOpening])
 
   const save = useMemo(
     () =>
       debounce((position: StoredProgress) => {
+        if (input.current.staged) return
         savedPosition.current = position
         void putProgress(work, position).catch(() => undefined)
       }, SAVE_AFTER_MS),
@@ -1567,6 +1652,7 @@ export function BookReader({
     wheelScroll.current = undefined
   }, [])
   useEffect(() => {
+    if (staged) return
     const hide = () => {
       if (document.visibilityState === 'hidden') save.flush()
     }
@@ -1578,10 +1664,11 @@ export function BookReader({
       cancelObservation()
       save.flush()
     }
-  }, [save, cancelObservation])
+  }, [save, cancelObservation, staged])
 
   const observe = useCallback(
     (move: ReadingMove) => {
+      if (input.current.staged) return
       cancelAnimationFrame(observationFrame.current)
       observationFrame.current = requestAnimationFrame(() => {
         const { view, fresh } = move
@@ -1638,17 +1725,116 @@ export function BookReader({
     cancelObservation()
     save.cancel()
     restoreEnd.current = undefined
+    landAtEnd.current = false
     readingPosition.current = undefined
   }, [cancelObservation, save])
+  const boundaryDisabled =
+    !interactive ||
+    !!(figure || footnote || pinning || selected || peek || panel)
+  const scrollBoundaryMode = !pagedPref || comparing
+  // A paged comparison still lays its columns out along a horizontal rail.
+  const scrollAxis = vertical ? 'left' : pagedPref ? 'right' : 'down'
+  const boundary = useVolumeBoundary({
+    work,
+    kind: 'book',
+    detail: currentDetail,
+    activeEditionKey: place?.edition,
+    staged,
+    disabled: boundaryDisabled,
+    library,
+    onConfirm: confirmVolume,
+    canConfirmArmed: (direction, armedBy) => {
+      const host = text.current
+      return (
+        !scrollBoundaryMode ||
+        (!!host && atScrollBoundary(host, direction, scrollAxis, armedBy))
+      )
+    },
+  })
+  const deferEdgeSave = !!onVolumeTransition && boundary.hasNext !== false
+  function confirmVolume(
+    direction: VolumeBoundaryDirection,
+    hint: AdjacentVolumeHint,
+  ) {
+    if (!input.current.interactive || !onVolumeTransition || !place || !edition)
+      return
+    const host = text.current
+    const key = place.edition
+    const revision = edition.progress_revision
+    const lastBlock = edition.blocks.length - 1
+    const completion: StoredProgress | undefined =
+      direction === 'next' &&
+      revision &&
+      lastBlock >= 0 &&
+      host?.dataset.edition === key &&
+      bookEndView(host, key) === 'shown'
+        ? {
+            edition: key,
+            slot: Math.min(resumeBlock(host), lastBlock),
+            end: { kind: 'epub', revision },
+          }
+        : undefined
+    let committed = false
+    onVolumeTransition({
+      direction,
+      hint,
+      bottomClearance: bottomChromeClearance(
+        text.current?.closest('.book-reader'),
+      ),
+      commitOutgoing() {
+        if (committed) return
+        committed = true
+        cancelObservation()
+        save.flush()
+        notes.flush()
+        const previous = savedPosition.current
+        if (
+          !completion ||
+          (previous?.edition === key &&
+            previous.end?.kind === 'epub' &&
+            previous.end.revision === revision)
+        )
+          return
+        savedPosition.current = completion
+        void putProgress(work, completion, { afterPending: true }).catch(
+          () => undefined,
+        )
+      },
+    })
+  }
+
+  const { attempt, disarm } = boundary
+  const revalidatePagedBoundary = useEffectEvent((host: HTMLElement) => {
+    if (
+      flowOf(host).paged &&
+      boundary.bannerState.kind !== 'hidden' &&
+      leftBoundary(boundary.bannerState, pagedTurnEdges(host))
+    )
+      disarm()
+  })
+  useScrollBoundary(
+    text,
+    !staged && scrollBoundaryMode && edition ? place?.edition : undefined,
+    boundaryDisabled,
+    (direction, { interaction, anchor }) =>
+      attempt(direction, interaction, anchor),
+    (edge) => {
+      if (leftBoundary(boundary.bannerState, edge)) disarm()
+    },
+    scrollAxis,
+    boundary.bannerState,
+  )
+
   const savePlacing = useCallback(
     (at: Place) => {
       window.clearTimeout(tapWait.current)
       tapWait.current = undefined
+      disarm()
       beginReadingMove()
       readingPlace.current = at
       setPlace(at)
     },
-    [beginReadingMove],
+    [beginReadingMove, disarm],
   )
 
   // The page follows the sentence read aloud, turned only once it is off it.
@@ -1665,30 +1851,50 @@ export function BookReader({
   }, [speaking, edition, firsts, place, savePlacing])
 
   const turnReading = useCallback(
-    (by: number) => {
+    (by: number, trigger?: BoundaryTrigger) => {
+      if (!input.current.interactive) return
       const host = text.current
       const from = host
         ? { left: host.scrollLeft, top: host.scrollTop }
         : undefined
       const transition = animating ? pageTransition : 'instant'
-      beginReadingMove()
-      turn(host, by, transition)
-      // A font can restore the place before the scroll event reports the turn
-      // to the lookup's sight check.
-      if (host && vertical && !scrolledTo(host, from)) {
-        heldMatch.current = undefined
-        movedOn.current = true
-        if (!pagedPref || !shows(host, anchor.current)) {
-          anchor.current = anchorOf(host)
+      const outcome = turnWithResult(host, by, transition)
+      if (outcome === 'moved') {
+        disarm()
+        beginReadingMove()
+        // A font can restore the place before the scroll event reports the turn
+        // to the lookup's sight check.
+        if (host && vertical && !scrolledTo(host, from)) {
+          heldMatch.current = undefined
+          movedOn.current = true
+          if (!pagedPref || !shows(host, anchor.current)) {
+            anchor.current = anchorOf(host)
+          }
         }
-      }
-      if (!host || !vertical || !awaitsSlideLanding(host)) {
-        observeMove()
+        if (!host || !vertical || !awaitsSlideLanding(host)) {
+          observeMove()
+        }
+      } else if (outcome === 'boundary') {
+        if (trigger)
+          attempt(
+            by > 0 ? 'next' : 'previous',
+            trigger.interaction,
+            trigger.anchor,
+          )
+        if (by > 0 && !deferEdgeSave && !boundaryDisabled) {
+          restoreEnd.current = undefined
+          landAtEnd.current = false
+          observeMove()
+        }
       }
     },
     [
       animating,
+      attempt,
       beginReadingMove,
+      boundaryDisabled,
+      deferEdgeSave,
+      disarm,
       observeMove,
       pageTransition,
       pagedPref,
@@ -1735,11 +1941,14 @@ export function BookReader({
     // and its closing go by those words, so the book opens on them too.
     const words = place.saved && keepsRead(host)
     const restore = restoreEnd.current
+    const atEnd =
+      landAtEnd.current ||
+      (restore?.edition === place.edition &&
+        restore.end?.kind === 'epub' &&
+        restore.end.revision === revision)
     const restored =
-      restore?.edition === place.edition &&
-      restore.end?.kind === 'epub' &&
-      restore.end.revision === revision &&
-      placeBookEnd(host, place.edition)
+      atEnd &&
+      placeBookEnd(host, place.edition, { allowHidden: input.current.staged })
     if (!restored) {
       show(
         host,
@@ -1773,6 +1982,7 @@ export function BookReader({
     setTop(block)
     counted.current = { entries: layout?.entries ?? [], top: block }
     setPages(pagesOf(host, layout?.entries ?? [], block))
+    revalidatePagedBoundary(host)
     if (place === readingPlace.current || place === freshPlace.current) {
       observeMove(place === freshPlace.current)
       readingPlace.current = undefined
@@ -1809,23 +2019,40 @@ export function BookReader({
     save,
   ])
 
-  // The figures on the page or spread the book is first placed on paged,
-  // which `Figures` fetches at once though `/book` sizes them. Taken after
-  // the placing above in the same commit, so they turn eager in the task
-  // that made them lazy and are asked for before the browser draws; and
-  // kept, since a figure the reader comes to later is fetched as they near
-  // it. Paged as the text is drawn, not as the preference says: a switch to
-  // paged is drawn a commit before the place is shown again.
-  const [openingFigures, setOpeningFigures] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  )
-  const openingTaken = useRef(false)
+  // Sample after placement in the same commit, so the figures on the first
+  // page or spread can be fetched eagerly before the browser draws. Read the
+  // actual flow: a switch to paged can draw before showing the place again.
+  // Staging also needs this in scroll mode: a hidden scrollport need not
+  // start lazy loads and would wait forever for its visible figures.
+  const [openingFigures, setOpeningFigures] = useState<ReadonlySet<string>>()
   useLayoutEffect(() => {
     const host = text.current
-    if (!place || !host || openingTaken.current || !flowOf(host).paged) return
-    openingTaken.current = true
-    setOpeningFigures(figuresShown(host))
-  }, [place])
+    if (!place || !host || staged || openingFigures || !flowOf(host).paged)
+      return
+    setOpeningFigures(new Set(figuresShown(host).values()))
+  }, [place, staged, openingFigures])
+
+  const toldReady = useRef(false)
+  const settledStageImages = useRef(new WeakSet<HTMLImageElement>())
+  const [stageImagePass, setStageImagePass] = useState(0)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Placement and captured image events can change what the stage shows.
+  useEffect(() => {
+    const host = text.current
+    if (!staged || !host || !place || !onReady || toldReady.current) return
+    // Check after placement: an image can reflow the stage and bring another
+    // figure into view. Fetch that figure even while the stage is hidden.
+    const shown = figuresShown(host)
+    if (
+      [...shown.keys()].some(
+        (image) => !image.complete && !settledStageImages.current.has(image),
+      )
+    ) {
+      setOpeningFigures(new Set(shown.values()))
+      return
+    }
+    toldReady.current = true
+    onReady()
+  }, [staged, place, layout, stageImagePass, onReady])
 
   // The text's settings as last asked for, ahead of the drawing that shows
   // them, so a size step can tell whether it changes the size at all.
@@ -1861,7 +2088,7 @@ export function BookReader({
   const loaded = layout !== undefined
   useEffect(() => {
     const host = text.current
-    if (!host || !pagedPref || !loaded) return
+    if (!host || !pagedPref || !loaded || !interactive) return
     let notches = 0
     let frame = 0
     const step = () => {
@@ -1878,6 +2105,7 @@ export function BookReader({
       })
     }
     const onWheel = (event: WheelEvent) => {
+      if (comparing && !event.ctrlKey && isSidewaysWheel(event)) return
       event.preventDefault()
       notches += wheelNotches(event) * (event.deltaY < 0 ? 1 : -1)
       if (frame === 0 && step()) waitAFrame()
@@ -1887,7 +2115,7 @@ export function BookReader({
       host.removeEventListener('wheel', onWheel)
       cancelAnimationFrame(frame)
     }
-  }, [pagedPref, loaded, resizeText])
+  }, [pagedPref, loaded, interactive, comparing, resizeText])
 
   // Vertical and scrolled, the text runs on sideways, where a wheel turned
   // down would not take it, so turned down it scrolls on, leftward. A
@@ -1895,7 +2123,7 @@ export function BookReader({
   const linePx = typeset.textSize * typeset.lineSpacing
   useEffect(() => {
     const host = text.current
-    if (!host || pagedPref || !loaded) return
+    if (!host || pagedPref || !loaded || !interactive) return
     const wheelUnit = (event: WheelEvent) =>
       event.deltaMode === WheelEvent.DOM_DELTA_LINE
         ? linePx
@@ -1945,9 +2173,16 @@ export function BookReader({
         return
       }
       event.preventDefault()
+      const edge = scrollEdges(host, 2, 'left')
+      if (event.deltaY < 0 ? edge.atStart : edge.atEnd) {
+        if (event.deltaY > 0 && !deferEdgeSave && !boundaryDisabled)
+          observeMove()
+        return
+      }
       const left = host.scrollLeft
       addProgress(host, event.deltaY * wheelUnit(event))
       if (host.scrollLeft === left) return
+      disarm()
       beginReadingMove()
       keepWheelMove()
       observeMove()
@@ -1968,6 +2203,7 @@ export function BookReader({
       addProgress(host, -event.deltaX * wheelUnit(event))
       if (host.scrollLeft === left) return
       event.preventDefault()
+      disarm()
       beginReadingMove()
       keepWheelMove()
       observeMove()
@@ -1981,7 +2217,18 @@ export function BookReader({
       host.removeEventListener('wheel', onWheel)
       if (vertical) window.removeEventListener('wheel', wheelWhileLoading)
     }
-  }, [vertical, pagedPref, loaded, linePx, beginReadingMove, observeMove])
+  }, [
+    vertical,
+    pagedPref,
+    loaded,
+    interactive,
+    linePx,
+    beginReadingMove,
+    observeMove,
+    deferEdgeSave,
+    boundaryDisabled,
+    disarm,
+  ])
 
   // An image drawn once the text is laid out pushes what follows it on, so
   // paged the reader goes back to the anchor taken before it loaded
@@ -2003,6 +2250,12 @@ export function BookReader({
     const keep = (event: Event) => {
       const image = event.target
       if (!(image instanceof HTMLImageElement)) return
+      if (input.current.staged && !toldReady.current) {
+        // A failed illustration still settles. Recheck after any replacement
+        // of the place below has committed, rather than in the image event.
+        settledStageImages.current.add(image)
+        setStageImagePass((pass) => pass + 1)
+      }
       // The flow the image is in can now run on to another page.
       sizeFlows(host)
       const move = readingMove.current
@@ -2016,6 +2269,7 @@ export function BookReader({
         event.type === 'load' &&
         image.matches('[data-figure] img[width][height]')
       if (
+        landAtEnd.current ||
         restoreEnd.current ||
         (!boxed && movesAnchor(host, anchor.current, image))
       ) {
@@ -2023,6 +2277,7 @@ export function BookReader({
         const retry = move && awaitsEnd(move) ? move : undefined
         setPlace((p) => backTo(p, committed, held, retry))
       } else {
+        revalidatePagedBoundary(host)
         if (move && (!move.end || move.end === 'pending')) observe(move)
         if (!boxed && host.dataset.paged !== undefined) {
           frame ||= requestAnimationFrame(recount)
@@ -2050,7 +2305,8 @@ export function BookReader({
               face.family.replace(/^["']|["']$/g, '').toLowerCase(),
             ),
           ))
-      if (!restoreEnd.current && !affectsReadingPlace) return
+      if (!landAtEnd.current && !restoreEnd.current && !affectsReadingPlace)
+        return
       // The slide keeps its destination through reflow until its scroll lands.
       if (
         paged &&
@@ -2451,7 +2707,8 @@ export function BookReader({
   }, [book, place, prefs, topRead, readFrom])
 
   useEffect(() => {
-    function act(intent: Intent) {
+    if (!interactive) return
+    function act(intent: Intent, boundaryKey: boolean) {
       if (!book || !place) return
       // Compared, a swap reads the second column, so the columns turn as
       // they are seen rather than by the editions' order.
@@ -2463,11 +2720,15 @@ export function BookReader({
         )
       } else if (intent.kind === 'view') swapTo(intent.edition)
       else if (intent.kind === 'account') setPanel('account')
-      else if (intent.kind === 'step') turnReading(intent.by)
-      else if (intent.kind === 'library') onLeave()
+      else if (intent.kind === 'step') {
+        turnReading(
+          intent.by,
+          boundaryKey ? { interaction: 'keyboard' } : undefined,
+        )
+      } else if (intent.kind === 'library') onLeave()
     }
     function onKey(event: KeyboardEvent) {
-      if (!book || event.metaKey) return
+      if (!input.current.interactive || !book || event.metaKey) return
       // AltGr (Ctrl+Alt on Windows) is how some layouts type [ and ] at all.
       if (
         (event.ctrlKey || event.altKey) &&
@@ -2528,6 +2789,7 @@ export function BookReader({
         } else if (peek) setPeek(undefined)
         else if (paired) setPaired(undefined)
         else if (panel) setPanel(undefined)
+        else if (boundary.bannerState.kind !== 'hidden') disarm()
         // The bars only while the keyboard holds them (`useKeyboardBars`),
         // else the reader itself, by its way back.
         else if (keyboardBars.held()) setBars(false)
@@ -2540,11 +2802,29 @@ export function BookReader({
         setBars(true)
         return
       }
+      if (
+        !pagedPref &&
+        (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+      ) {
+        const host = text.current
+        if (!host) return
+        const forward = event.key === 'ArrowDown'
+        const edge = scrollEdges(host, 2, scrollAxis)
+        if (forward ? edge.atEnd : edge.atStart) {
+          event.preventDefault()
+          act({ kind: 'step', by: forward ? 1 : -1 }, !event.repeat)
+        }
+        return
+      }
       const binding = BOOK_KEYS.find((b) => b.keys.includes(event.key))
       const intent = binding?.resolve(event.key, editionOrder(book))
       if (intent) {
         event.preventDefault()
-        act(vertical ? readLeftward(event.key, intent) : intent)
+        const screenKey = event.key === 'PageDown' || event.key === 'PageUp'
+        act(
+          vertical ? readLeftward(event.key, intent) : intent,
+          !event.repeat && (pagedPref || vertical || screenKey),
+        )
         return
       }
       if (own?.intent === PEEK_TOGGLE && !comparing) {
@@ -2615,6 +2895,11 @@ export function BookReader({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
+    interactive,
+    boundary.bannerState.kind,
+    disarm,
+    scrollAxis,
+    pagedPref,
     book,
     place,
     panel,
@@ -2653,12 +2938,27 @@ export function BookReader({
   const toldDrawn = useRef(false)
   const textDrawn = book !== undefined && place !== undefined
   useEffect(() => {
-    if (!textDrawn || toldDrawn.current) return
+    if (staged || !textDrawn || toldDrawn.current) return
     toldDrawn.current = true
     onDrawn?.()
-  }, [textDrawn, onDrawn])
+  }, [staged, textDrawn, onDrawn])
+
+  const toldStageError = useRef(false)
+  const missingEdition = textDrawn && (!edition || !layout)
+  useEffect(() => {
+    if (!staged || !onStageError || toldStageError.current) return
+    const failure: LoadFailure | undefined = failed
+      ? { kind: 'thrown', message: failed }
+      : missingEdition
+        ? { kind: 'thrown', message: 'This work has no book edition to read.' }
+        : undefined
+    if (!failure) return
+    toldStageError.current = true
+    onStageError(failure)
+  }, [failed, missingEdition, onStageError, staged])
 
   if (failed) {
+    if (staged) return null
     return (
       <Message onLeave={onLeave} phrase={leaveTo.phrase}>
         This book could not be opened: {failed}
@@ -2669,6 +2969,7 @@ export function BookReader({
     return <main className="reader book-reader" aria-busy="true" />
   }
   if (!edition || !layout) {
+    if (staged) return null
     return (
       <Message onLeave={onLeave} phrase={leaveTo.phrase}>
         This work has no book edition to read.
@@ -2996,11 +3297,13 @@ export function BookReader({
     <main
       className="reader book-reader"
       data-fullscreen={fullscreen.active || undefined}
+      inert={!interactive}
       style={rootStyle}
       data-page={typeset.page}
       data-vertical={vertical || undefined}
       data-panel={docked ? panel : undefined}
       onPointerDownCapture={(event) => {
+        if (!interactive) return
         pressedOnReader.current = { x: event.clientX, y: event.clientY }
         const last = lastTap.current
         if (
@@ -3015,6 +3318,7 @@ export function BookReader({
         }
       }}
       onPointerUpCapture={(event) => {
+        if (!interactive) return
         const last = lastTap.current
         const down = pressedOnReader.current
         if (
@@ -3086,17 +3390,21 @@ export function BookReader({
       // either side, read by the area's thirds as a tap on no word is. A press
       // on a bar or a panel is its own.
       onPointerDown={(event) => {
-        if (!onPage(text.current, event.target, event.clientX)) return
+        if (!interactive || !onPage(text.current, event.target, event.clientX))
+          return
         setSelected(undefined)
         pressed.current = {
           x: event.clientX,
           y: event.clientY,
           at: event.timeStamp,
+          covered: boundaryDisabled,
         }
       }}
       onPointerUp={(event) => {
-        if (!onPage(text.current, event.target, event.clientX)) return
+        if (!interactive || !onPage(text.current, event.target, event.clientX))
+          return
         const down = pressed.current
+        pressed.current = undefined
         if (
           !down ||
           Math.abs(event.clientX - down.x) > TAP_SLOP ||
@@ -3197,6 +3505,14 @@ export function BookReader({
         // and one later in `DOUBLE_TAP_MS` undoes it. Either peeks, taking
         // back what the browser selected for a double or triple click.
         const page = pageTurnedBy(text.current, event.clientX)
+        const area = text.current?.parentElement
+        const trigger: BoundaryTrigger | undefined =
+          page !== 0 && !down.covered && pagedPref && area
+            ? {
+                interaction: event.pointerType === 'mouse' ? 'click' : 'tap',
+                anchor: pointerAnchor(area, event.clientX, event.clientY),
+              }
+            : undefined
         const last = lastTap.current
         const nearLast =
           !last?.tapped ||
@@ -3268,7 +3584,7 @@ export function BookReader({
           // A double-click's second click there, where it turns the page
           // again, has selected a word on the page it turns from.
           window.getSelection()?.removeAllRanges()
-          turnReading(page)
+          turnReading(page, trigger)
           // A finger's mousedown comes after the turn, onto what the new
           // page drew under it, where a web link would take focus and
           // Enter and Space with it. So it is held, and focus leaves what
@@ -3326,7 +3642,7 @@ export function BookReader({
               if (!next.delete(n)) next.add(n)
               return next
             })
-          } else if (page !== 0) turnReading(page)
+          } else if (page !== 0) turnReading(page, trigger)
         }, TAP_MS)
       }}
     >
@@ -3495,9 +3811,16 @@ export function BookReader({
             setTop(now)
             counted.current = { entries, top: now }
             setPages(pagesOf(text.current, entries, now))
-            if (!placing && !sight && !readingPlace.current && destination) {
+            if (
+              interactive &&
+              !placing &&
+              !sight &&
+              !readingPlace.current &&
+              destination
+            ) {
               savePlacing({ edition: place.edition, ...destination })
             } else if (
+              interactive &&
               !placing &&
               !sight &&
               (landed || (!reflow && !sliding)) &&
@@ -3532,7 +3855,7 @@ export function BookReader({
               )
           }}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter') return
+            if (!interactive || event.key !== 'Enter') return
             const link = (event.target as Element).closest<HTMLElement>(
               '[data-link-block]',
             )
@@ -3542,7 +3865,7 @@ export function BookReader({
           }}
         >
           <BookImageLoading value={bookImageLoading(pagedPref)}>
-            <OpeningFigures value={openingFigures}>
+            <OpeningFigures value={openingFigures ?? NO_OPENING_FIGURES}>
               <PagedFigures value={pagedPref}>
                 {compared ?? paragraphs}
               </PagedFigures>
@@ -3899,6 +4222,15 @@ export function BookReader({
         onClose={() => setPanel(undefined)}
         onSignedOut={() => gate?.signOut()}
       />
+      {!staged && (
+        <VolumeBoundaryBanner
+          state={boundary.bannerState}
+          anchor={boundary.anchor}
+          chromeVisible={bars}
+          animated={animating}
+          onConfirm={boundary.confirmArmed}
+        />
+      )}
     </main>
   )
 }

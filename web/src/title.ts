@@ -20,8 +20,11 @@ export function documentTitle(name: string | undefined): string {
 }
 
 /** Sets `document.title` to `documentTitle(name)`, and again whenever `name` changes. */
-export function useDocumentTitle(name: string | undefined): void {
+export function useDocumentTitle(
+  name: string | undefined,
+  enabled = true,
+): void {
   useEffect(() => {
-    document.title = documentTitle(name)
-  }, [name])
+    if (enabled) document.title = documentTitle(name)
+  }, [name, enabled])
 }

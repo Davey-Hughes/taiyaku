@@ -21,6 +21,7 @@ export interface BorrowedProps {
    */
   lender: { edition: string; page: number; half?: 'L' | 'R' }
   src: string
+  eager?: boolean
   fit: FitPrefs
   /**
    * The `Gap` view for this slot, revealed when the mark is pressed.
@@ -113,6 +114,7 @@ const MARK_STYLE = {
 export function Borrowed({
   lender,
   src,
+  eager,
   fit,
   offers,
   viewing,
@@ -187,6 +189,7 @@ export function Borrowed({
         // `App.tsx`), so no mounted instance ever sees its `src` change —
         // which is the only state buffering exists for.
         buffered={false}
+        eager={eager}
         fit={fit}
       />
       {/* The mark alone reads as a caption; this says the situation in words

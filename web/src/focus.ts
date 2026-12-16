@@ -8,7 +8,13 @@
  * on the top bar and the correction banner, `data-ring="bottom"` on the
  * bottom bar, `data-ring="controls"` on the note list.
  */
-import { type RefObject, useEffect, useMemo, useRef } from 'react'
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from 'react'
 import type { RingSizes, RingStop } from './ring'
 
 /** The page area — the ring's page stop, and where focus goes when nothing else will have it. */
@@ -63,7 +69,10 @@ const BARS = '[data-ring="top"], [data-ring="bottom"]'
  * brought up (`shown`, called as they come up) stay up with no pointer
  * pressed since. A tap or the mouse never holds them.
  */
-export function useKeyboardBars(): { held: () => boolean; shown: () => void } {
+export function useKeyboardBars(enabled = true): {
+  held: () => boolean
+  shown: () => void
+} {
   // Before any input, focus counts as the keyboard's, as `:focus-visible`
   // counts it.
   const input = useRef({
@@ -71,7 +80,8 @@ export function useKeyboardBars(): { held: () => boolean; shown: () => void } {
     keyShown: false,
     focus: null as Element | null,
   })
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!enabled) return
     const now = input.current
     // Which input moved focus is read when it moved: by the time a keydown is
     // heard, Chromium counts any focused element as `:focus-visible`, a
@@ -95,7 +105,7 @@ export function useKeyboardBars(): { held: () => boolean; shown: () => void } {
       window.removeEventListener('pointerdown', onPress, true)
       window.removeEventListener('focusin', onFocus, true)
     }
-  }, [])
+  }, [enabled])
   return useMemo(
     () => ({
       held: () => {

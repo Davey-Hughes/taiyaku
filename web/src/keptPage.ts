@@ -136,9 +136,19 @@ function underReader(pages: Pages, to: Arrival, putsUnder: boolean): Pages {
   // The same reader's own replace (its mark's stamp) and push (O431's
   // rewrite) leave what is under it, and what it has drawn.
   if (from === to.at.location.pathname) return pages
+  let page = pages.page
+  if (!readerAt(from)) page = pushedOver(pages, to, putsUnder)
+  else {
+    const address = beneathAddress(to.at.location.state)
+    if (
+      page !== undefined &&
+      (address === undefined || address !== addressOf(page))
+    )
+      page = undefined
+  }
   return {
     ...pages,
-    page: readerAt(from) ? undefined : pushedOver(pages, to, putsUnder),
+    page,
     pending: undefined,
     drawn: false,
   }

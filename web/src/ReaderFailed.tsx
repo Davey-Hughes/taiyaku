@@ -101,22 +101,28 @@ export function ReaderFailed({
         className="reader-muted"
         style={{ margin: 0, overflowWrap: 'anywhere' }}
       >
-        {failure.kind === 'not-found' ? (
-          <>
-            The server found no work named <code>{failure.work}</code>.
-          </>
-        ) : failure.kind === 'missing' ? (
-          <>
-            The files of <code>{failure.work}</code> are missing from every
-            directory that held them. It opens again once a scan finds them.
-          </>
-        ) : (
-          failure.message
-        )}
+        <ReaderFailureMessage failure={failure} />
       </p>
       <button type="button" className="reader-button" onClick={onLeave}>
         {leavePhrase === '' ? 'Back' : `Back to ${leavePhrase}`}
       </button>
     </main>
   )
+}
+
+export function ReaderFailureMessage({ failure }: { failure: LoadFailure }) {
+  if (failure.kind === 'not-found')
+    return (
+      <>
+        The server found no work named <code>{failure.work}</code>.
+      </>
+    )
+  if (failure.kind === 'missing')
+    return (
+      <>
+        The files of <code>{failure.work}</code> are missing from every
+        directory that held them. It opens again once a scan finds them.
+      </>
+    )
+  return failure.message
 }

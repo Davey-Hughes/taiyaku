@@ -184,13 +184,18 @@ and, for libraries whose directories overlap,
 
 ## What is built
 
-Six crates, 6692 tests, plus 7,355 in `web/`'s TypeScript — 2,533 in the `node`
-project and 4,822 in the `jsdom` one — and three thousand seven hundred and
-thirty-nine more in a **browser** project of its own (each two-page,
-lazy-figure and `*.engines` test counted once for each of Chromium, WebKit
-and Firefox that runs it, and the three cases of a test that needs two pages
-each engine skips, the forty-four vertical spread tests Firefox skips and the
-three vertical lazy-figure tests WebKit skips not counted), no dependencies beyond
+The web comic and EPUB readers offer an adjacent volume, when there is one,
+after an intentional turn past the start or end. Repeating the turn or
+activating the offer opens the next volume, resuming a saved place if
+available, or opens the previous one at its end. The viewed edition carries
+over when available. The current volume stays in view while the new one
+loads, and Back still leads out of the reader after the swap. See
+[Moving between volumes](guide/reading.md#moving-between-volumes).
+
+Six crates, 6692 tests, plus 7,566 in `web/`'s TypeScript — 2,605 in the `node`
+project and 4,961 in the `jsdom` one — and 3,815 cases run across 85 files
+(97 engine runs) in the **browser** project (counted once per engine that runs
+each case, with 56 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,
 `tower`, `tower-http` (feature `fs`, for `--web`, and since the reader hot-path PR `compression-gzip` and `compression-br`, for compressed JSON and text), `zstd` (since the same PR, for the books kept on disk, at the version `zip` already brings in), `brotli` and `flate2` (since the same PR, for the book document, compressed once and kept), `ureq`, `jxl-oxide` and `brotli-decompressor` (since O130, for JPEG XL pages) in the server, `tikv-jemallocator` in `taiyaku-cli` (since O349, the `taiyaku` binary's allocator, with its `background_threads` feature on Linux; jemalloc's C is built by `tikv-jemalloc-sys` with jemalloc's own `configure` and `make`), `rusqlite` (features `["backup", "bundled", "functions"]`,
 compiling SQLite into the binary since O265, because no stable Debian release

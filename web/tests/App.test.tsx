@@ -50,6 +50,7 @@
  * default was prevented — all of which jsdom answers honestly.
  */
 import { act, StrictMode } from 'react'
+import { MemoryRouter } from 'react-router'
 import {
   afterEach,
   beforeEach,
@@ -67,11 +68,12 @@ import {
   WorkMissing,
   WorkNotFound,
 } from '../src/api'
-import type { WorkDetail } from '../src/library'
+import type { SeriesDetail, WorkDetail } from '../src/library'
 import type { NotesDoc } from '../src/notes'
 import { groups } from '../src/pairing'
 import type { Resolver } from '../src/resolver'
 import { allSlots } from '../src/startup'
+import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
 import { focused } from './support/focused'
 import { mount, rerender } from './support/mount'
 
@@ -104,6 +106,7 @@ const ports = vi.hoisted(() => ({
   // `library.ts`'s `work()`: the top bar's title and the editions' labels
   // (spec 2026-09-17 §8.3), fetched once beside the load.
   workDetail: vi.fn(),
+  oneSeries: vi.fn(),
 }))
 
 vi.mock('taiyaku-wasm', () => ({
@@ -154,6 +157,7 @@ vi.mock('../src/api', async (importOriginal) => ({
 vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
   work: ports.workDetail,
+  oneSeries: ports.oneSeries,
 }))
 
 const { default: App } = await import('../src/App')
@@ -358,6 +362,7 @@ beforeEach(() => {
   ports.wasmResolver.mockImplementation(async () => resolver)
   ports.ensureWasmInit.mockResolvedValue(undefined)
   ports.workDetail.mockResolvedValue(libraryDetail())
+  ports.oneSeries.mockResolvedValue({ works: [] })
 })
 
 // ---- the harness ------------------------------------------------------------
@@ -418,10 +423,7 @@ const administrator: Gated = {
 }
 
 /** What `open` and `openGated` hand the reader beside its work and its way out. */
-interface Opening {
-  putsSeriesUnder?: boolean
-  onDrawn?: () => void
-}
+type Opening = Partial<React.ComponentProps<typeof App>>
 
 async function open(props: Opening = {}): Promise<HTMLElement> {
   const host = mount(
@@ -522,6 +524,7 @@ function pointer(
   type: string,
   at: { x: number; y: number },
   shiftKey = false,
+  pointerType = '',
 ) {
   act(() => {
     el.dispatchEvent(
@@ -531,6 +534,7 @@ function pointer(
         clientX: at.x,
         clientY: at.y,
         shiftKey,
+        pointerType,
       }),
     )
   })
@@ -647,6 +651,688 @@ function decoded(img: HTMLImageElement, box: { w: number; h: number }) {
     configurable: true,
   })
 }
+
+function offerAdjacentVolumes() {
+  const series = { id: 7, title: 'The series' }
+  const detail = { ...libraryDetail(), series }
+  const neighbor = (volume: number, slug: string) => ({
+    ...detail,
+    id: volume + 1,
+    slug,
+    volume,
+    title: `Volume ${volume}`,
+  })
+  ports.workDetail.mockResolvedValue(detail)
+  ports.oneSeries.mockResolvedValue({
+    series: {
+      ...series,
+      works: 3,
+      editions: 6,
+      aligned: 3,
+      added: 0,
+      unread: 3,
+      cover: null,
+      titles: [],
+    } satisfies SeriesDetail,
+    works: [neighbor(0, 'vol-0'), detail, neighbor(2, 'vol-2')],
+  })
+  return series
+}
+
+describe('comic volume handoffs', () => {
+  let series: ReturnType<typeof offerAdjacentVolumes>
+  const pill = (host: HTMLElement) =>
+    host.querySelector<HTMLButtonElement>('.volume-boundary-pill-armed')
+  const image = (host: HTMLElement, edition: string, page: number) =>
+    pageArea(host).querySelector<HTMLImageElement>(
+      `img[src*="/${edition}/pages/${page}?"]`,
+    )!
+  const load = (img: HTMLImageElement) => {
+    decoded(img, { w: 400, h: 600 })
+    act(() => img.dispatchEvent(new Event('load')))
+  }
+
+  beforeEach(() => {
+    series = offerAdjacentVolumes()
+  })
+
+  it.each([
+    ['single', 'rtl', 'next', 4, 'ArrowLeft', 'vol-2'],
+    ['single', 'ltr', 'previous', 1, 'ArrowLeft', 'vol-0'],
+    ['two', 'rtl', 'previous', 2, 'ArrowRight', 'vol-0'],
+    ['two', 'ltr', 'next', 2, 'ArrowRight', 'vol-2'],
+    ['compare', 'ltr', 'next', 4, 'ArrowRight', 'vol-2'],
+  ] as const)(
+    '%s %s arms %s only on a turn from the edge',
+    async (mode, direction, transition, start, key, slug) => {
+      localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode }))
+      ports.getSidecarWithEtag.mockResolvedValue({
+        json: sidecarJson().replace('"rtl"', `"${direction}"`),
+        etag: 's1',
+      })
+      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: start })
+      const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+      const host = await open({ library: 13, onVolumeTransition: request })
+      expect(ports.oneSeries).toHaveBeenCalledWith(7, 13)
+      press(key)
+      await settle()
+      expect(pill(host)).toBeNull()
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(1000)
+      press(key)
+      expect(pill(host)?.textContent).toContain('Press again')
+      vi.setSystemTime(1249)
+      press(key)
+      expect(request).not.toHaveBeenCalled()
+      click(pill(host)!)
+      expect(request).toHaveBeenCalledWith(
+        expect.objectContaining({
+          direction: transition,
+          hint: expect.objectContaining({ slug, carriedEditionKey: 'raw' }),
+          commitOutgoing: expect.any(Function),
+        }),
+      )
+      if (transition === 'previous') {
+        request.mock.calls[0][0].commitOutgoing()
+        expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, {
+          edition: 'raw',
+          slot: 0,
+          at: { page: 0, nth: 0, sha256: 'raw' },
+        })
+      }
+    },
+  )
+
+  it.each([
+    ['mouse', 50, 50, 'Click again'],
+    ['touch', 50, 50, 'Tap again'],
+    ['touch', 50, 250, 'Swipe again'],
+  ])('labels the %s press by how it turns', async (device, from, to, label) => {
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    const host = await open()
+    const area = pageArea(host)
+    measure(area, { w: 900, h: 600 })
+    pointer(area, 'pointerdown', { x: from, y: 300 }, false, device)
+    pointer(area, 'pointerup', { x: to, y: 300 }, false, device)
+    expect(pill(host)?.textContent).toContain(label)
+  })
+
+  it('disarms on Escape, real page movement, overlay opening and an edition swap', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'en', slot: 5 })
+    const leave = vi.fn()
+    const request = vi.fn()
+    const host = mount(
+      <MemoryRouter>
+        <GateContext value={administrator}>
+          <App work={WORK} onLeave={leave} onVolumeTransition={request} />
+        </GateContext>
+      </MemoryRouter>,
+    )
+    await settle()
+    press('Tab')
+    const hud = host.querySelector('.reader-bottom-bar')
+    expect(hud).not.toBeNull()
+    press('ArrowLeft')
+    expect(pill(host)).not.toBeNull()
+    press('Escape')
+    expect(pill(host)).toBeNull()
+    expect(host.querySelector('.reader-bottom-bar')).toBe(hud)
+    expect(leave).not.toHaveBeenCalled()
+    press('ArrowLeft')
+    press('ArrowRight')
+    await settle()
+    expect(pill(host)).toBeNull()
+    press('ArrowLeft')
+    press('ArrowLeft')
+    expect(pill(host)).not.toBeNull()
+    press('?')
+    expect(pill(host)).toBeNull()
+    press('ArrowLeft')
+    expect(pill(host)).toBeNull()
+    press('Escape')
+    press('ArrowLeft')
+    expect(pill(host)).not.toBeNull()
+    press('1')
+    await settle()
+    expect(pill(host)).toBeNull()
+    click(button(host, 'Next page'))
+    expect(pill(host)?.textContent).toContain('Click again')
+    press('Tab', { shiftKey: true, target: pageArea(host) })
+    expect(document.activeElement).toBe(pill(host))
+    press('Tab', { target: pageArea(host) })
+    const openHud = host.querySelector<HTMLElement>('.reader-bottom-bar')!
+    openHud.style.paddingBottom = '20px'
+    measure(openHud, { w: 800, h: 140 })
+    click(pill(host)!)
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({ bottomClearance: 120 }),
+    )
+  })
+
+  it.each(['?', 's', 'C', 'A', 'n', 'a', 'c'])(
+    'stands the boundary down while the %s surface is open',
+    async (overlayKey) => {
+      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+      const request = vi.fn()
+      const host = await open({ onVolumeTransition: request })
+      press('ArrowLeft')
+      expect(pill(host)).not.toBeNull()
+      press(overlayKey)
+      expect(pill(host)).toBeNull()
+      press('ArrowLeft')
+      expect(pill(host)).toBeNull()
+      expect(request).not.toHaveBeenCalled()
+      await settle()
+    },
+  )
+
+  it.each(['gap', 'borrowed'])(
+    'does not arm on a mid-volume %s without a forward offer',
+    async (missing) => {
+      ports.getSidecarWithEtag.mockResolvedValue({
+        json: JSON.stringify({
+          work: { reading: 'rtl' },
+          editions: { raw: {}, en: {}, fan: {} },
+          hub: 'raw',
+          alignments: [],
+        }),
+        etag: 's1',
+      })
+      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+      resolver = {
+        ...fakeResolver(
+          { raw: whole(6), en: whole(2), fan: whole(6) },
+          {
+            'raw|en|0': 0,
+            'raw|en|1': 1,
+            ...(missing === 'borrowed' ? { 'raw|fan|2': 2 } : {}),
+          },
+        ),
+        dispose: vi.fn(),
+      }
+      const request = vi.fn()
+      const host = await open({ onVolumeTransition: request })
+      press('2')
+      await settle()
+      expect(pages(host)).toEqual(
+        missing === 'borrowed'
+          ? [image(host, 'fan', 2).getAttribute('src')]
+          : [],
+      )
+      if (missing === 'gap')
+        expect(host.textContent).toContain('No en page for')
+      press('ArrowLeft')
+      expect(pill(host)).toBeNull()
+      expect(request).not.toHaveBeenCalled()
+    },
+  )
+
+  it('preserves a scheduled note save through a cancelled or failed transition', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'en', slot: 5 })
+    const request = vi.fn()
+    const draw = (inputLocked: boolean) => (
+      <GateContext value={administrator}>
+        <App
+          work={WORK}
+          onLeave={noop}
+          onVolumeTransition={request}
+          inputLocked={inputLocked}
+        />
+      </GateContext>
+    )
+    const host = mount(draw(false))
+    await settle()
+    press('n')
+    type(host.querySelector('textarea')!, 'Keep this note')
+    press('Escape')
+    press('1')
+    await settle()
+    press('ArrowLeft')
+    click(pill(host)!)
+    rerender(draw(true))
+    press('Escape')
+    press('ArrowRight')
+    await advance(800)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(writeAt(0)[2].notes[0].body).toBe('Keep this note')
+    rerender(draw(false))
+    expect(image(host, 'raw', 5)).not.toBeNull()
+    press('1')
+    press('2')
+    await settle()
+    expect(image(host, 'en', 5)).not.toBeNull()
+  })
+
+  it('confirms a peek in two attempts without saving an undrawn ending', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'en', slot: 5 })
+    const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+    const host = await open({ onVolumeTransition: request })
+    press('1')
+    await settle()
+    expect(pages(host)).toEqual([image(host, 'raw', 5).getAttribute('src')])
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    onTestFinished(() => clock.mockRestore())
+    press('ArrowLeft')
+    expect(pill(host)).not.toBeNull()
+    clock.mockReturnValue(1250)
+    press('ArrowLeft')
+    expect(request).toHaveBeenCalledTimes(1)
+    const outgoing = request.mock.calls[0][0]
+    expect(outgoing.hint.carriedEditionKey).toBe('raw')
+    await advance(5000)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    outgoing.commitOutgoing()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it('keeps wheel arrival and momentum separate from two edge gestures', async () => {
+    localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    const request = vi.fn()
+    const host = await open({ onVolumeTransition: request })
+    const area = pageArea(host)
+    Object.defineProperties(area, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 1000 },
+    })
+    const clock = vi.spyOn(Date, 'now')
+    onTestFinished(() => clock.mockRestore())
+    const wheel = (now: number, deltaY: number, deltaX = 0) => {
+      clock.mockReturnValue(now)
+      act(() => area.dispatchEvent(new WheelEvent('wheel', { deltaY, deltaX })))
+    }
+    area.scrollTop = 300
+    wheel(1000, 100)
+    area.scrollTop = 500
+    act(() => area.dispatchEvent(new Event('scroll')))
+    wheel(1010, 100)
+    expect(pill(host)).toBeNull()
+    wheel(1260, 79)
+    expect(pill(host)).toBeNull()
+    wheel(1261, 1)
+    expect(pill(host)?.textContent).toContain('Scroll again')
+    wheel(1500, 0, 100)
+    wheel(1511, 100)
+    expect(request).not.toHaveBeenCalled()
+    wheel(1761, 80)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['Cancel', 'Help'])(
+    'requires wheel idle after %s even when momentum continues while covered',
+    async (surface) => {
+      localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+      const request = vi.fn()
+      const draw = (inputLocked: boolean) => (
+        <GateContext value={administrator}>
+          <App
+            work={WORK}
+            onLeave={noop}
+            onVolumeTransition={request}
+            inputLocked={inputLocked}
+          />
+        </GateContext>
+      )
+      const host = mount(draw(false))
+      await settle()
+      const area = pageArea(host)
+      Object.defineProperties(area, {
+        clientHeight: { value: 500 },
+        scrollHeight: { value: 1000 },
+      })
+      area.scrollTop = 500
+      const clock = vi.spyOn(Date, 'now')
+      onTestFinished(() => clock.mockRestore())
+      const wheel = (now: number, target: EventTarget = area) => {
+        clock.mockReturnValue(now)
+        act(() =>
+          target.dispatchEvent(
+            new WheelEvent('wheel', { deltaY: 80, bubbles: true }),
+          ),
+        )
+      }
+      wheel(1000)
+      expect(pill(host)?.textContent).toContain('Scroll again')
+      if (surface === 'Cancel') {
+        click(pill(host)!)
+        expect(request).toHaveBeenCalledTimes(1)
+        rerender(draw(true))
+      } else {
+        press('?')
+        expect(request).not.toHaveBeenCalled()
+      }
+      expect(pill(host)).toBeNull()
+      // The inert page or its cover need not be the target of these ticks.
+      wheel(1150, document.body)
+      wheel(1300, document.body)
+      expect(pill(host)).toBeNull()
+      if (surface === 'Cancel') rerender(draw(false))
+      else press('Escape')
+
+      wheel(1400)
+      expect(pill(host)).toBeNull()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      wheel(1650)
+      expect(pill(host)?.textContent).toContain('Scroll again')
+      wheel(1900)
+      expect(request).toHaveBeenCalledTimes(surface === 'Cancel' ? 2 : 1)
+    },
+  )
+
+  it('arms on a touch pull that starts at the bottom', async () => {
+    localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    const host = await open()
+    const area = pageArea(host)
+    measure(area, { w: 900, h: 600 })
+    Object.defineProperties(area, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 1000 },
+    })
+    area.scrollTop = 500
+    pointer(area, 'pointerdown', { x: 400, y: 300 }, false, 'touch')
+    pointer(area, 'pointerup', { x: 400, y: 256 }, false, 'touch')
+    expect(pill(host)?.textContent ?? '').toContain('Swipe again')
+  })
+
+  it.each([
+    ['a pull short of the bottom opens the next volume', 'pull', 490, 1000, 1],
+    [
+      'a pull refuses once reflow carries the end past the pull tolerance',
+      'pull',
+      490,
+      1016,
+      0,
+    ],
+    [
+      'PageDown refuses once reflow moves the end beyond 2 px',
+      'key',
+      500,
+      1010,
+      0,
+    ],
+  ] as const)(
+    'a pill armed by %s',
+    async (_outcome, armBy, from, grownHeight, opened) => {
+      localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+      const request = vi.fn()
+      const host = await open({ onVolumeTransition: request })
+      const area = pageArea(host)
+      measure(area, { w: 900, h: 600 })
+      let scrollHeight = 1000
+      Object.defineProperties(area, {
+        clientHeight: { value: 500 },
+        scrollHeight: { get: () => scrollHeight },
+      })
+      area.scrollTop = from
+      if (armBy === 'pull') {
+        pointer(area, 'pointerdown', { x: 400, y: 300 }, false, 'touch')
+        pointer(area, 'pointerup', { x: 400, y: 256 }, false, 'touch')
+      } else {
+        act(() => area.dispatchEvent(new Event('scroll')))
+        press('PageDown', { target: area })
+      }
+      expect(pill(host)?.textContent ?? '').toContain(
+        armBy === 'pull' ? 'Swipe again' : 'Press again',
+      )
+      scrollHeight = grownHeight
+      click(pill(host)!)
+      expect(request).toHaveBeenCalledTimes(opened)
+      expect(pill(host)).toBeNull()
+    },
+  )
+
+  it('keeps a pull-armed offer alive across scroll and minor layout shifts within 24 px, then disarms past it', async () => {
+    localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(1000)
+    const request = vi.fn()
+    const host = await open({ onVolumeTransition: request })
+    const area = pageArea(host)
+    measure(area, { w: 900, h: 600 })
+    let scrollHeight = 1000
+    Object.defineProperties(area, {
+      clientHeight: { value: 500 },
+      scrollHeight: { get: () => scrollHeight },
+    })
+    area.scrollTop = 490
+    pointer(area, 'pointerdown', { x: 400, y: 300 }, false, 'touch')
+    pointer(area, 'pointerup', { x: 400, y: 256 }, false, 'touch')
+    expect(pill(host)?.textContent ?? '').toContain('Swipe again')
+
+    // A minor reflow still within 24 px keeps the pull-armed offer alive.
+    scrollHeight = 1010
+    act(() => area.dispatchEvent(new Event('load')))
+    expect(pill(host)?.textContent ?? '').toContain('Swipe again')
+
+    // Repeating the pull emits scroll events while still > 2 px from the edge.
+    vi.setSystemTime(1260)
+    pointer(area, 'pointerdown', { x: 400, y: 300 }, false, 'touch')
+    area.scrollTop = 505
+    act(() => area.dispatchEvent(new Event('scroll')))
+    expect(pill(host)?.textContent ?? '').toContain('Swipe again')
+    pointer(area, 'pointerup', { x: 400, y: 256 }, false, 'touch')
+    expect(request).toHaveBeenCalledTimes(1)
+
+    // Re-arm and verify scrolling past 24 px (or reflow past 24 px) disarms it.
+    scrollHeight = 1000
+    area.scrollTop = 490
+    vi.setSystemTime(1600)
+    pointer(area, 'pointerdown', { x: 400, y: 300 }, false, 'touch')
+    pointer(area, 'pointerup', { x: 400, y: 256 }, false, 'touch')
+    expect(pill(host)).not.toBeNull()
+    area.scrollTop = 474
+    act(() => area.dispatchEvent(new Event('scroll')))
+    expect(pill(host)).toBeNull()
+
+    area.scrollTop = 490
+    vi.setSystemTime(2000)
+    pointer(area, 'pointerdown', { x: 400, y: 300 }, false, 'touch')
+    pointer(area, 'pointerup', { x: 400, y: 256 }, false, 'touch')
+    expect(pill(host)).not.toBeNull()
+    scrollHeight = 1016
+    act(() => area.dispatchEvent(new Event('load')))
+    expect(pill(host)).toBeNull()
+
+    // A keyboard-armed offer keeps the tighter 2 px tolerance on scroll.
+    scrollHeight = 1000
+    area.scrollTop = 500
+    act(() => area.dispatchEvent(new Event('scroll')))
+    press('PageDown', { target: area })
+    expect(pill(host)?.textContent ?? '').toContain('Press again')
+    area.scrollTop = 495
+    act(() => area.dispatchEvent(new Event('scroll')))
+    expect(pill(host)).toBeNull()
+  })
+
+  it('disarms a scroll boundary when the reader moves back into the volume', async () => {
+    localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    const host = await open()
+    const area = pageArea(host)
+    Object.defineProperties(area, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 1000 },
+    })
+    area.scrollTop = 500
+    act(() => area.dispatchEvent(new Event('scroll')))
+    expect(press('PageDown', { target: area }).defaultPrevented).toBe(true)
+    expect(pill(host)?.textContent).toContain('End of Vol. 1')
+    area.scrollTop = 400
+    act(() => area.dispatchEvent(new Event('scroll')))
+    expect(pill(host)).toBeNull()
+    expect(press('PageDown', { target: area }).defaultPrevented).toBe(false)
+    area.scrollTop = 0
+    act(() => area.dispatchEvent(new Event('scroll')))
+    expect(press('ArrowUp', { target: area }).defaultPrevented).toBe(true)
+    expect(pill(host)?.textContent).toContain('Start of Vol. 1')
+  })
+
+  it('stages the final scroll group eagerly and places it after decoding', async () => {
+    localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    ports.getSidecarWithEtag.mockResolvedValue({
+      json: sidecarJson().replaceAll('"en"', '"jp"'),
+      etag: 's1',
+    })
+    resolver = {
+      ...fakeResolver({ raw: whole(6), jp: whole(6) }, {}),
+      dispose: vi.fn(),
+    }
+    const onReady = vi.fn()
+    const onStageError = vi.fn()
+    const host = await open({
+      staged: true,
+      handoff: { carriedEdition: 'jp', landAtEnd: true },
+      onReady,
+      onStageError,
+    })
+    const area = pageArea(host)
+    Object.defineProperty(area, 'scrollHeight', { value: 2000 })
+    const last = image(host, 'jp', 5)
+    expect(last.getAttribute('loading')).toBe('eager')
+    const earlier = image(host, 'jp', 0)
+    expect(earlier.getAttribute('loading')).toBe('lazy')
+    act(() => earlier.dispatchEvent(new Event('error')))
+    expect(onStageError).not.toHaveBeenCalled()
+    const decode = deferred<void>()
+    last.decode = () => decode.promise
+    load(last)
+    expect(onReady).not.toHaveBeenCalled()
+    decode.resolve()
+    await settle()
+    expect(onReady).toHaveBeenCalledTimes(1)
+    expect(area.scrollTop).toBe(2000)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it.each(['two', 'compare'])(
+    'stages all visible %s images before promotion',
+    async (mode) => {
+      localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode }))
+      document.title = 'Outgoing title'
+      const props = {
+        onReady: vi.fn(),
+        onStageError: vi.fn(),
+        onSeries: vi.fn(),
+        onDrawn: vi.fn(),
+        onLeave: vi.fn(),
+        handoff: { carriedEdition: 'en', landAtEnd: true },
+      }
+      const draw = (staged: boolean, inputLocked = false) => (
+        <GateContext value={administrator}>
+          <App
+            work={WORK}
+            {...props}
+            staged={staged}
+            inputLocked={inputLocked}
+          />
+        </GateContext>
+      )
+      const host = mount(draw(true))
+      await settle()
+      expect(document.title).toBe('Outgoing title')
+      expect(props.onSeries).not.toHaveBeenCalled()
+      expect(props.onDrawn).not.toHaveBeenCalled()
+      const selected = image(host, 'en', 5)
+      expect(selected).not.toBeNull()
+      const initial = [...pageArea(host).querySelectorAll('img')]
+      expect(initial).toHaveLength(2)
+      expect(press('Escape').defaultPrevented).toBe(false)
+      expect(press('ArrowRight').defaultPrevented).toBe(false)
+      load(initial[0])
+      expect(props.onReady).not.toHaveBeenCalled()
+      load(initial[1])
+      expect(props.onReady).toHaveBeenCalledTimes(1)
+      expect(props.onDrawn).not.toHaveBeenCalled()
+      rerender(draw(false))
+      expect(document.title).toContain('Volume One')
+      expect(props.onSeries).toHaveBeenCalledExactlyOnceWith(series)
+      expect(props.onDrawn).toHaveBeenCalledTimes(1)
+      expect(image(host, 'en', 5)).toBe(selected)
+      expect(ports.getSidecarWithEtag).toHaveBeenCalledTimes(1)
+      await advance(5000)
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      rerender(draw(false, true))
+      expect(press('Escape').defaultPrevented).toBe(false)
+      expect(press('ArrowRight').defaultPrevented).toBe(false)
+      expect(props.onLeave).not.toHaveBeenCalled()
+      rerender(draw(false))
+      expect(press('ArrowRight').defaultPrevented).toBe(true)
+      await settle()
+      expect(image(host, 'en', 5)).toBeNull()
+    },
+  )
+
+  it('reports a failed initial image once', async () => {
+    const onReady = vi.fn()
+    const onStageError = vi.fn()
+    const host = await open({ staged: true, onReady, onStageError })
+    const img = image(host, 'raw', 2)
+    act(() => img.dispatchEvent(new Event('error')))
+    load(img)
+    expect(onStageError).toHaveBeenCalledExactlyOnceWith({
+      kind: 'thrown',
+      message: 'The first page could not be loaded.',
+    })
+    expect(onReady).not.toHaveBeenCalled()
+  })
+
+  it('attaches no global keydown listener while staged and removes it while locked', async () => {
+    const add = vi.spyOn(window, 'addEventListener')
+    const remove = vi.spyOn(window, 'removeEventListener')
+    onTestFinished(() => {
+      add.mockRestore()
+      remove.mockRestore()
+    })
+    const draw = (staged: boolean, inputLocked = false) => (
+      <GateContext value={administrator}>
+        <App
+          work={WORK}
+          onLeave={noop}
+          staged={staged}
+          inputLocked={inputLocked}
+        />
+      </GateContext>
+    )
+    mount(draw(true))
+    await settle()
+    expect(add.mock.calls.filter(([type]) => type === 'keydown')).toEqual([])
+    rerender(draw(false))
+    await settle()
+    const keyListeners = add.mock.calls.filter(([type]) => type === 'keydown')
+    expect(keyListeners.length).toBeGreaterThan(0)
+    rerender(draw(false, true))
+    expect(remove.mock.calls.filter(([type]) => type === 'keydown')).toEqual(
+      keyListeners,
+    )
+  })
+
+  it('reports a failed staged work without drawing a failure screen', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => log.mockRestore())
+    ports.getSidecarWithEtag.mockRejectedValue(
+      new WorkNotFound(WORK, 'Not found'),
+    )
+    const onStageError = vi.fn()
+    const host = await open({ staged: true, onStageError })
+    expect(onStageError).toHaveBeenCalledExactlyOnceWith({
+      kind: 'not-found',
+      work: WORK,
+    })
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('is immediately ready when its carried edition opens on a gap', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    const onReady = vi.fn()
+    const host = await open({
+      staged: true,
+      handoff: { carriedEdition: 'en' },
+      onReady,
+    })
+    expect(pages(host)).toEqual([])
+    expect(onReady).toHaveBeenCalledTimes(1)
+  })
+})
 
 /** The `Viewport` wrapper's transform, which is the only trace `view` leaves. */
 const drawnRect = (host: HTMLElement) =>
@@ -5919,8 +6605,8 @@ describe('the last pages on screen write the last slot — O809', () => {
       })
     })
 
-    async function openScroll() {
-      const area = pageArea(await open())
+    async function openScroll(props?: Opening) {
+      const area = pageArea(await open(props))
       const last = area.querySelector<HTMLImageElement>(
         '[data-comic-end-cell]',
       )!
@@ -6011,6 +6697,22 @@ describe('the last pages on screen write the last slot — O809', () => {
     }
 
     const flush = () => act(() => window.dispatchEvent(new Event('pagehide')))
+
+    it('does not save completion when a pinned wheel arms the next volume', async () => {
+      offerAdjacentVolumes()
+      const request = vi.fn()
+      const reader = await openScroll({ onVolumeTransition: request })
+      reader.artwork()
+      await reader.scroll(3100)
+      wheel(reader.area, 80)
+      await advance(16)
+      expect(
+        document.querySelector('.volume-boundary-pill-armed'),
+      ).not.toBeNull()
+      flush()
+      expect(request).not.toHaveBeenCalled()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+    })
 
     it('requires reader input and saves one end followed by an ordinary backward position', async () => {
       const reader = await openScroll()

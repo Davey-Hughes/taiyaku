@@ -9,16 +9,12 @@
  * component — so nothing in this file has to think about a 401, and a
  * signed-out visitor never reaches any of them.
  *
- * **`key={work}` is the whole reason `App.tsx` did not have to become
- * re-entrant.** A changing key unmounts and remounts, so that file's "loads
- * exactly once" assumption stays true rather than becoming a lie maintained by
- * hand. The wasm module is a module-level ES import, so it initialises once per
- * *page* and a remount costs a sidecar fetch and a resolver construction.
+ * `ReaderSessionHost` keys each reader's slot so a new work loads separately
+ * and a staged reader can become active on the same mount.
  */
 import {
   Activity,
   createContext,
-  type ReactNode,
   useContext,
   useLayoutEffect,
   useRef,
@@ -31,12 +27,10 @@ import {
   UNSAFE_LocationContext,
   useLocation,
   useMatch,
-  useParams,
 } from 'react-router'
 import type { Me } from './api'
-import { type Destination, useBack, useBackTracker } from './back'
+import { useBackTracker } from './back'
 import { leaveBookPreload, leaveOtherBookPreload } from './bookPreload'
-import { readsSeriesUnder } from './browseModule'
 import { useGate } from './gate'
 import {
   BOOK_READER_PATH,
@@ -47,7 +41,7 @@ import {
 } from './keptPage'
 import { Library } from './Library.tsx'
 import { Reveals } from './pageSlot'
-import type { WorkDetail } from './library'
+import { ReaderSessionHost } from './ReaderSessionHost'
 import {
   LazyAbout,
   LazyAccount,
@@ -82,88 +76,19 @@ export interface InitialDocument {
 
 const InitialCatalogOrigin = createContext<string | undefined>(undefined)
 
-/**
- * The reader, keyed by the slug in the URL. Its exits (the top bar's button,
- * its key, and the failed load's way back) are `back.ts`'s way back, to the
- * work's series page once the reader has named it (O431), and the button and
- * the failed load name where it goes. The "Back from reading" browse
- * preference (`backFromReading`) picks the way back as the reader opens, and
- * a reader keeps the way it opened with.
- */
 function Reader() {
   return (
-    <ReaderRoute
-      draw={(work, way) => (
-        // `.reader-route` blacks out the page from the first frame (spec
-        // 2026-09-17 §8.2): `App` draws nothing while its chunk loads or
-        // until its load answers, so its own `.reader` root is not there for
-        // `styles/reader.css`'s ground rule until then.
-        <div className="reader-route">
-          <LazyApp key={work} work={work} {...way} />
-        </div>
-      )}
-    />
+    <ReaderSessionHost kind="comic" draw={(props) => <LazyApp {...props} />} />
   )
 }
 
-/** A book, keyed by the slug in the URL, leaving as the reader leaves. */
 function BookRoute() {
   return (
-    <ReaderRoute
-      draw={(work, way) => <LazyBookReader key={work} work={work} {...way} />}
+    <ReaderSessionHost
+      kind="book"
+      draw={(props) => <LazyBookReader {...props} />}
     />
   )
-}
-
-/**
- * What a reader is handed: its way out, that way's name, whether it goes to
- * the work's series page, where to name its work's series, whether "Back
- * from reading" is "Series page", which its help says of `L`, and what it
- * calls once it has drawn its first page, when a series page put under it is
- * built (`keptPage.ts`).
- */
-interface ReaderWay {
-  onLeave: () => void
-  leaveTo: Destination
-  leavesToSeries: boolean
-  onSeries: (series: WorkDetail['series']) => void
-  putsSeriesUnder: boolean
-  onDrawn: () => void
-}
-
-type DrawReader = (work: string, way: ReaderWay) => ReactNode
-
-/** The reader of the slug in the URL, drawn by `draw`; the library where there is none. */
-function ReaderRoute({ draw }: { draw: DrawReader }) {
-  const { work } = useParams()
-  if (!work) return <Navigate to="/" replace />
-  return <WayOut key={work} work={work} draw={draw} />
-}
-
-/**
- * One work's reader and its way out, keyed by the slug: the series a reader
- * names is its own work's, and another work's reader starts with none
- * (O431). Until a series is named, and for a work in none, the way out is
- * `back.ts`'s rule for every other screen. Whether the series page goes under
- * the reader is the "Back from reading" browse preference (`backFromReading`)
- * as this mounts, read once, so changing the preference never changes the way
- * out's word, its step or the help's `L` row under an open reader; a change
- * made while it is open applies to the next reader (O431).
- */
-function WayOut({ work, draw }: { work: string; draw: DrawReader }) {
-  const [seriesPage, setSeriesPage] = useState<string>()
-  const [putsUnder] = useState(readsSeriesUnder)
-  const { word, phrase, go, toSeries } = useBack(seriesPage, putsUnder)
-  const onDrawn = useContext(ReaderDrawn)
-  return draw(work, {
-    onLeave: go,
-    leaveTo: { word, phrase },
-    leavesToSeries: toSeries,
-    onSeries: (series) =>
-      setSeriesPage(series === null ? undefined : `/series/${series.id}`),
-    putsSeriesUnder: putsUnder,
-    onDrawn,
-  })
 }
 
 /**

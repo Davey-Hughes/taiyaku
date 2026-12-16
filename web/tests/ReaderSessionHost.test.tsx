@@ -1,0 +1,457 @@
+import { act, useEffect, useLayoutEffect } from 'react'
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+} from 'react-router'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BENEATH, BENEATH_ADDRESS, useBackTracker } from '../src/back'
+import { ReaderDrawn } from '../src/keptPage'
+import type { ReaderMediaKind } from '../src/nextVolume'
+import {
+  type ReaderHostProps,
+  ReaderSessionHost,
+} from '../src/ReaderSessionHost'
+import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
+import { mount } from './support/mount'
+
+const SERIES = { id: 7, title: 'Seven' }
+const SERIES_PATH = '/series/7?edition=raw&library=2'
+const BENEATH_STATE = { [BENEATH]: '/series/7', [BENEATH_ADDRESS]: SERIES_PATH }
+const MISSING = { kind: 'missing', work: 'vol-2' } as const
+
+function setup(
+  kind: ReaderMediaKind = 'comic',
+  beneath: string | null = SERIES_PATH,
+  drawOnActivation = false,
+) {
+  const readerPath = kind === 'comic' ? '/read' : '/book'
+  const reportDrawn = vi.fn(() => location.pathname)
+  const commitOutgoing = vi.fn()
+  const request: VolumeTransitionRequest = {
+    direction: 'next',
+    hint: {
+      slug: 'vol-2',
+      currentShortLabel: 'Vol. 1',
+      targetShortLabel: 'Vol. 2',
+      targetTitle: 'Seven Vol. 2',
+      carriedEditionKey: 'raw',
+    },
+    commitOutgoing,
+    bottomClearance: 64,
+  }
+  const readers = new Map<string, ReaderHostProps>()
+  const mounts = vi.fn<(work: string) => void>()
+  function StubReader(props: ReaderHostProps) {
+    useLayoutEffect(() => {
+      readers.set(props.work, props)
+      return () => {
+        readers.delete(props.work)
+      }
+    }, [props])
+    const { work } = props
+    useEffect(() => {
+      mounts(work)
+    }, [work])
+    const { staged, onDrawn } = props
+    useLayoutEffect(() => {
+      if (drawOnActivation && !staged) onDrawn()
+    }, [staged, onDrawn])
+    return <p data-work={work}>{work}</p>
+  }
+
+  let navigate: ReturnType<typeof useNavigate>
+  let location: ReturnType<typeof useLocation>
+  let arrival: ReturnType<typeof useNavigationType>
+  function TrackLocation() {
+    useBackTracker()
+    navigate = useNavigate()
+    location = useLocation()
+    arrival = useNavigationType()
+    return null
+  }
+
+  const host = mount(
+    <MemoryRouter
+      useTransitions
+      initialEntries={
+        beneath === null
+          ? [`${readerPath}/vol-1`]
+          : [
+              beneath,
+              {
+                pathname: `${readerPath}/vol-1`,
+                state: { ...BENEATH_STATE, [BENEATH_ADDRESS]: beneath },
+              },
+            ]
+      }
+    >
+      <TrackLocation />
+      <ReaderDrawn value={reportDrawn}>
+        <Routes>
+          <Route
+            path={`${readerPath}/:work`}
+            element={
+              <ReaderSessionHost
+                kind={kind}
+                draw={(props) => <StubReader {...props} />}
+              />
+            }
+          />
+          <Route path="/series/:id" element={null} />
+        </Routes>
+      </ReaderDrawn>
+    </MemoryRouter>,
+  )
+  const reader = (work: string) => {
+    const props = readers.get(work)
+    if (!props) throw new Error(`No reader for ${work}`)
+    return props
+  }
+  const element = (work: string) => host.querySelector(`[data-work="${work}"]`)
+  const button = (label: string) => {
+    const button = [...host.querySelectorAll('button')].find(
+      (element) => element.textContent === label,
+    )
+    if (!button) throw new Error(`No button named ${label}`)
+    return button
+  }
+  return {
+    host,
+    reader,
+    element,
+    button,
+    mounts,
+    reportDrawn,
+    commitOutgoing,
+    location: () => location,
+    arrival: () => arrival,
+    navigate: (to: string) => navigate(to),
+    start: (transition = request) =>
+      act(() => reader('vol-1').onVolumeTransition?.(transition)),
+  }
+}
+
+function pressEscape() {
+  const event = new KeyboardEvent('keydown', {
+    key: 'Escape',
+    cancelable: true,
+  })
+  act(() => {
+    window.dispatchEvent(event)
+  })
+  return event
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('ReaderSessionHost', () => {
+  it.each([
+    ['comic', '/read/vol-2'],
+    ['book', '/book/vol-2'],
+  ] as const)(
+    'promotes the mounted %s without losing the way back',
+    (kind, path) => {
+      const view = setup(kind)
+      const outgoing = view.element('vol-1')
+      act(() => view.reader('vol-1').onSeries(SERIES))
+      view.start()
+
+      const incoming = view.element('vol-2')
+      const hidden = incoming?.closest('.reader-stage-hidden')
+      expect(hidden?.getAttribute('aria-hidden')).toBe('true')
+      expect(hidden?.hasAttribute('inert')).toBe(true)
+      expect(view.element('vol-1')).toBe(outgoing)
+      expect(outgoing?.parentElement?.hasAttribute('inert')).toBe(true)
+      expect(outgoing?.parentElement?.style.pointerEvents).toBe('none')
+      expect(outgoing?.closest('.reader-stage-hidden')).toBeNull()
+      expect(view.reader('vol-1').inputLocked).toBe(true)
+      const staged = view.reader('vol-2')
+      expect(staged.staged).toBe(true)
+      expect(staged.library).toBe(2)
+      expect(staged.handoff?.carriedEdition).toBe('raw')
+
+      act(() => {
+        staged.onSeries(null)
+        staged.onDrawn()
+        expect(view.reportDrawn).not.toHaveBeenCalled()
+        expect(view.commitOutgoing).not.toHaveBeenCalled()
+        staged.onReady?.()
+        staged.onReady?.()
+      })
+      expect(view.commitOutgoing).toHaveBeenCalledTimes(1)
+      expect(view.element('vol-1')).toBeNull()
+      expect(view.element('vol-2')).toBe(incoming)
+      expect(view.mounts.mock.calls).toEqual([['vol-1'], ['vol-2']])
+      expect(incoming?.closest('.reader-stage-hidden')).toBeNull()
+      expect(incoming?.parentElement?.hasAttribute('inert')).toBe(false)
+      const promoted = view.reader('vol-2')
+      expect(promoted.staged).toBe(false)
+      expect(promoted.inputLocked).toBe(false)
+      expect(promoted.leaveTo.phrase).toBe('the series')
+      expect(view.location()).toMatchObject({
+        pathname: path,
+        state: BENEATH_STATE,
+      })
+      expect(view.arrival()).toBe('REPLACE')
+      act(() => promoted.onDrawn())
+      expect(view.reportDrawn).toHaveBeenCalledTimes(1)
+      act(() => promoted.onLeave())
+      expect(view.arrival()).toBe('POP')
+      expect(view.location()).toMatchObject({
+        pathname: '/series/7',
+        search: '?edition=raw&library=2',
+      })
+    },
+  )
+
+  it('reports the promoted first draw against its new route', () => {
+    const view = setup('book', SERIES_PATH, true)
+    view.start()
+    act(() => view.reader('vol-2').onReady?.())
+    expect(view.reportDrawn.mock.results.map(({ value }) => value)).toEqual([
+      '/book/vol-1',
+      '/book/vol-2',
+    ])
+  })
+
+  it('shows Cancel at 350 ms, clearing the outgoing chrome', () => {
+    vi.useFakeTimers()
+    const view = setup()
+    view.start()
+    const abandoned = view.reader('vol-2')
+    act(() => vi.advanceTimersByTime(349))
+    expect(view.host.querySelector('.volume-boundary-loading')).toBeNull()
+    act(() => vi.advanceTimersByTime(1))
+    const loading = view.host.querySelector<HTMLElement>(
+      '.volume-boundary-loading',
+    )
+    expect(loading?.querySelector('[role="status"]')?.textContent).toBe(
+      'Opening Vol. 2…',
+    )
+    expect(
+      loading?.style.getPropertyValue('--volume-loading-bottom-clearance'),
+    ).toBe('74px')
+    act(() => view.button('Cancel').click())
+    act(() => {
+      abandoned.onReady?.()
+      abandoned.onStageError?.(MISSING)
+    })
+    expect(view.host.querySelector('.volume-boundary-loading')).toBeNull()
+    expect(view.host.querySelector('[role="dialog"]')).toBeNull()
+    expect(view.element('vol-2')).toBeNull()
+    expect(view.reader('vol-1').inputLocked).toBe(false)
+    expect(view.commitOutgoing).not.toHaveBeenCalled()
+    expect(view.location().pathname).toBe('/read/vol-1')
+  })
+
+  it('captures Escape before the active reader hears it', () => {
+    const hear = vi.fn()
+    window.addEventListener('keydown', hear)
+    try {
+      const view = setup()
+      view.start()
+      expect(pressEscape().defaultPrevented).toBe(true)
+      expect(hear).not.toHaveBeenCalled()
+      expect(view.element('vol-2')).toBeNull()
+      expect(view.reader('vol-1').inputLocked).toBe(false)
+      expect(view.commitOutgoing).not.toHaveBeenCalled()
+      expect(view.location().pathname).toBe('/read/vol-1')
+      expect(pressEscape().defaultPrevented).toBe(false)
+      expect(hear).toHaveBeenCalledTimes(1)
+    } finally {
+      window.removeEventListener('keydown', hear)
+    }
+  })
+
+  it.each(['Cancel', 'Back to Vol. 1'])(
+    'leaves the history unchanged when %s is pressed with active user activation',
+    (label) => {
+      vi.useFakeTimers()
+      const activation = { isActive: false }
+      Object.defineProperty(navigator, 'userActivation', {
+        configurable: true,
+        value: activation,
+      })
+      try {
+        const view = setup('comic', null)
+        act(() => view.reader('vol-1').onSeries(SERIES))
+        const before = view.location()
+        view.start()
+        act(() => {
+          if (label === 'Cancel') vi.advanceTimersByTime(350)
+          else view.reader('vol-2').onStageError?.(MISSING)
+        })
+        const button = view.button(label)
+        activation.isActive = true
+        act(() => {
+          button.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              pointerType: 'mouse',
+            }),
+          )
+        })
+        expect(view.location()).toBe(before)
+        act(() => button.click())
+        expect(view.reader('vol-1').inputLocked).toBe(false)
+        expect(view.location()).toBe(before)
+        expect(view.arrival()).toBe('POP')
+
+        act(() => {
+          document.body.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'ArrowRight',
+              bubbles: true,
+            }),
+          )
+        })
+        expect(view.arrival()).toBe('PUSH')
+        expect(view.location().state).toEqual({
+          [BENEATH]: '/series/7',
+          [BENEATH_ADDRESS]: '/series/7',
+        })
+      } finally {
+        Reflect.deleteProperty(navigator, 'userActivation')
+      }
+    },
+  )
+
+  it('retries with a fresh staged reader and leaves through the original series', () => {
+    const view = setup()
+    act(() => view.reader('vol-1').onSeries(SERIES))
+    view.start()
+    const failed = view.reader('vol-2')
+    act(() => failed.onStageError?.(MISSING))
+    const dialog = view.host.querySelector('[role="dialog"]')
+    expect(dialog?.getAttribute('aria-modal')).toBe('true')
+    expect(dialog?.querySelector('h2')?.textContent).toBe(
+      'Could not open Vol. 2',
+    )
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toBe(
+      'The files of vol-2 are missing from every directory that held them. It opens again once a scan finds them.',
+    )
+    expect(document.activeElement).toBe(view.button('Back to Vol. 1'))
+    expect(view.reader('vol-1').inputLocked).toBe(true)
+    expect(view.element('vol-2')).toBeNull()
+    act(() => view.button('Try again').click())
+    expect(view.mounts.mock.calls).toEqual([['vol-1'], ['vol-2'], ['vol-2']])
+    act(() => {
+      failed.onReady?.()
+      failed.onStageError?.(MISSING)
+    })
+    expect(view.host.querySelector('[role="dialog"]')).toBeNull()
+    expect(view.reader('vol-2').staged).toBe(true)
+    act(() => view.reader('vol-2').onStageError?.(MISSING))
+    act(() => view.button('Back to the series').click())
+    expect(view.location().pathname).toBe('/series/7')
+    expect(view.commitOutgoing).not.toHaveBeenCalled()
+  })
+
+  it.each(['Back to Vol. 1', 'Escape'])(
+    'recovers the still-mounted active reader with %s',
+    (action) => {
+      const view = setup()
+      const outgoing = view.element('vol-1')
+      view.start()
+      act(() => view.reader('vol-2').onStageError?.(MISSING))
+      if (action === 'Escape') pressEscape()
+      else act(() => view.button(action).click())
+      expect(view.host.querySelector('[role="dialog"]')).toBeNull()
+      expect(view.element('vol-1')).toBe(outgoing)
+      expect(view.reader('vol-1').inputLocked).toBe(false)
+      expect(view.commitOutgoing).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['/read/vol-9', '/series/7'])(
+    'ignores abandoned callbacks after navigating to %s',
+    (path) => {
+      const view = setup()
+      view.start()
+      const abandoned = view.reader('vol-2')
+      act(() => view.navigate(path))
+      expect(view.element('vol-2')).toBeNull()
+      act(() => {
+        abandoned.onReady?.()
+        abandoned.onStageError?.(MISSING)
+      })
+      expect(view.location().pathname).toBe(path)
+      expect(view.host.querySelector('[role="dialog"]')).toBeNull()
+      expect(view.commitOutgoing).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['/read/vol-9', '/read/vol-1?another=entry'])(
+    'does not let readiness replace %s before React commits the navigation',
+    (path) => {
+      const view = setup()
+      view.start()
+      const abandoned = view.reader('vol-2')
+      act(() => {
+        void view.navigate(path)
+        abandoned.onReady?.()
+        abandoned.onStageError?.(MISSING)
+      })
+      const { pathname, search } = view.location()
+      expect(`${pathname}${search}`).toBe(path)
+      expect(view.element('vol-2')).toBeNull()
+      expect(view.host.querySelector('[role="dialog"]')).toBeNull()
+      expect(view.commitOutgoing).not.toHaveBeenCalled()
+    },
+  )
+
+  it('invalidates callbacks as soon as browser history traversal starts', () => {
+    const view = setup()
+    view.start()
+    const abandoned = view.reader('vol-2')
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      abandoned.onReady?.()
+      abandoned.onStageError?.(MISSING)
+    })
+    expect(view.location().pathname).toBe('/read/vol-1')
+    expect(view.element('vol-2')).toBeNull()
+    expect(view.host.querySelector('[role="dialog"]')).toBeNull()
+    expect(view.commitOutgoing).not.toHaveBeenCalled()
+  })
+
+  it('shows Vol. 1 when a same-work navigation supersedes queued promotion', () => {
+    const view = setup()
+    view.start()
+    const ready = view.reader('vol-2').onReady
+    act(() => {
+      ready?.()
+      void view.navigate('/read/vol-1?another=entry')
+    })
+    expect(view.location()).toMatchObject({
+      pathname: '/read/vol-1',
+      search: '?another=entry',
+    })
+    expect(view.element('vol-2')).toBeNull()
+    expect(view.reader('vol-1').inputLocked).toBe(false)
+    expect(view.commitOutgoing).toHaveBeenCalledTimes(1)
+  })
+
+  it('stages a previous volume at its end without a malformed library grant', () => {
+    const view = setup('comic', '/series/7?library=02')
+    view.start({
+      direction: 'previous',
+      hint: {
+        slug: 'earlier',
+        currentShortLabel: 'Vol. 1',
+        targetShortLabel: 'Vol. 0',
+        targetTitle: 'Seven Vol. 0',
+      },
+      commitOutgoing: view.commitOutgoing,
+    })
+    expect(view.reader('vol-1').library).toBeUndefined()
+    expect(view.reader('earlier').library).toBeUndefined()
+    expect(view.reader('earlier').handoff?.landAtEnd).toBe(true)
+  })
+})

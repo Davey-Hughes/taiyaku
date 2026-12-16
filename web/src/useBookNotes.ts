@@ -40,6 +40,8 @@ export interface BookNotes {
   change: (next: Note[]) => void
   undo: () => void
   redo: () => void
+  /** Make an edited document due before the reader is replaced. */
+  flush: () => void
   /** What the last write said, where it did not simply land. */
   notice?: string
 }
@@ -309,6 +311,7 @@ export function useBookNotes(work: string): BookNotes {
         }),
       undo: () => step(undo),
       redo: () => step(redo),
+      flush: save.flush,
       notice,
     }
   }, [history, ready, notice, save, session])
