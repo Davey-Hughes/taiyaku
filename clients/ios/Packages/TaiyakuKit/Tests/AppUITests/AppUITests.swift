@@ -5210,12 +5210,15 @@ struct AppUITests {
         #expect(env.selectedDestination == .library(.source(sourceID: opdsSource.id)))
 
         // Deleting the selected source resets stale selectedLibraryScope & selectedDestination to .all.
+        env.librarySearchText = "Komga One"
         try env.deleteSource(opdsSource)
         #expect(env.selectedLibraryScope == .all)
         #expect(env.selectedDestination == .library(.all))
+        #expect(env.librarySearchText.isEmpty)
 
         // Removing the selected Taiyaku library from SQLite resets stale selectedLibraryScope to .all inside reloadFromStore().
         env.selectedDestination = .library(.taiyakuLibrary(sourceID: taiyakuSource.id, libraryID: libBooks.id))
+        env.librarySearchText = "Manga"
         try env.catalogStore.upsertTaiyakuLibraries(
             sourceID: taiyakuSource.id,
             libraries: [libManga],
@@ -5225,6 +5228,7 @@ struct AppUITests {
         env.reloadFromStore()
         #expect(env.selectedLibraryScope == .all)
         #expect(env.selectedDestination == .library(.all))
+        #expect(env.librarySearchText.isEmpty)
     }
 
     @Test("Scoped refresh hits only target source, clears workDetailCache, and propagates renamed titles")
@@ -5651,7 +5655,11 @@ struct AppUITests {
         #expect(try env.catalogStore.fetchVolumes(seriesID: seriesCard.id, taiyakuLibraryID: libraryID, includeEPUB: true).isEmpty)
 
         // On-demand detail hydration populates volumes & library memberships into SQLite.
+        let beforeHydration = env.librarySearchRequest
         await env.refreshSeriesDetail(series: seriesCard, taiyakuLibraryID: libraryID)
+        let afterHydration = env.librarySearchRequest
+        #expect(afterHydration.dataVersion != beforeHydration.dataVersion)
+        #expect(afterHydration.membershipVersion == beforeHydration.membershipVersion)
         #expect(detailRequestedQuery.get() == "library=1")
         let hydratedVolumes = try env.catalogStore.fetchVolumes(seriesID: seriesCard.id, taiyakuLibraryID: libraryID, includeEPUB: true)
         #expect(hydratedVolumes.map(\.id) == ["tyk-hyd:work:dragon-v1", "tyk-hyd:work:dragon-v2"])
@@ -5922,6 +5930,47 @@ struct AppUITests {
         let seriesVolumeCounts: [CountVector]
         let bookEditionCounts: [CountVector]
         let volumeNumbers: [VolumeNumberVector]
+    }
+
+    @MainActor
+    @Test("Cached library search matches docs/contracts/library-search.json")
+    func testCachedLibrarySearchMatchesCrossClientContract() async throws {
+        struct Vector: Decodable {
+            let title: String
+            let query: String
+            let matches: Bool
+        }
+
+        let vectors = try loadAppUIContract("library-search", as: [Vector].self)
+        let catalog = CatalogStore(database: try DatabaseManager.inMemory())
+        let source = Source(id: "contract", kind: .taiyaku, name: "Contract")
+        try catalog.upsertSources([source])
+        let scope = LibraryScope.source(sourceID: source.id)
+        let search = LibrarySearch(debounce: .zero)
+
+        for (version, vector) in vectors.enumerated() {
+            let titleID = "contract:series:1"
+            let authorID = "contract:series:2"
+            let volumeTitleID = "contract:series:3"
+            let volumeAuthorID = "contract:series:4"
+            try catalog.upsertCatalog(sourceID: source.id, series: [
+                Series(id: titleID, sourceID: source.id, title: vector.title),
+                Series(id: authorID, sourceID: source.id, title: "🦉", author: vector.title),
+                Series(id: volumeTitleID, sourceID: source.id, title: "🦉"),
+                Series(id: volumeAuthorID, sourceID: source.id, title: "🦉"),
+            ], volumes: [
+                Volume(id: "title", sourceID: source.id, seriesID: volumeTitleID, title: vector.title),
+                Volume(id: "author", sourceID: source.id, seriesID: volumeAuthorID, title: "🦉", author: vector.title),
+            ])
+            let request = LibrarySearch.Request(query: vector.query, scope: scope, dataVersion: version)
+            await search.run(request, load: {
+                try LibrarySearchLookup(scope: scope, sources: [source], libraries: [], catalog: catalog)
+            }) { _, _ in nil }
+
+            let expected: Set<String> = vector.matches ? [titleID, authorID, volumeTitleID, volumeAuthorID] : []
+            #expect(Set(search.presentation(for: request).items.map(\.id)) == expected,
+                    "\(vector.title.debugDescription) queried with \(vector.query.debugDescription)")
+        }
     }
 
     private func loadAppUIContract<T: Decodable>(

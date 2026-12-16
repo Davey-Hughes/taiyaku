@@ -512,7 +512,8 @@ public struct CatalogStore: Sendable {
     public func fetchSeries(
         sourceID: String? = nil,
         taiyakuLibraryID: String? = nil,
-        includeEPUBOnly: Bool = false
+        includeEPUBOnly: Bool = false,
+        fallbackToGlobalAuthor: Bool = true
     ) throws -> [Series] {
         try database.dbQueue.read { db in
             var clauses: [String] = []
@@ -594,6 +595,7 @@ public struct CatalogStore: Sendable {
                 }
 
                 let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+                let seriesAuthor = fallbackToGlobalAuthor ? "COALESCE(ls.author, s.author)" : "ls.author"
                 let rows = try Row.fetchAll(
                     db,
                     sql: """
@@ -609,7 +611,7 @@ public struct CatalogStore: Sendable {
                         ls.editionCount AS editionCount,
                         s.standaloneVolumeID,
                         CASE WHEN s.itemKind = 'book' AND lv.hasAuthorProjection
-                             THEN lv.author ELSE COALESCE(ls.author, s.author) END AS author
+                             THEN lv.author ELSE \(seriesAuthor) END AS author
                     FROM series s
                     INNER JOIN taiyaku_library_series ls
                         ON ls.seriesID = s.id AND ls.libraryID = ?
@@ -661,6 +663,38 @@ public struct CatalogStore: Sendable {
                 arguments: arguments
             )
             return try rows.map(Self.decodeSeries(from:))
+        }
+    }
+
+    public struct VolumeSearchMetadata: Sendable {
+        public let seriesID: String
+        public let title: String
+        public let author: String?
+    }
+
+    /// Reads cached volume titles and authors without hydrating editions or progress.
+    public func fetchVolumeSearchMetadata(
+        sourceID: String?,
+        taiyakuLibraryID: String?
+    ) throws -> [VolumeSearchMetadata] {
+        try database.dbQueue.read { db in
+            let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
+            var sql = "SELECT v.seriesID, v.title, \(authorSQL) AS author FROM volumes v"
+            var arguments: StatementArguments = []
+            if let taiyakuLibraryID {
+                // A cached volume with no membership may have been loaded in a wider scope.
+                sql += "\n" + Self.scopedVolumeJoinSQL + " WHERE lv.volumeID IS NOT NULL"
+                arguments += [taiyakuLibraryID]
+            } else {
+                sql += " WHERE 1"
+            }
+            if let sourceID {
+                sql += " AND v.sourceID = ?"
+                arguments += [sourceID]
+            }
+            return try Row.fetchAll(db, sql: sql, arguments: arguments).map {
+                VolumeSearchMetadata(seriesID: $0["seriesID"], title: $0["title"], author: $0["author"])
+            }
         }
     }
 

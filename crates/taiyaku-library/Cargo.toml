@@ -23,6 +23,7 @@ authors.workspace = true
 [dependencies]
 argon2 = "0.5.3"
 base64 = "0.23.1"
+caseless = "0.2.2"
 # Character cards: haiyaku's tables live beside taiyaku's in the one database.
 # No default features, for two reasons. The server only reads haiyaku's logs
 # and folds them, so `extract` and `cli` (an EPUB reader, model backends and a
@@ -68,6 +69,7 @@ rusqlite = { version = "0.43", features = ["backup", "bundled", "functions"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
+unicode-normalization = "0.1.25"
 # Spec C3 §6's write-back rewrites a member's archive, which means reading its
 # central directory and writing it back out with every entry's compressed bytes
 # untouched (`ZipWriter::raw_copy_file`). Already in the tree via
