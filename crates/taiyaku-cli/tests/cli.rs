@@ -135,9 +135,10 @@ fn no_arguments_prints_the_usage_to_stdout_and_succeeds() {
 /// freed after a burst back to the system on a timer, where glibc's malloc
 /// keeps it (O349). `stats_print` makes jemalloc print its statistics on
 /// stderr as the process exits, so the header is there only when jemalloc is
-/// the allocator the binary runs on, and the options among them say whether
-/// it was built with background threads on: an idle server may make no
-/// allocator call that would purge in their place.
+/// the allocator the binary runs on. On Linux, the options among them also say
+/// that it was built with background threads on (jemalloc's configure disables
+/// background threads on Mach-O): an idle Linux server may make no allocator
+/// call that would purge in their place.
 #[test]
 fn the_binary_allocates_through_jemalloc_with_background_threads() {
     let run = taiyaku()
@@ -148,20 +149,27 @@ fn the_binary_allocates_through_jemalloc_with_background_threads() {
     assert_eq!(run.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
+        !stderr.contains("<jemalloc>:"),
+        "jemalloc boots without warnings: {stderr}"
+    );
+    assert!(
         stderr
             .lines()
             .any(|line| line == "___ Begin jemalloc statistics ___"),
         "jemalloc prints its statistics: {stderr}"
     );
-    let background_thread = stderr
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("opt.background_thread:"));
-    assert_eq!(
-        background_thread,
-        Some("opt.background_thread: true (background_thread: true)"),
-        "background threads are on: {stderr}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let background_thread = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("opt.background_thread:"));
+        assert_eq!(
+            background_thread,
+            Some("opt.background_thread: true (background_thread: true)"),
+            "background threads are on: {stderr}"
+        );
+    }
 }
 
 /// `--cache` with nothing after it is a refusal rather than a silent fall

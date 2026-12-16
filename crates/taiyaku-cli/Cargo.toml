@@ -31,10 +31,15 @@ taiyaku-core = { path = "../taiyaku-core" }
 taiyaku-library = { path = "../taiyaku-library" }
 taiyaku-read = { path = "../taiyaku-read" }
 taiyaku-serve = { path = "../taiyaku-serve" }
-# The `taiyaku` binary's allocator, whose background threads give memory freed
-# after a burst back to the system (O349).
-tikv-jemallocator = { version = "0.7.0", features = ["background_threads"] }
+# The `taiyaku` binary's allocator (O349). `background_threads` is gated on
+# Linux below because jemalloc's configure disables `JEMALLOC_BACKGROUND_THREAD`
+# on Mach-O, so setting `background_thread:true` there fails allocator boot and
+# writes a warning to stderr on every run.
+tikv-jemallocator = "0.7.0"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.7.0", features = ["background_threads"] }
 
 # `tract-onnx` is here for `model_experiment.rs` alone, and a dev-dependency is
 # what keeps it out of the `taiyaku` binary while leaving the module inside the

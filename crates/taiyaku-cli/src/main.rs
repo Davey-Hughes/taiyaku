@@ -141,14 +141,12 @@ use taiyaku_serve::volume_match;
 
 use crate::fingerprint::variant::Variant;
 
-// glibc's malloc keeps memory freed after a burst resident in its per-thread
-// arenas; jemalloc's background threads give it back on a timer, even in a
-// server that makes no further allocator call (O349). They are on through the
-// `background_threads` feature: an exported `malloc_conf` needs the unsafe
-// code the workspace forbids. Only Rust's allocations come here: jemalloc's
-// symbols are prefixed, so SQLite, libarchive and the other C libraries keep
-// the C allocator, and no dependency may free memory allocated on the other
-// side of an FFI call.
+// glibc's malloc keeps memory freed after a burst resident in per-thread arenas;
+// jemalloc's background threads give it back on a timer even when idle (O349).
+// They are enabled on Linux via `background_threads` (Mach-O has no jemalloc
+// background thread support), avoiding an unsafe exported `malloc_conf`. Only
+// Rust allocates here: jemalloc's symbols are prefixed, so C libraries keep the
+// C allocator and no dependency may free across FFI.
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
