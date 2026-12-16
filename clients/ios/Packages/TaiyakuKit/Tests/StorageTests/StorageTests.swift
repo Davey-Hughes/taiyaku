@@ -5,6 +5,86 @@ import Testing
 @testable import Storage
 
 struct StorageTests {
+    // MARK: - App file paths
+
+    private static let containerA = "/var/mobile/Containers/Data/Application/5B0C6E1A-7F0E-4C1B-9D55-0A7D1E2F3B44/Library/Application Support"
+    private static let containerB = "/private/var/mobile/Containers/Data/Application/0E6C3F0D-52C5-4C0A-8A43-9F1B7B0D6A11/Library/Application Support"
+    private static let importPath = "local/e476786b-09cc-405a-97cd-29e7f11fb5fb"
+
+    private static func directories(in container: String) -> AppFileDirectories {
+        AppFileDirectories(
+            downloads: URL(fileURLWithPath: "\(container)/Downloads", isDirectory: true),
+            localLibrary: URL(fileURLWithPath: "\(container)/LocalLibrary", isDirectory: true)
+        )
+    }
+
+    @Test(arguments: [
+        ("\(containerB)/Downloads/server/server_vol_comic-4b375768/default.cbz", "server/server_vol_comic-4b375768/default.cbz"),
+        ("\(containerB.dropFirst("/private".count))/Downloads/server/server_vol_comic-4b375768/default.cbz", "server/server_vol_comic-4b375768/default.cbz"),
+        ("\(containerA)/Downloads/server/server_vol_comic-4b375768/default.epub", "server/server_vol_comic-4b375768/default.epub"),
+        ("server/server_vol_comic-4b375768/default.cbz", "server/server_vol_comic-4b375768/default.cbz"),
+        ("/Users/me/Downloads/Manga/Series/vol.cbz", "/Users/me/Downloads/Manga/Series/vol.cbz"),
+        ("\(containerA)/Other/server/server_vol_comic-4b375768/default.cbz", "\(containerA)/Other/server/server_vol_comic-4b375768/default.cbz"),
+        ("", ""),
+    ])
+    func testDownloadPathsAreStoredRelativeToTheirDirectory(path: String, stored: String) {
+        let files = Self.directories(in: Self.containerB)
+        #expect(files.storedDownloadPath(path, sourceID: "server", volumeID: "server:vol:comic", editionKey: "default") == stored)
+    }
+
+    @Test(arguments: [containerA, containerB])
+    func testLocalImportURLsResolveInTheCurrentContainer(writtenIn container: String) throws {
+        let files = Self.directories(in: Self.containerB)
+        for name in ["default.cbz", "default.epub", "cover.img"] {
+            let old = URL(fileURLWithPath: "\(container)/LocalLibrary/\(Self.importPath)/\(name)")
+            let current = URL(fileURLWithPath: "\(Self.containerB)/LocalLibrary/\(Self.importPath)/\(name)")
+            let stored = files.storedURLString(old)
+            #expect(stored == "taiyaku-local:///\(Self.importPath)/\(name)")
+            #expect(files.url(fromStored: stored) == current)
+            #expect(files.url(fromStored: old.absoluteString) == current)
+        }
+    }
+
+    @Test(arguments: [
+        "https://example.com/LocalLibrary/local/e476786b-09cc-405a-97cd-29e7f11fb5fb/cover.img",
+        "file:///Users/me/LocalLibrary/local/mine/cover.img",
+        "file:///Users/me/LocalLibrary/local/e476786b-09cc-405a-97cd-29e7f11fb5fb/notes.txt",
+        "file:///Users/me/Comics/local/e476786b-09cc-405a-97cd-29e7f11fb5fb/default.cbz",
+        "file:///Users/me/LocalLibrary/../e476786b-09cc-405a-97cd-29e7f11fb5fb/cover.img",
+        "taiyaku-local:///../../taiyaku.sqlite",
+        "taiyaku-local:///../e476786b-09cc-405a-97cd-29e7f11fb5fb/cover.img",
+        "/covers/1.jpg",
+    ])
+    func testOtherCatalogURLsAreKeptAsTheyAre(string: String) throws {
+        let files = Self.directories(in: Self.containerB)
+        let url = try #require(URL(string: string))
+        #expect(files.storedURLString(url) == string)
+        // A file outside the local library keeps its row, but nothing is given a URL to open it by.
+        #expect(files.url(fromStored: string) == (url.isFileURL || url.scheme == "taiyaku-local" ? nil : url))
+    }
+
+    @Test func testStoredPathsAreRewrittenInSeveralTransactions() throws {
+        let db = try DatabaseManager.inMemory()
+        let store = DownloadStore(database: db, files: Self.directories(in: Self.containerB))
+        // Every third row names a file of the person's own, which keeps its path and must not stop the rest.
+        let paths = (0..<1_000).map { index in
+            index % 3 == 0 ? "/Users/me/\(index).cbz" : "\(Self.containerA)/Downloads/server/vol-\(index)/raw.cbz"
+        }
+        try db.dbQueue.write { db in
+            for (index, path) in paths.enumerated() {
+                try db.execute(
+                    sql: "INSERT INTO downloads (sourceID, volumeID, editionKey, stateKind, localPath, updatedAt) VALUES ('server', ?, 'raw', 'completed', ?, 1)",
+                    arguments: ["vol-\(index)", path]
+                )
+            }
+        }
+
+        try store.storeRelativePaths()
+
+        let stored = try db.dbQueue.read { try String.fetchAll($0, sql: "SELECT localPath FROM downloads ORDER BY rowid") }
+        #expect(stored == paths.enumerated().map { $0.offset % 3 == 0 ? $0.element : "server/vol-\($0.offset)/raw.cbz" })
+    }
+
     @Test func testCatalogUpsertAndContinueReadingOrder() throws {
         let db = try DatabaseManager.inMemory()
         let catalog = CatalogStore(database: db)

@@ -233,7 +233,7 @@ struct AppUITests {
         )
 
         let imported = try await env.importLocalCBZFiles([cbz1, cbz2])
-        #expect(imported == 2)
+        #expect(imported.importedCount == 2)
         #expect(env.series.count == 2)
 
         let seriesIDs = Set(env.series.map(\.id))
@@ -2047,7 +2047,10 @@ struct AppUITests {
         let libraryB = TaiyakuLibrary(id: "tyk-header:lib:2", sourceID: source.id, remoteID: 2, name: "Library B")
         let series = Series(id: "tyk-header:series:10", sourceID: source.id, title: "Shared Series", volumeCount: 1)
         let volume = Volume(id: "tyk-header:work:v1", sourceID: source.id, seriesID: series.id, title: "Volume 1")
-        let archiveURL = tempRoot.appendingPathComponent("v1.cbz")
+        let archiveURL = tempRoot.appendingPathComponent(AppFileDirectories.downloadPath(
+            sourceID: source.id, volumeID: volume.id, editionKey: "jp", fileExtension: "cbz"
+        ))
+        try FileManager.default.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try makeMinimalCBZ(at: archiveURL)
         try downloadStore.enqueue(
             sourceID: source.id, volumeID: volume.id, editionKey: "jp",
@@ -2379,7 +2382,7 @@ struct AppUITests {
             userDefaults: defaults
         )
 
-        #expect(try await env.importLocalCBZFiles([heicOnly, mixed]) == 2)
+        #expect(try await env.importLocalCBZFiles([heicOnly, mixed]).importedCount == 2)
         var pageCounts: [String: Int] = [:]
         for series in env.series {
             let volume = try #require(try env.catalogStore.fetchVolumes(seriesID: series.id).first)
@@ -3079,7 +3082,7 @@ struct AppUITests {
         )
 
         let imported = try await env.importLocalEPUBFiles([epubWithMetadata, epubWithoutTitle])
-        #expect(imported == 2)
+        #expect(imported.importedCount == 2)
         #expect(env.series.count == 2)
 
         let titledSeries = try #require(env.series.first { $0.title == "光の庭園" })
@@ -3110,12 +3113,13 @@ struct AppUITests {
         let parsedArchive = try EPUBArchive(fileURL: resolvedURL)
         #expect(parsedArchive.metadata.title == "光の庭園")
 
-        // Invalid EPUB throws and cleans up storage.
+        // Invalid EPUB is reported and leaves no directory behind.
         let badEPUB = tempRoot.appendingPathComponent("corrupt.epub")
         try Data("not-a-zip".utf8).write(to: badEPUB)
-        await #expect(throws: AppEnvironmentError.self) {
-            _ = try await env.importLocalEPUBFiles([badEPUB])
-        }
+        let rejected = try await env.importLocalEPUBFiles([badEPUB])
+        #expect(rejected.importedCount == 0)
+        #expect(rejected.failures.map(\.fileName) == ["corrupt.epub"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: storageDir.appendingPathComponent("local").path).count == 2)
     }
 
     @Test("Remote Taiyaku EPUB prepares book editions, caches on open with auth, and syncs book progress")
@@ -3635,7 +3639,7 @@ struct AppUITests {
 
         // 5. importLocalArchives imports mixed [CBZ, EPUB] batch cleanly.
         let mixedImportCount = try await env.importLocalArchives([cbzFile, validEPUB])
-        #expect(mixedImportCount == 2)
+        #expect(mixedImportCount.importedCount == 2)
         #expect(env.series.contains { $0.title == "Valid Book" })
         #expect(env.series.contains { $0.title == "comic" })
 
@@ -4389,7 +4393,7 @@ struct AppUITests {
         )
 
         let imported = try await env.importLocalArchives([firstFile, secondFile])
-        #expect(imported == 2)
+        #expect(imported.importedCount == 2)
         #expect(env.series.count == 1)
 
         let series = try #require(env.series.first)
@@ -5931,7 +5935,7 @@ struct AppUITests {
         let cbz1 = batch1Dir.appendingPathComponent("Solo Tale.cbz")
         let cbz2 = batch2Dir.appendingPathComponent("Solo Tale.cbz")
         try makeMinimalCBZ(at: cbz1)
-        try makeMinimalCBZ(at: cbz2)
+        try makeMinimalCBZ(at: cbz2, names: ["001.png", "002.png"])
 
         let db = try DatabaseManager.inMemory()
         let downloadStore = DownloadStore(database: db)
@@ -5950,7 +5954,7 @@ struct AppUITests {
 
         // First import -> standalone .book with standaloneVolumeID == volume.id.
         let firstCount = try await env.importLocalArchives([cbz1])
-        #expect(firstCount == 1)
+        #expect(firstCount.importedCount == 1)
         let firstSeries = try #require(env.series.first { $0.title == "Solo Tale" })
         let firstVolumes = try env.catalogStore.fetchVolumes(seriesID: firstSeries.id, includeEPUB: true)
         #expect(firstVolumes.count == 1)
@@ -5961,7 +5965,7 @@ struct AppUITests {
 
         // Second import with same title -> promotes to .series with standaloneVolumeID == nil.
         let secondCount = try await env.importLocalArchives([cbz2])
-        #expect(secondCount == 1)
+        #expect(secondCount.importedCount == 1)
         let promotedSeries = try #require(env.series.first { $0.id == firstSeries.id })
         let promotedVolumes = try env.catalogStore.fetchVolumes(seriesID: firstSeries.id, includeEPUB: true)
         #expect(promotedVolumes.count == 2)
@@ -6381,7 +6385,7 @@ struct AppUITests {
         )
 
         let imported = try await env.importLocalEPUBFiles([epubURL])
-        #expect(imported == 1)
+        #expect(imported.importedCount == 1)
         #expect(env.series.count == 1)
 
         let importedSeries = try #require(env.series.first)

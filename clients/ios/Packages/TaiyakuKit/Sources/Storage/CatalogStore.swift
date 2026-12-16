@@ -12,9 +12,23 @@ public struct CatalogStore: Sendable {
     }
 
     private let database: DatabaseManager
+    private let files: AppFileDirectories
 
-    public init(database: DatabaseManager) {
+    /// Without `files`, file URLs are read and written exactly as given.
+    public init(database: DatabaseManager, files: AppFileDirectories = AppFileDirectories()) {
         self.database = database
+        self.files = files
+    }
+
+    /// Rewrites the URLs of locally imported files that are still stored as absolute ones.
+    ///
+    /// Reading resolves both forms, so nothing is lost when this fails or never runs.
+    public func storeRelativePaths() throws {
+        for (table, column) in [("series", "coverURL"), ("volumes", "coverURL"), ("editions", "remoteURL")] {
+            try database.rewrite(column, of: table, startingWith: "file:") { string, _ in
+                URL(string: string).map(files.storedURLString) ?? string
+            }
+        }
     }
 
     /// Inserts or updates library sources without triggering cascade deletes.
@@ -112,11 +126,11 @@ public struct CatalogStore: Sendable {
 
         try database.dbQueue.write { db in
             for item in series {
-                try Self.upsertSeriesRow(item, sourceID: sourceID, db: db)
+                try upsertSeriesRow(item, sourceID: sourceID, db: db)
             }
 
-            try Self.upsertVolumes(volumes, sourceID: sourceID, authorUpdate: volumeAuthorUpdate, db: db)
-            try Self.upsertEditions(collectedEditions, encoder: encoder, db: db)
+            try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: volumeAuthorUpdate, db: db)
+            try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
             if pruneMissing {
                 let keptEditionIDs = Set(collectedEditions.map { $0.edition.id })
@@ -382,8 +396,8 @@ public struct CatalogStore: Sendable {
                     ]
                 )
 
-                try Self.upsertVolumes(volumes, sourceID: sourceID, authorUpdate: .preserveExisting, db: db)
-                try Self.upsertEditions(collectedEditions, encoder: encoder, db: db)
+                try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: .preserveExisting, db: db)
+                try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
                 try db.execute(
                     sql: """
@@ -403,9 +417,9 @@ public struct CatalogStore: Sendable {
                     )
                 }
             } else {
-                try Self.upsertSeriesRow(series, sourceID: sourceID, db: db)
-                try Self.upsertVolumes(volumes, sourceID: sourceID, db: db)
-                try Self.upsertEditions(collectedEditions, encoder: encoder, db: db)
+                try upsertSeriesRow(series, sourceID: sourceID, db: db)
+                try upsertVolumes(volumes, sourceID: sourceID, db: db)
+                try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
                 let existingEditionIDs = try String.fetchAll(
                     db,
@@ -622,7 +636,7 @@ public struct CatalogStore: Sendable {
                     """,
                     arguments: arguments
                 )
-                return try rows.map(Self.decodeSeries(from:))
+                return try rows.map(decodeSeries(from:))
             }
 
             if let sourceID {
@@ -662,7 +676,7 @@ public struct CatalogStore: Sendable {
                 """,
                 arguments: arguments
             )
-            return try rows.map(Self.decodeSeries(from:))
+            return try rows.map(decodeSeries(from:))
         }
     }
 
@@ -759,7 +773,7 @@ public struct CatalogStore: Sendable {
             sql += " ORDER BY COALESCE(v.volumeNumber, 1e18) ASC, v.title ASC, v.id ASC"
 
             let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-            return try Self.hydrateVolumes(
+            return try hydrateVolumes(
                 rows,
                 includeEPUB: includeEPUB,
                 onlyIncompleteProgress: false,
@@ -784,7 +798,7 @@ public struct CatalogStore: Sendable {
             }
 
             let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-            return try Self.hydrateVolumes(
+            return try hydrateVolumes(
                 rows,
                 includeEPUB: includeEPUB,
                 onlyIncompleteProgress: false,
@@ -802,7 +816,7 @@ public struct CatalogStore: Sendable {
                 arguments: [volumeID]
             )
             let sourceMap = sourceID.map { [volumeID: $0] } ?? [:]
-            let editionsMap = try Self.fetchEditionsByVolume(
+            let editionsMap = try fetchEditionsByVolume(
                 volumeIDs: [volumeID],
                 sourceIDByVolumeID: sourceMap,
                 includeEPUB: includeEPUB,
@@ -885,7 +899,7 @@ public struct CatalogStore: Sendable {
                 """,
                 arguments: arguments
             )
-            return try Self.hydrateVolumes(
+            return try hydrateVolumes(
                 rows,
                 includeEPUB: includeEPUB,
                 onlyIncompleteProgress: true,
@@ -922,7 +936,7 @@ public struct CatalogStore: Sendable {
         )
     }
 
-    private static func upsertSeriesRow(_ item: Series, sourceID: String, db: Database) throws {
+    private func upsertSeriesRow(_ item: Series, sourceID: String, db: Database) throws {
         try db.execute(
             sql: """
             INSERT INTO series (
@@ -946,7 +960,7 @@ public struct CatalogStore: Sendable {
                 item.id,
                 sourceID,
                 item.title,
-                item.coverURL?.absoluteString,
+                item.coverURL.map(files.storedURLString),
                 item.volumeCount,
                 item.unreadCount,
                 item.updatedAt.timeIntervalSince1970,
@@ -958,7 +972,7 @@ public struct CatalogStore: Sendable {
         )
     }
 
-    private static func upsertVolumes(
+    private func upsertVolumes(
         _ volumes: [Volume],
         sourceID: String,
         authorUpdate: VolumeAuthorUpdate = .replace,
@@ -989,7 +1003,7 @@ public struct CatalogStore: Sendable {
                     volume.seriesID,
                     volume.title,
                     volume.volumeNumber,
-                    volume.coverURL?.absoluteString,
+                    volume.coverURL.map(files.storedURLString),
                     volume.mediaKind.rawValue,
                     volume.author,
                 ]
@@ -997,7 +1011,7 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    private static func upsertEditions(
+    private func upsertEditions(
         _ collectedEditions: [(volumeID: String, edition: Edition)],
         encoder: JSONEncoder,
         db: Database
@@ -1034,7 +1048,7 @@ public struct CatalogStore: Sendable {
                     edition.pageCount,
                     edition.isDefault,
                     edition.mediaKind.rawValue,
-                    edition.remoteURL?.absoluteString,
+                    edition.remoteURL.map(files.storedURLString),
                     streamData,
                 ]
             )
@@ -1068,7 +1082,7 @@ public struct CatalogStore: Sendable {
         return orderedIDs.compactMap { byID[$0] }
     }
 
-    private static func hydrateVolumes(
+    private func hydrateVolumes(
         _ volumeRows: [Row],
         includeEPUB: Bool,
         onlyIncompleteProgress: Bool,
@@ -1093,7 +1107,7 @@ public struct CatalogStore: Sendable {
             includeEPUB: includeEPUB,
             db: db
         )
-        let progressByVolume = try fetchLatestProgressByVolume(
+        let progressByVolume = try Self.fetchLatestProgressByVolume(
             volumeIDs: volumeIDs,
             onlyIncomplete: onlyIncompleteProgress,
             db: db
@@ -1112,7 +1126,7 @@ public struct CatalogStore: Sendable {
                 seriesID: row["seriesID"],
                 title: row["title"],
                 volumeNumber: row["volumeNumber"],
-                coverURL: coverURLString.flatMap(URL.init(string:)),
+                coverURL: coverURLString.flatMap(files.url(fromStored:)),
                 mediaKind: mediaKind,
                 editions: editionsByVolume[id] ?? [],
                 progress: progressByVolume[id],
@@ -1121,7 +1135,7 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    private static func fetchEditionsByVolume(
+    private func fetchEditionsByVolume(
         volumeIDs: [String],
         sourceIDByVolumeID: [String: String],
         includeEPUB: Bool,
@@ -1160,7 +1174,7 @@ public struct CatalogStore: Sendable {
             let sourceID: String = row["sourceID"]
             let volumeID: String = row["volumeID"]
             let editionKey: String = row["editionKey"]
-            let state = DownloadStateCodec.decode(from: row)
+            let state = DownloadStateCodec.decode(from: row, files: files)
             downloadStateByFullKey["\(sourceID)\0\(volumeID)\0\(editionKey)"] = state
             downloadStateByVolumeEdition["\(volumeID)\0\(editionKey)"] = state
         }
@@ -1200,7 +1214,7 @@ public struct CatalogStore: Sendable {
                 mediaKind: mediaKind,
                 downloadState: downloadState,
                 volumeID: volumeID,
-                remoteURL: remoteURLString.flatMap(URL.init(string:)),
+                remoteURL: remoteURLString.flatMap(files.url(fromStored:)),
                 streamMetadata: streamMetadata
             )
             result[volumeID, default: []].append(edition)
@@ -1439,7 +1453,7 @@ public struct CatalogStore: Sendable {
         )
     }
 
-    private static func decodeSeries(from row: Row) throws -> Series {
+    private func decodeSeries(from row: Row) throws -> Series {
         let coverURLString: String? = row["coverURL"]
         let itemKindRaw: String = row["itemKind"]
         guard let itemKind = CatalogItemKind(rawValue: itemKindRaw) else {
@@ -1449,7 +1463,7 @@ public struct CatalogStore: Sendable {
             id: row["id"],
             sourceID: row["sourceID"],
             title: row["title"],
-            coverURL: coverURLString.flatMap(URL.init(string:)),
+            coverURL: coverURLString.flatMap(files.url(fromStored:)),
             volumeCount: row["volumeCount"],
             unreadCount: row["unreadCount"],
             updatedAt: Date(timeIntervalSince1970: row["updatedAt"]),

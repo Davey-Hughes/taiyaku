@@ -153,6 +153,25 @@ private final class MockDownloadTransport: DownloadTransport, @unchecked Sendabl
     }
 }
 
+/// Answers `stub://failed` with an error, `stub://never` with nothing, and any other host with a few bytes.
+private final class StubbedTransferProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.scheme == "stub" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, url.host != "never" else { return }
+        if url.host == "failed" {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        let response = URLResponse(url: url, mimeType: nil, expectedContentLength: 2, textEncodingName: nil)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("PK".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 struct DownloadEngineTests {
     // MARK: - Test 1: Multi-edition download planner policies
 
@@ -452,7 +471,8 @@ struct DownloadEngineTests {
             #expect(FileManager.default.fileExists(atPath: expectedURL.path))
             #expect(ZIPVerifier.isValidZIPHeader(at: expectedURL))
             let stored = try downloadStore.fetchDownload(sourceID: "src-1", volumeID: volID, editionKey: "raw")
-            #expect(stored?.state.localPath == expectedURL.path)
+            #expect(stored?.state.localPath == "src-1/\(volID)/raw.cbz")
+            #expect(manager.state(sourceID: "src-1", volumeID: volID, editionKey: "raw").localPath == expectedURL.path)
         }
     }
 
@@ -1182,7 +1202,8 @@ struct DownloadEngineTests {
             completionCalled.set(true)
         }
 
-        let deadline = Date().addingTimeInterval(0.5)
+        // Generous, because the other tests of this suite keep the main actor busy at the same time.
+        let deadline = Date().addingTimeInterval(30)
         while !completionCalled.get() && Date() < deadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -1201,7 +1222,7 @@ struct DownloadEngineTests {
         #expect(!secondCompletionCalled.get())
 
         bgTransport.urlSessionDidFinishEvents(forBackgroundURLSession: dummySession)
-        let secondDeadline = Date().addingTimeInterval(0.5)
+        let secondDeadline = Date().addingTimeInterval(30)
         while !secondCompletionCalled.get() && Date() < secondDeadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -1221,7 +1242,7 @@ struct DownloadEngineTests {
         #expect(!thirdCompletionCalled.get())
 
         bgTransport.urlSessionDidFinishEvents(forBackgroundURLSession: dummySession)
-        let thirdDeadline = Date().addingTimeInterval(0.5)
+        let thirdDeadline = Date().addingTimeInterval(30)
         while !thirdCompletionCalled.get() && Date() < thirdDeadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -1594,7 +1615,7 @@ struct DownloadEngineTests {
         #expect(completedState.isCompleted)
         #expect(completedState.localPath == expectedEPUBDest.path)
         let storedRecord = try downloadStore.fetchDownload(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub")
-        #expect(storedRecord?.state.localPath == expectedEPUBDest.path)
+        #expect(storedRecord?.state.localPath == "src-1/vol-novel/epub.epub")
 
         let thumbURL = try #require(
             manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub")
@@ -1660,7 +1681,256 @@ struct DownloadEngineTests {
         #expect(manager.state(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub") == .remote)
     }
 
+    // MARK: - Finished downloads the database does not know about
+
+    @Test func testReconnectionKeepsTransfersThatFinishedWhileTheAppWasAway() async throws {
+        let transport = BackgroundURLSessionTransport(sessionIdentifier: "dev.taiyaku.test.\(UUID().uuidString)")
+        let session = makeStubbedSession()
+        defer { session.invalidateAndCancel() }
+        let waiting = session.downloadTask(with: URL(string: "stub://suspended")!)
+        waiting.taskDescription = "suspended"
+        let running = session.downloadTask(with: URL(string: "stub://never")!)
+        running.taskDescription = "running"
+        running.resume()
+        let finished = try await endedTask("finished", in: session)
+        let failed = try await endedTask("failed", in: session)
+        let dismissed = try await endedTask("dismissed", in: session)
+        let delivered = try await endedTask("delivered", in: session)
+        #expect(failed.error != nil)
+
+        // Cancelling a transfer that has already finished leaves it listed without an error.
+        #expect(transport.reconnect(to: [dismissed]) == ["dismissed"])
+        transport.cancelDownload(id: "dismissed")
+        #expect(dismissed.error == nil)
+        transport.urlSession(session, downloadTask: delivered, didFinishDownloadingTo: URL(fileURLWithPath: "/nowhere/\(UUID().uuidString)"))
+
+        let ids = transport.reconnect(to: [waiting, running, finished, failed, dismissed, delivered])
+        #expect(ids == ["suspended", "running", "finished"])
+    }
+
+    @Test func testTransferWhoseFileWentToAnEarlierLaunchIsReportedAsInterrupted() async throws {
+        let transport = BackgroundURLSessionTransport(sessionIdentifier: "dev.taiyaku.test.\(UUID().uuidString)")
+        let outcomes = TestLockedBox<[String]>([])
+        transport.setEventHandler { event in
+            switch event {
+            case let .failed(id, _, reason, _): outcomes.set(outcomes.get() + ["\(id): \(reason)"])
+            case let .finished(id, _, _, _): outcomes.set(outcomes.get() + ["\(id): finished"])
+            case .progress: break
+            }
+        }
+        let session = makeStubbedSession()
+        defer { session.invalidateAndCancel() }
+        let temp = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let lost = try await endedTask("lost", in: session)
+        transport.urlSession(session, task: lost, didCompleteWithError: nil)
+        #expect(outcomes.get() == ["lost: Download interrupted before completion"])
+
+        outcomes.set([])
+        let file = temp.appendingPathComponent("file.tmp")
+        try Data("PK".utf8).write(to: file)
+        let delivered = try await endedTask("delivered", in: session)
+        transport.urlSession(session, downloadTask: delivered, didFinishDownloadingTo: file)
+        transport.urlSession(session, task: delivered, didCompleteWithError: nil)
+        #expect(outcomes.get() == ["delivered: finished"])
+
+        outcomes.set([])
+        let dismissed = try await endedTask("dismissed", in: session)
+        #expect(transport.reconnect(to: [dismissed]) == ["dismissed"])
+        transport.cancelDownload(id: "dismissed")
+        transport.urlSession(session, task: dismissed, didCompleteWithError: nil)
+        #expect(outcomes.get().isEmpty)
+    }
+
+    @Test(arguments: ["finished", "rejected", "failed"])
+    @MainActor
+    func testEndedDownloadLeavesTheQueueWhenItsRowCannotBeWritten(outcome: String) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try DatabaseManager.inMemory()
+        let store = DownloadStore(database: db)
+        let transport = MockDownloadTransport()
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let manager = DownloadManager(downloadStore: store, transport: transport, downloadsDirectory: downloadsDir, maxConcurrentDownloads: 1)
+        let id = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: URL(string: "https://example.com/1.cbz")!)
+        let nextID = try manager.enqueue(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw", remoteURL: URL(string: "https://example.com/2.cbz")!)
+        try setDownloadRowsWritable(false, in: db)
+
+        let staged = tempDir.appendingPathComponent("1.tmp")
+        try makeValidZIP(at: staged, entries: [("001.png", makePNGData(width: 8, height: 8))])
+        switch outcome {
+        case "finished": transport.emitFinished(id: id, temporaryFileURL: staged)
+        case "rejected": transport.emitFinished(id: id, temporaryFileURL: staged, statusCode: 500)
+        default: transport.emitFailed(id: id, reason: "offline")
+        }
+        await manager.waitForPendingCommits()
+
+        let state = manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")
+        switch outcome {
+        case "finished": #expect(state.isCompleted)
+        case "rejected": #expect(state == .failed(reason: "HTTP error 500"))
+        default: #expect(state == .failed(reason: "offline"))
+        }
+        #expect(manager.activeIDs == [nextID])
+
+        guard outcome == "finished" else { return }
+        // The next launch finds the row still downloading and the archive already in place.
+        try setDownloadRowsWritable(true, in: db)
+        let relaunchTransport = MockDownloadTransport()
+        let relaunched = DownloadManager(downloadStore: store, transport: relaunchTransport, downloadsDirectory: downloadsDir)
+        #expect(relaunched.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw") == state)
+        #expect(relaunchTransport.startedRequests.map(\.id) == [nextID])
+        #expect(relaunched.activeIDs == [nextID])
+        #expect(try store.fetchDownload(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")?.state.isCompleted == true)
+    }
+
+    @Test @MainActor func testInterruptedDownloadDoesNotAdoptAnOlderOrBrokenArchive() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try DatabaseManager.inMemory()
+        let store = DownloadStore(database: db)
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        for volumeID in ["older", "broken"] {
+            let directory = downloadsDir.appendingPathComponent("src-1/\(volumeID)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try store.enqueue(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", remoteURL: URL(string: "https://example.com/\(volumeID).cbz")!)
+            try store.updateState(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", state: .downloading(bytesReceived: 5, totalBytes: 10))
+        }
+        try makeValidZIP(at: downloadsDir.appendingPathComponent("src-1/older/raw.cbz"), entries: [("001.png", Data("old".utf8))])
+        try Data("PK".utf8).write(to: downloadsDir.appendingPathComponent("src-1/broken/raw.cbz"))
+        // A transfer that began after the archive was put there is fetching a replacement for it.
+        try db.dbQueue.write { try $0.execute(sql: "UPDATE downloads SET updatedAt = updatedAt + 60 WHERE volumeID = 'older'") }
+
+        let transport = MockDownloadTransport()
+        _ = DownloadManager(downloadStore: store, transport: transport, downloadsDirectory: downloadsDir)
+
+        #expect(Set(transport.startedRequests.map(\.id)) == ["src-1:older:raw", "src-1:broken:raw"])
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func testCoverOfAnAdoptedDownloadIsWaitedForAndGoesWithIt(deleted: Bool) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DownloadStore(database: try DatabaseManager.inMemory())
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let page = try await Task.detached { try makePNGData(width: 4000, height: 4000) }.value
+        let archiveURL = try makeUnrecordedDownload("vol-1", in: downloadsDir, store: store, page: page)
+
+        let manager = DownloadManager(downloadStore: store, transport: MockDownloadTransport(), downloadsDirectory: downloadsDir)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw").isCompleted)
+        if deleted {
+            // Long enough for the page to be read, too short for it to be drawn.
+            try await Task.sleep(for: .milliseconds(30))
+            try manager.deleteDownload(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")
+        }
+        await manager.waitForPendingCommits()
+
+        let coverURL = DownloadManager.thumbnailURL(forArchiveURL: archiveURL)
+        #expect(FileManager.default.fileExists(atPath: coverURL.path) == !deleted)
+        #expect(FileManager.default.fileExists(atPath: archiveURL.path) == !deleted)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func testReconnectedTransferThatFailsIsCompletedOnlyByAnArchiveInPlace(inPlace: Bool) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DownloadStore(database: try DatabaseManager.inMemory())
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let archiveURL = try makeUnrecordedDownload("vol-1", in: downloadsDir, store: store, page: makePNGData(width: 8, height: 8))
+        if !inPlace {
+            try FileManager.default.removeItem(at: archiveURL)
+        }
+        let transport = MockDownloadTransport()
+        transport.setReconnectedOSActiveIDs(["src-1:vol-1:raw"])
+        let manager = DownloadManager(downloadStore: store, transport: transport, downloadsDirectory: downloadsDir)
+        #expect(manager.activeIDs == ["src-1:vol-1:raw"])
+
+        transport.emitFailed(id: "src-1:vol-1:raw", reason: "interrupted")
+        await manager.waitForPendingCommits()
+
+        let state = manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")
+        #expect(inPlace ? state.localPath == archiveURL.path : state == .failed(reason: "interrupted"))
+        #expect(manager.activeIDs.isEmpty)
+        #expect(transport.startedRequests.isEmpty)
+    }
+
+    // MARK: - Stored paths
+
+    @Test(arguments: ["../victim.cbz", "src-1/../../victim.cbz", "/outside/victim.cbz", "src-1/vol-2/raw.cbz", "src-1", "."])
+    @MainActor
+    func testStoredPathIsFollowedOnlyToTheDownloadsOwnArchive(storedPath: String) throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try DatabaseManager.inMemory()
+        let store = DownloadStore(database: db)
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let archives = ["vol-1", "vol-2"].map { downloadsDir.appendingPathComponent("src-1/\($0)/raw.cbz") }
+        let victims = ["victim.cbz", "outside/victim.cbz"].map { tempDir.appendingPathComponent($0) }
+        for file in archives + victims {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try makeValidZIP(at: file, entries: [("001.png", Data("page".utf8))])
+        }
+        for (volumeID, archive) in zip(["vol-1", "vol-2"], archives) {
+            try store.updateState(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", state: .completed(localPath: archive.path, byteSize: 1))
+        }
+        let stored = storedPath.hasPrefix("/") ? tempDir.path + storedPath : storedPath
+        try db.dbQueue.write { try $0.execute(sql: "UPDATE downloads SET localPath = ? WHERE volumeID = 'vol-1'", arguments: [stored]) }
+
+        let manager = DownloadManager(downloadStore: store, transport: MockDownloadTransport(), downloadsDirectory: downloadsDir)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw").localPath == archives[0].path)
+        #expect(try store.fetchDownload(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")?.state.localPath == stored)
+
+        try manager.deleteDownload(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")
+        #expect(!FileManager.default.fileExists(atPath: archives[0].path))
+        for file in victims + [archives[1]] {
+            #expect(FileManager.default.fileExists(atPath: file.path), "\(file.path)")
+        }
+    }
+
     // MARK: - Helpers
+
+    private func setDownloadRowsWritable(_ writable: Bool, in db: DatabaseManager) throws {
+        try db.dbQueue.write { db in
+            try db.execute(sql: writable
+                ? "DROP TRIGGER disk_full"
+                : "CREATE TRIGGER disk_full BEFORE UPDATE ON downloads BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        }
+    }
+
+    /// An archive that was put in place by a transfer whose row was never updated.
+    private func makeUnrecordedDownload(_ volumeID: String, in downloadsDir: URL, store: DownloadStore, page: Data) throws -> URL {
+        let archiveURL = downloadsDir.appendingPathComponent("src-1/\(volumeID)/raw.cbz")
+        try FileManager.default.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try store.enqueue(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", remoteURL: URL(string: "https://example.com/\(volumeID).cbz")!)
+        try store.updateState(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", state: .downloading(bytesReceived: 5, totalBytes: 10))
+        try makeValidZIP(at: archiveURL, entries: [("001.png", page)])
+        return archiveURL
+    }
+
+    private func makeStubbedSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubbedTransferProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    /// A download task that has ended, as a background session lists one whose end it has yet to report.
+    private func endedTask(_ id: String, in session: URLSession) async throws -> URLSessionDownloadTask {
+        let box = TestLockedBox<URLSessionDownloadTask?>(nil)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let task = session.downloadTask(with: URL(string: "stub://\(id)")!) { _, _, _ in continuation.resume() }
+            task.taskDescription = id
+            box.set(task)
+            task.resume()
+        }
+        let task = try #require(box.get())
+        while task.state != .completed {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return task
+    }
 
     private func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
