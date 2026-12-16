@@ -4,6 +4,7 @@ import { page, userEvent } from 'vitest/browser'
 import { offsetAtPoint, selectionIn } from '../src/bookNotes'
 import { bringIntoSight, topOf } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
+import { readingFontFamily } from '../src/bookSettings'
 import { GateContext } from '../src/gate'
 import '../src/index.css'
 import type { Note } from '../src/notes'
@@ -205,8 +206,11 @@ async function openReader(
 }
 
 /** Block 0 set in columns, each 12 characters tall. */
-const VERTICAL_BLOCK =
-  '.book-text [data-block="0"] { writing-mode: vertical-rl; height: 12em; }'
+const VERTICAL_BLOCK = `.book-text [data-block="0"] {
+  writing-mode: vertical-rl;
+  height: 12em;
+  font-family: ${readingFontFamily('lora', true)};
+}`
 
 /** `css` on the page for this test alone, before the reader is opened. */
 function styled(css: string) {
@@ -1070,6 +1074,10 @@ describe.each([
     })
     const text = host.querySelector('.book-text') as HTMLElement
     expect(text.dataset.vertical).toBe('true')
+    await act(() => document.fonts.ready)
+    for (let i = 0; i < 3; i++) {
+      await act(() => new Promise((done) => requestAnimationFrame(done)))
+    }
     const base = glossedInMiddle(host, text)
     const got: Record<string, string[]> = {}
     const want: Record<string, string[]> = {}

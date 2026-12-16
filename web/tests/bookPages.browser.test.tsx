@@ -1,3 +1,4 @@
+import pendingFontUrl from '@fontsource/shippori-mincho-b1/files/shippori-mincho-b1-latin-600-normal.woff2?url'
 import { act, type CSSProperties } from 'react'
 import {
   afterAll,
@@ -8,6 +9,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest'
+import { commands } from 'vitest/browser'
 import { entryAt } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import {
@@ -21,6 +23,7 @@ import {
   pageTurnedBy,
   placeBookEnd,
   readingArea,
+  resumeBlock,
   show,
   shows,
   showsBookEnd,
@@ -34,9 +37,19 @@ import { blocksNear } from '../src/bookMentions'
 import '../src/index.css'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
+import { mouse } from './support/mouse'
 import { everyLine, everyPage } from './support/spreads'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
+
+declare module 'vitest/browser' {
+  interface BrowserCommands {
+    holdShippori: () => Promise<void>
+    releaseShipporiText: () => Promise<void>
+    releaseShipporiChrome: () => Promise<void>
+    stopHoldingShippori: () => Promise<void>
+  }
+}
 
 // The book's image is set by the test once the text is drawn, so it loads
 // after the first paint; until then it is one the browser cannot draw.
@@ -44,6 +57,85 @@ vi.mock('../src/book', async (original) => ({
   ...(await original<typeof import('../src/book')>()),
   bookImageUrl: () => 'data:,',
 }))
+
+// Start with the reading face cold, before mounting any other readers here.
+it('keeps block 15 when a cold vertical font reflows scrolled text before loadingdone', async () => {
+  onTestFinished(async () => {
+    await commands.stopHoldingShippori()
+    localStorage.removeItem('taiyaku.prefs.book-layout')
+    localStorage.removeItem('taiyaku.prefs.book-text')
+    vi.unstubAllGlobals()
+  })
+  await commands.holdShippori()
+  // Give the real reading face different metrics even when the system
+  // fallback has the same ones as unmodified Shippori.
+  const readingFaces = [...document.styleSheets]
+    .flatMap((sheet) => [...sheet.cssRules])
+    .filter(
+      (rule): rule is CSSFontFaceRule =>
+        rule instanceof CSSFontFaceRule &&
+        rule.style
+          .getPropertyValue('font-family')
+          .includes('Shippori Mincho B1') &&
+        rule.style.getPropertyValue('font-weight') === '400',
+    )
+  expect(readingFaces.length).toBeGreaterThan(0)
+  for (const face of readingFaces) face.style.setProperty('size-adjust', '150%')
+  onTestFinished(() => {
+    for (const face of readingFaces) face.style.removeProperty('size-adjust')
+  })
+  const host = await opening(
+    pair,
+    { edition: 'ja', slot: 15 },
+    { mode: 'scroll' },
+  )
+  const text = textOf(host)
+  expect(topBlock(text)).toBe(15)
+  await flipVertical(host)
+  expect(host.querySelector('.book-settings')).toBeNull()
+  expect(text.dataset.vertical).toBe('true')
+  expect(topBlock(text)).toBe(15)
+
+  const oldWidth = text.scrollWidth
+  const oldLeft = text.scrollLeft
+  let reflow = false
+  const scroll = (event: Event) => {
+    reflow ||=
+      event.isTrusted &&
+      document.fonts.status === 'loading' &&
+      text.scrollWidth !== oldWidth &&
+      text.scrollLeft !== oldLeft
+  }
+  text.addEventListener('scroll', scroll)
+  onTestFinished(() => text.removeEventListener('scroll', scroll))
+  const readingFace = document.fonts.load(
+    '400 18px "Shippori Mincho B1"',
+    pair.editions.ja.blocks.map((block) => block.text).join(''),
+  )
+  await act(async () => {
+    await commands.releaseShipporiText()
+    expect(await readingFace).not.toHaveLength(0)
+  })
+  await settled()
+  expect(reflow).toBe(true)
+  expect(document.fonts.status).toBe('loading')
+  await act(async () => {
+    await commands.releaseShipporiChrome()
+    await document.fonts.ready
+  })
+  await settled()
+  const verticalTop = topBlock(text)
+  await flipVertical(host)
+  expect(text.dataset.vertical).toBeUndefined()
+  await act(async () => window.dispatchEvent(new Event('pagehide')))
+  expect(
+    vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT'),
+  ).toEqual([])
+  expect({ vertical: verticalTop, horizontal: topBlock(text) }).toEqual({
+    vertical: 15,
+    horizontal: 15,
+  })
+})
 
 /**
  * `bookPages.ts` against a real layout, which jsdom has none of: where a
@@ -984,6 +1076,122 @@ async function plate(): Promise<string> {
   if (!blob) throw new Error('the canvas drew no image')
   return URL.createObjectURL(blob)
 }
+
+describe('vertical scrolled wheel input while a font is loading', () => {
+  afterAll(() => {
+    localStorage.removeItem('taiyaku.prefs.book-layout')
+    localStorage.removeItem('taiyaku.prefs.book-text')
+    vi.unstubAllGlobals()
+  })
+
+  it.each(['moves', 'prevented', 'at the boundary'] as const)(
+    'keeps scrolled vertical progress when a sideways wheel %s during a font reflow',
+    async (wheel) => {
+      const host = await opening(
+        pair,
+        { edition: 'ja', slot: wheel === 'at the boundary' ? 0 : 15 },
+        { mode: 'scroll' },
+        { writingDirection: 'vertical' },
+      )
+      const text = textOf(host)
+      const startingBlock = topBlock(text)
+      // A new request holds loadingdone independently of any warmed faces.
+      const face = new FontFace(
+        'Shippori Mincho B1',
+        `url("${pendingFontUrl}?wheel=${encodeURIComponent(wheel)}")`,
+        { unicodeRange: 'U+0' },
+      )
+      let loaded: Promise<FontFace> | undefined
+      onTestFinished(async () => {
+        await commands.stopHoldingShippori()
+        await loaded
+        document.fonts.delete(face)
+      })
+      await commands.holdShippori()
+      document.fonts.add(face)
+      loaded = face.load()
+      expect(document.fonts.status).toBe('loading')
+
+      // Keep the offsets from layout and from wheel input independently
+      // measurable. The passive switch above exercises browser anchoring.
+      text.style.overflowAnchor = 'none'
+      if (wheel === 'at the boundary') {
+        await act(async () => {
+          text.style.fontSize = '20px'
+          text.scrollLeft = 0
+        })
+      }
+      await settled()
+      const before = { left: text.scrollLeft, width: text.scrollWidth }
+      if (wheel === 'at the boundary') expect(before.left).toBe(0)
+      const { left, top, width, height } = text.getBoundingClientRect()
+      await mouse.moveTo(left + width / 2, top + height / 2)
+      let layout = { ...before, block: topBlock(text) }
+      let dispatched: WheelEvent | undefined
+      text.addEventListener(
+        'wheel',
+        (event) => {
+          dispatched = event
+          if (wheel === 'prevented') event.preventDefault()
+          text.style.fontSize = '24px'
+          layout = {
+            left: text.scrollLeft,
+            width: text.scrollWidth,
+            block: topBlock(text),
+          }
+        },
+        { once: true },
+      )
+      const scrolls: { left: number; width: number }[] = []
+      const scrolled = (event: Event) => {
+        if (event.isTrusted) {
+          scrolls.push({ left: text.scrollLeft, width: text.scrollWidth })
+        }
+      }
+      text.addEventListener('scroll', scrolled)
+      onTestFinished(() => text.removeEventListener('scroll', scrolled))
+      await act(() =>
+        mouse.wheel(0, wheel === 'at the boundary' ? 1000 : -1000),
+      )
+      await settled()
+      expect(dispatched?.isTrusted).toBe(true)
+      expect(dispatched?.cancelable).toBe(true)
+      expect(dispatched?.defaultPrevented).toBe(wheel !== 'at the boundary')
+      expect(layout.width).not.toBe(before.width)
+      expect(layout.left).toBe(before.left)
+      const moved = wheel === 'moves'
+      const destination = topBlock(text)
+      const slot = resumeBlock(text)
+      if (moved) {
+        expect(text.scrollLeft).toBeLessThan(layout.left)
+        expect(destination).toBeGreaterThan(layout.block)
+        expect(scrolls).toEqual([
+          { left: text.scrollLeft, width: layout.width },
+        ])
+      } else {
+        expect(text.scrollLeft).toBe(layout.left)
+        expect(scrolls).toEqual([])
+      }
+
+      expect(document.fonts.status).toBe('loading')
+      await act(async () => {
+        await commands.releaseShipporiText()
+        await loaded
+        await document.fonts.ready
+      })
+      await settled()
+      await act(async () => window.dispatchEvent(new Event('pagehide')))
+      const saved = vi
+        .mocked(fetch)
+        .mock.calls.filter(([, init]) => init?.method === 'PUT')
+        .map(([, init]) => JSON.parse(String(init?.body)))
+      expect({ shown: topBlock(text), saved }).toEqual({
+        shown: moved ? destination : startingBlock,
+        saved: moved ? [{ edition: 'ja', slot }] : [],
+      })
+    },
+  )
+})
 
 describe('an image loading after the page is drawn', () => {
   // After every mount is torn down, since a reader saves its place as it

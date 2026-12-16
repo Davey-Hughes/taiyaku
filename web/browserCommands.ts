@@ -1,5 +1,6 @@
 import type { Route } from 'playwright'
 import type { BrowserCommand } from 'vitest/node'
+import { deferred } from './tests/support/async.ts'
 
 /**
  * Images a browser test serves itself, through Playwright's routing rather
@@ -19,6 +20,18 @@ interface Run {
 
 const runs = new Map<string, Run>()
 
+const shippori = (url: URL) =>
+  /shippori-mincho-b1-.*\.woff2$/.test(url.pathname)
+interface FontGates {
+  text: ReturnType<typeof deferred<void>>
+  chrome: ReturnType<typeof deferred<void>>
+  stopping: boolean
+  active: Set<Promise<void>>
+  route: (route: Route) => Promise<void>
+}
+
+const fontGates = new Map<string, FontGates>()
+
 async function answer(route: Route) {
   const url = new URL(route.request().url())
   const width = Number(url.searchParams.get('width'))
@@ -32,6 +45,54 @@ async function answer(route: Route) {
 
 /** Registered under the `browser` project's `commands`. */
 export const servedImages = {
+  holdShippori: (async ({ page, sessionId }) => {
+    const gates: FontGates = {
+      text: deferred<void>(),
+      chrome: deferred<void>(),
+      stopping: false,
+      active: new Set(),
+      async route(route) {
+        // The reader preloads this UI face. It can keep the font set loading
+        // while the reading face's bytes arrive and change the text layout.
+        const held = route.request().url().endsWith('-latin-600-normal.woff2')
+        const gate = held ? gates.chrome : gates.text
+        const pending = gate.promise.then(() => route.continue())
+        gates.active.add(pending)
+        try {
+          await pending
+        } catch (error) {
+          if (!gates.stopping) throw error
+        } finally {
+          gates.active.delete(pending)
+        }
+      },
+    }
+    fontGates.set(sessionId, gates)
+    await page.route(shippori, gates.route)
+  }) satisfies BrowserCommand<[]>,
+
+  releaseShipporiText: (({ sessionId }) => {
+    fontGates.get(sessionId)?.text.resolve()
+  }) satisfies BrowserCommand<[]>,
+
+  releaseShipporiChrome: (({ sessionId }) => {
+    fontGates.get(sessionId)?.chrome.resolve()
+  }) satisfies BrowserCommand<[]>,
+
+  stopHoldingShippori: (async ({ page, sessionId }) => {
+    const gates = fontGates.get(sessionId)
+    if (!gates) return
+    fontGates.delete(sessionId)
+    gates.stopping = true
+    gates.text.resolve()
+    gates.chrome.resolve()
+    try {
+      await page.unroute(shippori, gates.route)
+    } finally {
+      await Promise.allSettled(gates.active)
+    }
+  }) satisfies BrowserCommand<[]>,
+
   /** Answers `run`'s images from now on, holding back those in `held`. */
   serveImages: (async ({ page }, run, held) => {
     const matches = (url: URL) =>
