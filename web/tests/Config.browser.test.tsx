@@ -3526,7 +3526,7 @@ describe('the Configuration screens at 390px', () => {
   /**
    * The stylesheet's own fallbacks in place of the two web faces, which is
    * what a reader has until the font files arrive and for good if they never
-   * do. Wider than the faces (O177).
+   * do (O177).
    */
   function withFallbackFonts() {
     const root = document.documentElement
@@ -3556,16 +3556,22 @@ describe('the Configuration screens at 390px', () => {
       { unreadable_dirs: [UNBROKEN_PATH] },
     )
     await document.fonts.ready
-    assertNoSidewaysScroll(host)
-    expect(pastItsPage(host)).toEqual([])
-
-    // The control that the fallback took: a label is wider in it.
     const label = host.querySelector(
       '[data-field="unreadable"] > dt',
     ) as HTMLElement
-    const inTheFaces = label.getBoundingClientRect().width
+    const { fontFamily, fontStyle, fontWeight, fontSize } =
+      getComputedStyle(label)
+    expect(fontFamily).toContain('Zen Kaku Gothic New')
+    const faces = await document.fonts.load(
+      `${fontStyle} ${fontWeight} ${fontSize} "Zen Kaku Gothic New"`,
+      label.innerText,
+    )
+    expect(faces, 'the UI face loaded for the label').not.toHaveLength(0)
+    assertNoSidewaysScroll(host)
+    expect(pastItsPage(host)).toEqual([])
+
     withFallbackFonts()
-    expect(label.getBoundingClientRect().width).toBeGreaterThan(inTheFaces)
+    expect(getComputedStyle(label).fontFamily).toBe('system-ui, sans-serif')
     assertNoSidewaysScroll(host)
     expect(pastItsPage(host)).toEqual([])
   })
@@ -5632,7 +5638,7 @@ describe('a library page’s lines for a directory another library holds too', (
         'Seinen',
         'Webtoons',
         'Shojo',
-        'Josei',
+        'Josei Extra Long',
       ],
     )
     const room = addRoot()

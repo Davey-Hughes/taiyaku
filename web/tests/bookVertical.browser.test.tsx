@@ -454,23 +454,6 @@ function across(node: Text | undefined): boolean {
 const nodeOf = (text: HTMLElement, block: number, data: string) =>
   wordsIn(text, block).find((node) => node.data === data)
 
-/** The box of characters `from` to `to` of block `block`'s own words. */
-function boxOf(
-  text: HTMLElement,
-  block: number,
-  from: number,
-  to: number,
-): DOMRect {
-  const range = document.createRange()
-  let at = 0
-  for (const node of wordsIn(text, block)) {
-    if (from >= at && from < at + node.length) range.setStart(node, from - at)
-    if (to > at && to <= at + node.length) range.setEnd(node, to - at)
-    at += node.length
-  }
-  return range.getBoundingClientRect()
-}
-
 describe('a number in vertical text', () => {
   it('of one or two digits is set upright across its line, a longer one along it', async () => {
     // Justified, a full line's spare length is shared out between its
@@ -557,7 +540,8 @@ describe('a number in vertical text', () => {
     const reading = rubies[0].querySelector('rt') as HTMLElement
     expect(rubies[0].textContent).toBe(`20歳${reading.textContent}`)
     expect(across(nodeOf(text, 0, '20')), 'the 20 of 20歳').toBe(true)
-    const word = boxOf(text, 0, 2, 5)
+    // The layout box holds the whole base; a text range uses glyph metrics.
+    const word = rubies[0].getBoundingClientRect()
     const over = reading.getBoundingClientRect()
     expect(
       Math.abs((over.top + over.bottom) / 2 - (word.top + word.bottom) / 2),

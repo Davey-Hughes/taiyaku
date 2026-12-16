@@ -396,12 +396,23 @@ describe('the Title field fits its title (O283)', () => {
   })
 
   it('is fitted again when a face lands after it was fitted', async () => {
-    // Named for a face the document does not hold yet, so the field is
-    // fitted in the fallback, as a title in a UI-face subset not yet
-    // fetched is.
+    // Use a known wider fallback so the wrap changes on any system.
+    const style = document.createElement('style')
+    style.textContent = `@font-face {
+      font-family: "title fallback";
+      src: url("${latinFace}");
+      size-adjust: 145%;
+    }`
+    document.head.append(style)
+    onTestFinished(() => style.remove())
+    await document.fonts.load('16px "title fallback"')
+
+    // The primary face is still missing at the first fit.
     const holder = (children?: ReactNode) => (
       <div className="library">
-        <div style={{ width: WIDTH, fontFamily: '"late face", monospace' }}>
+        <div
+          style={{ width: WIDTH, fontFamily: '"late face", "title fallback"' }}
+        >
           {children}
         </div>
       </div>
@@ -414,6 +425,7 @@ describe('the Title field fits its title (O283)', () => {
     })
     const field = host.querySelector<HTMLTextAreaElement>("[name='title']")
     if (field === null) throw new Error('no field mounted')
+    const width = lineOf(field)
     const fallback = lineCount(field, THREE)
     expect(linesOf(field).inner, 'fitted in the fallback').toBe(
       fallback * linesOf(field).line,
@@ -428,10 +440,12 @@ describe('the Title field fits its title (O283)', () => {
     // The fixture tells: the face sets the title in another count of lines.
     const landed = lineCount(field, THREE)
     expect(landed, 'in the face, against the fallback').not.toBe(fallback)
+    expect(lineOf(field), 'width unchanged').toBe(width)
 
     await expect
       .poll(() => linesOf(field).inner, { message: 'the field’s height' })
       .toBe(landed * linesOf(field).line)
+    expect(field.scrollHeight, 'the title fits').toBe(field.clientHeight)
   })
 
   it('O274: a pasted line break is a space, and the caret is left after the paste', async () => {
