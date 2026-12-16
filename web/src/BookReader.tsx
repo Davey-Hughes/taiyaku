@@ -1082,7 +1082,14 @@ export function BookReader({
   // into pages: one flow holds all. Anything stored but `false` reads as
   // the setting's default, on.
   const chapters = chapterBreaks !== false
-  const flowBudget = budget(typeset.lineSpacing, spread)
+  const flowBudget = budget(
+    typeset.lineSpacing,
+    !spread
+      ? 'single'
+      : vertical || interlinear
+        ? 'other-spread'
+        : 'horizontal-spread',
+  )
   const spans = useMemo((): FlowSpan[] | undefined => {
     if (!edition || !firsts) return undefined
     if (!pagedPref) {

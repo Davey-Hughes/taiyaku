@@ -38619,11 +38619,13 @@ budget, and `pr1/rig-report.md` for paint, speed and the Chromium turn.
   row that holds the first block of a document of the edition read.
 - **The budget** (`FLOW_UNITS`, `FIGURE_UNITS`, `BLOCK_UNITS`, `budget`).
   A wide character (CJK, kana, Hangul, fullwidth) is 2 units and any other
-  UTF-16 code unit 1; a figure is 350 and each block 14 more. A flow holds
-  50,000 units, half that on two pages, and less in proportion where the
-  line spacing is above 1.6. The cuts read only the book's data, the
-  setting, the layout kind and the line spacing, so they do not move with
-  the window or the text size.
+  UTF-16 code unit 1; a figure is 350 and each block 14 more. The original
+  budget was 50,000 units on one page and 25,000 on two pages. The latter
+  still applies to vertical and interlinear spreads; ordinary horizontal
+  spreads use 10,000 (see the calibration below). All shrink in proportion
+  where the line spacing is above 1.6. Cuts depend on the book's data,
+  chapter setting, layout kind and line spacing, so changing the window
+  size, text size or margins does not move them.
 
 The flow a unit takes was measured by `budget/measure.mjs` in headless
 Chromium and WebKit, at 40 px, the largest text size, and the default line
@@ -38641,8 +38643,9 @@ units:
 
 - **What the figures give.** On one page the most is 7.32 px a unit, so
   50,000 units is 366,000 px, under 2^19 (524,288) and 2.86 times under
-  2^20. On two pages the most is 18.86, so half the budget is about
-  471,500 px, under 2^19 too. A figure's 350 units is about a 2,560 px page
+  2^20. On two pages the original rig measured up to 18.86 px a unit,
+  giving an estimate of 471,500 px for the original 25,000-unit budget,
+  under 2^19. A figure's 350 units is about a 2,560 px page
   at 7.32 px a unit, and a block's 14 are a line and its margin at 40 px.
   A text size above 40 px was outside the measured case, so the reader
   applies at most 40 (`LARGEST`), and the field's range is 12 to 40
@@ -38712,15 +38715,52 @@ units:
 - **Tests.** `bookFlows.engines.browser.test.tsx`, run in Chromium, WebKit
   and Firefox, holds each flow under 2^19 px at 40 px in each paged layout,
   a book past 2^20 px laid out to its last block, and flows as boxes of
-  whole pages. With `FLOW_UNITS` four times as large, the two tablet
-  spreads and the vertical spread stay under the bound, and at eight times
-  they pass it; the bound stays 2^19, as the plan fixes it. The vertical
-  spread runs at 1024 by 400, since at 1024 by 768 its book did not pass
-  2^20. CI runs none of the browser files.
+  whole pages. In the original calibration, with `FLOW_UNITS` four times
+  as large, the two tablet spreads and the vertical spread stayed under
+  the bound; at eight times, they exceeded it. The bound stayed at 2^19.
+  The vertical spread runs at 1024 by 400, since at 1024 by 768 its book
+  did not pass 2^20. CI runs none of the browser files.
 - **Not in this PR.** Scrolled mode is unchanged, and so is O830. Each
   block keeps its own layer; the design's second PR removes them. A chapter
   is not set on a right-hand page, and a heading inside a file starts no
   page of its own except where the budget cuts before it.
+
+### Ordinary horizontal spread calibration
+
+The original rig measured up to 18.86 CSS px per unit on a narrow spread.
+In the reader at 320 × 568 with 40 px text, Japanese at Normal margins
+exceeded the 524,288 px safety target with the 25,000-unit budget. Wide
+margins leave just 32 px inside each 160 px page, so a line may hold only
+one wide glyph. In a 320 × 327 window at 2.2 spacing, the 263 px column
+is one pixel short of room for a third 88 px line.
+
+The compact control has 58 ordinary paragraphs, each 296 Han characters
+and 606 units. At 2.2 spacing, the 10,000-unit budget scales down to
+7,272, exactly twelve paragraphs. In WebKit the tallest flow in the compact
+control measured 1,167,720 CSS px with the original budget and 544,936 with
+a 12,000-unit base. With 10,000, Chromium, Firefox and WebKit each measured
+467,088 CSS px in that control and at most 273,672 CSS px in the original
+Japanese phone case. These are cumulative column heights, measured from
+the text's ranges, and both whole books still exceed 1,048,576 CSS px.
+In headless WebKit, the probe scrolled directly to the spread containing
+the tallest compact flow's last line. A screenshot showed 417 ink pixels
+in its final glyph's rectangle.
+
+The lower budget adds forced page boundaries even at tablet widths and
+for Latin text. At 768 × 1024 in WebKit, with 18 px text and default
+spacing, a synthetic Japanese book went from two flows and 37 text pages
+to five flows and 38 pages. The corresponding Latin fixture went from two
+flows and 32 pages to five flows and 33 pages. At 320 × 568 with 40 px text,
+the reader rendered the server's *Rashōmon* response as three flows and
+684 text pages before the change, four flows and 684 pages after (Normal,
+1.6 spacing, chapter breaks on). With Wide margins and 2.2 spacing it went
+from three flows and 1,009 pages to four flows and 1,010 pages with chapter
+breaks on, and from one flow and 1,008 pages to three flows and 1,009 pages
+with chapter breaks off.
+
+The budget is a calibration for measured layouts, not a guarantee for
+arbitrary view heights, fonts or books. A single piece that exceeds a
+budget still gets its own flow; the reader keeps paragraphs atomic.
 
 ## O857: a strip run's bound (2026-12-12)
 

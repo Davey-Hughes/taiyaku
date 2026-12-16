@@ -113,38 +113,45 @@ it('counts a wide character twice', () => {
 })
 
 it('the budget shrinks with line spacing above the default and only then', () => {
-  expect(budget(1.6, false)).toBe(50000)
-  expect(budget(2.4, false)).toBe(33333)
-  expect(budget(1.2, false)).toBe(50000)
+  expect(budget(1.6, 'single')).toBe(50000)
+  expect(budget(2.4, 'single')).toBe(33333)
+  expect(budget(1.2, 'single')).toBe(50000)
 })
 
 it('a stored line spacing that is not a finite number reads as the default, so no long file goes uncut', () => {
   for (const spacing of [Number.NaN, Number.POSITIVE_INFINITY]) {
-    expect(budget(spacing, false), String(spacing)).toBe(50000)
-    expect(budget(spacing, true), String(spacing)).toBe(25000)
+    expect(budget(spacing, 'single'), String(spacing)).toBe(50000)
+    expect(budget(spacing, 'other-spread'), String(spacing)).toBe(25000)
+    expect(budget(spacing, 'horizontal-spread'), String(spacing)).toBe(10000)
   }
   // Two blocks of 30,000 characters, one file: past the budget together.
   const long = edition(2, 'x'.repeat(30_000), [0])
-  expect(flowSpans(long, true, budget(Number.NaN, false))).toEqual([
+  expect(flowSpans(long, true, budget(Number.NaN, 'single'))).toEqual([
     { from: 0, to: 1, figuresFrom: 0, figuresTo: 0 },
     { from: 1, to: 2, figuresFrom: 0, figuresTo: 0 },
   ])
 })
 
-it('a spread halves the budget', () => {
-  expect(budget(1.6, true)).toBe(25000)
-  expect(budget(2.4, true)).toBe(16666)
+it('vertical and interlinear spreads halve the single-page budget', () => {
+  expect(budget(1.6, 'other-spread')).toBe(25000)
+  expect(budget(2.4, 'other-spread')).toBe(16666)
+})
+
+it('ordinary horizontal spreads use a smaller budget for narrow columns', () => {
+  expect(budget(1.2, 'horizontal-spread')).toBe(10000)
+  expect(budget(1.6, 'horizontal-spread')).toBe(10000)
+  expect(budget(2.2, 'horizontal-spread')).toBe(7272)
 })
 
 it("a closing figure ends its file's flow and an opening one starts the next", () => {
   const cover = { ...figure(0, 0), page: true }
   const e = edition(6, 'text', [0, 0, 3], [cover, figure(3, 1), figure(3, 2)])
-  expect(flowSpans(e, true, budget(1.6, false))).toEqual([
+  expect(flowSpans(e, true, budget(1.6, 'single'))).toEqual([
     { from: 0, to: 0, figuresFrom: 0, figuresTo: 1 },
     { from: 0, to: 3, figuresFrom: 1, figuresTo: 2 },
     { from: 3, to: 6, figuresFrom: 2, figuresTo: 3 },
   ])
-  expect(flowSpans(e, false, budget(1.6, false))).toEqual([
+  expect(flowSpans(e, false, budget(1.6, 'single'))).toEqual([
     { from: 0, to: 6, figuresFrom: 0, figuresTo: 3 },
   ])
 })
@@ -179,7 +186,7 @@ it('cuts a run of figures longer than the budget so that no flow passes it', () 
     [0],
     Array.from({ length: 200 }, () => figure(0, 0)),
   )
-  const limit = budget(1.6, false)
+  const limit = budget(1.6, 'single')
   const units = ({ from, to, figuresFrom, figuresTo }: FlowSpan) =>
     (figuresTo - figuresFrom) * FIGURE_UNITS +
     e.blocks
@@ -196,7 +203,7 @@ it('cuts a run of figures longer than the budget so that no flow passes it', () 
 it('an edition with no document starts is one document', () => {
   const cover = { ...figure(0), page: true }
   const e = edition(6, 'text', undefined, [cover, figure(3), figure(3)])
-  expect(flowSpans(e, true, budget(1.6, false))).toEqual([
+  expect(flowSpans(e, true, budget(1.6, 'single'))).toEqual([
     { from: 0, to: 6, figuresFrom: 0, figuresTo: 3 },
   ])
 })
@@ -204,7 +211,7 @@ it('an edition with no document starts is one document', () => {
 it('a figure sent without its document goes with the block it is set before', () => {
   const cover = { ...figure(0, 0), page: true }
   const e = edition(6, 'text', [0, 0, 3], [cover, figure(3), figure(3, 2)])
-  expect(flowSpans(e, true, budget(1.6, false))).toEqual([
+  expect(flowSpans(e, true, budget(1.6, 'single'))).toEqual([
     { from: 0, to: 0, figuresFrom: 0, figuresTo: 1 },
     { from: 0, to: 3, figuresFrom: 1, figuresTo: 1 },
     { from: 3, to: 6, figuresFrom: 1, figuresTo: 3 },
