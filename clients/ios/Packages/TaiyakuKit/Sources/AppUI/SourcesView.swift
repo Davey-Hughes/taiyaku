@@ -44,33 +44,17 @@ public struct SourcesView: View {
     @State private var fileImporterModalID: UUID?
     @State private var deleteAlertModalID: UUID?
     @State private var isImportingArchives = false
-    @State private var isImportingInProgress = false
     @State private var refreshingSourceID: String?
     @State private var connectionResultByID: [String: String] = [:]
     @State private var sourcePendingDelete: Source?
-    @State private var importFeedback: String?
 
     public init() {}
 
     public var body: some View {
         List {
-            if let importFeedback {
+            if let report = environment.localImportReport {
                 Section {
-                    HStack(spacing: 10) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text(importFeedback)
-                            .font(.subheadline)
-                        Spacer()
-                        Button {
-                            self.importFeedback = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    LocalImportReportRow(report: report, onClose: environment.dismissLocalImportReport)
                 }
             }
 
@@ -155,7 +139,7 @@ public struct SourcesView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if isImportingInProgress {
+                            if environment.isImportingLocalArchives {
                                 ProgressView()
                                     .controlSize(.small)
                             }
@@ -166,7 +150,7 @@ public struct SourcesView: View {
                     }
                 }
                 .tint(.primary)
-                .disabled(isImportingInProgress)
+                .disabled(environment.isImportingLocalArchives)
             }
         }
         .listStyle(.insetGrouped)
@@ -194,6 +178,7 @@ public struct SourcesView: View {
                     } label: {
                         Label("Import Local Books & Comics", systemImage: "doc.badge.plus")
                     }
+                    .disabled(environment.isImportingLocalArchives)
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -412,13 +397,16 @@ public struct SourcesView: View {
         switch result {
         case .success(let urls):
             guard !urls.isEmpty else { return }
-            isImportingInProgress = true
             Task {
-                defer { isImportingInProgress = false }
                 do {
-                    let count = try await environment.importLocalArchives(urls)
-                    importFeedback = "Imported \(count) \(count == 1 ? "file" : "files") into Local Imports."
+                    let report = try await environment.importLocalArchives(urls)
+                    if let announcement = report.announcement {
+                        Self.announce(announcement)
+                    } else {
+                        environment.presentRootAlert(title: report.title, message: report.summary)
+                    }
                 } catch {
+                    guard !AppEnvironment.isCancellationError(error) else { return }
                     environment.lastErrorMessage = error.localizedDescription
                 }
             }
@@ -428,6 +416,13 @@ public struct SourcesView: View {
     }
 
     // MARK: - Helpers
+
+    private static func announce(_ message: String) {
+        var announcement = AttributedString(message)
+        // VoiceOver also speaks when the file picker closes, which would cut off anything of lower priority.
+        announcement.accessibilitySpeechAnnouncementPriority = .high
+        AccessibilityNotification.Announcement(announcement).post()
+    }
 
     private static func icon(for kind: SourceKind) -> String {
         switch kind {
@@ -459,6 +454,49 @@ public struct SourcesView: View {
         case .taiyaku: return "Taiyaku"
         case .opds: return "OPDS"
         case .local: return "Local"
+        }
+    }
+}
+
+// MARK: - Import Result
+
+/// What became of the last import. It stays after the alert is dismissed, with the names to look for.
+struct LocalImportReportRow: View {
+    let report: LocalImportReport
+    let onClose: () -> Void
+
+    var body: some View {
+        // The list of files can be longer than the screen, so the close button stays at its start.
+        HStack(alignment: .top, spacing: 10) {
+            icon
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(report.title)
+                    .font(.subheadline.weight(.semibold))
+                Text(report.summary)
+                    .font(.subheadline)
+            }
+            // VoiceOver goes from top to bottom, and would reach the close button before the list of files.
+            .accessibilitySortPriority(1)
+            Spacer()
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch report.outcome {
+        case .complete:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .nothingNew:
+            Image(systemName: "info.circle.fill").foregroundStyle(.secondary)
+        case .someFailed, .nothingImported:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         }
     }
 }

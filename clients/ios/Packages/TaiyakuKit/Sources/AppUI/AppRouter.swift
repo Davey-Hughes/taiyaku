@@ -366,6 +366,7 @@ public enum AppEnvironmentError: LocalizedError, Sendable {
     case missingCredentials
     case unsupportedLocalArchive(String)
     case streamingUnavailable
+    case importInProgress
 
     public var errorDescription: String? {
         switch self {
@@ -379,6 +380,8 @@ public enum AppEnvironmentError: LocalizedError, Sendable {
             return "“\(name)” does not contain readable comic pages or EPUB chapters."
         case .streamingUnavailable:
             return "This OPDS publication does not advertise page streaming. Download it to read offline."
+        case .importInProgress:
+            return "Another import is still running. Wait for it to finish, then choose the files again."
         }
     }
 }
@@ -720,6 +723,13 @@ public final class AppEnvironment {
         )
     }
     public var lastErrorMessage: String?
+    /// The last message that came with a heading of its own.
+    private var headedMessage: (heading: String, message: String)?
+    /// What became of the last import, for Sources to show. Goes away when it is no longer true.
+    public private(set) var localImportReport: LocalImportReport?
+    /// Every control that starts an import is disabled while one runs: there is room for one result only, and it
+    /// would be taken for that of the files chosen last.
+    public private(set) var isImportingLocalArchives = false
     public var activeReaderSession: ReaderSession?
     public var progressSyncDebounceInterval: Duration
     public private(set) var sourceEditorDrafts: [SourceKind: SourceEditorDraft] = [:]
@@ -813,6 +823,23 @@ public final class AppEnvironment {
             && !isAwaitingConnectSheetDismiss
             && !isAwaitingRootAlertDismiss
             && activeChildModalIDs.isEmpty
+    }
+
+    /// The heading of the root alert. Any message set without one gets the general heading.
+    public var rootAlertTitle: String {
+        guard let headedMessage, lastErrorMessage == nil || lastErrorMessage == headedMessage.message else {
+            return "Something Went Wrong"
+        }
+        return headedMessage.heading
+    }
+
+    public func presentRootAlert(title: String, message: String) {
+        headedMessage = (title, message)
+        lastErrorMessage = message
+    }
+
+    public func dismissLocalImportReport() {
+        localImportReport = nil
     }
 
     /// Registers an active child modal sheet so root deep-link sheets and alerts wait until it dismisses.
@@ -999,6 +1026,8 @@ public final class AppEnvironment {
     @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
     @ObservationIgnored private var shouldReportActiveRefreshAllErrors: Bool = false
     @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
+    /// Makes the paths that earlier versions stored relative to the app's directories.
+    @ObservationIgnored private(set) var storedPathRewrite: Task<Void, Never>?
 
     public init(
         database: DatabaseManager,
@@ -1012,11 +1041,16 @@ public final class AppEnvironment {
         progressSyncDebounceInterval: Duration = .milliseconds(450)
     ) {
         self.database = database
-        let catStore = CatalogStore(database: database)
+        let localDirectory = localStorageDirectory ?? Self.defaultLocalStorageDirectory()
+        let files = AppFileDirectories(
+            downloads: downloadManager?.downloadsDirectory ?? DownloadManager.defaultDownloadsDirectory(),
+            localLibrary: localDirectory
+        )
+        let catStore = CatalogStore(database: database, files: files)
         self.catalogStore = catStore
         self.progressStore = ProgressStore(database: database)
         self.readerLayoutStore = ReaderLayoutStore(database: database)
-        let dlStore = DownloadStore(database: database)
+        let dlStore = DownloadStore(database: database, files: files)
         self.downloadStore = dlStore
         self.downloadManager = downloadManager ?? DownloadManager(
             downloadStore: dlStore,
@@ -1033,7 +1067,7 @@ public final class AppEnvironment {
         )
         self.credentials = credentials
         self.coverCache = coverCache
-        self.localStorageDirectory = localStorageDirectory ?? Self.defaultLocalStorageDirectory()
+        self.localStorageDirectory = localDirectory
         self.epubCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
         self.userDefaults = userDefaults
         self.customURLSession = urlSession
@@ -1044,6 +1078,11 @@ public final class AppEnvironment {
         self.coverCache.updateLimit(megabytes: loadedPreferences.imageCacheLimitMB)
 
         reloadFromStore()
+        // Reading resolves both forms, so nothing has to wait for this.
+        storedPathRewrite = Task.detached(priority: .utility) {
+            try? catStore.storeRelativePaths()
+            try? dlStore.storeRelativePaths()
+        }
     }
 
     public static func defaultLocalStorageDirectory() -> URL {
@@ -1090,6 +1129,9 @@ public final class AppEnvironment {
             libraryMembershipVersion &+= 1
         }
         dataVersion &+= 1
+        if localImportReport?.isCurrent == false {
+            localImportReport = nil
+        }
         do {
             let updatedSources = try catalogStore.fetchSources()
             if sources != updatedSources {
@@ -1539,6 +1581,7 @@ public final class AppEnvironment {
             )
         }
         if source.kind == .local {
+            localImportReport = nil
             let localDir = localStorageDirectory.appendingPathComponent(source.id, isDirectory: true)
             if FileManager.default.fileExists(atPath: localDir.path) {
                 try? FileManager.default.removeItem(at: localDir)
@@ -1850,25 +1893,93 @@ public final class AppEnvironment {
         return "\(sourceID):series:\(key)"
     }
 
-    /// Copies user-selected `.cbz`, `.zip`, or `.epub` archives into local app storage, extracts
-    /// metadata, page counts (for CBZ), and cover artwork, and indexes them under Local Imports.
+    /// Copies user-selected `.cbz`, `.zip`, or `.epub` archives into local app storage and indexes them
+    /// under Local Imports. Every file is tried; the report says which went in and which did not. Throws only
+    /// when another import is running, or when its task is cancelled, which keeps the files that already went in.
     @discardableResult
-    public func importLocalArchives(_ urls: [URL]) async throws -> Int {
-        guard !urls.isEmpty else { return 0 }
+    public func importLocalArchives(_ urls: [URL]) async throws -> LocalImportReport {
+        var report = LocalImportReport()
+        guard !urls.isEmpty else { return report }
+        guard !isImportingLocalArchives else { throw AppEnvironmentError.importInProgress }
+        isImportingLocalArchives = true
+        defer { isImportingLocalArchives = false }
+        localImportReport = nil
 
-        let localSource = try ensureLocalSource()
-        let storageRoot = localStorageDirectory
-        var importedCount = 0
+        let localSource: Source
+        do {
+            localSource = try ensureLocalSource()
+        } catch {
+            for url in urls {
+                report.addFailure(of: url.lastPathComponent, error: error)
+            }
+            localImportReport = report
+            return report
+        }
+        let importsDirectory = localImportsDirectory(for: localSource)
+        var copies = await Task.detached(priority: .userInitiated) {
+            ImportedCopyIndex(directory: importsDirectory)
+        }.value
         var batchSeriesByID = Dictionary(
             ((try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true)) ?? []).map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         defer {
-            if importedCount > 0 {
+            if report.importedCount > 0 {
                 reloadFromStore()
             }
         }
 
+        for url in urls {
+            let fileName = url.lastPathComponent
+            do {
+                try Task.checkCancellation()
+                let (archive, isNew) = try await importLocalArchive(
+                    url,
+                    into: localSource,
+                    unlessIn: copies,
+                    batchSeriesByID: &batchSeriesByID
+                )
+                report.copies.append(archive)
+                if isNew {
+                    copies.add(archive)
+                    report.importedCount += 1
+                } else {
+                    report.alreadyImported.append(fileName)
+                }
+            } catch let cancellation as CancellationError {
+                throw cancellation
+            } catch {
+                report.addFailure(of: fileName, error: error)
+            }
+        }
+
+        localImportReport = report.isCurrent ? report : nil
+        return report
+    }
+
+    private func localImportsDirectory(for source: Source) -> URL {
+        localStorageDirectory
+            .appendingPathComponent(DownloadManager.sanitizePathComponent(source.id), isDirectory: true)
+    }
+
+    private func importedCopy(of url: URL, in source: Source, copies: ImportedCopyIndex) async throws -> URL? {
+        let fileTitle = url.deletingPathExtension().lastPathComponent
+        return try await copies.copy(of: url) { [catalogStore] archive in
+            let token = archive.deletingLastPathComponent().lastPathComponent
+            guard let volume = try? catalogStore.fetchVolume(id: "\(source.id):vol:\(token)") else { return false }
+            // A comic takes its title from the file name, so the same pages under another name are another comic.
+            return volume.mediaKind == .epub || volume.title == fileTitle
+        }
+    }
+
+    /// Imports one archive: extracts metadata, page counts (for CBZ), and cover artwork, and indexes it.
+    /// Returns the library's copy, which is not new when the library already had the file.
+    private func importLocalArchive(
+        _ url: URL,
+        into localSource: Source,
+        unlessIn copies: ImportedCopyIndex,
+        batchSeriesByID: inout [String: Series]
+    ) async throws -> (archive: URL, isNew: Bool) {
         struct ImportedArchiveResult: Sendable {
             let mediaKind: MediaKind
             let archiveURL: URL
@@ -1878,166 +1989,167 @@ public final class AppEnvironment {
             let hasCover: Bool
         }
 
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer {
-                if scoped {
-                    url.stopAccessingSecurityScopedResource()
-                }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
             }
+        }
 
-            let rawFilename = url.deletingPathExtension().lastPathComponent
-            let sourceLastComponent = url.lastPathComponent
-            let pathExt = url.pathExtension.lowercased()
-            let uniqueToken = UUID().uuidString.lowercased()
-            let volumeID = "\(localSource.id):vol:\(uniqueToken)"
+        if let copy = try await importedCopy(of: url, in: localSource, copies: copies) {
+            return (copy, false)
+        }
 
-            let targetDir = storageRoot
-                .appendingPathComponent(DownloadManager.sanitizePathComponent(localSource.id), isDirectory: true)
-                .appendingPathComponent(uniqueToken, isDirectory: true)
-            let coverURL = targetDir.appendingPathComponent("cover.img", isDirectory: false)
+        let rawFilename = url.deletingPathExtension().lastPathComponent
+        let sourceLastComponent = url.lastPathComponent
+        let pathExt = url.pathExtension.lowercased()
+        let uniqueToken = UUID().uuidString.lowercased()
+        let volumeID = "\(localSource.id):vol:\(uniqueToken)"
 
-            let imported: ImportedArchiveResult = try await Task.detached(priority: .userInitiated) {
-                let fm = FileManager.default
-                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                let stagedURL = targetDir.appendingPathComponent(".\(uniqueToken).import.tmp", isDirectory: false)
-                do {
-                    if fm.fileExists(atPath: stagedURL.path) {
-                        try fm.removeItem(at: stagedURL)
-                    }
-                    try fm.copyItem(at: url, to: stagedURL)
+        let targetDir = localImportsDirectory(for: localSource).appendingPathComponent(uniqueToken, isDirectory: true)
+        let coverURL = targetDir.appendingPathComponent("cover.img", isDirectory: false)
 
-                    let mediaKind: MediaKind
-                    let archiveURL: URL
-                    let title: String
-                    let author: String?
-                    let pageCount: Int
-                    let coverData: Data?
-
-                    let isEPUB = pathExt == "epub" || EPUBArchive.isEPUBArchive(at: stagedURL)
-                    if isEPUB {
-                        // Use uniqueToken as temporary filename so we can distinguish an explicit
-                        // OPF <dc:title> from EPUBArchive's filename fallback.
-                        let probeURL = targetDir.appendingPathComponent("\(uniqueToken).epub", isDirectory: false)
-                        try fm.moveItem(at: stagedURL, to: probeURL)
-                        let epub: EPUBArchive
-                        do {
-                            epub = try EPUBArchive(fileURL: probeURL)
-                        } catch {
-                            try? fm.removeItem(at: targetDir)
-                            throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
-                        }
-
-                        archiveURL = targetDir.appendingPathComponent("default.epub", isDirectory: false)
-                        if fm.fileExists(atPath: archiveURL.path) {
-                            try fm.removeItem(at: archiveURL)
-                        }
-                        try fm.moveItem(at: probeURL, to: archiveURL)
-
-                        let opfTitle = epub.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !opfTitle.isEmpty && opfTitle != uniqueToken {
-                            title = opfTitle
-                        } else if !rawFilename.isEmpty {
-                            title = rawFilename
-                        } else {
-                            title = "Imported Book"
-                        }
-                        mediaKind = .epub
-                        author = epub.metadata.primaryAuthor
-                        pageCount = 0
-                        coverData = try? await epub.coverImageData()
-                    } else {
-                        archiveURL = targetDir.appendingPathComponent("default.cbz", isDirectory: false)
-                        if fm.fileExists(atPath: archiveURL.path) {
-                            try fm.removeItem(at: archiveURL)
-                        }
-                        try fm.moveItem(at: stagedURL, to: archiveURL)
-
-                        let reader: CBZArchiveReader
-                        do {
-                            reader = try CBZArchiveReader(fileURL: archiveURL, listing: .device)
-                        } catch {
-                            try? fm.removeItem(at: targetDir)
-                            throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
-                        }
-                        guard reader.pageCount > 0 else {
-                            try? fm.removeItem(at: targetDir)
-                            throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
-                        }
-
-                        mediaKind = .comic
-                        title = rawFilename.isEmpty ? "Imported Comic" : rawFilename
-                        author = nil
-                        pageCount = reader.pageCount
-                        coverData = try? await reader.pageData(at: 0)
-                    }
-
-                    var wroteCover = false
-                    if let coverData,
-                       !coverData.isEmpty,
-                       (try? coverData.write(to: coverURL, options: .atomic)) != nil
-                    {
-                        wroteCover = true
-                    }
-                    return ImportedArchiveResult(
-                        mediaKind: mediaKind,
-                        archiveURL: archiveURL,
-                        title: title,
-                        author: author,
-                        pageCount: pageCount,
-                        hasCover: wroteCover
-                    )
-                } catch {
-                    try? fm.removeItem(at: targetDir)
-                    throw error
+        let imported: ImportedArchiveResult = try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let stagedURL = targetDir.appendingPathComponent(".\(uniqueToken).import.tmp", isDirectory: false)
+            do {
+                if fm.fileExists(atPath: stagedURL.path) {
+                    try fm.removeItem(at: stagedURL)
                 }
-            }.value
+                try fm.copyItem(at: url, to: stagedURL)
 
-            let seriesID = Self.localSeriesID(sourceID: localSource.id, filenameStem: imported.title)
-            let resolvedCoverURL = imported.hasCover ? coverURL : nil
-            let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
-            let existingSeries = batchSeriesByID[seriesID]
-                ?? (try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
-            let existingUnreadCount = existingVolumes.filter { $0.progress?.isCompleted != true }.count
-            let newVolumeCount = existingVolumes.count + 1
-            let isStandaloneBook = newVolumeCount == 1
-            let seriesEntry = Series(
-                id: seriesID,
-                sourceID: localSource.id,
-                title: existingSeries?.title ?? imported.title,
-                coverURL: existingSeries?.coverURL ?? resolvedCoverURL,
-                volumeCount: newVolumeCount,
-                unreadCount: existingUnreadCount + 1,
-                updatedAt: Date(),
-                itemKind: isStandaloneBook ? .book : .series,
-                editionCount: 1,
-                standaloneVolumeID: isStandaloneBook ? volumeID : nil,
-                author: existingSeries?.author ?? imported.author
-            )
-            batchSeriesByID[seriesID] = seriesEntry
-            let edition = Edition(
-                id: "\(volumeID):default",
-                key: "default",
-                label: imported.mediaKind == .epub ? "EPUB" : "CBZ",
-                pageCount: imported.pageCount,
-                isDefault: true,
-                mediaKind: imported.mediaKind,
-                downloadState: .remote,
-                volumeID: volumeID,
-                remoteURL: imported.archiveURL
-            )
-            let volume = Volume(
-                id: volumeID,
-                sourceID: localSource.id,
-                seriesID: seriesID,
-                title: imported.title,
-                volumeNumber: Double(existingVolumes.count + 1),
-                coverURL: resolvedCoverURL,
-                mediaKind: imported.mediaKind,
-                editions: [edition],
-                author: imported.author
-            )
+                let mediaKind: MediaKind
+                let archiveURL: URL
+                let title: String
+                let author: String?
+                let pageCount: Int
+                let coverData: Data?
 
+                let isEPUB = pathExt == "epub" || EPUBArchive.isEPUBArchive(at: stagedURL)
+                if isEPUB {
+                    // Use uniqueToken as temporary filename so we can distinguish an explicit
+                    // OPF <dc:title> from EPUBArchive's filename fallback.
+                    let probeURL = targetDir.appendingPathComponent("\(uniqueToken).epub", isDirectory: false)
+                    try fm.moveItem(at: stagedURL, to: probeURL)
+                    let epub: EPUBArchive
+                    do {
+                        epub = try EPUBArchive(fileURL: probeURL)
+                    } catch {
+                        try? fm.removeItem(at: targetDir)
+                        throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
+                    }
+
+                    archiveURL = targetDir.appendingPathComponent("default.epub", isDirectory: false)
+                    if fm.fileExists(atPath: archiveURL.path) {
+                        try fm.removeItem(at: archiveURL)
+                    }
+                    try fm.moveItem(at: probeURL, to: archiveURL)
+
+                    let opfTitle = epub.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !opfTitle.isEmpty && opfTitle != uniqueToken {
+                        title = opfTitle
+                    } else if !rawFilename.isEmpty {
+                        title = rawFilename
+                    } else {
+                        title = "Imported Book"
+                    }
+                    mediaKind = .epub
+                    author = epub.metadata.primaryAuthor
+                    pageCount = 0
+                    coverData = try? await epub.coverImageData()
+                } else {
+                    archiveURL = targetDir.appendingPathComponent("default.cbz", isDirectory: false)
+                    if fm.fileExists(atPath: archiveURL.path) {
+                        try fm.removeItem(at: archiveURL)
+                    }
+                    try fm.moveItem(at: stagedURL, to: archiveURL)
+
+                    let reader: CBZArchiveReader
+                    do {
+                        reader = try CBZArchiveReader(fileURL: archiveURL, listing: .device)
+                    } catch {
+                        try? fm.removeItem(at: targetDir)
+                        throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
+                    }
+                    guard reader.pageCount > 0 else {
+                        try? fm.removeItem(at: targetDir)
+                        throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
+                    }
+
+                    mediaKind = .comic
+                    title = rawFilename.isEmpty ? "Imported Comic" : rawFilename
+                    author = nil
+                    pageCount = reader.pageCount
+                    coverData = try? await reader.pageData(at: 0)
+                }
+
+                var wroteCover = false
+                if let coverData,
+                   !coverData.isEmpty,
+                   (try? coverData.write(to: coverURL, options: .atomic)) != nil
+                {
+                    wroteCover = true
+                }
+                return ImportedArchiveResult(
+                    mediaKind: mediaKind,
+                    archiveURL: archiveURL,
+                    title: title,
+                    author: author,
+                    pageCount: pageCount,
+                    hasCover: wroteCover
+                )
+            } catch {
+                try? fm.removeItem(at: targetDir)
+                throw error
+            }
+        }.value
+
+        let seriesID = Self.localSeriesID(sourceID: localSource.id, filenameStem: imported.title)
+        let resolvedCoverURL = imported.hasCover ? coverURL : nil
+        let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
+        let existingSeries = batchSeriesByID[seriesID]
+            ?? (try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
+        let existingUnreadCount = existingVolumes.filter { $0.progress?.isCompleted != true }.count
+        let newVolumeCount = existingVolumes.count + 1
+        let isStandaloneBook = newVolumeCount == 1
+        let seriesEntry = Series(
+            id: seriesID,
+            sourceID: localSource.id,
+            title: existingSeries?.title ?? imported.title,
+            coverURL: existingSeries?.coverURL ?? resolvedCoverURL,
+            volumeCount: newVolumeCount,
+            unreadCount: existingUnreadCount + 1,
+            updatedAt: Date(),
+            itemKind: isStandaloneBook ? .book : .series,
+            editionCount: 1,
+            standaloneVolumeID: isStandaloneBook ? volumeID : nil,
+            author: existingSeries?.author ?? imported.author
+        )
+        let edition = Edition(
+            id: "\(volumeID):default",
+            key: "default",
+            label: imported.mediaKind == .epub ? "EPUB" : "CBZ",
+            pageCount: imported.pageCount,
+            isDefault: true,
+            mediaKind: imported.mediaKind,
+            downloadState: .remote,
+            volumeID: volumeID,
+            remoteURL: imported.archiveURL
+        )
+        let volume = Volume(
+            id: volumeID,
+            sourceID: localSource.id,
+            seriesID: seriesID,
+            title: imported.title,
+            volumeNumber: Double(existingVolumes.count + 1),
+            coverURL: resolvedCoverURL,
+            mediaKind: imported.mediaKind,
+            editions: [edition],
+            author: imported.author
+        )
+
+        do {
             try catalogStore.upsertCatalog(
                 sourceID: localSource.id,
                 series: [seriesEntry],
@@ -2045,21 +2157,24 @@ public final class AppEnvironment {
                 editions: [edition],
                 pruneMissing: false
             )
-            importedCount += 1
+        } catch {
+            // No row names this copy, so nothing in the app could ever reach or remove it.
+            try? FileManager.default.removeItem(at: targetDir)
+            throw error
         }
-
-        return importedCount
+        batchSeriesByID[seriesID] = seriesEntry
+        return (imported.archiveURL, true)
     }
 
     /// Copies user-selected `.cbz` / `.zip` archives into local app storage and indexes them under Local Imports.
     @discardableResult
-    public func importLocalCBZFiles(_ urls: [URL]) async throws -> Int {
+    public func importLocalCBZFiles(_ urls: [URL]) async throws -> LocalImportReport {
         try await importLocalArchives(urls)
     }
 
     /// Copies user-selected `.epub` archives into local app storage and indexes them under Local Imports.
     @discardableResult
-    public func importLocalEPUBFiles(_ urls: [URL]) async throws -> Int {
+    public func importLocalEPUBFiles(_ urls: [URL]) async throws -> LocalImportReport {
         try await importLocalArchives(urls)
     }
 
@@ -3907,7 +4022,7 @@ public struct RootNavigationView: View {
             }
         }
         .alert(
-            "Something Went Wrong",
+            environment.rootAlertTitle,
             isPresented: Binding(
                 get: { environment.canPresentRootAlert },
                 set: { isPresented in
