@@ -209,10 +209,13 @@ public struct EditionPickerSheet: View {
                         Text(option.label)
                             .font(.body.weight(.medium))
                             .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         if option.isDefault {
                             Text("Default")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(TaiyakuTheme.accent)
+                                .fixedSize()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(TaiyakuTheme.accent.opacity(0.14), in: Capsule())

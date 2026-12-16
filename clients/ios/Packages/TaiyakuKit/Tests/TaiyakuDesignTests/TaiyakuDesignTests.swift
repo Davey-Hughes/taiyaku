@@ -65,6 +65,42 @@ struct TaiyakuDesignTests {
         #expect(TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: false) == 20)
     }
 
+    @Test("Sidebar column widths stay narrower than iPadOS default and ordered")
+    func sidebarColumnWidthsAreBoundedAndOrdered() {
+        #expect(TaiyakuChromeMetrics.sidebarMinWidth == 200)
+        #expect(TaiyakuChromeMetrics.sidebarIdealWidth == 268)
+        #expect(TaiyakuChromeMetrics.sidebarMaxWidth == 292)
+        #expect(TaiyakuChromeMetrics.sidebarMinWidth < TaiyakuChromeMetrics.sidebarIdealWidth)
+        #expect(TaiyakuChromeMetrics.sidebarIdealWidth < TaiyakuChromeMetrics.sidebarMaxWidth)
+        #expect(TaiyakuChromeMetrics.sidebarMaxWidth < 300)
+    }
+
+    @Test("Pad layout requires both regular width and regular height so landscape large iPhones stay in phone layout")
+    func usesPadLayoutRequiresRegularInBothAxes() {
+        #expect(TaiyakuChromeMetrics.usesPadLayout(isRegularWidth: true, isRegularHeight: true) == true)
+        #expect(TaiyakuChromeMetrics.usesPadLayout(isRegularWidth: true, isRegularHeight: false) == false)
+        #expect(TaiyakuChromeMetrics.usesPadLayout(isRegularWidth: false, isRegularHeight: true) == false)
+        #expect(TaiyakuChromeMetrics.usesPadLayout(isRegularWidth: false, isRegularHeight: false) == false)
+    }
+
+    @Test("QR viewfinder side caps at 240pt on roomy screens and shrinks on compact landscape phones")
+    func qrViewfinderSideAdaptsToContainer() {
+        #expect(TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: 402, height: 750)) == 240)
+        #expect(TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: 1024, height: 1250)) == 240)
+
+        let landscapePhone = TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: 852, height: 320))
+        #expect(landscapePhone >= 120 && landscapePhone <= 160)
+
+        let narrowColumn = TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: 200, height: 600))
+        #expect(narrowColumn == 130)
+
+        let tiny = TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: 140, height: 140))
+        #expect(tiny > 0 && tiny < 140)
+        #expect(TaiyakuChromeMetrics.qrViewfinderSide(for: .zero) == 0)
+        #expect(TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: -10, height: 100)) == 0)
+        #expect(TaiyakuChromeMetrics.qrViewfinderSide(for: CGSize(width: 100, height: -10)) == 0)
+    }
+
     @Test("Glass surface roles select clear glass for media overlays and clamp tint opacity")
     func glassSurfaceRolesClampOpacity() {
         let defaultMedia = TaiyakuGlassSurfaceRole.mediaOverlay()

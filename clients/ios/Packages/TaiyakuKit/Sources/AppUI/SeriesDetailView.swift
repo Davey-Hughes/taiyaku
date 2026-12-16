@@ -24,6 +24,7 @@ public struct SeriesDetailView: View {
     }
 
     @Environment(AppEnvironment.self) private var environment
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private let series: Series
     private let taiyakuLibraryID: String?
@@ -92,17 +93,6 @@ public struct SeriesDetailView: View {
         }
         .navigationTitle(liveSeries.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    displayStyle = (displayStyle == .grid ? .list : .grid)
-                } label: {
-                    Image(systemName: displayStyle == .grid ? "list.bullet" : "square.grid.2x2")
-                }
-                .accessibilityLabel("Switch Volume Layout")
-                .accessibilityValue(displayStyle == .grid ? "Grid" : "List")
-            }
-        }
         .coordinatedChildSheet(
             item: $pickerRequest,
             activeModalID: $activeModalID,
@@ -172,7 +162,7 @@ public struct SeriesDetailView: View {
                     }
                     if unreadVolumes.count > 0 {
                         statRow(
-                            icon: "circle.badge.fill",
+                            icon: "circle.inset.filled",
                             text: "\(unreadVolumes.count) unread"
                         )
                     }
@@ -207,59 +197,119 @@ public struct SeriesDetailView: View {
     // MARK: - Batch Download Actions
 
     private var actionButtonsSection: some View {
-        TaiyakuGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                if let nextToRead = nextReadableVolume {
-                    Button {
-                        environment.openReader(volume: nextToRead)
-                    } label: {
-                        Label(nextToRead.progress != nil ? "Continue" : "Read", systemImage: "book.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+        Group {
+            if horizontalSizeClass == .regular {
+                ViewThatFits(in: .horizontal) {
+                    TaiyakuGlassGroup(spacing: 10) {
+                        HStack(spacing: 10) {
+                            if let nextToRead = nextReadableVolume {
+                                readPrimaryButton(for: nextToRead, expanded: false)
+                            }
+                            if canDownloadRemote {
+                                downloadAllButton(expanded: false)
+                                downloadUnreadButton(expanded: false)
+                            }
+                        }
                     }
-                    .taiyakuGlassButtonStyle(prominent: true)
-                    .controlSize(.regular)
-                }
 
-                if canDownloadRemote {
-                    Button {
-                        requestBatchDownload(for: volumes, label: "Download All")
-                    } label: {
-                        Label("Download All", systemImage: "arrow.down.circle")
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .taiyakuGlassButtonStyle(prominent: false)
-                    .controlSize(.regular)
-                    .disabled(!hasDownloadableEditions(in: volumes))
-
-                    Button {
-                        requestBatchDownload(for: unreadVolumes, label: "Download Unread")
-                    } label: {
-                        Label("Unread", systemImage: "arrow.down.to.line")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .taiyakuGlassButtonStyle(prominent: false)
-                    .controlSize(.regular)
-                    .disabled(!hasDownloadableEditions(in: unreadVolumes))
+                    stackedActionButtons
                 }
+            } else {
+                stackedActionButtons
             }
         }
         .padding(.horizontal, 16)
+    }
+
+    private var stackedActionButtons: some View {
+        TaiyakuGlassGroup(spacing: 10) {
+            VStack(spacing: 10) {
+                if let nextToRead = nextReadableVolume {
+                    readPrimaryButton(for: nextToRead, expanded: true)
+                }
+                if canDownloadRemote {
+                    HStack(spacing: 10) {
+                        downloadAllButton(expanded: true)
+                        downloadUnreadButton(expanded: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func readPrimaryButton(for volume: Volume, expanded: Bool) -> some View {
+        Button {
+            environment.openReader(volume: volume)
+        } label: {
+            Label(volume.progress != nil ? "Continue" : "Read", systemImage: "book.fill")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: !expanded, vertical: false)
+                .padding(.horizontal, expanded ? 0 : 12)
+                .frame(minWidth: expanded ? nil : 132, maxWidth: expanded ? .infinity : nil)
+        }
+        .taiyakuGlassButtonStyle(prominent: true)
+        .controlSize(.regular)
+    }
+
+    private func downloadAllButton(expanded: Bool) -> some View {
+        Button {
+            requestBatchDownload(for: volumes, label: "Download All")
+        } label: {
+            Label("Download All", systemImage: "arrow.down.circle")
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: !expanded, vertical: false)
+                .padding(.horizontal, expanded ? 0 : 8)
+                .frame(maxWidth: expanded ? .infinity : nil)
+        }
+        .taiyakuGlassButtonStyle(prominent: false)
+        .controlSize(.regular)
+        .disabled(!hasDownloadableEditions(in: volumes))
+    }
+
+    private func downloadUnreadButton(expanded: Bool) -> some View {
+        Button {
+            requestBatchDownload(for: unreadVolumes, label: "Download Unread")
+        } label: {
+            Label("Unread", systemImage: "arrow.down.to.line")
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: !expanded, vertical: false)
+                .padding(.horizontal, expanded ? 0 : 8)
+                .frame(maxWidth: expanded ? .infinity : nil)
+        }
+        .taiyakuGlassButtonStyle(prominent: false)
+        .controlSize(.regular)
+        .disabled(!hasDownloadableEditions(in: unreadVolumes))
     }
 
     // MARK: - Volumes Section
 
     private var volumesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(alignment: .center, spacing: 8) {
                 Text("Volumes")
                     .font(.headline)
-                Spacer()
                 if !volumes.isEmpty {
                     Text("\(volumes.count)")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !volumes.isEmpty {
+                    Picker("Switch Volume Layout", selection: $displayStyle) {
+                        Image(systemName: "square.grid.2x2")
+                            .accessibilityLabel("Grid")
+                            .tag(DisplayStyle.grid)
+                        Image(systemName: "list.bullet")
+                            .accessibilityLabel("List")
+                            .tag(DisplayStyle.list)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .controlSize(.small)
                 }
             }
             .padding(.horizontal, 16)
@@ -412,11 +462,13 @@ public struct SeriesDetailView: View {
                             Text(subtitle)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                         if isBook {
                             Text("EPUB")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                                .fixedSize()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.secondary.opacity(0.14), in: Capsule())
@@ -425,6 +477,7 @@ public struct SeriesDetailView: View {
                             Text("\(editions.count) editions")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(TaiyakuTheme.accent)
+                                .fixedSize()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())

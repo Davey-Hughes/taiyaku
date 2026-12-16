@@ -56,6 +56,7 @@ public struct DownloadsView: View {
 
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var metadataByKey: [String: VolumeMetadata] = [:]
     @State private var isSelectingDownloads = false
@@ -124,7 +125,15 @@ public struct DownloadsView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-                .padding(.bottom, TaiyakuChromeMetrics.regularBottomFloatMargin)
+                .padding(
+                    .bottom,
+                    TaiyakuChromeMetrics.bottomFloatMargin(
+                        isRegularWidth: TaiyakuChromeMetrics.usesPadLayout(
+                            isRegularWidth: horizontalSizeClass == .regular,
+                            isRegularHeight: verticalSizeClass == .regular
+                        )
+                    )
+                )
             }
         }
         .alert(
@@ -307,8 +316,12 @@ public struct DownloadsView: View {
                                 Button(role: .destructive) {
                                     pendingDeleteConfirmation = .series(group)
                                 } label: {
-                                    Label("Delete All", systemImage: "trash")
-                                        .font(.caption.weight(.medium))
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "trash")
+                                            .accessibilityHidden(true)
+                                        Text("Delete All")
+                                    }
+                                    .font(.caption.weight(.medium))
                                 }
                                 .textCase(nil)
                                 .fixedSize()
@@ -332,19 +345,17 @@ public struct DownloadsView: View {
             fallback: meta?.volume.coverURL ?? meta?.series?.coverURL
         )
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                if let coverURL {
-                    AuthenticatedCoverImage(
-                        url: coverURL,
-                        authHeader: environment.authHeader(for: record.sourceID),
-                        title: title,
-                        author: meta?.volume.author,
-                        cornerRadius: 4
-                    )
-                    .frame(width: 34)
-                }
+        return HStack(alignment: .center, spacing: 12) {
+            AuthenticatedCoverImage(
+                url: coverURL,
+                authHeader: environment.authHeader(for: record.sourceID),
+                title: title,
+                author: meta?.volume.author,
+                cornerRadius: 5
+            )
+            .frame(width: 40)
 
+            VStack(alignment: .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
@@ -356,17 +367,17 @@ public struct DownloadsView: View {
                             Text("·")
                         }
                         Text(editionLabel)
+                            .lineLimit(1)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
 
-                Spacer(minLength: 8)
-
-                activeControlButtons(for: record)
+                activeProgressView(for: record.state)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            activeProgressView(for: record.state)
+            activeControlButtons(for: record)
         }
         .padding(.vertical, 4)
     }
@@ -397,18 +408,24 @@ public struct DownloadsView: View {
                         .tint(TaiyakuTheme.accent)
                 }
 
-                HStack {
+                HStack(spacing: 4) {
                     if let totalBytes, totalBytes > 0 {
                         let ratio = min(max(Double(bytesReceived) / Double(totalBytes), 0), 1)
                         let percent = Int((ratio * 100).rounded())
                         Text("\(TaiyakuFormatters.byteCount(bytesReceived)) / \(TaiyakuFormatters.byteCount(totalBytes))")
                             .monospacedDigit()
-                        Spacer()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 4)
                         Text("\(percent)%")
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
                     } else {
                         Text("\(TaiyakuFormatters.byteCount(bytesReceived)) downloaded")
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
                 .font(.caption2)
@@ -418,15 +435,25 @@ public struct DownloadsView: View {
             .transaction { $0.animation = nil }
 
         case .paused:
-            Label("Paused", systemImage: "pause.circle")
-                .font(.caption)
-                .foregroundStyle(.orange)
+            HStack(spacing: 6) {
+                Image(systemName: "pause.circle")
+                    .accessibilityHidden(true)
+                Text("Paused")
+            }
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .accessibilityElement(children: .combine)
 
         case .failed(let reason):
-            Label(reason, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-                .lineLimit(2)
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .accessibilityHidden(true)
+                Text(reason)
+                    .lineLimit(2)
+            }
+            .font(.caption)
+            .foregroundStyle(.red)
+            .accessibilityElement(children: .combine)
 
         case .remote, .completed:
             EmptyView()
@@ -435,7 +462,7 @@ public struct DownloadsView: View {
 
     @ViewBuilder
     private func activeControlButtons(for record: DownloadRecord) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 10) {
             switch record.state {
             case .downloading, .queued:
                 Button {
@@ -447,10 +474,11 @@ public struct DownloadsView: View {
                 } label: {
                     Image(systemName: "pause.fill")
                         .font(.caption.weight(.semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.circle)
+                .controlSize(.small)
                 .accessibilityLabel("Pause Download")
 
             case .paused:
@@ -463,10 +491,11 @@ public struct DownloadsView: View {
                 } label: {
                     Image(systemName: "play.fill")
                         .font(.caption.weight(.semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.circle)
+                .controlSize(.small)
                 .accessibilityLabel("Resume Download")
 
             case .failed:
@@ -479,10 +508,11 @@ public struct DownloadsView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.circle)
+                .controlSize(.small)
                 .accessibilityLabel("Retry Download")
 
             case .remote, .completed:
@@ -498,10 +528,11 @@ public struct DownloadsView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 20, height: 20)
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.circle)
+            .controlSize(.small)
             .accessibilityLabel("Cancel Download")
         }
     }
