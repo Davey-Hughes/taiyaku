@@ -25,7 +25,7 @@ import { clearBookPreload, preloadBook } from '../src/bookPreload'
 import '../src/index.css'
 import { deferred } from './support/async'
 import { typeInto } from './support/input'
-import { mount, rerender } from './support/mount'
+import { mount, rerender, unmount } from './support/mount'
 import { mouse } from './support/mouse'
 import { speaksNothing } from './support/speech'
 import { tapAt } from './support/touch'
@@ -2469,23 +2469,33 @@ describe('the pages counted again as images after the reader’s place load, hor
   })
 
   it('counts the pages they add after the book’s last block, and leaves the last spread shown, two pages', async () => {
-    const host = await opened(
-      SET_IN,
-      'en',
-      29,
-      { paged: true, twoPages: true },
-      { textSize: 19 },
-    )
+    // Pick a text size whose layout ends on a solo page on the host's fonts,
+    // so adding images after the last block must fill the spread's second page.
+    let host: HTMLElement | undefined
+    let shown = ''
+    for (const textSize of [19, 20, 18, 21, 17, 22, 16]) {
+      if (host) unmount(host)
+      host = await opened(
+        SET_IN,
+        'en',
+        29,
+        { paged: true, twoPages: true },
+        { textSize },
+      )
+      for (let i = 0; i < 4; i++) {
+        shown = await counted(host)
+        if (lastShown(shown) === ofAll(shown)) break
+        await pressed('PageDown')
+      }
+      if (/^page \d+ of /.test(shown)) break
+    }
+    if (!host) throw new Error('expected a mounted reader')
     const text = textOf(host)
-    // The last block can start on the preceding spread; turn past its start
-    // to exercise the spread where it ends.
-    await pressed('PageDown')
     // The last spread, proved before the count it is compared with: the
     // readout shows the book's last page, alone on its spread, and a turn on
     // goes nowhere. On a spread before it, or on a last spread already of two
     // pages, the checks below would pass without the last spread's second
     // page ever being counted.
-    const shown = await counted(host)
     expect(lastShown(shown), 'the last page shown').toBe(ofAll(shown))
     expect(shown, 'the last spread’s one page').toMatch(/^page \d+ of /)
     const before = placeOf(text)
