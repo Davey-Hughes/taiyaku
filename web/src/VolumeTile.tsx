@@ -13,7 +13,7 @@ import {
   type WorkCard,
 } from './library'
 import type { PanelState } from './volumePanel'
-import { VolumePanel } from './VolumePanel'
+import { VolumePanel } from './VolumePanel.tsx'
 import { VolumeReaderLink } from './VolumeReaderLink'
 
 /**

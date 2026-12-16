@@ -7,7 +7,7 @@ import {
   DocumentPreferences,
   type DocumentPresentation,
 } from './documentPreferences'
-import { Gate } from './Gate'
+import { Gate } from './Gate.tsx'
 import type { Library } from './libraries'
 import type { Grid, HomeLists, LibraryStatus } from './library'
 import {

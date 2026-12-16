@@ -24,12 +24,12 @@
  * screen is a red test rather than a dead link.
  */
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router'
-import { Backup } from './Backup'
+import { Backup } from './Backup.tsx'
 import { TABS } from './config'
 import { RuleEditor } from './RuleEditor'
-import { Libraries } from './Libraries'
-import { SplitEditions } from './SplitEditions'
-import { Users } from './Users'
+import { Libraries } from './Libraries.tsx'
+import { SplitEditions } from './SplitEditions.tsx'
+import { Users } from './Users.tsx'
 import { useDocumentTitle } from './title'
 
 /** Which component draws each tab. Keyed by `Tab.path`. */

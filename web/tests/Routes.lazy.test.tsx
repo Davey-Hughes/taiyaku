@@ -256,7 +256,7 @@ beforeEach(() => {
       ),
     }
   })
-  vi.doMock('../src/Config', async (importOriginal) => {
+  vi.doMock('../src/Config.tsx', async (importOriginal) => {
     await chunks.config.landed
     if (chunks.configFails) throw new Error('no such chunk')
     return importOriginal()
@@ -1440,7 +1440,7 @@ describe('ebook body warming from an ordinary reader link', () => {
       { getJson, Unauthenticated },
       { subscribe },
     ] = await Promise.all([
-      import('../src/Gate'),
+      import('../src/Gate.tsx'),
       import('../src/Routes'),
       import('../src/api'),
       import('../src/reads'),

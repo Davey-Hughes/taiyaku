@@ -24,6 +24,12 @@ A file's suffix picks the vitest project that runs it (`vite.config.ts`), and
 `tests/srcHoldsNoTests.test.ts` fails if a test file is left in `src/`, where
 none of them would find it.
 
+Include `.tsx` in component imports when a `.ts` helper has the same stem
+ignoring case: use `./Viewport.tsx` for the component and `./viewport` for
+the `viewport.ts` helper. Vite tries `.ts` before `.tsx`, so an extensionless
+component import would load the helper on a case-insensitive filesystem.
+Use the same component path in lazy imports and Vitest mocks.
+
 `pnpm run dev` proxies `/api` and `/opds` to `taiyaku serve` (default
 `http://127.0.0.1:8080`, override with `TAIYAKU_SERVE`) — see `vite.config.ts`.
 

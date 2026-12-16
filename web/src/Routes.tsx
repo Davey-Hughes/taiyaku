@@ -45,7 +45,7 @@ import {
   readerAt,
   useKeptPages,
 } from './keptPage'
-import { Library } from './Library'
+import { Library } from './Library.tsx'
 import { Reveals } from './pageSlot'
 import type { WorkDetail } from './library'
 import {
@@ -64,7 +64,7 @@ import {
   InitialLibraryOrder,
   type LibraryOrder,
 } from './shell'
-import { Shell } from './Shell'
+import { Shell } from './Shell.tsx'
 import { useDocumentTitle } from './title'
 import type { PreparedReads } from './reads'
 import { DocumentScans, type ScanFeed } from './scanFeed'

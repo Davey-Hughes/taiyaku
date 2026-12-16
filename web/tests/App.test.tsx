@@ -161,7 +161,7 @@ const { default: App } = await import('../src/App')
 // Imported normally rather than through the dynamic `await import` above: the
 // gate does not touch `resolver.ts`, deliberately (see its own doc), so it has
 // no reason to wait for the two `vi.mock` calls the way `App` does.
-import { Gate } from '../src/Gate'
+import { Gate } from '../src/Gate.tsx'
 import { GateContext, type Gated } from '../src/gate'
 
 // `PageAnnotations` builds a `ResizeObserver` and `Filmstrip`/`useScrollToCurrent`

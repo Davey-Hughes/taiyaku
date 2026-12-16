@@ -27,7 +27,7 @@ import {
 } from './support/wait'
 import { usePage } from '../src/usePage'
 import * as usersApi from '../src/users'
-import { Users } from '../src/Users'
+import { Users } from '../src/Users.tsx'
 
 // Whether the table and an open page fit side by side is the width's, which
 // jsdom does not lay out. Narrow by default, as the real hook answers in

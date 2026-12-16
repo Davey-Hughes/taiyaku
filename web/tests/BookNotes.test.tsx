@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Book } from '../src/book'
-import { NoteEditor, NoteList, SelectionBar } from '../src/BookNotes'
+import { NoteEditor, NoteList, SelectionBar } from '../src/BookNotes.tsx'
 import type { Note } from '../src/notes'
 import { mount } from './support/mount'
 

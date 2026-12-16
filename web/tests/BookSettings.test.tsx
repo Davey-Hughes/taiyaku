@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import { BookSettings } from '../src/BookSettings'
+import { BookSettings } from '../src/BookSettings.tsx'
 import {
   drawnText,
   PAGE_WORDS,

@@ -250,7 +250,7 @@ import {
 } from './session'
 import { cryptoRandom, ulid } from './ulid'
 import { useDocumentTitle } from './title'
-import { Viewport } from './Viewport'
+import { Viewport } from './Viewport.tsx'
 import { WHOLE, clampRect, isWhole, mapView, type Rect } from './viewport'
 
 /**

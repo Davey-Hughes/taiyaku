@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { About } from '../src/About'
+import { About } from '../src/About.tsx'
 import { Account } from '../src/Account'
 import type { Me } from '../src/api'
 import { GateContext } from '../src/gate'
@@ -19,7 +19,7 @@ import {
   WAIT_DRAWN_AFTER_MS,
   watchDrawn,
 } from './support/wait'
-import { Users } from '../src/Users'
+import { Users } from '../src/Users.tsx'
 import { VersionLabel } from '../src/VersionLabel'
 
 const noop = () => {}

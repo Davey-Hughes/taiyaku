@@ -138,7 +138,7 @@ import { LookupPanel, type Looked } from './BookLookup'
 import { type LookupSide, seatLookup, unseatLookup } from './bookLookupSeat'
 import { saveFile } from './saveFile'
 import { SIDEBAR_LAYOUT } from './phoneLayout'
-import { NoteEditor, NoteList, SelectionBar } from './BookNotes'
+import { NoteEditor, NoteList, SelectionBar } from './BookNotes.tsx'
 import type { Note, TextRange } from './notes'
 import {
   ankiCsv,
@@ -162,7 +162,7 @@ import {
 import { BookFootnote } from './BookFootnote'
 import { BookProgress } from './BookProgress'
 import { Linked, Runs } from './BookRuns'
-import { BookSearch } from './BookSearch'
+import { BookSearch } from './BookSearch.tsx'
 import { type Here, isJapanese, type Match, stepFrom } from './bookSearch'
 import { Contents } from './Contents'
 import { debounce } from './debounce'
@@ -174,7 +174,7 @@ import { Help } from './Help'
 import { usePrefsMap } from './hooks'
 import { controlKind, inPanel, type Intent, type ReaderBinding } from './keys'
 import { buildRegistry, changeSlice, fieldChanged, sliceFor } from './module'
-import { BookSettings } from './BookSettings'
+import { BookSettings } from './BookSettings.tsx'
 import {
   bookMotion,
   drawnPageTransition,
