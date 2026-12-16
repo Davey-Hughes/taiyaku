@@ -94,6 +94,9 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     public func makeSessionConfiguration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.background(withIdentifier: sessionIdentifier)
         config.isDiscretionary = false
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
         #if os(iOS)
         config.sessionSendsLaunchEvents = true
         #endif
@@ -182,6 +185,16 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         }
     }
 
+    /// Builds a cookie-less `URLRequest` for a background archive download.
+    public static func makeURLRequest(for request: DownloadRequest) -> URLRequest {
+        var urlRequest = URLRequest(url: request.remoteURL)
+        urlRequest.httpShouldHandleCookies = false
+        if let authHeader = request.authHeader, !authHeader.isEmpty {
+            urlRequest.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        }
+        return urlRequest
+    }
+
     public func startDownload(_ request: DownloadRequest) {
         let task: URLSessionDownloadTask = lock.withLock {
             didFinishBackgroundEventsPendingHandler = false
@@ -190,10 +203,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             if let resumeData = request.resumeData {
                 downloadTask = activeSession.downloadTask(withResumeData: resumeData)
             } else {
-                var urlRequest = URLRequest(url: request.remoteURL)
-                if let authHeader = request.authHeader, !authHeader.isEmpty {
-                    urlRequest.setValue(authHeader, forHTTPHeaderField: "Authorization")
-                }
+                let urlRequest = Self.makeURLRequest(for: request)
                 downloadTask = activeSession.downloadTask(with: urlRequest)
             }
             downloadTask.taskDescription = request.id
