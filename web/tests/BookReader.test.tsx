@@ -1,4 +1,4 @@
-import { act, StrictMode } from 'react'
+import { act, type ComponentProps, Profiler, StrictMode } from 'react'
 import { Link, MemoryRouter, Route, Routes, useNavigate } from 'react-router'
 import {
   afterEach,
@@ -9,7 +9,12 @@ import {
   onTestFinished,
   vi,
 } from 'vitest'
-import { lookUpAt } from '../src/api'
+import {
+  lookUpAt,
+  progressSaved,
+  putProgress,
+  type StoredProgress,
+} from '../src/api'
 import {
   bookImageUrl,
   CARDS_WAIT_MS,
@@ -26,6 +31,8 @@ import { BookReader, Sentences } from '../src/BookReader'
 import { GateContext, type Gated } from '../src/gate'
 import { lookupModule } from '../src/modules/lookup'
 import type { Note } from '../src/notes'
+import { ReaderSessionHost } from '../src/ReaderSessionHost'
+import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
 import { deferred, flush, land } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
 import './support/dialog'
@@ -144,6 +151,941 @@ function server(
   })
   return { fetch, puts, written, pinned }
 }
+
+const handoffBook = {
+  ...book,
+  editions: {
+    en: { ...book.editions.en, progress_revision: 'the-served-revision' },
+    ja: { ...book.editions.ko, language: 'ja', label: 'Japanese' },
+  },
+  alignments: book.alignments.map((alignment) => ({ ...alignment, to: 'ja' })),
+}
+
+async function handoffReader(
+  props: Partial<ComponentProps<typeof BookReader>> = {},
+  saved?: StoredProgress,
+  sent: unknown = handoffBook,
+) {
+  const wire = server(saved, sent)
+  const series = { id: 7, title: 'The Books' }
+  const works = ['previous', 'w', 'next'].map((slug, index) => ({
+    id: index + 1,
+    slug,
+    volume: index + 1,
+    title: `Book ${index + 1}`,
+    aligned: true,
+    pages: 0,
+    opens: 'en',
+    unread: true,
+    editions: [
+      { key: 'en', label: 'English', book: true },
+      { key: 'ja', label: 'Japanese', book: true },
+    ],
+  }))
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/library/works/w') {
+      return Response.json({ ...works[1], alignments: [], series })
+    }
+    if (url === '/api/library/series/7?library=13') {
+      return Response.json({
+        series: {
+          ...series,
+          works: 3,
+          editions: 6,
+          aligned: 3,
+          added: 0,
+          unread: 3,
+          cover: null,
+          titles: [],
+        },
+        works,
+      })
+    }
+    return wire.fetch(url, init)
+  })
+  vi.stubGlobal('fetch', fetch)
+  Element.prototype.scrollIntoView = vi.fn()
+  const onLeave = vi.fn()
+  const onSeries = vi.fn()
+  const transition = vi.fn<(request: VolumeTransitionRequest) => void>()
+  const reader = (overrides: Partial<ComponentProps<typeof BookReader>>) => (
+    <MemoryRouter>
+      <BookReader
+        work="w"
+        library={13}
+        onLeave={onLeave}
+        onSeries={onSeries}
+        onVolumeTransition={transition}
+        {...props}
+        {...overrides}
+      />
+    </MemoryRouter>
+  )
+  const host = mount(reader({}))
+  await land()
+  return { ...wire, fetch, host, reader, onLeave, onSeries, transition }
+}
+
+const boundaryPill = (host: HTMLElement) =>
+  host.querySelector<HTMLButtonElement>('.volume-boundary-pill-armed')
+
+function layoutEnding(host: HTMLElement) {
+  const text = host.querySelector('.book-text')!
+  Object.defineProperty(text, 'clientHeight', { value: 800 })
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    value(this: Range) {
+      const block = this.startContainer.parentElement?.closest('[data-block]')
+      const line = block?.getClientRects()[0]
+      return line ? [new DOMRect(line.left, 40, 10, 20)] : []
+    },
+  })
+  onTestFinished(() => {
+    Reflect.deleteProperty(Range.prototype, 'getClientRects')
+  })
+}
+
+describe('book volume handoffs', () => {
+  it.each([
+    ['mouse', 'Click again'],
+    ['touch', 'Tap again'],
+  ] as const)('arms from the paged outer third with %s', async (by, label) => {
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition } = await handoffReader(
+      {},
+      { edition: 'en', slot: 5 },
+    )
+    vi.useFakeTimers({ toFake: ['Date'] })
+    touch(host, { by, x: 500, sideways: -80 })
+    expect(boundaryPill(host)).toBeNull()
+    touch(host, { by, x: 500 })
+    expect(boundaryPill(host)?.textContent).toContain(label)
+    vi.setSystemTime(Date.now() + 250)
+    touch(host, { by, x: 500 })
+    expect(transition).toHaveBeenCalledWith(
+      expect.objectContaining({
+        direction: 'next',
+        hint: expect.objectContaining({
+          slug: 'next',
+          carriedEditionKey: 'en',
+        }),
+      }),
+    )
+  })
+
+  it.each([
+    ['12px', 72],
+    ['', 84],
+  ] as const)(
+    'disarms before closing the bars and measures the HUD with padding %j',
+    async (padding, clearance) => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host, transition, onLeave } = await handoffReader(
+        {},
+        { edition: 'en', slot: 0 },
+      )
+      press('Tab')
+      const hud = host.querySelector<HTMLElement>('.reader-bottom-bar')!
+      vi.spyOn(hud, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 600, 84),
+      )
+      hud.style.paddingBottom = padding
+      press('ArrowLeft')
+      expect(boundaryPill(host)?.textContent).toContain(
+        'Start of Vol. 2 · Press again for Vol. 1',
+      )
+      press('Escape')
+      expect(boundaryPill(host)).toBeNull()
+      expect(hud.isConnected).toBe(true)
+      expect(onLeave).not.toHaveBeenCalled()
+      press('ArrowLeft')
+      act(() => boundaryPill(host)?.click())
+      expect(transition).toHaveBeenCalledWith(
+        expect.objectContaining({
+          direction: 'previous',
+          bottomClearance: clearance,
+        }),
+      )
+    },
+  )
+
+  it.each([
+    ['horizontal spread', true, 'en', 'ArrowRight', 'ArrowLeft'],
+    ['vertical page', false, 'ja', 'ArrowLeft', 'ArrowRight'],
+    ['vertical spread', true, 'ja', 'ArrowLeft', 'ArrowRight'],
+  ] as const)(
+    '%s arms only after turning to the edge',
+    async (_, twoPages, edition, forward, back) => {
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ paged: true, twoPages }),
+      )
+      if (edition === 'ja') {
+        localStorage.setItem(
+          'taiyaku.prefs.book-text',
+          JSON.stringify({ writingDirection: 'vertical' }),
+        )
+        vi.stubGlobal('CSS', { supports: () => true })
+      }
+      paging([0, 0, 0, 0, 0, 0])
+      const { host, transition } = await handoffReader({}, { edition, slot: 0 })
+      const text = host.querySelector<HTMLElement>('.book-text')!
+      expect(text.hasAttribute('data-spread')).toBe(twoPages)
+      expect(text.hasAttribute('data-vertical')).toBe(edition === 'ja')
+      const verticalPage = edition === 'ja' && !twoPages
+      if (verticalPage) {
+        Object.defineProperties(text, {
+          clientHeight: { value: 600 },
+          scrollHeight: { value: 1200 },
+        })
+      } else {
+        const tail = text.querySelector<HTMLElement>(
+          ':scope > .book-flow:last-child > :last-child',
+        )!
+        const box = () =>
+          new DOMRect(
+            (edition === 'ja' ? -280 : 620) - text.scrollLeft,
+            0,
+            50,
+            20,
+          )
+        tail.getBoundingClientRect = box
+        tail.getClientRects = () => [box()] as unknown as DOMRectList
+      }
+      // Allow this simulated scrollport to move along either axis. Spreads
+      // count the final item's box, not the scrollWidth of their trailing spacer.
+      text.scrollTo = (options?: ScrollToOptions | number) => {
+        if (!options || typeof options === 'number') return
+        if (options.top !== undefined) text.scrollTop = options.top
+        if (options.left !== undefined) {
+          Object.defineProperty(text, 'scrollLeft', {
+            value: options.left,
+            configurable: true,
+          })
+        }
+      }
+      const before = verticalPage ? text.scrollTop : text.scrollLeft
+      expect(Math.abs(before)).toBe(0)
+      vi.useFakeTimers({ toFake: ['Date'] })
+      press(forward)
+      expect(verticalPage ? text.scrollTop : Math.abs(text.scrollLeft)).toBe(
+        600,
+      )
+      expect(boundaryPill(host)).toBeNull()
+      press(forward)
+      expect(boundaryPill(host)?.textContent).toContain(
+        'Press again for Vol. 3',
+      )
+      vi.setSystemTime(Date.now() + 250)
+      press(forward, { repeat: true })
+      expect(transition).not.toHaveBeenCalled()
+      press(back)
+      expect(boundaryPill(host)).toBeNull()
+      press(back)
+      expect(boundaryPill(host)?.textContent).toContain(
+        'Press again for Vol. 1',
+      )
+    },
+  )
+
+  it('disarms after seeking away using the open progress control', async () => {
+    paged()
+    const shown = paging([0, 0, 1, 1, 2, 2])
+    const { host } = await handoffReader({}, { edition: 'en', slot: 5 })
+    press('Tab')
+    press('PageDown')
+    expect(boundaryPill(host)).not.toBeNull()
+    const slider = host.querySelector('[aria-label="Place in the book"]')!
+    act(() =>
+      slider.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Home', bubbles: true }),
+      ),
+    )
+    expect(shown()).toBe(0)
+    expect(boundaryPill(host)).toBeNull()
+  })
+
+  it.each(['h', 's', 'A', 't', '/', 'n', 'a', 'p'])(
+    'disarms while the overlay for %s is open',
+    async (key) => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host, transition } = await handoffReader(
+        {},
+        { edition: 'en', slot: 5 },
+      )
+      press('PageDown')
+      expect(boundaryPill(host)).not.toBeNull()
+      press(key)
+      expect(boundaryPill(host)).toBeNull()
+      press('PageDown')
+      press('PageDown')
+      expect(boundaryPill(host)).toBeNull()
+      expect(transition).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    ['horizontal', false, false, 'PageDown'],
+    ['vertical', true, false, 'ArrowLeft'],
+    ['compared', false, true, 'ArrowDown'],
+  ] as const)(
+    '%s scroll uses the reading axis for touch, wheel and keyboard',
+    async (_, vertical, compare, key) => {
+      if (vertical) {
+        localStorage.setItem(
+          'taiyaku.prefs.book-text',
+          JSON.stringify({ writingDirection: 'vertical' }),
+        )
+      }
+      if (compare) {
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ mode: 'compare' }),
+        )
+      }
+      const { host, transition, reader } = await handoffReader(
+        {},
+        { edition: vertical ? 'ja' : 'en', slot: 0 },
+      )
+      const text = host.querySelector<HTMLElement>('.book-text')!
+      Object.defineProperties(text, {
+        clientWidth: { value: 600 },
+        clientHeight: { value: 600 },
+        scrollWidth: { value: 1200 },
+        scrollHeight: { value: 1200 },
+      })
+      const at = (offset: number) => {
+        if (vertical) text.scrollLeft = -offset
+        else text.scrollTop = offset
+      }
+      const wheel = (target: EventTarget, amount: number) =>
+        act(() => {
+          target.dispatchEvent(
+            new WheelEvent('wheel', {
+              bubbles: true,
+              deltaX: vertical ? -amount : 0,
+              deltaY: vertical ? 0 : amount,
+            }),
+          )
+        })
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const wait = (ms: number) => vi.setSystemTime(Date.now() + ms)
+      at(400)
+      wheel(text, 100)
+      at(600)
+      wheel(text, 100)
+      expect(boundaryPill(host)).toBeNull()
+      wait(250)
+      wheel(text, 79)
+      expect(boundaryPill(host)).toBeNull()
+      wheel(text, 1)
+      expect(boundaryPill(host)?.textContent).toContain('Scroll again')
+      wait(249)
+      wheel(text, 90)
+      expect(transition).not.toHaveBeenCalled()
+      rerender(reader({ inputLocked: true }))
+      wait(250)
+      wheel(window, 100)
+      rerender(reader({ inputLocked: false }))
+      wait(249)
+      wheel(text, 100)
+      expect(boundaryPill(host)).toBeNull()
+      wait(250)
+      const pull = (distance: number) =>
+        touch(host, {
+          by: 'touch',
+          travel: vertical ? 0 : -distance,
+          sideways: vertical ? distance : 0,
+        })
+      pull(43)
+      expect(boundaryPill(host)).toBeNull()
+      pull(44)
+      expect(boundaryPill(host)?.textContent).toContain('Swipe again')
+      press('Escape')
+      press(key)
+      expect(boundaryPill(host)?.textContent).toContain('Press again')
+      wait(250)
+      press(key)
+      expect(transition).toHaveBeenCalledWith(
+        expect.objectContaining({
+          direction: 'next',
+          hint: expect.objectContaining({
+            carriedEditionKey: vertical ? 'ja' : 'en',
+          }),
+        }),
+      )
+    },
+  )
+
+  it.each([undefined, 2])(
+    'carries Japanese, mapping saved slot %s',
+    async (slot) => {
+      const { host } = await handoffReader(
+        { handoff: { carriedEdition: 'ja' } },
+        slot === undefined ? undefined : { edition: 'en', slot },
+      )
+      expect(
+        host.querySelector('.book-text')?.getAttribute('data-edition'),
+      ).toBe('ja')
+      expect(scrolledTo().at(-1)).toBe(slot === undefined ? '0' : '3')
+    },
+  )
+
+  it('uses the native touch lift after panning and cancels interrupted pulls', async () => {
+    const { host, transition } = await handoffReader(
+      {},
+      { edition: 'en', slot: 5 },
+    )
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    Object.defineProperties(text, {
+      clientHeight: { value: 600 },
+      scrollHeight: { value: 1200 },
+      scrollTop: { value: 600 },
+    })
+    const contact = (identifier: number, clientY: number) =>
+      ({ identifier, clientX: 160, clientY }) as Touch
+    function dispatch(
+      type: string,
+      touches: Touch[] = [],
+      changedTouches: Touch[] = [],
+    ) {
+      act(() =>
+        text.dispatchEvent(
+          new TouchEvent(type, { bubbles: true, touches, changedTouches }),
+        ),
+      )
+    }
+    const start = contact(1, 200)
+    const lift = contact(1, 156)
+    const other = contact(2, 156)
+    dispatch('touchstart', [start])
+    dispatch('touchstart', [start, other])
+    dispatch('touchend', [], [lift])
+    dispatch('touchstart', [start])
+    dispatch('touchcancel', [], [lift])
+    dispatch('touchend', [], [lift])
+    expect(boundaryPill(host)).toBeNull()
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const pointer = (type: string) =>
+      act(() =>
+        text.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            pointerType: 'touch',
+            pointerId: 1,
+            clientX: start.clientX,
+            clientY: start.clientY,
+          }),
+        ),
+      )
+    pointer('pointerdown')
+    dispatch('touchstart', [start])
+    pointer('pointercancel')
+    dispatch('touchend', [start], [other])
+    expect(boundaryPill(host)).toBeNull()
+    dispatch('touchend', [], [lift])
+    expect(boundaryPill(host)?.textContent).toContain('Swipe again')
+    vi.setSystemTime(Date.now() + 250)
+    dispatch('touchstart', [start])
+    dispatch('touchend', [], [lift])
+    expect(transition).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ direction: 'next' }),
+    )
+  })
+
+  it.each([
+    ['opens the next volume', 1200, 1],
+    ['refuses once reflow carries the end past the pull tolerance', 1216, 0],
+  ])(
+    'a pill armed by a pull short of the end %s',
+    async (_outcome, grownHeight, opened) => {
+      const { host, transition } = await handoffReader(
+        {},
+        { edition: 'en', slot: 5 },
+      )
+      const text = host.querySelector<HTMLElement>('.book-text')!
+      let scrollHeight = 1200
+      Object.defineProperties(text, {
+        clientHeight: { value: 600 },
+        scrollHeight: { get: () => scrollHeight },
+        scrollTop: { value: 590 },
+      })
+      const contact = { identifier: 1, clientX: 160, clientY: 200 } as Touch
+      const lift = { ...contact, clientY: 156 } as Touch
+      const dispatch = (type: string, touches: Touch[], changed: Touch[]) =>
+        act(() =>
+          text.dispatchEvent(
+            new TouchEvent(type, {
+              bubbles: true,
+              touches,
+              changedTouches: changed,
+            }),
+          ),
+        )
+      dispatch('touchstart', [contact], [contact])
+      dispatch('touchend', [], [lift])
+      expect(boundaryPill(host)?.textContent).toContain('Swipe again')
+      scrollHeight = grownHeight
+      act(() => boundaryPill(host)?.click())
+      expect(transition).toHaveBeenCalledTimes(opened)
+      expect(boundaryPill(host)).toBeNull()
+    },
+  )
+
+  it('keeps paged compare zoom separate from sideways boundary gestures', async () => {
+    paged('compare')
+    localStorage.setItem(
+      'taiyaku.prefs.book-text',
+      JSON.stringify({ textSize: 12 }),
+    )
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition } = await handoffReader(
+      {},
+      { edition: 'en', slot: 5 },
+    )
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    expect(text.hasAttribute('data-compared')).toBe(true)
+    Object.defineProperty(text, 'scrollLeft', { value: 1200 })
+    function wheel(deltaX: number, deltaY: number) {
+      const event = new WheelEvent('wheel', {
+        deltaX,
+        deltaY,
+        cancelable: true,
+      })
+      act(() => text.dispatchEvent(event))
+      return event
+    }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    expect(wheel(80, 100).defaultPrevented).toBe(true)
+    expect(boundaryPill(host)).toBeNull()
+    vi.setSystemTime(Date.now() + 250)
+    expect(wheel(80, 0).defaultPrevented).toBe(false)
+    expect(boundaryPill(host)?.textContent).toContain('Scroll again')
+    vi.setSystemTime(Date.now() + 240)
+    wheel(80, 100)
+    vi.setSystemTime(Date.now() + 10)
+    wheel(80, 0)
+    expect(transition).not.toHaveBeenCalled()
+    vi.setSystemTime(Date.now() + 250)
+    wheel(80, 0)
+    expect(transition).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ direction: 'next' }),
+    )
+  })
+
+  it('uses horizontal arrows and outer-third clicks, not vertical arrows, at paged compare boundaries', async () => {
+    paged('compare')
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition } = await handoffReader(
+      {},
+      { edition: 'en', slot: 5 },
+    )
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    expect(text.hasAttribute('data-compared')).toBe(true)
+    expect(text.hasAttribute('data-paged')).toBe(true)
+    Object.defineProperty(text, 'scrollLeft', {
+      value: 1200,
+      writable: true,
+    })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(1000)
+
+    // Vertical arrows do not arm horizontal paged compare boundaries.
+    const down = new KeyboardEvent('keydown', {
+      key: 'ArrowDown',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => window.dispatchEvent(down))
+    expect(down.defaultPrevented).toBe(false)
+    expect(boundaryPill(host)).toBeNull()
+
+    // Horizontal arrows arm and confirm along the paged compare rail.
+    press('ArrowRight')
+    expect(boundaryPill(host)?.textContent).toContain('Press again')
+    vi.setSystemTime(1250)
+    press('ArrowRight')
+    expect(transition).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ direction: 'next' }),
+    )
+
+    // At the start, ArrowUp does not arm while ArrowLeft does.
+    text.scrollLeft = 0
+    const up = new KeyboardEvent('keydown', {
+      key: 'ArrowUp',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => window.dispatchEvent(up))
+    expect(up.defaultPrevented).toBe(false)
+    expect(boundaryPill(host)).toBeNull()
+
+    press('ArrowLeft')
+    expect(boundaryPill(host)?.textContent).toContain('Start of Vol. 2')
+    press('Escape')
+    expect(boundaryPill(host)).toBeNull()
+
+    // Clicking the outer-left margin also arms the previous-volume offer.
+    vi.spyOn(text, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 800,
+      width: 600,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    vi.spyOn(text.parentElement!, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 800,
+      width: 600,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    act(() => {
+      text.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX: 40,
+          clientY: 200,
+        }),
+      )
+      text.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX: 40,
+          clientY: 200,
+        }),
+      )
+    })
+    expect(boundaryPill(host)?.textContent).toContain('Click again')
+  })
+
+  it('revokes an offer when enlarging text puts another page after it', async () => {
+    paged()
+    const pages = [0, 0, 1, 1, 2, 2]
+    paging(pages)
+    const { host, transition } = await handoffReader(
+      {},
+      { edition: 'en', slot: 4 },
+    )
+    press('PageDown')
+    const offer = boundaryPill(host)
+    expect(offer).not.toBeNull()
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    press('+')
+    expect(boundaryPill(host)).toBe(offer)
+    const size = text.style.getPropertyValue('--book-text-size')
+    pages[5] = 3
+    press('+')
+    expect(text.style.getPropertyValue('--book-text-size')).not.toBe(size)
+    expect(boundaryPill(host)).toBeNull()
+    act(() => offer?.click())
+    expect(transition).not.toHaveBeenCalled()
+    press('PageDown')
+    expect(boundaryPill(host)).toBeNull()
+    press('PageDown')
+    expect(boundaryPill(host)).not.toBeNull()
+  })
+
+  it.each(['load', 'error'])(
+    'waits for a second figure revealed by staging reflow after image %s',
+    async (result) => {
+      paged()
+      const figures = [1, 2]
+      const shown = paging([0, 0, 1, 1, 1, 1], 0, figures)
+      vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(800)
+      const onReady = vi.fn()
+      const { host } = await handoffReader(
+        { staged: true, handoff: { landAtEnd: true }, onReady },
+        undefined,
+        {
+          ...handoffBook,
+          editions: {
+            ...handoffBook.editions,
+            en: {
+              ...handoffBook.editions.en,
+              figures: [
+                {
+                  before: 4,
+                  image: 4,
+                  alt: 'Revealed illustration',
+                  width: 600,
+                  height: 300,
+                },
+                { before: 6, image: 5, alt: 'Trailing illustration' },
+              ],
+            },
+          },
+        },
+      )
+      const [revealed, trailing] = host.querySelectorAll('[data-figure] img')
+      expect(shown()).toBe(2)
+      expect(revealed.getAttribute('loading')).toBe('lazy')
+      expect(onReady).not.toHaveBeenCalled()
+      figures[1] = 1
+      act(() => trailing.dispatchEvent(new Event(result)))
+      expect(shown()).toBe(1)
+      expect(onReady).not.toHaveBeenCalled()
+      expect(revealed.getAttribute('loading')).toBe('eager')
+      act(() => revealed.dispatchEvent(new Event('load')))
+      expect(onReady).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('attaches window key listeners only while the book is interactive', async () => {
+    const add = vi.spyOn(window, 'addEventListener')
+    const remove = vi.spyOn(window, 'removeEventListener')
+    const { reader } = await handoffReader({ staged: true })
+    const captureKeys = (calls: typeof add.mock.calls) =>
+      calls.filter(
+        ([type, , capture]) => type === 'keydown' && capture === true,
+      )
+    expect(add.mock.calls.filter(([type]) => type === 'keydown')).toEqual([])
+    rerender(reader({ staged: false, inputLocked: true }))
+    expect(add.mock.calls.filter(([type]) => type === 'keydown')).toEqual([])
+    rerender(reader({ staged: false, inputLocked: false }))
+    const [capture] = captureKeys(add.mock.calls)
+    expect(capture).toBeDefined()
+    rerender(reader({ staged: false, inputLocked: true }))
+    expect(captureKeys(remove.mock.calls)).toContainEqual(capture)
+  })
+
+  it('lands a staged backward handoff on the carried edition’s trailing figure and accepts its error', async () => {
+    paged()
+    const shown = paging([0, 0, 1, 1], 0, [2])
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(800)
+    const onReady = vi.fn()
+    const onStageError = vi.fn()
+    const { host, reader, puts } = await handoffReader(
+      {
+        staged: true,
+        handoff: { carriedEdition: 'ja', landAtEnd: true },
+        onReady,
+        onStageError,
+      },
+      undefined,
+      {
+        ...handoffBook,
+        editions: {
+          ...handoffBook.editions,
+          ja: {
+            ...handoffBook.editions.ja,
+            figures: [{ before: 4, image: 4, alt: 'Trailing illustration' }],
+          },
+        },
+      },
+    )
+    expect(host.querySelector('.book-text')?.getAttribute('data-edition')).toBe(
+      'ja',
+    )
+    expect(shown()).toBe(2)
+    expect(onReady).not.toHaveBeenCalled()
+    act(() =>
+      host
+        .querySelector('[data-figure] img')
+        ?.dispatchEvent(new Event('error')),
+    )
+    expect(onStageError).not.toHaveBeenCalled()
+    expect(onReady).toHaveBeenCalledTimes(1)
+    rerender(reader({ staged: false }))
+    expect(shown()).toBe(2)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    await progressSaved()
+    expect(puts).toEqual([])
+  })
+
+  it('keeps staged text silent until promoted and does not save merely on promotion', async () => {
+    paged()
+    paging([0, 0, 0, 0, 0, 0])
+    const title = document.title
+    document.title = 'Outgoing volume'
+    onTestFinished(() => {
+      document.title = title
+    })
+    const onReady = vi.fn()
+    const onDrawn = vi.fn()
+    const { host, reader, onSeries, onLeave, puts, fetch } =
+      await handoffReader({
+        staged: true,
+        onReady,
+        onDrawn,
+      })
+    expect(onReady).toHaveBeenCalledTimes(1)
+    expect(onDrawn).not.toHaveBeenCalled()
+    expect(document.title).toBe('Outgoing volume')
+    expect(onSeries).not.toHaveBeenCalled()
+    press('Tab')
+    press('Escape')
+    expect(host.querySelector('.reader-top-bar')).toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+    rerender(reader({ staged: false, inputLocked: true }))
+    press('Escape')
+    expect(onLeave).not.toHaveBeenCalled()
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    await progressSaved()
+    expect(puts).toEqual([])
+    expect(onSeries).toHaveBeenCalledExactlyOnceWith({
+      id: 7,
+      title: 'The Books',
+    })
+    expect(onDrawn).toHaveBeenCalledTimes(1)
+    expect(document.title).toContain('The Book')
+    expect(
+      fetch.mock.calls.filter(([url]) => url === '/api/works/w/book'),
+    ).toHaveLength(1)
+  })
+
+  it.each([
+    ['paged', 'load'],
+    ['scroll', 'error'],
+  ] as const)(
+    'waits for staged %s figures and accepts an image %s',
+    async (mode, result) => {
+      if (mode === 'paged') paged()
+      paging([0, 0, 1, 1, 2, 2], 0, [0, 0])
+      const onReady = vi.fn()
+      const onStageError = vi.fn()
+      const { host } = await handoffReader(
+        { staged: true, onReady, onStageError },
+        undefined,
+        {
+          ...handoffBook,
+          editions: {
+            ...handoffBook.editions,
+            en: {
+              ...handoffBook.editions.en,
+              figures: [
+                { before: 0, image: 4, alt: 'Frontispiece' },
+                { before: 0, image: 5, alt: 'Illustration' },
+              ],
+            },
+          },
+        },
+      )
+      const [first, second] = host.querySelectorAll('[data-figure] img')
+      expect(onReady).not.toHaveBeenCalled()
+      act(() => first.dispatchEvent(new Event('load')))
+      expect(onReady).not.toHaveBeenCalled()
+      act(() => second.dispatchEvent(new Event(result)))
+      expect(onReady).toHaveBeenCalledTimes(1)
+      expect(onStageError).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    ['a failed request', null],
+    ['a missing edition', { ...handoffBook, editions: {} }],
+  ])('reports %s through the staging host', async (_, sent) => {
+    const onStageError = vi.fn()
+    const { host } = await handoffReader(
+      { staged: true, onStageError },
+      undefined,
+      sent,
+    )
+    expect(onStageError).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('writes the outgoing edition’s resume block and revision only on promotion', async () => {
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition, puts, reader } = await handoffReader(
+      {},
+      { edition: 'en', slot: 5 },
+    )
+    layoutEnding(host)
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    expect(transition).toHaveBeenCalledTimes(1)
+    rerender(reader({ inputLocked: true }))
+    rerender(reader({ inputLocked: false }))
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    await progressSaved()
+    expect(puts).toEqual([])
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    const commit = transition.mock.calls[1][0].commitOutgoing
+    commit()
+    commit()
+    await progressSaved()
+    expect(puts).toEqual([
+      {
+        edition: 'en',
+        slot: 4,
+        end: { kind: 'epub', revision: 'the-served-revision' },
+      },
+    ])
+  })
+
+  it('orders the outgoing finish after an earlier save for the same volume', async () => {
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, fetch, transition, puts } = await handoffReader(
+      {},
+      { edition: 'en', slot: 5 },
+    )
+    layoutEnding(host)
+    const writing = deferred<Response>()
+    onTestFinished(() => writing.resolve(new Response(null, { status: 204 })))
+    fetch.mockImplementationOnce(() => writing.promise)
+    const pending = putProgress('w', { edition: 'en', slot: 4 })
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    transition.mock.calls[0][0].commitOutgoing()
+    await flush()
+    expect(puts).toEqual([])
+    writing.resolve(new Response(null, { status: 204 }))
+    await pending
+    await progressSaved()
+    expect(puts).toEqual([
+      {
+        edition: 'en',
+        slot: 4,
+        end: { kind: 'epub', revision: 'the-served-revision' },
+      },
+    ])
+  })
+
+  it('flushes pending notes when a previous volume promotes', async () => {
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition, written, puts } = await handoffReader(
+      {},
+      { edition: 'en', slot: 0 },
+    )
+    press('n')
+    press('Escape')
+    press('ArrowLeft')
+    act(() => boundaryPill(host)?.click())
+    expect(written).toEqual([])
+    transition.mock.calls[0][0].commitOutgoing()
+    await land()
+    expect(written).toEqual([
+      {
+        work: 'w',
+        notes: [expect.objectContaining({ edition: 'en', slot: 0 })],
+      },
+    ])
+    expect(puts).toEqual([])
+  })
+})
 
 /** `scrollIntoView`'s targets, by `data-block`. */
 function scrolledTo(): string[] {
@@ -2333,7 +3275,7 @@ describe('BookReader', () => {
       'taiyaku.prefs.book-layout',
       JSON.stringify({ mode: 'compare', paged: true }),
     )
-    const page = paging([0, 0, 0])
+    const page = paging([0, 0, 1])
     const { host } = await opened(undefined, sentenced)
     const lit = () =>
       [...host.querySelectorAll('[data-sentence][data-lit]')].map(
@@ -3050,6 +3992,8 @@ describe('BookReader', () => {
     const { host } = await opened()
     const text = host.querySelector('.book-text') as HTMLElement
     vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(500)
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1500)
+    text.scrollTop = 500
     text.scrollBy = vi.fn()
     press('ArrowRight')
     press('PageUp')
@@ -3927,7 +4871,7 @@ describe('BookReader', () => {
         'taiyaku.prefs.book-layout',
         JSON.stringify({ mode: 'compare', paged: true }),
       )
-      const page = paging([0, 0, 0])
+      const page = paging([0, 0, 1])
       const { host, asked } = await reader(sentenced)
       const second = host.querySelector(
         '[data-pick="left:1"] [data-sentence="2"]',
@@ -7444,6 +8388,8 @@ describe('vertical Japanese', () => {
     await verticalOn('ja', 'vertical', layout)
     const text = document.querySelector('.book-text') as HTMLElement
     vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(500)
+    vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(1500)
+    text.scrollLeft = -500
     text.scrollBy = vi.fn()
     return text
   }
@@ -9489,6 +10435,156 @@ describe('fullscreen', () => {
 
     return { requestFullscreen, exitFullscreen }
   }
+
+  async function hostedBook(onStagingLayout?: () => void) {
+    const { exitFullscreen } = stubFullscreen()
+    const next = deferred<Response>()
+    const { fetch } = server()
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/works/next/book') return next.promise
+      if (url === '/api/works/next/notes') {
+        return Response.json(
+          { work: 'next', notes: [] },
+          { headers: { etag: '"n0"' } },
+        )
+      }
+      if (url === '/api/library/works/next')
+        return Response.json({ series: null })
+      return fetch(url, init)
+    })
+    Element.prototype.scrollIntoView = vi.fn()
+    const router = (
+      <MemoryRouter initialEntries={['/', '/book/w']}>
+        <Routes>
+          <Route path="/" element={<p>Library</p>} />
+          <Route
+            path="/book/:work"
+            element={
+              <ReaderSessionHost
+                kind="book"
+                draw={(props) => (
+                  <div data-work={props.work}>
+                    <BookReader {...props} />
+                    {props.onVolumeTransition && (
+                      <button
+                        type="button"
+                        data-start-handoff
+                        onClick={() =>
+                          props.onVolumeTransition?.({
+                            direction: 'next',
+                            hint: {
+                              slug: 'next',
+                              currentShortLabel: 'Vol. 1',
+                              targetShortLabel: 'Vol. 2',
+                              targetTitle: 'Next Book',
+                            },
+                            commitOutgoing: () => {},
+                            bottomClearance: 0,
+                          })
+                        }
+                      >
+                        Start handoff
+                      </button>
+                    )}
+                  </div>
+                )}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    )
+    let onCommit: (() => void) | undefined
+    const host = mount(
+      <Profiler id="hosted book" onRender={() => onCommit?.()}>
+        {router}
+      </Profiler>,
+    )
+    await land()
+    press('f')
+    expect(document.fullscreenElement).toBe(document.documentElement)
+    // The enclosing Profiler runs after the host's layout effects, before
+    // passive cleanup. A key sent after act() would miss that interval.
+    onCommit = () => {
+      if (!host.querySelector('.reader-stage-hidden [data-work="next"]')) return
+      onCommit = undefined
+      onStagingLayout?.()
+    }
+    act(() =>
+      host.querySelector<HTMLButtonElement>('[data-start-handoff]')!.click(),
+    )
+    expect(onCommit).toBeUndefined()
+    return { host, next, exitFullscreen }
+  }
+
+  it('routes Escape to the handoff during the staging layout commit', async () => {
+    const event = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      cancelable: true,
+    })
+    const { host, exitFullscreen } = await hostedBook(() => {
+      window.dispatchEvent(event)
+    })
+    await land()
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(exitFullscreen).not.toHaveBeenCalled()
+    expect(host.querySelector('[data-work="next"]')).toBeNull()
+  })
+
+  it('cancels a fullscreen handoff on Escape without exiting fullscreen', async () => {
+    const { host, next, exitFullscreen } = await hostedBook()
+
+    expect(press('Escape').defaultPrevented).toBe(true)
+    expect(host.querySelector('[data-work="next"]')).toBeNull()
+    expect(exitFullscreen).not.toHaveBeenCalled()
+    next.resolve(Response.json({ ...book, title: 'Next Book' }))
+    await land()
+    expect(host.querySelector('[data-work="next"]')).toBeNull()
+    expect(
+      host.querySelector('[data-work="w"] [data-fullscreen]'),
+    ).not.toBeNull()
+  })
+
+  it('keeps fullscreen after a staging failure and dismisses its dialog on Escape', async () => {
+    const { host, next, exitFullscreen } = await hostedBook()
+    next.resolve(new Response('missing', { status: 404 }))
+    await land()
+
+    const dialog = host.querySelector('[role="dialog"]')
+    expect(dialog?.querySelector('h2')?.textContent).toBe(
+      'Could not open Vol. 2',
+    )
+    expect(exitFullscreen).not.toHaveBeenCalled()
+    expect(press('Escape').defaultPrevented).toBe(true)
+    expect(host.querySelector('[role="dialog"]')).toBeNull()
+    expect(exitFullscreen).not.toHaveBeenCalled()
+    expect(
+      host.querySelector('[data-work="w"] [data-fullscreen]'),
+    ).not.toBeNull()
+  })
+
+  it('keeps fullscreen through promotion and exits it on leaving the reader', async () => {
+    const { host, next, exitFullscreen } = await hostedBook()
+    const incoming = host.querySelector('[data-work="next"]')
+    next.resolve(Response.json({ ...book, title: 'Next Book' }))
+    await land()
+
+    expect(host.querySelector('[data-work="next"]')).toBe(incoming)
+    expect(host.querySelector('[data-work="w"]')).toBeNull()
+    expect(incoming?.querySelector('[data-fullscreen]')).not.toBeNull()
+    expect(exitFullscreen).not.toHaveBeenCalled()
+
+    press('Escape')
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+    expect(incoming?.isConnected).toBe(true)
+    press('f')
+    expect(document.fullscreenElement).toBe(document.documentElement)
+    press('L')
+    expect(host.textContent).toBe('Library')
+    expect(exitFullscreen).toHaveBeenCalledTimes(2)
+    expect(document.fullscreenElement).toBeNull()
+  })
 
   const topBarButton = (host: HTMLElement, name: string) =>
     [...host.querySelectorAll<HTMLElement>('.reader-top-bar button')].find(

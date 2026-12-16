@@ -34,3 +34,74 @@ export function whenViewSettled(
   check()
   return stop
 }
+
+/** Wait for the actual opening artwork, even if the browser loaded it from cache. */
+export function whenOpeningImagesReady(
+  area: HTMLElement,
+  images: () => HTMLImageElement[],
+  ready: () => void,
+  failed: () => void,
+): () => void {
+  let stopped = false
+  const decoding = new WeakMap<HTMLImageElement, string>()
+  const decoded = new WeakMap<HTMLImageElement, string>()
+  function stop() {
+    stopped = true
+    area.removeEventListener('load', hear, true)
+    area.removeEventListener('error', hear, true)
+  }
+  function finish(callback: () => void) {
+    if (stopped || !area.isConnected) return
+    stop()
+    callback()
+  }
+  function check(event?: Event) {
+    const opening = images()
+    if (!opening.length) {
+      finish(failed)
+      return
+    }
+    for (const image of opening) {
+      const src = image.src
+      if (
+        (event?.target === image && event.type === 'error') ||
+        (image.complete && !image.naturalWidth)
+      ) {
+        finish(failed)
+        return
+      }
+      if (
+        (!image.complete &&
+          !(event?.target === image && event.type === 'load')) ||
+        decoding.get(image) === src
+      )
+        continue
+      decoding.set(image, src)
+      if (!image.decode) {
+        decoded.set(image, src)
+        continue
+      }
+      void image.decode().then(
+        () => {
+          if (stopped || image.src !== src) return
+          decoded.set(image, src)
+          check()
+        },
+        () => {
+          if (!stopped && image.src === src && images().includes(image))
+            finish(failed)
+        },
+      )
+    }
+    if (opening.every((image) => decoded.get(image) === image.src)) {
+      finish(ready)
+    }
+  }
+  function hear(event: Event) {
+    check(event)
+  }
+  area.addEventListener('load', hear, true)
+  area.addEventListener('error', hear, true)
+  check()
+  return stop
+}

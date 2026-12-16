@@ -4,6 +4,13 @@
  */
 import type { CSSProperties } from 'react'
 
+export function bottomChromeClearance(reader: Element | null | undefined) {
+  const hud = reader?.querySelector('.reader-bottom-bar')
+  if (!hud) return undefined
+  const safeArea = Number.parseFloat(getComputedStyle(hud).paddingBottom) || 0
+  return Math.max(0, hud.getBoundingClientRect().height - safeArea)
+}
+
 // The bottom bar (spec 2026-09-17 §8.4): one full-width band docked to the
 // reader's bottom edge — the strip, the progress line and the readout row,
 // padded by the safe areas.

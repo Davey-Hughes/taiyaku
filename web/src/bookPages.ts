@@ -553,11 +553,14 @@ function bookEnd(root: HTMLElement, active: string): BookEnd | undefined {
 }
 
 /** The actual art, excluding the empty room around a page image set to contain. */
-function endArtwork(image: HTMLImageElement | null): DOMRect | undefined {
+function endArtwork(
+  image: HTMLImageElement | null,
+  allowHidden = false,
+): DOMRect | undefined {
   if (!image?.complete || !image.naturalWidth || !image.naturalHeight)
     return undefined
   const style = getComputedStyle(image)
-  if (style.visibility !== 'visible') return undefined
+  if (!allowHidden && style.visibility !== 'visible') return undefined
   const box = image.getBoundingClientRect()
   if (style.objectFit !== 'contain') return box
   const art = paintedBox(
@@ -567,10 +570,13 @@ function endArtwork(image: HTMLImageElement | null): DOMRect | undefined {
   return new DOMRect(box.left + art.x, box.top + art.y, art.w, art.h)
 }
 
-function endBox(end: BookEnd): DOMRect | undefined {
-  if (end.kind === 'image') return endArtwork(end.image)
+function endBox(end: BookEnd, allowHidden = false): DOMRect | undefined {
+  if (end.kind === 'image') return endArtwork(end.image, allowHidden)
   const parent = end.node.parentElement
-  if (!parent || getComputedStyle(parent).visibility !== 'visible')
+  if (
+    !parent ||
+    (!allowHidden && getComputedStyle(parent).visibility !== 'visible')
+  )
     return undefined
   return glyphRect(end.node, end.at)
 }
@@ -654,13 +660,18 @@ export function bookEndView(
 /**
  * Place the screen holding the endpoint, using a figure's reserved box while
  * it loads. True means a placement was possible; the settled view must still
- * be measured to tell whether it shows the end.
+ * be measured to tell whether it shows the end. A staged scrollport is hidden
+ * but still laid out: it can be placed without counting as a visible ending.
  */
-export function placeBookEnd(root: HTMLElement, active: string): boolean {
+export function placeBookEnd(
+  root: HTMLElement,
+  active: string,
+  { allowHidden = false }: { allowHidden?: boolean } = {},
+): boolean {
   const screen = bookViewport(root)
   const end = screen && bookEnd(root, active)
   if (!screen || !end) return false
-  const drawn = endBox(end)
+  const drawn = endBox(end, allowHidden)
   // A lazy figure can have no height yet, but its laid-out wrapper still
   // gives us a position to scroll to so the browser can start the request.
   const rect =
@@ -1549,14 +1560,58 @@ export function turn(
   by: number,
   transition: PageTransition = 'instant',
 ) {
-  if (!text) return
+  turnWithResult(text, by, transition)
+}
+
+export type TurnOutcome = 'moved' | 'boundary' | 'in-flight'
+
+function lastTurn(text: HTMLElement, flow: Flow): number {
+  if (flow.spread) {
+    // Past the last spread holding a page is only the room ::after leaves.
+    return Math.floor((blankBefore(text) + pageCount(text, flow) - 1) / 2)
+  }
+  return extent(text, flow) > 0
+    ? pageCount(text, flow) - 1
+    : Number.POSITIVE_INFINITY
+}
+
+function turnTarget(base: number, size: number, by: number, last: number) {
+  return Math.max(0, Math.min(Math.round(base / size) + by, last)) * size
+}
+
+/** Whether a turn in either direction would still be at the same page or spread. */
+export function pagedTurnEdges(text: HTMLElement) {
   const flow = flowOf(text)
   const size = pageSize(text, flow)
-  if (!flow.paged) {
-    addProgress(text, by * size * 0.9, flow)
-    return
-  }
+  if (!flow.paged || size <= 0) return { atStart: false, atEnd: false }
   const current = progress(text, flow)
+  const last = lastTurn(text, flow)
+  return {
+    atStart: Math.abs(turnTarget(current, size, -1, last) - current) < 1,
+    atEnd: Math.abs(turnTarget(current, size, 1, last) - current) < 1,
+  }
+}
+
+export function turnWithResult(
+  text: HTMLElement | null,
+  by: number,
+  transition: PageTransition = 'instant',
+): TurnOutcome {
+  if (!text || by === 0) return 'in-flight'
+  const flow = flowOf(text)
+  const size = pageSize(text, flow)
+  const current = progress(text, flow)
+  if (!flow.paged) {
+    if (
+      size > 0 &&
+      (by < 0 ? current <= 2 : current >= extent(text, flow) - size - 2)
+    ) {
+      return 'boundary'
+    }
+    addProgress(text, by * size * 0.9, flow)
+    return 'moved'
+  }
+  if (size <= 0) return 'in-flight'
   const pending =
     transition === 'slide' ? pendingSlideTarget(text, current) : undefined
   const destination =
@@ -1567,36 +1622,29 @@ export function turn(
       : destination
         ? slidePage(text, flow, pending, destination)
         : pending
-  let target: number
-  if (flow.spread) {
-    // No further than the last spread holding a page: past it is only the
-    // room `::after` leaves. Counted at every turn, since images loading, a
-    // resize or a size step can change it.
-    const last = Math.floor((blankBefore(text) + pageCount(text, flow) - 1) / 2)
-    const spread = Math.round(base / size) + by
-    target = Math.max(0, Math.min(spread, last)) * size
-  } else {
-    const last =
-      extent(text, flow) > size
-        ? pageCount(text, flow) - 1
-        : Number.POSITIVE_INFINITY
-    const page = Math.max(0, Math.min(Math.round(base / size) + by, last))
-    target = page * size
-  }
-  if (transition !== 'instant' && Math.abs(target - base) < 1) {
-    // A repeat at the boundary leaves the browser's current Slide running.
-    if (flow.vertical && pending !== undefined) return
+  const target = turnTarget(base, size, by, lastTurn(text, flow))
+  if (Math.abs(target - base) < 1) {
+    if (pending !== undefined) {
+      // A repeat at the boundary leaves a vertical Slide running, and snaps
+      // horizontal slides to their target without arming the volume boundary.
+      if (!flow.vertical) setProgress(text, target, flow)
+      return 'in-flight'
+    }
     if (
       flow.vertical &&
       transition === 'slide' &&
       awaitingSlideClamp(text, flow, current)
     ) {
       // Leave the trusted scroll to reject this passive clamp.
-      return
+      return 'in-flight'
+    }
+    if (transition === 'instant') {
+      setProgress(text, target, flow)
+      return 'boundary'
     }
     slidingTo.delete(text)
     if (transition !== 'fade') cancelFade(text)
-    return
+    return 'boundary'
   }
   if (transition === 'slide' && pending === undefined) {
     cancelFade(text)
@@ -1605,7 +1653,7 @@ export function turn(
       !flow.vertical ||
       current !== Math.min(target, Math.max(0, extent(text, flow) - size))
     // The requested page can be beyond the new limit without moving the text.
-    if (!canMove && awaitingSlideClamp(text, flow, current)) return
+    if (!canMove && awaitingSlideClamp(text, flow, current)) return 'in-flight'
     slidingTo.set(text, {
       target,
       at: performance.now(),
@@ -1621,12 +1669,13 @@ export function turn(
         behavior: 'smooth',
       })
     }
-    return
+    return 'moved'
   }
   setProgress(text, target, flow)
   if (transition === 'fade' && Math.abs(progress(text, flow) - current) >= 1) {
     fadeFlows(text)
   }
+  return 'moved'
 }
 
 /**

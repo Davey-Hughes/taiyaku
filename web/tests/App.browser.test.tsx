@@ -9,6 +9,7 @@ import { fakeResolver, whole } from './support/fixtures'
 import '../src/index.css'
 import { paintedBox } from '../src/notes'
 import { PHONE_LAYOUT } from '../src/phoneLayout'
+import type { SeriesDetail, WorkDetail } from '../src/library'
 import { deferred } from './support/async'
 import { serveComicArtwork } from './support/comicArtwork'
 import { focused } from './support/focused'
@@ -52,6 +53,7 @@ const ports = vi.hoisted(() => ({
   listSessions: vi.fn(),
   wasmResolver: vi.fn(),
   workDetail: vi.fn(),
+  oneSeries: vi.fn(),
 }))
 
 vi.mock('taiyaku-wasm', () => ({
@@ -87,6 +89,7 @@ vi.mock('../src/api', async (importOriginal) => ({
 vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
   work: ports.workDetail,
+  oneSeries: ports.oneSeries,
 }))
 
 const { default: App } = await import('../src/App')
@@ -106,6 +109,47 @@ const PAGES = 6
 const SERIES = {
   id: 41,
   title: 'Kaguya-sama wa Kokurasetai: Tensai-tachi no Ren’ai Zunōsen',
+}
+const SERIES_DETAIL: SeriesDetail = {
+  ...SERIES,
+  works: 1,
+  editions: 2,
+  aligned: 1,
+  added: 1,
+  unread: 0,
+  cover: null,
+  titles: [],
+}
+
+const WORK_DETAIL: WorkDetail = {
+  id: 1,
+  slug: WORK,
+  title: 'Volume One',
+  volume: 1,
+  aligned: true,
+  pages: PAGES,
+  editions: [
+    {
+      key: 'raw',
+      label: 'Raw',
+      members: 1,
+      pages: PAGES,
+      missing: 0,
+      cover: `/api/works/${WORK}/raw/pages/0/thumb?v=c0ffee-0-1`,
+    },
+    {
+      key: 'en',
+      label: 'English',
+      members: 1,
+      pages: PAGES,
+      missing: 0,
+      cover: `/api/works/${WORK}/en/pages/0/thumb?v=c0ffee-0-1`,
+    },
+  ],
+  opens: 'raw',
+  unread: false,
+  alignments: [],
+  series: SERIES,
 }
 
 beforeEach(() => {
@@ -135,34 +179,10 @@ beforeEach(() => {
     can_download: true,
     can_stream: true,
   })
-  ports.workDetail.mockResolvedValue({
-    id: 1,
-    slug: WORK,
-    title: 'Volume One',
-    volume: 1,
-    aligned: true,
-    pages: PAGES,
-    editions: [
-      {
-        key: 'raw',
-        label: 'Raw',
-        members: 1,
-        pages: PAGES,
-        missing: 0,
-        cover: `/api/works/${WORK}/raw/pages/0/thumb?v=c0ffee-0-1`,
-      },
-      {
-        key: 'en',
-        label: 'English',
-        members: 1,
-        pages: PAGES,
-        missing: 0,
-        cover: `/api/works/${WORK}/en/pages/0/thumb?v=c0ffee-0-1`,
-      },
-    ],
-    opens: 'raw',
-    alignments: [],
-    series: SERIES,
+  ports.workDetail.mockResolvedValue(WORK_DETAIL)
+  ports.oneSeries.mockResolvedValue({
+    series: SERIES_DETAIL,
+    works: [WORK_DETAIL],
   })
   const pairs: Record<string, number> = {}
   for (let i = 0; i < PAGES; i++) {
@@ -227,13 +247,19 @@ async function reader(
   height: number,
   leaveTo?: AppProps['leaveTo'],
   onLeave: () => void = () => {},
+  onVolumeTransition?: AppProps['onVolumeTransition'],
 ) {
   await page.viewport(width, height)
   mount(
     <MemoryRouter>
       <div style={{ position: 'fixed', inset: 0 }}>
         <GateContext value={administrator}>
-          <App work={WORK} onLeave={onLeave} leaveTo={leaveTo} />
+          <App
+            work={WORK}
+            onLeave={onLeave}
+            leaveTo={leaveTo}
+            onVolumeTransition={onVolumeTransition}
+          />
         </GateContext>
       </div>
     </MemoryRouter>,
@@ -369,10 +395,14 @@ describe('comic progress follows the presented end', () => {
 
   async function scrollReaderAtEnd() {
     const area = document.querySelector<HTMLElement>('.page-area')!
-    for (const img of area.querySelectorAll('img')) img.loading = 'eager'
+    act(() => {
+      for (const img of area.querySelectorAll('img')) img.loading = 'eager'
+    })
     await until(() => [0, 1, 2, 3, 4, 5].every(loaded))
-    area.scrollTop = area.scrollHeight
-    await scrollFrame()
+    await act(async () => {
+      area.scrollTop = area.scrollHeight
+      await scrollFrame()
+    })
     return area
   }
 
@@ -380,6 +410,74 @@ describe('comic progress follows the presented end', () => {
     new Promise<void>((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
     )
+
+  it.each([
+    ['standalone', null, 'End of Vol. 1'],
+    ['last in series', SERIES, 'End of Vol. 1 · End of series'],
+  ] as const)(
+    'saves completion on PageDown at the %s end',
+    async (_, series, notice) => {
+      await serveComicArtwork()
+      localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+      ports.workDetail.mockResolvedValue({ ...WORK_DETAIL, series })
+      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+      const request = vi.fn()
+      await reader(800, 600, undefined, undefined, request)
+      const area = await scrollReaderAtEnd()
+      act(() => area.focus({ preventScroll: true }))
+      expect(ports.putProgress).not.toHaveBeenCalled()
+
+      await act(async () => userEvent.keyboard('{PageDown}'))
+      await expect
+        .element(page.getByText(notice, { exact: true }).first())
+        .toBeVisible()
+      await expect.poll(() => ports.putProgress.mock.calls.length).toBe(1)
+      expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+      expect(request).not.toHaveBeenCalled()
+    },
+  )
+
+  it('leaves progress untouched when a PageDown handoff is cancelled or never promoted', async () => {
+    await serveComicArtwork()
+    localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.oneSeries.mockResolvedValue({
+      series: { ...SERIES_DETAIL, works: 2, editions: 4, unread: 1 },
+      works: [
+        WORK_DETAIL,
+        {
+          ...WORK_DETAIL,
+          id: 2,
+          slug: 'vol-2',
+          title: 'Volume Two',
+          volume: 2,
+          unread: true,
+        },
+      ],
+    })
+    const request = vi.fn()
+    await reader(800, 600, undefined, undefined, request)
+    const area = await scrollReaderAtEnd()
+    act(() => area.focus({ preventScroll: true }))
+    const offer = page.getByRole('button', {
+      name: 'End of Vol. 1. Next volume: Volume Two. Activate to open.',
+    })
+
+    await act(async () => userEvent.keyboard('{PageDown}'))
+    await expect.element(offer).toBeVisible()
+    await scrollFrame()
+    await act(async () => userEvent.keyboard('{Escape}'))
+    await expect.element(offer).not.toBeInTheDocument()
+    expect(request).not.toHaveBeenCalled()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+
+    await act(async () => userEvent.keyboard('{PageDown}'))
+    await expect.element(offer).toBeVisible()
+    await act(async () => offer.click())
+    expect(request).toHaveBeenCalledOnce()
+    await scrollFrame()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
 
   it('does not observe an end reached by repositioning during a wheel reflow', async () => {
     await serveComicArtwork()

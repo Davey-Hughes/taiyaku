@@ -17,7 +17,7 @@
 import type { FetchedNotes, FetchedSidecar, StoredProgress } from './api'
 import type { Direction } from './modules/direction'
 import type { NotesDoc } from './notes'
-import { restore, type ReadingState } from './reading'
+import { restore, type ReadingState, type VolumeHandoff } from './reading'
 import type { Position, Resolver } from './resolver'
 import { initialPrevious, orderedEditions, type Alignment } from './session'
 
@@ -126,6 +126,7 @@ export interface Opened {
 export async function openWork(
   ports: StartupPorts,
   slug: string,
+  handoff?: VolumeHandoff,
 ): Promise<Opened> {
   const sidecarRead = ports.sidecar(slug)
   const warm = ports.warmWasm?.()
@@ -150,7 +151,7 @@ export async function openWork(
     warm,
   )
   const progress = await progressRead
-  const state = restore(progress, hub, resolver)
+  const state = restore(progress, hub, resolver, handoff)
   return {
     progress,
     session: {

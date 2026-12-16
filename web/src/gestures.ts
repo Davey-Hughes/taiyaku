@@ -50,7 +50,7 @@ export interface PressReading {
 /** What the press turned out to mean. `by` is *physical*, before `stepFor`. */
 export type PageGesture =
   | { kind: 'none' }
-  | { kind: 'turn'; by: 1 | -1 }
+  | { kind: 'turn'; by: 1 | -1; via: 'tap' | 'swipe' }
   | { kind: 'toggle-chrome' }
   | { kind: 'close-panels' }
 
@@ -107,8 +107,9 @@ export function gestureOfPress(press: PressReading): PageGesture {
   const third = press.width / 3
   // Where the press went *down* decides, not where it came up: a tap has
   // barely moved, and the finger's landing is what the reader aimed.
-  if (press.down.x < third) return { kind: 'turn', by: -1 }
-  if (press.down.x >= press.width - third) return { kind: 'turn', by: 1 }
+  if (press.down.x < third) return { kind: 'turn', by: -1, via: 'tap' }
+  if (press.down.x >= press.width - third)
+    return { kind: 'turn', by: 1, via: 'tap' }
   return { kind: 'toggle-chrome' }
 }
 
@@ -139,5 +140,5 @@ function swipe(press: PressReading, dx: number, dy: number): PageGesture {
   if (Math.abs(dx) < SWIPE_MIN) return NONE
   if (Math.abs(dx) < SWIPE_RATIO * Math.abs(dy)) return NONE
   // Dragging leftwards brings in what is on the right: the physical `→`.
-  return { kind: 'turn', by: dx < 0 ? 1 : -1 }
+  return { kind: 'turn', by: dx < 0 ? 1 : -1, via: 'swipe' }
 }

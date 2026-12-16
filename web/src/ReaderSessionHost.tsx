@@ -1,0 +1,392 @@
+import {
+  type ReactNode,
+  startTransition,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
+import {
+  generatePath,
+  type Location,
+  Navigate,
+  parsePath,
+  UNSAFE_NavigationContext,
+  useLocation,
+  useNavigate,
+  useParams,
+} from 'react-router'
+import {
+  BENEATH,
+  BENEATH_ADDRESS,
+  beneathAddress,
+  type Destination,
+  useBack,
+} from './back'
+import { readsSeriesUnder } from './browseModule'
+import { bottomChromeClearance } from './bars'
+import { ReaderFullscreen, useFullscreen } from './fullscreen'
+import { BOOK_READER_PATH, COMIC_READER_PATH, ReaderDrawn } from './keptPage'
+import { libraryParam, type WorkDetail } from './library'
+import type { ReaderMediaKind } from './nextVolume'
+import { type LoadFailure, ReaderFailureMessage } from './ReaderFailed'
+import type { VolumeHandoff } from './reading'
+import type { VolumeTransitionRequest } from './useVolumeBoundary'
+import { LOADING_PILL_DELAY_MS } from './volumeBoundary'
+import { VolumeLoadingPill } from './VolumeBoundaryBanner'
+
+export interface ReaderHostProps {
+  work: string
+  onLeave: () => void
+  leaveTo: Destination
+  leavesToSeries: boolean
+  onSeries: (series: WorkDetail['series']) => void
+  putsSeriesUnder: boolean
+  onDrawn: () => void
+  library?: number
+  staged?: boolean
+  inputLocked?: boolean
+  handoff?: VolumeHandoff
+  onReady?: () => void
+  onStageError?: (failure: LoadFailure) => void
+  onVolumeTransition?: (request: VolumeTransitionRequest) => void
+}
+
+interface ReaderSlot {
+  id: number
+  work: string
+  handoff?: VolumeHandoff
+}
+
+interface ActiveSlot extends ReaderSlot {
+  putsSeriesUnder: boolean
+  seriesPage?: string
+}
+
+interface StagingSlot extends ReaderSlot {
+  fromKey: string
+  request: VolumeTransitionRequest
+}
+
+interface HandoffError {
+  failure: LoadFailure
+  slot: StagingSlot
+}
+
+const ignore = () => {}
+
+export function ReaderSessionHost({
+  kind,
+  draw,
+}: {
+  kind: ReaderMediaKind
+  draw: (props: ReaderHostProps) => ReactNode
+}): ReactNode {
+  const { work } = useParams()
+  if (!work) return <Navigate to="/" replace />
+  return <ReaderSlots key={kind} kind={kind} urlWork={work} draw={draw} />
+}
+
+function ReaderSlots({
+  kind,
+  urlWork,
+  draw,
+}: {
+  kind: ReaderMediaKind
+  urlWork: string
+  draw: (props: ReaderHostProps) => ReactNode
+}) {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const { navigator } = useContext(UNSAFE_NavigationContext)
+  // The history can move before React commits the new location.
+  const history =
+    'location' in navigator ? (navigator as { location: Location }) : undefined
+  const onDrawn = useContext(ReaderDrawn)
+  const address = beneathAddress(location.state)
+  const library = libraryParam(
+    new URLSearchParams(address && parsePath(address).search).get('library'),
+  )
+  const nextSlotId = useRef(2)
+  const [lastEntryKey, setLastEntryKey] = useState(location.key)
+  const [active, setActive] = useState<ActiveSlot>(() => ({
+    id: 1,
+    work: urlWork,
+    putsSeriesUnder: readsSeriesUnder(),
+  }))
+  const [staging, setStaging] = useState<StagingSlot>()
+  const [loadingVisible, setLoadingVisible] = useState(false)
+  const [loadingClearance, setLoadingClearance] = useState<number>()
+  const activeReader = useRef<HTMLDivElement>(null)
+  const [handoffError, setHandoffError] = useState<HandoffError>()
+  // Readiness, errors and cancellation can race before React renders again.
+  const pending = useRef<StagingSlot>(undefined)
+  const activeId = useRef<number>(undefined)
+
+  // A queued promotion can be superseded by navigation to the outgoing work.
+  const newWork = active.work !== urlWork
+  if (newWork || lastEntryKey !== location.key) {
+    setLastEntryKey(location.key)
+    if (newWork) {
+      setActive({
+        id: nextSlotId.current,
+        work: urlWork,
+        putsSeriesUnder: readsSeriesUnder(),
+      })
+    }
+    const attempt = staging ?? handoffError?.slot
+    if (attempt && (newWork || attempt.fromKey !== location.key)) {
+      setStaging(undefined)
+      setLoadingVisible(false)
+      setHandoffError(undefined)
+    }
+  }
+
+  useLayoutEffect(() => {
+    activeId.current = active.id
+    nextSlotId.current = Math.max(nextSlotId.current, active.id + 1)
+    return () => {
+      activeId.current = undefined
+      pending.current = undefined
+    }
+  }, [active.id])
+  useLayoutEffect(() => {
+    if (!staging) pending.current = undefined
+  }, [staging])
+
+  const stopStaging = useCallback(() => {
+    pending.current = undefined
+    setStaging(undefined)
+    setLoadingVisible(false)
+  }, [])
+  const cancel = useCallback(() => {
+    stopStaging()
+    setHandoffError(undefined)
+  }, [stopStaging])
+
+  const locked = staging !== undefined || handoffError !== undefined
+  const fullscreen = useFullscreen({ escapeEnabled: !locked })
+  useLayoutEffect(() => {
+    if (!locked) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      cancel()
+    }
+    // Browser Back can begin before its location has reached React.
+    window.addEventListener('popstate', cancel, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('popstate', cancel, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [cancel, locked])
+
+  useEffect(() => {
+    if (!staging) return
+    const timer = window.setTimeout(() => {
+      if (pending.current === staging) setLoadingVisible(true)
+    }, LOADING_PILL_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [staging])
+
+  useLayoutEffect(() => {
+    if (!staging || !loadingVisible) return
+    const reader = activeReader.current
+    const hud = reader?.querySelector('.reader-bottom-bar')
+    const measure = () => setLoadingClearance(bottomChromeClearance(reader))
+    measure()
+    if (!hud || typeof ResizeObserver === 'undefined') return
+    const size = new ResizeObserver(measure)
+    size.observe(hud, { box: 'border-box' })
+    return () => size.disconnect()
+  }, [staging, loadingVisible])
+
+  const { word, phrase, go, toSeries } = useBack(
+    active.seriesPage,
+    active.putsSeriesUnder,
+    locked,
+  )
+  const leaveTo = { word, phrase }
+  const start = (request: VolumeTransitionRequest) => {
+    if (pending.current || activeId.current !== active.id) return
+    const from = history?.location ?? location
+    if (
+      from.pathname !== location.pathname ||
+      from.search !== location.search ||
+      from.hash !== location.hash
+    )
+      return
+    const slot: StagingSlot = {
+      id: nextSlotId.current++,
+      work: request.hint.slug,
+      fromKey: from.key,
+      handoff: {
+        carriedEdition: request.hint.carriedEditionKey,
+        comicEditionKeys: request.hint.comicEditionKeys,
+        landAtEnd: request.direction === 'previous',
+      },
+      request,
+    }
+    pending.current = slot
+    setHandoffError(undefined)
+    setStaging(slot)
+  }
+
+  const finishStaging = (slot: StagingSlot) => {
+    if (pending.current !== slot) return undefined
+    const current = history?.location ?? location
+    if (current.key === slot.fromKey) {
+      pending.current = undefined
+      return current
+    }
+    stopStaging()
+  }
+
+  const promote = (slot: StagingSlot) => {
+    const from = finishStaging(slot)
+    if (!from) return
+    slot.request.commitOutgoing()
+    const { id, work, handoff } = slot
+    const { [BENEATH]: beneath, [BENEATH_ADDRESS]: address } = from.state ?? {}
+    // The promoted reader's first draw belongs to the new history entry.
+    startTransition(() => {
+      stopStaging()
+      setActive((outgoing) => ({ ...outgoing, id, work, handoff }))
+      void navigate(
+        generatePath(kind === 'book' ? BOOK_READER_PATH : COMIC_READER_PATH, {
+          work,
+        }),
+        {
+          replace: true,
+          state: { [BENEATH]: beneath, [BENEATH_ADDRESS]: address },
+        },
+      )
+    })
+  }
+
+  const stageError = (slot: StagingSlot, failure: LoadFailure) => {
+    if (!finishStaging(slot)) return
+    stopStaging()
+    setHandoffError({ failure, slot })
+  }
+
+  // Keep the comic's black route ground even before its lazy child draws.
+  const activeClassName = kind === 'comic' ? 'reader-route' : undefined
+  const drawSlot = (slot: ReaderSlot, stage?: StagingSlot) => (
+    <div
+      key={slot.id}
+      ref={stage ? undefined : activeReader}
+      className={stage ? 'reader-stage-hidden' : activeClassName}
+      aria-hidden={stage ? true : undefined}
+      inert={locked}
+      style={{ height: '100%', pointerEvents: locked ? 'none' : undefined }}
+    >
+      {draw({
+        work: slot.work,
+        onLeave: locked
+          ? ignore
+          : () => {
+              if (!pending.current && activeId.current === slot.id) go()
+            },
+        leaveTo,
+        leavesToSeries: toSeries,
+        onSeries: stage
+          ? ignore
+          : (series) => {
+              const seriesPage =
+                series === null ? undefined : `/series/${series.id}`
+              setActive((current) =>
+                current.id === slot.id && current.seriesPage !== seriesPage
+                  ? { ...current, seriesPage }
+                  : current,
+              )
+            },
+        putsSeriesUnder: active.putsSeriesUnder,
+        onDrawn: stage ? ignore : onDrawn,
+        library: library === 'invalid' ? undefined : library,
+        staged: stage !== undefined,
+        inputLocked: locked,
+        handoff: slot.handoff,
+        onReady: stage && (() => promote(stage)),
+        onStageError: stage && ((failure) => stageError(stage, failure)),
+        onVolumeTransition: locked ? undefined : start,
+      })}
+    </div>
+  )
+
+  return (
+    <ReaderFullscreen value={fullscreen}>
+      {[drawSlot(active), staging && drawSlot(staging, staging)]}
+      {staging && loadingVisible && (
+        <VolumeLoadingPill
+          label={staging.request.hint.targetShortLabel}
+          bottomClearance={loadingClearance ?? staging.request.bottomClearance}
+          onCancel={cancel}
+        />
+      )}
+      {handoffError && (
+        <HandoffErrorDialog
+          error={handoffError}
+          leavePhrase={phrase}
+          onCancel={cancel}
+          onRetry={() => start(handoffError.slot.request)}
+          onLeave={go}
+        />
+      )}
+    </ReaderFullscreen>
+  )
+}
+
+function HandoffErrorDialog({
+  error,
+  leavePhrase,
+  onCancel,
+  onRetry,
+  onLeave,
+}: {
+  error: HandoffError
+  leavePhrase: string
+  onCancel: () => void
+  onRetry: () => void
+  onLeave: () => void
+}) {
+  const id = useId()
+  const back = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => back.current?.focus(), [])
+  return (
+    <div className="handoff-error-backdrop">
+      <div
+        className="handoff-error-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={id}
+      >
+        <h2 id={id}>
+          Could not open {error.slot.request.hint.targetShortLabel}
+        </h2>
+        <p role="alert">
+          <ReaderFailureMessage failure={error.failure} />
+        </p>
+        <button
+          type="button"
+          className="reader-button"
+          ref={back}
+          onClick={onCancel}
+        >
+          Back to {error.slot.request.hint.currentShortLabel}
+        </button>
+        <button type="button" className="reader-button" onClick={onRetry}>
+          Try again
+        </button>
+        <button type="button" className="reader-button" onClick={onLeave}>
+          Back to {leavePhrase || 'library'}
+        </button>
+      </div>
+    </div>
+  )
+}

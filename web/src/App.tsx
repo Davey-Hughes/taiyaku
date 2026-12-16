@@ -30,9 +30,18 @@ import {
 import { PageAnnotations } from './Annotations'
 import { assetVersion } from './assetVersion'
 import { type Destination, destination } from './back'
+import { bottomChromeClearance } from './bars'
 import { pageBoxLongEdge, requestedLongEdge } from './pageSize'
 import { Borrowed } from './Borrowed'
 import { Chrome } from './Chrome'
+import {
+  atScrollBoundary,
+  type BoundaryTrigger,
+  leftBoundary,
+  pointerAnchor,
+  scrollEdges,
+  useScrollBoundary,
+} from './readerScrollBoundary'
 import {
   applyLanded,
   correctionView,
@@ -63,8 +72,8 @@ import {
   undo,
   type History,
 } from './history'
-import { whenViewSettled } from './firstView'
-import { useFullscreen } from './fullscreen'
+import { whenOpeningImagesReady, whenViewSettled } from './firstView'
+import { useReaderFullscreen } from './fullscreen'
 import { Gap } from './Gap'
 import { gestureOfPress, type Press } from './gestures'
 import { GroupView } from './GroupView'
@@ -134,7 +143,7 @@ import {
   TOGGLE_INTENT as HELP_TOGGLE_INTENT,
   type HelpPrefs,
 } from './modules/help'
-import { motionModule } from './modules/motion'
+import { isAnimating, motionModule } from './modules/motion'
 import { prefetchModule, prefetchTargets, superseded } from './modules/prefetch'
 import { readoutLines, readoutsModule } from './modules/readouts'
 import { layoutModule } from './modules/layout'
@@ -161,6 +170,7 @@ import {
   type ZoomPrefs,
 } from './modules/zoom'
 import { nearestPaired, type NearestOffer } from './nearest'
+import type { AdjacentVolumeHint } from './nextVolume'
 import {
   afterDelete,
   anchorFrom,
@@ -216,6 +226,7 @@ import { display, navigate, swap } from './reading'
 import { labelOf, readerName, titleLines } from './readerTitle'
 import { ReaderFailed, type LoadFailure } from './ReaderFailed'
 import { ReaderHeading } from './ReaderHeading'
+import type { ReaderHostProps } from './ReaderSessionHost'
 import { ringStep } from './ring'
 import { Settings } from './Settings'
 import { lastCall, remember } from './lastCall'
@@ -252,6 +263,9 @@ import { cryptoRandom, ulid } from './ulid'
 import { useDocumentTitle } from './title'
 import { Viewport } from './Viewport.tsx'
 import { WHOLE, clampRect, isWhole, mapView, type Rect } from './viewport'
+import { useVolumeBoundary } from './useVolumeBoundary'
+import type { VolumeBoundaryDirection } from './volumeBoundary'
+import { VolumeBoundaryBanner } from './VolumeBoundaryBanner'
 
 /**
  * How long a burst of `navigate` calls (arrow-stepping, a filmstrip click, a
@@ -380,7 +394,17 @@ function groupedBy(
  * mount, so `at` (below) is what the rest of `App` narrows on wherever a slot
  * is actually needed.
  */
-export interface AppProps {
+export interface AppProps
+  extends Pick<
+    ReaderHostProps,
+    | 'library'
+    | 'staged'
+    | 'inputLocked'
+    | 'handoff'
+    | 'onReady'
+    | 'onStageError'
+    | 'onVolumeTransition'
+  > {
   /** The slug in the URL. `<App key={work}>` is what makes a change remount. */
   work: string
   /** The way out (`back.ts`): `L`, the top bar's button and the failed load's take it. */
@@ -428,6 +452,7 @@ type ComicEndView = {
   ]
   urls: string[]
   scroll: boolean
+  deferEdgeSave: boolean
   selected: boolean
   endPosition: () => StoredProgress | undefined
   partialPosition: (slot: number) => StoredProgress
@@ -459,7 +484,11 @@ function endScrollGeometry(area: HTMLElement, top: number): number[] {
   ]
 }
 
-function readEndScroll(area: HTMLElement, input: EndScrollInput) {
+function readEndScroll(
+  area: HTMLElement,
+  input: EndScrollInput,
+  deferEdgeSave: boolean,
+) {
   const top = area.scrollTop
   const delta = top - input.top
   const geometry = endScrollGeometry(area, top)
@@ -486,7 +515,8 @@ function readEndScroll(area: HTMLElement, input: EndScrollInput) {
       valid &&
       (scrollbar
         ? delta > 0
-        : gesture.forward && (delta > 0 || (delta === 0 && atBottom))),
+        : gesture.forward &&
+          (delta > 0 || (!deferEdgeSave && delta === 0 && atBottom))),
     away: valid && delta < 0,
     atBottom,
   }
@@ -524,6 +554,39 @@ function artworkInView(image: HTMLImageElement, area: DOMRect): boolean {
   )
 }
 
+function comicEndArtwork(
+  urls: readonly string[],
+  images: readonly HTMLImageElement[],
+  bounds: DOMRect,
+  failed?: EventTarget | null,
+) {
+  if (images.length !== urls.length) return 'pending'
+  let ready = true
+  for (const [index, image] of images.entries()) {
+    const matches = image.getAttribute('src') === urls[index]
+    const loaded = matches && image.currentSrc === image.src && image.complete
+    if (
+      matches &&
+      image.complete &&
+      !image.naturalWidth &&
+      (loaded || (image === failed && !image.currentSrc))
+    )
+      return 'broken'
+    if (
+      !loaded ||
+      !image.naturalWidth ||
+      !image.naturalHeight ||
+      !artworkInView(image, bounds)
+    )
+      ready = false
+  }
+  return ready ? 'shown' : 'pending'
+}
+
+function comicEndImages(area: HTMLElement) {
+  return [...area.querySelectorAll<HTMLImageElement>('[data-comic-end-cell]')]
+}
+
 function endCandidate(view: ComicEndView) {
   const position = view.endPosition()
   return position && { position, enteredView: false }
@@ -537,6 +600,7 @@ function ComicEndProgress({
   fresh,
   finished,
   write,
+  enabled,
 }: {
   host: RefObject<HTMLDivElement | null>
   view: ComicEndView | undefined
@@ -544,6 +608,7 @@ function ComicEndProgress({
   fresh: boolean
   finished: RefObject<string | undefined>
   write: (work: string, position: StoredProgress) => void
+  enabled: boolean
 }) {
   const previousAttempt = useRef<number | undefined>(undefined)
   const committed = useRef<ComicEndView | undefined>(undefined)
@@ -564,15 +629,13 @@ function ComicEndProgress({
         if (!candidate.current && !input) return
 
         const bounds = area.getBoundingClientRect()
-        const images = [
-          ...area.querySelectorAll<HTMLImageElement>('[data-comic-end-cell]'),
-        ]
-        const visible = (image: HTMLImageElement) =>
-          artworkInView(image, bounds)
+        const images = comicEndImages(area)
         if (input) {
-          const scroll = readEndScroll(area, input)
+          const scroll = readEndScroll(area, input, current.deferEdgeSave)
           if (!scroll.keepInput) scrollInput.current = undefined
-          const endVisible = images.some(visible)
+          const endVisible = images.some((image) =>
+            artworkInView(image, bounds),
+          )
           if (scroll.towardEnd && (endVisible || scroll.atBottom)) {
             if (finished.current !== current.edition)
               candidate.current ??= endCandidate(current)
@@ -618,31 +681,10 @@ function ComicEndProgress({
           if (inView && (fromScroll || end.height > 0))
             pending.enteredView = true
         }
-        let ready = true
-        for (const [index, image] of images.entries()) {
-          const expected = current.urls[index]
-          const matches = image.getAttribute('src') === expected
-          const loaded =
-            matches && image.currentSrc === image.src && image.complete
-          if (
-            matches &&
-            image.complete &&
-            !image.naturalWidth &&
-            (loaded || (image === failed && !image.currentSrc))
-          ) {
-            candidate.current = undefined
-            return
-          }
-          if (
-            !loaded ||
-            !image.naturalWidth ||
-            !image.naturalHeight ||
-            !visible(image)
-          )
-            ready = false
-        }
-        if (!ready) return
+        const artwork = comicEndArtwork(current.urls, images, bounds, failed)
+        if (artwork === 'pending') return
         candidate.current = undefined
+        if (artwork !== 'shown') return
         finished.current = current.edition
         write(current.work, pending.position)
       },
@@ -678,7 +720,7 @@ function ComicEndProgress({
 
   useLayoutEffect(() => {
     const area = host.current
-    if (!area) return
+    if (!area || !enabled) return
     let frame = 0
     const afterScroll = () => {
       if (!frame)
@@ -816,7 +858,7 @@ function ComicEndProgress({
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('resize', onVisibility)
     }
-  }, [check, host, scrolling])
+  }, [check, enabled, host, scrolling])
   return null
 }
 
@@ -828,8 +870,18 @@ function App({
   onSeries,
   putsSeriesUnder = true,
   onDrawn,
+  library,
+  staged = false,
+  inputLocked = false,
+  handoff,
+  onReady,
+  onStageError,
+  onVolumeTransition,
 }: AppProps) {
+  const interactive = !staged && !inputLocked
+  const stagedAtOpen = useRef(staged)
   const [session, setSession] = useState<Session>()
+  const loaded = session !== undefined
   const [endAttempt, setEndAttempt] = useState(0)
   const [fresh, setFresh] = useState(false)
   const finishedEdition = useRef<string | undefined>(undefined)
@@ -870,28 +922,40 @@ function App({
   // §8.3): the library's, with metadata edits applied, which the sidecar's
   // `work.title` and `editions.*.label` are not. Asked once beside the load
   // and never waited on: until it answers, or if it fails, the bar names the
-  // edition by its key (`readerTitle.ts`) and links to no series. No
-  // stale-answer guard: `Routes.tsx` keys this component by `work`, so one
-  // instance only ever asks about one work.
-  const [detail, setDetail] = useState<WorkDetail>()
+  // edition by its key (`readerTitle.ts`) and links to no series. The answer
+  // can arrive before promotion, when the route cannot use its series yet.
+  const [detailAnswer, setDetailAnswer] = useState<{
+    work: string
+    detail: WorkDetail | null
+  }>()
+  const currentDetail =
+    detailAnswer?.work === work ? detailAnswer.detail : undefined
+  const detail = currentDetail ?? undefined
   // O173: until the work has loaded — and for good if it never does — the tab
   // says the app's name rather than the last screen's. `ReaderHeading` names
   // the work once the reader draws.
-  useDocumentTitle(undefined)
+  useDocumentTitle(undefined, !staged && !session)
   // A ref, so a new function from the route does not ask the library again.
   const onSeriesRef = useRef(onSeries)
   onSeriesRef.current = onSeries
   useEffect(() => {
+    let relevant = true
     workDetail(work).then(
       (answer) => {
-        setDetail(answer)
-        onSeriesRef.current?.(answer.series)
+        if (relevant) setDetailAnswer({ work, detail: answer })
       },
       (err: unknown) => {
+        if (relevant) setDetailAnswer({ work, detail: null })
         if (!(err instanceof Unauthenticated)) console.error(err)
       },
     )
+    return () => {
+      relevant = false
+    }
   }, [work])
+  useLayoutEffect(() => {
+    if (!staged && detail) onSeriesRef.current?.(detail.series)
+  }, [staged, detail])
 
   // `c`'s target. Set to a `Pending` assertion the moment correction mode
   // opens (`pending.b` still absent — meaning no counterpart has been picked
@@ -1251,8 +1315,8 @@ function App({
   // Whether `Escape` is the ring's way out or the reader's: `keyPlan`'s
   // `keyboardHoldsBars`. The ring puts focus in the bars as it brings them
   // up; `c` brings them up without it, so it says `shown`.
-  const keyboardBars = useKeyboardBars()
-  const fullscreen = useFullscreen()
+  const keyboardBars = useKeyboardBars(interactive)
+  const fullscreen = useReaderFullscreen(staged, interactive)
   const fullscreenSupportedRef = useLatest(fullscreen.supported)
   const fullscreenToggleRef = useLatest(fullscreen.toggle)
 
@@ -1285,9 +1349,9 @@ function App({
    * `closeEditorRef` above solves, solved the same way rather than by lifting
    * the function out of the effect and giving it a dependency list of its own.
    */
-  const readerIntentRef = useRef<(intent: ReadingIntent) => void>(
-    () => undefined,
-  )
+  const readerIntentRef = useRef<
+    (intent: ReadingIntent, trigger: BoundaryTrigger) => void
+  >(() => undefined)
   // The notes writer, reachable from `closeEditor` above the point it is built:
   // the debounce is built further down, so naming it directly there would be
   // a use before its declaration.
@@ -1374,6 +1438,87 @@ function App({
   const pageSuffix = gate?.who.asset_versions?.page
   const tileSuffix = gate?.who.asset_versions?.tile
   const renderTags = gate?.who.asset_versions?.render_tags
+  const blockingOverlay = !!(
+    pending ||
+    helpVisible ||
+    settingsVisible ||
+    creditsVisible ||
+    accountOpen ||
+    panelMode === 'edit' ||
+    panelMode === 'review'
+  )
+  const boundaryDisabled = !interactive || blockingOverlay
+  const scrollEdition =
+    mode === 'scroll' &&
+    !staged &&
+    session &&
+    display(session.state, session.resolver).kind === 'at'
+      ? session.state.viewing
+      : undefined
+  const boundary = useVolumeBoundary({
+    work,
+    kind: 'comic',
+    detail: currentDetail,
+    activeEditionKey: session?.state.viewing,
+    staged,
+    disabled: boundaryDisabled,
+    library,
+    onConfirm: confirmVolume,
+    canConfirmArmed: (direction, armedBy) => {
+      const area = pageAreaRef.current
+      return (
+        !scrollEdition ||
+        (!!area && atScrollBoundary(area, direction, 'down', armedBy))
+      )
+    },
+  })
+  // Reaching the end can still establish completion. Input already pinned
+  // there belongs to the handoff when a next volume is available.
+  const deferEdgeSave = !!onVolumeTransition && boundary.hasNext !== false
+  useScrollBoundary(
+    pageAreaRef,
+    scrollEdition,
+    boundaryDisabled,
+    (direction, { interaction, anchor }) =>
+      boundary.attempt(direction, interaction, anchor),
+    (edge) => {
+      if (leftBoundary(boundary.bannerState, edge)) boundary.disarm()
+    },
+    'down',
+    boundary.bannerState,
+  )
+  const { disarm } = boundary
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A new position or layout invalidates the old edge.
+  useLayoutEffect(
+    () => disarm(),
+    [
+      disarm,
+      session?.state.slot,
+      session?.state.authority,
+      layout,
+      directionPrefs,
+      regroupPrefs,
+    ],
+  )
+  const boundaryInput = useRef({
+    boundary,
+    boundaryDisabled,
+    scrollEdition,
+    mode,
+    deferEdgeSave,
+  })
+  useLayoutEffect(() => {
+    boundaryInput.current = {
+      boundary,
+      boundaryDisabled,
+      scrollEdition,
+      mode,
+      deferEdgeSave,
+    }
+  }, [boundary, boundaryDisabled, scrollEdition, mode, deferEdgeSave])
+  const openingState = useRef<Session['state']>(undefined)
+  const openingAtEnd =
+    !!handoff?.landAtEnd && session?.state === openingState.current
 
   // The four reads, what waits on which, and the notes read's own fallback
   // are `startup.ts`'s `openWork`, where they can be tested. What is left
@@ -1382,7 +1527,7 @@ function App({
   // did not.
   useEffect(() => {
     let cancelled = false
-    openWork(STARTUP_PORTS, work)
+    openWork(STARTUP_PORTS, work, handoff)
       .then((opened) => {
         // The page is drawn without waiting for this; `n` does wait for it
         // (`notesReadRef`).
@@ -1396,7 +1541,12 @@ function App({
           setNotesHistory(emptyHistory(read.notes.notes))
         })
         if (cancelled) return
-        setFresh(opened.progress === undefined)
+        openingState.current = opened.session.state
+        setFresh(
+          opened.progress === undefined &&
+            !handoff?.landAtEnd &&
+            !stagedAtOpen.current,
+        )
         finishedEdition.current =
           opened.progress?.end?.kind === 'comic'
             ? opened.progress.edition
@@ -1441,7 +1591,7 @@ function App({
     return () => {
       cancelled = true
     }
-  }, [work])
+  }, [work, handoff])
 
   // Depends on `resolver`/`editions` rather than `session` itself, so this
   // subscribes once after load rather than on every keypress — the handler
@@ -1450,10 +1600,49 @@ function App({
   // listener would be torn down and re-added on every keystroke instead of
   // once, for no behavioural gain.
   // biome-ignore lint/correctness/useExhaustiveDependencies: session is read via setSession's updater below, not closed over; see above.
-  useEffect(() => {
-    if (!session) return
+  useLayoutEffect(() => {
+    if (!session || !interactive) return
     const { resolver, editions } = session
     function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented) return
+      const input = boundaryInput.current
+      if (
+        !input.boundaryDisabled &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey
+      ) {
+        if (
+          event.key === 'Escape' &&
+          input.boundary.bannerState.kind !== 'hidden'
+        ) {
+          event.preventDefault()
+          input.boundary.disarm()
+          return
+        }
+        const area = pageAreaRef.current
+        if (
+          input.scrollEdition &&
+          area &&
+          controlKind(event.target) !== 'text'
+        ) {
+          const { atStart, atEnd } = scrollEdges(area)
+          const direction =
+            atEnd && (event.key === 'ArrowDown' || event.key === 'PageDown')
+              ? 'next'
+              : atStart && (event.key === 'ArrowUp' || event.key === 'PageUp')
+                ? 'previous'
+                : undefined
+          if (direction) {
+            // Without a next volume, the end observer can use this native
+            // PageDown as completion evidence even when nothing moves.
+            if (event.key !== 'PageDown' || input.boundary.hasNext !== false)
+              event.preventDefault()
+            if (!event.repeat) input.boundary.attempt(direction, 'keyboard')
+            return
+          }
+        }
+      }
       // Every guard is `keyplan.ts`'s, computed from the mirror refs and the
       // derived ones assigned during render. `intentOf` and `controlKind` are
       // both pure, so calling them for every key costs a property read and
@@ -1515,7 +1704,13 @@ function App({
         case 'module':
           return moduleKey(plan.action.intent)
         case 'reading':
-          return readerIntent(plan.action.intent)
+          if (
+            event.repeat &&
+            plan.action.intent.kind === 'step' &&
+            atPagedEdge(plan.action.intent.by)
+          )
+            return
+          return readerIntent(plan.action.intent, { interaction: 'keyboard' })
         // The reader claims the key and prevents its default, and nothing
         // happens — a `C` with the credits panel switched off, `=` with
         // nothing drawn, `a` while a note write is on the wire. See
@@ -1740,8 +1935,38 @@ function App({
      * "after the state update" and "before it" are the same DOM either way —
      * but only one of the two says so.
      */
-    function readerIntent(intent: ReadingIntent) {
+    function atPagedEdge(by: 1 | -1): VolumeBoundaryDirection | undefined {
+      const current = sessionRef.current
+      if (!current || boundaryInput.current.mode === 'scroll') return
+      const shown = display(current.state, resolver)
+      if (shown.kind !== 'at') return
+      const grouped = groupedRef.current
+      if (!grouped) return
+      const index = grouped.findIndex((group) =>
+        group.slots.includes(shown.slot),
+      )
+      const step = stepFor(by, readingRef.current)
+      if (index < 0 || index !== (step === 1 ? grouped.length - 1 : 0)) return
+      return step === 1 ? 'next' : 'previous'
+    }
+    function readerIntent(intent: ReadingIntent, trigger: BoundaryTrigger) {
       if (intent.kind === 'step') {
+        const edge = atPagedEdge(intent.by)
+        if (edge) {
+          const input = boundaryInput.current
+          if (input.boundaryDisabled) return
+          input.boundary.attempt(edge, trigger.interaction, trigger.anchor)
+          const state = sessionRef.current?.state
+          // A volume with nowhere to continue still observes an explicit
+          // forward turn at its end. A peek stays a peek until promotion.
+          if (
+            !input.deferEdgeSave &&
+            edge === 'next' &&
+            state?.viewing === state?.authority
+          )
+            setEndAttempt((count) => count + 1)
+          return
+        }
         setEndAttempt((count) => count + 1)
         // A turn carries both zoom and pan (spec §3) and re-clamps. Not a
         // mapping: same edition, same coordinate space.
@@ -1810,8 +2035,14 @@ function App({
       )
     }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [session?.resolver, session?.editions])
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      readerIntentRef.current = () => undefined
+      pressRef.current = null
+      panRef.current = null
+      dragRef.current = null
+    }
+  }, [session?.resolver, session?.editions, interactive])
 
   // Built once and kept, not a module-level singleton and not a `useState`:
   // its pending timer must survive every render in between rather than being
@@ -1873,7 +2104,47 @@ function App({
   // than one, and why both firing for the same close is not a double write
   // are all `hooks.ts`'s `useFlushOnHide`. Both of this component's debounced
   // writers are handed to it; nothing else here holds a pending write.
-  useFlushOnHide(writeProgress, saveNotes)
+  useFlushOnHide(writeProgress, saveNotes, !staged)
+
+  function confirmVolume(
+    direction: VolumeBoundaryDirection,
+    hint: AdjacentVolumeHint,
+  ) {
+    if (boundaryDisabled || !session || !onVolumeTransition) return
+    const area = pageAreaRef.current
+    // The outgoing artwork can change or become inert while staging. Only
+    // what the reader could see at confirmation can prove this finish.
+    const completion =
+      direction === 'next' &&
+      comicEndView &&
+      area?.isConnected &&
+      document.visibilityState !== 'hidden' &&
+      comicEndArtwork(
+        comicEndView.urls,
+        comicEndImages(area),
+        area.getBoundingClientRect(),
+      ) === 'shown'
+        ? comicEndView.endPosition()
+        : undefined
+    let committed = false
+    onVolumeTransition({
+      direction,
+      hint,
+      bottomClearance: bottomChromeClearance(rootRef.current),
+      commitOutgoing() {
+        if (committed) return
+        committed = true
+        writeProgress.flush()
+        saveNotes.flush()
+        if (!completion || finishedEdition.current === completion.edition)
+          return
+        finishedEdition.current = completion.edition
+        void putProgress(work, completion, { afterPending: true }).catch(
+          (err: unknown) => console.error(err),
+        )
+      },
+    })
+  }
 
   // Ordinary progress is written on a change to
   // `state.authority`/`state.slot`, which is exactly what `navigate` changes
@@ -1884,7 +2155,7 @@ function App({
   // `hooks.ts`'s `useProgressWrite` carries both that argument and the
   // skip-the-restoring-load rule, with tests over each.
   useProgressWrite(
-    session?.work,
+    staged ? undefined : session?.work,
     session?.state.authority,
     session?.state.slot,
     recordProgress,
@@ -1913,11 +2184,16 @@ function App({
   // is only computed after that guard, so this is passed the state it is
   // derived from instead.
   const currentGroupRef = useScrollToCurrent(
-    mode,
+    openingAtEnd ? 'single' : mode,
     session?.state.authority,
     session?.state.slot,
     session?.state.viewing,
   )
+  useLayoutEffect(() => {
+    const area = pageAreaRef.current
+    if (!loaded || !area || mode !== 'scroll' || !openingAtEnd) return
+    area.scrollTop = area.scrollHeight
+  }, [loaded, mode, openingAtEnd])
 
   // How large a page to ask for — `pageSize.ts` holds the rule and the
   // measurement behind it. `1 / view.w` is the magnification: `view` is a
@@ -1990,7 +2266,7 @@ function App({
     const current = sessionRef.current
     // Until a view settles, its pages go out alone: they are what the reader
     // is waiting for, and the window only guesses what comes next.
-    if (!current || !viewSettled) return
+    if (staged || !current || !viewSettled) return
     const shownNow = display(current.state, current.resolver)
     // Which pages are worth warming — groups rather than slots, and empty in
     // scroll mode, while disabled and in a gap — is `prefetchTargets`. What is
@@ -2055,13 +2331,9 @@ function App({
     prefetchPrefs.ahead,
     prefetchPrefs.behind,
     prefetchQueue,
+    staged,
     viewSettled,
   ])
-
-  // Whether the page area is on screen to subscribe to — see the wheel
-  // effect's own dependency note below. A boolean rather than `session`, so
-  // "the reader moved" is not confused with "there is something to attach to".
-  const loaded = session !== undefined
 
   // The wheel, subscribed by hand rather than through React's `onWheel`.
   //
@@ -2085,7 +2357,7 @@ function App({
   // biome-ignore lint/correctness/useExhaustiveDependencies: `loaded` is a mount trigger, not a closure read — the body reads only refs, `mode` and `zoomPrefs`. Removing it, which is what this rule suggests, would subscribe once against a page area that does not exist yet and never again.
   useEffect(() => {
     const host = pageAreaRef.current
-    if (!host || !zoomPrefs.enabled || mode === 'scroll') return
+    if (!host || !interactive || !zoomPrefs.enabled || mode === 'scroll') return
     function onWheel(event: WheelEvent) {
       if (!host) return
       // Inert wherever the three zoom keys are, for the reason `keyplan.ts`'s
@@ -2126,7 +2398,7 @@ function App({
     }
     host.addEventListener('wheel', onWheel, { passive: false })
     return () => host.removeEventListener('wheel', onWheel)
-  }, [mode, zoomPrefs, loaded])
+  }, [mode, zoomPrefs, loaded, interactive])
 
   // The second half of a swap: the incoming page's own geometry, which does
   // not exist at the moment the key is pressed.
@@ -2213,23 +2485,74 @@ function App({
   // cleanup takes the listener off, and the route would take a load heard
   // then for the next reader's first page.
   const toldDrawn = useRef(false)
-  const hasSession = session !== undefined
+  const stageResult = useRef<'ready' | 'failed'>(undefined)
+  const stageCallbacks = useRef({ onReady, onStageError })
+  useLayoutEffect(() => {
+    stageCallbacks.current = { onReady, onStageError }
+  }, [onReady, onStageError])
+  useLayoutEffect(() => {
+    if (!staged || stageResult.current) return
+    if (failure) {
+      stageResult.current = 'failed'
+      stageCallbacks.current.onStageError?.(failure)
+      return
+    }
+    const area = pageAreaRef.current
+    if (!session || !area) return
+    const shown = withBorrow(
+      display(session.state, session.resolver),
+      session.state,
+      session.resolver,
+      session.editions,
+      borrowPrefs,
+    )
+    const ready = () => {
+      if (mode === 'scroll' && openingAtEnd) area.scrollTop = area.scrollHeight
+      stageResult.current = 'ready'
+      stageCallbacks.current.onReady?.()
+    }
+    if (shown.kind === 'gap') return ready()
+    return whenOpeningImagesReady(
+      area,
+      () =>
+        [
+          ...(mode === 'scroll' && shown.kind === 'at'
+            ? area.querySelectorAll<HTMLImageElement>(
+                '[data-comic-opening-group] img',
+              )
+            : area.querySelectorAll<HTMLImageElement>('img')),
+        ].filter(
+          (image) => !area.contains(image.closest('[aria-hidden="true"]')),
+        ),
+      ready,
+      () => {
+        stageResult.current = 'failed'
+        stageCallbacks.current.onStageError?.({
+          kind: 'thrown',
+          message: 'The first page could not be loaded.',
+        })
+      },
+    )
+  }, [staged, failure, session, borrowPrefs, mode, openingAtEnd])
   useEffect(() => {
     const area = pageAreaRef.current
-    if (!hasSession || area === null || toldDrawn.current) return
+    if (staged || !loaded || area === null || toldDrawn.current) return
     const tell = () => {
       if (toldDrawn.current || !area.isConnected) return
       toldDrawn.current = true
       onDrawn?.()
     }
     const images = [...area.querySelectorAll('img')]
-    if (images.some((image) => image.complete && image.naturalWidth > 0)) {
+    if (
+      stageResult.current === 'ready' ||
+      images.some((image) => image.complete && image.naturalWidth > 0)
+    ) {
       tell()
       return
     }
     area.addEventListener('load', tell, true)
     return () => area.removeEventListener('load', tell, true)
-  }, [hasSession, onDrawn])
+  }, [loaded, onDrawn, staged])
 
   // Lets fetch-ahead go when the view on screen first settles, even after an
   // early turn. A facing page counts too, and a failed image counts as settled
@@ -2238,13 +2561,13 @@ function App({
   // load. Once per mount, as `toldDrawn` is.
   useEffect(() => {
     const area = pageAreaRef.current
-    if (!hasSession || area === null || viewSettled) return
+    if (!loaded || area === null || viewSettled) return
     if (mode === 'scroll') {
       setViewSettled(true)
       return
     }
     return whenViewSettled(area, () => setViewSettled(true))
-  }, [hasSession, mode, viewSettled])
+  }, [loaded, mode, viewSettled])
 
   // O176: the load failed, so there is no reader to draw — `ReaderFailed`
   // says so and offers the way out. Here and not higher, for the reason every
@@ -2253,7 +2576,7 @@ function App({
   // always draws. What is asked of `failure` is whether there is one, and
   // never what it holds: an `Error` may carry no message, and that one is
   // drawn with an empty alert.
-  if (!session && failure !== undefined) {
+  if (!staged && !session && failure !== undefined) {
     return (
       <ReaderFailed
         failure={failure}
@@ -2304,6 +2627,7 @@ function App({
   // `nearestPaired` returned), and `takeOffered` is what resolves it into
   // the viewed edition and commits authority there.
   function take(slot: number) {
+    if (!interactive) return
     setEndAttempt((count) => count + 1)
     setSession((prev) =>
       prev
@@ -2316,6 +2640,7 @@ function App({
   // `navigate` directly — not `swap`. A tile is a destination the reader
   // chose, not another edition to peek at and return from.
   function goToSlot(slot: number) {
+    if (!interactive) return
     setEndAttempt((count) => count + 1)
     setSession((prev) =>
       prev ? { ...prev, state: navigate(prev.state, slot) } : prev,
@@ -2823,8 +3148,10 @@ function App({
   const finalGroup = grouped.at(-1)
   let comicEndView: ComicEndView | undefined
   if (
+    interactive &&
     work === session.work &&
-    at?.edition === state.authority &&
+    at &&
+    (at.edition === state.authority || onVolumeTransition) &&
     finalGroup &&
     (mode === 'scroll' || current === finalGroup) &&
     !pending &&
@@ -2854,6 +3181,7 @@ function App({
       ],
       urls,
       scroll: mode === 'scroll',
+      deferEdgeSave,
       selected: current === finalGroup,
       // D1(a): trailing skipped credits need no artwork, but the saved
       // position and evidence still name the edition's actual last slot.
@@ -3043,6 +3371,7 @@ function App({
    * whichever answer comes back.
    */
   function beginRegion(event: React.PointerEvent) {
+    if (!interactive) return
     // The press, for `gestures.ts` to read when it comes up. Recorded here
     // rather than measured again on release: where a press went *down* is
     // what a reader aimed, and the page area's box can change under a
@@ -3303,6 +3632,7 @@ function App({
    * id it was never a press of.
    */
   function endPress(event: React.PointerEvent) {
+    if (!interactive) return
     endRegion(event)
     const started = pressRef.current
     if (!started || started.pointerId !== event.pointerId) return
@@ -3346,7 +3676,22 @@ function App({
       case 'turn':
         // Physical, as the keys are. `readerIntent` is the one caller that
         // puts a step through `stepFor`, so the mirroring is inherited.
-        return readerIntentRef.current({ kind: 'step', by: gesture.by })
+        return readerIntentRef.current(
+          { kind: 'step', by: gesture.by },
+          {
+            interaction:
+              gesture.via === 'swipe'
+                ? 'swipe'
+                : event.pointerType === 'mouse'
+                  ? 'click'
+                  : 'tap',
+            anchor: pointerAnchor(
+              event.currentTarget,
+              event.clientX,
+              event.clientY,
+            ),
+          },
+        )
     }
   }
 
@@ -3372,6 +3717,7 @@ function App({
       src={pageAt}
       alt={altAt}
       observeEnd={comicEndView !== undefined && group === finalGroup}
+      eager={group === current && (staged || openingAtEnd)}
       hug={hugFor}
       buffered={buffered}
       decodeQueue={swapQueue}
@@ -3456,6 +3802,7 @@ function App({
         decodeQueue={swapQueue}
         cohort={pageCohort}
         fit={fitPrefs}
+        eager={staged}
       />
     ) : (
       <p className="compared-none">{label} has no page here.</p>
@@ -3521,6 +3868,7 @@ function App({
           ),
         )}
         fit={fitPrefs}
+        eager={staged}
         offers={gapView(edition, from)}
         viewing={edition}
         reading={effectiveReading}
@@ -3551,6 +3899,7 @@ function App({
       className="reader"
       data-fullscreen={fullscreen.active || undefined}
       ref={rootRef}
+      inert={!interactive}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -3560,7 +3909,7 @@ function App({
     >
       {/* O163, O173: the reader's heading and its tab's title, here rather
           than in the top bar, which is not drawn while the bars are down. */}
-      <ReaderHeading name={readerName(heading)} />
+      <ReaderHeading name={readerName(heading)} staged={staged} />
       <div
         className="page-area"
         style={{
@@ -3709,6 +4058,9 @@ function App({
               <div
                 key={i}
                 ref={i === currentIndex ? currentGroupRef : undefined}
+                data-comic-opening-group={
+                  staged && i === currentIndex ? '' : undefined
+                }
                 data-comic-scroll-slot={
                   g === finalGroup ? undefined : g.slots[0]
                 }
@@ -3783,18 +4135,26 @@ function App({
         {mode !== 'scroll' && panelMode !== 'edit' && !accountOpen && (
           <TurnButtons
             reading={effectiveReading}
-            onStep={(by) => readerIntentRef.current({ kind: 'step', by })}
+            onStep={(by) =>
+              readerIntentRef.current(
+                { kind: 'step', by },
+                { interaction: 'click' },
+              )
+            }
           />
         )}
       </div>
-      <ComicEndProgress
-        host={pageAreaRef}
-        view={comicEndView}
-        attempt={endAttempt}
-        fresh={fresh}
-        finished={finishedEdition}
-        write={writeProgress}
-      />
+      {!staged && (
+        <ComicEndProgress
+          host={pageAreaRef}
+          view={at?.edition === state.authority ? comicEndView : undefined}
+          attempt={endAttempt}
+          fresh={fresh}
+          finished={finishedEdition}
+          write={writeProgress}
+          enabled={interactive}
+        />
+      )}
       {at && annotationsPrefs.reveal && notesPlacement === 'below' && (
         <NoteList
           here={here}
@@ -4032,6 +4392,15 @@ function App({
       <div className="visually-hidden" aria-live="polite">
         {readouts.spoken}
       </div>
+      {!staged && (
+        <VolumeBoundaryBanner
+          state={boundary.bannerState}
+          anchor={boundary.anchor}
+          chromeVisible={chromeVisible}
+          animated={isAnimating(motionPrefs)}
+          onConfirm={boundary.confirmArmed}
+        />
+      )}
     </main>
   )
 }
