@@ -111,6 +111,8 @@ export interface PageViewProps {
    * settings panel says rather than a third behaviour of its own.
    */
   fit?: FitPrefs
+  /** The staged opening needs these images even before the reader is visible. */
+  eager?: boolean
   /**
    * Which edge of this box the page's artwork hugs — `pageStyle`'s own
    * parameter, threaded through unchanged. Defaults to `'centre'`, so single
@@ -156,6 +158,7 @@ export function PageView({
   onShown,
   fit,
   hug,
+  eager,
 }: PageViewProps) {
   const [shown, setShown] = useState(src)
   // Read inside `presentWhenDecoded`'s `stale` callback at decode-settle
@@ -255,7 +258,7 @@ export function PageView({
       }}
     >
       {/*
-        `loading="lazy"` only when unbuffered (scroll mode) — see
+        `loading="lazy"` only when unbuffered and outside the staged opening — see
         `PageViewProps.buffered`'s doc for why the two must not both apply to
         one mounted image. When `buffered` is true, `src` here is `shown`,
         which `presentWhenDecoded` only ever sets to an already-decoded,
@@ -268,8 +271,8 @@ export function PageView({
         src={displayed}
         alt={alt}
         data-comic-end-cell={endCell || undefined}
-        loading={buffered ? undefined : 'lazy'}
-        fetchPriority={buffered ? 'high' : undefined}
+        loading={eager ? 'eager' : buffered ? undefined : 'lazy'}
+        fetchPriority={buffered || eager ? 'high' : undefined}
         style={style}
         draggable={false}
       />

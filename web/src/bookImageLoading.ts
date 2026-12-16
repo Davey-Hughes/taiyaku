@@ -24,8 +24,8 @@ export function bookImageLoading(paged: boolean): 'lazy' | 'eager' {
 }
 
 /**
- * The addresses of the figures on the page or spread a paged book opened at
- * (`figuresShown`), which `figureLoading` leaves to be fetched at once.
+ * The addresses of the figures the book opens on (`figuresShown`), which
+ * `figureLoading` fetches at once even in the hidden staging scrollport.
  */
 export const OpeningFigures = createContext<ReadonlySet<string>>(new Set())
 
@@ -44,27 +44,30 @@ export function figureLoading(
   sized: boolean,
   opening: boolean,
 ): 'lazy' | 'eager' {
-  return sized && !opening ? 'lazy' : loading
+  if (opening) return 'eager'
+  return sized ? 'lazy' : loading
 }
 
 /**
- * The addresses of the figures `text` draws on the page or spread it shows,
+ * The images and addresses of the figures `text` draws in its scrollport,
  * in part or whole.
  */
-export function figuresShown(text: HTMLElement): Set<string> {
+export function figuresShown(text: HTMLElement): Map<HTMLImageElement, string> {
   const screen = text.getBoundingClientRect()
-  const shown = new Set<string>()
+  const shown = new Map<HTMLImageElement, string>()
   for (const figure of text.querySelectorAll('[data-figure]')) {
     const box = figure.getBoundingClientRect()
-    const address = figure.querySelector('img')?.getAttribute('src')
+    const image = figure.querySelector('img')
+    const address = image?.getAttribute('src')
     if (
+      image &&
       address &&
       box.right > screen.left &&
       box.left < screen.right &&
       box.bottom > screen.top &&
       box.top < screen.bottom
     ) {
-      shown.add(address)
+      shown.set(image, address)
     }
   }
   return shown

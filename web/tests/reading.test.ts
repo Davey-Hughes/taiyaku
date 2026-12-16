@@ -138,6 +138,121 @@ describe('restore', () => {
   })
 })
 
+describe('restore on a volume handoff', () => {
+  const resolver = fakeResolver({ en: whole(20), jp: whole(16) }, {})
+  const carriedEdition = 'jp'
+
+  it.each([
+    [undefined, { authority: 'jp', slot: 0, viewing: 'jp' }],
+    [
+      { edition: 'jp', slot: 12 },
+      { authority: 'jp', slot: 12, viewing: 'jp' },
+    ],
+    [
+      { edition: 'en', slot: 12 },
+      { authority: 'en', slot: 12, viewing: 'jp' },
+    ],
+    [
+      { edition: 'en', slot: 20 },
+      { authority: 'jp', slot: 0, viewing: 'jp' },
+    ],
+    [
+      { edition: 'en', slot: -1 },
+      { authority: 'jp', slot: 0, viewing: 'jp' },
+    ],
+    [
+      { edition: 'missing', slot: 12 },
+      { authority: 'jp', slot: 0, viewing: 'jp' },
+    ],
+  ])('carries jp when the stored position is %j', (progress, expected) => {
+    expect(restore(progress, 'en', resolver, { carriedEdition })).toEqual(
+      expected,
+    )
+  })
+
+  it('restores normally when the carried edition is missing', () => {
+    expect(
+      restore({ edition: 'en', slot: 12 }, 'jp', resolver, {
+        carriedEdition: 'missing',
+      }),
+    ).toEqual({ authority: 'en', slot: 12, viewing: 'en' })
+  })
+
+  it('lands at the end of the carried edition over saved progress', () => {
+    expect(
+      restore({ edition: 'en', slot: 12 }, 'en', resolver, {
+        carriedEdition,
+        landAtEnd: true,
+      }),
+    ).toEqual({ authority: 'jp', slot: 15, viewing: 'jp' })
+  })
+
+  it('lands at the end of the saved edition even when its saved slot is stale', () => {
+    expect(
+      restore({ edition: 'jp', slot: 20 }, 'en', resolver, { landAtEnd: true }),
+    ).toEqual({ authority: 'jp', slot: 15, viewing: 'jp' })
+  })
+
+  it('lands at the end of the hub when neither edition exists', () => {
+    expect(
+      restore({ edition: 'gone', slot: 12 }, 'en', resolver, {
+        carriedEdition: 'missing',
+        landAtEnd: true,
+      }),
+    ).toEqual({ authority: 'en', slot: 19, viewing: 'en' })
+  })
+})
+
+describe('restore on a comic handoff into a mixed-format volume', () => {
+  const resolver = fakeResolver(
+    { novel: whole(20), empty: whole(0), raw: whole(8), translated: whole(10) },
+    {},
+  )
+  const comicEditionKeys = ['removed', 'empty', 'raw', 'translated']
+
+  it('starts at the first comic with pages when the hub is an EPUB', () => {
+    expect(restore(undefined, 'novel', resolver, { comicEditionKeys })).toEqual(
+      { authority: 'raw', slot: 0, viewing: 'raw' },
+    )
+  })
+
+  it('keeps the comic hub over another eligible default and rejects an EPUB carry', () => {
+    expect(
+      restore(undefined, 'translated', resolver, {
+        carriedEdition: 'novel',
+        comicEditionKeys,
+      }),
+    ).toEqual({ authority: 'translated', slot: 0, viewing: 'translated' })
+  })
+
+  it('starts the carried comic without interpreting an EPUB bookmark as comic progress', () => {
+    expect(
+      restore({ edition: 'novel', slot: 5 }, 'novel', resolver, {
+        carriedEdition: 'translated',
+        comicEditionKeys,
+      }),
+    ).toEqual({ authority: 'translated', slot: 0, viewing: 'translated' })
+  })
+
+  it('keeps the saved comic bookmark as authority while showing the carried comic', () => {
+    expect(
+      restore({ edition: 'raw', slot: 5 }, 'novel', resolver, {
+        carriedEdition: 'translated',
+        comicEditionKeys,
+      }),
+    ).toEqual({ authority: 'raw', slot: 5, viewing: 'translated' })
+  })
+
+  it('lands backward at the default comic ending when the saved edition is an EPUB', () => {
+    expect(
+      restore({ edition: 'novel', slot: 5 }, 'novel', resolver, {
+        comicEditionKeys,
+        landAtEnd: true,
+      }),
+    ).toEqual({ authority: 'raw', slot: 7, viewing: 'raw' })
+  })
+})
+
 // Nearly free and nearly tautological as written: `swap` only sets `viewing`,
 // so this cannot fail while `swap` stays one line. It earns its place anyway,
 // as the regression guard for the day someone "optimises" `swap` to resolve

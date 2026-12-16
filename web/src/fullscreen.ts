@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 
 export interface FullscreenElement {
   requestFullscreen?: () => Promise<void> | void
@@ -20,6 +28,10 @@ export interface FullscreenState {
   active: boolean
   toggle: () => void
 }
+
+export const ReaderFullscreen = createContext<FullscreenState | undefined>(
+  undefined,
+)
 
 function defaultDoc(): FullscreenDoc | undefined {
   return typeof document === 'undefined' ? undefined : document
@@ -157,15 +169,19 @@ function enterReaderFullscreen(
 
 /**
  * Tracks browser fullscreen state via `fullscreenchange` /
- * `webkitfullscreenchange` and exits fullscreen when the caller unmounts.
+ * `webkitfullscreenchange` and exits fullscreen when its owner unmounts.
  */
-export function useFullscreen(): FullscreenState {
+export function useFullscreen({
+  ownsSession = true,
+  escapeEnabled = true,
+} = {}): FullscreenState {
   const supported = canFullscreen()
   const [active, setActive] = useState(() => isFullscreen())
   const toggleRef = useRef<() => void>(() => {})
   const toggle = useCallback(() => toggleRef.current(), [])
 
   useEffect(() => {
+    if (!ownsSession) return
     let leftBeforeEntry = false
     let entering = false
     toggleRef.current = () => {
@@ -191,6 +207,21 @@ export function useFullscreen(): FullscreenState {
       if (active) entering = false
       setActive(active)
     }
+    sync()
+    document.addEventListener('fullscreenchange', sync)
+    document.addEventListener('webkitfullscreenchange', sync)
+    return () => {
+      document.removeEventListener('fullscreenchange', sync)
+      document.removeEventListener('webkitfullscreenchange', sync)
+      toggleRef.current = () => {}
+      leftBeforeEntry = fullscreenElement(document) !== document.documentElement
+      if (!leftBeforeEntry) exitFullscreen()
+    }
+  }, [ownsSession])
+
+  // Switch Escape ownership in the same commit as the host's capture handler.
+  useLayoutEffect(() => {
+    if (!ownsSession || !escapeEnabled) return
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !isFullscreen()) return
       // Local controls can consume Escape before it bubbles to the reader.
@@ -198,19 +229,18 @@ export function useFullscreen(): FullscreenState {
       event.stopImmediatePropagation()
       exitFullscreen()
     }
-    sync()
-    document.addEventListener('fullscreenchange', sync)
-    document.addEventListener('webkitfullscreenchange', sync)
     window.addEventListener('keydown', onEscape, true)
-    return () => {
-      document.removeEventListener('fullscreenchange', sync)
-      document.removeEventListener('webkitfullscreenchange', sync)
-      window.removeEventListener('keydown', onEscape, true)
-      toggleRef.current = () => {}
-      leftBeforeEntry = fullscreenElement(document) !== document.documentElement
-      if (!leftBeforeEntry) exitFullscreen()
-    }
-  }, [])
+    return () => window.removeEventListener('keydown', onEscape, true)
+  }, [ownsSession, escapeEnabled])
 
   return { supported, active, toggle }
+}
+
+export function useReaderFullscreen(staged: boolean, interactive: boolean) {
+  const shared = useContext(ReaderFullscreen)
+  const standalone = useFullscreen({
+    ownsSession: shared === undefined && !staged,
+    escapeEnabled: interactive,
+  })
+  return shared ?? standalone
 }

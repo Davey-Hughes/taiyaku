@@ -1,28 +1,27 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { whenViewSettled } from '../src/firstView'
+import { whenOpeningImagesReady, whenViewSettled } from '../src/firstView'
+import { deferred } from './support/async'
+
+afterEach(() => {
+  document.body.replaceChildren()
+})
+
+function drawn(...srcs: string[]) {
+  const area = document.createElement('div')
+  const images = srcs.map((src) => {
+    const image = document.createElement('img')
+    image.setAttribute('src', src)
+    return image
+  })
+  area.append(...images)
+  document.body.append(area)
+  return { area, images }
+}
+
+const fire = (image: HTMLImageElement, event: 'load' | 'error') =>
+  image.dispatchEvent(new Event(event))
 
 describe('whenViewSettled', () => {
-  afterEach(() => {
-    document.body.replaceChildren()
-  })
-
-  /** A page area in the document holding one image per `src`. */
-  function drawn(...srcs: string[]) {
-    const area = document.createElement('div')
-    const images = srcs.map((src) => {
-      const image = document.createElement('img')
-      image.setAttribute('src', src)
-      return image
-    })
-    area.append(...images)
-    document.body.append(area)
-    return { area, images }
-  }
-
-  /** `event`, fired at `image` as the browser fires it: it does not bubble. */
-  const fire = (image: HTMLImageElement, event: 'load' | 'error') =>
-    image.dispatchEvent(new Event(event))
-
   it('settles at once with no image', () => {
     const { area } = drawn()
     const settle = vi.fn()
@@ -85,4 +84,114 @@ describe('whenViewSettled', () => {
     fire(images[0], 'load')
     expect(settle).not.toHaveBeenCalled()
   })
+})
+
+describe('whenOpeningImagesReady', () => {
+  function watch(area: HTMLElement, images: () => HTMLImageElement[]) {
+    const ready = vi.fn()
+    const failed = vi.fn()
+    const stop = whenOpeningImagesReady(area, images, ready, failed)
+    return { ready, failed, stop }
+  }
+
+  it('waits for both the cached opening image and the newly loaded image to decode', async () => {
+    const { area, images } = drawn('/p/2', '/p/3')
+    const cached = deferred<void>()
+    const loaded = deferred<void>()
+    Object.defineProperties(images[0], {
+      complete: { value: true },
+      naturalWidth: { value: 600 },
+      decode: { value: () => cached.promise },
+    })
+    images[1].decode = () => loaded.promise
+    const { ready, failed } = watch(area, () => images)
+    fire(images[1], 'load')
+    loaded.resolve()
+    await loaded.promise
+    expect(ready).not.toHaveBeenCalled()
+    cached.resolve()
+    await cached.promise
+    fire(images[1], 'error')
+    expect(ready).toHaveBeenCalledOnce()
+    expect(failed).not.toHaveBeenCalled()
+  })
+
+  it.each(['no image', 'cached error', 'load error', 'decode error'] as const)(
+    'reports an unusable opening once: %s',
+    async (failure) => {
+      const { area, images } = drawn('/p/2')
+      const [image] = images
+      if (failure === 'cached error') {
+        Object.defineProperty(image, 'complete', { value: true })
+      }
+      const decoding = deferred<void>()
+      image.decode = () => decoding.promise
+      const { ready, failed } = watch(area, () =>
+        failure === 'no image' ? [] : images,
+      )
+      if (failure === 'decode error') {
+        fire(image, 'load')
+        decoding.reject(new Error('undecodable'))
+        await decoding.promise.catch(() => {})
+      } else if (failure === 'load error') {
+        fire(image, 'error')
+      }
+      expect(failed).toHaveBeenCalledOnce()
+      fire(image, 'error')
+      expect(failed).toHaveBeenCalledOnce()
+      expect(ready).not.toHaveBeenCalled()
+    },
+  )
+
+  it('accepts a successful load when the browser has no decode method', () => {
+    const { area, images } = drawn('/p/2')
+    Object.defineProperty(images[0], 'decode', { value: undefined })
+    const { ready, failed } = watch(area, () => images)
+    expect(ready).not.toHaveBeenCalled()
+    fire(images[0], 'load')
+    expect(ready).toHaveBeenCalledOnce()
+    expect(failed).not.toHaveBeenCalled()
+  })
+
+  it.each(['resolves', 'rejects'] as const)(
+    'ignores a replaced image source when its old decode %s',
+    async (outcome) => {
+      const { area, images } = drawn('/p/2')
+      const [image] = images
+      const old = deferred<void>()
+      const replacement = deferred<void>()
+      image.decode = () =>
+        image.src.endsWith('/p/2') ? old.promise : replacement.promise
+      const { ready, failed } = watch(area, () => images)
+      fire(image, 'load')
+      image.src = '/p/3'
+      fire(image, 'load')
+      if (outcome === 'resolves') old.resolve()
+      else old.reject(new Error('source replaced'))
+      await old.promise.catch(() => {})
+      expect(ready).not.toHaveBeenCalled()
+      expect(failed).not.toHaveBeenCalled()
+      replacement.resolve()
+      await replacement.promise
+      expect(ready).toHaveBeenCalledOnce()
+    },
+  )
+
+  it.each(['cancelled', 'detached'] as const)(
+    'does not promote a %s stage after decode',
+    async (state) => {
+      const { area, images } = drawn('/p/2')
+      const decoding = deferred<void>()
+      images[0].decode = () => decoding.promise
+      const { ready, failed, stop } = watch(area, () => images)
+      fire(images[0], 'load')
+      if (state === 'cancelled') stop()
+      else area.remove()
+      decoding.resolve()
+      await decoding.promise
+      expect(ready).not.toHaveBeenCalled()
+      expect(failed).not.toHaveBeenCalled()
+      stop()
+    },
+  )
 })

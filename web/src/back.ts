@@ -230,17 +230,17 @@ interface Reading {
 
 /**
  * The screen's way back, named for where it goes. Given a reader's series
- * page (O431): a step back where that page is under the reader, else the page
- * in the reader's place; and the page put under the reader, once, as it is
- * given or at the first input. Given `putsUnder` false too, the other value
- * of O431's setting, nothing is put there, and the rule below holds where the
- * page is not under. Otherwise a step back, named for the entry it was pushed
- * from, else its own entry's `CAME_FROM`, or "Back"; else a push of the last
- * Library view drawn, marked to land at its kept scroll, or of `/`.
+ * page (O431), step back to it if it is under the reader or replace the
+ * reader with it. `putsUnder` can arrange that entry once, when the series
+ * arrives or at the first input. Otherwise step back to the entry the route
+ * was pushed from, its `CAME_FROM`, or "Back"; failing that, push the last
+ * Library view at its kept scroll, or `/`.
+ * `inputLocked` suspends inserting the series page without changing the way out.
  */
 export function useBack(
   seriesPage?: string,
   putsUnder = true,
+  inputLocked = false,
 ): Destination & {
   go: () => void
   /** Whether it goes to `seriesPage`. */
@@ -249,6 +249,11 @@ export function useBack(
   const { key, pathname, search, hash, state } = useLocation()
   const arrival = useNavigationType()
   const navigate = useNavigate()
+  const rewritePaused = useRef(inputLocked)
+  // Unlocking must not treat the activation from Cancel as the first input.
+  useLayoutEffect(() => {
+    rewritePaused.current = inputLocked
+  }, [inputLocked])
   // Whether a press has gone, until another entry is drawn: the browser's
   // Back lands a moment after it is asked for, and a push is drawn in a
   // transition, so this screen still takes presses after one, and a second
@@ -265,11 +270,8 @@ export function useBack(
       left.current = false
   }, [key])
   const reading = useRef<Reading>({ path: '', drewAt: 0, settled: false })
-  // The reader on screen: its path and when it was drawn, set as it is
-  // drawn. `Routes.tsx` mounts this hook afresh for each slug; the reset on
-  // a new path also keeps a caller that holds the hook across readers from
-  // handing one reader's state to the next. Kept through StrictMode's second
-  // run, which keeps the path.
+  // A host can hold this hook across readers: reset the input window for each
+  // path without resetting it on StrictMode's second run for the same path.
   useLayoutEffect(() => {
     if (reading.current.path === pathname) return
     reading.current = {
@@ -323,14 +325,22 @@ export function useBack(
     const activation = () =>
       (navigator as { userActivation?: Activation }).userActivation
     const drawnFor = performance.now() - now.drewAt
-    if (rewritesAtAnswer(activation(), navigator.userAgent, drawnFor)) {
+    if (
+      !rewritePaused.current &&
+      rewritesAtAnswer(activation(), navigator.userAgent, drawnFor)
+    ) {
       rewrite()
       return
     }
     // On `window` as it is captured, before the way out's handlers, which
     // bubble: `L`'s way out then finds the series page under the reader.
     const hear = (event: Event) => {
-      if (!now.settled && countsAsInput(event, activation())) rewrite()
+      if (
+        !rewritePaused.current &&
+        !now.settled &&
+        countsAsInput(event, activation())
+      )
+        rewrite()
     }
     for (const type of INPUTS) window.addEventListener(type, hear, true)
     return () => {

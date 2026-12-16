@@ -43,7 +43,13 @@ beyond React since the project began, spec C1 §1:
 | `/` | the library grid — `Library.tsx`: a continue strip, three filter chips and an `added` sort, all client-side over `library.ts`'s `/api/library/*` client, under a search bar. `?library=N` narrows the grid and the search to one library. The search bar is `SearchBar.tsx` over `searchHits.ts`: `?q=` in the URL, debounced through `debounce.ts` at the reader's own 250 ms, and while it holds a query its hits replace the grid and the chips, the sort and the continue strip go. Migration 8 tokenises both FTS5 indexes `trigram`, answering any query of three characters or more in either script; `browse::search`'s `LIKE` path answers the two `trigram` cannot. The grid and the hits are both `SeriesGrid.tsx` |
 | `/series/:id` | one series and its volumes — `Series.tsx`: a grid or a table layout, an edition selector that dims a volume rather than removing it, and an optional `i` panel naming a verdict and a paired count from `/api/library/works/{slug}` |
 | `/search` | a redirect — `Search.tsx`: to `/` with its `q` and `library`, so an old search link lands on the search bar with its hits |
-| `/read/:work` | the reader (`App.tsx`), keyed by the slug in the URL so a swap between works remounts rather than trying to stay one component |
+| `/read/:work` | the comic reader (`App.tsx`) |
+| `/book/:work` | the EPUB reader (`BookReader.tsx`) |
+
+`ReaderSessionHost.tsx` keeps fullscreen across both readers' volume
+handoffs. It mounts the adjacent work in a hidden slot, keeps the current
+volume visible until the other is ready, then promotes the same mounted
+reader and replaces the URL.
 
 `Sidebar.tsx` draws the Libraries heading and list; `Shell.tsx` puts the build's label (`VersionLabel.tsx`), More (`AccountMenu.tsx`) and the theme switch at its foot, in that order, wraps every screen but the reader and the `/search` redirect, and owns the one status fetch they need. The browse preferences are behind the View button on the Library view and on a series page (`ViewMenu.tsx`), generated from `browseModule.ts` exactly as `Settings.tsx` is generated from the reader's module registry.
 

@@ -976,6 +976,41 @@ describe('progressSaved', () => {
     expect(await settledYet(waited)).toBe(true)
   })
 
+  it('orders handoff completion after pending saves for the same work', async () => {
+    const earlier = deferred<Response>()
+    const outgoing = deferred<Response>()
+    const unrelated = deferred<Response>()
+    const fetch = vi
+      .fn()
+      .mockReturnValueOnce(earlier.promise)
+      .mockReturnValueOnce(unrelated.promise)
+      .mockReturnValueOnce(outgoing.promise)
+    vi.stubGlobal('fetch', fetch)
+    const first = save(1)
+    const other = putProgress('other', { edition: 'raw', slot: 2 })
+    const completed = putProgress(
+      'w',
+      { edition: 'raw', slot: 5 },
+      { afterPending: true },
+    )
+    try {
+      expect(fetch).toHaveBeenCalledTimes(2)
+      earlier.resolve(saved())
+      await first
+      expect(await settledYet(completed)).toBe(false)
+      expect(fetch).toHaveBeenCalledTimes(3)
+      unrelated.resolve(saved())
+      await other
+      expect(await settledYet(progressSaved())).toBe(false)
+      outgoing.resolve(saved())
+      await completed
+    } finally {
+      earlier.resolve(saved())
+      outgoing.resolve(saved())
+      unrelated.resolve(saved())
+    }
+  })
+
   it('settles once a failing save has failed, not while it is still reading the failure, and does not reject', async () => {
     const answers = heldFetch()
     const sent = save(1)

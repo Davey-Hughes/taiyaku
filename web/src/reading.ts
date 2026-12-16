@@ -18,16 +18,21 @@ export interface ReadingState {
   viewing: string
 }
 
+export interface VolumeHandoff {
+  readonly carriedEdition?: string
+  readonly comicEditionKeys?: readonly string[]
+  readonly landAtEnd?: boolean
+}
+
 /**
  * Where to start: at stored progress if there is any, or slot 0 of the hub
- * if there is none.
+ * if there is none. A handoff can show a different edition without changing
+ * a valid saved position, or land explicitly at the end of the volume.
  *
  * `progress` is `undefined` exactly when the server answered its `GET` with
  * 204 — nothing recorded — not when a fetch failed; `App.tsx`'s load effect
- * is what tells those apart. `authority` and `viewing` both become the
- * stored edition, matching every other place in this module: a position is
- * always read while looking at the edition it authorises, never at the hub
- * on its behalf.
+ * is what tells those apart. By default, `authority` and `viewing` both
+ * become the stored edition.
  *
  * Validated against `resolver` before being trusted — a stored position is
  * data written on one load and read back on a later one, and the sidecar in
@@ -58,11 +63,54 @@ export function restore(
   progress: StoredProgress | undefined,
   hub: string,
   resolver: Resolver,
+  handoff?: VolumeHandoff,
 ): ReadingState {
-  if (!progress) return { authority: hub, slot: 0, viewing: hub }
-  const count = resolver.slotCount(progress.edition)
-  if (count === undefined) return { authority: hub, slot: 0, viewing: hub }
-  if (progress.slot < 0 || progress.slot >= count) {
+  const eligible = handoff?.comicEditionKeys
+  const allows = (edition: string) => eligible?.includes(edition) ?? true
+  const fallback = allows(hub)
+    ? hub
+    : eligible?.find((key) => (resolver.slotCount(key) ?? 0) > 0)
+  if (fallback === undefined)
+    throw new Error('No comic edition for this volume')
+  const requested = handoff?.carriedEdition
+  const carried =
+    requested !== undefined &&
+    allows(requested) &&
+    resolver.slotCount(requested) !== undefined
+      ? requested
+      : undefined
+  const savedCount =
+    progress && allows(progress.edition)
+      ? resolver.slotCount(progress.edition)
+      : undefined
+  if (handoff?.landAtEnd) {
+    const edition =
+      carried ??
+      (progress && savedCount !== undefined ? progress.edition : fallback)
+    const count = resolver.slotCount(edition)!
+    return {
+      authority: edition,
+      slot: Math.max(0, count - 1),
+      viewing: edition,
+    }
+  }
+  if (carried !== undefined) {
+    if (
+      progress &&
+      savedCount !== undefined &&
+      0 <= progress.slot &&
+      progress.slot < savedCount
+    )
+      return {
+        authority: progress.edition,
+        slot: progress.slot,
+        viewing: carried,
+      }
+    return { authority: carried, slot: 0, viewing: carried }
+  }
+  if (!progress || savedCount === undefined)
+    return { authority: fallback, slot: 0, viewing: fallback }
+  if (progress.slot < 0 || progress.slot >= savedCount) {
     return { authority: progress.edition, slot: 0, viewing: progress.edition }
   }
   return {

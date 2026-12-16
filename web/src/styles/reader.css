@@ -1733,3 +1733,180 @@ button.reader-secret:hover {
   margin: auto;
   padding: var(--space-4);
 }
+
+/* A staged reader needs its final viewport to lay out before promotion. */
+.reader-stage-hidden {
+  position: fixed;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.volume-boundary-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 25;
+  padding-top: max(20px, env(safe-area-inset-top, 0px));
+  padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
+}
+
+.volume-boundary-overlay[data-chrome-visible] {
+  padding-top: calc(
+    env(safe-area-inset-top, 0px) +
+    var(--reader-top-bar, 52px) +
+    10px
+  );
+  padding-bottom: calc(
+    env(safe-area-inset-bottom, 0px) +
+    var(--reader-bottom-bar, 51px) +
+    10px
+  );
+}
+
+.volume-boundary-pill-anchor {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+}
+
+.volume-boundary-pill {
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color-scheme: dark;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  color: var(--text);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 2px 12px
+    color-mix(in srgb, var(--reader-ground) 30%, transparent);
+  font: inherit;
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.volume-boundary-pill-armed {
+  display: flex;
+  align-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+  overflow-wrap: normal;
+}
+
+.volume-boundary-action {
+  max-width: calc(100% - 1rem);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.volume-boundary-pill-armed > [aria-hidden] {
+  flex: none;
+  margin-inline: 4px;
+}
+
+.volume-boundary-pill-armed:focus-visible,
+.volume-boundary-cancel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.volume-boundary-pill[data-animated] {
+  animation: volume-boundary-appear 150ms ease-out both;
+}
+
+@keyframes volume-boundary-appear {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.volume-boundary-loading {
+  position: fixed;
+  z-index: 25;
+  left: 50%;
+  bottom: max(
+    20px,
+    calc(
+      env(safe-area-inset-bottom, 0px) +
+      var(--volume-loading-bottom-clearance, 0px)
+    )
+  );
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+}
+
+.volume-boundary-spinner {
+  flex: none;
+  width: 0.8em;
+  height: 0.8em;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: volume-boundary-spin 900ms linear infinite;
+}
+
+@keyframes volume-boundary-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+.volume-boundary-cancel {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .volume-boundary-pill[data-animated],
+  .volume-boundary-spinner {
+    animation: none;
+  }
+}
+
+.handoff-error-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 26;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  color-scheme: dark;
+  background: color-mix(in srgb, var(--reader-ground) 65%, transparent);
+}
+
+.handoff-error-dialog {
+  box-sizing: border-box;
+  width: min(100%, 28rem);
+  max-height: 100%;
+  overflow: auto;
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+}

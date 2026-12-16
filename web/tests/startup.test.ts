@@ -105,6 +105,26 @@ describe('openWork', () => {
     expect(session.state).toEqual({ authority: 'b', slot: 4, viewing: 'b' })
   })
 
+  it('opens at the carried ending and seeds previous from the restored authority', async () => {
+    const { ports } = scripted({
+      sidecar: async () => ({
+        json: sidecar({
+          editions: { en: {}, jp: {} },
+          hub: 'en',
+          alignments: [],
+        }),
+      }),
+      resolve: async () => fakeResolver({ en: whole(20), jp: whole(16) }, {}),
+      progress: async () => ({ edition: 'en', slot: 12 }),
+    })
+    const { session } = await openWork(ports, 'gotoubun', {
+      carriedEdition: 'jp',
+      landAtEnd: true,
+    })
+    expect(session.state).toEqual({ authority: 'jp', slot: 15, viewing: 'jp' })
+    expect(session.previous).toBe('en')
+  })
+
   /**
    * Why the stored position is applied only once the resolver is built,
    * though the two are read at once: `restore` checks a stored slot against

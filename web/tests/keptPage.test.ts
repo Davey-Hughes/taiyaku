@@ -213,6 +213,32 @@ describe('arrive', () => {
   )
 
   it.each([
+    ['/read/vol-2', '/series/7?edition=jp', true],
+    ['/read/other-edition', '/series/7?edition=en', false],
+    ['/read/other-series', '/series/8?edition=jp', false],
+  ])(
+    'on replace to %s with beneath %s, keeps the hidden page: %s',
+    (path, beneath, keepsPage) => {
+      const address = '/series/7?edition=jp'
+      const series: Arrival = { at: loc(address, 's7', Push), idx: 1 }
+      const first: Arrival = {
+        at: loc('/read/vol-1', 'r1', Push, mark(address)),
+        idx: 2,
+      }
+      const reading = readerDrew(arrive(firstPages(series), first, true))
+      const replacement: Arrival = {
+        at: loc(path, 'r2', Replace, mark(beneath)),
+        idx: 2,
+      }
+
+      const pages = arrive(reading, replacement, true)
+
+      expect(pages.page?.id).toBe(keepsPage ? 0 : undefined)
+      expect(pages.pending).toBe(keepsPage ? undefined : beneath)
+    },
+  )
+
+  it.each([
     ['the page kept', READING, '/series/7?edition=en'],
     ['the page built', BUILT, BUILT_AT],
     ['the address pending', PENDING, '/series/7?edition=en'],

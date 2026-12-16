@@ -789,27 +789,30 @@ describe('a reader that reports its series — O431', () => {
    * Another work's reader starts with no series: the one reported here is
    * the work's it was reported for.
    */
-  it('keeps the series a reader reported to its own work', async () => {
-    let navigate: ReturnType<typeof useNavigate> | undefined
-    function Nav() {
-      navigate = useNavigate()
-      return null
-    }
-    const host = mount(
-      <MemoryRouter initialEntries={['/read/one']}>
-        <AppRoutes />
-        <Nav />
-      </MemoryRouter>,
-    )
-    await pressed(host, 'in-series')
-    const named = [word(host)]
-    await act(async () => {
-      await navigate?.('/read/two')
-    })
-    named.push(word(host))
-    expect(named).toEqual(['Series', 'Library'])
-    await flush()
-  })
+  it.each(READERS)(
+    'keeps the series a %s reported to its own work',
+    async (_reader, path) => {
+      let navigate: ReturnType<typeof useNavigate> | undefined
+      function Nav() {
+        navigate = useNavigate()
+        return null
+      }
+      const host = mount(
+        <MemoryRouter initialEntries={[path]}>
+          <AppRoutes />
+          <Nav />
+        </MemoryRouter>,
+      )
+      await pressed(host, 'in-series')
+      const named = [word(host)]
+      await act(async () => {
+        await navigate?.(path.replace('/one', '/two'))
+      })
+      named.push(word(host))
+      expect(named).toEqual(['Series', 'Library'])
+      await flush()
+    },
+  )
 
   /** The Library view's "Back from reading" (O431), stored where the shell keeps it. */
   const storeBackFromReading = (value: string) =>
