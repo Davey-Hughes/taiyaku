@@ -1,6 +1,6 @@
 import CoreGraphics
-import CryptoKit
 import Foundation
+import OPDSClient
 
 #if canImport(UIKit)
 import SwiftUI
@@ -10,21 +10,9 @@ import UIKit
 
 /// Computes deterministic, non-secret cache and task identifiers incorporating credential fingerprints.
 public enum CoverImageCacheKey {
-    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-
     /// Returns a stable SHA-256 hex fingerprint of `authHeader`, or `"none"` when absent.
     public static func authFingerprint(for authHeader: String?) -> String {
-        guard let authHeader, !authHeader.isEmpty else {
-            return "none"
-        }
-        let digest = SHA256.hash(data: Data(authHeader.utf8))
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(64)
-        for byte in digest {
-            bytes.append(hexDigits[Int(byte >> 4)])
-            bytes.append(hexDigits[Int(byte & 0x0F)])
-        }
-        return String(decoding: bytes, as: UTF8.self)
+        AuthenticatedSessionPool.authFingerprint(for: authHeader)
     }
 
     /// Returns the cache key for `(url, authHeader)`, or `nil` when `url` is absent.
@@ -39,25 +27,29 @@ public enum CoverImageCacheKey {
     }
 }
 
-/// Builds cover fetch `URLRequest`s and provides a non-caching `URLSession` so `URLCache.shared`
-/// never serves stale cover responses across credential changes (`CoverImageCache` caches decoded images).
+/// Builds cover fetch `URLRequest`s and resolves credential-scoped ephemeral `URLSession`s so
+/// `URLCache.shared` and `HTTPCookieStorage.shared` never leak responses or cookies across
+/// credential changes (`CoverImageCache` caches decoded images).
 public enum CoverImageRequestBuilder {
     public static func makeRequest(url: URL, authHeader: String?) -> URLRequest {
+        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = hasAuth
         if let authHeader, !authHeader.isEmpty {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
         }
         return request
     }
 
-    public static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    public static var session: URLSession {
+        AuthenticatedSessionPool.shared.cookieLessSession
+    }
+
+    public static func session(for authHeader: String?) -> URLSession {
+        AuthenticatedSessionPool.shared.session(for: authHeader)
+    }
 }
 
 /// Thread-safe in-memory cache for cover thumbnails fetched with optional authentication headers.
@@ -324,7 +316,10 @@ public struct AuthenticatedCoverImage: View {
                 }.value
             } else {
                 let request = CoverImageRequestBuilder.makeRequest(url: url, authHeader: authHeader)
-                let (responseData, response) = try await CoverImageRequestBuilder.session.data(for: request)
+                let (responseData, response) = try await AuthenticatedSessionPool.shared.data(
+                    for: request,
+                    authHeader: authHeader
+                )
                 guard let http = response as? HTTPURLResponse,
                       (200...299).contains(http.statusCode)
                 else {

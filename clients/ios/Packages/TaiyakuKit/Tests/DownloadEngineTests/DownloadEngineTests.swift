@@ -712,6 +712,33 @@ struct DownloadEngineTests {
         let config = bgTransport.makeSessionConfiguration()
         #expect(config.identifier == "dev.taiyaku.downloads")
         #expect(config.isDiscretionary == false)
+        #expect(config.httpShouldSetCookies == false)
+        #expect(config.httpCookieAcceptPolicy == .never)
+        #expect(config.httpCookieStorage == nil)
+
+        let authedDownloadRequest = BackgroundURLSessionTransport.makeURLRequest(
+            for: DownloadRequest(
+                id: "dl-authed",
+                remoteURL: URL(string: "https://komga.example/books/1/file")!,
+                authHeader: "Basic dXNlcjpwYXNz",
+                resumeData: nil,
+                attempt: 1
+            )
+        )
+        #expect(authedDownloadRequest.httpShouldHandleCookies == false)
+        #expect(authedDownloadRequest.value(forHTTPHeaderField: "Authorization") == "Basic dXNlcjpwYXNz")
+
+        let unauthedDownloadRequest = BackgroundURLSessionTransport.makeURLRequest(
+            for: DownloadRequest(
+                id: "dl-unauthed",
+                remoteURL: URL(string: "https://komga.example/books/1/file")!,
+                authHeader: nil,
+                resumeData: nil,
+                attempt: 1
+            )
+        )
+        #expect(unauthedDownloadRequest.httpShouldHandleCookies == false)
+        #expect(unauthedDownloadRequest.value(forHTTPHeaderField: "Authorization") == nil)
 
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }

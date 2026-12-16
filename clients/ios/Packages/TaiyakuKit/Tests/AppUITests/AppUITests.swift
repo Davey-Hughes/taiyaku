@@ -399,25 +399,36 @@ struct AppUITests {
     @Test("CoverImageRequestBuilder bypasses URLCache and attaches Authorization header only when non-empty")
     func testCoverImageRequestBuilderBypassesURLCacheAndSetsAuthHeader() {
         let url = URL(string: "https://taiyaku.example.com/api/cover/42")!
-        let auth = SourceCredentials.apiKey("tyk_cover_secret").authorizationHeaderValue
+        let auth = SourceCredentials.apiKey("tyk_cover_secret_\(UUID().uuidString)").authorizationHeaderValue
 
         let authed = CoverImageRequestBuilder.makeRequest(url: url, authHeader: auth)
         #expect(authed.url == url)
         #expect(authed.httpMethod == "GET")
         #expect(authed.cachePolicy == .reloadIgnoringLocalCacheData)
         #expect(authed.value(forHTTPHeaderField: "Authorization") == auth)
+        #expect(authed.httpShouldHandleCookies == true)
 
         let unauthed = CoverImageRequestBuilder.makeRequest(url: url, authHeader: nil)
         #expect(unauthed.httpMethod == "GET")
         #expect(unauthed.cachePolicy == .reloadIgnoringLocalCacheData)
         #expect(unauthed.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(unauthed.httpShouldHandleCookies == false)
 
         let emptyAuth = CoverImageRequestBuilder.makeRequest(url: url, authHeader: "")
         #expect(emptyAuth.cachePolicy == .reloadIgnoringLocalCacheData)
         #expect(emptyAuth.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(emptyAuth.httpShouldHandleCookies == false)
 
         #expect(CoverImageRequestBuilder.session.configuration.urlCache == nil)
         #expect(CoverImageRequestBuilder.session.configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(CoverImageRequestBuilder.session.configuration.httpShouldSetCookies == false)
+        #expect(CoverImageRequestBuilder.session.configuration.httpCookieAcceptPolicy == .never)
+        #expect(CoverImageRequestBuilder.session.configuration.httpCookieStorage == nil)
+
+        defer { AuthenticatedSessionPool.shared.invalidate(authHeader: auth) }
+        #expect(CoverImageRequestBuilder.session(for: auth) === AuthenticatedSessionPool.shared.session(for: auth))
+        #expect(CoverImageRequestBuilder.session(for: nil) === CoverImageRequestBuilder.session)
+        #expect(CoverImageRequestBuilder.session(for: "") === CoverImageRequestBuilder.session)
     }
 
     @Test("Indexed OPDS volumes stream online via readingOrder, PSE, or manifest hydration and reset completed pages")
@@ -6511,6 +6522,205 @@ struct AppUITests {
             env.catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == uncachedSeries.id }
         )
         #expect(persistedUncachedSeries.author == "Persisted Store Author")
+    }
+
+    @Test("OPDS testConnection disables cookies and OPDS EPUB cache requests gate cookies on auth")
+    @MainActor
+    func testOPDSTestConnectionAndEPUBCacheCookiePolicies() async throws {
+        let host = "opds-cookie-policy-\(UUID().uuidString.lowercased()).local"
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-opds-epub-cookie-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let epubURL = tempRoot.appendingPathComponent("sample.epub")
+        try makeMinimalEPUB(at: epubURL, title: "Sample", coverData: nil)
+        let epubBytes = try Data(contentsOf: epubURL)
+
+        struct Captured: Sendable {
+            let path: String
+            let shouldHandleCookies: Bool
+            let cachePolicy: URLRequest.CachePolicy
+        }
+        final class CapturedList: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [Captured] = []
+            func append(_ item: Captured) {
+                lock.withLock { items.append(item) }
+            }
+            var snapshot: [Captured] {
+                lock.withLock { items }
+            }
+        }
+        let captured = CapturedList()
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            captured.append(
+                Captured(
+                    path: url.path,
+                    shouldHandleCookies: request.httpShouldHandleCookies,
+                    cachePolicy: request.cachePolicy
+                )
+            )
+            if url.path == "/opds/v2/catalog" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                    Data(#"{"metadata":{"title":"Komga"}}"#.utf8)
+                )
+            }
+            if url.path.hasPrefix("/books/") {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/epub+zip"])!,
+                    epubBytes
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let creds = InMemoryCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            localStorageDirectory: tempRoot.appendingPathComponent("Local", isDirectory: true),
+            epubCacheDirectory: tempRoot.appendingPathComponent("EPUBCache", isDirectory: true),
+            userDefaults: defaults,
+            urlSession: session
+        )
+
+        let catalogURL = URL(string: "https://\(host)/opds/v2/catalog")!
+        _ = try await env.testConnection(
+            kind: .opds,
+            baseURL: catalogURL,
+            sourceCredentials: .basic(username: "u", password: "p")
+        )
+        _ = try await env.testConnection(
+            kind: .opds,
+            baseURL: catalogURL,
+            sourceCredentials: nil
+        )
+
+        let authedSource = try env.saveSource(
+            kind: .opds,
+            name: "Komga Authed",
+            baseURL: catalogURL,
+            sourceCredentials: .basic(username: "u", password: "p")
+        )
+        let unauthedSource = try env.saveSource(
+            kind: .opds,
+            name: "Komga Public",
+            baseURL: catalogURL,
+            sourceCredentials: nil
+        )
+
+        let authedEd = Edition(
+            id: "ed-authed",
+            key: "default",
+            label: "EPUB",
+            pageCount: 10,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: "vol-authed",
+            remoteURL: URL(string: "https://\(host)/books/authed.epub")!
+        )
+        let authedVol = Volume(
+            id: "vol-authed",
+            sourceID: authedSource.id,
+            seriesID: "ser-authed",
+            title: "Authed Book",
+            mediaKind: .epub,
+            editions: [authedEd]
+        )
+
+        let unauthedEd = Edition(
+            id: "ed-unauthed",
+            key: "default",
+            label: "EPUB",
+            pageCount: 10,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: "vol-unauthed",
+            remoteURL: URL(string: "https://\(host)/books/unauthed.epub")!
+        )
+        let unauthedVol = Volume(
+            id: "vol-unauthed",
+            sourceID: unauthedSource.id,
+            seriesID: "ser-unauthed",
+            title: "Public Book",
+            mediaKind: .epub,
+            editions: [unauthedEd]
+        )
+
+        _ = try await env.resolveLocalEPUBFile(for: authedVol, edition: authedEd)
+        _ = try await env.resolveLocalEPUBFile(for: unauthedVol, edition: unauthedEd)
+
+        let snapshot = captured.snapshot
+
+        try #require(snapshot.count == 4)
+        #expect(snapshot[0].path == "/opds/v2/catalog")
+        #expect(snapshot[0].shouldHandleCookies == false)
+        #expect(snapshot[1].path == "/opds/v2/catalog")
+        #expect(snapshot[1].shouldHandleCookies == false)
+        #expect(snapshot[2].path == "/books/authed.epub")
+        #expect(snapshot[2].shouldHandleCookies == true)
+        #expect(snapshot[2].cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(snapshot[3].path == "/books/unauthed.epub")
+        #expect(snapshot[3].shouldHandleCookies == false)
+        #expect(snapshot[3].cachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
+    @Test("saveSource and deleteSource invalidate previous credential-scoped ephemeral sessions")
+    @MainActor
+    func testSaveAndDeleteSourceInvalidateCredentialSessionPool() throws {
+        let db = try DatabaseManager.inMemory()
+        let creds = InMemoryCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
+        let initialCreds = SourceCredentials.basic(username: "alice", password: "old-\(UUID().uuidString)")
+        let updatedCreds = SourceCredentials.basic(username: "alice", password: "new-\(UUID().uuidString)")
+        defer {
+            AuthenticatedSessionPool.shared.invalidate(authHeader: initialCreds.authorizationHeaderValue)
+            AuthenticatedSessionPool.shared.invalidate(authHeader: updatedCreds.authorizationHeaderValue)
+        }
+
+        let source = try env.saveSource(
+            kind: .opds,
+            name: "Komga",
+            baseURL: URL(string: "https://komga.example/opds/v2/catalog")!,
+            sourceCredentials: initialCreds
+        )
+        let sessionBeforeEdit = AuthenticatedSessionPool.shared.session(for: initialCreds.authorizationHeaderValue)
+
+        // Updating credentials invalidates the old credential session.
+        let edited = try env.saveSource(
+            existingID: source.id,
+            kind: .opds,
+            name: "Komga",
+            baseURL: source.baseURL,
+            sourceCredentials: updatedCreds,
+            replaceCredentials: true
+        )
+        let sessionAfterEdit = AuthenticatedSessionPool.shared.session(for: initialCreds.authorizationHeaderValue)
+        #expect(sessionAfterEdit !== sessionBeforeEdit)
+
+        // Deleting the source invalidates its current credential session.
+        let updatedSessionBeforeDelete = AuthenticatedSessionPool.shared.session(for: updatedCreds.authorizationHeaderValue)
+        try env.deleteSource(edited)
+        let updatedSessionAfterDelete = AuthenticatedSessionPool.shared.session(for: updatedCreds.authorizationHeaderValue)
+        #expect(updatedSessionAfterDelete !== updatedSessionBeforeDelete)
     }
 }
 

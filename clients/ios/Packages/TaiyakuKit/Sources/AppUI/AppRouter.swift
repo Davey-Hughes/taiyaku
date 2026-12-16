@@ -984,7 +984,7 @@ public final class AppEnvironment {
 
     @ObservationIgnored private var rootAlertDismissTask: Task<Void, Never>?
     @ObservationIgnored private let userDefaults: UserDefaults
-    @ObservationIgnored private let urlSession: URLSession
+    @ObservationIgnored private let customURLSession: URLSession?
     @ObservationIgnored private var progressSyncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var progressSyncGeneration: [String: UInt64] = [:]
     private struct CachedSourceAuth {
@@ -1008,7 +1008,7 @@ public final class AppEnvironment {
         localStorageDirectory: URL? = nil,
         epubCacheDirectory: URL? = nil,
         userDefaults: UserDefaults = .standard,
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         progressSyncDebounceInterval: Duration = .milliseconds(450)
     ) {
         self.database = database
@@ -1036,7 +1036,7 @@ public final class AppEnvironment {
         self.localStorageDirectory = localStorageDirectory ?? Self.defaultLocalStorageDirectory()
         self.epubCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
         self.userDefaults = userDefaults
-        self.urlSession = urlSession
+        self.customURLSession = urlSession
         self.progressSyncDebounceInterval = progressSyncDebounceInterval
 
         let loadedPreferences = Self.loadPreferences(from: userDefaults)
@@ -1056,6 +1056,14 @@ public final class AppEnvironment {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("EPUBCache", isDirectory: true)
+    }
+
+    private var taiyakuURLSession: URLSession {
+        customURLSession ?? .shared
+    }
+
+    public func makeOPDSAdapter() -> OPDSAdapter {
+        OPDSAdapter(session: customURLSession)
     }
 
     /// Number of downloads currently queued or actively transferring.
@@ -1140,7 +1148,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: urlSession
+            session: taiyakuURLSession
         )
         return try await client.searchLibrary(query: query, libraryID: target.libraryID)
     }
@@ -1321,7 +1329,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: .basic(username: trimmedUser, password: password),
-            session: urlSession
+            session: taiyakuURLSession
         )
         return try await client.mintAPIKey(name: resolvedKeyName)
     }
@@ -1429,7 +1437,7 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: sourceCredentials?.taiyakuCredentials,
-                session: urlSession
+                session: taiyakuURLSession
             )
             let snapshot = try await client.fetchCatalogSnapshot(sourceID: "connection-test")
             let seriesCount = snapshot.series.filter { $0.itemKind == .series }.count
@@ -1446,10 +1454,11 @@ public final class AppEnvironment {
             }
             return parts.joined(separator: " • ")
         case .opds:
-            let adapter = OPDSAdapter(session: urlSession)
+            let adapter = makeOPDSAdapter()
             let (version, feed) = try await adapter.detectAndFetchFeed(
                 url: baseURL,
-                authHeader: sourceCredentials?.authorizationHeaderValue
+                authHeader: sourceCredentials?.authorizationHeaderValue,
+                allowCookies: false
             )
             let versionLabel = version == .v2 ? "OPDS 2.0" : "OPDS 1.2"
             return "Connected (\(versionLabel)) • \(feed.title)"
@@ -1470,6 +1479,9 @@ public final class AppEnvironment {
         let sourceID = existingID ?? "\(kind.rawValue)-\(UUID().uuidString.lowercased())"
         let authRef: String?
         if replaceCredentials {
+            let previousAuthHeader: String? = existingID
+                .flatMap { source(id: $0) }
+                .flatMap { authHeader(for: $0) }
             if let sourceCredentials {
                 let ref = "source.\(sourceID)"
                 try credentials.saveCredentials(sourceCredentials, for: ref)
@@ -1483,6 +1495,11 @@ public final class AppEnvironment {
                 try? credentials.deleteCredentials(for: ref)
                 credentialsCache.removeValue(forKey: ref)
                 authRef = nil
+            }
+            if let previousAuthHeader,
+               previousAuthHeader != sourceCredentials?.authorizationHeaderValue
+            {
+                AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
             }
         } else {
             authRef = existingID.flatMap { source(id: $0)?.authRef }
@@ -1521,9 +1538,13 @@ public final class AppEnvironment {
                 try? FileManager.default.removeItem(at: localDir)
             }
         }
+        let previousAuthHeader = authHeader(for: source)
         if let authRef = source.authRef {
             try? credentials.deleteCredentials(for: authRef)
             credentialsCache.removeValue(forKey: authRef)
+        }
+        if let previousAuthHeader {
+            AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         }
         clearWorkDetailCache(for: source.id)
         try catalogStore.deleteSource(id: source.id)
@@ -1703,7 +1724,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: urlSession
+            session: taiyakuURLSession
         )
 
         do {
@@ -1769,7 +1790,7 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: credentials(for: source)?.taiyakuCredentials,
-                session: urlSession
+                session: taiyakuURLSession
             )
             let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
             try catalogStore.upsertCatalog(
@@ -1790,7 +1811,7 @@ public final class AppEnvironment {
 
         case .opds:
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
-            let adapter = OPDSAdapter(session: urlSession)
+            let adapter = makeOPDSAdapter()
             let catalog = try await adapter.buildLibraryIndex(
                 rootURL: baseURL,
                 sourceID: source.id,
@@ -2457,7 +2478,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: urlSession
+            session: taiyakuURLSession
         )
 
         var detail = workDetailCache[progress.volumeID]
@@ -2825,7 +2846,7 @@ public final class AppEnvironment {
         }
 
         let auth = authHeader(for: source)
-        let adapter = OPDSAdapter(session: urlSession)
+        let adapter = makeOPDSAdapter()
 
         let resolvedPublication: OPDSPublication
         let provider: OPDSRemotePageProvider
@@ -3093,6 +3114,8 @@ public final class AppEnvironment {
         }
 
         let request: URLRequest
+        let explicitSession: URLSession?
+        let epubAuthHeader: String?
         let isOPDS = resolvedSource?.kind == .opds
         if let resolvedSource,
            resolvedSource.kind == .taiyaku,
@@ -3101,20 +3124,26 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
-                session: urlSession
+                session: taiyakuURLSession
             )
             request = client.authorizedRequest(for: remoteURL)
+            explicitSession = taiyakuURLSession
+            epubAuthHeader = nil
         } else {
+            let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
+            let hasAuth = auth.map { !$0.isEmpty } ?? false
             var built = URLRequest(url: remoteURL)
             built.httpMethod = "GET"
-            let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
+            built.cachePolicy = .reloadIgnoringLocalCacheData
+            built.httpShouldHandleCookies = hasAuth
             if let auth, !auth.isEmpty {
                 built.setValue(auth, forHTTPHeaderField: "Authorization")
             }
             request = built
+            explicitSession = customURLSession
+            epubAuthHeader = auth
         }
 
-        let session = urlSession
         let cacheDirectory = epubCacheDirectory
         let download = InFlightEPUBCacheDownload(
             onComplete: { [weak self] finished in
@@ -3123,7 +3152,15 @@ public final class AppEnvironment {
                 }
             },
             operation: {
-                let (tempURL, response) = try await session.download(for: request)
+                let (tempURL, response): (URL, URLResponse)
+                if let explicitSession {
+                    (tempURL, response) = try await explicitSession.download(for: request)
+                } else {
+                    (tempURL, response) = try await AuthenticatedSessionPool.shared.download(
+                        for: request,
+                        authHeader: epubAuthHeader
+                    )
+                }
                 return try await Self.persistValidatedEPUBDownload(
                     tempURL: tempURL,
                     response: response,
@@ -3249,7 +3286,7 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: credentials(for: source)?.taiyakuCredentials,
-                session: urlSession
+                session: taiyakuURLSession
             )
             let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
             return TaiyakuRemotePageProvider(
@@ -3263,7 +3300,7 @@ public final class AppEnvironment {
             guard let streamMetadata = edition.streamMetadata else {
                 return nil
             }
-            let adapter = OPDSAdapter(session: urlSession)
+            let adapter = makeOPDSAdapter()
             return try? adapter.makePageProvider(
                 for: streamMetadata,
                 fallbackPageCount: edition.pageCount,
@@ -3290,7 +3327,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: urlSession
+            session: taiyakuURLSession
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
         let detail = try await client.fetchWorkDetail(slug: slug)
@@ -3306,7 +3343,7 @@ public final class AppEnvironment {
         else {
             throw AppEnvironmentError.streamingUnavailable
         }
-        let adapter = OPDSAdapter(session: urlSession)
+        let adapter = makeOPDSAdapter()
         let manifestPub = try await adapter.fetchPublicationManifest(
             url: manifestURL,
             authHeader: authHeader(for: source)
@@ -3354,7 +3391,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: urlSession
+            session: taiyakuURLSession
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
 

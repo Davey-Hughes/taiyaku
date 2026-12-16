@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import Testing
@@ -1810,6 +1811,300 @@ struct OPDSClientTests {
         #expect(blankPub.primaryAuthor == nil)
     }
 
+    // MARK: - Credential-Scoped Ephemeral Sessions & Cookie Isolation
+
+    @Test func testAuthenticatedSessionPoolIsolatesCredentialsAndNeverUsesSharedCookies() throws {
+        let pool = AuthenticatedSessionPool()
+        let authA = "Basic dXNlcjE6cGFzczE="
+        let authB = "Basic dXNlcjI6cGFzczI="
+
+        #expect(AuthenticatedSessionPool.authFingerprint(for: nil) == "none")
+        #expect(AuthenticatedSessionPool.authFingerprint(for: "") == "none")
+        #expect(AuthenticatedSessionPool.authFingerprint(for: authA) != "none")
+        #expect(AuthenticatedSessionPool.authFingerprint(for: authA) != AuthenticatedSessionPool.authFingerprint(for: authB))
+
+        let sessionA1 = pool.session(for: authA)
+        let sessionA2 = pool.session(for: authA)
+        let sessionB = pool.session(for: authB)
+        #expect(sessionA1 === sessionA2)
+        #expect(sessionA1 !== sessionB)
+
+        #expect(sessionA1.configuration.urlCache == nil)
+        #expect(sessionA1.configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(sessionA1.configuration.httpShouldSetCookies == true)
+        let storageA = try #require(sessionA1.configuration.httpCookieStorage)
+        let storageB = try #require(sessionB.configuration.httpCookieStorage)
+        #expect(storageA !== HTTPCookieStorage.shared)
+        #expect(storageB !== HTTPCookieStorage.shared)
+        #expect(storageA !== storageB)
+
+        let unauthedNil = pool.session(for: nil)
+        let unauthedEmpty = pool.session(for: "")
+        #expect(unauthedNil === pool.cookieLessSession)
+        #expect(unauthedEmpty === pool.cookieLessSession)
+        #expect(unauthedNil !== sessionA1)
+        #expect(pool.cookieLessSession.configuration.urlCache == nil)
+        #expect(pool.cookieLessSession.configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(pool.cookieLessSession.configuration.httpShouldSetCookies == false)
+        #expect(pool.cookieLessSession.configuration.httpCookieAcceptPolicy == .never)
+        #expect(pool.cookieLessSession.configuration.httpCookieStorage == nil)
+
+        pool.invalidate(authHeader: authA)
+        let sessionA3 = pool.session(for: authA)
+        #expect(sessionA3 !== sessionA1)
+
+        pool.invalidateAll()
+        let sessionB2 = pool.session(for: authB)
+        #expect(sessionB2 !== sessionB)
+    }
+
+    @Test func testOPDSAdapterAndPageProviderCookiePolicyByAuthAndTestMode() async throws {
+        struct CapturedRequest: Sendable {
+            let path: String
+            let auth: String?
+            let shouldHandleCookies: Bool
+            let cachePolicy: URLRequest.CachePolicy
+        }
+
+        final class CapturedList: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [CapturedRequest] = []
+            func append(_ item: CapturedRequest) {
+                lock.withLock { items.append(item) }
+            }
+            var snapshot: [CapturedRequest] {
+                lock.withLock { items }
+            }
+        }
+
+        let captured = CapturedList()
+        let record: @Sendable (URLRequest) -> Void = { request in
+            captured.append(
+                CapturedRequest(
+                    path: request.url?.path ?? "",
+                    auth: request.value(forHTTPHeaderField: "Authorization"),
+                    shouldHandleCookies: request.httpShouldHandleCookies,
+                    cachePolicy: request.cachePolicy
+                )
+            )
+        }
+        let feedJSON = Data(#"{"metadata":{"title":"Catalog"}}"#.utf8)
+        let manifestJSON = Data(#"{"metadata":{"title":"Book","identifier":"b1"},"readingOrder":[{"href":"/page/0.png","type":"image/png"}]}"#.utf8)
+        let pngData = try makePNGData(width: 2, height: 2)
+
+        let (session, host, cleanup) = makeMockSession { request in
+            record(request)
+            let url = try #require(request.url)
+            if url.path == "/feed" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                    feedJSON
+                )
+            }
+            if url.path == "/manifest" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds-publication+json"])!,
+                    manifestJSON
+                )
+            }
+            if url.path == "/page/0.png" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!,
+                    pngData
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let feedURL = URL(string: "https://\(host)/feed")!
+        let manifestURL = URL(string: "https://\(host)/manifest")!
+        let pageURL = URL(string: "https://\(host)/page/0.png")!
+        let auth = "Basic dXNlcjpwYXNz"
+
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: nil)
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: "")
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: auth)
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: auth, allowCookies: false)
+        _ = try await adapter.fetchPublicationManifest(url: manifestURL, authHeader: nil)
+        _ = try await adapter.fetchPublicationManifest(url: manifestURL, authHeader: auth)
+
+        let unauthedPages = OPDSRemotePageProvider(pageLinks: [OPDSLink(href: pageURL)], authHeader: nil, session: session)
+        _ = try await unauthedPages.pageData(at: 0)
+        let authedPages = OPDSRemotePageProvider(pageLinks: [OPDSLink(href: pageURL)], authHeader: auth, session: session)
+        _ = try await authedPages.pageData(at: 0)
+
+        let snapshot = captured.snapshot
+
+        try #require(snapshot.count == 8)
+        #expect(snapshot[0].shouldHandleCookies == false)
+        #expect(snapshot[1].shouldHandleCookies == false)
+        #expect(snapshot[2].shouldHandleCookies == true)
+        #expect(snapshot[3].shouldHandleCookies == false)
+        #expect(snapshot[4].shouldHandleCookies == false)
+        #expect(snapshot[5].shouldHandleCookies == true)
+        #expect(snapshot[6].shouldHandleCookies == false)
+        #expect(snapshot[6].cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(snapshot[7].shouldHandleCookies == true)
+        #expect(snapshot[7].cachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
+    @Test func testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession() async throws {
+        let authA = "Basic \(Data("alice:secretA-\(UUID().uuidString)".utf8).base64EncodedString())"
+        let authB = "Basic \(Data("bob:secretB-\(UUID().uuidString)".utf8).base64EncodedString())"
+        let sessionCookieA = "KOMGA-SESSION=session-a-\(UUID().uuidString)"
+        let staleSharedCookieValue = "stale-shared-\(UUID().uuidString)"
+
+        defer {
+            AuthenticatedSessionPool.shared.invalidate(authHeader: authA)
+            AuthenticatedSessionPool.shared.invalidate(authHeader: authB)
+        }
+
+        final class RecordedList: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(path: String, cookie: String?, auth: String?)] = []
+            func append(_ item: (path: String, cookie: String?, auth: String?)) {
+                lock.withLock { items.append(item) }
+            }
+            var snapshot: [(path: String, cookie: String?, auth: String?)] {
+                lock.withLock { items }
+            }
+        }
+        let recordedCookiesByPath = RecordedList()
+
+        let server = try LoopbackHTTPServer { path, headers in
+            let auth = headers["authorization"]
+            let cookie = headers["cookie"]
+            recordedCookiesByPath.append((path: path, cookie: cookie, auth: auth))
+
+            if path == "/opds/v2/catalog" {
+                if auth == authA {
+                    return (
+                        200,
+                        [
+                            "Content-Type": "application/opds+json",
+                            "Set-Cookie": "\(sessionCookieA); Path=/; HttpOnly",
+                        ],
+                        Data(#"{"metadata":{"title":"Komga A"}}"#.utf8)
+                    )
+                }
+                if auth == authB {
+                    return (
+                        200,
+                        ["Content-Type": "application/opds+json"],
+                        Data(#"{"metadata":{"title":"Komga B"}}"#.utf8)
+                    )
+                }
+                // Simulate Komga accepting a valid KOMGA-SESSION cookie even without Authorization header.
+                if let cookie, cookie.contains(staleSharedCookieValue) || cookie.contains(sessionCookieA) {
+                    return (
+                        200,
+                        ["Content-Type": "application/opds+json"],
+                        Data(#"{"metadata":{"title":"Cookie Fallback"}}"#.utf8)
+                    )
+                }
+                return (401, ["Content-Type": "text/plain"], Data("Unauthorized".utf8))
+            }
+            if path == "/cover" {
+                return (200, ["Content-Type": "image/png"], Data([0x89, 0x50, 0x4E, 0x47]))
+            }
+            return (404, ["Content-Type": "text/plain"], Data())
+        }
+        defer { server.stop() }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let feedURL = baseURL.appendingPathComponent("opds/v2/catalog")
+        let coverURL = baseURL.appendingPathComponent("cover")
+
+        // Plant a stale KOMGA-SESSION cookie in persistent HTTPCookieStorage.shared.
+        let staleCookie = try #require(
+            HTTPCookie(properties: [
+                .domain: "127.0.0.1",
+                .path: "/",
+                .name: "KOMGA-SESSION",
+                .value: staleSharedCookieValue,
+            ])
+        )
+        HTTPCookieStorage.shared.setCookie(staleCookie)
+        defer { HTTPCookieStorage.shared.deleteCookie(staleCookie) }
+
+        let adapter = OPDSAdapter()
+
+        // 1. Missing credentials must fail with 401 instead of replaying HTTPCookieStorage.shared.
+        await #expect(throws: OPDSError.unauthorized) {
+            _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: nil)
+        }
+
+        // 2. Authenticated feed fetch sets KOMGA-SESSION in authA's ephemeral jar, not HTTPCookieStorage.shared.
+        let (_, feedA) = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authA)
+        #expect(feedA.title == "Komga A")
+        let sharedCookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
+        #expect(!sharedCookies.contains { $0.value == sessionCookieA.replacingOccurrences(of: "KOMGA-SESSION=", with: "") })
+
+        // 3. A cover request sharing authA's ephemeral session replays KOMGA-SESSION (avoids Komga BCrypt storm).
+        var coverRequest = URLRequest(url: coverURL)
+        coverRequest.httpMethod = "GET"
+        coverRequest.setValue(authA, forHTTPHeaderField: "Authorization")
+        coverRequest.httpShouldHandleCookies = true
+        let (_, coverResp) = try await AuthenticatedSessionPool.shared.data(for: coverRequest, authHeader: authA)
+        #expect((coverResp as? HTTPURLResponse)?.statusCode == 200)
+
+        // 4. Different credentials (authB) must NOT receive authA's KOMGA-SESSION cookie.
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authB)
+
+        // 5. Test Connection (allowCookies: false) with authA must NOT send authA's cached cookie.
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authA, allowCookies: false)
+
+        // 6. After invalidating authA, the next request with authA must NOT send the evicted cookie.
+        AuthenticatedSessionPool.shared.invalidate(authHeader: authA)
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authA)
+
+        let requests = recordedCookiesByPath.snapshot
+
+        try #require(requests.count == 6)
+        #expect(requests[0].cookie == nil)
+        #expect(requests[1].cookie == nil)
+        #expect(requests[2].path == "/cover")
+        #expect(requests[2].cookie?.contains(sessionCookieA) == true)
+        #expect(requests[3].auth == authB)
+        #expect(requests[3].cookie == nil)
+        #expect(requests[4].auth == authA)
+        #expect(requests[4].cookie == nil)
+        #expect(requests[5].auth == authA)
+        #expect(requests[5].cookie == nil)
+    }
+
+    @Test func testAuthenticatedSessionPoolConcurrentInvalidationDoesNotCrashInFlightRequests() async throws {
+        let server = try LoopbackHTTPServer { _, _ in
+            (200, ["Content-Type": "text/plain"], Data("ok".utf8))
+        }
+        defer { server.stop() }
+
+        let pool = AuthenticatedSessionPool()
+        let auth = "Basic \(Data("stress:secret-\(UUID().uuidString)".utf8).base64EncodedString())"
+        let url = URL(string: "http://127.0.0.1:\(server.port)/ping")!
+
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for _ in 0..<24 {
+                group.addTask {
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "GET"
+                    req.setValue(auth, forHTTPHeaderField: "Authorization")
+                    let (_, response) = try await pool.data(for: req, authHeader: auth)
+                    return (response as? HTTPURLResponse)?.statusCode ?? 0
+                }
+                group.addTask {
+                    pool.invalidate(authHeader: auth)
+                    return 200
+                }
+            }
+            for try await status in group {
+                #expect(status == 200)
+            }
+        }
+    }
+
     // MARK: - Test Helpers
 
     private func makeMockSession(
@@ -1963,5 +2258,168 @@ private final class OPDSMockURLProtocol: URLProtocol, @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isStopped
+    }
+}
+
+/// Minimal loopback HTTP/1.1 server for exercising real CFNetwork cookie storage behavior.
+private final class LoopbackHTTPServer: @unchecked Sendable {
+    typealias Handler = @Sendable (String, [String: String]) -> (status: Int, headers: [String: String], body: Data)
+
+    let port: UInt16
+    private let listenFD: Int32
+    private let acceptQueue = DispatchQueue(label: "LoopbackHTTPServer.accept")
+    private let clientQueue = DispatchQueue(label: "LoopbackHTTPServer.client", attributes: .concurrent)
+    private let acceptSource: DispatchSourceRead
+    private let handler: Handler
+    private let lock = NSLock()
+    private var isStopped = false
+
+    init(handler: @escaping Handler) throws {
+        self.handler = handler
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, Darwin.listen(fd, 32) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &boundLen)
+            }
+        }
+        guard nameResult == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        self.acceptSource = source
+
+        source.setEventHandler { [weak self] in
+            self?.acceptPendingClients()
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        source.resume()
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        let shouldCancel = lock.withLock { () -> Bool in
+            if isStopped { return false }
+            isStopped = true
+            return true
+        }
+        if shouldCancel {
+            acceptSource.cancel()
+        }
+    }
+
+    private func acceptPendingClients() {
+        while true {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listenFD, sockPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                return
+            }
+            var yes: Int32 = 1
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            let clientFlags = Darwin.fcntl(clientFD, F_GETFL, 0)
+            if clientFlags >= 0 {
+                _ = Darwin.fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+            }
+            let requestHandler = handler
+            clientQueue.async {
+                Self.handleClient(clientFD, handler: requestHandler)
+            }
+        }
+    }
+
+    private static func handleClient(_ clientFD: Int32, handler: Handler) {
+        defer { Darwin.close(clientFD) }
+        var raw = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let headerTerminator = Data("\r\n\r\n".utf8)
+        while raw.range(of: headerTerminator) == nil {
+            let n = Darwin.read(clientFD, &buffer, buffer.count)
+            if n <= 0 { break }
+            raw.append(buffer, count: n)
+            if raw.count > 65536 { break }
+        }
+        guard let requestText = String(data: raw, encoding: .utf8) else { return }
+        let lines = requestText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let path = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if line.isEmpty { break }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[name] = value
+        }
+
+        let (status, responseHeaders, body) = handler(path, headers)
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 401: reason = "Unauthorized"
+        case 404: reason = "Not Found"
+        default: reason = "Status"
+        }
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        for (k, v) in responseHeaders {
+            head += "\(k): \(v)\r\n"
+        }
+        head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        payload.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var sent = 0
+            while sent < payload.count {
+                let written = Darwin.write(clientFD, base.advanced(by: sent), payload.count - sent)
+                if written <= 0 { break }
+                sent += written
+            }
+        }
     }
 }

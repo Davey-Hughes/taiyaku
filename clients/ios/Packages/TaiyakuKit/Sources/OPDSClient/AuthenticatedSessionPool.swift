@@ -1,0 +1,147 @@
+import CryptoKit
+import Foundation
+
+/// Provides ephemeral, in-memory `URLSession`s scoped by credential fingerprint so authenticated
+/// OPDS feeds, covers, and streamed pages share a server session cookie without touching
+/// `HTTPCookieStorage.shared`, while unauthenticated or explicitly cookie-less requests never
+/// store or replay cookies.
+public final class AuthenticatedSessionPool: @unchecked Sendable {
+    public static let shared = AuthenticatedSessionPool()
+
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    /// Holds a `URLSession` alive until every caller referencing this wrapper drops it, deferring
+    /// `finishTasksAndInvalidate()` to `deinit` so concurrent `invalidate(...)` calls never race
+    /// with task creation (which would raise an uncatchable `NSGenericException`).
+    private final class ManagedSession: @unchecked Sendable {
+        let session: URLSession
+
+        init(session: URLSession) {
+            self.session = session
+        }
+
+        deinit {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    private let lock = NSLock()
+    private var sessionsByFingerprint: [String: ManagedSession] = [:]
+
+    /// Ephemeral session that disables cookie storage and transmission completely.
+    public let cookieLessSession: URLSession
+
+    public init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        self.cookieLessSession = URLSession(configuration: config)
+    }
+
+    deinit {
+        cookieLessSession.finishTasksAndInvalidate()
+        let sessions = lock.withLock {
+            let values = Array(sessionsByFingerprint.values)
+            sessionsByFingerprint.removeAll()
+            return values
+        }
+        withExtendedLifetime(sessions) {}
+    }
+
+    /// Returns a stable lowercase SHA-256 hex fingerprint of `authHeader`, or `"none"` when absent.
+    public static func authFingerprint(for authHeader: String?) -> String {
+        guard let authHeader, !authHeader.isEmpty else {
+            return "none"
+        }
+        let digest = SHA256.hash(data: Data(authHeader.utf8))
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private func managedSession(for authHeader: String?) -> ManagedSession? {
+        guard let authHeader, !authHeader.isEmpty else {
+            return nil
+        }
+        let fingerprint = Self.authFingerprint(for: authHeader)
+        return lock.withLock {
+            if let existing = sessionsByFingerprint[fingerprint] {
+                return existing
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.httpShouldSetCookies = true
+            config.httpCookieAcceptPolicy = .onlyFromMainDocumentDomain
+            let created = ManagedSession(session: URLSession(configuration: config))
+            sessionsByFingerprint[fingerprint] = created
+            return created
+        }
+    }
+
+    /// Returns the ephemeral `URLSession` isolated to `authHeader`, or `cookieLessSession` when
+    /// `authHeader` is absent or empty. Prefer `data(for:authHeader:allowCookies:)` or
+    /// `download(for:authHeader:)` for network requests so the session stays retained across
+    /// concurrent `invalidate(...)` calls.
+    public func session(for authHeader: String?) -> URLSession {
+        managedSession(for: authHeader)?.session ?? cookieLessSession
+    }
+
+    /// Executes a `data(for:)` request while retaining the credential-scoped `ManagedSession` so
+    /// concurrent `invalidate(...)` calls cannot invalidate the underlying `URLSession` before
+    /// task creation.
+    public func data(
+        for request: URLRequest,
+        authHeader: String?,
+        allowCookies: Bool = true
+    ) async throws -> (Data, URLResponse) {
+        guard allowCookies, let managed = managedSession(for: authHeader) else {
+            return try await cookieLessSession.data(for: request)
+        }
+        defer { withExtendedLifetime(managed) {} }
+        return try await managed.session.data(for: request)
+    }
+
+    /// Executes a `download(for:)` request while retaining the credential-scoped `ManagedSession`.
+    public func download(
+        for request: URLRequest,
+        authHeader: String?
+    ) async throws -> (URL, URLResponse) {
+        guard let managed = managedSession(for: authHeader) else {
+            return try await cookieLessSession.download(for: request)
+        }
+        defer { withExtendedLifetime(managed) {} }
+        return try await managed.session.download(for: request)
+    }
+
+    /// Evicts the ephemeral session for `authHeader`; its underlying `URLSession` invalidates once
+    /// all in-flight callers finish.
+    public func invalidate(authHeader: String?) {
+        guard let authHeader, !authHeader.isEmpty else {
+            return
+        }
+        let fingerprint = Self.authFingerprint(for: authHeader)
+        let removed: ManagedSession? = lock.withLock {
+            sessionsByFingerprint.removeValue(forKey: fingerprint)
+        }
+        withExtendedLifetime(removed) {}
+    }
+
+    /// Evicts all credential-scoped ephemeral sessions; each underlying `URLSession` invalidates
+    /// once its in-flight callers finish.
+    public func invalidateAll() {
+        let removed: [ManagedSession] = lock.withLock {
+            let values = Array(sessionsByFingerprint.values)
+            sessionsByFingerprint.removeAll()
+            return values
+        }
+        withExtendedLifetime(removed) {}
+    }
+}
