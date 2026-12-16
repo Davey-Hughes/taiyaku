@@ -4,6 +4,8 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { About } from '../src/About.tsx'
 import type { About as AboutAnswer } from '../src/about'
+import { ABOUT as ABOUT_READ } from '../src/pageReads'
+import { invalidate } from '../src/reads'
 import '../src/index.css'
 import { ABOUT, DIRTY_BUILD } from './support/about'
 import { answerAbout, inShell } from './support/aboutPage'
@@ -225,20 +227,8 @@ function alone(el: HTMLElement, words: string): number {
 }
 
 /**
- * An answer whose catalog address, at this frame's origin and whatever its
- * port, is 36 characters long: at 1280 px, in the address's monospace face,
- * it shares its line with Copy address and leaves less room after the
- * button than the gap a third item on the line would need. The line is the
- * This build box's, whose width the settings components set.
- */
-const fillingTheLine = (): AboutAnswer => ({
-  ...ABOUT,
-  catalog: `/opds/${'v'.repeat(36 - location.origin.length - '/opds/'.length)}`,
-})
-
-/**
  * **A press changes the word on Copy address and moves nothing.** With an
- * address that fills its line (`fillingTheLine`), anything beside the
+ * address that fills its line, anything beside the
  * button in the row's flow, even an empty live region, wraps onto a line of
  * its own and pushes Formats and Licence down. The row is the button's
  * height before the press and after it, and the button keeps its width
@@ -253,8 +243,22 @@ describe('About’s Copy address, pressed', () => {
     'moves nothing at 1280 px with %s',
     async (_, writeText, said) => {
       const writes = clipboardFor(writeText)
-      const host = await aboutAt(1280, 900, fillingTheLine())
+      const host = await aboutAt(1280, 900)
+      const probe = catalogLine(host)
+      const prefix = '/opds/'
+      const gap = Number.parseFloat(getComputedStyle(probe.row).columnGap)
+      const available =
+        probe.row.getBoundingClientRect().width -
+        probe.button.getBoundingClientRect().width -
+        gap -
+        alone(probe.address, `${location.origin}${prefix}`)
+      const letters = Math.floor(available / alone(probe.address, 'v'))
+      const catalog = prefix + 'v'.repeat(letters)
+      answerAbout({ ...ABOUT, catalog })
+      await act(() => invalidate(ABOUT_READ))
+
       const { row, address, button, region } = catalogLine(host)
+      expect(address.textContent).toBe(`${location.origin}${catalog}`)
       const formats = section(host, 'Formats')
       const room =
         row.getBoundingClientRect().right - button.getBoundingClientRect().right
@@ -263,9 +267,8 @@ describe('About’s Copy address, pressed', () => {
       expect(button.getBoundingClientRect().top).toBeLessThan(
         address.getBoundingClientRect().bottom,
       )
-      expect(room).toBeLessThan(
-        Number.parseFloat(getComputedStyle(row).columnGap),
-      )
+      expect(room).toBeGreaterThanOrEqual(0)
+      expect(room).toBeLessThan(gap)
       const measure = () => ({
         row: row.getBoundingClientRect().height,
         button: button.getBoundingClientRect().height,

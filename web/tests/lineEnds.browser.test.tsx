@@ -96,17 +96,19 @@ describe('useLineEnds marks again when the line ends move after the first draw',
     })
     const host = mount(drawRow())
     await frame()
-    expect(marked(host)).toEqual(endsLine(host))
+    const before = marked(host)
+    expect(before).toEqual(endsLine(host))
     expect(endsLine(host).filter(Boolean)).toHaveLength(1)
 
     // The face that arrives is wider than the one drawn while waiting. The
     // holder's height and width are its own, so its box does not change.
     const row = host.querySelector('.row') as HTMLElement
     const box = row.getBoundingClientRect()
-    row.style.fontSize = '32px'
+    row.style.fontSize = '40px'
     await frame()
     expect(endsLine(host).filter(Boolean).length).toBeGreaterThan(1)
     expect([row.offsetWidth, row.offsetHeight]).toEqual([box.width, box.height])
+    expect(marked(host), 'before font readiness').toEqual(before)
     await act(async () => {
       fonts.resolve(document.fonts)
       await fonts.promise
