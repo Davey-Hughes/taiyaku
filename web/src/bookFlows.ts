@@ -2,11 +2,10 @@ import type { Block, Edition } from './book'
 import { bookTextModule } from './modules/bookText'
 
 /**
- * A flow's budget, a figure's cost and a block's cost beside its text, in
- * units. They keep every flow's extent along the paging axis under the
- * length past which WebKit stops painting a paged box, at the largest text
- * size on the narrowest page the reader supports; how they were set is in
- * O831's section of docs/notes.md.
+ * The base budget for a one-page flow, a figure's cost and a block's cost
+ * beside its text, in units. The budget limits a flow's length along its
+ * columns because WebKit stops painting long paged boxes. See O831 in
+ * docs/notes.md for the calibration and its limits.
  */
 export const FLOW_UNITS = 50_000
 export const FIGURE_UNITS = 350
@@ -47,17 +46,25 @@ export function textUnits(text: string): number {
  * The units a flow holds at `lineSpacing`. Lines spaced wider than the
  * default take more of the flow per unit, so the budget shrinks in
  * proportion; spaced closer it does not grow, the default being the case the
- * constants were set at. A spread's pages are each half the size, so the
- * same text takes about twice the flow and the budget is half. A stored
- * spacing is not checked on reading, so one that is not a finite number is
- * read as the default: as NaN it would cut nothing, and as infinity every
- * piece.
+ * constants were set at. A spread halves the available page size; ordinary
+ * horizontal spreads need a smaller budget still because large wide glyphs
+ * can fit only one to a line in a narrow column. Window size, text size and
+ * margins stay out of the budget so changing them does not move the cuts.
  */
-export function budget(lineSpacing: number, spread: boolean): number {
+export function budget(
+  lineSpacing: number,
+  layout: 'single' | 'horizontal-spread' | 'other-spread',
+): number {
   const usual = bookTextModule.defaults.lineSpacing
+  // A stored spacing is not checked on reading: NaN would cut nothing,
+  // and infinity would cut every piece.
   const spacing = Number.isFinite(lineSpacing) ? lineSpacing : usual
-  const units = (FLOW_UNITS * usual) / Math.max(usual, spacing)
-  return Math.floor(spread ? units / 2 : units)
+  const units = {
+    single: FLOW_UNITS,
+    'horizontal-spread': 10_000,
+    'other-spread': FLOW_UNITS / 2,
+  }[layout]
+  return Math.floor((units * usual) / Math.max(usual, spacing))
 }
 
 /** What a flow is cut from: a block, a figure, or in compared a row. */
