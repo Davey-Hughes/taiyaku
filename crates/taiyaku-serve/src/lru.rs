@@ -59,8 +59,62 @@ where
         self.compact_if_needed();
     }
 
+    /// Makes the entry at `key` the newest where `is` holds of it, and says
+    /// whether it did. Evicts nothing, and leaves an entry `is` refuses, as
+    /// one put since under the same key, where it stood.
+    pub(crate) fn touch_where(&mut self, key: &K, is: impl FnOnce(&V) -> bool) -> bool {
+        if !self.map.get(key).is_some_and(|(v, _)| is(v)) {
+            return false;
+        }
+        let tick = self.next_tick();
+        if let Some((_, stamp)) = self.map.get_mut(key) {
+            *stamp = tick;
+        }
+        self.order.push_back((key.clone(), tick));
+        self.compact_if_needed();
+        true
+    }
+
     pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
         self.map.remove(key).map(|(v, _)| v)
+    }
+
+    /// The entry at `key`, left where it is in the order.
+    pub(crate) fn peek(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    /// Every entry, in no order.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|(v, _)| v)
+    }
+
+    /// Entries used more recently than `key`, or none if `key` is absent.
+    pub(crate) fn newer_values(&self, key: &K) -> impl Iterator<Item = &V> {
+        let stamp = self.map.get(key).map(|(_, stamp)| *stamp);
+        self.order
+            .iter()
+            .rev()
+            .take_while(move |(_, tick)| stamp.is_some_and(|stamp| stamp != *tick))
+            .filter_map(|(key, tick)| {
+                let (value, current) = self.map.get(key)?;
+                (tick == current).then_some(value)
+            })
+    }
+
+    /// Evicts the least recently used entry, `false` where there is none.
+    pub(crate) fn evict_oldest(&mut self) -> bool {
+        while let Some((oldest, oldest_tick)) = self.order.pop_front() {
+            if self
+                .map
+                .get(&oldest)
+                .is_some_and(|(_, cur)| *cur == oldest_tick)
+            {
+                self.map.remove(&oldest);
+                return true;
+            }
+        }
+        false
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -111,18 +165,7 @@ where
     }
 
     fn evict_overflow(&mut self) {
-        while self.map.len() > self.capacity {
-            let Some((oldest, oldest_tick)) = self.order.pop_front() else {
-                break;
-            };
-            if self
-                .map
-                .get(&oldest)
-                .is_some_and(|(_, cur)| *cur == oldest_tick)
-            {
-                self.map.remove(&oldest);
-            }
-        }
+        while self.map.len() > self.capacity && self.evict_oldest() {}
     }
 
     fn compact_if_needed(&mut self) {

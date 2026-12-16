@@ -223,6 +223,42 @@ fn the_sweep_reads_a_tagged_name() {
     }
 }
 
+/// An alignment's name carries the read version and the alignment version,
+/// and the name an older build kept, with one version, still parses: either
+/// is a key of its first book's digest, at any version, and a version that is
+/// not digits is none (O781).
+#[test]
+fn an_alignment_of_either_shape_parses_with_its_first_digest() {
+    let pins = "1".repeat(64);
+    let pair = format!("{UNHELD}-{}-{pins}", "a".repeat(64));
+    let current =
+        std::path::Path::new("/cache/taiyaku/books").join(format!("{pair}-align-r1-v1.zst"));
+    let staging = taiyaku_read::atomic::temp_path(&current, "zst");
+    for (file, parsed) in [
+        (
+            format!("{pair}-align-r1-v1.zst"),
+            Some(Parsed::Key { digest: UNHELD }),
+        ),
+        (
+            format!("{pair}-align-r3-v12.zst"),
+            Some(Parsed::Key { digest: UNHELD }),
+        ),
+        (
+            format!("{pair}-align-v1.zst"),
+            Some(Parsed::Key { digest: UNHELD }),
+        ),
+        (name(&staging).to_owned(), Some(Parsed::Staging)),
+        (format!("{pair}-align-r-v1.zst"), None),
+        (format!("{pair}-align-r1-v.zst"), None),
+        (format!("{pair}-align-r1v1.zst"), None),
+        (format!("{pair}-align-rx-v1.zst"), None),
+        (format!("{pair}-align-v.zst"), None),
+        (format!("{pair}-align-r1.zst"), None),
+    ] {
+        assert_eq!(parse(&file), parsed, "{file}");
+    }
+}
+
 /// An hour older than the process, so one taken for a staging file would go
 /// as a leftover.
 #[test]
@@ -510,10 +546,8 @@ fn a_digest_read_that_fails_deletes_nothing() {
     assert!(orphan.exists(), "nothing is deleted");
 }
 
-/// One file is gone before its delete, and a directory takes the other's
-/// name, which no `remove_file` can delete, as root or not.
 #[test]
-fn a_delete_that_fails_leaves_its_file_counted_and_one_already_gone_counts_as_done() {
+fn missing_and_nonregular_orphans_are_not_counted_as_deleted_or_left() {
     let store = store("sweep-undeletable");
     let gone = cover::cache_path(&store.covers, UNHELD, None);
     let stuck = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE, None);
@@ -528,16 +562,69 @@ fn a_delete_that_fails_leaves_its_file_counted_and_one_already_gone_counts_as_do
         })
         .expect("a failed delete does not fail the sweep");
 
-    assert_eq!(
-        swept,
-        Swept {
-            orphans: tally(1, 10),
-            left: tally(1, 20),
-            undeleted: 1,
-            first_failure: Some(format!("{}: Is a directory (os error 21)", stuck.display())),
-            ..Swept::default()
-        }
-    );
+    assert_eq!(swept, Swept::default());
+    assert!(stuck.is_dir(), "the directory stays");
+}
+
+#[test]
+fn a_refresh_after_listing_spares_the_oldest_key() {
+    let store = store("sweep-refresh-after-list");
+    let started = started();
+    let oldest = cover::cache_path(&store.covers, &store.held, None);
+    let next = cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None);
+    plant_used(&oldest, 100, started, 48);
+    plant_used(&next, 100, started, 1);
+
+    let swept = sweep_with(&store.dirs(), &store.library, 100, started, || {
+        cover::record_use(&oldest).expect("refreshes the old key");
+    })
+    .expect("sweeps");
+
+    assert!(oldest.is_file(), "the refreshed key stays");
+    assert!(!next.exists(), "the next oldest key goes");
+    assert_eq!(swept.evicted, tally(1, 100));
+    assert_eq!(swept.left, tally(1, 100));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_atomic_replacement_after_listing_spares_the_new_inode_even_at_the_same_mtime() {
+    let store = store("sweep-replace-after-list");
+    let started = started();
+    let oldest = cover::cache_path(&store.covers, &store.held, None);
+    let next = cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None);
+    plant_used(&oldest, 100, started, 2);
+    plant_used(&next, 100, started, 1);
+    let replacement = store.fixture.join("replacement");
+    plant_used(&replacement, 100, started, 2);
+
+    let swept = sweep_with(&store.dirs(), &store.library, 100, started, || {
+        std::fs::rename(&replacement, &oldest).expect("replaces the old key");
+    })
+    .expect("sweeps");
+
+    assert!(oldest.is_file(), "the replacement stays");
+    assert!(!next.exists(), "the next oldest key goes");
+    assert_eq!(swept.evicted, tally(1, 100));
+    assert_eq!(swept.left, tally(1, 100));
+}
+
+#[test]
+fn a_larger_replacement_after_listing_counts_its_current_size() {
+    let store = store("sweep-larger-after-list");
+    let started = started();
+    let oldest = cover::cache_path(&store.covers, &store.held, None);
+    let next = cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None);
+    plant_used(&oldest, 100, started, 2);
+    plant_used(&next, 100, started, 1);
+
+    let swept = sweep_with(&store.dirs(), &store.library, 100, started, || {
+        plant_used(&oldest, 150, started, 2);
+    })
+    .expect("sweeps");
+
+    assert_eq!(swept.evicted, tally(1, 100));
+    assert_eq!(swept.left, tally(1, 150));
 }
 
 /// The two oldest are the largest and bring the total exactly to the cap,
@@ -612,6 +699,36 @@ fn a_key_of_an_old_version_or_rung_is_evicted_like_any_other() {
     assert!(!old_page.exists(), "the old page version goes");
     assert!(!old_rung.exists(), "the old rung goes");
     assert!(current.exists(), "the current cover stays");
+}
+
+/// The oldest is an alignment an older build kept under the one version it
+/// had (`…-align-v1`). Taken for unrecognised, it would stay for good and the
+/// current alignment would go in its place (O781).
+#[test]
+fn an_alignment_of_the_old_shape_is_evicted_like_any_other() {
+    let store = store("sweep-old-alignment");
+    let started = started();
+    let held = &store.held;
+    let books = store.fixture.join("books");
+    std::fs::create_dir_all(&books).expect("makes the books directory");
+    let pins = "1".repeat(64);
+    let old = books.join(format!("{held}-{UNHELD}-{pins}-align-v1.zst"));
+    let current = books.join(format!("{held}-{UNHELD}-{pins}-align-r1-v1.zst"));
+    plant_used(&old, 100, started, 2);
+    plant_used(&current, 300, started, 1);
+
+    let swept = store.sweep_capped_over([store.covers.clone(), books], 300, started, || {});
+
+    assert_eq!(
+        swept,
+        Swept {
+            evicted: tally(1, 100),
+            left: tally(1, 300),
+            ..Swept::default()
+        }
+    );
+    assert!(!old.exists(), "the old alignment goes");
+    assert!(current.exists(), "the current alignment stays");
 }
 
 /// The unrecognised file and the young staging file are over the cap
@@ -710,11 +827,37 @@ fn a_tie_in_use_is_broken_by_name() {
     assert!(second.exists(), "the other stays");
 }
 
-/// The oldest key turns into a directory after the listing, which no
-/// `remove_file` can delete, as root or not: it stays counted, and the next
-/// oldest goes in its place.
 #[test]
-fn an_eviction_that_fails_is_counted_and_the_next_oldest_goes() {
+fn an_eviction_candidate_replaced_by_a_directory_no_longer_counts_toward_the_cap() {
+    let store = store("sweep-evict-directory");
+    let started = started();
+    let oldest = cover::cache_path(&store.covers, &store.held, None);
+    let next = cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None);
+    plant_used(&oldest, 100, started, 2);
+    plant_used(&next, 100, started, 1);
+
+    let swept = sweep_with(&store.dirs(), &store.library, 100, started, || {
+        std::fs::remove_file(&oldest).expect("deletes the oldest");
+        std::fs::create_dir(&oldest).expect("puts a directory in its place");
+    })
+    .expect("sweeps");
+
+    assert_eq!(
+        swept,
+        Swept {
+            left: tally(1, 100),
+            ..Swept::default()
+        }
+    );
+    assert!(oldest.is_dir(), "the directory stays");
+    assert!(next.is_file(), "the next key fits");
+}
+
+/// Making the parent unreadable as a directory yields a real metadata error,
+/// including when the test runs as root.
+#[cfg(unix)]
+#[test]
+fn an_eviction_that_cannot_be_rechecked_is_counted_and_the_next_oldest_goes() {
     let store = store("sweep-evict-fails");
     let started = started();
     let oldest_first = [
@@ -725,12 +868,15 @@ fn an_eviction_that_fails_is_counted_and_the_next_oldest_goes() {
     for (path, hours) in oldest_first.iter().zip([3, 2, 1]) {
         plant_used(path, 100, started, hours);
     }
-    let stuck = oldest_first[0].clone();
+    let covers = store.covers.clone();
+    let moved = store.fixture.join("moved");
 
     let swept = store.sweep_capped_over(store.dirs(), 200, started, move || {
-        std::fs::remove_file(&stuck).expect("deletes the oldest");
-        std::fs::create_dir(&stuck).expect("puts a directory in its place");
+        std::fs::rename(&covers, &moved).expect("moves the listed directory");
+        std::fs::write(&covers, b"not a directory").expect("puts a file in its place");
     });
+    let error = std::fs::symlink_metadata(&oldest_first[0]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotADirectory);
 
     assert_eq!(
         swept,
@@ -738,14 +884,11 @@ fn an_eviction_that_fails_is_counted_and_the_next_oldest_goes() {
             evicted: tally(1, 100),
             left: tally(2, 200),
             undeleted: 1,
-            first_failure: Some(format!(
-                "{}: Is a directory (os error 21)",
-                oldest_first[0].display()
-            )),
+            first_failure: Some(format!("{}: {error}", oldest_first[0].display())),
             ..Swept::default()
         }
     );
-    assert!(oldest_first[0].is_dir(), "the directory stays");
+    assert!(store.covers.is_file(), "the replacement stays");
     assert!(
         !oldest_first[1].exists(),
         "the next oldest goes in its place"
@@ -937,7 +1080,7 @@ async fn the_sweep_of_a_state_reads_its_book_cache_under_the_cap() {
     let started = started();
     let pins = "1".repeat(64);
     let read = books.join(format!("{held}-read-v1.zst"));
-    let aligned = books.join(format!("{held}-{UNHELD}-{pins}-align-v1.zst"));
+    let aligned = books.join(format!("{held}-{UNHELD}-{pins}-align-r1-v1.zst"));
     let orphan = books.join(format!("{UNHELD}-read-v1.zst"));
     let leftover = taiyaku_read::atomic::temp_path(&read, "zst");
     plant_used(&read, 400, started, 2);
