@@ -388,6 +388,7 @@ public struct LibraryView: View {
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(AppEnvironment.self) private var environment
 
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
@@ -402,8 +403,11 @@ public struct LibraryView: View {
 
     public init() {}
 
-    private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular
+    private var usesPadLayout: Bool {
+        TaiyakuChromeMetrics.usesPadLayout(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isRegularHeight: verticalSizeClass == .regular
+        )
     }
 
     private var activeScope: LibraryScope {
@@ -429,7 +433,7 @@ public struct LibraryView: View {
     }
 
     private var navigationTitleText: String {
-        isRegularWidth ? activeScopeTitle : "Library"
+        usesPadLayout ? activeScopeTitle : "Library"
     }
 
     private var canRefreshCurrentScope: Bool {
@@ -616,7 +620,7 @@ public struct LibraryView: View {
 
     private func libraryScrollView(snapshot: BrowseSnapshot?, request: LibrarySearch.Request) -> some View {
         @Bindable var environment = environment
-        let showCompactScopeBar = !isRegularWidth && !environment.sources.isEmpty
+        let showCompactScopeBar = !usesPadLayout && !environment.sources.isEmpty
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
@@ -624,7 +628,7 @@ public struct LibraryView: View {
                     continueReadingSection(volumes: snapshot.filteredContinueReading)
                 }
 
-                if isRegularWidth, snapshot == nil, environment.selectedLibraryScope != .all {
+                if usesPadLayout, snapshot == nil, environment.selectedLibraryScope != .all {
                     Picker("Search in", selection: $environment.searchAllLibraries) {
                         if case .source = environment.selectedLibraryScope {
                             Text("This Source").tag(false)

@@ -116,6 +116,7 @@ public struct SourcesView: View {
                             .foregroundStyle(TaiyakuTheme.accent)
                     }
                 }
+                .tint(.primary)
 
                 Button {
                     editorPresentation = .add(.opds)
@@ -139,6 +140,7 @@ public struct SourcesView: View {
                             .foregroundStyle(.blue)
                     }
                 }
+                .tint(.primary)
 
                 Button {
                     isImportingArchives = true
@@ -163,6 +165,7 @@ public struct SourcesView: View {
                             .foregroundStyle(.orange)
                     }
                 }
+                .tint(.primary)
                 .disabled(isImportingInProgress)
             }
         }
@@ -271,9 +274,12 @@ public struct SourcesView: View {
                     HStack(spacing: 6) {
                         Text(source.name)
                             .font(.body.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Text(Self.badgeTitle(for: source.kind))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Self.tint(for: source.kind))
+                            .fixedSize()
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Self.tint(for: source.kind).opacity(0.14), in: Capsule())
@@ -311,9 +317,13 @@ public struct SourcesView: View {
 
             if source.kind == .opds, source.baseURL != nil {
                 NavigationLink(value: source) {
-                    Label("Browse OPDS Catalog", systemImage: "list.bullet.indent")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.blue)
+                    HStack(spacing: 6) {
+                        Image(systemName: "list.bullet.indent")
+                            .accessibilityHidden(true)
+                        Text("Browse OPDS Catalog")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.blue)
                 }
                 .padding(.top, 2)
             }

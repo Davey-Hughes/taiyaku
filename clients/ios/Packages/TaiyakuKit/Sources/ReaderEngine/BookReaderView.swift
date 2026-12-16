@@ -197,7 +197,10 @@ public struct BookReaderView: View {
     @State private var searchFocusTrigger = 0
 
     private var usesSidePanel: Bool {
-        horizontalSizeClass == .regular
+        TaiyakuChromeMetrics.usesPadLayout(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isRegularHeight: verticalSizeClass == .regular
+        )
     }
 
     private var showSearchStepperPill: Bool {
@@ -494,7 +497,7 @@ public struct BookReaderView: View {
     }
 
     private var readerStage: some View {
-        let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
+        let isPadLayout = usesSidePanel
         let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
         let activeSearchController = searchController
 
@@ -1015,7 +1018,7 @@ public struct BookReaderView: View {
     // MARK: - Bottom HUD Bar
 
     private var bottomHUD: some View {
-        let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
+        let isPadLayout = usesSidePanel
         let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
         return VStack(spacing: 8) {
             HStack(spacing: 10) {

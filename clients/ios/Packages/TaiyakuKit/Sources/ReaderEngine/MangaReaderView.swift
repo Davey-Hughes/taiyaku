@@ -337,7 +337,10 @@ public struct MangaReaderView: View {
     }
 
     private var isPadLayout: Bool {
-        horizontalSizeClass == .regular && verticalSizeClass == .regular
+        TaiyakuChromeMetrics.usesPadLayout(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isRegularHeight: verticalSizeClass == .regular
+        )
     }
 
     private var resolvedCurrentShortLabel: String {
@@ -539,10 +542,13 @@ public struct MangaReaderView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(pageCounterText)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.78))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                 .padding(.horizontal, 14)
@@ -557,6 +563,8 @@ public struct MangaReaderView: View {
                     Text(edition.label)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)

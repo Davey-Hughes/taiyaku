@@ -285,11 +285,7 @@ public struct OPDSCatalogBrowserView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let detectedVersion {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Text(detectedVersion == .v2 ? "OPDS 2.0" : "OPDS 1.2")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
+                opdsVersionToolbarItem(detectedVersion)
             }
         }
         .task(id: activeFeedURL) {
@@ -301,6 +297,22 @@ public struct OPDSCatalogBrowserView: View {
                 return
             }
             await loadFeed(for: activeFeedURL)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func opdsVersionToolbarItem(_ version: OPDSVersion) -> some ToolbarContent {
+        let item = ToolbarItem(placement: .topBarTrailing) {
+            Text(version == .v2 ? "OPDS 2.0" : "OPDS 1.2")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+                .accessibilityLabel(version == .v2 ? "OPDS 2.0 feed" : "OPDS 1.2 feed")
+        }
+        if #available(iOS 26.0, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
         }
     }
 
@@ -580,56 +592,112 @@ public struct OPDSCatalogBrowserView: View {
                         .lineLimit(1)
                 }
 
-                HStack(spacing: 8) {
-                    if publication.effectivePageCount > 0 {
-                        Text("\(publication.effectivePageCount) pages")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    if isEPUB {
-                        Text("EPUB")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(TaiyakuTheme.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())
+                if publication.effectivePageCount > 0 || isEPUB {
+                    HStack(spacing: 8) {
+                        if publication.effectivePageCount > 0 {
+                            Text("\(publication.effectivePageCount) pages")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if isEPUB {
+                            Text("EPUB")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(TaiyakuTheme.accent)
+                                .fixedSize()
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())
+                        }
                     }
                 }
 
                 if canRead || canDownload {
-                    HStack(spacing: 8) {
-                        if canRead {
-                            Button {
-                                Task { await streamPublication(publication) }
-                            } label: {
-                                if openingPublicationID == publication.id {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                } else {
-                                    Label("Read", systemImage: "book.fill")
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                            .disabled(openingPublicationID != nil)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            publicationActionButtons(
+                                publication,
+                                canRead: canRead,
+                                canDownload: canDownload,
+                                fixedHorizontal: true
+                            )
                         }
-
-                        if canDownload {
-                            Button {
-                                downloadPublication(publication)
-                            } label: {
-                                Label("Download", systemImage: "arrow.down.circle")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        VStack(alignment: .leading, spacing: 6) {
+                            publicationActionButtons(
+                                publication,
+                                canRead: canRead,
+                                canDownload: canDownload,
+                                fixedHorizontal: false
+                            )
                         }
                     }
-                    .padding(.top, 2)
+                    .padding(.top, 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func publicationActionButtons(
+        _ publication: OPDSPublication,
+        canRead: Bool,
+        canDownload: Bool,
+        fixedHorizontal: Bool
+    ) -> some View {
+        // Use explicit HStacks instead of Label so List row label styling does not tint
+        // the icon with the accent color (invisible on borderedProminent) or add list icon gaps.
+        if canRead {
+            let isOpeningThis = openingPublicationID == publication.id
+            Button {
+                guard openingPublicationID == nil else { return }
+                Task { await streamPublication(publication) }
+            } label: {
+                ZStack {
+                    HStack(spacing: 5) {
+                        Image(systemName: "book.fill")
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
+                        Text("Read")
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: fixedHorizontal, vertical: false)
+                    .opacity(isOpeningThis ? 0 : 1)
+                    .accessibilityHidden(isOpeningThis)
+
+                    if isOpeningThis {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    }
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .allowsHitTesting(openingPublicationID == nil)
+            .disabled(openingPublicationID != nil && !isOpeningThis)
+        }
+
+        if canDownload {
+            Button {
+                downloadPublication(publication)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.down.circle")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                    Text("Download")
+                }
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: fixedHorizontal, vertical: false)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+        }
     }
 
     // MARK: - Actions

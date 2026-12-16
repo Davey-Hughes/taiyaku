@@ -16,6 +16,7 @@ public struct QRScannerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.openURL) private var openURL
 
     private let onScanned: (String) -> Void
@@ -103,27 +104,41 @@ public struct QRScannerSheet: View {
     }
 
     private var scannerOverlay: some View {
-        VStack {
-            Spacer()
+        let isPadLayout = TaiyakuChromeMetrics.usesPadLayout(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isRegularHeight: verticalSizeClass == .regular
+        )
 
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(.white.opacity(0.9), lineWidth: 3)
-                .frame(width: 240, height: 240)
-                .shadow(color: .black.opacity(0.35), radius: 8)
-                .accessibilityHidden(true)
+        return GeometryReader { proxy in
+            let viewfinderSide = TaiyakuChromeMetrics.qrViewfinderSide(for: proxy.size)
 
-            Spacer()
+            VStack(spacing: 12) {
+                Spacer(minLength: 8)
 
-            Text("Point your camera at the QR code in Taiyaku → Account → API Keys.")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-                .shadow(color: .black.opacity(0.45), radius: 1.5, y: 0.5)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
-                .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-                .padding(.bottom, TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: horizontalSizeClass == .regular))
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(.white.opacity(0.9), lineWidth: 3)
+                    .frame(width: viewfinderSide, height: viewfinderSide)
+                    .shadow(color: .black.opacity(0.35), radius: 8)
+                    .accessibilityHidden(true)
+
+                Spacer(minLength: 8)
+
+                Text("Point your camera at the QR code in Taiyaku → Account → API Keys.")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .shadow(color: .black.opacity(0.45), radius: 1.5, y: 0.5)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .taiyakuGlassSurface(
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                        role: .mediaOverlay()
+                    )
+                    .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+                    .padding(.bottom, TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
