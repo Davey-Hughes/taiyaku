@@ -210,6 +210,32 @@ export const TYPEFACE_CSS: Record<BookTypeface, string | null> = {
   jetbrainsMono: '"JetBrains Mono", ui-monospace, monospace',
 }
 
+// A bundled Japanese face supplies vertical glyph metrics before the system
+// fallbacks, while the selected face still draws the characters it covers.
+const VERTICAL_TYPEFACE_CSS: Record<BookTypeface, string | null> = {
+  publisher: '"Shippori Mincho B1", ui-serif, Georgia, serif',
+  literata: '"Literata", "Shippori Mincho B1", Georgia, serif',
+  ebGaramond: '"EB Garamond", "Shippori Mincho B1", Georgia, serif',
+  libreBaskerville: '"Libre Baskerville", "Shippori Mincho B1", Georgia, serif',
+  lora: '"Lora", "Shippori Mincho B1", Georgia, serif',
+  sourceSerif4: '"Source Serif 4", "Shippori Mincho B1", Georgia, serif',
+  inter: '"Inter", "Zen Kaku Gothic New", system-ui, sans-serif',
+  dmSans: '"DM Sans", "Zen Kaku Gothic New", system-ui, sans-serif',
+  atkinsonHyperlegible:
+    '"Atkinson Hyperlegible", "Zen Kaku Gothic New", system-ui, sans-serif',
+  shipporiMincho: TYPEFACE_CSS.shipporiMincho,
+  zenKakuGothic: TYPEFACE_CSS.zenKakuGothic,
+  jetbrainsMono:
+    '"JetBrains Mono", "Zen Kaku Gothic New", ui-monospace, monospace',
+}
+
+export function readingFontFamily(
+  typeface: BookTypeface,
+  vertical: boolean,
+): string | null {
+  return (vertical ? VERTICAL_TYPEFACE_CSS : TYPEFACE_CSS)[typeface]
+}
+
 export const TYPEFACE_GROUPS: ReadonlyArray<{
   label: string
   options: readonly BookTypeface[]

@@ -92,6 +92,8 @@ import {
   through,
 } from './book'
 import {
+  activeSlideTarget,
+  awaitsSlideLanding,
   type Anchor,
   addProgress,
   anchorOf,
@@ -99,6 +101,7 @@ import {
   bringIntoSight,
   cancelTurn,
   canSpreadVertically,
+  clearSlideTarget,
   flowOf,
   itemsIn,
   keepsRead,
@@ -119,6 +122,7 @@ import {
   show,
   shows,
   sizeFlows,
+  takeSlideLanding,
   topBlock,
   topChild,
   topOf,
@@ -180,9 +184,9 @@ import {
   drawnPageTransition,
   drawnText,
   type Margins,
+  readingFontFamily,
   showsJapanese,
   shownReset,
-  TYPEFACE_CSS,
   verticalIdle,
 } from './bookSettings'
 import { BOOK_LAYOUT_WORDS, BOOK_LAYOUTS } from './layouts'
@@ -336,9 +340,16 @@ function backTo(
   committed: Place | undefined,
   anchor: Anchor,
   settleAgain?: ReadingMove,
+  temporary?: boolean,
 ): Place | undefined {
   return place && place === committed
-    ? { edition: place.edition, ...anchor, relaid: true, settleAgain }
+    ? {
+        edition: place.edition,
+        ...anchor,
+        relaid: true,
+        settleAgain,
+        temporary,
+      }
     : place
 }
 
@@ -555,6 +566,7 @@ type WheelScroll = ScrollSpot & {
   event: WheelEvent
   range: string
   until: number
+  destination?: Anchor
 }
 
 function followsWheel(host: HTMLElement, range: string, wheel?: WheelScroll) {
@@ -570,6 +582,12 @@ function followsWheel(host: HTMLElement, range: string, wheel?: WheelScroll) {
     (host.scrollLeft - wheel.left) * wheel.event.deltaX > 0 ||
     (host.scrollTop - wheel.top) * wheel.event.deltaY > 0
   )
+}
+
+function wheelBeforeReflow(range: string, wheel?: WheelScroll) {
+  return wheel && wheel.range !== range && performance.now() <= wheel.until
+    ? wheel.destination
+    : undefined
 }
 
 const sameProgressView = (a: ProgressView, b: ProgressView) =>
@@ -722,6 +740,7 @@ export function BookReader({
   const heldMatch = useRef<Match>(undefined)
   const progressView = useRef<ProgressView>(undefined)
   const progressRange = useRef('')
+  const progressLeft = useRef(0)
   const wheelScroll = useRef<WheelScroll>(undefined)
   const readingMove = useRef<ReadingMove>(undefined)
   const observationFrame = useRef(0)
@@ -1032,6 +1051,7 @@ export function BookReader({
       japanese === true,
       edition?.page_progression_direction,
     )
+  const verticalSlide = vertical && pagedPref && pageTransition === 'slide'
   // Two pages side by side are pages, so only paged, and not compared, whose
   // columns already share the width. Vertical, only where the browser has an
   // engine setting for it; elsewhere the choice is kept and its switch says
@@ -1639,11 +1659,34 @@ export function BookReader({
 
   const turnReading = useCallback(
     (by: number) => {
+      const host = text.current
+      const from = host
+        ? { left: host.scrollLeft, top: host.scrollTop }
+        : undefined
+      const transition = animating ? pageTransition : 'instant'
       beginReadingMove()
-      turn(text.current, by, animating ? pageTransition : 'instant')
-      observeMove()
+      turn(host, by, transition)
+      // A font can restore the place before the scroll event reports the turn
+      // to the lookup's sight check.
+      if (host && vertical && !scrolledTo(host, from)) {
+        heldMatch.current = undefined
+        movedOn.current = true
+        if (!pagedPref || !shows(host, anchor.current)) {
+          anchor.current = anchorOf(host)
+        }
+      }
+      if (!host || !vertical || !awaitsSlideLanding(host)) {
+        observeMove()
+      }
     },
-    [animating, beginReadingMove, observeMove, pageTransition],
+    [
+      animating,
+      beginReadingMove,
+      observeMove,
+      pageTransition,
+      pagedPref,
+      vertical,
+    ],
   )
 
   // A swap, the book's first draw, or the text laid out again scrolls to the
@@ -1718,6 +1761,7 @@ export function BookReader({
         }
     placedAt.current = { left: host.scrollLeft, top: host.scrollTop }
     progressRange.current = scrollRange(host)
+    progressLeft.current = placedAt.current.left
     const block = restored ? topBlock(host) : place.block
     setTop(block)
     counted.current = { entries: layout?.entries ?? [], top: block }
@@ -1845,41 +1889,90 @@ export function BookReader({
   useEffect(() => {
     const host = text.current
     if (!host || pagedPref || !loaded) return
+    const wheelUnit = (event: WheelEvent) =>
+      event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? linePx
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? host.clientWidth
+          : 1
+    const keepWheelMove = () => {
+      // The next scroll event can also include a font reflow. Release the
+      // lookup's hold while the wheel's own movement can still be measured.
+      heldMatch.current = undefined
+      movedOn.current = true
+      anchor.current = anchorOf(host)
+    }
     const onWheel = (event: WheelEvent) => {
       wheelScroll.current = undefined
       if (event.ctrlKey) return
       if (!vertical || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) {
         if (!event.isTrusted) return
-        // An image can change the range without moving the scrollport. Take
-        // a baseline before the wheel's default action; only motion on that
-        // layout can distinguish its scroll from a layout adjustment.
+        // Keep the layout before the wheel's default action. Motion on that
+        // layout distinguishes the wheel from an image's adjustment; in
+        // vertical text it can also precede a font's arrival.
         const range = scrollRange(host)
-        if (range !== progressRange.current) {
+        if (vertical || range !== progressRange.current) {
+          const left = host.scrollLeft
+          // The compositor can move the text before a noncancelable wheel
+          // arrives. Read that move on the old layout before scroll reports it.
+          const destination =
+            vertical &&
+            !event.cancelable &&
+            document.fonts?.status === 'loading' &&
+            range === progressRange.current &&
+            readingMove.current?.view.host === host &&
+            !scrolledTo(host, placedAt.current) &&
+            !scrolledTo(host, sightScroll.current) &&
+            (left - progressLeft.current) * event.deltaX > 0
+              ? anchorOf(host)
+              : undefined
           wheelScroll.current = {
             range,
-            left: host.scrollLeft,
+            left,
             top: host.scrollTop,
             event,
             until: performance.now() + WHEEL_SCROLL_MS,
+            destination,
           }
         }
         return
       }
       event.preventDefault()
-      const unit =
-        event.deltaMode === WheelEvent.DOM_DELTA_LINE
-          ? linePx
-          : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-            ? host.clientWidth
-            : 1
+      const left = host.scrollLeft
+      addProgress(host, event.deltaY * wheelUnit(event))
+      if (host.scrollLeft === left) return
       beginReadingMove()
-      addProgress(host, event.deltaY * unit)
+      keepWheelMove()
+      observeMove()
+    }
+    // With a pending font, a native scroll can include both a layout
+    // adjustment and wheel motion. Apply the sideways step while its motion
+    // can be measured on one layout, after the text's handlers can cancel it.
+    const wheelWhileLoading = (event: WheelEvent) => {
+      if (
+        wheelScroll.current?.event !== event ||
+        !event.cancelable ||
+        event.defaultPrevented ||
+        document.fonts?.status !== 'loading'
+      ) {
+        return
+      }
+      const left = host.scrollLeft
+      addProgress(host, -event.deltaX * wheelUnit(event))
+      if (host.scrollLeft === left) return
+      event.preventDefault()
+      beginReadingMove()
+      keepWheelMove()
       observeMove()
     }
     host.addEventListener('wheel', onWheel, { passive: false })
+    if (vertical) {
+      window.addEventListener('wheel', wheelWhileLoading, { passive: false })
+    }
     return () => {
       wheelScroll.current = undefined
       host.removeEventListener('wheel', onWheel)
+      if (vertical) window.removeEventListener('wheel', wheelWhileLoading)
     }
   }, [vertical, pagedPref, loaded, linePx, beginReadingMove, observeMove])
 
@@ -1933,25 +2026,54 @@ export function BookReader({
     host.addEventListener('error', keep, true)
     let cancelled = false
     const fonts = (event?: Event) => {
-      // A font drawn now sets the text at another length, so a flow can end
-      // on another page.
+      // A late face can move the leading column in scrolled vertical text
+      // and change where a flow ends in paged text.
       sizeFlows(host)
       const faces = event
         ? ((event as FontFaceSetLoadEvent).fontfaces ?? [])
         : null
       const activeFamily = getComputedStyle(host).fontFamily.toLowerCase()
-      const affectsPagedText =
-        host.dataset.paged !== undefined &&
+      const paged = host.dataset.paged !== undefined
+      const verticalScroll = !paged && host.dataset.vertical !== undefined
+      const affectsReadingPlace =
+        (paged || verticalScroll) &&
         (faces === null ||
           faces.some((face) =>
             activeFamily.includes(
               face.family.replace(/^["']|["']$/g, '').toLowerCase(),
             ),
           ))
-      if (!restoreEnd.current && !affectsPagedText) return
+      if (!restoreEnd.current && !affectsReadingPlace) return
+      // The slide keeps its destination through reflow until its scroll lands.
+      if (
+        paged &&
+        host.dataset.vertical !== undefined &&
+        activeSlideTarget(host) !== undefined
+      ) {
+        return
+      }
       const committed = placedBefore.current
+      if (verticalScroll) {
+        const range = scrollRange(host)
+        const destination = wheelBeforeReflow(range, wheelScroll.current)
+        if (destination && committed && !readingPlace.current) {
+          savePlacing({ edition: committed.edition, ...destination })
+          return
+        }
+        // Leave an unreported native wheel scroll to onScroll when its layout
+        // still matches the wheel's baseline.
+        if (followsWheel(host, range, wheelScroll.current)) return
+      }
       const held = anchor.current
-      setPlace((p) => backTo(p, committed, held))
+      const move = readingMove.current
+      const retry =
+        host.dataset.vertical !== undefined && move && awaitsEnd(move)
+          ? move
+          : undefined
+      // A passive font reflow still belongs to the lookup's narrower layout.
+      // A reading move can leave the committed place in state after it scrolls.
+      const temporary = committed?.temporary && !move
+      setPlace((p) => backTo(p, committed, held, retry, temporary))
     }
     document.fonts?.addEventListener('loadingdone', fonts)
     if (document.fonts?.status === 'loading') {
@@ -1966,7 +2088,7 @@ export function BookReader({
       document.fonts?.removeEventListener('loadingdone', fonts)
       cancelAnimationFrame(frame)
     }
-  }, [loaded, observe])
+  }, [loaded, observe, savePlacing])
 
   // Vertical turned on or off, a layout, paging or two pages switched, or a
   // docked panel opened or closed where `book.css` sets the text in beside
@@ -2085,26 +2207,33 @@ export function BookReader({
 
   // The word a look-up is on stays in sight, the one thing that may move the
   // place when a docked panel opens: the text set in beside the panel can
-  // reflow it off the screen. Measured for each new word and each new answer
-  // drawn, which can lengthen the word or the panel and which comes after the
-  // place is back. Only while the reader is where they asked it: a Japanese
-  // answer replaces `lookingUp` and not the number in `asking`, so it is the
-  // same look-up, and the position catches a move whose scroll is yet to be
-  // sent.
+  // reflow it off the screen. Measure for each word and answer drawn, and
+  // again when a re-layout puts the place back, which can leave the word off
+  // the page the sight check showed. Only while the reader is where they
+  // asked it: a Japanese answer replaces `lookingUp` and not the number in
+  // `asking`, and the position catches a move whose scroll is yet to be sent.
   const sightChecked = useRef<{
     asking: number
     word: LookingUp
     answer: Looked
+    place: Place | undefined
   }>(undefined)
   useLayoutEffect(() => {
     const host = text.current
     if (panel !== 'lookup' || !lookingUp || !host) return
     const seen = sightChecked.current
-    if (seen?.word === lookingUp && seen.answer === lookedDrawn) return
+    if (
+      seen?.word === lookingUp &&
+      seen.answer === lookedDrawn &&
+      seen.place === place
+    ) {
+      return
+    }
     sightChecked.current = {
       asking: asking.current,
       word: lookingUp,
       answer: lookedDrawn,
+      place,
     }
     if (seen?.asking !== asking.current) movedOn.current = false
     else if (
@@ -2844,7 +2973,7 @@ export function BookReader({
       )
     }
   }
-  const fontFamily = TYPEFACE_CSS[typeset.typeface]
+  const fontFamily = readingFontFamily(typeset.typeface, vertical)
   const textStyle = {
     '--book-text-size': `${typeset.textSize}px`,
     '--book-line-spacing': typeset.lineSpacing,
@@ -3286,21 +3415,47 @@ export function BookReader({
           data-compared={comparing || undefined}
           data-vertical={vertical || undefined}
           data-upscale={upscale || undefined}
-          onScroll={() => {
+          onScroll={(event) => {
             const host = text.current
-            const range = host ? scrollRange(host) : ''
-            const reflow =
-              progressRange.current !== range &&
-              !(host && followsWheel(host, range, wheelScroll.current))
-            wheelScroll.current = undefined
-            progressRange.current = range
             const placing = scrolledTo(host, placedAt.current)
             // The sight check's scroll is the app moving the text, not the
             // reader: it ends no hold and saves no place.
             const sight = scrolledTo(host, sightScroll.current)
             sightScroll.current = undefined
-            if (!placing) placedAt.current = undefined
-            if (!placing && !sight) {
+            const sliding =
+              host && verticalSlide && activeSlideTarget(host) !== undefined
+            const landed =
+              sliding &&
+              !placing &&
+              !sight &&
+              event.nativeEvent.isTrusted &&
+              takeSlideLanding(host)
+            // Measure and save the corrected page now. Its own scroll is an
+            // echo of this landing and must not start another reading move.
+            if (landed && landed.corrected) {
+              placedAt.current = { left: host.scrollLeft, top: host.scrollTop }
+            } else if (!placing) {
+              placedAt.current = undefined
+            }
+            const range = host ? scrollRange(host) : ''
+            const reflow =
+              progressRange.current !== range &&
+              !(host && followsWheel(host, range, wheelScroll.current))
+            const destination =
+              reflow && wheelBeforeReflow(range, wheelScroll.current)
+            wheelScroll.current = undefined
+            progressRange.current = range
+            progressLeft.current = host?.scrollLeft ?? 0
+            // A font can change the vertical scroll range before loadingdone
+            // restores the anchor. Keep the lookup and hold through that scroll.
+            const fontReflow =
+              reflow &&
+              !destination &&
+              !sight &&
+              vertical &&
+              !pagedPref &&
+              document.fonts?.status === 'loading'
+            if (!placing && !sight && !fontReflow) {
               heldMatch.current = undefined
               movedOn.current = true
             }
@@ -3319,8 +3474,12 @@ export function BookReader({
             // text laid out again, as closing a panel set in beside it does,
             // goes back to the match; with none held the anchor follows that
             // scroll, so laying out again keeps the word where it was taken.
-            if (
+            if (landed && landed.destination) {
+              anchor.current = landed.destination
+            } else if (
               !placing &&
+              !fontReflow &&
+              !destination &&
               !(sight && heldMatch.current) &&
               (!pagedPref || !shows(host, anchor.current))
             ) {
@@ -3329,11 +3488,27 @@ export function BookReader({
             setTop(now)
             counted.current = { entries, top: now }
             setPages(pagesOf(text.current, entries, now))
-            if (!placing && !sight && !reflow && !readingPlace.current) {
+            if (!placing && !sight && !readingPlace.current && destination) {
+              savePlacing({ edition: place.edition, ...destination })
+            } else if (
+              !placing &&
+              !sight &&
+              (landed || (!reflow && !sliding)) &&
+              !readingPlace.current
+            ) {
               beginReadingMove()
               observeMove()
             }
           }}
+          onScrollEnd={
+            verticalSlide
+              ? (event) => {
+                  if (event.nativeEvent.isTrusted) {
+                    clearSlideTarget(event.currentTarget)
+                  }
+                }
+              : undefined
+          }
           onPointerMove={(event) => {
             // A page image's link shows its pointer only where a press follows
             // it: no stylesheet can tell its picture from the room `contain`

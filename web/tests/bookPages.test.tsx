@@ -4,6 +4,7 @@ import {
   anchorOf,
   bookEndView,
   bringIntoSight,
+  cancelTurn,
   keepsRead,
   kept,
   matchShows,
@@ -16,8 +17,10 @@ import {
   show,
   shows,
   showsBookEnd,
+  takeSlideLanding,
   topBlock,
   topOf,
+  turn,
   whole,
   wordNodes,
 } from '../src/bookPages'
@@ -292,7 +295,8 @@ let bases = new WeakMap<Node, number>()
  * A text of `blocks`, each its words and, where given, an aside set after the
  * first `[n, text]` characters; `paged` lays it in pages, else in lines.
  * `vertical` stands the lines up, 30 px wide, running leftward from the
- * right edge, or paged, a page 400 px high each down the screen. A
+ * right edge, or paged, a page 400 px high each down the screen.
+ * `verticalPageCapacity` can change as vertical pages reflow. A
  * `{ figure: n }` is a figure between blocks, `n` lines tall from the start
  * of a line (paged, `n` pages), naming no block; `{ after: k }` is one set
  * on after the words before it, `k` characters' room long.
@@ -306,6 +310,7 @@ function text(
     | { after: number }
   )[],
   vertical = false,
+  verticalPageCapacity = () => PER,
 ) {
   bases = new WeakMap()
   const el = document.createElement('div')
@@ -314,11 +319,13 @@ function text(
   const flow = flowIn(el)
   let at = 0
   const box = (g: number) => {
-    const line = Math.floor(g / PER)
+    const per = vertical && paged ? verticalPageCapacity() : PER
+    const line = Math.floor(g / per)
     if (vertical) {
       const x = paged ? PAGE - WIDE : PAGE - (line + 1) * WIDE - el.scrollLeft
-      const y = (paged ? line * TALL : 0) + (g % PER) * 20 - el.scrollTop
-      return new DOMRect(x, y, WIDE, 20)
+      const height = paged ? TALL / per : 20
+      const y = (paged ? line * TALL : 0) + (g % per) * height - el.scrollTop
+      return new DOMRect(x, y, WIDE, height)
     }
     const x = paged
       ? line * PAGE + (g % PER) * WIDE - el.scrollLeft
@@ -555,6 +562,96 @@ describe('a place in vertical text', () => {
     show(el, 1)
     expect(el.scrollTop).toBe(0)
   })
+})
+
+describe('a vertical Slide landing after reflow', () => {
+  it.each([
+    { state: 'still active', nativeEnd: true, canceled: false, landing: 400 },
+    { state: 'canceled', nativeEnd: true, canceled: true, landing: 800 },
+    {
+      state: 'expired without scrollend',
+      nativeEnd: false,
+      canceled: false,
+      landing: 800,
+    },
+  ])(
+    'lands a delayed repeat from the right page when the first Slide is $state',
+    ({ nativeEnd, canceled, landing }) => {
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(100)
+      onTestFinished(() => clock.mockRestore())
+      let perPage = PER
+      const el = text(true, ['short', 'a'.repeat(75)], true, () => perPage)
+      Object.defineProperty(el, 'scrollHeight', { value: 4 * TALL })
+      if (!nativeEnd) {
+        const prototype = HTMLElement.prototype
+        const descriptor = Object.getOwnPropertyDescriptor(
+          prototype,
+          'onscrollend',
+        )
+        if (descriptor) {
+          Reflect.deleteProperty(prototype, 'onscrollend')
+          onTestFinished(() => {
+            Object.defineProperty(prototype, 'onscrollend', descriptor)
+          })
+        }
+      }
+      expect('onscrollend' in el).toBe(nativeEnd)
+      let smoothTop: number | undefined
+      el.scrollTo = (({ top, behavior }: ScrollToOptions) => {
+        if (behavior === 'smooth') smoothTop = top
+        else if (top !== undefined) el.scrollTop = top
+      }) as typeof el.scrollTo
+
+      turn(el, 1, 'slide')
+      expect(smoothTop).toBe(400)
+      el.scrollTop = 393
+      expect(takeSlideLanding(el)).toBeUndefined()
+      if (canceled) cancelTurn(el)
+
+      // The first destination (block 1, character 15) fits on page one now.
+      perPage = 25
+      clock.mockReturnValue(636)
+      smoothTop = undefined
+      turn(el, 1, 'slide')
+      if (smoothTop !== undefined) {
+        el.scrollTop = smoothTop
+        takeSlideLanding(el)
+      }
+      expect(el.scrollTop).toBe(landing)
+    },
+  )
+
+  it.each([
+    { capacity: 10, corrected: true, passage: 'moves to a later page' },
+    { capacity: 18, corrected: false, passage: 'stays on the requested page' },
+  ])(
+    'shows the intended passage when it $passage',
+    ({ capacity, corrected }) => {
+      const leading = 'short'
+      let perPage = PER
+      const el = text(true, [leading, LONG], true, () => perPage)
+      Object.defineProperty(el, 'scrollHeight', {
+        get: () => Math.ceil((leading.length + LONG.length) / perPage) * TALL,
+      })
+      let smoothTop = 0
+      el.scrollTo = (({ top, behavior }: ScrollToOptions) => {
+        if (top === undefined) return
+        if (behavior === 'smooth') smoothTop = top
+        else el.scrollTop = top
+      }) as typeof el.scrollTo
+
+      // Slot 20 starts page two before reflow: five characters plus fifteen.
+      const passage = { block: 1, at: 15 }
+      turn(el, 1, 'slide')
+      perPage = capacity
+      expect(takeSlideLanding(el)).toBeUndefined()
+
+      el.scrollTop = smoothTop
+      const landing = takeSlideLanding(el)
+      expect(shows(el, passage)).toBe(true)
+      expect(landing?.corrected).toBe(corrected)
+    },
+  )
 })
 
 describe('a place in a compared row, paged', () => {
