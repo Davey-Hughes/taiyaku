@@ -2477,6 +2477,9 @@ describe('the pages counted again as images after the reader’s place load, hor
       { textSize: 19 },
     )
     const text = textOf(host)
+    // The last block can start on the preceding spread; turn past its start
+    // to exercise the spread where it ends.
+    await pressed('PageDown')
     // The last spread, proved before the count it is compared with: the
     // readout shows the book's last page, alone on its spread, and a turn on
     // goes nowhere. On a spread before it, or on a last spread already of two

@@ -767,6 +767,50 @@ describe('two pages on a 320 px phone stays under 2^19', () => {
       LONG_ENOUGH,
     )
   }
+
+  it(
+    'dense Han in a short window with wide margins and spacing',
+    async () => {
+      const paragraph = '自然天地日月山川花鳥風雲東西南北春夏秋冬'
+        .repeat(15)
+        .slice(0, 296)
+      const book: Book = {
+        title: 'Dense Han',
+        hub: 'ja',
+        editions: {
+          ja: {
+            label: 'ja',
+            language: 'ja',
+            // Twelve 606-unit paragraphs fill a flow at the widest spacing.
+            blocks: Array.from({ length: 58 }, () => ({
+              text: paragraph,
+              heading: false,
+              sentences: [[0, paragraph.length]],
+            })),
+            document_starts: [0],
+          },
+        },
+        alignments: [],
+      }
+      const text = await opened(
+        { name: '320 by 327', width: 320, height: 327 },
+        book,
+        SPREAD,
+        {
+          ...LARGEST_TEXT,
+          margins: 'wide',
+          lineSpacing: 2.2,
+          writingDirection: 'horizontal',
+        },
+        { fresh: true },
+      )
+      expect(
+        text.matches('[data-paged][data-spread]:not([data-vertical])'),
+      ).toBe(true)
+      expectEachUnderTheBound(text)
+    },
+    LONG_ENOUGH,
+  )
 })
 
 /**
