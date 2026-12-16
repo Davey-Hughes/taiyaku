@@ -19,7 +19,7 @@ private struct BookJapaneseDetectionContract: Decodable {
     let textSamples: [TextSampleVector]
 }
 
-private func loadArchiveContract<T: Decodable>(
+func loadArchiveContract<T: Decodable>(
     _ name: String,
     as type: T.Type,
     filePath: StaticString = #filePath
@@ -239,6 +239,90 @@ struct EPUBArchiveTests {
         #expect(EPUBArchive.mimeType(forPath: "part1.html") == "text/html")
         #expect(EPUBArchive.mimeType(forPath: "ch1.xhtml") == "application/xhtml+xml")
         #expect(EPUBArchive.mimeType(forPath: "font.woff2") == "font/woff2")
+    }
+
+    @Test func testResolvesNonASCIIEntryNamesWithoutTheUTF8Flag() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let epubURL = tempDir.appendingPathComponent("unflagged.epub")
+        try makeEPUB(
+            at: epubURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="OPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>
+                """.utf8)),
+                ("OPS/content.opf", Data("""
+                <?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title></metadata>
+                  <manifest>
+                    <item id="t" href="title.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c1" href="第1章.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="t"/><itemref idref="c1"/></spine>
+                </package>
+                """.utf8)),
+                ("OPS/title.xhtml", Data("<html><body>Title</body></html>".utf8)),
+                ("OPS/第1章.xhtml", Data("<html><body>Chapter</body></html>".utf8)),
+            ]
+        )
+        try clearUTF8Flags(at: epubURL)
+
+        let epub = try EPUBArchive(fileURL: epubURL)
+        #expect(epub.spine.count == 2)
+        let data = try await epub.resourceData(forPath: "OPS/第1章.xhtml")
+        #expect(String(decoding: data, as: UTF8.self).contains("Chapter"))
+    }
+
+    @Test func testResolvesAChapterNamedByTheUnicodePathField() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let legacy: [UInt8] = "OPS/".utf8 + [0x91, 0xE6, 0x31, 0x8F, 0xCD] + ".xhtml".utf8
+        let epubURL = tempDir.appendingPathComponent("unicode-path.epub")
+        try RawZIP(items: [
+            .init("META-INF/container.xml".utf8, data: """
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles><rootfile full-path="OPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+            </container>
+            """),
+            .init("OPS/content.opf".utf8, data: """
+            <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+              <manifest><item id="c1" href="第1章.xhtml" media-type="application/xhtml+xml"/></manifest>
+              <spine><itemref idref="c1"/></spine>
+            </package>
+            """),
+            .init(
+                legacy,
+                data: "<html><body>Chapter</body></html>",
+                extra: RawZIP.unicodePath("OPS/第1章.xhtml".utf8, for: legacy)
+            ),
+        ]).write(to: epubURL)
+
+        let epub = try EPUBArchive(fileURL: epubURL)
+        #expect(epub.spine.map(\.path) == ["OPS/第1章.xhtml"])
+        let data = try await epub.resourceData(forPath: "OPS/第1章.xhtml")
+        #expect(String(decoding: data, as: UTF8.self).contains("Chapter"))
+    }
+
+    /// Clears general-purpose bit 11 in every local and central header, as `zip` and `ditto`
+    /// write UTF-8 names without it.
+    private func clearUTF8Flags(at url: URL) throws {
+        var bytes = [UInt8](try Data(contentsOf: url))
+        var i = 0
+        while i + 10 < bytes.count {
+            let local = bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x03 && bytes[i + 3] == 0x04
+            let central = bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x01 && bytes[i + 3] == 0x02
+            if local || central {
+                bytes[i + (local ? 7 : 9)] &= ~0x08
+            }
+            i += 1
+        }
+        try Data(bytes).write(to: url)
     }
 
     @Test func testRejectsNonEPUBZipArchive() throws {

@@ -1425,13 +1425,18 @@ public final class DownloadManager {
 
     private nonisolated static func generateCoverThumbnailIfPossible(forArchiveAt archiveURL: URL) async {
         do {
-            let coverData: Data?
+            var coverData: Data?
             if EPUBArchive.isEPUBArchive(at: archiveURL) {
                 let epub = try EPUBArchive(fileURL: archiveURL)
                 coverData = try await epub.coverImageData()
             } else {
-                let reader = try CBZArchiveReader(fileURL: archiveURL)
-                coverData = reader.pageCount > 0 ? try await reader.pageData(at: 0) : nil
+                // A download does not say what kind of source it came from. The server's first page is
+                // the cover its own clients show; when there is none, or it does not load, the first
+                // page the device can load is drawn.
+                for listing in [ArchivePageListing.server, .device] where coverData?.isEmpty ?? true {
+                    let reader = try CBZArchiveReader(fileURL: archiveURL, listing: listing)
+                    coverData = reader.pageCount > 0 ? try? await reader.pageData(at: 0) : nil
+                }
             }
             guard let pageData = coverData,
                   let source = CGImageSourceCreateWithData(pageData as CFData, nil)

@@ -284,10 +284,11 @@ public enum EPUBTextExtractor {
             return ""
         }
 
-        if let xmlText = extractViaXMLParser(html) {
+        let markup = stripDoctype(html)
+        if let xmlText = extractViaXMLParser(markup) {
             return xmlText
         }
-        return extractViaHTMLFallback(html)
+        return extractViaHTMLFallback(markup)
     }
 
     // MARK: - Byte Decoding
@@ -347,6 +348,65 @@ public enum EPUBTextExtractor {
             return html
         }
         return String(html[closeRange.upperBound...])
+    }
+
+    /// Removes the DOCTYPE, internal subset included, ahead of both paths. With an XHTML 1.0/1.1
+    /// DOCTYPE libxml2 skips an undeclared entity such as `&nbsp;` instead of failing, which drops the
+    /// character; with no DOCTYPE the parse fails and the HTML scanner, which decodes the named
+    /// entities, takes over. That scanner would misread a quotation mark in the subset's comments.
+    private static func stripDoctype(_ html: String) -> String {
+        // Only the prolog holds a DOCTYPE, and only comments and instructions can precede it there.
+        var search = html.startIndex
+        while let open = html[search...].firstIndex(of: "<") {
+            if let end = endOfCommentOrInstruction(in: html, at: open) {
+                search = end
+                continue
+            }
+            guard html[open...].prefix(9).lowercased() == "<!doctype",
+                  let end = endOfDoctype(in: html, from: html.index(open, offsetBy: 9))
+            else {
+                return html
+            }
+            return String(html[..<open]) + String(html[end...])
+        }
+        return html
+    }
+
+    /// The index past the ">" that closes a DOCTYPE, whose quoted strings and internal subset can
+    /// hold others. A quotation mark in a comment or an instruction opens no string.
+    private static func endOfDoctype(in html: String, from start: String.Index) -> String.Index? {
+        var depth = 0
+        var quote: Character?
+        var index = start
+        while index < html.endIndex {
+            let character = html[index]
+            if let open = quote {
+                if character == open { quote = nil }
+            } else if let end = endOfCommentOrInstruction(in: html, at: index) {
+                index = end
+                continue
+            } else if character == "\"" || character == "'" {
+                quote = character
+            } else if character == "[" {
+                depth += 1
+            } else if character == "]" {
+                depth = max(0, depth - 1)
+            } else if character == ">", depth == 0 {
+                return html.index(after: index)
+            }
+            index = html.index(after: index)
+        }
+        return nil
+    }
+
+    /// The index past the comment or processing instruction that starts at `index`, or nil when
+    /// neither does. One that is never closed runs to the end.
+    private static func endOfCommentOrInstruction(in html: String, at index: String.Index) -> String.Index? {
+        let rest = html[index...]
+        for (open, close) in [("<!--", "-->"), ("<?", "?>")] where rest.hasPrefix(open) {
+            return rest.dropFirst(open.count).range(of: close)?.upperBound ?? html.endIndex
+        }
+        return nil
     }
 
     // MARK: - Fallback HTML5 Scanner Path
@@ -742,6 +802,50 @@ public enum EPUBTextExtractor {
         "yacute": "\u{00FD}", "thorn": "\u{00FE}", "yuml": "\u{00FF}",
         "OElig": "\u{0152}", "oelig": "\u{0153}", "Scaron": "\u{0160}", "scaron": "\u{0161}",
         "Yuml": "\u{0178}",
+
+        // Latin-1 signs, modifiers and fractions
+        "brvbar": "\u{00A6}", "uml": "\u{00A8}", "ordf": "\u{00AA}", "not": "\u{00AC}", "macr": "\u{00AF}",
+        "sup2": "\u{00B2}", "sup3": "\u{00B3}", "acute": "\u{00B4}", "micro": "\u{00B5}",
+        "cedil": "\u{00B8}", "sup1": "\u{00B9}", "ordm": "\u{00BA}", "frac14": "\u{00BC}",
+        "frac12": "\u{00BD}", "frac34": "\u{00BE}", "fnof": "\u{0192}", "circ": "\u{02C6}",
+        "tilde": "\u{02DC}",
+
+        // Greek
+        "Alpha": "\u{0391}", "Beta": "\u{0392}", "Gamma": "\u{0393}", "Delta": "\u{0394}",
+        "Epsilon": "\u{0395}", "Zeta": "\u{0396}", "Eta": "\u{0397}", "Theta": "\u{0398}",
+        "Iota": "\u{0399}", "Kappa": "\u{039A}", "Lambda": "\u{039B}", "Mu": "\u{039C}", "Nu": "\u{039D}",
+        "Xi": "\u{039E}", "Omicron": "\u{039F}", "Pi": "\u{03A0}", "Rho": "\u{03A1}", "Sigma": "\u{03A3}",
+        "Tau": "\u{03A4}", "Upsilon": "\u{03A5}", "Phi": "\u{03A6}", "Chi": "\u{03A7}", "Psi": "\u{03A8}",
+        "Omega": "\u{03A9}", "alpha": "\u{03B1}", "beta": "\u{03B2}", "gamma": "\u{03B3}",
+        "delta": "\u{03B4}", "epsilon": "\u{03B5}", "zeta": "\u{03B6}", "eta": "\u{03B7}",
+        "theta": "\u{03B8}", "iota": "\u{03B9}", "kappa": "\u{03BA}", "lambda": "\u{03BB}",
+        "mu": "\u{03BC}", "nu": "\u{03BD}", "xi": "\u{03BE}", "omicron": "\u{03BF}", "pi": "\u{03C0}",
+        "rho": "\u{03C1}", "sigmaf": "\u{03C2}", "sigma": "\u{03C3}", "tau": "\u{03C4}",
+        "upsilon": "\u{03C5}", "phi": "\u{03C6}", "chi": "\u{03C7}", "psi": "\u{03C8}", "omega": "\u{03C9}",
+        "thetasym": "\u{03D1}", "upsih": "\u{03D2}", "piv": "\u{03D6}",
+
+        // Marks and letterlike symbols
+        "lrm": "\u{200E}", "rlm": "\u{200F}", "oline": "\u{203E}", "frasl": "\u{2044}", "image": "\u{2111}",
+        "weierp": "\u{2118}", "real": "\u{211C}", "alefsym": "\u{2135}",
+
+        // Arrows
+        "crarr": "\u{21B5}", "lArr": "\u{21D0}", "uArr": "\u{21D1}", "rArr": "\u{21D2}", "dArr": "\u{21D3}",
+        "hArr": "\u{21D4}",
+
+        // Mathematics and brackets
+        "forall": "\u{2200}", "part": "\u{2202}", "exist": "\u{2203}", "empty": "\u{2205}",
+        "nabla": "\u{2207}", "isin": "\u{2208}", "notin": "\u{2209}", "ni": "\u{220B}", "prod": "\u{220F}",
+        "sum": "\u{2211}", "lowast": "\u{2217}", "radic": "\u{221A}", "prop": "\u{221D}", "ang": "\u{2220}",
+        "and": "\u{2227}", "or": "\u{2228}", "cap": "\u{2229}", "cup": "\u{222A}", "int": "\u{222B}",
+        "there4": "\u{2234}", "sim": "\u{223C}", "cong": "\u{2245}", "asymp": "\u{2248}",
+        "equiv": "\u{2261}", "sub": "\u{2282}", "sup": "\u{2283}", "nsub": "\u{2284}", "sube": "\u{2286}",
+        "supe": "\u{2287}", "oplus": "\u{2295}", "otimes": "\u{2297}", "perp": "\u{22A5}",
+        "sdot": "\u{22C5}", "lceil": "\u{2308}", "rceil": "\u{2309}", "lfloor": "\u{230A}",
+        "rfloor": "\u{230B}", "lang": "\u{2329}", "rang": "\u{232A}",
+
+        // Shapes
+        "loz": "\u{25CA}", "spades": "\u{2660}", "clubs": "\u{2663}", "hearts": "\u{2665}",
+        "diams": "\u{2666}",
     ]
 }
 
