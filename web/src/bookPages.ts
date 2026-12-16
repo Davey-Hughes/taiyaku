@@ -13,9 +13,18 @@ import { paintedBox, pointInSlot } from './notes'
 
 /** Duration of the fade page turn transition, matching iOS's 160 ms ease-out. */
 const FADE_TURN_MS = 160
-/** Ceiling after which an in-flight smooth slide is considered settled. */
+/** Tracking window when there is no native landing or scrollend to clear it. */
 const SLIDE_SETTLE_MS = 500
-const slidingTo = new WeakMap<HTMLElement, { target: number; at: number }>()
+const slidingTo = new WeakMap<
+  HTMLElement,
+  {
+    target: number
+    at: number
+    canMove: boolean
+    previous: number
+    destination?: Anchor
+  }
+>()
 const fadeTurns = new WeakMap<HTMLElement, Animation[]>()
 
 function cancelFade(text: HTMLElement) {
@@ -185,14 +194,14 @@ function extent(text: HTMLElement, flow = flowOf(text)): number {
 }
 
 /** Whether `rect` reaches past the start of `text`'s screen, by more than a pixel. */
-function pastStart(text: HTMLElement, flow: Flow) {
-  const past = endPastStart(text, flow)
+function pastStart(text: HTMLElement, flow: Flow, ahead = 0) {
+  const past = endPastStart(text, flow, ahead)
   return (rect: DOMRect) => past(blockEnd(flow, rect))
 }
 
 /** Whether an end along the reading axis lies past the start of `text`'s screen, by more than a pixel. */
-function endPastStart(text: HTMLElement, flow: Flow) {
-  const start = blockStart(flow, text.getBoundingClientRect())
+function endPastStart(text: HTMLElement, flow: Flow, ahead = 0) {
+  const start = blockStart(flow, text.getBoundingClientRect()) + ahead
   return (end: number) => end > start + 1
 }
 
@@ -376,9 +385,12 @@ function firstHolding(count: number, holds: (i: number) => boolean): number {
  * run in order: first the flow, by its last item, as a flow can draw no box
  * of its own, then the item in it.
  */
-export function topChild(text: HTMLElement): HTMLElement | undefined {
+export function topChild(
+  text: HTMLElement,
+  ahead = 0,
+): HTMLElement | undefined {
   const flow = flowOf(text)
-  const past = endPastStart(text, flow)
+  const past = endPastStart(text, flow, ahead)
   // An item's box decides where it ends before the screen's start or starts
   // past it, since where what it holds ends (`itemEnd`) lies inside the box.
   // Only an item across the start is judged by `itemEnd`, as a flow's last
@@ -411,11 +423,13 @@ export function topChild(text: HTMLElement): HTMLElement | undefined {
  * where it closes a flow holding blocks, the block before it (`nearBlock`).
  */
 export function topBlock(text: HTMLElement | null): number {
-  if (!text) return 0
+  return blockFrom(text ? topChild(text) : undefined)
+}
+
+function blockFrom(child: HTMLElement | undefined): number {
   // Stepped from the child found rather than searched among blocks alone,
   // which would take gathering them all on every scroll. Back, where the
   // figures that end the book are all that is left on screen.
-  const child = topChild(text)
   const found = child && (nearBlock(child, 'next') ?? nearBlock(child, 'back'))
   return Number(found?.dataset.block ?? 0)
 }
@@ -744,10 +758,21 @@ export interface Anchor {
 
 /** The first character not yet scrolled past, found as `topBlock` finds its block. */
 export function topOf(text: HTMLElement | null): Anchor {
-  const block = topBlock(text)
+  return topAt(text, text ? topChild(text) : undefined, 0)
+}
+
+function topAt(
+  text: HTMLElement | null,
+  child: HTMLElement | undefined,
+  ahead: number,
+): Anchor {
+  const block = blockFrom(child)
   const words = text && wordsOf(text, block)
   if (!text || !words) return { block, at: 0 }
-  return { block, at: firstPast(words, pastStart(text, flowOf(text))) ?? 0 }
+  return {
+    block,
+    at: firstPast(words, pastStart(text, flowOf(text), ahead)) ?? 0,
+  }
 }
 
 /**
@@ -779,22 +804,27 @@ function firstPast(
  * character read there (`Anchor.read`).
  */
 export function anchorOf(text: HTMLElement | null): Anchor {
-  const child = text && topChild(text)
+  return anchorAt(text, 0)
+}
+
+/** Measure the passage at a page offset without moving the scroll box. */
+function anchorAt(text: HTMLElement | null, ahead: number): Anchor {
+  const child = text ? topChild(text, ahead) : undefined
   const anchor =
     (text &&
       child?.dataset.figure !== undefined &&
       figureAnchor(text, child)) ||
-    topOf(text)
+    topAt(text, child, ahead)
   const flow = text && flowOf(text)
   if (!text || !flow) return anchor
   if (flow.paged && text.dataset.compared === undefined) return anchor
   const rect = boxOf(text, anchor)
   const length = rect ? blockEnd(flow, rect) - blockStart(flow, rect) : 0
   if (!rect || length <= 0) return anchor
-  const start = blockStart(flow, text.getBoundingClientRect())
+  const start = blockStart(flow, text.getBoundingClientRect()) + ahead
   const into = (start - blockStart(flow, rect)) / length
   if (!flow.paged) return { ...anchor, into }
-  const read = child ? readOnPage(text, flow, child) : undefined
+  const read = child ? readOnPage(text, flow, child, ahead) : undefined
   // A row that starts on this page starts below its padding, short of the
   // screen's start: not into it at all, or narrowed it would reach back a page.
   return { ...anchor, into: Math.max(0, into), ...(read && { read }) }
@@ -832,9 +862,10 @@ function readOnPage(
   text: HTMLElement,
   flow: Flow,
   first: Element,
+  ahead = 0,
 ): Anchor['read'] {
-  const past = pastStart(text, flow)
-  const end = blockEnd(flow, text.getBoundingClientRect())
+  const past = pastStart(text, flow, ahead)
+  const end = blockEnd(flow, text.getBoundingClientRect()) + ahead
   for (let row: Element | null = first; row; row = row.nextElementSibling) {
     const column = row.querySelectorAll<HTMLElement>(`[data-pick^="${READ}"]`)
     for (const words of column) {
@@ -1400,6 +1431,112 @@ function figuresOnly(flow: Element | null): boolean {
   )
 }
 
+/** The browser is still scrolling to this page's offset. */
+function pendingSlideTarget(
+  text: HTMLElement,
+  current: number,
+): number | undefined {
+  const pending = slidingTo.get(text)
+  if (!pending?.canMove || Math.abs(current - pending.target) <= 1) {
+    return undefined
+  }
+  if (pending.destination && text.dataset.vertical !== undefined) {
+    return activeSlideTarget(text)
+  }
+  return performance.now() - pending.at < SLIDE_SETTLE_MS
+    ? pending.target
+    : undefined
+}
+
+/** The target of a slide awaiting its landing or native scrollend. */
+export function activeSlideTarget(text: HTMLElement): number | undefined {
+  const slide = slidingTo.get(text)
+  // Native scrollend clears an interrupted slide even when it misses.
+  return slide?.canMove &&
+    ('onscrollend' in text || performance.now() - slide.at < SLIDE_SETTLE_MS)
+    ? slide.target
+    : undefined
+}
+
+/** Find the new page of the intended passage if the original page lost it. */
+function slidePage(
+  text: HTMLElement,
+  flow: Flow,
+  target: number,
+  destination: Anchor,
+): number {
+  const read = destination.read && readRect(text, destination.read)
+  const rect = read ?? boxOf(text, destination)
+  if (!rect) return target
+  const size = pageSize(text, flow)
+  const from = along(text, flow, blockStart(flow, rect))
+  const end = along(text, flow, blockEnd(flow, rect))
+  if (!read && destination.into !== undefined) {
+    return (
+      Math.floor((from + destination.into * (end - from) + HAIR) / size) * size
+    )
+  }
+  return end > target + 1 && from < target + size - 1
+    ? target
+    : Math.floor(from / size) * size
+}
+
+/** A shrinking range can put the text at the target without a turn. */
+function slideClamped(
+  text: HTMLElement,
+  flow: Flow,
+  previous: number,
+  current: number,
+) {
+  const limit = Math.max(0, extent(text, flow) - pageSize(text, flow))
+  return previous > limit && Math.abs(current - limit) <= 1
+}
+
+function awaitingSlideClamp(text: HTMLElement, flow: Flow, current: number) {
+  const slide = slidingTo.get(text)
+  return (
+    slide !== undefined &&
+    Math.abs(current - slide.target) <= 1 &&
+    activeSlideTarget(text) !== undefined &&
+    slideClamped(text, flow, slide.previous, current)
+  )
+}
+
+/** Whether the reader should leave observation to the native scroll. */
+export function awaitsSlideLanding(text: HTMLElement): boolean {
+  if (!slidingTo.get(text)?.canMove) return false
+  const flow = flowOf(text)
+  const current = progress(text, flow)
+  return (
+    pendingSlideTarget(text, current) !== undefined ||
+    (flow.paged && awaitingSlideClamp(text, flow, current))
+  )
+}
+
+/** Observe a native scroll, and finish an arrived Slide on its intended page. */
+export function takeSlideLanding(
+  text: HTMLElement,
+): { destination?: Anchor; corrected: boolean } | undefined {
+  const slide = slidingTo.get(text)
+  const target = activeSlideTarget(text)
+  if (!slide || target === undefined) return undefined
+  const flow = flowOf(text)
+  const current = progress(text, flow)
+  const previous = slide.previous
+  slide.previous = current
+  if (Math.abs(current - target) > 1) return undefined
+  clearSlideTarget(text)
+  if (slideClamped(text, flow, previous, current)) return undefined
+  const { destination } = slide
+  const page = destination ? slidePage(text, flow, target, destination) : target
+  if (page !== target) setProgress(text, page, flow)
+  return { destination, corrected: progress(text, flow) !== current }
+}
+
+export function clearSlideTarget(text: HTMLElement) {
+  slidingTo.delete(text)
+}
+
 /**
  * Turn `by` pages, or `by` spreads of two, or scroll `by` screens less a
  * line's worth, so one carries over. Paged turns follow `transition`:
@@ -1420,12 +1557,16 @@ export function turn(
     return
   }
   const current = progress(text, flow)
-  const pending = transition === 'slide' ? slidingTo.get(text) : undefined
-  const inFlight =
-    pending !== undefined &&
-    Math.abs(current - pending.target) > 1 &&
-    performance.now() - pending.at < SLIDE_SETTLE_MS
-  const base = inFlight ? pending.target : current
+  const pending =
+    transition === 'slide' ? pendingSlideTarget(text, current) : undefined
+  const destination =
+    pending === undefined ? undefined : slidingTo.get(text)?.destination
+  const base =
+    pending === undefined
+      ? current
+      : destination
+        ? slidePage(text, flow, pending, destination)
+        : pending
   let target: number
   if (flow.spread) {
     // No further than the last spread holding a page: past it is only the
@@ -1443,13 +1584,36 @@ export function turn(
     target = page * size
   }
   if (transition !== 'instant' && Math.abs(target - base) < 1) {
+    // A repeat at the boundary leaves the browser's current Slide running.
+    if (flow.vertical && pending !== undefined) return
+    if (
+      flow.vertical &&
+      transition === 'slide' &&
+      awaitingSlideClamp(text, flow, current)
+    ) {
+      // Leave the trusted scroll to reject this passive clamp.
+      return
+    }
     slidingTo.delete(text)
     if (transition !== 'fade') cancelFade(text)
     return
   }
-  if (transition === 'slide' && !inFlight) {
+  if (transition === 'slide' && pending === undefined) {
     cancelFade(text)
-    slidingTo.set(text, { target, at: performance.now() })
+    // At a clamped boundary a no-op will have no scrollend to clear it.
+    const canMove =
+      !flow.vertical ||
+      current !== Math.min(target, Math.max(0, extent(text, flow) - size))
+    // The requested page can be beyond the new limit without moving the text.
+    if (!canMove && awaitingSlideClamp(text, flow, current)) return
+    slidingTo.set(text, {
+      target,
+      at: performance.now(),
+      canMove,
+      previous: current,
+      destination:
+        flow.vertical && canMove ? anchorAt(text, target - current) : undefined,
+    })
     if (!sideways(flow)) text.scrollTo({ top: target, behavior: 'smooth' })
     else {
       text.scrollTo({

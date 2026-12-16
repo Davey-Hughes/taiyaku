@@ -4,8 +4,10 @@ import {
   bookMotion,
   drawnText,
   PAGES,
+  readingFontFamily,
   shownReset,
   showsJapanese,
+  type BookTypeface,
   TYPEFACES,
   verticalIdle,
 } from '../src/bookSettings'
@@ -18,6 +20,62 @@ import {
 import { motionModule } from '../src/modules/motion'
 
 const text = bookTextModule.defaults
+
+const readingStacks = {
+  publisher: [null, '"Shippori Mincho B1", ui-serif, Georgia, serif'],
+  literata: [
+    '"Literata", Georgia, serif',
+    '"Literata", "Shippori Mincho B1", Georgia, serif',
+  ],
+  ebGaramond: [
+    '"EB Garamond", Georgia, serif',
+    '"EB Garamond", "Shippori Mincho B1", Georgia, serif',
+  ],
+  libreBaskerville: [
+    '"Libre Baskerville", Georgia, serif',
+    '"Libre Baskerville", "Shippori Mincho B1", Georgia, serif',
+  ],
+  lora: [
+    '"Lora", Georgia, serif',
+    '"Lora", "Shippori Mincho B1", Georgia, serif',
+  ],
+  sourceSerif4: [
+    '"Source Serif 4", Georgia, serif',
+    '"Source Serif 4", "Shippori Mincho B1", Georgia, serif',
+  ],
+  inter: [
+    '"Inter", system-ui, sans-serif',
+    '"Inter", "Zen Kaku Gothic New", system-ui, sans-serif',
+  ],
+  dmSans: [
+    '"DM Sans", system-ui, sans-serif',
+    '"DM Sans", "Zen Kaku Gothic New", system-ui, sans-serif',
+  ],
+  atkinsonHyperlegible: [
+    '"Atkinson Hyperlegible", system-ui, sans-serif',
+    '"Atkinson Hyperlegible", "Zen Kaku Gothic New", system-ui, sans-serif',
+  ],
+  shipporiMincho: [
+    '"Shippori Mincho B1", serif',
+    '"Shippori Mincho B1", serif',
+  ],
+  zenKakuGothic: [
+    '"Zen Kaku Gothic New", sans-serif',
+    '"Zen Kaku Gothic New", sans-serif',
+  ],
+  jetbrainsMono: [
+    '"JetBrains Mono", ui-monospace, monospace',
+    '"JetBrains Mono", "Zen Kaku Gothic New", ui-monospace, monospace',
+  ],
+} satisfies Record<BookTypeface, [string | null, string]>
+
+describe('readingFontFamily', () => {
+  it.each(TYPEFACES)('uses the reading stacks for %s', (typeface) => {
+    const [horizontal, vertical] = readingStacks[typeface]
+    expect(readingFontFamily(typeface, false)).toBe(horizontal)
+    expect(readingFontFamily(typeface, true)).toBe(vertical)
+  })
+})
 
 const edition = (language: string | null, words = ''): Edition => ({
   label: language ?? 'untagged',

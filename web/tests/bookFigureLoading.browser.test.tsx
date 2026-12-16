@@ -113,9 +113,11 @@ async function opened(
   {
     tall = '',
     end,
+    fresh = false,
   }: {
     tall?: string
     end?: { kind: 'epub'; revision: string }
+    fresh?: boolean
   } = {},
 ): Promise<HTMLElement> {
   addresses.run = crypto.randomUUID()
@@ -133,6 +135,7 @@ async function opened(
         )
       }
       if (init?.method === 'PUT') return new Response(null, { status: 204 })
+      if (fresh) return Response.json({ positions: [] })
       return Response.json({
         positions: [{ edition: 'en', slot, end, updated: 'now' }],
       })
@@ -183,7 +186,7 @@ async function holdTallFigure() {
   return {
     /** Whether the browser has asked for the figure, and been held. */
     asked: () => requestId !== undefined,
-    async load() {
+    async load(svg = addresses.tallImage) {
       expect(await until(() => requestId !== undefined)).toBe(true)
       const held = requestId
       if (held === undefined) throw new Error('figure request was not held')
@@ -192,7 +195,7 @@ async function holdTallFigure() {
           requestId: held,
           responseCode: 200,
           responseHeaders: [{ name: 'Content-Type', value: 'image/svg+xml' }],
-          body: btoa(addresses.tallImage),
+          body: btoa(svg),
         })
       })
     },
@@ -412,6 +415,69 @@ describe('the rendered book end', () => {
           : [],
       )
   const end = { kind: 'epub', revision: 'plate-revision' } as const
+
+  it.skipIf(server.browser !== 'chromium')(
+    'keeps a fresh vertical ending pending through font completion until its figure loads',
+    async () => {
+      const held = await holdTallFigure()
+      try {
+        const text = await opened(
+          true,
+          0,
+          {
+            title: 'Short vertical book',
+            hub: 'ja',
+            editions: {
+              ja: {
+                label: 'Japanese',
+                language: 'ja',
+                page_progression_direction: 'rtl',
+                progress_revision: end.revision,
+                blocks: [{ text: '猫の話。', heading: false, sentences: [] }],
+                figures: [
+                  {
+                    before: 1,
+                    image: 0,
+                    alt: 'ending',
+                    width: 400,
+                    height: 300,
+                  },
+                ],
+              },
+            },
+            alignments: [],
+          },
+          { tall: 'held', fresh: true },
+        )
+        expect(text.dataset.vertical).toBe('true')
+        expect(await until(held.asked)).toBe(true)
+        const [image] = figures(text)
+        expect(onScreen(text, image)).toBe(true)
+        expect(bookEndView(text, 'ja')).toBe('pending')
+        await act(() => document.fonts.ready)
+        const face = [...document.fonts].find((font) =>
+          font.family.includes('Shippori Mincho B1'),
+        )
+        if (!face) throw new Error('no bundled Japanese face')
+        await act(() =>
+          document.fonts.dispatchEvent(
+            new FontFaceSetLoadEvent('loadingdone', { fontfaces: [face] }),
+          ),
+        )
+        await settled()
+        expect(writes()).toEqual([])
+        await held.load(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300"/></svg>',
+        )
+        expect(await until(() => showsBookEnd(text, 'ja'))).toBe(true)
+        await settled()
+        rerender(null)
+        expect(writes()).toEqual([{ edition: 'ja', slot: 0, end }])
+      } finally {
+        await held.dispose()
+      }
+    },
+  )
 
   function ordinaryEnding(height: number): Book {
     return {

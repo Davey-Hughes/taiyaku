@@ -1,3 +1,4 @@
+import lateFont from '@fontsource/lora/files/lora-latin-400-normal.woff2?url'
 import { act, StrictMode } from 'react'
 import {
   afterAll,
@@ -8,7 +9,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest'
-import { page } from 'vitest/browser'
+import { cdp, page, userEvent } from 'vitest/browser'
 import { BookReader } from '../src/BookReader'
 import {
   type Anchor,
@@ -25,6 +26,7 @@ import '../src/index.css'
 import { deferred } from './support/async'
 import { typeInto } from './support/input'
 import { mount, rerender } from './support/mount'
+import { mouse } from './support/mouse'
 import { speaksNothing } from './support/speech'
 import { tapAt } from './support/touch'
 
@@ -3075,6 +3077,521 @@ const progressSent = () =>
         url === '/api/works/w/progress' && init?.method === 'PUT',
     )
 
+/** Report a bundled family completing even if this browser has it warm. */
+function fontCompletes() {
+  const face = [...document.fonts].find((font) =>
+    font.family.includes('Shippori Mincho B1'),
+  )
+  if (!face) throw new Error('no bundled Japanese face')
+  document.fonts.dispatchEvent(
+    new FontFaceSetLoadEvent('loadingdone', { fontfaces: [face] }),
+  )
+}
+
+describe('a font completing in vertical text', () => {
+  const openedVertically = (paged = false, pageTransition = 'instant') =>
+    opened(
+      PHONE,
+      'ja',
+      12,
+      { paged, pageTransition },
+      { writingDirection: 'vertical' },
+    )
+  it.each([
+    { input: 'PageDown', order: 'before', paged: false },
+    { input: 'PageDown', order: 'after', paged: false },
+    { input: 'a downward wheel', order: 'before', paged: false },
+    { input: 'PageDown', order: 'before', paged: true },
+    { input: 'PageDown', order: 'after', paged: true },
+  ])(
+    'keeps and saves $input when the font completes $order the scroll event, paged=$paged',
+    async ({ input, order, paged }) => {
+      const text = textOf(await openedVertically(paged))
+      const before = placeOf(text)
+      const originalSlot = resumeBlock(text)
+      let turned = before
+      let slot = originalSlot
+      await act(async () => {
+        if (input === 'PageDown') {
+          window.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'PageDown',
+              cancelable: true,
+              bubbles: true,
+            }),
+          )
+        } else {
+          text.dispatchEvent(
+            new WheelEvent('wheel', { deltaY: 600, cancelable: true }),
+          )
+        }
+        turned = placeOf(text)
+        slot = resumeBlock(text)
+        // Deliver the notification in the same task as the turn, on either
+        // side of the scroll event and before a progress frame can run.
+        if (order === 'after') text.dispatchEvent(new Event('scroll'))
+        fontCompletes()
+      })
+      if (paged) expect(turned.top).toBeGreaterThan(before.top)
+      else expect(turned.left).toBeLessThan(before.left)
+      expect(slot).not.toBe(originalSlot)
+      await settled()
+      const shown = placeOf(text)
+      await leftAt(originalSlot)
+      const saved = progressSent().map(([, init]) =>
+        JSON.parse(String(init?.body)),
+      )
+      expect({ shown: shown.first, saved }).toEqual({
+        shown: turned.first,
+        saved: [{ edition: 'ja', slot }],
+      })
+    },
+  )
+
+  it.each(['fade', 'slide'] as const)(
+    'keeps and saves the destination when the font completes before a %s scroll',
+    async (transition) => {
+      const session = cdp()
+      await session.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      })
+      onTestFinished(async () => {
+        await session.send('Emulation.setEmulatedMedia', { features: [] })
+      })
+      const control = textOf(await openedVertically(true))
+      await pressed('PageDown')
+      const destination = placeOf(control)
+      const slot = resumeBlock(control)
+      rerender(null)
+      const text = textOf(await openedVertically(true, transition))
+      const before = placeOf(text)
+      const originalSlot = resumeBlock(text)
+      expect(slot).not.toBe(originalSlot)
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'PageDown',
+            cancelable: true,
+            bubbles: true,
+          }),
+        )
+        expect(placeOf(text)).toEqual(
+          transition === 'slide' ? before : destination,
+        )
+        fontCompletes()
+      })
+      await expect.poll(() => placeOf(text)).toEqual(destination)
+      await settled()
+      await leftAt(originalSlot)
+      const saved = progressSent().map(
+        ([, init]) => JSON.parse(String(init?.body)).slot,
+      )
+      expect(saved).toEqual([slot])
+    },
+  )
+
+  it.each([
+    'landing',
+    'font at target',
+    'interrupted',
+    'interrupted before reflow',
+    'idle',
+  ] as const)(
+    'saves only a Slide landing on a range-changing scroll: %s',
+    async (scenario) => {
+      const session = cdp()
+      await session.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      })
+      onTestFinished(async () => {
+        await session.send('Emulation.setEmulatedMedia', { features: [] })
+      })
+      const text = textOf(await openedVertically(true, 'slide'))
+      text.style.overflowAnchor = 'none'
+      const scrollTo = text.scrollTo.bind(text)
+      // Hold the animation request, then let the browser deliver just the
+      // native scroll at the supplied offset after the range has grown.
+      let target: number | undefined
+      const animation = vi
+        .spyOn(text, 'scrollTo')
+        .mockImplementation(
+          (options?: ScrollToOptions | number, y?: number) => {
+            if (typeof options === 'number') scrollTo(options, y ?? 0)
+            else if (options?.behavior === 'smooth') target = options.top
+            else scrollTo(options)
+          },
+        )
+      onTestFinished(() => animation.mockRestore())
+      if (scenario !== 'idle') {
+        await pressed('PageDown')
+        expect(target).toBe(3380)
+        expect(text.scrollTop).toBe(2704)
+        expect(progressSent()).toEqual([])
+      }
+      const scrolls: { top: number; trusted: boolean }[] = []
+      text.addEventListener('scroll', (event) => {
+        scrolls.push({ top: text.scrollTop, trusted: event.isTrusted })
+      })
+      const scrollToPage = async (top: number, grow = true) => {
+        const extent = text.scrollHeight
+        const tail = document.createElement('div')
+        tail.style.cssText = 'flex: none; height: 676px; width: 1px'
+        // The chaining deadline elapses before both the font completion and
+        // the browser's delivery of the slide's first scroll.
+        const afterDeadline = performance.now() + 650
+        const clock =
+          scenario === 'landing'
+            ? vi.spyOn(performance, 'now').mockReturnValue(afterDeadline)
+            : undefined
+        try {
+          await act(async () => {
+            if (grow) {
+              text.append(tail)
+              expect(text.scrollHeight).toBeGreaterThan(extent)
+            }
+            if (scenario === 'landing') fontCompletes()
+            scrollTo({ top, behavior: 'instant' })
+            if (scenario === 'font at target') fontCompletes()
+          })
+          await settled()
+        } finally {
+          clock?.mockRestore()
+        }
+      }
+      const interrupted = scenario.startsWith('interrupted')
+      if (interrupted) {
+        const ended = deferred<void>()
+        text.addEventListener('scrollend', () => ended.resolve(), {
+          once: true,
+        })
+        await scrollToPage(3000, scenario === 'interrupted')
+        await ended.promise
+        expect(progressSent()).toEqual([])
+      }
+      await scrollToPage(3380)
+      expect(placeOf(text)).toEqual({
+        left: 0,
+        top: 3380,
+        first: { block: 14, at: 0 },
+      })
+      expect(scrolls).toEqual(
+        (interrupted ? [3000, 3380] : [3380]).map((top) => ({
+          top,
+          trusted: true,
+        })),
+      )
+      await leftAt(12)
+      const saved = progressSent().map(([, init]) =>
+        JSON.parse(String(init?.body)),
+      )
+      const moved = scenario === 'landing' || scenario === 'font at target'
+      expect(saved).toEqual(moved ? [{ edition: 'ja', slot: 14 }] : [])
+    },
+  )
+
+  it.each([
+    { size: 0.5, sameRange: true, repeat: false },
+    { size: 1.5, sameRange: false, repeat: false },
+    { size: 0.5, sameRange: true, repeat: true },
+  ])(
+    'keeps the intended Slide passage after earlier text reflows: size $size, same range $sameRange, repeat $repeat',
+    async ({ size, sameRange, repeat }) => {
+      const session = cdp()
+      await session.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      })
+      onTestFinished(async () => {
+        await session.send('Emulation.setEmulatedMedia', { features: [] })
+      })
+      const control = textOf(await openedVertically(true))
+      await pressed('PageDown')
+      const intended = placeOf(control)
+      expect(intended.first).toEqual({ block: 14, at: 0 })
+      rerender(null)
+
+      const text = textOf(await openedVertically(true, 'slide'))
+      text.style.overflowAnchor = 'none'
+      const source = text.scrollTop
+      const extent = text.scrollHeight
+      const height = text.clientHeight
+      expect(intended.top).toBe(source + height)
+      const ended = deferred<boolean>()
+      text.addEventListener(
+        'scrollend',
+        (event) => ended.resolve(event.isTrusted),
+        {
+          once: true,
+        },
+      )
+      let landing = intended.top
+      const turn = () =>
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'PageDown',
+            cancelable: true,
+            bubbles: true,
+          }),
+        )
+      await act(async () => {
+        turn()
+        expect(text.scrollTop).toBe(source)
+        expect(progressSent()).toEqual([])
+        // Change the metrics before the destination, while the real smooth
+        // scroll is pending. Balance the shrink at the tail for the same-range case.
+        for (let block = 0; block < 6; block++) {
+          const words = text.querySelector<HTMLElement>(
+            `[data-block="${block}"]`,
+          )!
+          words.style.fontSize = `${size * parseFloat(getComputedStyle(words).fontSize)}px`
+        }
+        fontCompletes()
+        if (sameRange) {
+          const tail = document.createElement('div')
+          const lost = extent - text.scrollHeight
+          expect(lost).toBeGreaterThan(0)
+          tail.style.cssText = `flex: none; height: ${lost}px; width: 1px`
+          text.append(tail)
+          fontCompletes()
+        }
+        expect(text.scrollHeight === extent).toBe(sameRange)
+        const glyph = charBox(text, intended.first)
+        landing =
+          Math.floor((text.scrollTop + startOf(text, glyph)) / height) * height
+        expect(landing).not.toBe(intended.top)
+        expect(text.scrollHeight - height).toBeGreaterThan(intended.top)
+        if (repeat) {
+          // A second turn starts from the first turn's new page.
+          landing += height
+          turn()
+        }
+      })
+      await act(async () => expect(await ended.promise).toBe(true))
+      await settled()
+      const top = text.scrollTop
+      const glyph = charBox(
+        text,
+        repeat ? { block: 18, at: 0 } : intended.first,
+      )
+      const screen = text.getBoundingClientRect()
+      await leftAt(12)
+      expect({
+        top,
+        intendedVisible:
+          glyph.height > 0 &&
+          glyph.top >= screen.top &&
+          glyph.bottom <= screen.bottom,
+        saved: progressSent().map(([, init]) => JSON.parse(String(init?.body))),
+      }).toEqual({
+        top: landing,
+        intendedVisible: true,
+        saved: [{ edition: 'ja', slot: repeat ? 18 : 14 }],
+      })
+    },
+  )
+
+  it.each([
+    'passive clamp',
+    'repeat at a passive clamp',
+    'repeat one pixel short at a passive clamp',
+    'turn one pixel back from a passive clamp',
+    'backward landing',
+    'repeat at the last page',
+  ] as const)(
+    'distinguishes a vertical Slide at the boundary: %s',
+    async (scenario) => {
+      const session = cdp()
+      await session.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      })
+      onTestFinished(async () => {
+        await session.send('Emulation.setEmulatedMedia', { features: [] })
+      })
+      const text = textOf(await openedVertically(true, 'slide'))
+      text.style.overflowAnchor = 'none'
+      const pageHeight = text.clientHeight
+      const short = scenario === 'repeat one pixel short at a passive clamp'
+      const moves = scenario === 'turn one pixel back from a passive clamp'
+      const clampOffset = short ? -1 : moves ? 1 : 0
+      const tailPage = short ? pageHeight : 0
+      const last = text.scrollHeight - pageHeight + tailPage
+      const clamped = last + clampOffset
+      const tail = document.createElement('div')
+      tail.style.cssText = `flex: none; height: ${pageHeight + tailPage}px; width: 1px`
+      const repeatAtClamp =
+        short || moves || scenario === 'repeat at a passive clamp'
+      const clamp = scenario === 'passive clamp' || repeatAtClamp
+      const backward = scenario !== 'repeat at the last page'
+      const from = last + (backward ? pageHeight : -pageHeight)
+      // Move the fixture without leaving a reading save on its starting page.
+      await act(async () => {
+        text.append(tail)
+        text.scrollTo({ top: backward ? from : from - 1, behavior: 'instant' })
+      })
+      await settled()
+      if (!backward) {
+        await act(async () => {
+          tail.remove()
+          text.scrollTo({ top: from, behavior: 'instant' })
+        })
+        await settled()
+      }
+      expect(text.scrollTop).toBe(from)
+      const scrollTo = text.scrollTo.bind(text)
+      let target: number | undefined
+      const animation = vi
+        .spyOn(text, 'scrollTo')
+        .mockImplementation(
+          (options?: ScrollToOptions | number, y?: number) => {
+            if (typeof options === 'number') scrollTo(options, y ?? 0)
+            else if (options?.behavior === 'smooth') target = options.top
+            else scrollTo(options)
+          },
+        )
+      onTestFinished(() => animation.mockRestore())
+      const turn = (key = backward ? 'PageUp' : 'PageDown') =>
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key,
+            cancelable: true,
+            bubbles: true,
+          }),
+        )
+      await act(async () => {
+        turn()
+        expect(target).toBe(last)
+        if (!backward) turn()
+      })
+      await settled()
+      expect(text.scrollTop).toBe(from)
+      const arrivals: { top: number; trusted: boolean }[] = []
+      text.addEventListener('scroll', (event) => {
+        arrivals.push({ top: text.scrollTop, trusted: event.isTrusted })
+      })
+      await act(async () => {
+        if (clamp) {
+          if (clampOffset) tail.style.height = `${tailPage + clampOffset}px`
+          else tail.remove()
+          if (repeatAtClamp) {
+            expect(text.scrollHeight - text.clientHeight).toBe(clamped)
+            expect(text.scrollTop).toBe(clamped)
+            target = undefined
+            turn('PageDown')
+            if (moves && target !== undefined) {
+              scrollTo({ top: target, behavior: 'instant' })
+            }
+          }
+        } else {
+          if (backward) tail.style.height = `${pageHeight / 2}px`
+          else text.append(tail)
+          scrollTo({ top: last, behavior: 'instant' })
+        }
+      })
+      await settled()
+      expect(arrivals).toEqual([{ top: moves ? last : clamped, trusted: true }])
+      const slot = tailPage ? 29 : 28
+      expect(resumeBlock(text)).toBe(slot)
+      await leftAt(12)
+      const saved = progressSent().map(([, init]) =>
+        JSON.parse(String(init?.body)),
+      )
+      expect(saved).toEqual(clamp && !moves ? [] : [{ edition: 'ja', slot }])
+    },
+  )
+
+  it('keeps and saves a native sideways wheel when the font completes before the reader handles scroll', async () => {
+    const text = textOf(await openedVertically())
+    const before = placeOf(text)
+    const originalSlot = resumeBlock(text)
+    const { left, top, width, height } = text.getBoundingClientRect()
+    await mouse.moveTo(left + width / 2, top + height / 2)
+    const arrived = deferred<{
+      trusted: boolean
+      turned: ReturnType<typeof placeOf>
+      slot: number
+    }>()
+    text.addEventListener(
+      'scroll',
+      (event) => {
+        arrived.resolve({
+          trusted: event.isTrusted,
+          turned: placeOf(text),
+          slot: resumeBlock(text),
+        })
+        fontCompletes()
+      },
+      { capture: true, once: true },
+    )
+    await act(async () => {
+      await mouse.wheel(0, -600)
+      await arrived.promise
+    })
+    const { trusted, turned, slot } = await arrived.promise
+    expect(trusted).toBe(true)
+    expect(turned.left).toBeLessThan(before.left)
+    expect(slot).not.toBe(originalSlot)
+    await settled()
+    const shown = placeOf(text)
+    await leftAt(originalSlot)
+    const saved = progressSent().map(([, init]) =>
+      JSON.parse(String(init?.body)),
+    )
+    expect({ shown: shown.first, saved }).toEqual({
+      shown: turned.first,
+      saved: [{ edition: 'ja', slot }],
+    })
+  })
+
+  it('keeps a restored place without saving on font completion alone', async () => {
+    const text = textOf(await openedVertically())
+    const before = placeOf(text)
+    await act(fontCompletes)
+    await settled()
+    expect(placeOf(text)).toEqual(before)
+    await leftAt(12)
+    expect(progressSent()).toEqual([])
+  })
+
+  it('keeps an idle restored block without saving when font metrics change', async () => {
+    const story = {
+      ...book,
+      editions: {
+        ...book.editions,
+        ja: {
+          ...book.editions.ja,
+          blocks: book.editions.ja.blocks.map((block) => ({
+            ...block,
+            text: WORDS.repeat(7),
+          })),
+        },
+      },
+    }
+    const text = textOf(
+      await opened(
+        PHONE,
+        'ja',
+        12,
+        { paged: false },
+        {
+          writingDirection: 'vertical',
+        },
+        story,
+      ),
+    )
+    text.style.fontFamily = `"late vertical", ${getComputedStyle(text).fontFamily}`
+    const extent = text.scrollWidth
+    const face = document.createElement('style')
+    face.textContent = `@font-face { font-family: "late vertical"; src: url("${lateFont}"); size-adjust: 170%; }`
+    document.head.append(face)
+    onTestFinished(() => face.remove())
+    await act(() => document.fonts.load('18px "late vertical"'))
+    await settled()
+    expect(text.scrollWidth).toBeGreaterThan(extent)
+    expect(topOf(text).block).toBe(12)
+    await leftAt(12)
+    expect(progressSent()).toEqual([])
+  })
+})
+
 describe('reopening a paged book returns to the page it was left on', () => {
   const views: View[] = [
     SET_IN,
@@ -3985,6 +4502,65 @@ describe('reopening a paged book returns to the page it was left on', () => {
       expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
     })
 
+    it.each(['without a turn', 'after a no-op Slide'] as const)(
+      'saves a fresh one-page vertical ending %s',
+      async (scenario) => {
+        const session = cdp()
+        await session.send('Emulation.setEmulatedMedia', {
+          features: [
+            { name: 'prefers-reduced-motion', value: 'no-preference' },
+          ],
+        })
+        onTestFinished(async () => {
+          await session.send('Emulation.setEmulatedMedia', { features: [] })
+        })
+        const text = textOf(
+          await opened(
+            SET_IN,
+            'ja',
+            0,
+            { ...PAGED, pageTransition: 'slide' },
+            { writingDirection: 'vertical' },
+            {
+              ...book,
+              editions: {
+                ja: {
+                  ...book.editions.ja,
+                  progress_revision: end.revision,
+                  blocks: [said(SAID)],
+                  figures: [],
+                },
+              },
+              alignments: [],
+            },
+            'empty',
+          ),
+        )
+        expect(text.dataset.vertical).toBe('true')
+        expect(text.scrollHeight).toBe(text.clientHeight)
+        expect(text.scrollTop).toBe(0)
+        expect(endInView(text)).toBe(true)
+        expect(progressSent()).toEqual([])
+        if (scenario === 'after a no-op Slide') {
+          const key = deferred<KeyboardEvent>()
+          window.addEventListener('keydown', (event) => key.resolve(event), {
+            once: true,
+          })
+          await act(async () => userEvent.keyboard('{PageDown}'))
+          const pressed = await key.promise
+          expect(pressed.isTrusted).toBe(true)
+          expect(pressed.defaultPrevented).toBe(true)
+          await settled()
+        }
+        expect(text.scrollTop).toBe(0)
+        expect(endInView(text)).toBe(true)
+        expect(progressSent()).toEqual([])
+        await leftAt(0)
+        expect(progressSent()).toHaveLength(1)
+        expect(sentBody()).toEqual({ edition: 'ja', slot: 0, end })
+      },
+    )
+
     it('does not clear an observed active ending while paging forward into companion-only text', async () => {
       const text = textOf(
         await opened(
@@ -4252,9 +4828,9 @@ function wordsInSight(text: HTMLElement): Range[] {
 }
 
 /** A real finger's tap on the middle of `word`, and the look-up it asks for answered. */
-async function tappedOn(word: Range) {
+async function tappedOn(word: Range, at?: number) {
   const [box] = word.getClientRects()
-  await tapAt(box.left + box.width / 2, box.top + box.height / 2)
+  await tapAt(box.left + box.width / 2, box.top + box.height / 2, at)
   await act(() => new Promise((done) => setTimeout(done, 400)))
   await settled()
 }
@@ -4455,6 +5031,13 @@ describe('the look-up’s own scroll, with no match gone to', () => {
 
 describe('the look-up’s own scroll, vertical and paged', () => {
   const VERTICAL = { writingDirection: 'vertical' }
+  const warmLookupFace = () =>
+    act(() => document.fonts.load('600 16px "Shippori Mincho B1"', 'が'))
+  const reopenMatchPage = async (slot: number) =>
+    textOf(await opened(SET_IN, 'ja', slot, PAGED, VERTICAL, everyMarked))
+  const writes = () =>
+    progressSent().map(([, init]) => JSON.parse(String(init?.body)))
+
   for (const view of [
     SET_IN,
     { name: '1280 by 800', width: 1280, height: 800, setIn: true },
@@ -4469,18 +5052,373 @@ describe('the look-up’s own scroll, vertical and paged', () => {
 
   for (const last of [true, false]) {
     it(`saves the block the match saved, the ${last ? 'last' : 'first'} word on the page, left with the panel open`, async () => {
+      await warmLookupFace()
       const kept = textOf(await heldAtInJapanese(22))
       expect(onScreen(kept, 22)).toBe(true)
       const before = await leftAt(20)
+      const withoutLookup = writes()
+      expect(withoutLookup).toEqual([{ edition: 'ja', slot: before }])
+      const control = await reopenMatchPage(before)
+      expect(onScreen(control, 22)).toBe(true)
+      const reopened = shownPlace(control)
+      await leftAt(before)
+
       const host = await heldAtInJapanese(22)
       const text = textOf(host)
       const runs = runsInSight(text)
       await tappedOnRun(last ? (runs.at(-1) as Range) : runs[0])
       expect(panelOf(host)).toBe('lookup')
-      expect(await leftAt(20)).toBe(before)
+      expect(onScreen(text, 22), 'the look-up moved the match off').toBe(false)
+      const sight = spotOf(text)
+      for (let i = 0; i < 2; i++) {
+        await act(async () => fontCompletes())
+        await settled()
+        expect(spotOf(text), 'the sight check kept the word in view').toEqual(
+          sight,
+        )
+      }
+      const left = await leftAt(20)
+      expect(writes()).toEqual(withoutLookup)
+      expect(left).toBe(before)
+
+      const again = await reopenMatchPage(left)
+      expect(shownPlace(again)).toEqual(reopened)
+      expect(onScreen(again, 22)).toBe(true)
     })
   }
+
+  it.each(['before', 'after'] as const)(
+    'saves a docked page turn when the font completes %s the scroll event',
+    async (order) => {
+      await warmLookupFace()
+      const kept = textOf(await heldAtInJapanese(22))
+      expect(onScreen(kept, 22)).toBe(true)
+      const before = await leftAt(20)
+      const host = await heldAtInJapanese(22)
+      const text = textOf(host)
+      await tappedOnRun(runsInSight(text)[0])
+      expect(panelOf(host)).toBe('lookup')
+      await act(async () => fontCompletes())
+      await settled()
+      const sight = shownPlace(text)
+      let slot = before
+      let destination = sight
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'PageDown',
+            cancelable: true,
+            bubbles: true,
+          }),
+        )
+        destination = shownPlace(text)
+        slot = resumeBlock(text)
+        if (order === 'before') fontCompletes()
+      })
+      expect(panelOf(host)).toBe('lookup')
+      expect(destination.page).toBe(sight.page + 1)
+      expect(slot).not.toBe(before)
+      await settled()
+      if (order === 'after') {
+        await act(async () => fontCompletes())
+        await settled()
+      }
+      const shown = shownPlace(text)
+      const left = await leftAt(20)
+      expect({ shown, left, writes: writes() }).toEqual({
+        shown: destination,
+        left: slot,
+        writes: [{ edition: 'ja', slot }],
+      })
+    },
+  )
 })
+
+async function dockedVerticalLookup() {
+  await act(() => document.fonts.load('600 16px "Shippori Mincho B1"', 'が'))
+  await heldAtInJapanese(22, SCROLLED)
+  const before = await leftAt(20)
+  expect(before).toBe(22)
+  const host = await heldAtInJapanese(22, SCROLLED)
+  const text = textOf(host)
+  const width = text.clientWidth
+  await tappedOnRun(runsInSight(text).at(-1) as Range)
+  expect(panelOf(host)).toBe('lookup')
+  expect(text.clientWidth).toBeLessThan(width)
+  const word = [...(CSS.highlights.get('book-lookup-word') ?? [])][0] as Range
+  expect(word.toString()).toHaveLength(2)
+  const visible = () => {
+    const screen = text.getBoundingClientRect()
+    const boxes = [...word.getClientRects()]
+    return (
+      boxes.length > 0 &&
+      boxes.every(
+        (box) =>
+          box.left >= screen.left - 1 &&
+          box.right <= screen.right + 1 &&
+          box.top >= screen.top - 1 &&
+          box.bottom <= screen.bottom + 1,
+      )
+    )
+  }
+  expect(visible()).toBe(true)
+  return { host, text, word, visible, before }
+}
+
+const lookupProgress = () =>
+  progressSent().map(([, init]) => JSON.parse(String(init?.body)))
+
+function shrinkLookupText(
+  text: HTMLElement,
+  outside: (block: number) => boolean,
+) {
+  for (const line of text.querySelectorAll<HTMLElement>('[data-block]')) {
+    if (outside(Number(line.dataset.block))) line.style.fontSize = '1px'
+  }
+}
+
+const clampedDockedLookupCases = [
+  { description: 'a passive vertical font scroll', deltaY: 0, deltaX: 0 },
+  {
+    description: 'a downward wheel at the clamped edge',
+    deltaY: 900,
+    deltaX: 0,
+  },
+  {
+    description: 'a sideways wheel at the clamped edge',
+    deltaY: 0,
+    deltaX: -900,
+  },
+] as const
+
+async function clampedDockedVerticalLookup(deltaY: number, deltaX: number) {
+  const { text, word, before, visible } = await dockedVerticalLookup()
+  const block = Number(
+    word.startContainer.parentElement
+      ?.closest('[data-block]')
+      ?.getAttribute('data-block'),
+  )
+  const extent = text.scrollWidth
+  const offset = text.scrollLeft
+  const scroll = deferred<boolean>()
+  text.addEventListener('scroll', (event) => scroll.resolve(event.isTrusted), {
+    once: true,
+  })
+  const status = vi
+    .spyOn(document.fonts, 'status', 'get')
+    .mockReturnValue('loading')
+  onTestFinished(() => status.mockRestore())
+  await act(async () => {
+    // Shrink text outside the match-to-word span so the browser clamps
+    // the scroll offset while the completing face is still pending.
+    shrinkLookupText(text, (index) => index < 22 || index > block)
+    expect(text.scrollWidth).toBeLessThan(extent)
+    expect(text.scrollLeft).toBeGreaterThan(offset)
+    expect(await scroll.promise).toBe(true)
+  })
+  if (deltaY || deltaX) {
+    const box = text.getBoundingClientRect()
+    await mouse.moveTo(box.left + box.width / 2, box.top + box.height / 2)
+    const clamped = placeOf(text)
+    expect(clamped.left).toBe(text.clientWidth - text.scrollWidth)
+    const wheel = deferred<boolean>()
+    text.addEventListener('wheel', (event) => wheel.resolve(event.isTrusted), {
+      once: true,
+    })
+    await act(async () => mouse.wheel(deltaY, deltaX))
+    expect(await wheel.promise).toBe(true)
+    await settled()
+    expect(placeOf(text)).toEqual(clamped)
+  }
+  const complete = () => {
+    status.mockRestore()
+    fontCompletes()
+  }
+  return { text, before, visible, complete }
+}
+
+it.each(clampedDockedLookupCases)(
+  'brings the docked lookup word back after $description',
+  async ({ deltaY, deltaX }) => {
+    const { before, visible, complete } = await clampedDockedVerticalLookup(
+      deltaY,
+      deltaX,
+    )
+    await act(complete)
+    await settled()
+    const wordVisible = visible()
+    const left = await leftAt(20)
+    expect({ wordVisible, left, writes: lookupProgress() }).toEqual({
+      wordVisible: true,
+      left: before,
+      writes: [{ edition: 'ja', slot: before }],
+    })
+  },
+)
+
+it.each(clampedDockedLookupCases)(
+  'keeps the reading place when leaving before font completion after $description',
+  async ({ deltaY, deltaX }) => {
+    const { text, before } = await clampedDockedVerticalLookup(deltaY, deltaX)
+    expect(resumeBlock(text)).not.toBe(before)
+    const left = await leftAt(20)
+    expect({ left, writes: lookupProgress() }).toEqual({
+      left: before,
+      writes: [{ edition: 'ja', slot: before }],
+    })
+  },
+)
+
+it('keeps a docked lookup word in view when only the far end shrinks', async () => {
+  const { text, visible, before } = await dockedVerticalLookup()
+  const original = placeOf(text)
+  const extent = text.scrollWidth
+  const status = vi
+    .spyOn(document.fonts, 'status', 'get')
+    .mockReturnValue('loading')
+  try {
+    await act(async () => shrinkLookupText(text, (block) => block >= 55))
+    await settled()
+    expect(text.scrollWidth).toBeLessThan(extent)
+    expect(placeOf(text)).toEqual(original)
+    expect(visible()).toBe(true)
+  } finally {
+    status.mockRestore()
+  }
+  await act(fontCompletes)
+  await settled()
+  expect(placeOf(text)).toEqual(original)
+  expect(visible()).toBe(true)
+  expect(await leftAt(20)).toBe(before)
+  expect(lookupProgress()).toEqual([{ edition: 'ja', slot: before }])
+})
+
+it.each([
+  { axis: 'downward', deltaY: 900, deltaX: 0, completion: 'immediate' },
+  { axis: 'downward', deltaY: 900, deltaX: 0, completion: 'delayed' },
+  { axis: 'sideways', deltaY: 0, deltaX: -900, completion: 'immediate' },
+  { axis: 'sideways', deltaY: 0, deltaX: -900, completion: 'delayed' },
+])(
+  'keeps a docked $axis wheel destination through $completion font completion',
+  async ({ deltaY, deltaX, completion }) => {
+    const { host, text, word, before } = await dockedVerticalLookup()
+    const screen = text.getBoundingClientRect()
+    const wordOverlaps = () =>
+      [...word.getClientRects()].some(
+        (box) =>
+          box.right > screen.left &&
+          box.left < screen.right &&
+          box.bottom > screen.top &&
+          box.top < screen.bottom,
+      )
+    const read = () => ({
+      place: placeOf(text),
+      extent: text.scrollWidth,
+      slot: resumeBlock(text),
+      wordOverlaps: wordOverlaps(),
+    })
+    const original = read()
+    expect(lookupProgress()).toEqual([])
+    await mouse.moveTo(
+      screen.left + screen.width / 2,
+      screen.top + screen.height / 2,
+    )
+
+    const status = vi
+      .spyOn(document.fonts, 'status', 'get')
+      .mockReturnValue('loading')
+    const complete = () => {
+      status.mockRestore()
+      fontCompletes()
+    }
+    const listeners = new AbortController()
+    onTestFinished(() => {
+      listeners.abort()
+      status.mockRestore()
+    })
+    const options = { once: true, signal: listeners.signal }
+    const wheel = deferred<{
+      event: WheelEvent
+      moved: ReturnType<typeof read>
+      resized: ReturnType<typeof read>
+      beforeScroll: boolean
+    }>()
+    const scroll = deferred<{
+      trusted: boolean
+      state: ReturnType<typeof read>
+      fonts: string
+    }>()
+    let scrolled = false
+    text.addEventListener(
+      'scroll',
+      (event) => {
+        scrolled = true
+        scroll.resolve({
+          trusted: event.isTrusted,
+          state: read(),
+          fonts: document.fonts.status,
+        })
+        if (completion === 'immediate') complete()
+      },
+      options,
+    )
+    // Both handled wheel axes have applied their step by the time it bubbles here.
+    window.addEventListener(
+      'wheel',
+      (event) => {
+        const moved = read()
+        shrinkLookupText(text, (block) => block >= 55)
+        wheel.resolve({
+          event,
+          moved,
+          resized: read(),
+          beforeScroll: !scrolled,
+        })
+      },
+      options,
+    )
+    await act(async () => {
+      await mouse.wheel(deltaY, deltaX)
+      await scroll.promise
+    })
+    const { event, moved, resized, beforeScroll } = await wheel.promise
+    expect(event.isTrusted).toBe(true)
+    expect(event.defaultPrevented).toBe(true)
+    expect(event.deltaMode).toBe(WheelEvent.DOM_DELTA_PIXEL)
+    expect([event.deltaY, event.deltaX]).toEqual([deltaY, deltaX])
+    expect(beforeScroll).toBe(true)
+    expect(moved.extent).toBe(original.extent)
+    expect(moved.place.left).toBe(original.place.left - 900)
+    expect(moved.place.top).toBe(original.place.top)
+    expect(moved.slot).toBeGreaterThan(before)
+    expect(moved.wordOverlaps).toBe(false)
+    expect(resized.extent).toBeLessThan(moved.extent)
+    expect(resized).toEqual({ ...moved, extent: resized.extent })
+    expect(await scroll.promise).toEqual({
+      trusted: true,
+      state: resized,
+      fonts: 'loading',
+    })
+    if (completion === 'delayed') {
+      await settled()
+      expect(read()).toEqual(resized)
+      await act(complete)
+    }
+    await settled()
+    // Check the ordinary debounced save and verify that leaving adds no write.
+    await expect
+      .poll(() => progressSent().length, { timeout: 3000 })
+      .toBeGreaterThan(0)
+    const shown = read()
+    expect(panelOf(host)).toBe('lookup')
+    const left = await leftAt(20)
+    expect({ shown, left, writes: lookupProgress() }).toEqual({
+      shown: resized,
+      left: moved.slot,
+      writes: [{ edition: 'ja', slot: moved.slot }],
+    })
+  },
+)
 
 describe('the look-up’s own scroll, the text laid out again with the panel open', () => {
   const BIG: View = {
@@ -4604,6 +5542,7 @@ async function leftOpenReopens(
         : which === 'last'
           ? (words.at(-1) as Range)
           : words[Math.floor(words.length / 2)],
+      Date.now() / 1000,
     )
     expect(panelOf(host)).toBe('lookup')
     const left = await leftAt(2)
@@ -4685,15 +5624,18 @@ async function tappedOnRun(run: Range) {
   await settled()
 }
 
-/** The reader at 1000 by 700 on `everyMarked`'s Japanese, vertical and paged, at the match in block `block` stepped to with `]`. */
-async function heldAtInJapanese(block: number): Promise<HTMLElement> {
+/** The reader at 1000 by 700 on `everyMarked`'s vertical Japanese, at the match in block `block` stepped to with `]`. */
+async function heldAtInJapanese(
+  block: number,
+  layout = PAGED,
+): Promise<HTMLElement> {
   lookUpOn()
   answersAt()
   const host = await opened(
     SET_IN,
     'ja',
     20,
-    PAGED,
+    layout,
     { writingDirection: 'vertical' },
     everyMarked,
   )

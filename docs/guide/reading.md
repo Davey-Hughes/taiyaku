@@ -105,6 +105,20 @@ edition selector, panel and density on a series page, the continue strip and
 density on the library. The reader's own chrome has a `Library` button for the
 way back out.
 
+In vertical text, the reader keeps the selected Latin typeface and uses
+bundled Japanese glyphs where that face has none. Publisher Default and the
+serif choices use Shippori Mincho B1; the sans-serif and monospace choices use
+Zen Kaku Gothic New. The explicit Japanese choices and horizontal text keep
+their usual fonts. If a font finishes loading during a vertical Slide page
+turn, the reader lands on the intended passage and saves that page. A second
+turn during that Slide counts from the intended passage after reflow.
+
+Looking up a word can shift the text to keep the word visible beside the
+panel. That shift, including any reflow as the lookup font loads, leaves your
+bookmark where you were reading. If you scroll the text, turn a page, or go
+to a different place with the panel open, the reader keeps and saves your
+new position even if the font is still loading.
+
 ## Running the web app from a clone
 
 The container image ships the web app built. From a clone, build the

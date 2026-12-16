@@ -89,6 +89,7 @@ async function openFlow(
   { vertical, paged }: Flow,
   size: readonly [number, number],
   answer: Answer = SHORT,
+  turns = 3,
 ) {
   await windowOf(...size)
   const prefs: Record<string, object> = {
@@ -139,7 +140,7 @@ async function openFlow(
     await wait(10)
   }
   await wait(150)
-  for (let n = 0; n < 3; n++) {
+  for (let n = 0; n < turns; n++) {
     act(() => {
       window.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -311,6 +312,40 @@ async function lookUpSelection(
   await wait(350)
   return boxes
 }
+
+it.each(SCROLLED)(
+  'advances Japanese glyphs and looks up a tap: $name',
+  async (flow) => {
+    const { host } = await openFlow(flow, PHONE, SHORT, 0)
+    await document.fonts.ready
+    const first = charBox(host, 0, 0)
+    const second = charBox(host, 0, 1)
+    if (flow.vertical) {
+      expect(first.height).toBeGreaterThan(0)
+      expect(second.top).toBeGreaterThan(first.top)
+    } else {
+      expect(first.width).toBeGreaterThan(0)
+      expect(second.left).toBeGreaterThan(first.left)
+    }
+
+    const [x, y] = middle(first)
+    expect(
+      document
+        .elementFromPoint(x, y)
+        ?.closest('[data-block]')
+        ?.getAttribute('data-block'),
+    ).toBe('0')
+    await tap(x, y)
+    expect(dialog()?.textContent).toContain('sense 0 of a word')
+    const selection = window.getSelection()
+    expect(selection?.toString()).toBe('猫猫')
+    expect(
+      selection
+        ?.getRangeAt(0)
+        .compareBoundaryPoints(Range.START_TO_START, rangeOf(host, 0, 0, 2)),
+    ).toBe(0)
+  },
+)
 
 describe.each(FLOWS)('at phone size, $name', (flow) => {
   it.each([
