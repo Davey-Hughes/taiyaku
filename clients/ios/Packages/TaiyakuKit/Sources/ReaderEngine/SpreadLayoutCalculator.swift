@@ -36,6 +36,12 @@ public enum PageSlot: Sendable, Hashable {
             return leading == page || trailing == page
         }
     }
+
+    /// The reader's page once the pages come to rest on this slot, when it was `page` before. A reader can be
+    /// on the second page of a pair, and one who is still on the same pair has not turned to its first.
+    public func settledPage(from page: Int) -> Int {
+        contains(page: page) ? page : primaryPageIndex
+    }
 }
 
 /// Pure-Swift layout calculator for single, double-spread (with arbitrary per-page

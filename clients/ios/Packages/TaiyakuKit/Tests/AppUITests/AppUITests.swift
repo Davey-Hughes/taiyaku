@@ -39,6 +39,18 @@ private final class MockProgressURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var recordedSlots: [Int] = []
     nonisolated(unsafe) private static var delayNanoseconds: UInt64 = 0
 
+    private static let sidecarJSON = """
+    {
+      "taiyaku": 1,
+      "work": { "title": "Vol 1", "reading": "rtl" },
+      "editions": {
+        "jp": { "label": "JP", "members": [{ "path": "jp.cbz", "sha256": "jp", "pages": 20 }], "spreads": [] }
+      },
+      "hub": "jp",
+      "alignments": []
+    }
+    """
+
     static func reset(delayNanoseconds: UInt64 = 0) {
         lock.withLock {
             recordedSlots = []
@@ -59,6 +71,13 @@ private final class MockProgressURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func startLoading() {
+        if request.httpMethod == "GET" {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(Self.sidecarJSON.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let body = readBody(from: request)
         let delay = Self.lock.withLock { Self.delayNanoseconds }
 
@@ -886,6 +905,9 @@ struct AppUITests {
                     Data(sidecarJSON.utf8)
                 )
             }
+            if request.httpMethod == "GET" && url.path == "/api/works/pending-slug/progress" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
             if request.httpMethod == "PUT" && url.path == "/api/works/pending-slug/progress" {
                 if let body = AppUITestURLProtocol.readBody(from: request),
                    let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body)
@@ -1037,6 +1059,9 @@ struct AppUITests {
                     Data(sidecarJSON.utf8)
                 )
             }
+            if method == "GET" && url.path == "/api/works/vol-1/progress" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
             if method == "PUT" && url.path == "/api/works/vol-1/progress" {
                 if let body = AppUITestURLProtocol.readBody(from: request),
                    let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body),
@@ -1173,6 +1198,9 @@ struct AppUITests {
                     HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
                     Data(sidecarJSON.utf8)
                 )
+            }
+            if method == "GET" && url.path == "/api/works/vol-1/progress" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
             }
             if method == "PUT" && url.path == "/api/works/vol-1/progress" {
                 putStartedCont.yield()
@@ -6848,7 +6876,7 @@ private final class RecordingCredentialProvider: CredentialProvider, @unchecked 
     }
 }
 
-private final class AppUITestBox<Value>: @unchecked Sendable {
+final class AppUITestBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
 
@@ -6869,7 +6897,7 @@ private final class AppUITestBox<Value>: @unchecked Sendable {
     }
 }
 
-private final class AppUITestURLProtocol: URLProtocol, @unchecked Sendable {
+final class AppUITestURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
     private static let lock = NSLock()

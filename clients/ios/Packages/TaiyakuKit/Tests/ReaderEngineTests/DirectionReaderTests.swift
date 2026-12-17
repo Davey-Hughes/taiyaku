@@ -238,7 +238,7 @@ struct DirectionReaderTests {
         )
 
         var emittedProgress: [ReadingProgress] = []
-        controller.onProgressChange = { progress in
+        controller.onProgressChange = { progress, _ in
             emittedProgress.append(progress)
         }
 

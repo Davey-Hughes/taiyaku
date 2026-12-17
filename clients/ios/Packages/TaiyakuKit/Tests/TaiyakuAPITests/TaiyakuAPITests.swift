@@ -1582,6 +1582,52 @@ struct TaiyakuAPITests {
         #expect(jsonObject["slot"] as? Int == 55)
     }
 
+    @Test func testPutProgressRejectsAnswerOtherThanNoContent() async throws {
+        // What a PUT sees after a sign-in proxy redirects it to a login page.
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"])!
+            return (response, Data("<html>Sign in</html>".utf8))
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.putProgress(work: "active-work", edition: "raw", slot: 55)
+        }
+    }
+
+    @Test func testPositionsWithUnreadableTimeAreRejected() async throws {
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{ "positions": [{ "edition": "raw", "slot": 150, "updated": "yesterday" }] }"#.utf8))
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.fetchPositions(work: "active-work")
+        }
+    }
+
+    @Test func testPutProgressWithoutWorkDetailSendsNothing() async throws {
+        let requestCount = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            requestCount.set(requestCount.get() + 1)
+            let url = try #require(request.url)
+            return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let finished = ReadingProgress(volumeID: "v", editionKey: "raw", pageIndex: 9, totalPages: 10, isCompleted: true)
+        await #expect(throws: TaiyakuAPIError.self) {
+            try await client.putProgress(work: "active-work", progress: finished, detail: nil)
+        }
+        #expect(requestCount.get() == 0)
+    }
+
     @Test func testPercentEncodedURLsAndRemotePageProvider() async throws {
         let pngData = try makePNGData(width: 16, height: 24)
         let (session, host, cleanup) = makeMockSession { request in

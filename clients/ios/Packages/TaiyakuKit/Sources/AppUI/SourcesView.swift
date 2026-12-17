@@ -1015,6 +1015,8 @@ struct SourceEditorSheet: View {
                 return "Invalid server URL: \(raw)"
             case .pageOutOfBounds:
                 return "Requested page is out of bounds."
+            case .unmappedPosition:
+                return apiError.localizedDescription
             }
         }
         return error.localizedDescription

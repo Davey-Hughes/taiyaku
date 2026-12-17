@@ -116,6 +116,26 @@ public struct BookScrubCoordinator: Sendable {
         pending = nil
     }
 
+    /// The page a paged chapter shows for a normalized chapter progress.
+    public static func pageIndex(forProgress progress: Double, pagesInChapter: Int) -> Int {
+        guard pagesInChapter > 1 else { return 0 }
+        let clamped = progress.isFinite ? min(max(progress, 0.0), 1.0) : 0.0
+        return Int((clamped * Double(pagesInChapter - 1)).rounded())
+    }
+
+    /// Whether a chapter position lies within the screen a scrolled chapter already shows.
+    ///
+    /// `scrollableLength` is how far the chapter scrolls from its first screen to its last.
+    public static func isInView(
+        progress: Double,
+        currentProgress: Double,
+        scrollableLength: Double,
+        viewportLength: Double
+    ) -> Bool {
+        let distance = (progress - currentProgress) * max(0.0, scrollableLength)
+        return distance > -1.0 && distance < viewportLength
+    }
+
     /// Computes the scroll-mode `UIScrollView` content offset for a normalized chapter progress.
     public static func scrollOffset(
         forProgress progress: Double,
