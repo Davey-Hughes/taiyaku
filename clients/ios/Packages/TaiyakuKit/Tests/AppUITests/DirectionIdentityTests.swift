@@ -552,6 +552,7 @@ struct DirectionIdentityAppUITests {
         let standalonePin: [DirectionTarget: ReadingDirection] = [.localTitle("pub-solo-a"): .ltr]
         #expect(contextA.resolve(global: .rtl, choices: standalonePin).effective == .ltr)
         #expect(contextB.resolve(global: .rtl, choices: standalonePin).effective == .rtl)
+        try env.directionCoordinator.set(.ltr, for: .localTitle("pub-solo-a"), source: source)
 
         try env.enqueueOPDSPublicationDownload(ungroupedA, source: source)
         let soloRecordID = DownloadManager.downloadID(
@@ -621,13 +622,7 @@ struct DirectionIdentityAppUITests {
         let siblingContext = identity.context(for: siblingVol, source: source, download: nil)
         #expect(siblingContext == expectedRegrouped)
 
-        let crawledVolA = try #require(try env.catalogStore.fetchVolume(id: "\(source.id):vol:pub-solo-a"))
-        #expect(
-            DirectionStore.retiredOPDSStandaloneTargets(
-                sourceID: source.id,
-                refreshedVolumes: [crawledVolA, siblingVol]
-            ) == Set([.localTitle("pub-solo-a"), .localTitle("pub-sibling")])
-        )
+        #expect(try env.directionStore.choices(in: .local(sourceID: source.id)).isEmpty)
 
         // Old standalone pin on pub-solo-a does not pin either regrouped volume or its sibling.
         #expect(regroupedContextA.resolve(global: .rtl, choices: standalonePin).override == nil)

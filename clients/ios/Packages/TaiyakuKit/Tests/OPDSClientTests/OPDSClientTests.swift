@@ -1011,7 +1011,7 @@ struct OPDSClientTests {
         // Case B: Parent Task is cancelled mid-crawl -> Task.checkCancellation stops before
         // s1's next page or nested children s2/s3.
         let visitedB = LockedBox<[String]>([])
-        let taskHandle = LockedBox<Task<(series: [Series], volumes: [Volume], editions: [Edition]), Error>?>(nil)
+        let taskHandle = LockedBox<Task<OPDSLibraryIndex, Error>?>(nil)
         let (sessionB, hostB, cleanupB) = makeMockSession { request in
             let url = try #require(request.url)
             let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
@@ -1484,7 +1484,9 @@ struct OPDSClientTests {
         #expect(capped.series.count == 4)
         #expect(capped.series.map(\.title) == Array(expectedTitles.prefix(4)))
 
-        // Verify 401 unauthorized propagates immediately from a child feed task.
+        #expect(capped.gaps == OPDSCrawlGaps(reachedLimit: true))
+
+        // Verify a child feed that answers 401 is left out alone.
         let (unauthSession, unauthHost, unauthCleanup) = makeMockSession { request in
             let url = try #require(request.url)
             if url.path == "/opds/v2/series" {
@@ -1518,13 +1520,618 @@ struct OPDSClientTests {
         defer { unauthCleanup() }
 
         let unauthAdapter = OPDSAdapter(session: unauthSession)
-        await #expect(throws: OPDSError.unauthorized) {
-            _ = try await unauthAdapter.buildLibraryIndex(
-                rootURL: URL(string: "https://\(unauthHost)/opds/v2/series")!,
-                sourceID: "komga-unauth",
-                authHeader: nil
+        let unauth = try await unauthAdapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(unauthHost)/opds/v2/series")!,
+            sourceID: "komga-unauth",
+            authHeader: nil
+        )
+        #expect(unauth.feedCount == childCount + 1)
+        #expect(unauth.gaps == OPDSCrawlGaps(failedFeeds: 1, failureReason: "The server refused access."))
+    }
+
+    // MARK: - What a Crawl Did Not See
+
+    /// The titles and links of a feed. `status` answers with an error instead.
+    private struct StubFeed: Sendable {
+        var books: [String] = []
+        var links: [(title: String, href: String)] = []
+        var next: String?
+        var groups = "[]"
+        var status = 200
+
+        var json: String {
+            let publications = books.map { id in
+                """
+                {"metadata":{"identifier":"\(id)","title":"\(id)"},"links":[{"rel":"http://opds-spec.org/acquisition",\
+                "href":"/files/\(id).cbz","type":"application/x-cbz"}]}
+                """
+            }
+            let navigation = links.map { link in
+                #"{"title":"\#(link.title)","href":"\#(link.href)","type":"application/opds+json"}"#
+            }
+            return """
+            {"metadata":{"title":"Feed"},"links":[\(next.map { #"{"rel":"next","href":"\#($0)"}"# } ?? "")],
+             "navigation":[\(navigation.joined(separator: ","))],"publications":[\(publications.joined(separator: ","))],
+             "groups":\(groups)}
+            """
+        }
+    }
+
+    /// Crawls a catalog made of these feeds, whose root is at "/opds".
+    private func crawl(
+        _ feeds: [String: StubFeed],
+        maxDepth: Int = 8,
+        maxPagesPerFeed: Int = 2_000
+    ) async throws -> (index: OPDSLibraryIndex, requestCount: Int) {
+        let requestCount = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            requestCount.modify { $0 += 1 }
+            let url = try #require(request.url)
+            let feed = feeds[url.path + (url.query.map { "?\($0)" } ?? "")] ?? StubFeed(status: 404)
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: feed.status, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let adapter = OPDSAdapter(session: session, maxDepth: maxDepth, maxPagesPerFeed: maxPagesPerFeed)
+        let root = URL(string: "https://\(host)/opds")!
+        let index = try await adapter.buildLibraryIndex(rootURL: root, sourceID: "s", authHeader: nil)
+        return (index, requestCount.get())
+    }
+
+    @Test func testCrawlCountsFeedsThatFail() async throws {
+        let (index, _) = try await crawl([
+            "/opds": StubFeed(links: [("A", "/a"), ("B", "/b"), ("Missing", "/missing")]),
+            "/a": StubFeed(books: ["a1"], next: "/a?page=2"),
+            "/a?page=2": StubFeed(status: 500),
+            "/b": StubFeed(books: ["b1"]),
+        ])
+        #expect(index.volumes.map(\.title) == ["a1", "b1"])
+        #expect(index.feedCount == 5)
+        #expect(index.gaps == OPDSCrawlGaps(failedFeeds: 2, failureReason: "The server answered with error 500."))
+        #expect(!index.isComplete)
+    }
+
+    @Test func testCrawlReportsTheLimitsItReached() async throws {
+        let deep = [
+            "/opds": StubFeed(links: [("A", "/a")]),
+            "/a": StubFeed(links: [("B", "/b")]),
+            "/b": StubFeed(books: ["b1"], next: "/b?page=2"),
+            "/b?page=2": StubFeed(books: ["b2"]),
+        ]
+        let whole = try await crawl(deep).index
+        #expect(whole.isComplete)
+        #expect(whole.volumes.count == 2)
+
+        let shallow = try await crawl(deep, maxDepth: 1).index
+        #expect(shallow.gaps == OPDSCrawlGaps(reachedLimit: true))
+        let short = try await crawl(deep, maxPagesPerFeed: 1).index
+        #expect(short.volumes.count == 1)
+        #expect(short.gaps == OPDSCrawlGaps(reachedLimit: true))
+
+        // A server that the crawl did not get to is one that the catalog leads to.
+        let linked = try #require(URL(string: "https://linked.local/opds"))
+        let links = ["/opds": StubFeed(links: [("A", "/a")]), "/a": StubFeed(links: [("Linked", linked.absoluteString)])]
+        let unread = try await crawl(links, maxDepth: 1).index
+        #expect(try unread.servers.contains(#require(WebOrigin(linked))))
+
+        // The list that was too deep is also in reach of another one.
+        var shortcut = deep
+        shortcut["/opds"] = StubFeed(links: [("A", "/a"), ("B too", "/c")])
+        shortcut["/a"] = StubFeed(links: [("B", "/b")])
+        shortcut["/c"] = StubFeed(links: [("B", "/b")])
+        #expect(try await crawl(shortcut, maxDepth: 2).index.isComplete)
+    }
+
+    @Test func testCrawlKnowsTheAddressARedirectLedTo() async throws {
+        let requestCount = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            requestCount.modify { $0 += 1 }
+            let url = try #require(URL(string: "/opds/v2", relativeTo: request.url)).absoluteURL
+            let json = """
+            {"metadata":{"title":"Home"},"navigation":[{"title":"Home","rel":"start","href":"/opds/v2"},
+             {"title":"All","href":"/opds/v2"}],"publications":[{"metadata":{"identifier":"a","title":"a"}}]}
+            """
+            let headers = ["Content-Type": "application/opds+json"]
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 1)
+        #expect(requestCount.get() == 1)
+    }
+
+    @Test func testCrawlOfAnEndlessCatalogEnds() async throws {
+        let count = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let number = count.get()
+            count.modify { $0 += 1 }
+            let feed = StubFeed(books: ["b\(number)"], links: [("More", "/more/\(number)")], next: "/next/\(number)")
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let adapter = OPDSAdapter(session: session, maxFeeds: 60, maxPagesPerFeed: 10)
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(count.get() == 60)
+        #expect(index.gaps == OPDSCrawlGaps(reachedLimit: true))
+    }
+
+    @Test func testCrawlKnowsTheListsItPassedOver() async throws {
+        func root(_ others: String...) -> [String: StubFeed] {
+            [
+                "/opds": StubFeed(links: [("All Series", "/series")] + others.map { ($0, "/lists/x") }),
+                "/series": StubFeed(links: [("A", "/a")]),
+                "/a": StubFeed(books: ["a1"]),
+            ]
+        }
+        for shelf in [
+            "On Deck", "All Collections", "Want to Read", "Libraries (by work)", "Latest books",
+            "Library Books - All", "Library Books - Latest", "Library Series",
+        ] {
+            let (index, requestCount) = try await crawl(root(shelf))
+            #expect(index.isComplete, "\(shelf)")
+            #expect(requestCount == 3, "\(shelf)")
+        }
+        var novels = root("Novels")
+        #expect(try await crawl(novels).index.gaps.failedFeeds == 1)
+        novels["/lists/x"] = StubFeed(books: ["n1"])
+        let (index, requestCount) = try await crawl(novels)
+        #expect(index.isComplete)
+        #expect(requestCount == 4)
+        #expect(index.volumes.map(\.title) == ["a1", "n1"])
+        #expect(index.series.map(\.title) == ["A", "n1"])
+    }
+
+    @Test func testCrawlKnowsThatAGroupShowsOnlyItsFirstEntries() async throws {
+        func group(
+            _ title: String, total: Int?, links: String = #"{"rel":"self","href":"/comics"}"#, beside: String? = nil
+        ) -> [String: StubFeed] {
+            let count = total.map { #","numberOfItems":\#($0)"# } ?? ""
+            return [
+                "/opds": StubFeed(links: beside.map { [($0, "/a")] } ?? [], groups: """
+                [{"metadata":{"title":"\(title)"\(count)},"links":[\(links)],
+                  "publications":[{"metadata":{"identifier":"g1","title":"g1"}}]}]
+                """),
+                "/comics": StubFeed(books: ["g1", "g2"]),
+                "/a": StubFeed(books: ["g1"]),
+            ]
+        }
+        for total in [500, nil] {
+            let (index, requestCount) = try await crawl(group("Comics", total: total))
+            #expect(index.isComplete)
+            #expect(index.volumes.map(\.title) == ["g1", "g2"])
+            #expect(requestCount == 2)
+        }
+        #expect(try await crawl(group("Comics", total: 1)).requestCount == 1)
+        // Such a group repeats the other lists, when there are any.
+        #expect(try await crawl(group("Latest Books", total: 500)).requestCount == 2)
+        for hub in ["All Series", "A"] {
+            let (index, requestCount) = try await crawl(group("Latest Books", total: 500, beside: hub))
+            #expect(index.isComplete)
+            #expect(requestCount == 2)
+        }
+        let templated = #"{"rel":"self","href":"/comics{?page}","templated":true}"#
+        for links in ["", templated] {
+            #expect(try await crawl(group("Comics", total: 500, links: links)).index.gaps == OPDSCrawlGaps(passedOverLists: true))
+            #expect(try await crawl(group("Comics", total: 1, links: links)).index.isComplete)
+        }
+    }
+
+    @Test func testCrawlWaitsForAServerThatLimitsItsRequests() async throws {
+        let served = LockedBox(0)
+        let refusals = LockedBox<[Date]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            var isRefused = false
+            refusals.modify { refusals in
+                let openAgain = refusals.first.map { $0.addingTimeInterval(0.9) } ?? .distantFuture
+                isRefused = served.get() >= 10 && Date() < openAgain
+                if isRefused {
+                    refusals.append(Date())
+                } else {
+                    served.modify { $0 += 1 }
+                }
+            }
+            if isRefused {
+                let headers = ["Retry-After": "1"]
+                return (HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: headers)!, Data())
+            }
+            let feed = url.path == "/opds"
+                ? StubFeed(links: (1...60).map { ("S\($0)", "/s/\($0)") })
+                : StubFeed(books: [url.lastPathComponent])
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 60)
+        // Only those that were on their way when the first one was refused.
+        #expect((1...6).contains(refusals.get().count))
+    }
+
+    @Test(arguments: [
+        ("0", 0.0), ("12", 12), (" 7 ", 7), ("60", 60), ("3600", 60), (String(repeating: "9", count: 40), 60),
+        ("Thu, 01 Jan 1970 00:16:50 GMT", 10), ("Thu, 01 Jan 1970 00:00:00 GMT", 0), ("Fri, 02 Jan 1970 00:00:00 GMT", 60),
+        ("", nil), ("soon", nil), ("-5", nil), ("1.5", nil),
+    ])
+    func testPauseThatAServerAsksFor(retryAfter: String, seconds: Double?) throws {
+        let url = try #require(URL(string: "https://host.local/opds"))
+        func pause(status: Int) -> TimeInterval? {
+            let response = HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: nil, headerFields: ["Retry-After": retryAfter]
+            )!
+            return OPDSAdapter.pause(askedForBy: response, now: Date(timeIntervalSince1970: 1000))
+        }
+        #expect(pause(status: 429) == seconds)
+        #expect(pause(status: 503) == seconds)
+        #expect(pause(status: 500) == nil)
+        #expect(pause(status: 200) == nil)
+    }
+
+    @Test func testCancellationEndsTheWaitForABusyServer() async throws {
+        let (isRefused, refused) = AsyncStream<Void>.makeStream()
+        let (session, host, cleanup) = makeMockSession { request in
+            refused.yield()
+            let headers = ["Retry-After": "30"]
+            return (HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: headers)!, Data())
+        }
+        defer { cleanup() }
+        let started = ContinuousClock.now
+        let crawl = Task {
+            try await OPDSAdapter(session: session).buildLibraryIndex(
+                rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
             )
         }
+        for await _ in isRefused { break }
+        // Time for the refusal to reach the crawl.
+        try await Task.sleep(for: .milliseconds(300))
+        crawl.cancel()
+        await #expect(throws: CancellationError.self) { try await crawl.value }
+        #expect(ContinuousClock.now - started < .seconds(15))
+    }
+
+    @Test func testCrawlAsksABusyServerOnceMoreAtMost() async throws {
+        let attempts = LockedBox<[String: Int]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            attempts.modify { $0[url.path, default: 0] += 1 }
+            if url.path != "/opds" {
+                let headers = url.path == "/untold" ? [:] : ["Retry-After": "0"]
+                let status = url.path == "/busy" ? 503 : 429
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!, Data())
+            }
+            let feed = StubFeed(links: [("Busy", "/busy"), ("Limited", "/limited"), ("Untold", "/untold")])
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.gaps == OPDSCrawlGaps(failedFeeds: 3, failureReason: "The server answered with error 503."))
+        #expect(attempts.get() == ["/opds": 1, "/busy": 2, "/limited": 2, "/untold": 1])
+    }
+
+    @Test func testCrawlWaitsOnceMoreWhenItsSecondTryCameTooEarly() async throws {
+        let attempts = LockedBox<[String: Int]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            attempts.modify { $0[url.path, default: 0] += 1 }
+            let attempt = attempts.get()[url.path] ?? 0
+            if url.path == "/never" || url.path == "/early" && attempt < 3 {
+                let headers = ["Retry-After": "1"]
+                return (HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: headers)!, Data())
+            }
+            let feed = url.path == "/opds"
+                ? StubFeed(links: [("Early", "/early"), ("Never", "/never")])
+                : StubFeed(books: ["a1"])
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let root = URL(string: "https://\(host)/opds")!
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(rootURL: root, sourceID: "s", authHeader: nil)
+        #expect(index.volumes.map(\.title) == ["a1"])
+        #expect(index.gaps.failedFeeds == 1)
+        #expect(attempts.get() == ["/opds": 1, "/early": 3, "/never": 3])
+
+        // A crawl that has waited as long as it may asks each list once.
+        attempts.set([:])
+        let impatient = OPDSAdapter(session: session, maxPauseInAll: 0.5)
+        let rest = try await impatient.buildLibraryIndex(rootURL: root, sourceID: "s", authHeader: nil)
+        #expect(rest.gaps.failedFeeds == 2)
+        #expect(attempts.get() == ["/opds": 1, "/early": 1, "/never": 1])
+    }
+
+    @Test func testPausesOfACrawlCountOnceAndAreLimitedInAll() throws {
+        let origin = WebOrigin(URL(string: "https://host.local")!)
+        let start = ContinuousClock.now
+        var pauses = CrawlPauses(maxInAll: 100)
+        func add(_ seconds: TimeInterval, after: Double) -> Bool {
+            pauses.add(seconds, for: origin, at: start + .seconds(after))
+        }
+        #expect(pauses.end(for: origin) == nil)
+        // Two lists that are refused together wait together.
+        #expect(add(60, after: 0))
+        #expect(add(50, after: 5))
+        #expect(pauses.end(for: origin) == start + .seconds(60))
+        #expect(add(60, after: 10))
+        #expect(pauses.end(for: origin) == start + .seconds(70))
+        // 70 of 100 seconds are used, and the time since is not waiting.
+        #expect(!add(31, after: 500))
+        #expect(pauses.end(for: origin) == start + .seconds(70))
+        #expect(add(30, after: 500))
+        #expect(add(0, after: 600))
+        #expect(!add(1, after: 600))
+    }
+
+    @Test func testALinkedServerGetsNoSecondTryAndHoldsUpNoOtherList() async throws {
+        let requests = LockedBox<[String: Int]>([:])
+        let linkedHost = "linked-\(UUID().uuidString.lowercased()).local"
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requests.modify { $0[url.path, default: 0] += 1 }
+            let feed = url.path == "/opds"
+                ? StubFeed(links: [("Busy", "https://\(linkedHost)/busy"), ("Lost", "https://\(linkedHost)/lost")]
+                    + (1...20).map { ("S\($0)", "/s/\($0)") } + [("Later", "https://\(linkedHost)/later")])
+                : StubFeed(books: [url.path])
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        OPDSMockURLProtocol.register(host: linkedHost) { request in
+            let url = try #require(request.url)
+            requests.modify { $0[url.path, default: 0] += 1 }
+            if url.path == "/lost" { throw URLError(.networkConnectionLost) }
+            let headers = ["Retry-After": "20"]
+            return (HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: headers)!, Data())
+        }
+        defer { OPDSMockURLProtocol.unregister(host: linkedHost) }
+        let started = ContinuousClock.now
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(ContinuousClock.now - started < .seconds(15))
+        #expect(index.volumes.count == 20)
+        #expect(index.gaps.failedFeeds == 3)
+        #expect(requests.get().allSatisfy { $0.value == 1 })
+    }
+
+    @Test func testWhichFailuresAreLostConnections() {
+        for code in [URLError.Code.networkConnectionLost, .timedOut, .notConnectedToInternet] {
+            #expect(OPDSCrawlGaps.isLostConnection(URLError(code)))
+            #expect(OPDSCrawlGaps.isLostConnection(URLError(code), isLinkedServer: true))
+        }
+        for code in [URLError.Code.cannotFindHost, .cannotConnectToHost] {
+            #expect(OPDSCrawlGaps.isLostConnection(URLError(code)))
+            #expect(!OPDSCrawlGaps.isLostConnection(URLError(code), isLinkedServer: true))
+        }
+        for error in [URLError(.httpTooManyRedirects), OPDSError.unauthorized, OPDSError.httpStatus(503, "")] as [any Error] {
+            #expect(!OPDSCrawlGaps.isLostConnection(error))
+        }
+    }
+
+    @Test(arguments: [
+        ("/opds/books", CatalogList.allBooks), ("/opds/Books/", .allBooks), ("/opds/navcatalog/4f7469746c65", .allBooks),
+        ("/opds/navcatalog/4e736572696573", .allSeries), ("/opds/navcatalog/4F6E6577657374", .selection),
+        ("/opds/navcatalog/4e617574686f7273", .selection), ("/opds/navcatalog/4e2367656e7265", .selection),
+        ("/opds/author", .selection), ("/opds/language/", .selection), ("/tags", .selection),
+        ("/opds/navcatalog", nil), ("/opds/navcatalog/4", nil), ("/opds/navcatalog/books", nil), ("/opds/author/1", nil),
+        ("/opds/series", nil), ("/series/hot", nil), ("/series/books", nil), ("/hot", .selection), ("/", nil), ("", nil),
+        ("/series/12/Hot", nil), ("/series/letter/H/12/New", nil), ("/opds/v1.2/works/hot", nil),
+        ("/opds/v1.2/works/books", nil), ("/opds/v1.2/libraries/1/works", .allBooks),
+        ("/shelves", .selection), ("/magic-shelves", .selection), ("/opds/shelf/", .selection), ("/identifiers", .selection),
+        ("/custom/1", .selection), ("/custom/1/5", nil), ("/custom", nil), ("/series/custom/1", nil),
+        ("/authors.xml", .selection), ("/Books.atom", .allBooks), ("/series/hot.xml", nil), ("/all.xml", nil),
+    ])
+    func testListKnownByItsAddress(path: String, expected: CatalogList?) throws {
+        let url = try #require(URL(string: "https://host.local\(path)?library_id=L"))
+        #expect(CatalogList(at: url) == expected)
+    }
+
+    @Test(arguments: [
+        ("/letter", false), ("/letter.xml", false), ("/letter/a", false),
+        ("/series/letter/a", true), ("/series/letter/a.xml", true),
+        ("/opds/series", true), ("/opds/works", true), ("/opds/books", false),
+    ])
+    func testHoldsSeries(path: String, expected: Bool) throws {
+        let url = try #require(URL(string: "https://host.local\(path)"))
+        #expect(CatalogList.holdsSeries(at: url) == expected)
+    }
+
+    @Test(arguments: [false, true])
+    func testCrawlGivesUpOnAServerThatStopsAnsweringAndGoesOnWithTheOthers(refusesTheSignIn: Bool) async throws {
+        let requests = LockedBox<[String]>([])
+        let deadHost = "dead-\(UUID().uuidString.lowercased()).local"
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requests.modify { $0.append(url.path) }
+            let feed: StubFeed
+            switch url.path {
+            case "/opds":
+                feed = StubFeed(links: (0..<40).map { ("Dead \($0)", "https://\(deadHost)/\($0)") }
+                    + (0..<40).map { ("Live \($0)", "/live/\($0)") })
+            case let path where path.hasPrefix("/live/"):
+                feed = StubFeed(books: [path])
+            default:
+                throw URLError(.timedOut)
+            }
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        OPDSMockURLProtocol.register(host: deadHost) { request in
+            requests.modify { $0.append("dead") }
+            guard refusesTheSignIn, let url = request.url else { throw URLError(.timedOut) }
+            return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { OPDSMockURLProtocol.unregister(host: deadHost) }
+
+        let root = URL(string: "https://\(host)/opds")!
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: root, sourceID: "s", authHeader: SourceAuthorization(headerValue: "Basic cmVhZGVyOmh1bnRlcjI=", sourceURL: root)
+        )
+        #expect(index.volumes.count == 40)
+        #expect(index.gaps.failedFeeds == 40)
+        #expect(index.gaps.failureReason?.contains(deadHost) == true)
+        #expect(index.servers == Set([root, URL(string: "https://\(deadHost)")!].compactMap(WebOrigin.init)))
+        #expect((12...17).contains(requests.get().filter { $0 == "dead" }.count))
+    }
+
+    @Test func testCrawlAsksAgainWhenAConnectionIsLost() async throws {
+        let attempts = LockedBox<[String: Int]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            attempts.modify { $0[url.path, default: 0] += 1 }
+            if url.path == "/lost" || attempts.get()[url.path] == 1 {
+                throw URLError(.networkConnectionLost)
+            }
+            let feed = url.path == "/opds"
+                ? StubFeed(links: [("A", "/a"), ("Lost", "/lost")])
+                : StubFeed(books: ["a1"])
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.volumes.map(\.title) == ["a1"])
+        #expect(index.gaps.failedFeeds == 1)
+        #expect(attempts.get() == ["/opds": 2, "/a": 2, "/lost": 2])
+    }
+
+    // MARK: - Malformed Entries
+
+    @Test(arguments: [
+        #"{"metadata":{"title":"Bad","numberOfPages":"190"}}"#,
+        #"{"metadata":{"title":"Bad","description":{"en":"Text"}}}"#,
+        #"{"metadata":{"title":"Bad"},"links":7}"#,
+        "null",
+        "7",
+    ])
+    func testMalformedPublicationIsSkipped(malformed: String) throws {
+        let json = """
+        {"metadata":{"title":"Feed"},"publications":[\(malformed),{"metadata":{"title":"Good"}}],
+         "groups":[{"publications":[{"metadata":{"title":"Good too"}},\(malformed)]}],
+         "links":[{"rel":"next","href":"/page/2"}]}
+        """
+        let feed = try OPDS2Parser().parse(data: Data(json.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        #expect(feed.publications.map(\.title) == ["Good"])
+        // The identifier of an entry that has none is made from its place in the document.
+        #expect(feed.publications.map(\.id) == ["https://host.local/opds#pub-1"])
+        #expect(feed.groups.flatMap(\.publications).map(\.title) == ["Good too"])
+        #expect(feed.nextURL?.path == "/page/2")
+        #expect(feed.unreadableItemCount == 2)
+    }
+
+    @Test func testIdentifierMadeFromAnAddressDoesNotDependOnHowTheRelationIsWritten() throws {
+        func id(rel: String) throws -> String? {
+            let json = """
+            {"metadata":{"title":"Feed"},"publications":[{"metadata":{"title":"T"},"links":[
+             {"rel":"\(rel)","href":"/books/1"},{"rel":"http://opds-spec.org/acquisition","href":"/files/1.cbz"}]}]}
+            """
+            let feed = try OPDS2Parser().parse(data: Data(json.utf8), baseURL: URL(string: "https://host.local/opds")!)
+            return feed.publications.first?.id
+        }
+        #expect(try id(rel: "Self") == "https://host.local/books/1")
+        // Libraries have volumes under these IDs.
+        #expect(try id(rel: "http://www.iana.org/assignments/relation/self") == "https://host.local/files/1.cbz")
+    }
+
+    @Test(arguments: [
+        (#""navigation":[{"title":"No address"},{"title":"A","href":"/a"}]"#, 1),
+        (#""navigation":[{"title":"A","href":"/a","width":1.5},{"title":"B","href":"/b"}]"#, 1),
+        (#""groups":[7,{"navigation":[{"title":"A","href":"/a"}]}]"#, 1),
+        (#""links":[{"rel":"next"}]"#, 1),
+        (#""publications":[{"metadata":{"title":"T"},"links":[{"rel":"http://opds-spec.org/acquisition"}]}]"#, 1),
+        (#""publications":[{"metadata":{"title":"T","belongsTo":{"series":{"name":"S","identifier":7}}}}]"#, 1),
+        (#""publications":[{"metadata":{"title":"T"},"readingOrder":[{"href":"/1.jpg"},{"type":"image/jpeg"}]}]"#, 1),
+        (#""publications":[{"metadata":{"title":"T"},"images":[{"href":""}],"links":[{"rel":"cover","href":""}]}]"#, 0),
+        (#""publications":[{"metadata":{"title":"T","belongsTo":{"series":{"name":"S","position":"one"}}}}]"#, 0),
+    ])
+    func testMalformedPartsAreCounted(part: String, count: Int) throws {
+        let json = #"{"metadata":{"title":"Feed"},"# + part + "}"
+        let feed = try OPDS2Parser().parse(data: Data(json.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        #expect(feed.unreadableItemCount == count)
+        // Streaming a comic with a page missing would number the ones after it wrongly.
+        #expect(feed.publications.allSatisfy { $0.readingOrder.isEmpty })
+        if count == 0, part.contains("position") {
+            #expect(feed.publications.first?.series?.name == "S")
+        }
+    }
+
+    @Test func testMalformedAtomEntriesAreCounted() throws {
+        let xml = """
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
+          <entry><title>No link</title></entry>
+          <entry><title>No address</title><link rel="subsection"/></entry>
+          <entry><title>No address twice</title><link rel="subsection"/><link rel="alternate"/></entry>
+          <entry><title>No cover</title><link rel="http://opds-spec.org/image"/>
+            <link rel="subsection" href="/a" type="application/atom+xml"/></entry>
+          <entry><title>No file</title><link rel="http://opds-spec.org/image" href="/a.jpg" type="image/jpeg"/></entry>
+          <entry><title>No file and no cover</title><link rel="http://opds-spec.org/image"/></entry>
+        </feed>
+        """
+        let feed = try OPDS1Parser().parse(data: Data(xml.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        #expect(feed.navigation.map(\.title) == ["No cover"])
+        #expect(feed.unreadableItemCount == 3)
+    }
+
+    /// Stops the process when the system's parser gets all of it.
+    private static let crashingNumber = "84863420602348947097255936." + String(repeating: "0", count: 136) + "37"
+
+    @Test func testLongNumbersInAFeed() async throws {
+        #expect(OPDSFeedNumber.value(of: "7.5") == 7.5)
+        #expect(OPDSFeedNumber.value(of: "3." + String(repeating: "3", count: 400)) == 3.33333333333333333)
+        for text in [Self.crashingNumber, String(repeating: "9", count: 400), "1e999", "nan", "one", ""] {
+            #expect(OPDSFeedNumber.value(of: text) == nil, "\(text.prefix(30))")
+        }
+
+        func position(_ json: String) throws -> Double? {
+            let feed = """
+            {"metadata":{"title":"Feed \\" \(Self.crashingNumber)"},"publications":[{"metadata":{"title":"T",
+             "numberOfPages":\(Self.crashingNumber),"belongsTo":{"series":{"name":"S","position":\(json)}}}}]}
+            """
+            let parsed = try OPDS2Parser().parse(data: Data(feed.utf8), baseURL: URL(string: "https://host.local")!)
+            #expect(parsed.title == "Feed \" \(Self.crashingNumber)")
+            #expect(parsed.unreadableItemCount == 0)
+            #expect(parsed.publications.first?.series?.name == "S")
+            return parsed.publications.first?.series?.position
+        }
+        #expect(try position("7.5") == 7.5)
+        #expect(try position("\"7.5\"") == 7.5)
+        #expect(try position("1." + String(repeating: "5", count: 300)) == 1.55555555555555555)
+        #expect(try position(Self.crashingNumber) == nil)
+        #expect(try position("-\(Self.crashingNumber)e-12") == nil)
+        #expect(try position("\"\(Self.crashingNumber)\"") == nil)
+        for text in [
+            "1.000000000000000e10", "1.000000000000000E10", "1.000000000000000e+10", "1.23456789012345e-05",
+            "1.234567890123456e-05",
+        ] {
+            #expect(try position(text) == nil, "\(text)")
+        }
+        #expect(try position("1.5e2") == 150)
+
+        let (index, _) = try await crawl(["/opds": StubFeed(books: ["Vol. \(Self.crashingNumber)", "Vol. 2"])])
+        #expect(index.volumes.map(\.volumeNumber) == [nil, 2])
     }
 
     @Test func testStandaloneOPDSPublicationNormalizedAsBook() async throws {

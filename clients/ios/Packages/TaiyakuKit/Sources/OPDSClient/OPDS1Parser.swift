@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 
 /// Pure-Swift parser for OPDS 1.2 + OPDS-PSE Atom XML feeds using `Foundation.XMLParser`.
@@ -29,7 +30,8 @@ public struct OPDS1Parser: Sendable {
             links: delegate.feedLinks,
             navigation: delegate.navigationLinks,
             groups: [],
-            publications: delegate.publications
+            publications: delegate.publications,
+            unreadableItemCount: delegate.unreadableItemCount
         )
     }
 }
@@ -47,6 +49,7 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     var feedLinks: [OPDSLink] = []
     var navigationLinks: [OPDSLink] = []
     var publications: [OPDSPublication] = []
+    var unreadableItemCount = 0
 
     private var elementStack: [String] = []
     private var currentText = ""
@@ -111,11 +114,19 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
         }
 
         if localName == "link" {
+            currentEntry?.hasLink = true
             if let link = parseLink(attributes: attributeDict) {
                 if currentEntry != nil {
                     currentEntry?.links.append(link)
                 } else if elementStack.count == 2 {
                     feedLinks.append(link)
+                }
+            } else if !Self.rels(of: attributeDict).contains(where: OPDSLink.isCoverRelation) {
+                // Without its cover an entry is still whole.
+                if currentEntry != nil {
+                    currentEntry?.isMalformed = true
+                } else {
+                    unreadableItemCount += 1
                 }
             }
         }
@@ -202,11 +213,7 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     private func parseLink(attributes: [String: String]) -> OPDSLink? {
         guard let rawHref = attributes["href"], !rawHref.isEmpty else { return nil }
 
-        let relAttr = attributes["rel"] ?? ""
-        let rels = relAttr
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-
+        let rels = Self.rels(of: attributes)
         let isPSE = rels.contains { rel in
             let lower = rel.lowercased()
             return lower == "http://vaemendis.net/opds-pse/stream" || lower == "pse:stream"
@@ -239,6 +246,12 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
         )
     }
 
+    private static func rels(of attributes: [String: String]) -> [String] {
+        (attributes["rel"] ?? "")
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+    }
+
     private func pseAttribute(named localName: String, in attributes: [String: String]) -> String? {
         for prefix in psePrefixes.reversed() {
             if let value = attributes["\(prefix):\(localName)"] {
@@ -253,6 +266,9 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     }
 
     private func finalizeEntry(_ entry: EntryBuilder) {
+        if entry.isMalformed || !entry.hasLink {
+            unreadableItemCount += 1
+        }
         let isPublication = entry.links.contains { link in
             link.isAcquisition
                 || link.isPSEStream
@@ -279,7 +295,7 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
 
             let publication = OPDSPublication(
                 id: identifier,
-                title: entry.title.isEmpty ? "Untitled" : entry.title,
+                title: entry.title.isEmpty ? Volume.untitled : entry.title,
                 authors: entry.authors,
                 summary: entry.summary,
                 updatedAt: OPDSURLResolver.parseISO8601Date(entry.updated),
@@ -298,6 +314,7 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
             ?? entry.links.first(where: { !$0.isImage && $0.isFeedLink })
             ?? entry.links.first(where: { !$0.isImage })
 
+        // Calibre lists a book that has no file with its cover alone.
         guard let navLink = primaryNav else { return }
 
         let coverURL = entry.links.first(where: { $0.hasRel("http://opds-spec.org/image") })?.href
@@ -342,4 +359,7 @@ private struct EntryBuilder {
     var authors: [String] = []
     var pageCount: Int?
     var links: [OPDSLink] = []
+    /// Also counts links that are malformed.
+    var hasLink = false
+    var isMalformed = false
 }

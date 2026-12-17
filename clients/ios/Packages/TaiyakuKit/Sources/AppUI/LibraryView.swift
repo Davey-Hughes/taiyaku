@@ -624,6 +624,18 @@ public struct LibraryView: View {
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
+                ForEach(environment.refreshNotices(for: activeScope)) { notice in
+                    SourceRefreshNoticeRow(notice: notice) {
+                        environment.closeRefreshNotice(sourceID: notice.id)
+                    }
+                    .padding(12)
+                    .background(
+                        TaiyakuTheme.surfaceSecondary,
+                        in: RoundedRectangle(cornerRadius: TaiyakuTheme.heroCornerRadius)
+                    )
+                    .padding(.horizontal, 16)
+                }
+
                 if let snapshot, !snapshot.filteredContinueReading.isEmpty {
                     continueReadingSection(volumes: snapshot.filteredContinueReading)
                 }
@@ -669,6 +681,11 @@ public struct LibraryView: View {
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
             await environment.refreshCurrentScope()
+        }
+        .onChange(of: environment.refreshNotices(for: activeScope)) { previous, current in
+            if let notice = current.first(where: { !previous.contains($0) }) {
+                AccessibilityNotification.Announcement("\(notice.title). \(notice.message)").post()
+            }
         }
     }
 

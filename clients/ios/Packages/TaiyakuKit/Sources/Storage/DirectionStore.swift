@@ -555,64 +555,6 @@ public struct DirectionStore: Sendable {
         }
     }
 
-    /// Deletes stored choices for the given targets inside the local scope for `sourceID`.
-    public func retireLocalTargets(_ targets: Set<DirectionTarget>, sourceID: String) throws {
-        guard !targets.isEmpty else { return }
-        let scopeKey = try Self.encodeScopeKey(.local(sourceID: sourceID))
-        let targetKeys = try targets.map(Self.encodeTargetKey)
-
-        try database.dbQueue.write { db in
-            for targetKey in targetKeys {
-                try db.execute(
-                    sql: """
-                    DELETE FROM direction_clean_choices
-                    WHERE scopeKey = ? AND targetKey = ?
-                    """,
-                    arguments: [scopeKey, targetKey]
-                )
-            }
-        }
-    }
-
-    /// Returns standalone `.localTitle` targets superseded by grouped `"\(sourceID):series:..."`
-    /// entries in an authoritative OPDS catalog refresh.
-    public static func retiredOPDSStandaloneTargets(
-        sourceID: String,
-        refreshedVolumes: [Volume]
-    ) -> Set<DirectionTarget> {
-        let seriesPrefix = "\(sourceID):series:"
-        let volumePrefix = "\(sourceID):vol:"
-        var retired: Set<DirectionTarget> = []
-        for volume in refreshedVolumes
-        where volume.sourceID == sourceID && volume.seriesID.hasPrefix(seriesPrefix) {
-            let seriesKey = String(volume.seriesID.dropFirst(seriesPrefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !seriesKey.isEmpty else { continue }
-            guard volume.id.hasPrefix(volumePrefix) else { continue }
-            let pubID = String(volume.id.dropFirst(volumePrefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !pubID.isEmpty {
-                retired.insert(.localTitle(pubID))
-            }
-        }
-        return retired
-    }
-
-    /// Retires standalone `.localTitle` choices for OPDS publications that have been regrouped
-    /// under `"\(sourceID):series:..."` during an authoritative OPDS catalog refresh.
-    @discardableResult
-    public func retireOPDSStandaloneChoices(
-        sourceID: String,
-        refreshedVolumes: [Volume]
-    ) throws -> Set<DirectionTarget> {
-        let retired = Self.retiredOPDSStandaloneTargets(
-            sourceID: sourceID,
-            refreshedVolumes: refreshedVolumes
-        )
-        try retireLocalTargets(retired, sourceID: sourceID)
-        return retired
-    }
-
     /// Clears the pending queue, frozen write, and writer counter for `scope` while preserving
     /// clean choices. Deleting the writer row ensures any future recreated queue allocates a
     /// fresh writer UUID and never reuses sequence numbers against an existing server high-water mark.
@@ -648,7 +590,7 @@ public struct DirectionStore: Sendable {
 
     // MARK: - Private Encoding Helpers
 
-    private static func encodeScopeKey(_ scope: DirectionScope) throws -> String {
+    fileprivate static func encodeScopeKey(_ scope: DirectionScope) throws -> String {
         let parts: [String] = switch scope {
         case .local(let sourceID):
             ["local", sourceID]
@@ -658,7 +600,7 @@ public struct DirectionStore: Sendable {
         return try encodeStringArray(parts)
     }
 
-    private static func encodeTargetKey(_ target: DirectionTarget) throws -> String {
+    fileprivate static func encodeTargetKey(_ target: DirectionTarget) throws -> String {
         let parts: [String] = switch target {
         case .global:
             ["global"]
@@ -743,5 +685,69 @@ public struct DirectionStore: Sendable {
             throw DirectionStoreError.corruptedRecord("Failed to UTF-8 encode key")
         }
         return text
+    }
+}
+
+extension DirectionTarget {
+    /// What a choice for an OPDS series is stored under, or for the only book in it. `nil` for a placeholder.
+    public init?(opdsSeriesID seriesID: String, sourceID: String) {
+        func key(after prefix: String) -> String? {
+            guard seriesID.hasPrefix(prefix) else { return nil }
+            let key = seriesID.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            return key.isEmpty ? nil : key
+        }
+        if let key = key(after: "\(sourceID):series:") {
+            self = .localSeries(key)
+        } else if let key = key(after: "\(sourceID):standalone:") {
+            self = .localTitle(key)
+        } else {
+            return nil
+        }
+    }
+}
+
+extension Database {
+    /// Gives an OPDS series the direction chosen for another one, unless it has one of its own.
+    func copyDirection(ofSeries oldID: String, to newID: String, sourceID: String) throws {
+        guard let old = DirectionTarget(opdsSeriesID: oldID, sourceID: sourceID),
+              let new = DirectionTarget(opdsSeriesID: newID, sourceID: sourceID)
+        else {
+            return
+        }
+        try execute(
+            sql: """
+            INSERT OR IGNORE INTO direction_clean_choices (scopeKey, sourceID, targetKey, direction, revision)
+            SELECT scopeKey, sourceID, ?, direction, revision FROM direction_clean_choices
+            WHERE scopeKey = ? AND targetKey = ?
+            """,
+            arguments: [
+                DirectionStore.encodeTargetKey(new), DirectionStore.encodeScopeKey(.local(sourceID: sourceID)),
+                DirectionStore.encodeTargetKey(old),
+            ]
+        )
+    }
+
+    func deleteDirection(ofSeries id: String, sourceID: String) throws {
+        guard let target = DirectionTarget(opdsSeriesID: id, sourceID: sourceID) else { return }
+        try cachedStatement(sql: "DELETE FROM direction_clean_choices WHERE scopeKey = ? AND targetKey = ?").execute(
+            arguments: [
+                DirectionStore.encodeScopeKey(.local(sourceID: sourceID)), DirectionStore.encodeTargetKey(target),
+            ]
+        )
+    }
+
+    /// The direction targets of downloads whose volume is not in the library, as a version of the app leaves them
+    /// that removes volumes at once. Such a download opens in the direction of the series that it notes itself.
+    func directionTargetsOfDownloadsWithoutVolume(sourceID: String) throws -> Set<DirectionTarget> {
+        let decoder = JSONDecoder()
+        return Set(try Data.fetchAll(
+            self,
+            sql: """
+            SELECT directionContext FROM downloads
+            WHERE sourceID = ? AND stateKind != 'remote' AND directionContext IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.id = downloads.volumeID)
+            """,
+            arguments: [sourceID]
+        ).compactMap { (try? decoder.decode(DirectionContext.self, from: $0))?.target })
     }
 }

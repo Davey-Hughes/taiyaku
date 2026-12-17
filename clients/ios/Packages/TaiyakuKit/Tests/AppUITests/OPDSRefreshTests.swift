@@ -1,0 +1,2294 @@
+import Foundation
+import GRDB
+import Testing
+@testable import AppUI
+import CoreModels
+@testable import OPDSClient
+import Storage
+import TaiyakuAPI
+
+/// What a refresh of an OPDS source may add to, change in and remove from the library.
+@MainActor
+struct OPDSRefreshTests {
+    // MARK: - What a refresh that saw only part of the catalog leaves alone
+
+    @Test("A list that cannot be read takes nothing out of the library", arguments: [
+        CatalogServer.Answer.status(500),
+        .status(404),
+        .status(401),
+        .failure(.networkConnectionLost),
+        .failure(.timedOut),
+        .feed("{\"metadata\":{\"title\":\"Cut off"),
+    ])
+    func unreadableList(answer: CatalogServer.Answer) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c"])
+
+        library.server["/series/b"] = answer
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c"])
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1"])
+    }
+
+    @Test("A later page that cannot be read takes nothing out of the library")
+    func unreadablePage() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"], next: "/opds?page=2")
+        library.server["/opds?page=2"] = .feed(CatalogServer.navigation(["b"], next: "/opds?page=3"))
+        library.server["/opds?page=3"] = .feed(CatalogServer.navigation(["c"]))
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1"], next: "/series/b?page=2"))
+        library.server["/series/b?page=2"] = .feed(CatalogServer.volumes(["b-2"]))
+        library.server["/series/c"] = .feed(CatalogServer.volumes(["c-1"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c"])
+
+        library.server["/opds?page=3"] = .status(503)
+        library.server["/series/b?page=2"] = .status(503)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c"])
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1", "b-2"])
+        #expect(library.series("b")?.volumeCount == 2)
+    }
+
+    @Test("The next page is read, however its feed writes that it is the next", arguments: [
+        #""http://www.iana.org/assignments/relation/next""#, #""https://www.iana.org/assignments/relation/Next""#,
+        #""NEXT""#, #""last next""#, #"["last","next"]"#, #"["last next"]"#,
+        #"["last","http://www.iana.org/assignments/relation/next"]"#,
+    ])
+    func relationOfTheNextPage(rel: String) async throws {
+        let library = try await OPDSLibrary()
+        func page(_ names: [String], next: String?) -> CatalogServer.Answer {
+            let link = next.map { #"{"rel":\#(rel),"href":"\#($0)","type":"application/opds+json"}"# } ?? ""
+            return .feed(CatalogServer.navigation(names).replacingOccurrences(of: #""links":[]"#, with: #""links":[\#(link)]"#))
+        }
+        library.serveSeries(["a", "b"])
+        library.server["/opds"] = page(["a"], next: "/opds?page=2")
+        library.server["/opds?page=2"] = page(["b"], next: nil)
+        for _ in 1...3 {
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a", "b"])
+        }
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A link that its relation keeps from being read is so however the relation is written", arguments: [
+        "start", "START", "http://www.iana.org/assignments/relation/start",
+    ])
+    func relationThatIsNoList(rel: String) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a"], links: [("Home", "/home", #""rel":"\#(rel)","type":"application/opds+json""#)]
+        ))
+        try await library.refresh()
+        #expect(library.server.requests.map(\.url?.path) == ["/opds", "/series/a"])
+    }
+
+    @Test("The relations of an Atom feed count by their full addresses too")
+    func relationsInAtom() async throws {
+        let library = try await OPDSLibrary()
+        let iana = "http://www.iana.org/assignments/relation/"
+        let atom = "application/atom+xml;profile=opds-catalog"
+        func feed(_ content: String) -> CatalogServer.Answer {
+            .page("<feed xmlns=\"http://www.w3.org/2005/Atom\"><id>f</id><title>Feed</title>\(content)</feed>", type: atom)
+        }
+        func series(_ name: String) -> String {
+            """
+            <entry><id>\(name)</id><title>\(name)</title>
+             <link rel="\(iana)related" type="\(atom)" href="/elsewhere"/>
+             <link rel="\(iana)subsection" type="\(atom)" href="/series/\(name)"/></entry>
+            """
+        }
+        func volume(_ name: String) -> String {
+            """
+            <entry><id>\(name)</id><title>\(name)</title>
+             <link rel="http://opds-spec.org/acquisition" type="application/x-cbz" href="/files/\(name).cbz"/></entry>
+            """
+        }
+        library.server["/opds"] = feed(#"<link rel="\#(iana)next" type="\#(atom)" href="/opds?page=2"/>"# + series("a"))
+        library.server["/opds?page=2"] = feed(series("b"))
+        library.server["/series/a"] = feed(volume("a-1"))
+        library.server["/series/b"] = feed(volume("b-1"))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1"])
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("What a refresh does see is added and updated, though the rest could not be read")
+    func partialRefreshAddsAndUpdates() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+
+        library.serveSeries(["a", "b", "new"])
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-1", "a-2"]))
+        library.server["/series/b"] = .status(500)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "new"])
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1", "a-2"])
+    }
+
+    @Test("A linked catalog that refuses or does not answer leaves the rest of the refresh alone", arguments: [
+        CatalogServer.Answer.status(401), .status(403), .failure(.cannotConnectToHost),
+    ])
+    func linkedCatalogFails(answer: CatalogServer.Answer) async throws {
+        let library = try await OPDSLibrary()
+        let partner = CatalogServer()
+        partner["/opds"] = answer
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a", "b", "new"],
+            links: [("Partner", partner.url("/opds").absoluteString)]
+        ))
+        library.server["/series/new"] = .feed(CatalogServer.volumes(["new-1"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "new"])
+        #expect(partner.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+    }
+
+    @Test("A linked catalog that fails is named", arguments: [
+        (CatalogServer.Answer.status(503), "A linked catalog on <host> answered with error 503."),
+        (.status(403), """
+            This link leads to another server, <host>, which refused the request. If that is your own server under \
+            another name, use that name in the source's address.
+            """),
+        (.feed(CatalogServer.signIn), "A linked catalog on <host> refused access."),
+        (.feed("Not a feed"), "A linked catalog on <host> sent something that is not a catalog."),
+        (.failure(.timedOut), "A linked catalog on <host> could not be read. "),
+    ])
+    func linkedCatalogIsNamed(answer: CatalogServer.Answer, reason: String) async throws {
+        let library = try await OPDSLibrary()
+        let partner = CatalogServer()
+        partner["/opds"] = answer
+        library.serveSeries(["a"])
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a"], links: [("Partner", partner.url("/opds").absoluteString)]
+        ))
+        try await library.refresh()
+        let message = try #require(library.environment.refreshNotices(for: .all).first?.message)
+        let expected = reason.replacingOccurrences(of: "<host>", with: partner.host)
+        #expect(message.contains("One list could not be read. \(expected)"))
+
+        library.server["/opds"] = .feed(CatalogServer.navigation(["a", "b"]))
+        library.server["/series/b"] = answer
+        try await library.refresh()
+        let later = try #require(library.environment.refreshNotices(for: .all).first?.message)
+        #expect(!later.contains("inked") && !later.contains("another server"))
+    }
+
+    @Test("An answer that lists nothing leaves the library as it was, and is told", arguments: [
+        #"{"metadata":{"title":"Feed"},"navigation":[]}"#, #"{"metadata":{}}"#,
+    ], [false, true])
+    func emptyCatalog(answer: String, hasOnlyEPUBs: Bool) async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(answer)
+        try await library.refresh()
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+
+        library.serveSeries(["a", "b", "c"])
+        if hasOnlyEPUBs {
+            for name in ["a", "b", "c"] {
+                library.server["/series/\(name)"] = .feed(CatalogServer.feed(volumes: [CatalogServer.epub("\(name)-1")]))
+            }
+        }
+        try await library.refresh()
+        library.server["/opds"] = .feed(answer)
+        for _ in 1...3 {
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a", "b", "c"])
+            let notice = library.environment.refreshNotices(for: .all).first
+            #expect(notice?.message.hasSuffix("""
+                The server listed no books or comics, so nothing was removed. If the server really is empty, \
+                delete this source.
+                """) == true)
+        }
+    }
+
+    @Test("A book without a file is no gap, so what the server dropped goes")
+    func bookWithoutAFile() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = CatalogServer.atom([CatalogServer.atomList("a", "/a"), CatalogServer.atomList("b", "/b")])
+        library.server["/a"] = CatalogServer.atom([CatalogServer.atomBook("a-1"), CatalogServer.atomBook("a-2")])
+        library.server["/b"] = CatalogServer.atom([
+            CatalogServer.atomBook("b-1"), CatalogServer.atomBook("only on paper", hasFile: false),
+        ])
+        try await library.refresh()
+        library.server["/a"] = CatalogServer.atom([CatalogServer.atomBook("a-1")])
+        try await library.refresh()
+        try await library.refresh()
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1"])
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A sign-in document in place of the catalog is a failed sign-in", arguments: [
+        CatalogServer.Answer.feed(CatalogServer.signIn),
+        .page(#"{"title":"Sign in","links":[]}"#, type: "application/opds-authentication+json"),
+    ])
+    func signInDocumentAtTheRoot(answer: CatalogServer.Answer) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        library.server["/opds"] = answer
+        for _ in 1...2 {
+            await library.environment.refreshAllSources()
+            #expect(library.seriesTitles == ["a", "b", "c"])
+            let notice = library.environment.refreshNotices(for: .all).first
+            #expect(notice?.title == "“Komga” could not be refreshed")
+            #expect(notice?.message.hasSuffix("Authentication failed. Please check your OPDS credentials.") == true)
+        }
+    }
+
+    @Test("A sign-in document in place of a list is a list that cannot be read")
+    func signInDocumentInAList() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        library.server["/series/b"] = .feed(CatalogServer.signIn)
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a", "b", "c"])
+            let notice = library.environment.refreshNotices(for: .all).first
+            #expect(notice?.message.hasSuffix("One list could not be read. The server refused access.") == true)
+        }
+    }
+
+    @Test("A list behind a link that the app cannot follow is a gap, and is told", arguments: [
+        #""type":"text/html""#, #""type":"application/opds-publication+json""#, #""rel":"alternate""#,
+        #""rel":"first""#, #""rel":"http://opds-spec.org/shelf""#, #""templated":true"#,
+    ])
+    func linkThatCannotBeFollowed(attribute: String) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        library.server["/opds"] = .feed(CatalogServer.navigation(["a"], links: [("b", "/series/b", attribute)]))
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a", "b"])
+            let notice = library.environment.refreshNotices(for: .all).first
+            #expect(notice?.message.hasSuffix("The app cannot open one or more lists of this catalog.") == true)
+        }
+    }
+
+    @Test("A list typed as plain JSON is read")
+    func plainJSONLink() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a"], links: [("b", "/series/b", #""type":"application/json""#)]
+        ))
+        library.server["/series/b"] = .page(CatalogServer.volumes(["b-1"]), type: "application/json")
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A group that shows only some of its entries, without a link to the others, is a gap and is told")
+    func groupCutOff() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        library.server["/opds"] = .feed("""
+        {"metadata":{"title":"Home"},"links":[],"groups":[{"metadata":{"title":"Manga","numberOfItems":3},
+         "navigation":[{"title":"a","href":"/series/a","type":"application/opds+json"}]}]}
+        """)
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a", "b", "c"])
+            #expect(library.environment.refreshNotices(for: .all).count == 1)
+        }
+    }
+
+    @Test("A partial refresh neither moves a volume to another series nor deletes the series it left")
+    func partialRefreshMovesNothing() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        library.server["/opds"] = .feed(CatalogServer.navigation(["a", "b"], links: [("Staff picks", "/picks")]))
+        library.server["/picks"] = .feed(CatalogServer.volumes(["a-1"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        library.server["/series/a"] = .status(500)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
+        #expect(library.series("a")?.volumeCount == 1)
+    }
+
+    // MARK: - What two complete refreshes in a row did not find
+
+    @Test("What the server dropped goes with the second complete refresh that misses it")
+    func secondCompleteRefreshRemoves() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-1", "a-2"]))
+        try await library.refresh()
+
+        library.serveSeries(["a"])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1", "a-2"])
+        #expect(library.series("a")?.volumeCount == 2)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+
+        // Another launch of the app knows what was missed before.
+        let relaunched = AppEnvironment(
+            database: library.environment.database, credentials: library.environment.credentials,
+            userDefaults: library.defaults, urlSession: CatalogServer.session()
+        )
+        try await relaunched.refreshSource(library.source)
+        #expect(relaunched.series.map(\.title) == ["a"])
+        library.environment.reloadFromStore()
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
+        #expect(library.series("a")?.volumeCount == 1)
+    }
+
+    @Test("A page that moves up while the catalog is read costs no series")
+    func pagesShiftDuringRefresh() async throws {
+        let library = try await OPDSLibrary()
+        func servePages(_ pages: [[String]]) {
+            for (index, names) in pages.enumerated() {
+                let next = index + 1 < pages.count ? "/opds?page=\(index + 1)" : nil
+                library.server[index == 0 ? "/opds" : "/opds?page=\(index)"] = .feed(
+                    CatalogServer.navigation(names, next: next)
+                )
+            }
+        }
+        library.serveSeries(["a", "b", "c", "d", "e"])
+        servePages([["a", "b"], ["c", "d"], ["e"]])
+        try await library.refresh()
+
+        // The server drops "a" after its page was read, and "c" moves to that page.
+        servePages([["a", "b"], ["d", "e"]])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c", "d", "e"])
+        servePages([["b", "c"], ["d", "e"]])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c", "d", "e"])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["b", "c", "d", "e"])
+    }
+
+    @Test("A refresh that was not complete counts neither as a miss nor as a sighting of what it did not list", arguments: [
+        CatalogServer.Answer.status(500), .failure(.cancelled),
+    ])
+    func missesAroundAnIncompleteRefresh(answer: CatalogServer.Answer) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        for path in ["/series/a", "/opds"] {
+            library.serveSeries(["a", "b"])
+            try await library.refresh()
+            library.serveSeries(["a"])
+            library.server[path] = answer
+            for _ in 1...3 { try? await library.refresh() }
+            #expect(library.seriesTitles == ["a", "b"])
+
+            library.serveSeries(["a"])
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a", "b"])
+            library.server[path] = answer
+            try? await library.refresh()
+            #expect(library.seriesTitles == ["a", "b"])
+            library.serveSeries(["a"])
+            try await library.refresh()
+            #expect(library.seriesTitles == ["a"])
+        }
+    }
+
+    @Test("A volume that turns up again starts over", arguments: [false, true])
+    func sightingBetweenMisses(isPartial: Bool) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        library.serveSeries(["a", "c"])
+        try await library.refresh()
+        library.serveSeries(["a", "b", "c"])
+        if isPartial {
+            library.server["/series/c"] = .status(500)
+        }
+        try await library.refresh()
+        library.serveSeries(["a", "c"])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c"])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "c"])
+    }
+
+    @Test("What was missed before a source was edited does not count after it")
+    func editBetweenMisses() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        library.serveSeries(["a"])
+        try await library.refresh()
+        try await library.environment.saveSource(
+            existingID: library.source.id, kind: .opds, name: "Home", baseURL: library.source.baseURL,
+            sourceCredentials: nil, replaceCredentials: false
+        )
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a"])
+    }
+
+    // MARK: - What the person has touched
+
+    @Test("The volume that is open stays when the server no longer lists it", arguments: [false, true])
+    func openVolume(wasReachedFromAnother: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        let id = library.volumeID("a-1")
+        let opened = library.volumeID(wasReachedFromAnother ? "c-1" : "a-1")
+        let volume = try #require(try environment.catalogStore.fetchVolume(id: opened))
+        environment.openReader(volume: volume)
+        if wasReachedFromAnother {
+            environment.volumeIDReachedInReader = id
+        }
+        library.serveSeries(["b"])
+        try await library.refresh()
+        try await library.refresh()
+        #expect(library.seriesTitles == (wasReachedFromAnother ? ["a", "b", "c"] : ["a", "b"]))
+        try environment.progressStore.saveProgress(
+            ReadingProgress(volumeID: id, editionKey: "default", pageIndex: 4, totalPages: 10, isCompleted: false)
+        )
+        environment.finishReaderSession(seriesID: volume.seriesID)
+        #expect(environment.continueReading.map(\.id) == [id])
+
+        // Closed at its first page, such a volume goes.
+        environment.volumeIDReachedInReader = library.volumeID("c-1")
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+    }
+
+    @Test("A download and a first page turn during the refresh that would remove their volumes keep them")
+    func volumesTakenIntoUseDuringRefresh() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c", "d"])
+        try await library.refresh()
+        library.serveSeries(["a"])
+        try await library.refresh()
+        let gate = library.server.hold("/series/a")
+        let refresh = Task { try await library.refresh() }
+        await gate.reached()
+        try library.environment.downloadStore.enqueue(
+            sourceID: library.source.id, volumeID: library.volumeID("b-1"), editionKey: "default"
+        )
+        try library.environment.progressStore.saveProgress(ReadingProgress(
+            volumeID: library.volumeID("c-1"), editionKey: "default", pageIndex: 1, totalPages: 10, isCompleted: false
+        ))
+        gate.open()
+        try await refresh.value
+        #expect(library.seriesTitles == ["a", "b", "c"])
+    }
+
+    @Test("A volume with a download or reading progress stays when the server no longer lists it")
+    func volumesInUse() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        let states: [(String, DownloadState)] = [
+            ("queued", .queued),
+            ("loading", .downloading(bytesReceived: 1, totalBytes: 2)),
+            ("paused", .paused),
+            ("done", .completed(localPath: "/tmp/done.cbz", byteSize: 1)),
+            ("failed", .failed(reason: "Offline")),
+        ]
+        let books: [(String, BookLocator)] = [
+            ("chapter", BookLocator(chapterIndex: 1, chapterProgress: 0, bookProgress: 0)),
+            ("started", BookLocator(chapterIndex: 0, chapterProgress: 0.25, bookProgress: 0)),
+            ("opened", BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0)),
+        ]
+        let names = states.map(\.0) + ["read", "finished", "untouched"] + books.map(\.0)
+        library.server["/series/a"] = .feed(CatalogServer.volumes(names))
+        try await library.refresh()
+
+        for (name, state) in states {
+            try library.environment.downloadStore.updateState(
+                sourceID: library.source.id, volumeID: library.volumeID(name), editionKey: "default", state: state
+            )
+        }
+        for (name, page, isCompleted) in [("read", 3, false), ("finished", 9, true)] {
+            try library.environment.progressStore.saveProgress(ReadingProgress(
+                volumeID: library.volumeID(name), editionKey: "default",
+                pageIndex: page, totalPages: 10, isCompleted: isCompleted
+            ))
+        }
+
+        for (name, locator) in books {
+            try library.environment.progressStore.saveProgress(ReadingProgress(
+                volumeID: library.volumeID(name), editionKey: "default", pageIndex: 0, totalPages: 10,
+                isCompleted: false, bookLocator: locator
+            ))
+        }
+
+        library.serveSeries(["b"])
+        try await library.refresh()
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        let kept = names.filter { !["untouched", "opened"].contains($0) }
+        #expect(try library.volumeIDs(inSeries: "a") == kept.sorted())
+        #expect(library.series("a")?.volumeCount == 9)
+        #expect(library.environment.continueReading.map(\.id).contains(library.volumeID("read")))
+        let done = try #require(try library.environment.catalogStore.fetchVolume(id: library.volumeID("done")))
+        #expect(done.editions.map(\.key) == ["default"])
+
+        // Without its download, and marked as unread, such a volume goes with the next refresh.
+        try library.environment.downloadStore.deleteDownloadFileRecord(
+            sourceID: library.source.id, volumeID: library.volumeID("done"), editionKey: "default"
+        )
+        let read = try #require(try library.environment.catalogStore.fetchVolume(id: library.volumeID("read")))
+        library.environment.markVolume(read, completed: false)
+        try await library.refresh()
+        #expect(try library.volumeIDs(inSeries: "a") == [
+            "chapter", "failed", "finished", "loading", "paused", "queued", "started",
+        ])
+    }
+
+    @Test("A volume that turns up without its series, while a list cannot be read, stays in its series")
+    func volumeSeenWithoutItsSeries() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        library.server["/opds"] = .feed(CatalogServer.feed(
+            volumes: [CatalogServer.volume("a-1"), CatalogServer.volume("single")],
+            links: [("a", "/series/a")]
+        ))
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-1", "a-2"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "single"])
+
+        library.server["/series/a"] = .status(500)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "single"])
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1", "a-2"])
+
+        // The server did take it out of the series.
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-2"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "a-1", "single"])
+        #expect(library.series("a")?.volumeCount == 1)
+    }
+
+    // MARK: - Lists beside the one that is read
+
+    @Test("Lists of any name are read, but only once and only for what is in no other")
+    func listsOfUnknownNames() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.feed(
+            volumes: [], links: [("Books", "/books"), ("Comics", "/comics"), ("Magazines", "/mags")]
+        ))
+        library.server["/books"] = .feed(CatalogServer.volumes(["book"]))
+        library.server["/comics"] = .feed(CatalogServer.volumes(["comic", "book"]))
+        library.server["/mags"] = .feed(CatalogServer.volumes(["mag"], links: [("Comics", "/comics")]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["book", "comic", "mag"])
+        #expect(library.environment.series.allSatisfy { $0.itemKind == .book })
+        #expect(library.server.requests.count == 4)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A list beside the one of all series gives no series its name, and takes none from a series")
+    func listsBesideAllSeries() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.feed(volumes: [], links: [
+            ("Batman", "/series/Batman"), ("Authors", "/authors"), ("Series", "/all"), ("On Deck", "/deck"),
+        ]))
+        library.server["/all"] = .feed(CatalogServer.navigation(["Akira"], next: "/all?page=2"))
+        library.server["/all?page=2"] = .feed(CatalogServer.navigation(["Batman"]))
+        library.server["/series/Akira"] = .feed(CatalogServer.volumes(["akira-1"]))
+        library.server["/series/Batman"] = .feed(CatalogServer.volumes(["batman-1", "batman-2"]))
+        library.server["/authors"] = .feed(CatalogServer.feed(volumes: [], links: [("Asimov", "/authors/asimov")]))
+        library.server["/authors/asimov"] = .feed(CatalogServer.volumes(["loose", "akira-1"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Akira", "Batman", "loose"])
+        #expect(try library.volumeIDs(inSeries: "Batman") == ["batman-1", "batman-2"])
+        #expect(library.server.requests.count == 7)
+
+        // A list of all series names them wherever it is.
+        library.server["/authors"] = .feed(CatalogServer.feed(volumes: [], links: [("All Series", "/authors/series")]))
+        library.server["/authors/series"] = .feed(CatalogServer.navigation(["Dune"]))
+        library.server["/series/Dune"] = .feed(CatalogServer.volumes(["dune-1"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Akira", "Batman", "Dune", "loose"])
+    }
+
+    @Test("A list of all books beside the one of all series shows a book that is in no series", arguments: [
+        ("Books", "/books"), ("All books", "/all"), ("Bücher von A bis Z", "/opds/books"), ("Works", "/works"),
+    ])
+    func allBooksBesideAllSeries(title: String, path: String) async throws {
+        let library = try await OPDSLibrary()
+        library.server["/all-series"] = .feed(CatalogServer.navigation(["Akira"]))
+        library.server["/series/Akira"] = .feed(CatalogServer.volumes(["akira-1"]))
+        library.server[path] = .feed(CatalogServer.feed(volumes: [], links: [("A", "/letter/a")]))
+        library.server["/letter/a"] = .feed(CatalogServer.volumes(["akira-1", "loose"]))
+        let asLink = CatalogServer.feed(volumes: [], links: [("Series", "/all-series"), (title, path)])
+        let asGroup = """
+        {"metadata":{"title":"Home"},"links":[],
+         "navigation":[{"title":"Series","href":"/all-series","type":"application/opds+json"}],
+         "groups":[{"metadata":{"title":"\(title)","numberOfItems":2},
+          "links":[{"rel":"self","href":"\(path)","type":"application/opds+json"}],
+          "publications":[\(CatalogServer.volume("akira-1"))]}]}
+        """
+        for root in [asLink, asGroup] {
+            library.server["/opds"] = .feed(root)
+            let before = library.server.requests.count
+            try await library.refresh()
+            #expect(library.seriesTitles == ["Akira", "loose"])
+            #expect(library.series("loose")?.itemKind == .book)
+            let paths = library.server.requests[before...].map { $0.url?.path }
+            #expect(paths == ["/opds", "/all-series", "/series/Akira", path, "/letter/a"])
+            #expect(library.environment.refreshNotices(for: .all).isEmpty)
+        }
+    }
+
+    @Test("Below a list of unknown name each list is a series, whatever stands beside it", arguments: [
+        "Novels", "Books", "Series",
+    ])
+    func directories(first: String) async throws {
+        let library = try await OPDSLibrary()
+        let names = [first, "Comics", "Magazines"]
+        library.server["/opds"] = .feed(CatalogServer.feed(volumes: [], links: names.map { ($0, "/\($0)") }))
+        for name in names {
+            let series = ["\(name) one", "\(name) two"]
+            library.server["/\(name)"] = .feed(CatalogServer.navigation(series))
+            for title in series {
+                library.server["/series/\(title)"] = .feed(CatalogServer.volumes(["\(title) 1", "\(title) 2"]))
+            }
+        }
+        try await library.refresh()
+        #expect(library.seriesTitles == names.flatMap { ["\($0) one", "\($0) two"] }.sorted())
+        #expect(library.environment.series.allSatisfy { $0.itemKind == .series && $0.volumeCount == 2 })
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A series that a list of unknown name and one of all books lead to keeps its name")
+    func seriesInAListOfAllBooks() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.feed(
+            volumes: [], links: [("All Series", "/all"), ("Books", "/books"), ("Comics", "/comics")]
+        ))
+        library.server["/all"] = .feed(CatalogServer.navigation([]))
+        library.server["/books"] = .feed(CatalogServer.navigation(["Batman"]))
+        library.server["/comics"] = .feed(CatalogServer.navigation(["Batman"]))
+        library.server["/series/Batman"] = .feed(CatalogServer.volumes(["batman-1"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Batman"])
+    }
+
+    @Test("Below a group of unknown name each list is a series too")
+    func groupOfSeriesBesideAllSeries() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/all"] = .feed(CatalogServer.navigation(["Akira"]))
+        library.server["/comics"] = .feed(CatalogServer.navigation(["Batman", "Saga"]))
+        for name in ["Akira", "Batman", "Saga"] {
+            library.server["/series/\(name)"] = .feed(CatalogServer.volumes(["\(name) 1"]))
+        }
+        library.server["/opds"] = .feed("""
+        {"metadata":{"title":"Home"},"links":[],
+         "navigation":[{"title":"All Series","href":"/all","type":"application/opds+json"}],
+         "groups":[{"metadata":{"title":"Comics","numberOfItems":2},
+          "links":[{"rel":"self","href":"/comics","type":"application/opds+json"}],
+          "navigation":[{"title":"Batman","href":"/series/Batman","type":"application/opds+json"}]}]}
+        """)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Akira", "Batman", "Saga"])
+        #expect(library.environment.series.allSatisfy { $0.itemKind == .series })
+    }
+
+    @Test("A directory that is called like a list by author is read, though there is one called Books", arguments: [
+        "/opds", "/shared",
+    ])
+    func directoriesCalledLikeLists(parent: String) async throws {
+        let library = try await OPDSLibrary()
+        let names = ["Books", "authors", "new", "Collections"]
+        library.server["/opds"] = .feed(CatalogServer.feed(volumes: [], links: [("shared", "/shared")]))
+        library.server[parent] = .feed(CatalogServer.feed(volumes: [], links: names.map { ($0, "/\($0)") }))
+        for name in names {
+            library.server["/\(name)"] = .feed(CatalogServer.navigation(["\(name) one"]))
+            library.server["/series/\(name) one"] = .feed(CatalogServer.volumes(["\(name) 1"]))
+        }
+        try await library.refresh()
+        #expect(library.seriesTitles == names.map { "\($0) one" }.sorted())
+    }
+
+    @Test("Where no list holds every book, those by author or tag are read, and name no series", arguments: [false, true])
+    func listsByAuthorAlone(hasSeries: Bool) async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.feed(volumes: [], links: [
+            ("Autoren", "/opds/author"), ("Publishers", "/opds/publisher"),
+        ] + (hasSeries ? [("Serien", "/opds/series")] : [])))
+        library.server["/opds/series"] = .feed(CatalogServer.navigation(["Dune"]))
+        library.server["/series/Dune"] = .feed(CatalogServer.volumes(["dune-1"]))
+        library.server["/opds/author"] = .feed(CatalogServer.feed(volumes: [], links: [("H", "/opds/author/letter/H")]))
+        library.server["/opds/author/letter/H"] = .feed(CatalogServer.feed(volumes: [], links: [("Herbert", "/opds/author/1")]))
+        library.server["/opds/author/1"] = .feed(CatalogServer.volumes(["dune-1", "soul-catcher"]))
+        library.server["/opds/publisher"] = .feed(CatalogServer.feed(volumes: [], links: [("Ace", "/opds/publisher/1")]))
+        library.server["/opds/publisher/1"] = .feed(CatalogServer.volumes(["anonymous"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["anonymous", hasSeries ? "Dune" : "dune-1", "soul-catcher"].sorted())
+        #expect(library.environment.series.filter { $0.itemKind == .series }.map(\.title) == (hasSeries ? ["Dune"] : []))
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test(
+        "A group of authors names no series, and is left out when there is a list of all books",
+        arguments: [false, true], [false, true]
+    )
+    func groupOfAuthors(hasAllBooks: Bool, hasSeries: Bool) async throws {
+        let library = try await OPDSLibrary()
+        func group(_ title: String, _ path: String, _ entries: String) -> String {
+            """
+            {"metadata":{"title":"\(title)","numberOfItems":2},\(entries),
+             "links":[{"rel":"self","href":"\(path)","type":"application/opds+json"}]}
+            """
+        }
+        let authors = #""navigation":[{"title":"Herbert","href":"/people/1","type":"application/opds+json"}]"#
+        let groups = [group("People", "/authors", authors)]
+            + (hasAllBooks ? [group("Everything", "/books", #""publications":[]"#)] : [])
+        let series = #"{"title":"Series","href":"/all","type":"application/opds+json"}"#
+        library.server["/opds"] = .feed("""
+        {"metadata":{"title":"Home"},"links":[],"navigation":[\(hasSeries ? series : "")],
+         "groups":[\(groups.joined(separator: ","))]}
+        """)
+        library.server["/all"] = .feed(CatalogServer.navigation([]))
+        library.server["/authors"] = .feed(CatalogServer.feed(
+            volumes: [], links: [("Herbert", "/people/1"), ("Asimov", "/people/2")]
+        ))
+        library.server["/people/1"] = .feed(CatalogServer.volumes(["herbert"]))
+        library.server["/people/2"] = .feed(CatalogServer.volumes(["asimov"]))
+        library.server["/books"] = .feed(CatalogServer.feed(volumes: [], links: [("All", "/books/all")]))
+        library.server["/books/all"] = .feed(CatalogServer.volumes(["asimov", "herbert"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["asimov", "herbert"])
+        #expect(library.environment.series.allSatisfy { $0.itemKind == .book })
+        #expect(library.server.requests.count == (hasAllBooks ? 3 : 4) + (hasSeries ? 1 : 0))
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A list by author on another server is read, though the source has a list of all books")
+    func listByAuthorOnAnotherServer() async throws {
+        let library = try await OPDSLibrary()
+        let other = CatalogServer()
+        library.server["/opds"] = .feed(CatalogServer.feed(volumes: [], links: [
+            ("Series", "/all"), ("All books", "/books"), ("Authors", "/authors"),
+            ("Public authors", other.url("/authors").absoluteString),
+        ]))
+        library.server["/all"] = .feed(CatalogServer.navigation([]))
+        library.server["/books"] = .feed(CatalogServer.volumes(["mine"]))
+        other["/authors"] = .feed(CatalogServer.volumes(["public"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["mine", "public"])
+        #expect(library.server.requests.count == 3)
+    }
+
+    /// Transcribed from calibre's src/calibre/srv/opds.py: opds(), get_navcatalog, opds_categorygroup and
+    /// opds_category. It answers in JSON and in Atom, and lists a library below itself.
+    @Test("Calibre is asked for its series and one list of all books", arguments: [false, true], [false, true])
+    func calibre(inJSON: Bool, hasSeries: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let query = "?library_id=L"
+        func address(_ parts: String...) -> String {
+            parts[0] + parts.dropFirst().map { "/" + $0.utf8.map { String(format: "%02x", $0) }.joined() }.joined() + query
+        }
+        func feed(lists: [(String, String)] = [], books: [String] = []) -> CatalogServer.Answer {
+            guard inJSON else {
+                return CatalogServer.atom(lists.map(CatalogServer.atomList) + books.map { CatalogServer.atomBook($0) })
+            }
+            let publications = books.map { name in
+                guard name.hasPrefix("Dune") else { return CatalogServer.epub(name) }
+                return CatalogServer.epub(name).replacingOccurrences(
+                    of: #"\#(name)"},"#, with: #"\#(name)","belongsTo":{"series":{"name":"Dune","position":1.0}}},"#
+                )
+            }
+            return .feed(CatalogServer.feed(volumes: publications, links: lists))
+        }
+        func serve(_ books: [String]) {
+            let names = [("Autoren", "Nauthors"), ("Verlag", "Npublisher"), ("Schlagwörter", "Ntags"), ("Genre", "N#genre")]
+                + (hasSeries ? [("Serien", "Nseries")] : [])
+            let lists = ([("Neueste", "Onewest"), ("Titel", "Otitle")] + names).map {
+                ("Nach \($0.0)", address("/opds/navcatalog", $0.1))
+            }
+            let root = feed(lists: lists + [("Bibliothek: L", "/opds" + query)])
+            library.server["/opds"] = root
+            library.server["/opds" + query] = root
+            library.server[address("/opds/navcatalog", "Onewest")] = feed(books: books.reversed())
+            library.server[address("/opds/navcatalog", "Otitle")] = feed(books: books)
+            library.server[address("/opds/navcatalog", "Nseries")] = feed(
+                lists: [("D", address("/opds/categorygroup", "series", "D"))]
+            )
+            library.server[address("/opds/categorygroup", "series", "D")] = feed(
+                lists: [("Dune", address("/opds/category", "series", "I1:series"))]
+            )
+            library.server[address("/opds/category", "series", "I1:series")] = feed(
+                books: books.filter { $0.hasPrefix("Dune") }
+            )
+        }
+        serve(["Dracula", "Dune 1", "Dune 2", "Emma"])
+        try await library.refresh()
+        let hasDune = hasSeries || inJSON
+        #expect(library.seriesTitles == ["Dracula"] + (hasDune ? ["Dune"] : ["Dune 1", "Dune 2"]) + ["Emma"])
+        #expect(library.series("Emma")?.itemKind == .book)
+        if hasDune {
+            #expect(library.series("Dune")?.itemKind == .series)
+            #expect(try library.volumeIDs(inSeries: "Dune") == ["Dune 1", "Dune 2"])
+        }
+        let paths = library.server.requests.map { $0.url?.path }
+        #expect(paths.count == (hasSeries ? 6 : 3))
+        if hasSeries {
+            // All books come last, so that a series is read under its own name.
+            #expect(paths.last == library.server.url(address("/opds/navcatalog", "Otitle")).path)
+        }
+
+        serve(["Dune 1", "Emma"])
+        try await library.refresh()
+        try await library.refresh()
+        #expect(library.seriesTitles == [hasDune ? "Dune" : "Dune 1", "Emma"])
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Transcribed from calibre-web's cps/templates/index.xml and cps/opds.py. A person can switch each list
+    /// off but the first.
+    @Test("Calibre-Web is asked for its series and its list of all books", arguments: [
+        false, true,
+    ], ["Bücher von A bis Z", "Books"])
+    func calibreWeb(hasSeries: Bool, titleOfAllBooks: String) async throws {
+        let library = try await OPDSLibrary()
+        let lists = [
+            (titleOfAllBooks, "books"), ("Beliebte Bücher", "hot"), ("Bestbewertete Bücher", "rated"),
+            ("Kürzlich hinzugefügt", "new"), ("Zufällige Bücher", "discover"), ("Gelesen", "readbooks"),
+            ("Ungelesen", "unreadbooks"), ("Autoren", "author"), ("Publishers", "publisher"), ("Kategorien", "category"),
+            ("Serien", "series"), ("Sprachen", "language"), ("Bewertungen", "ratings"), ("Formate", "formats"),
+            ("Bücherregale", "shelfindex"),
+        ].filter { hasSeries || $0.1 != "series" }
+        library.server["/opds"] = CatalogServer.atom(lists.map { CatalogServer.atomList($0.0, "/opds/\($0.1)") })
+        library.server["/opds/books"] = CatalogServer.atom([CatalogServer.atomList("Alle", "/opds/books/letter/00")])
+        library.server["/opds/books/letter/00"] = CatalogServer.atom(["Dune 1", "Emma"].map { CatalogServer.atomBook($0) })
+        library.server["/opds/series"] = CatalogServer.atom([CatalogServer.atomList("Alle", "/opds/series/letter/00")])
+        library.server["/opds/series/letter/00"] = CatalogServer.atom([CatalogServer.atomList("Dune", "/opds/series/1")])
+        library.server["/opds/series/1"] = CatalogServer.atom([CatalogServer.atomBook("Dune 1")])
+        try await library.refresh()
+        #expect(library.seriesTitles == [hasSeries ? "Dune" : "Dune 1", "Emma"])
+        #expect(library.series("Emma")?.itemKind == .book)
+        #expect(library.server.requests.count == (hasSeries ? 6 : 3))
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A series keeps its name in a list that Calibre-Web splits by letter, though a list could have that name too", arguments: [
+        ["Dune", "Hot"], ["Books", "Collections", "Dune"], ["All Series", "Dune", "Latest", "Series"],
+    ])
+    func seriesUnderALetter(series: [String]) async throws {
+        let library = try await OPDSLibrary()
+        let letters = Dictionary(grouping: series) { String($0.prefix(1)) }.merging(["00": series]) { $1 }
+        func address(_ name: String) -> String { "/opds/series/\(series.firstIndex(of: name)! + 1)" }
+        library.server["/opds"] = CatalogServer.atom([
+            CatalogServer.atomList("Alphabetical Books", "/opds/books"), CatalogServer.atomList("Series", "/opds/series"),
+        ])
+        library.server["/opds/books"] = CatalogServer.atom([CatalogServer.atomList("All", "/opds/books/letter/00")])
+        library.server["/opds/books/letter/00"] = CatalogServer.atom((series + ["Emma"]).map { CatalogServer.atomBook("\($0) 1") })
+        library.server["/opds/series"] = CatalogServer.atom(letters.keys.sorted().map {
+            CatalogServer.atomList($0 == "00" ? "All" : $0, "/opds/series/letter/\($0)")
+        })
+        for (letter, names) in letters {
+            library.server["/opds/series/letter/\(letter)"] = CatalogServer.atom(names.map {
+                CatalogServer.atomList($0, address($0))
+            })
+        }
+        for name in series {
+            library.server[address(name)] = CatalogServer.atom([CatalogServer.atomBook("\(name) 1")])
+        }
+        try await library.refresh()
+        #expect(library.seriesTitles == (series + ["Emma 1"]).sorted())
+        for name in series {
+            #expect(try library.volumeIDs(inSeries: name) == ["\(name) 1"])
+        }
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Transcribed from libraries_body and library_works in crates/taiyaku-serve/src/opds.rs.
+    @Test("The works of a Taiyaku server keep their names when the source has the address of its libraries", arguments: [
+        ["Books"], ["Novels"], ["Latest", "On Deck"], ["Books", "Reading List"], ["Series"], ["All Series", "Latest"],
+    ])
+    func addressOfTheLibraries(names: [String]) async throws {
+        let library = try await OPDSLibrary()
+        let base = "/opds/v1.2"
+        func slug(_ work: String) -> String { work.lowercased().replacingOccurrences(of: " ", with: "-") }
+        let libraries = [("Manga", ["Berserk", "Hot"]), ("Comics", ["Batman"])] + names.map { ($0, ["In \($0)"]) }
+        library.server["\(base)/libraries"] = CatalogServer.atom(libraries.enumerated().map { index, library in
+            CatalogServer.atomList(library.0, "\(base)/libraries/\(index + 1)/works", id: "taiyaku:library:\(index + 1)")
+        })
+        for (index, (_, works)) in libraries.enumerated() {
+            library.server["\(base)/libraries/\(index + 1)/works"] = CatalogServer.atom(works.map {
+                CatalogServer.atomList($0, "\(base)/works/\(slug($0))", id: "taiyaku:work:\(slug($0))")
+            })
+            for work in works {
+                library.server["\(base)/works/\(slug(work))"] = CatalogServer.atom(
+                    (1...2).map { CatalogServer.atomBook("\(work) v\($0)") }
+                )
+            }
+        }
+        let source = try await library.environment.saveSource(
+            existingID: library.source.id, kind: .opds, name: "Taiyaku", baseURL: library.server.url("\(base)/libraries"),
+            sourceCredentials: nil
+        )
+        try await library.environment.refreshSource(source)
+        #expect(library.seriesTitles == (["Batman", "Berserk", "Hot"] + names.map { "In \($0)" }).sorted())
+        #expect(library.environment.series.allSatisfy { $0.itemKind == .series && $0.volumeCount == 2 })
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Transcribed from crates/taiyaku-serve/src/opds.rs: catalog, works_feed, libraries_body and library_works.
+    @Test("A work of a Taiyaku server keeps its books and its name, though a list could have that name too")
+    func worksCalledLikeLists() async throws {
+        let library = try await OPDSLibrary()
+        func serve(_ works: [String]) {
+            let base = "/opds/v1.2"
+            library.server["/opds"] = CatalogServer.atom([
+                CatalogServer.atomList("Works", "\(base)/works", id: "taiyaku:works"),
+                CatalogServer.atomList("Libraries", "\(base)/libraries", id: "taiyaku:libraries"),
+                CatalogServer.atomList("Libraries (by work)", "\(base)/libraries/by-work", id: "taiyaku:libraries:by-work"),
+            ])
+            library.server["\(base)/libraries"] = CatalogServer.atom([
+                CatalogServer.atomList("Manga", "\(base)/libraries/1/works", id: "taiyaku:library:1"),
+            ])
+            let lists = CatalogServer.atom(works.map {
+                CatalogServer.atomList($0, "\(base)/works/\($0.lowercased())", id: "taiyaku:work:\($0.lowercased())")
+            })
+            library.server["\(base)/works"] = lists
+            library.server["\(base)/libraries/1/works"] = lists
+            for work in works {
+                library.server["\(base)/works/\(work.lowercased())"] = CatalogServer.atom(
+                    (1...2).map { CatalogServer.atomBook("\(work) v\($0)") }
+                )
+            }
+        }
+        for works in [
+            ["Berserk", "Hot", "New"], ["Berserk", "Books", "Hot", "New"], ["Berserk", "Books", "Hot", "New", "Series"],
+        ] {
+            serve(works)
+            for _ in 1...2 {
+                let before = library.server.requests.count
+                try await library.refresh()
+                #expect(library.seriesTitles == works)
+                #expect(library.environment.series.allSatisfy { $0.itemKind == .series && $0.volumeCount == 2 })
+                for work in works {
+                    #expect(try library.volumeIDs(inSeries: work) == ["\(work) v1", "\(work) v2"])
+                }
+                #expect(library.server.requests.count - before == works.count + 4)
+                #expect(library.environment.refreshNotices(for: .all).isEmpty)
+            }
+        }
+    }
+
+    @Test("A source whose address is that of a list of works names each by its title")
+    func addressOfAListOfWorks() async throws {
+        let library = try await OPDSLibrary()
+        let works = ["Books", "Hot", "Series"]
+        library.server["/opds/v1.2/works"] = CatalogServer.atom(works.map {
+            CatalogServer.atomList($0, "/opds/v1.2/works/\($0.lowercased())")
+        })
+        for work in works {
+            library.server["/opds/v1.2/works/\(work.lowercased())"] = CatalogServer.atom([CatalogServer.atomBook("\(work) v1")])
+        }
+        let source = try await library.environment.saveSource(
+            existingID: library.source.id, kind: .opds, name: "Taiyaku", baseURL: library.server.url("/opds/v1.2/works"),
+            sourceCredentials: nil
+        )
+        try await library.environment.refreshSource(source)
+        #expect(library.seriesTitles == works)
+        #expect(library.environment.series.allSatisfy { $0.itemKind == .series })
+    }
+
+    @Test("The books of a library are read where no list of series stands beside them")
+    func booksOfALibrary() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.feed(
+            volumes: [], links: [("Works", "/works"), ("书库书籍", "/libraries/1/books")]
+        ))
+        library.server["/works"] = .feed(CatalogServer.volumes(["a"]))
+        library.server["/libraries/1/books"] = .feed(CatalogServer.volumes(["a", "b"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+    }
+
+    /// Transcribed from PageIndex.php and the routes in PageHandler.php of COPS, with a custom column and the
+    /// identifiers switched on.
+    @Test("COPS is asked for its series and its list of all books")
+    func cops() async throws {
+        let library = try await OPDSLibrary()
+        func list(_ lists: [(String, String)]) -> CatalogServer.Answer {
+            CatalogServer.atom(lists.map { CatalogServer.atomList($0.0, "/feed.php\($0.1)") })
+        }
+        library.server["/opds"] = list([
+            ("Auteurs", "/authors"), ("Séries", "/series"), ("Éditeurs", "/publishers"), ("Étiquettes", "/tags"),
+            ("Notes", "/ratings"), ("Langues", "/languages"), ("Identifiants", "/identifiers"), ("Lu par", "/custom/1"),
+            ("Tous les livres", "/books"),
+        ])
+        library.server["/feed.php/series"] = list([("Dune", "/series/1/Dune"), ("H", "/series/letter/H")])
+        library.server["/feed.php/series/letter/H"] = list([("Hot", "/series/12/Hot")])
+        library.server["/feed.php/series/1/Dune"] = CatalogServer.atom([CatalogServer.atomBook("Dune 1")])
+        library.server["/feed.php/series/12/Hot"] = CatalogServer.atom([CatalogServer.atomBook("Hot 1")])
+        library.server["/feed.php/identifiers"] = list([("isbn", "/identifiers/isbn")])
+        library.server["/feed.php/identifiers/isbn"] = CatalogServer.atom([CatalogServer.atomBook("Emma")])
+        library.server["/feed.php/custom/1"] = list([("Anna", "/custom/1/5")])
+        library.server["/feed.php/custom/1/5"] = CatalogServer.atom([CatalogServer.atomBook("Dracula")])
+        library.server["/feed.php/books"] = list([("D", "/books/letter/D"), ("E", "/books/letter/E")])
+        library.server["/feed.php/books/letter/D"] = CatalogServer.atom(["Dracula", "Dune 1"].map { CatalogServer.atomBook($0) })
+        library.server["/feed.php/books/letter/E"] = CatalogServer.atom([CatalogServer.atomBook("Emma")])
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(library.seriesTitles == ["Dracula", "Dune", "Emma", "Hot"])
+            #expect(library.environment.series.filter { $0.itemKind == .book }.map(\.title).sorted() == ["Dracula", "Emma"])
+            #expect(library.environment.refreshNotices(for: .all).isEmpty)
+        }
+        #expect(library.server.requests.count == 2 * 8)
+    }
+
+    /// Transcribed from BookLore's OpdsFeedService.java, generateRootNavigation.
+    @Test("BookLore's shelves are no series")
+    func bookLore() async throws {
+        let library = try await OPDSLibrary()
+        let base = "/api/v1/opds"
+        library.server["/opds"] = CatalogServer.atom([
+            ("All Books", "catalog?page=1"), ("Recently Added", "recent?page=1"), ("Libraries", "libraries"),
+            ("Shelves", "shelves"), ("Magic Shelves", "magic-shelves"), ("Authors", "authors"), ("Series", "series"),
+            ("Surprise Me", "surprise"),
+        ].map { CatalogServer.atomList($0.0, "\(base)/\($0.1)") })
+        for (list, entry, filter, book) in [
+            ("shelves", "Favorites", "shelfId=1", "Emma"), ("magic-shelves", "Long", "magicShelfId=1", "Ulysses"),
+            ("authors", "Austen", "author=Austen", "Emma"), ("series", "Dune", "series=Dune", "Dune 1"),
+        ] {
+            library.server["\(base)/\(list)"] = CatalogServer.atom([CatalogServer.atomList(entry, "\(base)/catalog?\(filter)")])
+            library.server["\(base)/catalog?\(filter)"] = CatalogServer.atom([CatalogServer.atomBook(book)])
+        }
+        let all = CatalogServer.atom(["Dune 1", "Emma", "Ulysses"].map { CatalogServer.atomBook($0) })
+        library.server["\(base)/catalog?page=1"] = all
+        library.server["\(base)/surprise"] = all
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Dune", "Emma", "Ulysses"])
+        #expect(library.environment.series.filter { $0.itemKind == .series }.map(\.title) == ["Dune"])
+        #expect(library.server.requests.count == 5)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("In a catalog of files lists by author are known, and series keep their names", arguments: [
+        "/series.xml", "/list-1.xml",
+    ])
+    func catalogOfFiles(pathOfAllSeries: String) async throws {
+        let library = try await OPDSLibrary()
+        func list(_ lists: [(String, String)]) -> CatalogServer.Answer {
+            CatalogServer.atom(lists.map { CatalogServer.atomList($0.0, $0.1) })
+        }
+        library.server["/opds"] = list([
+            ("Series", pathOfAllSeries), ("Authors", "/authors.xml"), ("Tags", "/tags.xml"), ("All books", "/all.xml"),
+        ])
+        library.server[pathOfAllSeries] = list([("Dune", "/s1.xml"), ("Hot", "/hot.xml"), ("Books", "/books.xml")])
+        for (path, book) in [
+            ("/s1.xml", "Dune 1"), ("/hot.xml", "Hot 1"), ("/books.xml", "Books 1"), ("/a1.xml", "Emma"),
+        ] {
+            library.server[path] = CatalogServer.atom([CatalogServer.atomBook(book)])
+        }
+        library.server["/authors.xml"] = list([("Jane Austen", "/a1.xml")])
+        library.server["/tags.xml"] = list([("Classic", "/a1.xml")])
+        library.server["/all.xml"] = CatalogServer.atom(["Books 1", "Dune 1", "Emma", "Hot 1"].map { CatalogServer.atomBook($0) })
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Books", "Dune", "Emma", "Hot"])
+        #expect(library.environment.series.filter { $0.itemKind == .book }.map(\.title) == ["Emma"])
+        #expect(library.server.requests.count == 6)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A group leads to its whole list", arguments: ["Manga", "Series"])
+    func groupWithALinkToItsWholeList(title: String) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        library.server["/manga"] = .feed(CatalogServer.navigation(["a", "b", "c"]))
+        library.server["/opds"] = .feed("""
+        {"metadata":{"title":"Home"},"links":[],"groups":[{"metadata":{"title":"\(title)","numberOfItems":3},
+         "links":[{"rel":"self","href":"/manga","type":"application/opds+json"}],
+         "navigation":[{"title":"a","href":"/series/a","type":"application/opds+json"}]}]}
+        """)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c"])
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Transcribed from Komga's OpdsController.kt, getCatalog, and Stump's v1_2.rs, catalog.
+    @Test("Komga and Stump are asked in OPDS 1.2 for their list of all series only", arguments: [
+        [
+            ("keepReading", "Keep Reading", "keep-reading"), ("ondeck", "On Deck", "ondeck"),
+            ("allSeries", "All series", "series"), ("latestSeries", "Latest series", "series/latest"),
+            ("latestBooks", "Latest books", "books/latest"), ("allLibraries", "All libraries", "libraries"),
+            ("allCollections", "All collections", "collections"), ("allReadLists", "All read lists", "readlists"),
+            ("allPublishers", "All publishers", "publishers"),
+        ], [
+            ("keepReading", "Keep reading", "keep-reading"), ("allSeries", "All series", "series"),
+            ("latestSeries", "Latest series", "series/latest"), ("allLibraries", "All libraries", "libraries"),
+            ("allBooks", "All books", "books"), ("latestBooks", "Latest books", "books/latest"),
+        ],
+    ])
+    func catalogInAtom(lists: [(id: String, title: String, path: String)]) async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = CatalogServer.atom(lists.map {
+            CatalogServer.atomList($0.title, "/opds/v1.2/\($0.path)", id: $0.id)
+        })
+        library.server["/opds/v1.2/series"] = CatalogServer.atom([CatalogServer.atomList("a", "/opds/v1.2/series/1")])
+        library.server["/opds/v1.2/series/1"] = CatalogServer.atom([CatalogServer.atomBook("a-1")])
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a"])
+        #expect(library.server.requests.count == 3)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Transcribed from Stump's apps/server/src/routers/opds/v2_0.rs and the titles in its en-US.json and zh-CN.json.
+    @Test("A Stump server is asked for its libraries and series only, and what it drops goes", arguments: [8, 12], [
+        [
+            "Libraries", "Latest Books", "Keep Reading", "Series", "All Series", "Library Books - All",
+            "Library Books - Latest", "Library Series",
+        ],
+        ["书库", "最新书籍", "继续阅读", "系列", "全部系列", "书库书籍 - 全部", "书库书籍 - 最新", "书库系列"],
+    ])
+    func stump(size: Int, titles: [String]) async throws {
+        func group(_ title: String, _ path: String, total: Int, _ entries: String) -> String {
+            """
+            {"metadata":{"title":"\(title)","numberOfItems":\(total),"itemsPerPage":10,"currentPage":1},
+             "links":[{"rel":"self","href":"/opds/v2.0/\(path)"}],\(entries)}
+            """
+        }
+        func feed(navigation: [String] = [], groups: [String] = [], publications: [String] = []) -> CatalogServer.Answer {
+            .feed("""
+            {"metadata":{"title":"Stump"},"links":[],"navigation":[\(navigation.joined(separator: ","))],
+             "groups":[\(groups.joined(separator: ","))],"publications":[\(publications.joined(separator: ","))]}
+            """)
+        }
+        let library = try await OPDSLibrary()
+        func serve(_ count: Int) {
+            let comics = #"{"title":"Comics","href":"/opds/v2.0/libraries/L"}"#
+            let series = (1...count).map { #"{"title":"s\#($0)","href":"/opds/v2.0/series/\#($0)"}"# }
+            let books = (1...count).map { number in
+                """
+                {"metadata":{"title":"b\(number)","belongsTo":{"series":{"name":"s\(number)","position":1.0}}},"links":[
+                 {"rel":"http://opds-spec.org/acquisition","href":"/opds/v2.0/books/\(number)/file","type":"application/zip"}]}
+                """
+            }
+            let firstBooks = #""publications":[\#(books.prefix(10).joined(separator: ","))]"#
+            let firstSeries = #""navigation":[\#(series.prefix(10).joined(separator: ","))]"#
+            library.server["/opds"] = feed(
+                navigation: [#"{"title":"\#(titles[0])","rel":"subsection","href":"/opds/v2.0/libraries"}"#],
+                groups: [
+                    group(titles[0], "libraries", total: 1, #""navigation":[\#(comics)]"#),
+                    group(titles[1], "books/latest", total: count, firstBooks),
+                    group(titles[2], "books/keep-reading", total: 0, #""publications":[]"#),
+                ]
+            )
+            library.server["/opds/v2.0/libraries"] = feed(
+                navigation: [comics], groups: [group(titles[3], "series", total: count, firstSeries)]
+            )
+            library.server["/opds/v2.0/libraries/L"] = feed(
+                navigation: [#"{"title":"\#(titles[4])","rel":"subsection","href":"/opds/v2.0/libraries/L/series"}"#],
+                groups: [
+                    group(titles[5], "libraries/L/books", total: count, firstBooks),
+                    group(titles[6], "libraries/L/books/latest", total: count, firstBooks),
+                    group(titles[7], "libraries/L/series", total: count, firstSeries),
+                ]
+            )
+            library.server["/opds/v2.0/libraries/L/series"] = feed(navigation: series)
+            for number in 1...count {
+                library.server["/opds/v2.0/series/\(number)"] = feed(publications: [books[number - 1]])
+            }
+        }
+        serve(size)
+        try await library.refresh()
+        #expect(library.seriesTitles.count == size)
+        #expect(library.server.requests.count == size + 4)
+        serve(size - 1)
+        try await library.refresh()
+        try await library.refresh()
+        #expect(library.seriesTitles.count == size - 1)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Transcribed from Kavita's OpdsService.cs, GetCatalogue, and the titles in its I18N/en.json.
+    @Test("A Kavita server is asked for its libraries only, and what it drops goes")
+    func kavita() async throws {
+        let lists = [
+            ("On Deck", "on-deck"), ("Recently Added", "recently-added"), ("Recently Updated", "recently-updated"),
+            ("Unread seinen", "smart-filters/3/"), ("Reading Lists", "reading-list"), ("Want to Read", "want-to-read"),
+            ("All Libraries", "libraries"), ("All Collections", "collections"), ("Smart Filters", "smart-filters"),
+        ]
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        library.server["/opds"] = .feed(CatalogServer.feed(
+            volumes: [], links: lists.map { ($0, "/api/opds/KEY/\($1)") }
+        ))
+        library.server["/api/opds/KEY/libraries"] = .feed(CatalogServer.navigation(["a", "b"]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(library.server.requests.count == 4)
+        library.server["/api/opds/KEY/libraries"] = .feed(CatalogServer.navigation(["a"]))
+        try await library.refresh()
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a"])
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    // MARK: - Size
+
+    @Test("A linked server gets a limited number of requests, and the limit is told")
+    func linkedPublicCatalog() async throws {
+        let library = try await OPDSLibrary()
+        let other = CatalogServer()
+        library.serveSeries(["a", "b"])
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a", "b"], links: [("Public library", other.url("/opds").absoluteString)]
+        ))
+        let names = (1...400).map { "p\($0)" }
+        other["/opds"] = .feed(CatalogServer.navigation(names))
+        for name in names {
+            other["/series/\(name)"] = .feed(CatalogServer.volumes([name]))
+        }
+        try await library.refresh()
+        #expect(other.requests.count == 200)
+        #expect(library.seriesTitles.count == 2 + 199)
+        let notice = library.environment.refreshNotices(for: .all).first
+        #expect(notice?.message.hasSuffix("The app reads only part of the linked catalog on \(other.host).") == true)
+
+        // Nothing stored says which volumes a linked server listed, so none of the source's go.
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a"], links: [("Public library", other.url("/opds").absoluteString)]
+        ))
+        try await library.refresh()
+        try await library.refresh()
+        #expect(library.seriesTitles.contains("b"))
+    }
+
+    @Test("The limit for linked servers does not hold for the source's own, however its links are written")
+    func ownServerUnderAnotherAddress() async throws {
+        let library = try await OPDSLibrary()
+        let names = (1...300).map { "s\($0)" }
+        library.serveSeries(names)
+        library.server["/opds"] = .feed(CatalogServer.feed(
+            volumes: [], links: names.map { ($0, "http://\(library.server.host):8080/series/\($0)") }
+        ))
+        try await library.refresh()
+        #expect(library.seriesTitles.count == 300)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A library of thousands of series appears whole")
+    func largeLibrary() async throws {
+        let library = try await OPDSLibrary()
+        let names = (1...3000).map { String(format: "s%04d", $0) }
+        for start in stride(from: 0, to: names.count, by: 20) {
+            let next = start + 20 < names.count ? "/opds?from=\(start + 20)" : nil
+            library.server[start == 0 ? "/opds" : "/opds?from=\(start)"] = .feed(
+                CatalogServer.navigation(Array(names[start..<start + 20]), next: next)
+            )
+        }
+        for name in names {
+            library.server["/series/\(name)"] = .feed(CatalogServer.volumes(["\(name)-1"]))
+        }
+        try await library.refresh()
+        #expect(library.seriesTitles.count == 3000)
+    }
+
+    // MARK: - A source that changes while it is refreshed
+
+    @Test("A refresh that lands after its source was deleted writes nothing and says nothing", arguments: [false, true])
+    func deletedDuringRefresh(refreshesAll: Bool) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        let gate = library.server.hold("/series/a")
+        let environment = library.environment
+        let source = library.source
+        let refresh = Task {
+            if refreshesAll {
+                await environment.refreshAllSources()
+            } else {
+                await environment.refreshSourceReportingError(source)
+            }
+        }
+        await gate.reached()
+        try environment.deleteSource(source)
+        gate.open()
+        await refresh.value
+        #expect(environment.lastErrorMessage == nil)
+        #expect(environment.series.isEmpty)
+        #expect(try environment.catalogStore.fetchSeries(sourceID: source.id).isEmpty)
+        let records = library.defaults.data(forKey: "dev.taiyaku.opdsRefreshes.v1") ?? Data("{}".utf8)
+        #expect(String(decoding: records, as: UTF8.self) == "{}")
+    }
+
+    @Test("An edit whose password cannot be saved leaves the running refresh and the notice alone")
+    func passwordCannotBeSaved() async throws {
+        let credentials = CredentialsThatCanFail()
+        let library = try await OPDSLibrary(credentials: credentials)
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        library.server["/series/b"] = .status(500)
+        try await library.refresh()
+        let notices = environment.refreshNotices(for: .all)
+        #expect(notices.count == 1)
+
+        library.serveSeries(["a", "b", "new"])
+        let gate = library.server.hold("/series/new")
+        let refresh = Task { try await library.refresh() }
+        await gate.reached()
+        credentials.fails.withLock { $0 = true }
+        await #expect(throws: CocoaError.self) {
+            try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Komga", baseURL: library.source.baseURL,
+                sourceCredentials: .basic(username: "reader", password: "new")
+            )
+        }
+        #expect(environment.refreshNotices(for: .all) == notices)
+        gate.open()
+        try await refresh.value
+        #expect(library.seriesTitles == ["a", "b", "new"])
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A source that cannot be deleted keeps its running refresh, its notice and its password")
+    func sourceCannotBeDeleted() async throws {
+        let library = try await MovingLibrary()
+        let (environment, server) = (library.environment, library.server)
+        server["/opds"] = .feed(CatalogServer.navigation(["a", "b"]))
+        server["/series/a"] = .feed(CatalogServer.volumes(["a-1"]))
+        try await library.refresh()
+        let notices = environment.refreshNotices(for: .all)
+        #expect(notices.count == 1)
+        try environment.directionCoordinator.set(.ltr, for: .localSource, source: library.source)
+        let directions = DirectionScope.local(sourceID: library.source.id)
+
+        server["/series/b"] = .feed(CatalogServer.volumes(["b-1"]))
+        let gate = server.hold("/series/b")
+        let refresh = Task { try await library.refresh() }
+        await gate.reached()
+        try library.execute("CREATE TRIGGER keep BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'no'); END")
+        #expect(throws: (any Error).self) { try environment.deleteSource(library.source) }
+        #expect(environment.refreshNotices(for: .all) == notices)
+        #expect(try environment.directionStore.choices(in: directions) == [.localSource: .ltr])
+        gate.open()
+        try await refresh.value
+        #expect(environment.series.map(\.title).sorted() == ["a", "b"])
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+
+        let count = server.requests.count
+        try await library.refresh()
+        #expect(server.requests.dropFirst(count).allSatisfy { $0.value(forHTTPHeaderField: "Authorization") != nil })
+
+        try library.execute("DROP TRIGGER keep")
+        try environment.deleteSource(library.source)
+        #expect(environment.sources.isEmpty)
+        #expect(environment.series.isEmpty)
+        #expect(try environment.directionStore.choices(in: directions).isEmpty)
+    }
+
+    @Test("A refresh that lands after its source moved to another server does not replace the new library")
+    func movedDuringRefresh() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["old"])
+        let gate = library.server.hold("/series/old")
+        let newServer = CatalogServer()
+        newServer["/opds"] = .feed(CatalogServer.navigation(["new"]))
+        newServer["/series/new"] = .feed(CatalogServer.volumes(["new-1"]))
+
+        let environment = library.environment
+        let source = library.source
+        let refresh = Task { await environment.refreshSourceReportingError(source) }
+        await gate.reached()
+        let moved = try await environment.saveSource(
+            existingID: source.id, kind: .opds, name: "Komga", baseURL: newServer.url("/opds"),
+            sourceCredentials: .basic(username: "new", password: "new")
+        )
+        await environment.refreshSourceReportingError(moved)
+        #expect(library.seriesTitles == ["new"])
+        gate.open()
+        await refresh.value
+        #expect(library.seriesTitles == ["new"])
+        #expect(environment.lastErrorMessage == nil)
+
+        let newCredential = SourceCredentials.basic(username: "new", password: "new").authorizationHeaderValue
+        #expect(library.server.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") != newCredential })
+    }
+
+    @Test("A refresh asked for before the source moved goes to the new address with the new sign-in")
+    func refreshOfAnOldCopyOfTheSource() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["old"])
+        let newServer = CatalogServer()
+        newServer["/opds"] = .feed(CatalogServer.navigation(["new"]))
+        newServer["/series/new"] = .feed(CatalogServer.volumes(["new-1"]))
+        let before = library.source
+        try await library.environment.saveSource(
+            existingID: before.id, kind: .opds, name: "Komga", baseURL: newServer.url("/opds"),
+            sourceCredentials: .basic(username: "new", password: "new")
+        )
+        await library.environment.refreshSourceReportingError(before)
+        #expect(library.server.requests.isEmpty)
+        #expect(library.seriesTitles == ["new"])
+    }
+
+    @Test(
+        "A Taiyaku refresh that lands after its source was deleted or moved writes nothing and says nothing",
+        arguments: [false, true], [false, true]
+    )
+    func taiyakuSourceChangesDuringRefresh(isDeleted: Bool, detailFails: Bool) async throws {
+        let card = #"{"id":1,"title":"Old","works":1,"editions":1,"aligned":0,"added":1,"unread":1}"#
+        for path in ["/api/library/series", "/api/library/series/1"] {
+            let server = CatalogServer()
+            server["/api/library/status"] = .status(404)
+            server["/api/library/series"] = .feed(#"{"series":[\#(card)],"unfiled":[]}"#)
+            server["/api/library/series/1"] = detailFails ? .status(500) : .feed(#"{"series":\#(card),"works":[]}"#)
+            let environment = try await OPDSLibrary().environment
+            let source = try await environment.saveSource(
+                kind: .taiyaku, name: "Home", baseURL: server.url(""), sourceCredentials: .apiKey("tyk_old")
+            )
+            try await environment.refreshSource(source)
+            let series = try #require(environment.series.first)
+
+            let gate = server.hold(path)
+            let refresh = Task {
+                if path.hasSuffix("1") {
+                    await environment.refreshSeriesDetail(series: series)
+                } else {
+                    await environment.refreshSourceReportingError(source)
+                }
+            }
+            await gate.reached()
+            if isDeleted {
+                try environment.deleteSource(source)
+            } else {
+                try await environment.saveSource(
+                    existingID: source.id, kind: .taiyaku, name: "Home", baseURL: CatalogServer().url(""),
+                    sourceCredentials: .apiKey("tyk_new")
+                )
+                try environment.catalogStore.upsertCatalog(sourceID: source.id, series: [], volumes: [])
+                environment.reloadFromStore()
+            }
+            gate.open()
+            await refresh.value
+            #expect(environment.lastErrorMessage == nil)
+            #expect(environment.series.isEmpty)
+            #expect(server.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization")?.contains("tyk_new") != true })
+        }
+    }
+
+    @Test("A Taiyaku refresh that waits to send progress keeps the new sign-in from the old address")
+    func taiyakuSourceMovesWhileProgressIsSent() async throws {
+        let server = CatalogServer()
+        let gate = server.hold("/api/works/w1")
+        let environment = try await OPDSLibrary().environment
+        let source = try await environment.saveSource(
+            kind: .taiyaku, name: "Home", baseURL: server.url(""), sourceCredentials: .apiKey("tyk_old")
+        )
+        try environment.progressStore.saveProgress(
+            ReadingProgress(volumeID: "\(source.id):work:w1", editionKey: "raw", pageIndex: 1, totalPages: 10),
+            needsSync: true
+        )
+        let refresh = Task { await environment.refreshSourceReportingError(source) }
+        await gate.reached()
+        try await environment.saveSource(
+            existingID: source.id, kind: .taiyaku, name: "Home", baseURL: CatalogServer().url(""),
+            sourceCredentials: .apiKey("tyk_new")
+        )
+        gate.open()
+        await refresh.value
+        #expect(!server.requests.contains { $0.url?.path.hasPrefix("/api/library") == true })
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A Taiyaku refresh that failed says nothing when its source changes before it ends", arguments: [false, true])
+    func taiyakuSourceChangesAfterTheFailure(isDeleted: Bool) async throws {
+        let server = CatalogServer()
+        server["/api/library/series"] = .status(500)
+        let gate = server.hold("/api/me")
+        let environment = try await OPDSLibrary().environment
+        let source = try await environment.saveSource(
+            kind: .taiyaku, name: "Home", baseURL: server.url(""), sourceCredentials: .apiKey("tyk_old")
+        )
+        let refresh = Task { await environment.refreshSourceReportingError(source) }
+        // The directions are asked for once the catalog has failed.
+        await gate.reached()
+        if isDeleted {
+            try environment.deleteSource(source)
+        } else {
+            try await environment.saveSource(
+                existingID: source.id, kind: .taiyaku, name: "Home", baseURL: CatalogServer().url(""),
+                sourceCredentials: .apiKey("tyk_new")
+            )
+        }
+        gate.open()
+        await refresh.value
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A source that is deleted once its catalog is read leaves no address behind")
+    func deletedAfterTheCrawl() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        let gate = library.server.hold("/series/a")
+        let refresh = Task { await library.environment.refreshSourceReportingError(library.source) }
+        await gate.reached()
+        gate.open()
+        // The crawl ends in the background, and what comes after it has to wait for the main actor.
+        Self.keepMainActorBusy(for: 0.3)
+        try library.environment.deleteSource(library.source)
+        await refresh.value
+        #expect(library.server.requests.count == 2)
+        #expect(library.defaults.dictionary(forKey: "dev.taiyaku.opdsFormerAddresses.v1")?.isEmpty != false)
+    }
+
+    private static func keepMainActorBusy(for seconds: TimeInterval) {
+        Thread.sleep(forTimeInterval: seconds)
+    }
+
+    @Test("A source that is deleted once its books are stored leaves no record of the refresh behind")
+    func deletedBeforeTheRecord() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        let environment = library.environment
+        let reads = AsyncStream<Void>.makeStream()
+        let goOn = DispatchSemaphore(value: 0)
+        let isFirst = Locked(true)
+        try await environment.database.dbQueue.write { db in
+            db.trace { event in
+                // The last thing a refresh waits for is which of the stored volumes it did not find.
+                guard "\(event)".hasPrefix("SELECT id FROM volumes WHERE sourceID = "),
+                      isFirst.withLock({ isFirst in defer { isFirst = false }; return isFirst })
+                else {
+                    return
+                }
+                reads.continuation.yield()
+                _ = goOn.wait(timeout: .now() + 10)
+            }
+        }
+        let refresh = Task {
+            await environment.refreshSourceReportingError(library.source)
+            reads.continuation.finish()
+        }
+        for await _ in reads.stream { break }
+        // The deletion waits for the database on the main actor, so the refresh can only go on after it.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { goOn.signal() }
+        try environment.deleteSource(library.source)
+        await refresh.value
+        #expect(environment.series.isEmpty)
+        let records = library.defaults.data(forKey: "dev.taiyaku.opdsRefreshes.v1") ?? Data("{}".utf8)
+        #expect(String(decoding: records, as: UTF8.self) == "{}")
+    }
+
+    // MARK: - What the person hears
+
+    @Test("A partial refresh is told once, without an alert, until a refresh has no problem")
+    func partialRefreshIsToldOnce() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        library.server["/series/b"] = .status(500)
+        await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 0))
+        let notice = try #require(environment.refreshNotices(for: .all).first)
+        #expect(notice.title == "“Komga” was refreshed only in part")
+        #expect(notice.message == "The library shown may be out of date. One list could not be read. The server answered with error 500.")
+        #expect(environment.refreshNotices(for: .source(sourceID: library.source.id)) == [notice])
+        #expect(environment.refreshNotices(for: .source(sourceID: "another")).isEmpty)
+        #expect(environment.lastErrorMessage == nil)
+
+        environment.closeRefreshNotice(sourceID: library.source.id)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        #expect(environment.refreshProblem(of: library.source) == notice)
+        await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 100))
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+
+        // Another launch of the app knows what was closed.
+        let relaunched = AppEnvironment(database: environment.database, userDefaults: library.defaults)
+        #expect(relaunched.refreshProblem(of: library.source) == notice)
+        #expect(relaunched.refreshNotices(for: .all).isEmpty)
+
+        // A person who asks gets the answer again.
+        await environment.refreshAllSources()
+        #expect(environment.refreshNotices(for: .all) == [notice])
+        environment.closeRefreshNotice(sourceID: library.source.id)
+
+        library.serveSeries(["a", "b"])
+        await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(1000))
+        #expect(environment.refreshProblem(of: library.source) == nil)
+        library.server["/series/b"] = .status(500)
+        await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(2000))
+        #expect(environment.refreshNotices(for: .all) == [notice])
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A refresh that fails names the source and the reason", arguments: [
+        (CatalogServer.Answer.status(401), "Authentication failed. Please check your OPDS credentials."),
+        (.status(503), "The server answered with error 503."),
+        (.feed("{"), "The server sent something that is not a catalog."),
+        (.page("<html><body>Welcome</body></html>", type: "text/html"), "The server sent something that is not a catalog."),
+    ])
+    func failedRefresh(answer: CatalogServer.Answer, reason: String) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        try await library.refresh()
+        library.server["/opds"] = answer
+        await library.environment.refreshAllSources()
+        await #expect(throws: OPDSError.self) { try await library.refresh() }
+        let notice = try #require(library.environment.refreshNotices(for: .all).first)
+        #expect(notice.title == "“Komga” could not be refreshed")
+        #expect(notice.message == "The library shown may be out of date. \(reason)")
+        #expect(library.environment.lastErrorMessage == nil)
+        #expect(library.seriesTitles == ["a"])
+    }
+
+    @Test("A malformed entry is left out, and the refresh counts as partial")
+    func malformedEntry() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.volumes(["a", "b", "c"]))
+        try await library.refresh()
+        library.server["/opds"] = .feed(CatalogServer.feed(volumes: [
+            CatalogServer.volume("a"), #"{"metadata":{"identifier":"b","numberOfPages":"ten"}}"#, CatalogServer.volume("new"),
+        ]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b", "c", "new"])
+        let notice = library.environment.refreshNotices(for: .all).first
+        #expect(notice?.message.hasSuffix("One entry could not be read.") == true)
+    }
+
+    @Test("A refresh that the app left behind says nothing and is done again on return", arguments: [
+        "/opds", "/series/a",
+    ])
+    func interruptedRefresh(path: String) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        try await library.refresh()
+
+        library.serveSeries(["a", "b"])
+        let answer = library.server[path]
+        library.server[path] = .failure(.timedOut)
+        let gate = library.server.hold(path)
+        let refresh = Task { try await environment.refreshSource(library.source) }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        await #expect(throws: CancellationError.self) { try await refresh.value }
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        #expect(environment.refreshProblem(of: library.source) == nil)
+        #expect(environment.lastErrorMessage == nil)
+        #expect(library.seriesTitles == (path == "/opds" ? ["a"] : ["a", "b"]))
+
+        // Within the minute in which no refresh runs by itself.
+        library.server[path] = answer
+        await environment.refreshOnForegroundIfNeeded()
+        #expect(library.seriesTitles == ["a", "b"])
+        let requestCount = library.server.requests.count
+        await environment.refreshOnForegroundIfNeeded()
+        #expect(library.server.requests.count == requestCount)
+    }
+
+    @Test("On return within the minute the directions are synced, and what the app left behind is done again")
+    func interruptedRefreshBesideATaiyakuSource() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, taiyaku) = (library.environment, CatalogServer())
+        _ = try await environment.saveSource(
+            kind: .taiyaku, name: "Taiyaku", baseURL: taiyaku.url(""), sourceCredentials: nil
+        )
+        library.serveSeries(["a"])
+        let start = Date()
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        let answer = library.server["/opds"]
+        library.server["/opds"] = .failure(.timedOut)
+        let gate = library.server.hold("/opds")
+        let refresh = Task { try await environment.refreshSource(library.source) }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        _ = await refresh.result
+
+        library.server["/opds"] = answer
+        for isInterrupted in [true, false] {
+            let (askedBefore, refreshedBefore) = (taiyaku.requests.count, library.server.requests.count)
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30))
+            #expect(taiyaku.requests.dropFirst(askedBefore).map(\.url?.path) == ["/api/me"])
+            #expect(library.server.requests.count - refreshedBefore == (isInterrupted ? 2 : 0))
+        }
+    }
+
+    @Test("On return within the minute an interrupted OPDS refresh does not wait for Taiyaku direction sync")
+    func interruptedRefreshDoesNotWaitForTaiyakuSync() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, taiyaku) = (library.environment, CatalogServer())
+        _ = try await environment.saveSource(
+            kind: .taiyaku, name: "Taiyaku", baseURL: taiyaku.url(""), sourceCredentials: nil
+        )
+        library.serveSeries(["a"])
+        let start = Date()
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        let answer = library.server["/opds"]
+        library.server["/opds"] = .failure(.timedOut)
+        let interruptGate = library.server.hold("/opds")
+        let interrupted = Task { try await environment.refreshSource(library.source) }
+        await interruptGate.reached()
+        environment.didEnterBackground()
+        interruptGate.open()
+        _ = await interrupted.result
+
+        library.server["/opds"] = answer
+        let taiyakuGate = taiyaku.hold("/api/me")
+        let opdsGate = library.server.hold("/opds")
+        let foreground = Task { await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30)) }
+        await taiyakuGate.reached()
+
+        let reachedOPDS = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await opdsGate.reached()
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(500))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        opdsGate.open()
+        taiyakuGate.open()
+        await foreground.value
+        #expect(reachedOPDS)
+    }
+
+    @Test("A failure after the app returned is told, though the refresh began before it left")
+    func returnDuringInterruptedRefresh() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.server["/opds"] = .failure(.timedOut)
+        let gate = library.server.hold("/opds")
+        let refresh = Task { await environment.refreshOnForegroundIfNeeded() }
+        await gate.reached()
+        environment.didEnterBackground()
+        let onReturn = Task { await environment.refreshOnForegroundIfNeeded() }
+        await Task.yield()
+        gate.open()
+        await refresh.value
+        await onReturn.value
+        #expect(library.server.requests.count == 2)
+        #expect(environment.refreshNotices(for: .all).count == 1)
+    }
+
+    @Test("A malformed entry in a refresh that the app left behind is told, and starts no other refresh")
+    func interruptedRefreshWithAMalformedEntry() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        library.server["/series/b"] = .feed(CatalogServer.feed(volumes: [CatalogServer.volume("b-1"), "7"]))
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let gate = library.server.hold("/series/b")
+        let refresh = Task { await environment.refreshOnForegroundIfNeeded(now: start) }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        await refresh.value
+        #expect(environment.refreshNotices(for: .all).count == 1)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(2))
+        #expect(library.server.requests.count == 3)
+    }
+
+    @Test("What a server answers in a refresh that the app left behind is told, and starts no other refresh", arguments: [
+        CatalogServer.Answer.status(404), .status(500), .status(401), .feed(CatalogServer.signIn), .feed("Not a feed"),
+        .failure(.badServerResponse),
+    ])
+    func interruptedRefreshWithAListThatFails(answer: CatalogServer.Answer) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        library.server["/series/b"] = answer
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let gate = library.server.hold("/series/a")
+        let refresh = Task { await environment.refreshOnForegroundIfNeeded(now: start) }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        await refresh.value
+        #expect(library.seriesTitles == ["a"])
+        #expect(environment.refreshNotices(for: .all).count == 1)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(5))
+        #expect(library.server.requests.count == 3)
+    }
+
+    @Test("A linked server that cannot be reached starts no other refresh either")
+    func interruptedRefreshWithALinkedServerThatIsGone() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        library.server["/opds"] = .feed(CatalogServer.navigation(["a"], links: [("Gone", "https://gone.invalid/opds")]))
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let gate = library.server.hold("/series/a")
+        let refresh = Task { await environment.refreshOnForegroundIfNeeded(now: start) }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        await refresh.value
+        #expect(environment.refreshNotices(for: .all).count == 1)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(5))
+        #expect(library.server.requests.count == 2)
+    }
+
+    @Test("A catalog that answers with an error in a refresh that the app left behind is told")
+    func interruptedRefreshOfACatalogThatFails() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.server["/opds"] = .status(503)
+        let gate = library.server.hold("/opds")
+        let refresh = Task { try await environment.refreshSource(library.source) }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        await #expect(throws: OPDSError.self) { try await refresh.value }
+        #expect(environment.refreshNotices(for: .all).count == 1)
+    }
+
+    // MARK: - How often
+
+    @Test("After a refresh that did not reach the catalog the next one does not wait")
+    func refreshAfterAFailure() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries((1...99).map { "s\($0)" })
+        let start = Date()
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        let root = library.server["/opds"]
+        library.server["/opds"] = .status(503)
+        await environment.refreshAllSources()
+        #expect(environment.refreshNotices(for: .all).count == 1)
+        library.server["/opds"] = root
+        let before = library.server.requests.count
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(120))
+        #expect(library.server.requests.count == before + 100)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A list that failed is asked for again after half an hour at most")
+    func waitAfterFailedLists() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func wait(feedCount: Int, gaps: OPDSCrawlGaps) -> TimeInterval {
+            var record = OPDSRefreshRecord()
+            let index = OPDSLibraryIndex(series: [], volumes: [], editions: [], feedCount: feedCount, gaps: gaps)
+            record.note(index, startedAt: start, wasAskedFor: false)
+            #expect(!record.isDue(at: start.addingTimeInterval(record.wait - 1)))
+            #expect(record.isDue(at: start.addingTimeInterval(record.wait)))
+            return record.wait
+        }
+        #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps()) == 20_000)
+        #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps(failedFeeds: 1)) == 1800)
+        #expect(wait(feedCount: 100, gaps: OPDSCrawlGaps(failedFeeds: 1)) == 400)
+        // These are there again the next time.
+        #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps(unreadableItems: 1, reachedLimit: true)) == 20_000)
+    }
+
+    @Test("A catalog that was read but could not be saved is not read again at every return")
+    func waitAfterFailureToSave() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var record = OPDSRefreshRecord()
+        let error = CocoaError(.fileWriteOutOfSpace)
+        record.note(error, feedCount: 100, startedAt: start, wasAskedFor: false)
+        #expect(!record.isDue(at: start.addingTimeInterval(399)))
+        record.note(error, feedCount: 5000, startedAt: start, wasAskedFor: false)
+        #expect(record.isDue(at: start.addingTimeInterval(1800)))
+        record.note(error, feedCount: nil, startedAt: start, wasAskedFor: false)
+        #expect(record.isDue(at: start))
+    }
+
+    @Test("A clock that was set back does not stop the refreshes")
+    func clockSetBack() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        await library.environment.refreshOnForegroundIfNeeded(now: start)
+        for (offset, count) in [(-7200.0, 4), (-7141, 4), (-7000, 6)] {
+            await library.environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(offset))
+            #expect(library.server.requests.count == count, "\(offset)")
+        }
+    }
+
+    @Test("The larger a catalog, the longer until it refreshes by itself again")
+    func refreshInterval() async throws {
+        let library = try await OPDSLibrary()
+        var environment = library.environment
+        library.serveSeries((1...99).map { "s\($0)" })
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func requests(after seconds: TimeInterval) async -> Int {
+            let before = library.server.requests.count
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(seconds))
+            return library.server.requests.count - before
+        }
+        #expect(await requests(after: 0) == 100)
+        #expect(await requests(after: 399) == 0)
+        #expect(await requests(after: 400) == 100)
+
+        // A new launch does not start over, and a clock that was set back does not put the refresh off.
+        func relaunch() {
+            environment = AppEnvironment(
+                database: environment.database, userDefaults: library.defaults, urlSession: CatalogServer.session()
+            )
+        }
+        relaunch()
+        #expect(await requests(after: 799) == 0)
+        library.serveSeries(["a"])
+        #expect(await requests(after: -1000) == 2)
+        #expect(await requests(after: -941) == 0)
+        #expect(await requests(after: -940) == 2)
+
+        // A person does not wait.
+        let before = library.server.requests.count
+        await environment.refreshAllSources()
+        #expect(library.server.requests.count == before + 2)
+    }
+
+    @Test("A person who asks while a refresh runs by itself also gets the sources it left out")
+    func askingDuringAutomaticRefresh() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let other = CatalogServer()
+        library.serveSeries((1...50).map { "s\($0)" })
+        other["/opds"] = .feed(CatalogServer.volumes(["other"]))
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        try await environment.saveSource(kind: .opds, name: "Other", baseURL: other.url("/opds"), sourceCredentials: nil)
+        #expect(library.server.requests.count == 51)
+
+        let gate = other.hold("/opds")
+        let automatic = Task { await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(61)) }
+        await gate.reached()
+        let asked = Task { await environment.refreshAllSources() }
+        await Task.yield()
+        gate.open()
+        await automatic.value
+        await asked.value
+        #expect(other.requests.count == 1)
+        #expect(library.server.requests.count == 102)
+    }
+
+    @Test("Two refreshes of one source at a time share a crawl")
+    func sharedRefresh() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        let gate = library.server.hold("/opds")
+        let environment = library.environment
+        let first = Task { await environment.refreshAllSources() }
+        await gate.reached()
+        let second = Task { await environment.refreshSourceReportingError(library.source) }
+        await Task.yield()
+        gate.open()
+        await first.value
+        await second.value
+        #expect(library.server.requests.count == 2)
+        #expect(library.seriesTitles == ["a"])
+    }
+
+    // MARK: - Catalogs that link in circles
+
+    @Test("Lists that link to each other and pages that link in a circle end, and count as read")
+    func circles() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .feed(CatalogServer.navigation(["a", "b"], next: "/opds?page=2"))
+        library.server["/opds?page=2"] = .feed(CatalogServer.navigation(["b"], next: "/opds"))
+        library.server["/series/a"] = .feed(CatalogServer.volumes(
+            ["a-1", "a-2"], links: [("b", "/series/b"), ("Up", "/opds"), ("a", "/series/a")]
+        ))
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1"], links: [("a", "/series/a")]))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(library.server.requests.count == 4)
+
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-1"], links: [("b", "/series/b")]))
+        try await library.refresh()
+        try await library.refresh()
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
+    }
+}
+
+// MARK: - Helpers
+
+/// An environment with one OPDS source, whose server is a stub.
+@MainActor
+final class OPDSLibrary {
+    let server = CatalogServer()
+    let environment: AppEnvironment
+    let source: Source
+    let defaults: UserDefaults
+    private let suiteName = "taiyaku.test.\(UUID().uuidString)"
+
+    init(credentials: any CredentialProvider = InMemoryCredentialProvider()) async throws {
+        defaults = try #require(UserDefaults(suiteName: suiteName))
+        environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            credentials: credentials,
+            userDefaults: defaults,
+            urlSession: CatalogServer.session()
+        )
+        source = try await environment.saveSource(
+            kind: .opds,
+            name: "Komga",
+            baseURL: server.url("/opds"),
+            sourceCredentials: .basic(username: "reader", password: "hunter2")
+        )
+    }
+
+    deinit {
+        UserDefaults.standard.removePersistentDomain(forName: suiteName)
+    }
+
+    /// A root that lists these series, with one volume in each.
+    func serveSeries(_ names: [String], next: String? = nil) {
+        server["/opds"] = .feed(CatalogServer.navigation(names, next: next))
+        for name in names {
+            server["/series/\(name)"] = .feed(CatalogServer.volumes(["\(name)-1"]))
+        }
+    }
+
+    func refresh() async throws {
+        try await environment.refreshSource(source)
+    }
+
+    var seriesTitles: [String] {
+        environment.series.map(\.title).sorted()
+    }
+
+    func series(_ title: String) -> Series? {
+        environment.series.first { $0.title == title }
+    }
+
+    func volumeID(_ name: String) -> String {
+        "\(source.id):vol:\(name)"
+    }
+
+    /// The names of the volumes in a series, in alphabetical order.
+    func volumeIDs(inSeries title: String) throws -> [String] {
+        let id = try #require(series(title)?.id)
+        return try environment.catalogStore.fetchVolumes(seriesID: id, includeEPUB: true)
+            .map { String($0.id.dropFirst(volumeID("").count)) }
+            .sorted()
+    }
+}
+
+/// An OPDS 2.0 server whose feeds a test sets by path, and which keeps the requests it gets.
+final class CatalogServer: @unchecked Sendable {
+    enum Answer: Sendable {
+        case feed(String)
+        case page(String, type: String)
+        case status(Int)
+        case failure(URLError.Code)
+    }
+
+    /// Holds the answer to one address back until it is opened.
+    final class Gate: Sendable {
+        private let arrivals = AsyncStream<Void>.makeStream()
+        private let exit = DispatchSemaphore(value: 0)
+
+        func reached() async {
+            for await _ in arrivals.stream { return }
+        }
+
+        func open() {
+            for _ in 0..<32 { exit.signal() }
+        }
+
+        fileprivate func pass() {
+            arrivals.continuation.yield()
+            _ = exit.wait(timeout: .now() + 10)
+        }
+    }
+
+    let host = "catalog-\(UUID().uuidString.lowercased()).local"
+    private let lock = NSLock()
+    private var answers: [String: Answer] = [:]
+    private var gates: [String: Gate] = [:]
+    private var received: [URLRequest] = []
+
+    init() {
+        CatalogProtocol.servers.withLock { $0[host] = self }
+    }
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CatalogProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    func url(_ path: String) -> URL {
+        URL(string: "https://\(host)\(path)")!
+    }
+
+    subscript(path: String) -> Answer? {
+        get { lock.withLock { answers[path] } }
+        set { lock.withLock { answers[path] = newValue } }
+    }
+
+    var requests: [URLRequest] {
+        lock.withLock { received }
+    }
+
+    func hold(_ path: String) -> Gate {
+        let gate = Gate()
+        lock.withLock { gates[path] = gate }
+        return gate
+    }
+
+    fileprivate func answer(_ request: URLRequest) -> Answer {
+        let url = request.url!
+        let path = url.path + (url.query.map { "?\($0)" } ?? "")
+        let (gate, answer) = lock.withLock {
+            received.append(request)
+            return (gates[path], answers[path])
+        }
+        gate?.pass()
+        return answer ?? .status(404)
+    }
+
+    /// What a server sends to someone who has to sign in.
+    static let signIn = """
+    {"id":"https://catalog.local/auth","title":"Sign in","links":[{"rel":"help","href":"https://komga.org"},
+     {"rel":"logo","href":"/logo.png"}],"authentication":[{"type":"http://opds-spec.org/auth/basic"}]}
+    """
+
+    /// A feed that lists series, and other lists under the titles given.
+    static func navigation(_ series: [String], links: [(String, String)] = [], next: String? = nil) -> String {
+        feed(volumes: [], links: series.map { ($0, "/series/\($0)") } + links, next: next)
+    }
+
+    /// A feed that lists series, and links whose other attributes are given.
+    static func navigation(_ series: [String], links: [(String, String, String)]) -> String {
+        let all = series.map { ($0, "/series/\($0)", #""type":"application/opds+json""#) } + links
+        let navigation = all.map { #"{"title":"\#($0)","href":"\#($1)",\#($2)}"# }.joined(separator: ",")
+        return #"{"metadata":{"title":"Feed"},"navigation":[\#(navigation)]}"#
+    }
+
+    /// A feed that lists volumes.
+    static func volumes(_ names: [String], links: [(String, String)] = [], next: String? = nil) -> String {
+        feed(volumes: names.map(volume), links: links, next: next)
+    }
+
+    static func volume(_ name: String) -> String {
+        """
+        {"metadata":{"identifier":"\(name)","title":"\(name)","numberOfPages":10},
+         "links":[{"rel":"http://opds-spec.org/acquisition","href":"/files/\(name).cbz","type":"application/x-cbz"}]}
+        """
+    }
+
+    static func epub(_ name: String) -> String {
+        """
+        {"metadata":{"identifier":"\(name)","title":"\(name)"},
+         "links":[{"rel":"http://opds-spec.org/acquisition","href":"/files/\(name).epub","type":"application/epub+zip"}]}
+        """
+    }
+
+    static func atom(_ entries: [String]) -> Answer {
+        .page(
+            #"<feed xmlns="http://www.w3.org/2005/Atom"><id>feed</id><title>Feed</title>\#(entries.joined())</feed>"#,
+            type: "application/atom+xml;profile=opds-catalog"
+        )
+    }
+
+    static func atomList(_ title: String, _ href: String) -> String {
+        atomList(title, href, id: href)
+    }
+
+    static func atomList(_ title: String, _ href: String, id: String) -> String {
+        """
+        <entry><title>\(title)</title><id>\(id)</id>
+         <link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="\(href)"/></entry>
+        """
+    }
+
+    /// Calibre lists a book that has no file with its cover alone.
+    static func atomBook(_ name: String, hasFile: Bool = true) -> String {
+        let file = #"<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/get/\#(name)"/>"#
+        return """
+        <entry><title>\(name)</title><id>\(name)</id>\(hasFile ? file : "")
+         <link rel="http://opds-spec.org/image" type="image/jpeg" href="/cover"/></entry>
+        """
+    }
+
+    static func feed(volumes: [String], links: [(String, String)] = [], next: String? = nil) -> String {
+        let navigation = links.map { title, href in
+            #"{"title":"\#(title)","href":"\#(href)","type":"application/opds+json"}"#
+        }
+        let pages = next.map { #"{"rel":"next","href":"\#($0)","type":"application/opds+json"}"# } ?? ""
+        return """
+        {"metadata":{"title":"Feed"},"links":[\(pages)],
+         "navigation":[\(navigation.joined(separator: ","))],
+         "publications":[\(volumes.joined(separator: ","))]}
+        """
+    }
+}
+
+private final class CatalogProtocol: URLProtocol, @unchecked Sendable {
+    static let servers = Locked<[String: CatalogServer]>([:])
+    // Held answers block a thread each.
+    private static let queue = DispatchQueue(label: "CatalogProtocol", attributes: .concurrent)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.queue.async { [self] in
+            guard let url = request.url, let server = Self.servers.withLock({ $0[url.host ?? ""] }) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+                return
+            }
+            let status: Int
+            let body: String
+            var type = "application/opds+json"
+            switch server.answer(request) {
+            case .failure(let code):
+                client?.urlProtocol(self, didFailWithError: URLError(code))
+                return
+            case .status(let code):
+                (status, body) = (code, "")
+            case .feed(let feed):
+                (status, body) = (200, feed)
+            case .page(let page, let pageType):
+                (status, body, type) = (200, page, pageType)
+            }
+            let headers = ["Content-Type": type]
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private final class CredentialsThatCanFail: CredentialProvider {
+    let fails = Locked(false)
+    private let stored = InMemoryCredentialProvider()
+
+    func credentials(for authRef: String) throws -> SourceCredentials? {
+        try stored.credentials(for: authRef)
+    }
+
+    func saveCredentials(_ credentials: SourceCredentials, for authRef: String) throws {
+        if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) }
+        try stored.saveCredentials(credentials, for: authRef)
+    }
+
+    func deleteCredentials(for authRef: String) throws {
+        try stored.deleteCredentials(for: authRef)
+    }
+}
+
+private final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) { self.value = value }
+
+    func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
+        lock.withLock { body(&value) }
+    }
+}
