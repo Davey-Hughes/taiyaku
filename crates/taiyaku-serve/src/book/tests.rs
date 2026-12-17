@@ -5585,7 +5585,7 @@ const KEPT_READ: (u32, &str) = (
 /// expects of its alignments under [`BOOK_ALIGN_VERSION`].
 const KEPT_ALIGNMENT: (u32, &str) = (
     1,
-    "98999f188e7dd776c59aa51c70d0d59de13c2e6f984a96eaaa8c52cd423f4bb9",
+    "f044f2e5e9a78c7902f996bb2e98052f28468ee49e372365fae59c9a07978d3f",
 );
 
 /// The pin [`a_change_to_the_aligner_kept_on_disk_bumps_book_align_version`]
@@ -5773,7 +5773,12 @@ fn a_change_to_the_aligner_kept_on_disk_bumps_book_align_version() {
     let (en, fr) = (blocks(&LONG_EN), blocks(&LONG_FR));
     let long = align_afresh(&en, &fr, &[]);
     let pinned = align_afresh(&en, &fr, &[LONG_PIN]);
-    let output = serde_json::to_string(&(&*long, &*pinned)).expect("serializes");
+    // Equal totals but uneven lengths let the variance alone decide between
+    // two 1:1 links and one 2:2 link, with no anchors to sway the choice.
+    let even = blocks(&[&"a".repeat(25), &"b".repeat(25)]);
+    let uneven = blocks(&[&"c".repeat(5), &"d".repeat(45)]);
+    let by_length = align_afresh(&even, &uneven, &[]);
+    let output = serde_json::to_string(&(&*long, &*pinned, &*by_length)).expect("serializes");
     assert_eq!(
         (BOOK_ALIGN_VERSION, hex_digest(output.as_bytes()).as_str()),
         KEPT_ALIGNMENT,
