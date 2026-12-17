@@ -183,16 +183,18 @@ requests that touch `clients/ios/**`, `docs/contracts/**`, `LICENSE` or itself,
 plus `workflow_dispatch`. Its single `test` job runs the `TaiyakuKit` SwiftPM
 unit tests on macOS (`swift test --package-path clients/ios/Packages/TaiyakuKit`)
 and `xcodegen` plus a generic iOS Simulator app build (`clients/ios/README.md`).
-It sets `TAIYAKU_SKIP_LOOPBACK_TESTS=1` to skip
-`testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession`
-because the runner's sandbox blocks `127.0.0.1` TCP connections — run `swift
-test` locally without that variable when `AuthenticatedSessionPool` or cookie
-handling changes. iOS Simulator tests are not run in CI because the runner's
-sandbox blocks `CoreSimulatorService`; they remain a local check. `ios.yml` is
-its own workflow, and never a required status on `main`, so an offline macOS
-runner never blocks pull requests or `ci.yml`'s `docker` job. `concurrency`
-cancels superseded runs on the same pull request or branch so pushes made while
-the Mac is offline do not pile up.
+It sets `TAIYAKU_SKIP_LOOPBACK_TESTS=1` to skip the tests that connect to a
+server they start themselves, because the runner's sandbox blocks `127.0.0.1`
+TCP connections: the suites `CredentialScopeTests` and `SourceEditTests`, and
+`testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession`. Such
+a test carries the `.needsLoopback` trait from the package's `TestSupport`
+target. Run `swift test` locally without that variable when sign-ins, redirects,
+cookies (`AuthenticatedSessionPool`) or downloads change. iOS Simulator tests
+are not run in CI because the runner's sandbox blocks `CoreSimulatorService`;
+they remain a local check. `ios.yml` is its own workflow, and never a required
+status on `main`, so an offline macOS runner never blocks pull requests or
+`ci.yml`'s `docker` job. `concurrency` cancels superseded runs on the same pull
+request or branch so pushes made while the Mac is offline do not pile up.
 
 ## The local mirror, and the one thing it cannot mirror
 

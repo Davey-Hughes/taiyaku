@@ -74,6 +74,7 @@ let package = Package(
             dependencies: [
                 "CoreModels",
                 "ArchiveReader",
+                "OPDSClient",
             ]
         ),
         .target(
@@ -116,6 +117,10 @@ let package = Package(
                 .copy("Resources/Licences"),
             ]
         ),
+        .target(
+            name: "TestSupport",
+            path: "Tests/TestSupport"
+        ),
         .testTarget(
             name: "CoreModelsTests",
             dependencies: ["CoreModels"]
@@ -149,6 +154,7 @@ let package = Package(
                 "OPDSClient",
                 "CoreModels",
                 "ArchiveReader",
+                "TestSupport",
             ]
         ),
         .testTarget(
@@ -190,6 +196,7 @@ let package = Package(
                 "DownloadEngine",
                 "TaiyakuAPI",
                 "ReaderEngine",
+                "TestSupport",
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
             ]
         ),

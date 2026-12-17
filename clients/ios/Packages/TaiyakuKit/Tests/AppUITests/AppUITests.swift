@@ -325,7 +325,7 @@ struct AppUITests {
         try env.resumeDownload(record: record)
 
         #expect(transport.startedRequests.count == 1)
-        #expect(transport.startedRequests[0].authHeader == SourceCredentials.apiKey("tyk_test_secret").authorizationHeaderValue)
+        #expect(transport.startedRequests[0].authHeader?.headerValue == SourceCredentials.apiKey("tyk_test_secret").authorizationHeaderValue)
     }
 
     @Test("Rapid saveProgress debounces remote PUTs and avoids mid-swipe dataVersion reloads")
@@ -396,8 +396,12 @@ struct AppUITests {
     @Test("CoverImageCacheKey changes on credential update without exposing secret")
     func testCoverImageCacheKeyFingerprintsCredentials() {
         let url = URL(string: "https://taiyaku.example.com/api/cover/1")!
-        let authA = SourceCredentials.apiKey("tyk_secret_alpha").authorizationHeaderValue
-        let authB = SourceCredentials.apiKey("tyk_secret_beta").authorizationHeaderValue
+        let secretA = SourceCredentials.apiKey("tyk_secret_alpha").authorizationHeaderValue
+        let authA = SourceAuthorization(headerValue: secretA, sourceURL: url)
+        let authB = SourceAuthorization(
+            headerValue: SourceCredentials.apiKey("tyk_secret_beta").authorizationHeaderValue,
+            sourceURL: url
+        )
 
         let idNone = CoverImageCacheKey.taskIdentifier(url: url, authHeader: nil)
         let idA = CoverImageCacheKey.taskIdentifier(url: url, authHeader: authA)
@@ -406,7 +410,7 @@ struct AppUITests {
         #expect(idNone != idA)
         #expect(idA != idB)
         #expect(!idA.contains("tyk_secret_alpha"))
-        #expect(!idA.contains(authA))
+        #expect(!idA.contains(secretA))
 
         let keyA = CoverImageCacheKey.cacheKey(url: url, authHeader: authA)
         let keyB = CoverImageCacheKey.cacheKey(url: url, authHeader: authB)
@@ -418,13 +422,15 @@ struct AppUITests {
     @Test("CoverImageRequestBuilder bypasses URLCache and attaches Authorization header only when non-empty")
     func testCoverImageRequestBuilderBypassesURLCacheAndSetsAuthHeader() {
         let url = URL(string: "https://taiyaku.example.com/api/cover/42")!
-        let auth = SourceCredentials.apiKey("tyk_cover_secret_\(UUID().uuidString)").authorizationHeaderValue
+        let headerValue = SourceCredentials.apiKey("tyk_cover_secret_\(UUID().uuidString)").authorizationHeaderValue
+        let auth = SourceAuthorization(headerValue: headerValue, sourceURL: url)
+        let noCredential = SourceAuthorization(headerValue: "", sourceURL: url)
 
         let authed = CoverImageRequestBuilder.makeRequest(url: url, authHeader: auth)
         #expect(authed.url == url)
         #expect(authed.httpMethod == "GET")
         #expect(authed.cachePolicy == .reloadIgnoringLocalCacheData)
-        #expect(authed.value(forHTTPHeaderField: "Authorization") == auth)
+        #expect(authed.value(forHTTPHeaderField: "Authorization") == headerValue)
         #expect(authed.httpShouldHandleCookies == true)
 
         let unauthed = CoverImageRequestBuilder.makeRequest(url: url, authHeader: nil)
@@ -433,7 +439,7 @@ struct AppUITests {
         #expect(unauthed.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(unauthed.httpShouldHandleCookies == false)
 
-        let emptyAuth = CoverImageRequestBuilder.makeRequest(url: url, authHeader: "")
+        let emptyAuth = CoverImageRequestBuilder.makeRequest(url: url, authHeader: noCredential)
         #expect(emptyAuth.cachePolicy == .reloadIgnoringLocalCacheData)
         #expect(emptyAuth.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(emptyAuth.httpShouldHandleCookies == false)
@@ -447,7 +453,7 @@ struct AppUITests {
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: auth) }
         #expect(CoverImageRequestBuilder.session(for: auth) === AuthenticatedSessionPool.shared.session(for: auth))
         #expect(CoverImageRequestBuilder.session(for: nil) === CoverImageRequestBuilder.session)
-        #expect(CoverImageRequestBuilder.session(for: "") === CoverImageRequestBuilder.session)
+        #expect(CoverImageRequestBuilder.session(for: noCredential) === CoverImageRequestBuilder.session)
     }
 
     @Test("Indexed OPDS volumes stream online via readingOrder, PSE, or manifest hydration and reset completed pages")
@@ -2807,12 +2813,12 @@ struct AppUITests {
 
     @Test("AppEnvironment caches credential lookups, handles nil vs error, and invalidates on save/reload/delete")
     @MainActor
-    func testAuthHeaderCachesCredentialsAndInvalidatesOnMutation() throws {
+    func testAuthHeaderCachesCredentialsAndInvalidatesOnMutation() async throws {
         let db = try DatabaseManager.inMemory()
         let creds = RecordingCredentialProvider()
         let env = AppEnvironment(database: db, credentials: creds)
 
-        let source = try env.saveSource(
+        let source = try await env.saveSource(
             kind: .taiyaku,
             name: "Home",
             baseURL: URL(string: "https://taiyaku.example.com"),
@@ -2822,19 +2828,19 @@ struct AppUITests {
 
         let expectedHeader = SourceCredentials.apiKey("tyk_cached_1").authorizationHeaderValue
         for _ in 0..<10 {
-            #expect(env.authHeader(for: source.id) == expectedHeader)
+            #expect(env.authHeader(for: source.id)?.headerValue == expectedHeader)
         }
         // Only the first lookup after save/reload should touch the underlying credential store.
         #expect(creds.readCount == 1)
 
         // reloadFromStore() invalidates the cache so the next lookup hits the store once.
         env.reloadFromStore()
-        #expect(env.authHeader(for: source.id) == expectedHeader)
-        #expect(env.authHeader(for: source.id) == expectedHeader)
+        #expect(env.authHeader(for: source.id)?.headerValue == expectedHeader)
+        #expect(env.authHeader(for: source.id)?.headerValue == expectedHeader)
         #expect(creds.readCount == 2)
 
         // Updating credentials invalidates the cache and serves the new value immediately.
-        let updatedSource = try env.saveSource(
+        let updatedSource = try await env.saveSource(
             existingID: source.id,
             kind: .taiyaku,
             name: "Home",
@@ -2843,12 +2849,12 @@ struct AppUITests {
         )
         creds.resetReadCount()
         let updatedHeader = SourceCredentials.apiKey("tyk_cached_2").authorizationHeaderValue
-        #expect(env.authHeader(for: updatedSource.id) == updatedHeader)
-        #expect(env.authHeader(for: updatedSource.id) == updatedHeader)
+        #expect(env.authHeader(for: updatedSource.id)?.headerValue == updatedHeader)
+        #expect(env.authHeader(for: updatedSource.id)?.headerValue == updatedHeader)
         #expect(creds.readCount == 1)
 
         // Clearing credentials via saveSource(..., sourceCredentials: nil) evicts the cached entry.
-        let clearedSource = try env.saveSource(
+        let clearedSource = try await env.saveSource(
             existingID: source.id,
             kind: .taiyaku,
             name: "Home",
@@ -2859,7 +2865,7 @@ struct AppUITests {
         #expect(env.credentials(for: updatedSource) == nil)
 
         // Re-save with credentials, warm the cache, then deleteSource and verify direct authRef eviction.
-        let restoredSource = try env.saveSource(
+        let restoredSource = try await env.saveSource(
             existingID: source.id,
             kind: .taiyaku,
             name: "Home",
@@ -2897,13 +2903,16 @@ struct AppUITests {
 
     @Test("CoverImageCacheKey.authFingerprint matches exact SHA-256 lowercase hex digest")
     func testCoverImageAuthFingerprintMatchesSHA256Vector() {
-        // Known SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        let sourceURL = URL(string: "https://a.example/opds")
+        // printf 'https://a.example\0abc' | shasum -a 256
         #expect(
-            CoverImageCacheKey.authFingerprint(for: "abc")
-                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            CoverImageCacheKey.authFingerprint(for: SourceAuthorization(headerValue: "abc", sourceURL: sourceURL))
+                == "f5d75a76ec6c30b750aff0f2b13c432513df04a52df2159d19c1a90f3c498cdb"
         )
         #expect(CoverImageCacheKey.authFingerprint(for: nil) == "none")
-        #expect(CoverImageCacheKey.authFingerprint(for: "") == "none")
+        #expect(
+            CoverImageCacheKey.authFingerprint(for: SourceAuthorization(headerValue: "", sourceURL: sourceURL)) == "none"
+        )
     }
 
     // MARK: - EPUB Support Tests
@@ -3463,7 +3472,7 @@ struct AppUITests {
         try env.enqueueOPDSPublicationDownload(epubPub, source: opdsSource)
         #expect(transport.startedRequests.count == 1)
         #expect(transport.startedRequests[0].remoteURL == acqURL)
-        #expect(transport.startedRequests[0].authHeader == expectedAuth)
+        #expect(transport.startedRequests[0].authHeader?.headerValue == expectedAuth)
         #expect(env.series.contains { $0.title == "OPDS Novels" })
         let indexedVols = try env.catalogStore.fetchVolumes(seriesID: "\(opdsSource.id):series:opds-novels", includeEPUB: true)
         #expect(indexedVols.count == 1)
@@ -4568,7 +4577,7 @@ struct AppUITests {
 
     @Test("handleIncomingURL matches existing Taiyaku source by normalized server URL")
     @MainActor
-    func testHandleIncomingConnectURLMatchesExistingTaiyakuSourceByNormalizedURL() throws {
+    func testHandleIncomingConnectURLMatchesExistingTaiyakuSourceByNormalizedURL() async throws {
         let db = try DatabaseManager.inMemory()
         let creds = RecordingCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
@@ -4577,25 +4586,25 @@ struct AppUITests {
 
         let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
 
-        _ = try env.saveSource(
+        _ = try await env.saveSource(
             kind: .opds,
             name: "OPDS Mirror",
             baseURL: URL(string: "https://taiyaku.example.com")!,
             sourceCredentials: nil
         )
-        _ = try env.saveSource(
+        _ = try await env.saveSource(
             kind: .taiyaku,
             name: "Alt Port",
             baseURL: URL(string: "https://taiyaku.example.com:8080")!,
             sourceCredentials: .apiKey("tyk_port_8080")
         )
-        _ = try env.saveSource(
+        _ = try await env.saveSource(
             kind: .taiyaku,
             name: "Subpath",
             baseURL: URL(string: "https://taiyaku.example.com/sub")!,
             sourceCredentials: .apiKey("tyk_subpath")
         )
-        let homeSource = try env.saveSource(
+        let homeSource = try await env.saveSource(
             kind: .taiyaku,
             name: "Home Server",
             baseURL: URL(string: "https://taiyaku.example.com/")!,
@@ -4626,7 +4635,7 @@ struct AppUITests {
             AppEnvironment.normalizedServerURLKey(URL(string: "https://taiyaku.example.com:8080")!)
                 != AppEnvironment.normalizedServerURLKey(URL(string: "https://taiyaku.example.com")!)
         )
-        let lanSource = try env.saveSource(
+        let lanSource = try await env.saveSource(
             kind: .taiyaku,
             name: "LAN Server",
             baseURL: URL(string: "http://lan.local")!,
@@ -4964,7 +4973,7 @@ struct AppUITests {
 
     @Test("normalizedServerURLKey preserves query components")
     @MainActor
-    func testNormalizedServerURLKeyPreservesQueryComponents() throws {
+    func testNormalizedServerURLKeyPreservesQueryComponents() async throws {
         let alpha = URL(string: "https://taiyaku.example.com/app?tenant=alpha")!
         let beta = URL(string: "https://taiyaku.example.com/app?tenant=beta")!
         let alphaUpperPortSlash = URL(string: "HTTPS://TAIYAKU.EXAMPLE.COM:443/app/?tenant=alpha")!
@@ -4982,8 +4991,8 @@ struct AppUITests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
-        let sourceAlpha = try env.saveSource(kind: .taiyaku, name: "Alpha", baseURL: alpha, sourceCredentials: .apiKey("tyk_a"))
-        _ = try env.saveSource(kind: .taiyaku, name: "Beta", baseURL: beta, sourceCredentials: .apiKey("tyk_b"))
+        let sourceAlpha = try await env.saveSource(kind: .taiyaku, name: "Alpha", baseURL: alpha, sourceCredentials: .apiKey("tyk_a"))
+        _ = try await env.saveSource(kind: .taiyaku, name: "Beta", baseURL: beta, sourceCredentials: .apiKey("tyk_b"))
 
         #expect(env.matchingTaiyakuSource(for: alphaUpperPortSlash)?.id == sourceAlpha.id)
         #expect(env.matchingTaiyakuSource(for: URL(string: "https://taiyaku.example.com/app")!) == nil)
@@ -6713,13 +6722,13 @@ struct AppUITests {
             sourceCredentials: nil
         )
 
-        let authedSource = try env.saveSource(
+        let authedSource = try await env.saveSource(
             kind: .opds,
             name: "Komga Authed",
             baseURL: catalogURL,
             sourceCredentials: .basic(username: "u", password: "p")
         )
-        let unauthedSource = try env.saveSource(
+        let unauthedSource = try await env.saveSource(
             kind: .opds,
             name: "Komga Public",
             baseURL: catalogURL,
@@ -6784,7 +6793,7 @@ struct AppUITests {
 
     @Test("saveSource and deleteSource invalidate previous credential-scoped ephemeral sessions")
     @MainActor
-    func testSaveAndDeleteSourceInvalidateCredentialSessionPool() throws {
+    func testSaveAndDeleteSourceInvalidateCredentialSessionPool() async throws {
         let db = try DatabaseManager.inMemory()
         let creds = InMemoryCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
@@ -6794,21 +6803,30 @@ struct AppUITests {
         let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
         let initialCreds = SourceCredentials.basic(username: "alice", password: "old-\(UUID().uuidString)")
         let updatedCreds = SourceCredentials.basic(username: "alice", password: "new-\(UUID().uuidString)")
+        let komgaURL = URL(string: "https://komga.example/opds/v2/catalog")!
+        let initialAuth = SourceAuthorization(
+            headerValue: initialCreds.authorizationHeaderValue,
+            sourceURL: komgaURL
+        )
+        let updatedAuth = SourceAuthorization(
+            headerValue: updatedCreds.authorizationHeaderValue,
+            sourceURL: komgaURL
+        )
         defer {
-            AuthenticatedSessionPool.shared.invalidate(authHeader: initialCreds.authorizationHeaderValue)
-            AuthenticatedSessionPool.shared.invalidate(authHeader: updatedCreds.authorizationHeaderValue)
+            AuthenticatedSessionPool.shared.invalidate(authHeader: initialAuth)
+            AuthenticatedSessionPool.shared.invalidate(authHeader: updatedAuth)
         }
 
-        let source = try env.saveSource(
+        let source = try await env.saveSource(
             kind: .opds,
             name: "Komga",
             baseURL: URL(string: "https://komga.example/opds/v2/catalog")!,
             sourceCredentials: initialCreds
         )
-        let sessionBeforeEdit = AuthenticatedSessionPool.shared.session(for: initialCreds.authorizationHeaderValue)
+        let sessionBeforeEdit = AuthenticatedSessionPool.shared.session(for: initialAuth)
 
         // Updating credentials invalidates the old credential session.
-        let edited = try env.saveSource(
+        let edited = try await env.saveSource(
             existingID: source.id,
             kind: .opds,
             name: "Komga",
@@ -6816,13 +6834,13 @@ struct AppUITests {
             sourceCredentials: updatedCreds,
             replaceCredentials: true
         )
-        let sessionAfterEdit = AuthenticatedSessionPool.shared.session(for: initialCreds.authorizationHeaderValue)
+        let sessionAfterEdit = AuthenticatedSessionPool.shared.session(for: initialAuth)
         #expect(sessionAfterEdit !== sessionBeforeEdit)
 
         // Deleting the source invalidates its current credential session.
-        let updatedSessionBeforeDelete = AuthenticatedSessionPool.shared.session(for: updatedCreds.authorizationHeaderValue)
+        let updatedSessionBeforeDelete = AuthenticatedSessionPool.shared.session(for: updatedAuth)
         try env.deleteSource(edited)
-        let updatedSessionAfterDelete = AuthenticatedSessionPool.shared.session(for: updatedCreds.authorizationHeaderValue)
+        let updatedSessionAfterDelete = AuthenticatedSessionPool.shared.session(for: updatedAuth)
         #expect(updatedSessionAfterDelete !== updatedSessionBeforeDelete)
     }
 }

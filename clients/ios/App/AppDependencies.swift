@@ -133,7 +133,10 @@ final class AppDependencies {
                     else {
                         return nil
                     }
-                    return creds.authorizationHeaderValue
+                    return SourceAuthorization(
+                        headerValue: creds.authorizationHeaderValue,
+                        sourceURL: source.baseURL
+                    )
                 }
             )
 

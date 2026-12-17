@@ -38,6 +38,7 @@ private final class MockDownloadTransport: DownloadTransport, @unchecked Sendabl
     private var _cancelledIDs: [String] = []
     private var _peakConcurrentCount: Int = 0
     private var _pauseResumeDataByID: [String: Data] = [:]
+    private var _heldPauses: [@Sendable () -> Void]?
     private var _reconnectedOSActiveIDs: [String] = []
     private var _reconnectCallCount: Int = 0
 
@@ -67,6 +68,19 @@ private final class MockDownloadTransport: DownloadTransport, @unchecked Sendabl
 
     func setPauseResumeData(_ data: Data, for id: String) {
         lock.withLock { _pauseResumeDataByID[id] = data }
+    }
+
+    /// From now on a paused transfer goes on until `endPausedTransfers()`.
+    func holdPauses() {
+        lock.withLock { _heldPauses = [] }
+    }
+
+    func endPausedTransfers() {
+        let held = lock.withLock {
+            defer { _heldPauses = [] }
+            return _heldPauses ?? []
+        }
+        for end in held { end() }
     }
 
     func setReconnectedOSActiveIDs(_ ids: [String]) {
@@ -102,13 +116,16 @@ private final class MockDownloadTransport: DownloadTransport, @unchecked Sendabl
     }
 
     func pauseDownload(id: String, completion: @escaping @Sendable (Data?) -> Void) {
-        let resumeData: Data? = lock.withLock {
+        let resumeData: Data?? = lock.withLock {
             _activeIDs.remove(id)
             _activeAttemptsByID.removeValue(forKey: id)
             _pausedIDs.append(id)
-            return _pauseResumeDataByID[id]
+            let resumeData = _pauseResumeDataByID[id]
+            guard _heldPauses != nil else { return .some(resumeData) }
+            _heldPauses?.append { completion(resumeData) }
+            return nil
         }
-        completion(resumeData)
+        if let resumeData { completion(resumeData) }
     }
 
     func cancelDownload(id: String) {
@@ -173,6 +190,10 @@ private final class StubbedTransferProtocol: URLProtocol {
 }
 
 struct DownloadEngineTests {
+    private func authorization(_ headerValue: String) -> SourceAuthorization? {
+        SourceAuthorization(headerValue: headerValue, sourceURL: URL(string: "https://example.com"))
+    }
+
     // MARK: - Test 1: Multi-edition download planner policies
 
     @Test func testMultiEditionDownloadPlannerPolicies() {
@@ -388,32 +409,32 @@ struct DownloadEngineTests {
             volumeID: "vol-1",
             editionKey: "raw",
             remoteURL: URL(string: "https://example.com/1.cbz")!,
-            authHeader: "Bearer tok-1"
+            authHeader: authorization("Bearer tok-1")
         )
         let id2 = try manager.enqueue(
             sourceID: "src-1",
             volumeID: "vol-2",
             editionKey: "raw",
             remoteURL: URL(string: "https://example.com/2.cbz")!,
-            authHeader: "Bearer tok-1"
+            authHeader: authorization("Bearer tok-1")
         )
         let id3 = try manager.enqueue(
             sourceID: "src-1",
             volumeID: "vol-3",
             editionKey: "raw",
             remoteURL: URL(string: "https://example.com/3.cbz")!,
-            authHeader: "Bearer tok-1"
+            authHeader: authorization("Bearer tok-1")
         )
         let id4 = try manager.enqueue(
             sourceID: "src-1",
             volumeID: "vol-4",
             editionKey: "raw",
             remoteURL: URL(string: "https://example.com/4.cbz")!,
-            authHeader: "Bearer tok-1"
+            authHeader: authorization("Bearer tok-1")
         )
 
         #expect(transport.startedRequests.map(\.id) == [id1, id2])
-        #expect(transport.startedRequests[0].authHeader == "Bearer tok-1")
+        #expect(transport.startedRequests[0].authHeader == authorization("Bearer tok-1"))
         #expect(transport.activeIDs == Set([id1, id2]))
         #expect(transport.peakConcurrentCount == 2)
 
@@ -740,7 +761,10 @@ struct DownloadEngineTests {
             for: DownloadRequest(
                 id: "dl-authed",
                 remoteURL: URL(string: "https://komga.example/books/1/file")!,
-                authHeader: "Basic dXNlcjpwYXNz",
+                authHeader: SourceAuthorization(
+                    headerValue: "Basic dXNlcjpwYXNz",
+                    sourceURL: URL(string: "https://komga.example/opds")
+                ),
                 resumeData: nil,
                 attempt: 1
             )
@@ -1054,7 +1078,12 @@ struct DownloadEngineTests {
             downloadsDirectory: downloadsDir,
             maxConcurrentDownloads: 2,
             authHeaderProvider: { sourceID in
-                sourceID == "src-1" ? "Basic ZnJlc2g6c2VjcmV0" : nil
+                sourceID == "src-1"
+                    ? SourceAuthorization(
+                        headerValue: "Basic ZnJlc2g6c2VjcmV0",
+                        sourceURL: URL(string: "https://example.com")
+                    )
+                    : nil
             }
         )
 
@@ -1067,7 +1096,7 @@ struct DownloadEngineTests {
         await Task.yield()
 
         #expect(transport.startedRequests.map(\.id) == [id2])
-        #expect(transport.startedRequests[0].authHeader == "Basic ZnJlc2g6c2VjcmV0")
+        #expect(transport.startedRequests[0].authHeader == authorization("Basic ZnJlc2g6c2VjcmV0"))
         #expect(manager.activeIDs == [id1, id2])
         #expect(manager.queuedIDs == [id3])
         #expect(manager.state(sourceID: "src-1", volumeID: "vol-3", editionKey: "raw") == .queued)
@@ -1890,7 +1919,199 @@ struct DownloadEngineTests {
         }
     }
 
+    // MARK: - Changing a source
+
+    private static let oldRequest = URL(string: "https://example.com/1.cbz")!
+
+    @Test("A change of a source is saved once every transfer of it has stopped, also one started meanwhile")
+    @MainActor func testChangeIsSavedAfterTheTransfersHaveStopped() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: tempDir,
+            maxConcurrentDownloads: 3
+        )
+        let first = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        let other = try manager.enqueue(sourceID: "src-2", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        transport.setPauseResumeData(Data("half".utf8), for: first)
+        transport.holdPauses()
+
+        var isSaved = false
+        let change = Task { try await manager.changeSource("src-1", movesAddress: false) { isSaved = true } }
+        try await waitUntil { transport.pausedIDs == [first] }
+        let second = try manager.enqueue(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw", remoteURL: Self.oldRequest)
+        #expect(transport.activeIDs == [other, second])
+        transport.endPausedTransfers()
+        try await waitUntil { transport.pausedIDs == [first, second] }
+        #expect(!isSaved)
+        transport.endPausedTransfers()
+        try await change.value
+
+        #expect(isSaved)
+        #expect(transport.pausedIDs == [first, second])
+        #expect(transport.activeIDs == [first, other, second])
+        #expect(transport.startedRequests.last { $0.id == first }?.resumeData == Data("half".utf8))
+        #expect(transport.startedRequests.filter { $0.id == other }.count == 1)
+    }
+
+    @Test("A download that is paused or deleted while its source changes stays so", arguments: [true, false])
+    @MainActor func testChangeLeavesWhatThePersonDidMeanwhile(movesAddress: Bool) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: tempDir
+        )
+        let paused = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        let deleted = try manager.enqueue(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw", remoteURL: Self.oldRequest)
+        transport.holdPauses()
+        let change = Task { try await manager.changeSource("src-1", movesAddress: movesAddress) {} }
+        try await waitUntil { Set(transport.pausedIDs) == [paused, deleted] }
+        try manager.pause(id: paused)
+        try manager.deleteDownload(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw")
+        transport.endPausedTransfers()
+        try await change.value
+
+        #expect(manager.record(for: paused)?.state == .paused)
+        #expect(manager.record(for: deleted)?.state == .remote)
+        #expect(transport.startedRequests.count == 2)
+    }
+
+    @Test("When a source moves, its waiting downloads are paused too, and those of other sources go on")
+    @MainActor func testMovePausesWaitingDownloads() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: tempDir,
+            maxConcurrentDownloads: 1
+        )
+        let running = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        let waiting = try manager.enqueue(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw", remoteURL: Self.oldRequest)
+        let other = try manager.enqueue(sourceID: "src-2", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        try await manager.changeSource("src-1", movesAddress: true) {}
+
+        #expect(manager.record(for: running)?.state == .paused)
+        #expect(manager.record(for: waiting)?.state == .paused)
+        #expect(manager.queuedIDs.isEmpty)
+        #expect(transport.startedRequests.map(\.id) == [running, other])
+    }
+
+    @Test("A change finds the transfers that an earlier launch left running", arguments: [true, false])
+    @MainActor func testChangeStopsTransfersFromAnEarlierLaunch(movesAddress: Bool) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DownloadStore(database: try DatabaseManager.inMemory())
+        for (volumeID, state) in [("vol-1", DownloadState.downloading(bytesReceived: 5, totalBytes: 10)), ("vol-2", .paused)] {
+            try store.enqueue(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", remoteURL: Self.oldRequest)
+            try store.updateState(sourceID: "src-1", volumeID: volumeID, editionKey: "raw", state: state)
+        }
+        let running = DownloadManager.downloadID(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")
+        let paused = DownloadManager.downloadID(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw")
+        let transport = MockDownloadTransport()
+        // Paused before the app had taken it up, so the system never heard of it.
+        transport.setReconnectedOSActiveIDs([running, paused])
+        let manager = DownloadManager(downloadStore: store, transport: transport, downloadsDirectory: tempDir)
+
+        try await manager.changeSource("src-1", movesAddress: movesAddress) {
+            #expect(transport.activeIDs.isEmpty)
+        }
+
+        #expect(Set(transport.pausedIDs) == [running, paused])
+        #expect(manager.record(for: paused)?.state == .paused)
+        #expect(transport.startedRequests.map(\.id) == (movesAddress ? [] : [running]))
+        #expect((manager.record(for: running)?.state == .paused) == movesAddress)
+    }
+
+    @Test("A file that has arrived is kept when its source changes", arguments: [true, false])
+    @MainActor func testChangeKeepsAFileThatHasArrived(movesAddress: Bool) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        )
+        let id = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        let file = tempDir.appendingPathComponent("arrived.tmp")
+        try makeValidZIP(at: file, entries: [("001.png", try makePNGData(width: 1, height: 1))])
+        transport.emitFinished(id: id, temporaryFileURL: file)
+        try await manager.changeSource("src-1", movesAddress: movesAddress) {}
+        await manager.waitForPendingCommits()
+
+        #expect(manager.record(for: id)?.state.isCompleted == true)
+        #expect(transport.startedRequests.count == 1)
+    }
+
+    @Test("A download asked for at another address does not go on from the file at the one before")
+    @MainActor func testNewAddressDropsResumeData() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: tempDir,
+            maxConcurrentDownloads: 1
+        )
+        let id = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: Self.oldRequest)
+        transport.setPauseResumeData(Data("half".utf8), for: id)
+        try manager.pause(id: id)
+        let other = try manager.enqueue(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw", remoteURL: Self.oldRequest)
+        try manager.resume(id: id)
+        let moved = URL(string: "https://example.com/moved/1.cbz")!
+        let series = DirectionContext(target: .series(5), libraries: [.library(1)])
+        _ = try manager.enqueue(
+            sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: moved, directionContext: series
+        )
+        try manager.pause(id: other)
+
+        #expect(transport.startedRequests.last?.remoteURL == moved)
+        #expect(transport.startedRequests.last?.resumeData == nil)
+        #expect(manager.record(for: id)?.directionContext == series)
+    }
+
+    @Test("A download still knows its series when its source has changed", arguments: [true, false])
+    @MainActor func testChangeKeepsTheSeriesOfADownload(movesAddress: Bool) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DownloadStore(database: try DatabaseManager.inMemory())
+        let manager = DownloadManager(
+            downloadStore: store,
+            transport: MockDownloadTransport(),
+            downloadsDirectory: tempDir,
+            maxConcurrentDownloads: 1
+        )
+        let contexts = [5, 6].map { DirectionContext(target: .series($0), libraries: [.library(1)]) }
+        let ids = try zip(["running", "waiting"], contexts).map { volumeID, context in
+            try manager.enqueue(
+                sourceID: "src-1", volumeID: volumeID, editionKey: "raw", remoteURL: Self.oldRequest, directionContext: context
+            )
+        }
+        try await manager.changeSource("src-1", movesAddress: movesAddress) {}
+
+        #expect(ids.map { manager.record(for: $0)?.directionContext } == contexts)
+        let stored = try store.fetchAll()
+        #expect(ids.map { id in stored.first { $0.id == id }?.directionContext } == contexts)
+    }
+
     // MARK: - Helpers
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<1500 where !condition() {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(condition())
+    }
 
     private func setDownloadRowsWritable(_ writable: Bool, in db: DatabaseManager) throws {
         try db.dbQueue.write { db in

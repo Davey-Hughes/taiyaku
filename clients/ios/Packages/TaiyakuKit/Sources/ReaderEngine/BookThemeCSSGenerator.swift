@@ -58,7 +58,7 @@ public struct BookViewportMetrics: Sendable, Equatable, Hashable {
 /// Pure-Swift stylesheet, bridge script, and zero-FOUC HTML injector for the EPUB reader.
 public enum BookThemeCSSGenerator {
     public static let styleElementID = "taiyaku-reader-style"
-    public static let scriptElementID = "taiyaku-reader-script"
+    static let noScriptElementName = "taiyaku-noscript"
     public static let searchHitClassName = "taiyaku-search-hit"
     public static let uprightClassName = "taiyaku-upright"
     public static let twoColumnMinWidth: Double = 760.0
@@ -224,6 +224,9 @@ public enum BookThemeCSSGenerator {
         pre, code {
           white-space: pre-wrap !important;
           overflow-wrap: break-word !important;
+        }
+        \(noScriptElementName) {
+          display: block;
         }
         ruby rt {
           line-height: 1.0 !important;
@@ -465,7 +468,7 @@ public enum BookThemeCSSGenerator {
         }
     }
 
-    /// Lightweight inline JavaScript bridge for pagination math, axis-aware vertical/RTL scrolling,
+    /// Lightweight JavaScript bridge for pagination math, axis-aware vertical/RTL scrolling,
     /// anchor-preserving live reflow, tate-chu-yoko upright numbers, and link-safe tap reporting.
     public static func makeBridgeScript(
         viewportWidth: Double,
@@ -481,7 +484,8 @@ public enum BookThemeCSSGenerator {
         let verticalLiteral = isVertical ? "true" : "false"
         return """
         (function() {
-          if (window.__taiyakuReader) { return; }
+          // An element with this id answers to the same name on window without being the bridge.
+          if (Object.prototype.hasOwnProperty.call(window, '__taiyakuReader')) { return; }
           var state = {
             viewportWidth: \(widthStr),
             viewportHeight: \(heightStr),
@@ -769,7 +773,7 @@ public enum BookThemeCSSGenerator {
           }
 
           var SEARCH_SKIP_TAGS = {
-            head: true, script: true, style: true, noscript: true, svg: true, rt: true, rp: true
+            head: true, script: true, style: true, noscript: true, '\(noScriptElementName)': true, svg: true, rt: true, rp: true
           };
           var SEARCH_PRESERVE_TAGS = {
             pre: true, code: true
@@ -1379,6 +1383,154 @@ public enum BookThemeCSSGenerator {
             handleTapAt: handleTapAt
           };
 
+          // Runs a step that the chapter can be read without, so that no chapter can make it stop the bridge.
+          function attempt(step) {
+            try { step(); } catch (_) {}
+          }
+
+          // A form with the name of a method hides that method of document, in this world too.
+          function findAll(selector) {
+            return Array.from(Document.prototype.querySelectorAll.call(document, selector));
+          }
+
+          // WebKit never displays <noscript>, though the chapter's scripts are off. The element that takes
+          // its place has a name of its own because search leaves out both, as the app's index does.
+          function showTextForReadersWithoutScripts() {
+            var blocks = findAll('body noscript');
+            if (blocks.length === 0) { return; }
+            // A parser that takes scripts to be on keeps the content as source text. Turning off only the
+            // chapter's own scripts does not have to change what the parser takes them to be.
+            var sample = document.createElement('div');
+            sample.innerHTML = '<noscript><b></b></noscript>';
+            var isSource = !sample.querySelector('b');
+            blocks.forEach(function(block) {
+              var shown = document.createElement('\(noScriptElementName)');
+              if (isSource) {
+                shown.innerHTML = block.textContent;
+              } else {
+                shown.append.apply(shown, Array.from(block.childNodes));
+              }
+              block.replaceWith(shown);
+            });
+          }
+          attempt(showTextForReadersWithoutScripts);
+
+          // Text that a browser keeps for itself, or shows only when asked, whatever the chapter's style says.
+          // That of <noscript> may say no more than that the chapter wants scripts.
+          var TEXT_NOT_FOR_READING = 'script, style, noscript, \(noScriptElementName), template, rt, rp, select,'
+            + ' textarea, audio, video, canvas, object, iframe, dialog:not([open]), details:not([open]) > :not(summary),'
+            + ' svg title, svg desc, svg metadata, svg defs, svg symbol';
+
+          function makeSightCheck() {
+            var ax = makeAxis();
+            var known = new Map();
+
+            // A style that fades something in starts from nothing and needs no script.
+            function isAnimated(el) {
+              return el.getAnimations().some(function(animation) { return animation.playState === 'running'; });
+            }
+
+            function hidesItsContent(el) {
+              var style = getComputedStyle(el);
+              if (parseFloat(style.opacity) === 0 && !isAnimated(el)) { return true; }
+              if (style.contentVisibility === 'hidden' || /^(inset\\((50|100)%|circle\\(0)/.test(style.clipPath)) {
+                return true;
+              }
+              if (style.overflow === 'visible' || style.display === 'inline' || !(el instanceof HTMLElement)
+                || el === document.body || el === document.documentElement) {
+                return false;
+              }
+              var box = el.getClientRects()[0];
+              return !!box && (box.width <= 1 || box.height <= 1);
+            }
+
+            function isInSight(el) {
+              if (!el) { return true; }
+              if (!known.has(el)) {
+                known.set(el, !hidesItsContent(el) && isInSight(el.parentElement));
+              }
+              return known.get(el);
+            }
+
+            function isShown(el, rects) {
+              if (getComputedStyle(el).visibility !== 'visible' && !isAnimated(el)) { return false; }
+              return Array.from(rects).some(function(rect) {
+                var isOnPage = ax.isVertical
+                  ? rect.left + getScrollX() < ax.w
+                  : rect.right + getScrollX() > 0;
+                return rect.width > 0 && rect.height > 0 && isOnPage && rect.bottom + getScrollY() > 0;
+              }) && isInSight(el);
+            }
+
+            return {
+              showsText: function(node) {
+                var style = getComputedStyle(node.parentElement);
+                var isTransparent = /^rgba\\(.*, 0\\)$/.test(style.webkitTextFillColor);
+                if (isTransparent && style.webkitBackgroundClip !== 'text') { return false; }
+                var range = new Range();
+                range.selectNodeContents(node);
+                return isShown(node.parentElement, range.getClientRects());
+              },
+              showsElement: function(el) { return isShown(el, el.getClientRects()); }
+            };
+          }
+
+          function showsPicture(sight) {
+            return findAll('img, svg, video, audio, iframe, object, embed, input, select, textarea').some(function(el) {
+              var tag = searchTagName(el);
+              if (tag === 'img' && !el.complete) { return el.getClientRects().length > 0; }
+              if (!sight.showsElement(el)) { return false; }
+              if (tag === 'img') { return el.naturalWidth > 0; }
+              if (tag !== 'svg') { return true; }
+              var box = el.getBBox();
+              return box.width > 0 || box.height > 0;
+            }) || findAll('body *').some(function(el) {
+              return getComputedStyle(el).backgroundImage.indexOf('url(') !== -1 && sight.showsElement(el);
+            });
+          }
+
+          function undoHiding(elements) {
+            var changes = [];
+            elements.forEach(function(el) {
+              var style = getComputedStyle(el);
+              if (style.display === 'none') { changes.push([el, 'display', 'revert']); }
+              if (style.visibility !== 'visible') { changes.push([el, 'visibility', 'visible']); }
+              if (parseFloat(style.opacity) === 0) { changes.push([el, 'opacity', '1']); }
+            });
+            elements.forEach(function(el) { el.removeAttribute('hidden'); });
+            changes.forEach(function(change) { change[0].style.setProperty(change[1], change[2], 'important'); });
+          }
+
+          function removeChapterStyle() {
+            findAll('style, link').forEach(function(el) {
+              if (el.id !== '\(styleElementID)') { el.remove(); }
+            });
+            findAll('[style]').forEach(function(el) { el.removeAttribute('style'); });
+          }
+
+          // A chapter that waits for a script to show its text stays blank, since none runs. A chapter that
+          // shows anything is left as its style says: what it hides, it hides on purpose.
+          function showTextOfBlankChapter() {
+            var sight = makeSightCheck();
+            var hidden = [];
+            var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var node;
+            while ((node = walker.nextNode())) {
+              if (!/\\S/.test(node.nodeValue) || node.parentElement.closest(TEXT_NOT_FOR_READING)) { continue; }
+              if (sight.showsText(node)) { return; }
+              hidden.push(node);
+            }
+            if (hidden.length === 0 || showsPicture(sight)) { return; }
+
+            var elements = new Set();
+            hidden.map(function(node) { return node.parentElement; }).concat(findAll('body img')).forEach(function(el) {
+              for (; el && !elements.has(el); el = el.parentElement) { elements.add(el); }
+            });
+            undoHiding(elements);
+            // There are more ways to hide text than can be undone one by one.
+            if (!hidden.every(makeSightCheck().showsText)) { removeChapterStyle(); }
+          }
+
           function notifyReady() {
             if (state.isVertical) {
               applyUprightNumbers();
@@ -1394,30 +1546,31 @@ public enum BookThemeCSSGenerator {
             });
           }
 
-          if (document.readyState === 'complete') {
+          // The reader gives up on a chapter that is not ready soon after its load has ended, and forgets the
+          // place to open it at. What takes long in a long chapter is done before that.
+          function finishLoading() {
+            attempt(showTextOfBlankChapter);
             requestAnimationFrame(notifyReady);
+          }
+
+          if (document.readyState === 'complete') {
+            finishLoading();
           } else {
-            window.addEventListener('load', function() {
-              requestAnimationFrame(notifyReady);
-            }, { once: true });
+            window.addEventListener('load', finishLoading, { once: true });
           }
         })();
         """
     }
 
-    /// Injects viewport meta, reader `<style>`, and bridge `<script>` into raw XHTML/HTML bytes
-    /// before the first WebKit paint so dark/sepia themes render with zero flash of unstyled content.
+    /// Injects viewport meta and reader `<style>` into raw XHTML/HTML bytes before the first WebKit
+    /// paint so dark/sepia themes render with zero flash of unstyled content.
     public static func injectReaderAssets(
         into html: String,
-        css: String,
-        script: String
+        css: String
     ) -> String {
         let headInjection = """
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
         <style id="\(styleElementID)">\(css)</style>
-        """
-        let bodyInjection = """
-        <script id="\(scriptElementID)">\(script)</script>
         """
 
         var output = html
@@ -1428,12 +1581,6 @@ public enum BookThemeCSSGenerator {
             output.insert(contentsOf: "<head>\(headInjection)</head>", at: bodyOpen.lowerBound)
         } else {
             output = "\(headInjection)\n\(output)"
-        }
-
-        if let bodyClose = output.range(of: "</body>", options: .caseInsensitive) {
-            output.insert(contentsOf: "\n\(bodyInjection)\n", at: bodyClose.lowerBound)
-        } else {
-            output.append("\n\(bodyInjection)")
         }
 
         return output

@@ -14,6 +14,23 @@ You can leave out spaces and common punctuation (`oshinoko` finds `[Oshi no Ko]`
 
 Local imports, OPDS and offline Taiyaku search use titles and authors already cached in the app. In a selected Taiyaku library, cached volumes are searchable only if the app knows they belong to that library. Older servers supplement cached results with up to 20 series and 20 standalone books and may return a shared series when the matching volume is outside the selected library. OPDS search does not query the remote catalog.
 
+## Sign-in details and linked files
+
+A source's password, API key and session cookies go only to that source's own server: the scheme, host and port of its address. Feeds and manifests can link anywhere.
+
+- A link to another server, such as covers on a CDN, is fetched without them. If that server refuses, the message names it; a cover is simply missing. Your own server counts as another one when it writes its links under a name that is not in the source's address: use the name from the message in the address.
+- If the source's address is https, an `http://` link to the same host is fetched over https at the source's port.
+- If the source's address is http, they also go to https on the same host, at the same port number or at 443. Any other port counts as another server, because one machine can run several services.
+- A redirect to another server, or from https to http, drops them. A sign-in or download that fails for that reason asks you to check the source's address.
+- When you change a source's server, user name or password, its running downloads stop before the change is saved. After a change of user name or password they start again with the new one; after a change of server they stay paused, and its waiting downloads are paused too.
+- Cookies are kept in memory only, and dropped when you edit or delete the source. Downloads carry no cookies: behind a gate that needs them, a book can be read but not downloaded.
+
+## What an EPUB can do
+
+A book shows only what its own file holds. Its scripts do not run, and it loads nothing from the network: no images, styles, fonts, media, frames or connection hints. A chapter stays on screen until you leave it: it cannot load itself again or replace itself with another page, inside the book or outside it. A frame whose page is written in the chapter itself (`srcdoc`) stays blank. A link you tap still opens another chapter or your browser.
+
+The text a book gives for readers without scripts (`<noscript>`) is shown. If a chapter hides all of its other text and shows no picture, as one that waits for a script does, the reader shows that text too. A chapter that shows anything keeps the rest hidden, as its style says. Text that a script would write is not shown.
+
 ## Prerequisites
 
 - macOS with Xcode 16+ / iOS 17+ SDK (verified with Xcode 27.2)
@@ -93,6 +110,7 @@ Reading direction controls apply to comics only (navigation, spreads, and the fi
 
 - **Taiyaku account sync:** Settings → Reading Direction lists each Taiyaku server by source name with its global default and per-library choices. Edits persist locally first and sync per verified server account via `/api/me/reading-direction`. Background refreshes take effect on the next reader open or volume handoff and never flip pages mid-session.
 - **Offline and older servers:** Edits made offline queue durably and reconcile on reconnect or source refresh. Downloads store their direction identity and library memberships for offline resolution; legacy downloads without recoverable identity remain *This session only* until the catalog identifies them. Older Taiyaku servers without `/api/me/reading-direction` stay usable in local-only mode (indicated in Settings → Reading Direction) and are rechecked on source refresh.
+- **Editing a source:** After a change of address, choices that were not sent yet are dropped, because the new address can be another server. After a change of user name or password they are sent once the server confirms the same account. Choices made in local-only mode, and those made before the server had answered to the sign-in that is being replaced, are dropped. For a source without a sign-in, a new name drops these too.
 - **OPDS and local imports:** Non-Taiyaku sources live under *On This Device* in Settings → Reading Direction, share the device default, count each source as one library, and never send reading-direction network requests.
 
 ## UI & Liquid Glass Design Conventions

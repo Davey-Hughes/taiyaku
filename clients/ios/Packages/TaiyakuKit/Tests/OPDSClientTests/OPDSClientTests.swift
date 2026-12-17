@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import ImageIO
 import Testing
+import TestSupport
 import UniformTypeIdentifiers
 @testable import ArchiveReader
 @testable import CoreModels
@@ -232,7 +233,7 @@ struct OPDSClientTests {
         // 1. Raw OPDSFeed preserves navigation, groups, and publications with resolved links.
         let (version, feed) = try await adapter.detectAndFetchFeed(
             url: rootURL,
-            authHeader: "Basic dXNlcjpwYXNz"
+            authHeader: authorization("Basic dXNlcjpwYXNz", host: host)
         )
         #expect(version == .v2)
         #expect(feed.title == "Komga OPDS 2.0")
@@ -255,7 +256,7 @@ struct OPDSClientTests {
         let index = try await adapter.buildLibraryIndex(
             rootURL: rootURL,
             sourceID: "komga-1",
-            authHeader: "Basic dXNlcjpwYXNz"
+            authHeader: authorization("Basic dXNlcjpwYXNz", host: host)
         )
         #expect(index.series.count == 1)
         let series = try #require(index.series.first)
@@ -760,7 +761,7 @@ struct OPDSClientTests {
         ]
         let opds2Provider = OPDSRemotePageProvider(
             pageLinks: opds2Links,
-            authHeader: "Basic dGVzdA==",
+            authHeader: authorization("Basic dGVzdA==", host: host),
             session: session
         )
         #expect(opds2Provider.pageCount == 2)
@@ -788,7 +789,7 @@ struct OPDSClientTests {
             pseStreamTemplate: "https://\(host)/pse/book/1/pages/{pageNumber}?zero_based=true",
             pageCount: 2,
             zeroBased: true,
-            authHeader: "Basic dGVzdA==",
+            authHeader: authorization("Basic dGVzdA==", host: host),
             session: session
         )
         #expect(pseProvider.pageCount == 2)
@@ -809,7 +810,7 @@ struct OPDSClientTests {
             readingOrder: opds2Links
         )
         let adapter = OPDSAdapter(session: session)
-        let fromManifest = try adapter.makePageProvider(for: manifestPub, authHeader: "Basic dGVzdA==")
+        let fromManifest = try adapter.makePageProvider(for: manifestPub, authHeader: authorization("Basic dGVzdA==", host: host))
         #expect(fromManifest.pageCount == 2)
         #expect(try await fromManifest.pageData(at: 0) == pngPage0)
 
@@ -827,7 +828,7 @@ struct OPDSClientTests {
                 ),
             ]
         )
-        let fromPSE = try adapter.makePageProvider(for: psePub, authHeader: "Basic dGVzdA==")
+        let fromPSE = try adapter.makePageProvider(for: psePub, authHeader: authorization("Basic dGVzdA==", host: host))
         #expect(fromPSE.pageCount == 2)
         #expect(try await fromPSE.pageData(at: 1) == pngPage1)
     }
@@ -1221,7 +1222,7 @@ struct OPDSClientTests {
         let index = try await adapter.buildLibraryIndex(
             rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
             sourceID: "opds-src",
-            authHeader: "Basic dXNlcjpwYXNz"
+            authHeader: authorization("Basic dXNlcjpwYXNz", host: host)
         )
 
         let pseVol = try #require(index.volumes.first { $0.id == "opds-src:vol:pub-pse" })
@@ -1230,7 +1231,7 @@ struct OPDSClientTests {
         #expect(pseMeta.psePageCount == 3)
         #expect(pseMeta.pseZeroBased == false)
         #expect(pseMeta.hasDirectStream == true)
-        let pseProvider = try adapter.makePageProvider(for: pseMeta, authHeader: "Basic dXNlcjpwYXNz")
+        let pseProvider = try adapter.makePageProvider(for: pseMeta, authHeader: authorization("Basic dXNlcjpwYXNz", host: host))
         #expect(pseProvider.pageCount == 3)
         #expect(try await pseProvider.pageData(at: 0) == pngData)
 
@@ -1240,7 +1241,7 @@ struct OPDSClientTests {
         #expect(orderMeta.readingOrder[0].url.absoluteString == "https://\(host)/pages/0.png")
         #expect(orderMeta.readingOrder[0].width == 800)
         #expect(orderMeta.readingOrder[0].height == 1200)
-        let orderProvider = try adapter.makePageProvider(for: orderMeta, authHeader: "Basic dXNlcjpwYXNz")
+        let orderProvider = try adapter.makePageProvider(for: orderMeta, authHeader: authorization("Basic dXNlcjpwYXNz", host: host))
         #expect(orderProvider.pageCount == 2)
         #expect(try await orderProvider.pageDimensions(at: 0)?.width == 800)
         #expect(try await orderProvider.pageData(at: 0) == pngData)
@@ -1284,7 +1285,7 @@ struct OPDSClientTests {
         let adapter = OPDSAdapter(session: session)
         let pub = try await adapter.fetchPublicationManifest(
             url: URL(string: "https://\(host)/opds/v2/books/42/manifest")!,
-            authHeader: "Basic dXNlcjpwYXNz"
+            authHeader: authorization("Basic dXNlcjpwYXNz", host: host)
         )
 
         let acceptHeader = try #require(capturedAccept.get())
@@ -1815,11 +1816,12 @@ struct OPDSClientTests {
 
     @Test func testAuthenticatedSessionPoolIsolatesCredentialsAndNeverUsesSharedCookies() throws {
         let pool = AuthenticatedSessionPool()
-        let authA = "Basic dXNlcjE6cGFzczE="
-        let authB = "Basic dXNlcjI6cGFzczI="
+        let authA = authorization("Basic dXNlcjE6cGFzczE=", host: "komga.example")
+        let authB = authorization("Basic dXNlcjI6cGFzczI=", host: "komga.example")
+        let noCredential = authorization("", host: "komga.example")
 
         #expect(AuthenticatedSessionPool.authFingerprint(for: nil) == "none")
-        #expect(AuthenticatedSessionPool.authFingerprint(for: "") == "none")
+        #expect(AuthenticatedSessionPool.authFingerprint(for: noCredential) == "none")
         #expect(AuthenticatedSessionPool.authFingerprint(for: authA) != "none")
         #expect(AuthenticatedSessionPool.authFingerprint(for: authA) != AuthenticatedSessionPool.authFingerprint(for: authB))
 
@@ -1839,7 +1841,7 @@ struct OPDSClientTests {
         #expect(storageA !== storageB)
 
         let unauthedNil = pool.session(for: nil)
-        let unauthedEmpty = pool.session(for: "")
+        let unauthedEmpty = pool.session(for: noCredential)
         #expect(unauthedNil === pool.cookieLessSession)
         #expect(unauthedEmpty === pool.cookieLessSession)
         #expect(unauthedNil !== sessionA1)
@@ -1921,10 +1923,10 @@ struct OPDSClientTests {
         let feedURL = URL(string: "https://\(host)/feed")!
         let manifestURL = URL(string: "https://\(host)/manifest")!
         let pageURL = URL(string: "https://\(host)/page/0.png")!
-        let auth = "Basic dXNlcjpwYXNz"
+        let auth = authorization("Basic dXNlcjpwYXNz", host: host)
 
         _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: nil)
-        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: "")
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authorization("", host: host))
         _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: auth)
         _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: auth, allowCookies: false)
         _ = try await adapter.fetchPublicationManifest(url: manifestURL, authHeader: nil)
@@ -1950,22 +1952,12 @@ struct OPDSClientTests {
         #expect(snapshot[7].cachePolicy == .reloadIgnoringLocalCacheData)
     }
 
-    @Test(
-        .enabled(
-            if: ProcessInfo.processInfo.environment["TAIYAKU_SKIP_LOOPBACK_TESTS"] != "1",
-            "Skipped when TAIYAKU_SKIP_LOOPBACK_TESTS=1 because the sandboxed macOS runner blocks 127.0.0.1; run locally when AuthenticatedSessionPool or cookie handling changes."
-        )
-    )
+    @Test(.needsLoopback)
     func testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession() async throws {
         let authA = "Basic \(Data("alice:secretA-\(UUID().uuidString)".utf8).base64EncodedString())"
         let authB = "Basic \(Data("bob:secretB-\(UUID().uuidString)".utf8).base64EncodedString())"
         let sessionCookieA = "KOMGA-SESSION=session-a-\(UUID().uuidString)"
         let staleSharedCookieValue = "stale-shared-\(UUID().uuidString)"
-
-        defer {
-            AuthenticatedSessionPool.shared.invalidate(authHeader: authA)
-            AuthenticatedSessionPool.shared.invalidate(authHeader: authB)
-        }
 
         final class RecordedList: @unchecked Sendable {
             private let lock = NSLock()
@@ -2022,6 +2014,12 @@ struct OPDSClientTests {
         let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
         let feedURL = baseURL.appendingPathComponent("opds/v2/catalog")
         let coverURL = baseURL.appendingPathComponent("cover")
+        let sourceA = SourceAuthorization(headerValue: authA, sourceURL: feedURL)
+        let sourceB = SourceAuthorization(headerValue: authB, sourceURL: feedURL)
+        defer {
+            AuthenticatedSessionPool.shared.invalidate(authHeader: sourceA)
+            AuthenticatedSessionPool.shared.invalidate(authHeader: sourceB)
+        }
 
         // Plant a stale KOMGA-SESSION cookie in persistent HTTPCookieStorage.shared.
         let staleCookie = try #require(
@@ -2043,7 +2041,7 @@ struct OPDSClientTests {
         }
 
         // 2. Authenticated feed fetch sets KOMGA-SESSION in authA's ephemeral jar, not HTTPCookieStorage.shared.
-        let (_, feedA) = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authA)
+        let (_, feedA) = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: sourceA)
         #expect(feedA.title == "Komga A")
         let sharedCookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
         #expect(!sharedCookies.contains { $0.value == sessionCookieA.replacingOccurrences(of: "KOMGA-SESSION=", with: "") })
@@ -2053,18 +2051,18 @@ struct OPDSClientTests {
         coverRequest.httpMethod = "GET"
         coverRequest.setValue(authA, forHTTPHeaderField: "Authorization")
         coverRequest.httpShouldHandleCookies = true
-        let (_, coverResp) = try await AuthenticatedSessionPool.shared.data(for: coverRequest, authHeader: authA)
+        let (_, coverResp) = try await AuthenticatedSessionPool.shared.data(for: coverRequest, authHeader: sourceA)
         #expect((coverResp as? HTTPURLResponse)?.statusCode == 200)
 
         // 4. Different credentials (authB) must NOT receive authA's KOMGA-SESSION cookie.
-        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authB)
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: sourceB)
 
         // 5. Test Connection (allowCookies: false) with authA must NOT send authA's cached cookie.
-        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authA, allowCookies: false)
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: sourceA, allowCookies: false)
 
         // 6. After invalidating authA, the next request with authA must NOT send the evicted cookie.
-        AuthenticatedSessionPool.shared.invalidate(authHeader: authA)
-        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: authA)
+        AuthenticatedSessionPool.shared.invalidate(authHeader: sourceA)
+        _ = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: sourceA)
 
         let requests = recordedCookiesByPath.snapshot
 
@@ -2097,6 +2095,7 @@ struct OPDSClientTests {
         let pool = AuthenticatedSessionPool(protocolClasses: [OPDSMockURLProtocol.self])
         let auth = "Basic \(Data("stress:secret-\(UUID().uuidString)".utf8).base64EncodedString())"
         let url = URL(string: "http://\(host)/ping")!
+        let source = SourceAuthorization(headerValue: auth, sourceURL: url)
 
         try await withThrowingTaskGroup(of: Int.self) { group in
             for _ in 0..<24 {
@@ -2104,11 +2103,11 @@ struct OPDSClientTests {
                     var req = URLRequest(url: url)
                     req.httpMethod = "GET"
                     req.setValue(auth, forHTTPHeaderField: "Authorization")
-                    let (_, response) = try await pool.data(for: req, authHeader: auth)
+                    let (_, response) = try await pool.data(for: req, authHeader: source)
                     return (response as? HTTPURLResponse)?.statusCode ?? 0
                 }
                 group.addTask {
-                    pool.invalidate(authHeader: auth)
+                    pool.invalidate(authHeader: source)
                     return 200
                 }
             }
@@ -2119,6 +2118,10 @@ struct OPDSClientTests {
     }
 
     // MARK: - Test Helpers
+
+    private func authorization(_ headerValue: String, host: String) -> SourceAuthorization? {
+        SourceAuthorization(headerValue: headerValue, sourceURL: URL(string: "https://\(host)"))
+    }
 
     private func makeMockSession(
         handler: @escaping OPDSMockURLProtocol.Handler

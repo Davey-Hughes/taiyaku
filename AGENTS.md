@@ -18,10 +18,10 @@ comes next. This file adds the conventions and traps they leave out.
   the standing corpus checks. Published pages are never committed; fixtures
   are generated or transcribed.
 - `.forgejo/workflows/ios.yml` runs the `TaiyakuKit` SwiftPM unit tests (with
-  `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping the loopback cookie test) and an
-  XcodeGen iOS Simulator app build on an optional macOS runner; it does not gate
-  merges or `ci.yml`. Simulator tests and the loopback cookie test stay local
-  (`clients/ios/README.md`).
+  `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping those that start a server on
+  `127.0.0.1`) and an XcodeGen iOS Simulator app build on an optional macOS
+  runner; it does not gate merges or `ci.yml`. Simulator tests
+  (`clients/ios/README.md`) and the loopback tests (docs/ci.md) stay local.
 - In a second worktree, copy `web/node_modules` rather than symlinking it:
   the fonts and licence texts resolve inside it, and Vite will not serve
   them through a link.

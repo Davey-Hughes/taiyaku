@@ -1,10 +1,13 @@
+import CoreModels
 import CryptoKit
 import Foundation
 
 /// Provides ephemeral, in-memory `URLSession`s scoped by credential fingerprint so authenticated
-/// OPDS feeds, covers, and streamed pages share a server session cookie without touching
+/// requests to a source, its covers, and streamed pages share a server session cookie without touching
 /// `HTTPCookieStorage.shared`, while unauthenticated or explicitly cookie-less requests never
-/// store or replay cookies.
+/// store or replay cookies. A request to a server other than the credential's own counts as
+/// unauthenticated. A source without a credential gets a session too when its authorization
+/// `keepsCookies`.
 public final class AuthenticatedSessionPool: @unchecked Sendable {
     public static let shared = AuthenticatedSessionPool()
 
@@ -60,12 +63,15 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
         withExtendedLifetime(sessions) {}
     }
 
-    /// Returns a stable lowercase SHA-256 hex fingerprint of `authHeader`, or `"none"` when absent.
-    public static func authFingerprint(for authHeader: String?) -> String {
-        guard let authHeader, !authHeader.isEmpty else {
+    /// Returns a stable lowercase SHA-256 hex fingerprint of `authHeader`, or `"none"` when it has no session.
+    ///
+    /// The server is part of it: cookies ignore ports, so two servers on one host that take the same
+    /// password would otherwise be sent each other's session cookie.
+    public static func authFingerprint(for authHeader: SourceAuthorization?) -> String {
+        guard let authHeader, authHeader.keepsCookies else {
             return "none"
         }
-        let digest = SHA256.hash(data: Data(authHeader.utf8))
+        let digest = SHA256.hash(data: Data("\(authHeader.origin)\0\(authHeader.headerValue ?? "")".utf8))
         var bytes: [UInt8] = []
         bytes.reserveCapacity(64)
         for byte in digest {
@@ -75,8 +81,8 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private func managedSession(for authHeader: String?) -> ManagedSession? {
-        guard let authHeader, !authHeader.isEmpty else {
+    private func managedSession(for authHeader: SourceAuthorization?) -> ManagedSession? {
+        guard let authHeader, authHeader.keepsCookies else {
             return nil
         }
         let fingerprint = Self.authFingerprint(for: authHeader)
@@ -98,11 +104,21 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
         }
     }
 
+    private func managedSession(
+        for authHeader: SourceAuthorization?,
+        reaching url: URL?
+    ) -> ManagedSession? {
+        guard let authHeader, let url, authHeader.covers(url) else {
+            return nil
+        }
+        return managedSession(for: authHeader)
+    }
+
     /// Returns the ephemeral `URLSession` isolated to `authHeader`, or `cookieLessSession` when
     /// `authHeader` is absent or empty. Prefer `data(for:authHeader:allowCookies:)` or
     /// `download(for:authHeader:)` for network requests so the session stays retained across
     /// concurrent `invalidate(...)` calls.
-    public func session(for authHeader: String?) -> URLSession {
+    public func session(for authHeader: SourceAuthorization?) -> URLSession {
         managedSession(for: authHeader)?.session ?? cookieLessSession
     }
 
@@ -111,32 +127,32 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
     /// task creation.
     public func data(
         for request: URLRequest,
-        authHeader: String?,
+        authHeader: SourceAuthorization?,
         allowCookies: Bool = true
     ) async throws -> (Data, URLResponse) {
-        guard allowCookies, let managed = managedSession(for: authHeader) else {
-            return try await cookieLessSession.data(for: request)
+        guard allowCookies, let managed = managedSession(for: authHeader, reaching: request.url) else {
+            return try await cookieLessSession.data(for: request, authorization: authHeader)
         }
         defer { withExtendedLifetime(managed) {} }
-        return try await managed.session.data(for: request)
+        return try await managed.session.data(for: request, authorization: authHeader)
     }
 
     /// Executes a `download(for:)` request while retaining the credential-scoped `ManagedSession`.
     public func download(
         for request: URLRequest,
-        authHeader: String?
+        authHeader: SourceAuthorization?
     ) async throws -> (URL, URLResponse) {
-        guard let managed = managedSession(for: authHeader) else {
-            return try await cookieLessSession.download(for: request)
+        guard let managed = managedSession(for: authHeader, reaching: request.url) else {
+            return try await cookieLessSession.download(for: request, authorization: authHeader)
         }
         defer { withExtendedLifetime(managed) {} }
-        return try await managed.session.download(for: request)
+        return try await managed.session.download(for: request, authorization: authHeader)
     }
 
     /// Evicts the ephemeral session for `authHeader`; its underlying `URLSession` invalidates once
     /// all in-flight callers finish.
-    public func invalidate(authHeader: String?) {
-        guard let authHeader, !authHeader.isEmpty else {
+    public func invalidate(authHeader: SourceAuthorization?) {
+        guard let authHeader, authHeader.keepsCookies else {
             return
         }
         let fingerprint = Self.authFingerprint(for: authHeader)

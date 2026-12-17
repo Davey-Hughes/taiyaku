@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreModels
 import Foundation
 import OPDSClient
 
@@ -11,18 +12,18 @@ import UIKit
 /// Computes deterministic, non-secret cache and task identifiers incorporating credential fingerprints.
 public enum CoverImageCacheKey {
     /// Returns a stable SHA-256 hex fingerprint of `authHeader`, or `"none"` when absent.
-    public static func authFingerprint(for authHeader: String?) -> String {
+    public static func authFingerprint(for authHeader: SourceAuthorization?) -> String {
         AuthenticatedSessionPool.authFingerprint(for: authHeader)
     }
 
     /// Returns the cache key for `(url, authHeader)`, or `nil` when `url` is absent.
-    public static func cacheKey(url: URL?, authHeader: String?) -> String? {
+    public static func cacheKey(url: URL?, authHeader: SourceAuthorization?) -> String? {
         guard let url else { return nil }
         return "\(url.absoluteString)|\(authFingerprint(for: authHeader))"
     }
 
     /// Returns a SwiftUI `.task(id:)` identifier that invalidates whenever `url` or `authHeader` changes.
-    public static func taskIdentifier(url: URL?, authHeader: String?) -> String {
+    public static func taskIdentifier(url: URL?, authHeader: SourceAuthorization?) -> String {
         "\(url?.absoluteString ?? "")|\(authFingerprint(for: authHeader))"
     }
 }
@@ -31,15 +32,9 @@ public enum CoverImageCacheKey {
 /// `URLCache.shared` and `HTTPCookieStorage.shared` never leak responses or cookies across
 /// credential changes (`CoverImageCache` caches decoded images).
 public enum CoverImageRequestBuilder {
-    public static func makeRequest(url: URL, authHeader: String?) -> URLRequest {
-        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+    public static func makeRequest(url: URL, authHeader: SourceAuthorization?) -> URLRequest {
+        var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.httpShouldHandleCookies = hasAuth
-        if let authHeader, !authHeader.isEmpty {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
         return request
     }
 
@@ -47,7 +42,7 @@ public enum CoverImageRequestBuilder {
         AuthenticatedSessionPool.shared.cookieLessSession
     }
 
-    public static func session(for authHeader: String?) -> URLSession {
+    public static func session(for authHeader: SourceAuthorization?) -> URLSession {
         AuthenticatedSessionPool.shared.session(for: authHeader)
     }
 }
@@ -168,7 +163,7 @@ public struct AuthenticatedCoverImage: View {
     @Environment(AppEnvironment.self) private var appEnvironment: AppEnvironment?
 
     private let url: URL?
-    private let authHeader: String?
+    private let authHeader: SourceAuthorization?
     private let title: String
     private let author: String?
     private let cornerRadius: CGFloat
@@ -180,7 +175,7 @@ public struct AuthenticatedCoverImage: View {
 
     public init(
         url: URL?,
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         title: String = "",
         author: String? = nil,
         cornerRadius: CGFloat = 8,

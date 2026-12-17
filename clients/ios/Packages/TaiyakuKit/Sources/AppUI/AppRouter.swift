@@ -1079,6 +1079,8 @@ public final class AppEnvironment {
     @ObservationIgnored private var workDetailCache: [String: TaiyakuWorkDetail] = [:]
     @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
     @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
+    /// The last edit of each source that is not saved yet, by source ID.
+    @ObservationIgnored private var sourceEdits: [String: Task<Source, any Error>] = [:]
     @ObservationIgnored private var activeRefreshCount: Int = 0
     @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
     @ObservationIgnored private var shouldReportActiveRefreshAllErrors: Bool = false
@@ -1113,7 +1115,7 @@ public final class AppEnvironment {
         let coordinator = DirectionCoordinator(
             store: dirStore,
             userDefaults: userDefaults,
-            urlSession: urlSession ?? .shared,
+            urlSession: urlSession,
             deviceDefault: { loadedPreferences.readingDirection }
         )
         self.directionCoordinator = coordinator
@@ -1129,7 +1131,10 @@ public final class AppEnvironment {
                 else {
                     return nil
                 }
-                return stored.authorizationHeaderValue
+                return SourceAuthorization(
+                    headerValue: stored.authorizationHeaderValue,
+                    sourceURL: source.baseURL
+                )
             }
         )
         self.credentials = credentials
@@ -1174,10 +1179,6 @@ public final class AppEnvironment {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("EPUBCache", isDirectory: true)
-    }
-
-    private var taiyakuURLSession: URLSession {
-        customURLSession ?? .shared
     }
 
     public func makeOPDSAdapter() -> OPDSAdapter {
@@ -1276,7 +1277,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: taiyakuURLSession
+            session: customURLSession
         )
         return try await client.searchLibrary(query: query, libraryID: target.libraryID)
     }
@@ -1354,14 +1355,30 @@ public final class AppEnvironment {
         return cachedAuth(for: authRef)?.credentials
     }
 
-    public func authHeader(for sourceID: String) -> String? {
+    public func authHeader(for sourceID: String) -> SourceAuthorization? {
         guard let source = source(id: sourceID) else { return nil }
         return authHeader(for: source)
     }
 
-    public func authHeader(for source: Source) -> String? {
-        guard let authRef = source.authRef else { return nil }
-        return cachedAuth(for: authRef)?.authorizationHeader
+    public func authHeader(for source: Source) -> SourceAuthorization? {
+        SourceAuthorization(
+            headerValue: source.authRef.flatMap { cachedAuth(for: $0)?.authorizationHeader },
+            sourceURL: source.baseURL,
+            keepsCookies: source.kind == .taiyaku
+        )
+    }
+
+    /// Whether `source` is no longer at the address it names, because it was edited or deleted since.
+    ///
+    /// Work that waits before it looks up the credential still has the source it began with. That address
+    /// may be another device's by now, and the stored credential is for the new one. So such work asks here
+    /// when it goes on, and ends as if it were cancelled: nothing is sent, stored or shown as an error.
+    ///
+    /// The path counts too: one host can run two servers under different paths, and a position sent to the
+    /// old one would never reach the new one. So does a trailing slash, which an OPDS address can need.
+    private func hasMoved(_ source: Source) -> Bool {
+        let stored = ((try? catalogStore.fetchSources()) ?? sources).first { $0.id == source.id }
+        return stored?.baseURL != source.baseURL
     }
 
     public func liveDownloadState(sourceID: String, volumeID: String, editionKey: String) -> DownloadState {
@@ -1457,7 +1474,8 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: .basic(username: trimmedUser, password: password),
-            session: taiyakuURLSession
+            session: customURLSession,
+            sessions: AuthenticatedSessionPool()
         )
         return try await client.mintAPIKey(name: resolvedKeyName)
     }
@@ -1482,7 +1500,7 @@ public final class AppEnvironment {
 
         switch authMode {
         case .none:
-            return try saveSource(
+            return try await saveSource(
                 existingID: existingID,
                 kind: .taiyaku,
                 name: name,
@@ -1499,7 +1517,7 @@ public final class AppEnvironment {
                 password: "",
                 existing: existingCredentials
             )
-            return try saveSource(
+            return try await saveSource(
                 existingID: existingID,
                 kind: .taiyaku,
                 name: name,
@@ -1517,7 +1535,7 @@ public final class AppEnvironment {
                     password: password,
                     deviceName: deviceKeyName
                 )
-                return try saveSource(
+                return try await saveSource(
                     existingID: existingID,
                     kind: .taiyaku,
                     name: name,
@@ -1540,7 +1558,7 @@ public final class AppEnvironment {
                 }
 
                 if isBlankSwitch || isUnchangedLegacyBasic {
-                    return try saveSource(
+                    return try await saveSource(
                         existingID: existingID,
                         kind: .taiyaku,
                         name: name,
@@ -1565,7 +1583,8 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: sourceCredentials?.taiyakuCredentials,
-                session: taiyakuURLSession
+                session: customURLSession,
+                sessions: AuthenticatedSessionPool()
             )
             let snapshot = try await client.fetchCatalogSnapshot(sourceID: "connection-test")
             let seriesCount = snapshot.series.filter { $0.itemKind == .series }.count
@@ -1585,7 +1604,10 @@ public final class AppEnvironment {
             let adapter = makeOPDSAdapter()
             let (version, feed) = try await adapter.detectAndFetchFeed(
                 url: baseURL,
-                authHeader: sourceCredentials?.authorizationHeaderValue,
+                authHeader: SourceAuthorization(
+                    headerValue: sourceCredentials?.authorizationHeaderValue,
+                    sourceURL: baseURL
+                ),
                 allowCookies: false
             )
             let versionLabel = version == .v2 ? "OPDS 2.0" : "OPDS 1.2"
@@ -1595,6 +1617,11 @@ public final class AppEnvironment {
         }
     }
 
+    /// Saves a new source, or an edit of the one with `existingID`.
+    ///
+    /// When the edit changes the server, the user name or the password, the source's running downloads are
+    /// stopped first: see `DownloadManager.changeSource`. Meanwhile another edit of the source waits, since
+    /// the one that is saved last decides. An edit of a source that is gone throws and changes nothing.
     @discardableResult
     public func saveSource(
         existingID: String? = nil,
@@ -1603,16 +1630,75 @@ public final class AppEnvironment {
         baseURL: URL?,
         sourceCredentials: SourceCredentials?,
         replaceCredentials: Bool = true
+    ) async throws -> Source {
+        let save = {
+            try self.storeSource(
+                existingID: existingID,
+                kind: kind,
+                name: name,
+                baseURL: baseURL,
+                sourceCredentials: sourceCredentials,
+                replaceCredentials: replaceCredentials
+            )
+        }
+        guard let existingID else { return try save() }
+        let earlier = sourceEdits[existingID]
+        let edit = Task {
+            _ = await earlier?.result
+            return try await self.editSource(
+                id: existingID,
+                baseURL: baseURL,
+                sourceCredentials: sourceCredentials,
+                replaceCredentials: replaceCredentials,
+                save: save
+            )
+        }
+        sourceEdits[existingID] = edit
+        defer {
+            if sourceEdits[existingID] == edit {
+                sourceEdits[existingID] = nil
+            }
+        }
+        return try await edit.value
+    }
+
+    private func editSource(
+        id: String,
+        baseURL: URL?,
+        sourceCredentials: SourceCredentials?,
+        replaceCredentials: Bool,
+        save: () throws -> Source
+    ) async throws -> Source {
+        guard let previous = source(id: id) else { throw AppEnvironmentError.missingSource }
+        let newCredentials = replaceCredentials ? sourceCredentials : credentials(for: previous)
+        let before = authHeader(for: previous)
+        let after = SourceAuthorization(headerValue: newCredentials?.authorizationHeaderValue, sourceURL: baseURL)
+        guard before?.origin != after?.origin || before?.headerValue != after?.headerValue else {
+            return try save()
+        }
+        return try await downloadManager.changeSource(
+            previous.id,
+            movesAddress: before?.origin != after?.origin,
+            save: save
+        )
+    }
+
+    private func storeSource(
+        existingID: String?,
+        kind: SourceKind,
+        name: String,
+        baseURL: URL?,
+        sourceCredentials: SourceCredentials?,
+        replaceCredentials: Bool
     ) throws -> Source {
         let sourceID = existingID ?? "\(kind.rawValue)-\(UUID().uuidString.lowercased())"
-        let previousSource: Source? = existingID.flatMap { id in
-            source(id: id) ?? (try? catalogStore.fetchSources().first(where: { $0.id == id }))
-        }
+        let previous = existingID.flatMap { source(id: $0) }
+        // It can be deleted while its downloads stop, and would come back with its password.
+        if existingID != nil, previous == nil { throw AppEnvironmentError.missingSource }
+        let previousCredentials = previous.flatMap { credentials(for: $0) }
+        let previousAuthHeader = previous.flatMap { authHeader(for: $0) }
         let authRef: String?
         if replaceCredentials {
-            let previousAuthHeader: String? = existingID
-                .flatMap { source(id: $0) }
-                .flatMap { authHeader(for: $0) }
             if let sourceCredentials {
                 let ref = "source.\(sourceID)"
                 try credentials.saveCredentials(sourceCredentials, for: ref)
@@ -1627,13 +1713,8 @@ public final class AppEnvironment {
                 credentialsCache.removeValue(forKey: ref)
                 authRef = nil
             }
-            if let previousAuthHeader,
-               previousAuthHeader != sourceCredentials?.authorizationHeaderValue
-            {
-                AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
-            }
         } else {
-            authRef = existingID.flatMap { source(id: $0)?.authRef }
+            authRef = previous?.authRef
         }
         if replaceCredentials {
             librarySearchSourceVersion &+= 1
@@ -1648,11 +1729,26 @@ public final class AppEnvironment {
             baseURL: baseURL,
             authRef: authRef
         )
-        try catalogStore.upsertSources([source])
-        if let previousSource {
-            let previousURL = previousSource.baseURL.map(DirectionScope.normalizeServerURL)
+        do {
+            try catalogStore.upsertSources([source])
+        } catch {
+            if replaceCredentials {
+                // The source still has the address from before, which must not get the new password.
+                let ref = "source.\(sourceID)"
+                if let previousCredentials {
+                    try? credentials.saveCredentials(previousCredentials, for: ref)
+                } else {
+                    try? credentials.deleteCredentials(for: ref)
+                }
+                credentialsCache.removeValue(forKey: ref)
+            }
+            throw error
+        }
+        AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
+        if let previous {
+            let previousURL = previous.baseURL.map(DirectionScope.normalizeServerURL)
             let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
-            let urlOrKindChanged = previousSource.kind != kind || previousURL != updatedURL
+            let urlOrKindChanged = previous.kind != kind || previousURL != updatedURL
             if urlOrKindChanged || replaceCredentials {
                 directionCoordinator.invalidateSource(
                     sourceID: source.id,
@@ -1881,7 +1977,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: taiyakuURLSession
+            session: customURLSession
         )
 
         do {
@@ -1944,12 +2040,13 @@ public final class AppEnvironment {
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
             clearWorkDetailCache(for: source.id)
             await syncPendingProgress(for: source.id)
+            guard !hasMoved(source) else { throw CancellationError() }
             var didSyncDirections = false
             do {
                 let client = TaiyakuClient(
                     baseURL: baseURL,
                     credentials: credentials(for: source)?.taiyakuCredentials,
-                    session: taiyakuURLSession
+                    session: customURLSession
                 )
                 let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
                 try catalogStore.upsertCatalog(
@@ -1979,6 +2076,7 @@ public final class AppEnvironment {
 
         case .opds:
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
+            guard !hasMoved(source) else { throw CancellationError() }
             let adapter = makeOPDSAdapter()
             let catalog = try await adapter.buildLibraryIndex(
                 rootURL: baseURL,
@@ -2862,17 +2960,17 @@ public final class AppEnvironment {
         expectedGeneration: UInt64,
         reconcilingFirst: Bool
     ) async -> Bool {
-        guard let baseURL = source.baseURL else { return false }
+        guard !hasMoved(source), let baseURL = source.baseURL else { return false }
         var progress = entry
         let syncKey = "\(progress.volumeID)\0\(progress.editionKey)"
         let slug = TaiyakuClient.workSlug(fromVolumeID: progress.volumeID, sourceID: source.id)
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: taiyakuURLSession
+            session: customURLSession
         )
 
-        guard let detail = await workDetail(volumeID: progress.volumeID, slug: slug, client: client) else {
+        guard let detail = await workDetail(volumeID: progress.volumeID, slug: slug, source: source, client: client) else {
             return false
         }
 
@@ -2891,6 +2989,7 @@ public final class AppEnvironment {
         if reconcilingFirst {
             guard let positions = try? await fetchPositions(of: progress.volumeID, slug: slug, client: client),
                   !Task.isCancelled,
+                  !hasMoved(source),
                   (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration,
                   // The caller's snapshot can predate a save that has since replaced or synced this row.
                   let current = pendingRow(volumeID: progress.volumeID, editionKey: progress.editionKey)
@@ -2933,6 +3032,8 @@ public final class AppEnvironment {
                 progress: progress,
                 detail: detail
             )
+            // The source's server does not have it yet, so the row goes on waiting.
+            guard !hasMoved(source) else { throw CancellationError() }
             if let sent {
                 sentPositions[syncKey]?.confirm(sent)
             }
@@ -2978,7 +3079,7 @@ public final class AppEnvironment {
     }
 
     /// Whether the server may have carried out a request that failed with `error`.
-    private nonisolated static func mayHaveArrived(despite error: Error) -> Bool {
+    nonisolated static func mayHaveArrived(despite error: Error) -> Bool {
         if isCancellationError(error) {
             return true
         }
@@ -2993,11 +3094,16 @@ public final class AppEnvironment {
         }
     }
 
-    private func workDetail(volumeID: String, slug: String, client: TaiyakuClient) async -> TaiyakuWorkDetail? {
+    private func workDetail(
+        volumeID: String,
+        slug: String,
+        source: Source,
+        client: TaiyakuClient
+    ) async -> TaiyakuWorkDetail? {
         if let cached = workDetailCache[volumeID] {
             return cached
         }
-        guard let fetched = try? await client.fetchWorkDetail(slug: slug) else { return nil }
+        guard let fetched = try? await client.fetchWorkDetail(slug: slug), !hasMoved(source) else { return nil }
         workDetailCache[volumeID] = fetched
         return fetched
     }
@@ -3361,9 +3467,9 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: taiyakuURLSession
+            session: customURLSession
         )
-        let detail = await workDetail(volumeID: volume.id, slug: slug, client: client)
+        let detail = await workDetail(volumeID: volume.id, slug: slug, source: source, client: client)
         let positions = try? await fetchPositions(of: volume.id, slug: slug, client: client)
 
         guard let hold = progressHolds[volume.id], hold.owner == owner else { return nil }
@@ -4193,8 +4299,8 @@ public final class AppEnvironment {
         }
 
         let request: URLRequest
-        let explicitSession: URLSession?
-        let epubAuthHeader: String?
+        let explicitSession = customURLSession
+        let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
         let isOPDS = resolvedSource?.kind == .opds
         if let resolvedSource,
            resolvedSource.kind == .taiyaku,
@@ -4203,24 +4309,13 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
-                session: taiyakuURLSession
+                session: customURLSession
             )
             request = client.authorizedRequest(for: remoteURL)
-            explicitSession = taiyakuURLSession
-            epubAuthHeader = nil
         } else {
-            let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
-            let hasAuth = auth.map { !$0.isEmpty } ?? false
-            var built = URLRequest(url: remoteURL)
-            built.httpMethod = "GET"
+            var built = URLRequest(url: remoteURL, authorization: auth)
             built.cachePolicy = .reloadIgnoringLocalCacheData
-            built.httpShouldHandleCookies = hasAuth
-            if let auth, !auth.isEmpty {
-                built.setValue(auth, forHTTPHeaderField: "Authorization")
-            }
             request = built
-            explicitSession = customURLSession
-            epubAuthHeader = auth
         }
 
         let cacheDirectory = epubCacheDirectory
@@ -4233,11 +4328,11 @@ public final class AppEnvironment {
             operation: {
                 let (tempURL, response): (URL, URLResponse)
                 if let explicitSession {
-                    (tempURL, response) = try await explicitSession.download(for: request)
+                    (tempURL, response) = try await explicitSession.download(for: request, authorization: auth)
                 } else {
                     (tempURL, response) = try await AuthenticatedSessionPool.shared.download(
                         for: request,
-                        authHeader: epubAuthHeader
+                        authHeader: auth
                     )
                 }
                 return try await Self.persistValidatedEPUBDownload(
@@ -4366,7 +4461,7 @@ public final class AppEnvironment {
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: credentials(for: source)?.taiyakuCredentials,
-                session: taiyakuURLSession
+                session: customURLSession
             )
             let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
             return TaiyakuRemotePageProvider(
@@ -4407,7 +4502,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: taiyakuURLSession
+            session: customURLSession
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
         let detail = try await client.fetchWorkDetail(slug: slug)
@@ -4471,7 +4566,7 @@ public final class AppEnvironment {
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
-            session: taiyakuURLSession
+            session: customURLSession
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
 

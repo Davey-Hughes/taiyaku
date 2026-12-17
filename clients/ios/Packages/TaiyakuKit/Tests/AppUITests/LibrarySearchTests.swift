@@ -692,7 +692,7 @@ struct LibrarySearchTests {
             userDefaults: defaults
         )
         let url = try #require(URL(string: "https://example.test"))
-        let source = try environment.saveSource(kind: .taiyaku, name: "Server", baseURL: url, sourceCredentials: .apiKey("old"))
+        let source = try await environment.saveSource(kind: .taiyaku, name: "Server", baseURL: url, sourceCredentials: .apiKey("old"))
         let id = "\(source.id):series:1"
         let store = environment.catalogStore
         try store.upsertCatalog(sourceID: source.id, series: [
@@ -707,7 +707,7 @@ struct LibrarySearchTests {
         }) { _, _ in TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: []) }
         #expect(search.presentation(for: original).items.map(\.id) == [id])
 
-        let updated = try environment.saveSource(
+        let updated = try await environment.saveSource(
             existingID: source.id, kind: .taiyaku, name: "Server", baseURL: url, sourceCredentials: .apiKey("new")
         )
         #expect(updated == source)

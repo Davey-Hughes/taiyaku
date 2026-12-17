@@ -1214,7 +1214,7 @@ private struct SourceSearchRow<Tile: View>: View {
 private struct ContinueReadingCard: View {
     let volume: Volume
     let coverURL: URL?
-    let authHeader: String?
+    let authHeader: SourceAuthorization?
     let isOffline: Bool
     let onTap: () -> Void
 
@@ -1340,7 +1340,7 @@ private struct FilterChip: View {
 private struct SeriesGridTile: View {
     let series: Series
     let coverURL: URL?
-    let authHeader: String?
+    let authHeader: SourceAuthorization?
     let source: Source?
     let isOffline: Bool
 

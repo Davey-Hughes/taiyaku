@@ -80,28 +80,24 @@ public struct OPDSAdapter: Sendable {
     /// Fetches and parses a single OPDS feed, auto-detecting OPDS 2.0 vs OPDS 1.2.
     public func detectAndFetchFeed(
         url: URL,
-        authHeader: String?,
+        authHeader: SourceAuthorization?,
         allowCookies: Bool = true
     ) async throws -> (version: OPDSVersion, feed: OPDSFeed) {
-        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
-        let useCookies = allowCookies && hasAuth
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.httpShouldHandleCookies = useCookies
-        request.setValue(Self.acceptHeader, forHTTPHeaderField: "Accept")
-        if let authHeader, !authHeader.isEmpty {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        if !allowCookies {
+            request.httpShouldHandleCookies = false
         }
+        request.setValue(Self.acceptHeader, forHTTPHeaderField: "Accept")
 
         let (data, response): (Data, URLResponse)
         if let session {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, authorization: authHeader)
         } else {
             (data, response) = try await AuthenticatedSessionPool.shared.data(
                 for: request,
                 authHeader: authHeader,
-                allowCookies: useCookies
+                allowCookies: allowCookies
             )
         }
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -129,24 +125,18 @@ public struct OPDSAdapter: Sendable {
     /// Fetches a standalone OPDS 2.0 / Readium WebPub / Divina publication manifest.
     public func fetchPublicationManifest(
         url: URL,
-        authHeader: String?
+        authHeader: SourceAuthorization?
     ) async throws -> OPDSPublication {
-        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.httpShouldHandleCookies = hasAuth
         request.setValue(
             "application/opds-publication+json, application/divina+json, application/webpub+json, application/json;q=0.8, */*;q=0.5",
             forHTTPHeaderField: "Accept"
         )
-        if let authHeader, !authHeader.isEmpty {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
 
         let (data, response): (Data, URLResponse)
         if let session {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, authorization: authHeader)
         } else {
             (data, response) = try await AuthenticatedSessionPool.shared.data(
                 for: request,
@@ -165,7 +155,7 @@ public struct OPDSAdapter: Sendable {
     public func buildLibraryIndex(
         rootURL: URL,
         sourceID: String,
-        authHeader: String?
+        authHeader: SourceAuthorization?
     ) async throws -> (series: [Series], volumes: [Volume], editions: [Edition]) {
         var state = CrawlState()
         try await crawlFeed(
@@ -183,7 +173,7 @@ public struct OPDSAdapter: Sendable {
     /// Creates a `PageProvider` for streaming pages from an `OPDSPublication`.
     public func makePageProvider(
         for publication: OPDSPublication,
-        authHeader: String?
+        authHeader: SourceAuthorization?
     ) throws -> OPDSRemotePageProvider {
         try OPDSRemotePageProvider(
             publication: publication,
@@ -196,7 +186,7 @@ public struct OPDSAdapter: Sendable {
     public func makePageProvider(
         for streamMetadata: OPDSStreamMetadata,
         fallbackPageCount: Int = 0,
-        authHeader: String?
+        authHeader: SourceAuthorization?
     ) throws -> OPDSRemotePageProvider {
         try OPDSRemotePageProvider(
             streamMetadata: streamMetadata,
@@ -296,7 +286,7 @@ public struct OPDSAdapter: Sendable {
         depth: Int,
         seriesContext: SeriesContext?,
         isRoot: Bool,
-        authHeader: String?,
+        authHeader: SourceAuthorization?,
         state: inout CrawlState
     ) async throws {
         var currentURL: URL? = url
@@ -323,6 +313,9 @@ public struct OPDSAdapter: Sendable {
                 feed = fetched.feed
             } catch OPDSError.unauthorized {
                 throw OPDSError.unauthorized
+            } catch let refusal as ForeignServerRefusal where ForeignServerRefusal.isRefusal(refusal.statusCode) {
+                // Leaving the list out would take its books out of the library.
+                throw refusal
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlError as URLError where urlError.code == .cancelled {
@@ -362,7 +355,7 @@ public struct OPDSAdapter: Sendable {
         groups: [OPDSGroup],
         depth: Int,
         parentSeriesContext: SeriesContext?,
-        authHeader: String?,
+        authHeader: SourceAuthorization?,
         state: inout CrawlState
     ) async throws {
         guard depth < maxDepth, maxPagesPerFeed > 0, state.fetchedFeedCount < maxFeeds else {
@@ -458,6 +451,8 @@ public struct OPDSAdapter: Sendable {
                     pageFeed = fetched.feed
                 } catch OPDSError.unauthorized {
                     throw OPDSError.unauthorized
+                } catch let refusal as ForeignServerRefusal where ForeignServerRefusal.isRefusal(refusal.statusCode) {
+                    throw refusal
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let urlError as URLError where urlError.code == .cancelled {
@@ -504,7 +499,7 @@ public struct OPDSAdapter: Sendable {
     private func fetchChildFirstPage(
         index: Int,
         url: URL,
-        authHeader: String?
+        authHeader: SourceAuthorization?
     ) async throws -> ChildFirstPageResult {
         try Task.checkCancellation()
         do {
@@ -512,6 +507,8 @@ public struct OPDSAdapter: Sendable {
             return ChildFirstPageResult(index: index, feed: fetched.feed)
         } catch OPDSError.unauthorized {
             throw OPDSError.unauthorized
+        } catch let refusal as ForeignServerRefusal where ForeignServerRefusal.isRefusal(refusal.statusCode) {
+            throw refusal
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {
@@ -931,13 +928,13 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
     }
 
     private let mode: Mode
-    private let authHeader: String?
+    private let authHeader: SourceAuthorization?
     private let session: URLSession?
 
     /// Initializes a provider backed by an ordered list of OPDS 2.0 page image links.
     public init(
         pageLinks: [OPDSLink],
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         session: URLSession? = nil
     ) {
         self.mode = .pageLinks(pageLinks)
@@ -950,7 +947,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         pseStreamTemplate: String,
         pageCount: Int,
         zeroBased: Bool = true,
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         session: URLSession? = nil
     ) {
         self.mode = .pseTemplate(
@@ -967,7 +964,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
     /// present so callers fall back to downloading the acquisition archive or fetching `manifestLink`.
     public init(
         publication: OPDSPublication,
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         session: URLSession? = nil
     ) throws {
         if !publication.readingOrder.isEmpty {
@@ -996,7 +993,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
     public init(
         streamMetadata: OPDSStreamMetadata,
         fallbackPageCount: Int = 0,
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         session: URLSession? = nil
     ) throws {
         if !streamMetadata.readingOrder.isEmpty {
@@ -1031,18 +1028,12 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
 
     public func pageData(at index: Int) async throws -> Data {
         let url = try pageURL(at: index)
-        let hasAuth = authHeader.map { !$0.isEmpty } ?? false
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.httpShouldHandleCookies = hasAuth
-        if let authHeader, !authHeader.isEmpty {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
 
         let (data, response): (Data, URLResponse)
         if let session {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, authorization: authHeader)
         } else {
             (data, response) = try await AuthenticatedSessionPool.shared.data(
                 for: request,

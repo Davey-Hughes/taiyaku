@@ -36,6 +36,7 @@ final class ProgressServerStub: @unchecked Sendable {
     private var clock: @Sendable () -> Date = { Date() }
     private var onRequest: (@Sendable (String) -> Void)?
     private var onPositionsRead: (@Sendable () -> Void)?
+    private var neighbour: (path: String, server: ProgressServerStub)?
 
     init() {
         AppUITestURLProtocol.register(host: host) { [weak self] request in
@@ -89,11 +90,20 @@ final class ProgressServerStub: @unchecked Sendable {
         lock.withLock { onPositionsRead = body }
     }
 
-    private func answer(_ request: URLRequest) throws -> (HTTPURLResponse, Data) {
+    /// Puts another server on this host, at the addresses below `path`.
+    func share(with server: ProgressServerStub, at path: String) {
+        lock.withLock { neighbour = (path, server) }
+    }
+
+    private func answer(_ request: URLRequest, below base: String = "") throws -> (HTTPURLResponse, Data) {
         let url = try #require(request.url)
+        if let neighbour = lock.withLock({ neighbour }), url.path.hasPrefix(neighbour.path + "/") {
+            return try neighbour.server.answer(request, below: neighbour.path)
+        }
         let method = request.httpMethod ?? "GET"
-        let route = "\(method) \(url.path)"
-        let parts = url.path.split(separator: "/").map(String.init)
+        let path = url.path.dropFirst(base.count)
+        let route = "\(method) \(path)"
+        let parts = path.split(separator: "/").map(String.init)
         guard parts.count >= 3, parts[0] == "api", parts[1] == "works" else {
             return respond(url, 404)
         }
@@ -189,6 +199,15 @@ final class ProgressServerStub: @unchecked Sendable {
       "alignments": []
     }
     """
+}
+
+private final class RouteLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+
+    var routes: [String] { lock.withLock { recorded } }
+
+    func append(_ route: String) { lock.withLock { recorded.append(route) } }
 }
 
 extension ReaderProgressSession {
@@ -355,6 +374,51 @@ struct ProgressSyncTests {
 
         #expect(server.puts.isEmpty)
         #expect(try env.progressStore.fetchUnsyncedProgress().map(\.pageIndex) == [10])
+    }
+
+    @Test("Positions that wait when their source moves are kept for its new address", arguments: [
+        "GET /api/works/vol-1", "GET /api/works/vol-1/progress", "PUT /api/works/vol-1/progress",
+    ], [false, true])
+    func testMoveKeepsPositionsWaiting(slowRoute: String, sameHost: Bool) async throws {
+        let newServer = ProgressServerStub()
+        server.share(with: newServer, at: "/new")
+        let volumes = [try addVolume("vol-1"), try addVolume("vol-2")]
+        try savePending(volumes[0], page: 10)
+        try savePending(volumes[1], page: 20)
+
+        let (asked, continuation) = AsyncStream<String>.makeStream()
+        let allowAnswer = DispatchSemaphore(value: 0)
+        server.setOnRequest { route in
+            continuation.yield(route)
+            if route == slowRoute {
+                _ = allowAnswer.wait(timeout: .now() + 5)
+            }
+        }
+        let flush = Task { await env.syncPendingProgress() }
+        for await route in asked where route == slowRoute { break }
+
+        let moved = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: source.name,
+            baseURL: URL(string: sameHost ? "https://\(server.host)/new" : "https://\(newServer.host)")!,
+            sourceCredentials: nil
+        )
+        let newRoutes = RouteLog()
+        newServer.setOnRequest { newRoutes.append($0) }
+        let refresh = Task { try? await env.refreshSource(moved) }
+        while !env.isRefreshing { await Task.yield() }
+        let oldRoutes = RouteLog()
+        server.setOnRequest { oldRoutes.append($0) }
+        allowAnswer.signal()
+        await flush.value
+        await refresh.value
+
+        #expect(oldRoutes.routes.isEmpty)
+        #expect(newServer.puts.map(\.body.slot).sorted() == [10, 20])
+        // What the old server said about a volume is not used to write to the new one.
+        #expect(newRoutes.routes.contains("GET /api/works/vol-1"))
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
     }
 
     @Test("A pending flush does not resend a row that was replaced and synced while it ran")
