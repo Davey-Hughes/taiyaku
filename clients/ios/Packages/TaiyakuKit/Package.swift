@@ -171,6 +171,15 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "ReaderOnScreenTests",
+            dependencies: [
+                "ReaderEngine",
+                "CoreModels",
+                "ArchiveReader",
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ]
+        ),
+        .testTarget(
             name: "AppUITests",
             dependencies: [
                 "AppUI",
@@ -180,6 +189,7 @@ let package = Package(
                 "OPDSClient",
                 "DownloadEngine",
                 "TaiyakuAPI",
+                "ReaderEngine",
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
             ]
         ),

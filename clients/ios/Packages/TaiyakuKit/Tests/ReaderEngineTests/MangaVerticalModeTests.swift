@@ -136,7 +136,8 @@ struct MangaVerticalModeTests {
         reader.release([26])
         try await reader.waitForHeights(of: 26...26)
 
-        reader.controller.setReadingDirection(.rtl)
+        reader.controller.setLayoutMode(.single)
+        reader.controller.setLayoutMode(.vertical)
         #expect(reader.page == 26)
         #expect(reader.savedPages == [26, 27])
         reader.scroll(by: 1)
@@ -329,10 +330,10 @@ struct MangaVerticalModeTests {
         let reader = try await Reader(
             pages: Array(repeating: Self.strip, count: 200),
             otherEditionPages: Array(repeating: Self.portrait, count: 200),
-            initialPage: 196,
+            initialPage: 195,
             cachedPages: 193...199
         )
-        try await reader.waitForHeights(of: 193...199)
+        try await reader.waitForHeights(of: 193...198)
         reader.controller.jumpToPage(196, animated: false)
 
         reader.controller.switchEdition(to: "en")
@@ -979,7 +980,8 @@ struct MangaVerticalModeTests {
 
         reader.provider.fail(with: nil)
         // Fills the cells anew, which asks for a failed page again.
-        reader.controller.setReadingDirection(.rtl)
+        reader.controller.setLayoutMode(.single)
+        reader.controller.setLayoutMode(.vertical)
         reader.collectionView.layoutIfNeeded()
         try await reader.waitForHeights(of: 8...8)
         #expect(abs(reader.top(of: 8)) < 1)

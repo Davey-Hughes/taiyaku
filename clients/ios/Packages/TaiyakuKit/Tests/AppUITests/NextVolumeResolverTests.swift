@@ -1599,14 +1599,25 @@ private final class HandoffSyncURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
 
-        // Work detail GET fallback so syncProgressEntry doesn't stall or fail.
+        // A position is only sent once the work's sidecar has mapped it to a slot.
         let response = HTTPURLResponse(
             url: request.url!,
-            statusCode: 404,
+            statusCode: 200,
             httpVersion: "HTTP/1.1",
-            headerFields: nil
+            headerFields: ["Content-Type": "application/json"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("""
+        {
+          "taiyaku": 1,
+          "work": { "title": "Vol 1", "reading": "rtl" },
+          "editions": {
+            "en": { "label": "EN", "members": [{ "path": "en.cbz", "sha256": "en", "pages": 200 }], "spreads": [] }
+          },
+          "hub": "en",
+          "alignments": []
+        }
+        """.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 

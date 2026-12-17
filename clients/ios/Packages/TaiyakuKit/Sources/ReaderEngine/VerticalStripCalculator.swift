@@ -44,6 +44,16 @@ public struct VerticalStripViewport: Sendable, Equatable {
             contentHeight: contentHeight
         )
     }
+
+    /// Whether the strip is pulled past its end by as much as leads on to the next volume.
+    public var isPulledPastEnd: Bool {
+        ReaderEndBoundaryDetector.shouldTriggerVerticalEnd(
+            dragStartWasAtBottom: true,
+            contentOffsetY: offsetY,
+            viewportHeight: height,
+            contentHeight: contentHeight
+        )
+    }
 }
 
 /// Where a jump or a step puts the reader. It names a page rather than an offset, so it still holds
@@ -137,6 +147,23 @@ public enum VerticalStripCalculator: Sendable {
             return (centerItem, false)
         }
         return (heldItem, true)
+    }
+
+    /// Whether a page is on screen by enough to be the reader's: with half of it, or over half of the screen.
+    /// Several short pages are at once, though only one of them is saved.
+    public static func isInView(_ span: VerticalStripSpan, viewport: VerticalStripViewport) -> Bool {
+        let visible = min(span.maxY, viewport.offsetY + viewport.height) - max(span.minY, viewport.offsetY)
+        return visible >= min(span.height, viewport.height) / 2
+    }
+
+    /// Whether two pages are as far apart as the strip lays them out, which takes the height of each page from
+    /// the reader's up to `item`. One that has not loaded can push the two thousands of points apart.
+    public static func isDistanceKnown(
+        from readerItem: Int,
+        to item: Int,
+        span: (Int) -> VerticalStripSpan?
+    ) -> Bool {
+        (min(readerItem, item)...max(readerItem, item)).allSatisfy { $0 == item || span($0)?.isGuess == false }
     }
 
     /// Resolves the scroll offset that shows `place`, clamped to the strip.

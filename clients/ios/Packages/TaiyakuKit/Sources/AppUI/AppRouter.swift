@@ -588,7 +588,23 @@ public struct TaiyakuReaderPreparation: Sendable {
     public let resolvedEditionKey: String?
     public let resolvedPageIndex: Int
     public let resolvedBookLocator: BookLocator?
-    public let didAdoptRemoteProgress: Bool
+    /// The server positions that replaced this device's, by edition key.
+    public let adoptedProgress: [String: ReadingProgress]
+    /// Newer server positions in editions that also hold a turn the server was never compared with. The
+    /// turn was left in place, for the reader to choose.
+    public let conflictingProgress: [String: ReadingProgress]
+    /// `false` when the server could not say what it holds, or it could not be mapped to pages.
+    public let didReadServerPositions: Bool
+    /// Editions with a server position that the work detail cannot map to a page.
+    public let unmappedEditionKeys: Set<String>
+
+    public var didAdoptRemoteProgress: Bool {
+        !adoptedProgress.isEmpty
+    }
+
+    func didReadServerPosition(in editionKey: String?) -> Bool {
+        didReadServerPositions && !(editionKey.map(unmappedEditionKeys.contains) ?? false)
+    }
 
     public init(
         detail: TaiyakuWorkDetail?,
@@ -598,7 +614,10 @@ public struct TaiyakuReaderPreparation: Sendable {
         resolvedEditionKey: String?,
         resolvedPageIndex: Int,
         resolvedBookLocator: BookLocator? = nil,
-        didAdoptRemoteProgress: Bool
+        adoptedProgress: [String: ReadingProgress],
+        conflictingProgress: [String: ReadingProgress],
+        didReadServerPositions: Bool,
+        unmappedEditionKeys: Set<String>
     ) {
         self.detail = detail
         self.comicEditions = comicEditions
@@ -607,7 +626,10 @@ public struct TaiyakuReaderPreparation: Sendable {
         self.resolvedEditionKey = resolvedEditionKey
         self.resolvedPageIndex = resolvedPageIndex
         self.resolvedBookLocator = resolvedBookLocator
-        self.didAdoptRemoteProgress = didAdoptRemoteProgress
+        self.adoptedProgress = adoptedProgress
+        self.conflictingProgress = conflictingProgress
+        self.didReadServerPositions = didReadServerPositions
+        self.unmappedEditionKeys = unmappedEditionKeys
     }
 }
 
@@ -636,6 +658,7 @@ public struct PendingConnectRequest: Identifiable, Sendable, Equatable {
 @Observable
 public final class AppEnvironment {
     private static let preferencesDefaultsKey = "dev.taiyaku.readerPreferences.v1"
+    static let unshownPositionsDefaultsKey = "dev.taiyaku.unshownServerPositions.v1"
 
     public let database: DatabaseManager
     public let catalogStore: CatalogStore
@@ -1026,6 +1049,28 @@ public final class AppEnvironment {
     @ObservationIgnored private let customURLSession: URLSession?
     @ObservationIgnored private var progressSyncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var progressSyncGeneration: [String: UInt64] = [:]
+    @ObservationIgnored private var pendingRowSends: [String: Task<Bool, Never>] = [:]
+    @ObservationIgnored private var progressHolds: [String: ProgressHold] = [:]
+    @ObservationIgnored private var turnBaselines: [String: TurnBaseline] = [:]
+    @ObservationIgnored private var sentPositions: [String: SentPositions] = [:]
+    /// The latest time seen on a position in each edition, whether the server's or one given to a turn here.
+    @ObservationIgnored private var latestPositionTimes: [String: Date] = [:]
+    /// How many positions the server has confirmed taking for each volume.
+    @ObservationIgnored private var confirmedSends: [String: Int] = [:]
+    /// Keys of the editions whose stored row is a server position nobody has been shown: no reader has
+    /// opened at it or answered an offer of it. Such a row looks no newer than what the server holds, so
+    /// without the key a turn in that edition would go out over it.
+    ///
+    /// Saved, because iOS can end the app before the edition is opened. A key goes when its position is
+    /// shown, when the server holds a later one from this device, and when its source is deleted, so there
+    /// are never more keys than rows.
+    @ObservationIgnored private var unshownPositions: Set<String> {
+        didSet {
+            // Every turn marks its edition as shown.
+            guard unshownPositions != oldValue else { return }
+            userDefaults.set(Array(unshownPositions), forKey: Self.unshownPositionsDefaultsKey)
+        }
+    }
     private struct CachedSourceAuth {
         let credentials: SourceCredentials?
         let authorizationHeader: String?
@@ -1092,6 +1137,7 @@ public final class AppEnvironment {
         self.localStorageDirectory = localDirectory
         self.epubCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
         self.userDefaults = userDefaults
+        self.unshownPositions = Set(userDefaults.stringArray(forKey: Self.unshownPositionsDefaultsKey) ?? [])
         self.customURLSession = urlSession
         self.progressSyncDebounceInterval = progressSyncDebounceInterval
 
@@ -1646,6 +1692,7 @@ public final class AppEnvironment {
         clearWorkDetailCache(for: source.id)
         directionCoordinator.removeSource(sourceID: source.id)
         try catalogStore.deleteSource(id: source.id)
+        unshownPositions = unshownPositions.filter { !$0.hasPrefix("\(source.id):work:") }
         reloadFromStore()
     }
 
@@ -2528,6 +2575,10 @@ public final class AppEnvironment {
         let resolvedSourceID = sourceID
         let source = resolvedSourceID.flatMap { self.source(id: $0) }
         let needsSync = source?.kind == .taiyaku
+        var progress = progress
+        if needsSync {
+            progress.updatedAt = timeOfTurn(progress)
+        }
 
         do {
             try progressStore.saveProgress(progress, needsSync: needsSync)
@@ -2541,13 +2592,44 @@ public final class AppEnvironment {
             lastErrorMessage = error.localizedDescription
         }
 
-        if needsSync, let source, source.baseURL != nil {
+        if needsSync, let source, source.baseURL != nil, progressHolds[progress.volumeID] == nil {
             scheduleRemoteProgressSync(
                 progress: progress,
                 source: source,
                 debounce: debounceSync
             )
         }
+    }
+
+    /// The time to save a turn with, which is later than any position known in its edition when it was made.
+    ///
+    /// The server's clock can run ahead of this device's. Pages read on from a position it stamped would then
+    /// look older than that position, and give way to it when they are sent again.
+    private func timeOfTurn(_ progress: ReadingProgress) -> Date {
+        let syncKey = syncKey(progress.volumeID, progress.editionKey)
+        let row = try? progressStore.fetchProgress(volumeID: progress.volumeID, editionKey: progress.editionKey)
+        var time = progress.updatedAt
+        if let known = [latestPositionTimes[syncKey], row?.updatedAt].compactMap(\.self).max(), known >= time {
+            // Nobody turns pages this fast, so a run of turns does not overtake the server's clock.
+            time = known.addingTimeInterval(0.01)
+        }
+        latestPositionTimes[syncKey] = time
+        return time
+    }
+
+    /// Gives a turn a time later than `position`, which was found to be no news to the reader that made it.
+    ///
+    /// What the two were compared with is gone after a relaunch, and not used for a finished volume. Their
+    /// times decide then.
+    private func keepTurn(volumeID: String, laterThan position: TaiyakuPositionDTO) {
+        guard var turn = pendingRow(volumeID: volumeID, editionKey: position.edition),
+              let time = TaiyakuClient.parseServerDate(position.updated),
+              turn.updatedAt <= time
+        else {
+            return
+        }
+        turn.updatedAt = timeOfTurn(turn)
+        try? progressStore.saveProgress(turn, needsSync: true)
     }
 
     /// Refreshes series unread counts and library/continue-reading snapshots without clearing `activeReaderSession`.
@@ -2567,6 +2649,9 @@ public final class AppEnvironment {
         totalPages: Int,
         finalChapterIndex: Int?
     ) {
+        // Finishing settles the volume: no position another device left can be further on.
+        overruleServerPosition(volumeID: volume.id, editionKey: editionKey)
+
         let resolvedTotalPages = max(1, totalPages)
         let finalPageIndex = max(0, totalPages - 1)
         let bookLocator: BookLocator? = mediaKind == .epub
@@ -2613,7 +2698,8 @@ public final class AppEnvironment {
     private func scheduleRemoteProgressSync(
         progress: ReadingProgress,
         source: Source,
-        debounce: Bool
+        debounce: Bool,
+        reconcilingFirst: Bool = false
     ) {
         let syncKey = "\(progress.volumeID)\0\(progress.editionKey)"
         progressSyncTasks[syncKey]?.cancel()
@@ -2626,6 +2712,8 @@ public final class AppEnvironment {
             if delay > .zero {
                 try? await Task.sleep(for: delay)
             }
+            // The server keeps whichever position arrives last, so one already on its way has to land first.
+            _ = await self?.pendingRowSends[syncKey]?.value
             guard let self,
                   !Task.isCancelled,
                   self.progressSyncGeneration[syncKey] == generation
@@ -2633,7 +2721,15 @@ public final class AppEnvironment {
                 return
             }
 
-            await self.syncProgressEntry(progress, for: source, expectedGeneration: generation)
+            await self.syncProgressEntry(
+                progress,
+                for: source,
+                expectedGeneration: generation,
+                // A send scheduled before the app left the foreground can wake long after another device read on.
+                reconcilingFirst: reconcilingFirst
+                    || self.progressHolds[progress.volumeID] != nil
+                    || self.turnBaselines[syncKey] != nil
+            )
 
             if self.progressSyncGeneration[syncKey] == generation {
                 self.progressSyncTasks.removeValue(forKey: syncKey)
@@ -2650,6 +2746,9 @@ public final class AppEnvironment {
             ?? candidateEditions.first
             ?? eligibleEditions.first
         let editionKey = targetEdition?.key ?? "default"
+        // A reader that closed a moment ago may still be comparing positions, and must not undo the mark.
+        overruleServerPosition(volumeID: volume.id, editionKey: editionKey)
+
         let isBook = (targetEdition?.mediaKind ?? volume.mediaKind) == .epub
         let knownTotalPages = targetEdition?.pageCount ?? volume.progress?.totalPages ?? 0
         let pageIndex = completed ? max(0, knownTotalPages - 1) : 0
@@ -2705,6 +2804,7 @@ public final class AppEnvironment {
         let targetSources = allSources.filter {
             $0.kind == .taiyaku && (sourceID == nil || $0.id == sourceID)
         }
+        var didAdoptServerPosition = false
         for source in targetSources {
             let sourceSeries = (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true)) ?? []
             var sourceVolumeIDs = Set<String>()
@@ -2728,17 +2828,42 @@ public final class AppEnvironment {
                     continue
                 }
                 let expectedGeneration = progressSyncGeneration[syncKey] ?? 0
-                await syncProgressEntry(entry, for: source, expectedGeneration: expectedGeneration)
+                let send = Task {
+                    await syncProgressEntry(
+                        entry,
+                        for: source,
+                        expectedGeneration: expectedGeneration,
+                        reconcilingFirst: true
+                    )
+                }
+                pendingRowSends[syncKey] = send
+                if await send.value {
+                    didAdoptServerPosition = true
+                }
+                pendingRowSends[syncKey] = nil
             }
+        }
+        if didAdoptServerPosition {
+            reloadFromStore()
         }
     }
 
+    /// Sends one position to its server, and returns `true` when the server's newer position
+    /// replaced the local one instead.
+    ///
+    /// The server keeps whichever position arrives last. `reconcilingFirst` compares before sending, for
+    /// a row that may have waited while another device read on: a pending one, or a turn saved while its
+    /// reader did not know the server's position. Any other page turn is newer than anything the server
+    /// holds and is sent as it is.
+    @discardableResult
     private func syncProgressEntry(
-        _ progress: ReadingProgress,
+        _ entry: ReadingProgress,
         for source: Source,
-        expectedGeneration: UInt64
-    ) async {
-        guard let baseURL = source.baseURL else { return }
+        expectedGeneration: UInt64,
+        reconcilingFirst: Bool
+    ) async -> Bool {
+        guard let baseURL = source.baseURL else { return false }
+        var progress = entry
         let syncKey = "\(progress.volumeID)\0\(progress.editionKey)"
         let slug = TaiyakuClient.workSlug(fromVolumeID: progress.volumeID, sourceID: source.id)
         let client = TaiyakuClient(
@@ -2747,25 +2872,59 @@ public final class AppEnvironment {
             session: taiyakuURLSession
         )
 
-        var detail = workDetailCache[progress.volumeID]
-        if detail == nil {
-            if let fetched = try? await client.fetchWorkDetail(slug: slug) {
-                workDetailCache[progress.volumeID] = fetched
-                detail = fetched
-            }
+        guard let detail = await workDetail(volumeID: progress.volumeID, slug: slug, client: client) else {
+            return false
         }
 
         guard !Task.isCancelled,
               (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
         else {
-            return
+            return false
         }
 
-        if let detail,
-           let sidecarEdition = detail.editions[progress.editionKey],
+        if let sidecarEdition = detail.editions[progress.editionKey],
            sidecarEdition.totalPages == 0
         {
-            return
+            return false
+        }
+
+        if reconcilingFirst {
+            guard let positions = try? await fetchPositions(of: progress.volumeID, slug: slug, client: client),
+                  !Task.isCancelled,
+                  (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration,
+                  // The caller's snapshot can predate a save that has since replaced or synced this row.
+                  let current = pendingRow(volumeID: progress.volumeID, editionKey: progress.editionKey)
+            else {
+                return false
+            }
+            progress = current
+
+            if let position = positions.first(where: { $0.edition == current.editionKey }) {
+                let volume = try? catalogStore.fetchVolume(id: current.volumeID, includeEPUB: true)
+                switch reconcileServerPosition(
+                    position,
+                    detail: detail,
+                    edition: volume?.editions.first(where: { $0.key == current.editionKey }),
+                    volumeID: current.volumeID
+                ) {
+                case .localIsNewer:
+                    progress = pendingRow(volumeID: current.volumeID, editionKey: current.editionKey) ?? current
+                case .samePlace, .conflict, .unknown:
+                    return false
+                case .serverIsNewer:
+                    return true
+                }
+            }
+        }
+
+        let sent = detail.progressPayload(
+            editionKey: progress.editionKey,
+            pageIndex: progress.pageIndex,
+            isCompleted: progress.isCompleted,
+            bookProgress: progress.bookLocator?.bookProgress
+        ).map { SentPosition(slot: $0.slot, isFinished: $0.end != nil) }
+        if let sent {
+            sentPositions[syncKey, default: SentPositions()].send(sent)
         }
 
         do {
@@ -2774,15 +2933,21 @@ public final class AppEnvironment {
                 progress: progress,
                 detail: detail
             )
+            if let sent {
+                sentPositions[syncKey]?.confirm(sent)
+            }
+            confirmedSends[progress.volumeID, default: 0] += 1
+            turnBaselines[syncKey] = nil
             guard !Task.isCancelled,
                   (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
             else {
-                return
+                return false
             }
+            unshownPositions.remove(syncKey)
 
             if progress.isCompleted,
                progress.totalPages == 0,
-               let realTotal = detail?.editions[progress.editionKey]?.totalPages,
+               let realTotal = detail.editions[progress.editionKey]?.totalPages,
                realTotal > 0,
                let current = try? progressStore.fetchProgress(volumeID: progress.volumeID, editionKey: progress.editionKey),
                abs(current.updatedAt.timeIntervalSince1970 - progress.updatedAt.timeIntervalSince1970) < 0.001
@@ -2796,17 +2961,468 @@ public final class AppEnvironment {
                     updatedAt: progress.updatedAt,
                     bookLocator: progress.bookLocator
                 )
-                try? progressStore.saveProgress(repaired, needsSync: false)
-            } else {
-                try? progressStore.markSynced(
-                    volumeID: progress.volumeID,
-                    editionKey: progress.editionKey,
-                    ifUpdatedAtAtMost: progress.updatedAt
-                )
+                try? progressStore.saveProgress(repaired, needsSync: true)
             }
+            try? progressStore.markSynced(
+                volumeID: progress.volumeID,
+                editionKey: progress.editionKey,
+                ifUpdatedAtAtMost: progress.updatedAt
+            )
         } catch {
             // Leave `needsSync = true` so the next foreground activation or refresh retries.
+            if let sent, !Self.mayHaveArrived(despite: error) {
+                sentPositions[syncKey]?.withdraw(sent)
+            }
         }
+        return false
+    }
+
+    /// Whether the server may have carried out a request that failed with `error`.
+    private nonisolated static func mayHaveArrived(despite error: Error) -> Bool {
+        if isCancellationError(error) {
+            return true
+        }
+        switch error {
+        case URLError.timedOut, URLError.networkConnectionLost:
+            return true
+        // A proxy answers with these when it loses the server, which may have stored the position by then.
+        case TaiyakuAPIError.httpStatus(502, _), TaiyakuAPIError.httpStatus(504, _):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func workDetail(volumeID: String, slug: String, client: TaiyakuClient) async -> TaiyakuWorkDetail? {
+        if let cached = workDetailCache[volumeID] {
+            return cached
+        }
+        guard let fetched = try? await client.fetchWorkDetail(slug: slug) else { return nil }
+        workDetailCache[volumeID] = fetched
+        return fetched
+    }
+
+    /// Reads the server's positions for a volume.
+    ///
+    /// A send that lands while they are read can be missing from them. The place before it would then look
+    /// like one from another device, so they are read again.
+    private func fetchPositions(
+        of volumeID: String,
+        slug: String,
+        client: TaiyakuClient
+    ) async throws -> [TaiyakuPositionDTO] {
+        while true {
+            let sends = confirmedSends[volumeID]
+            let positions = try await client.fetchPositions(work: slug)
+            if confirmedSends[volumeID] == sends {
+                return positions
+            }
+        }
+    }
+
+    private enum ServerPositionOutcome {
+        case localIsNewer
+        case samePlace
+        case serverIsNewer(ReadingProgress)
+        /// Both the server's position and a turn saved here are newer than the row the reader had settled
+        /// on, so neither may replace the other until the reader chooses.
+        case conflict(ReadingProgress)
+        /// The work detail does not list the edition, so the server's slot cannot be taken for a page.
+        case unknown
+    }
+
+    private struct SentPosition {
+        let id = UUID()
+        let slot: Int
+        let isFinished: Bool
+    }
+
+    /// The places this device may have put on the server: the last one it confirmed, and those sent since
+    /// whose answer may have been lost, as when the next turn cancels a send that has already arrived.
+    private struct SentPositions {
+        /// A place counted here is not offered when another device reads to it, so old ones have to go.
+        private static let unconfirmedLimit = 8
+
+        private var confirmed: SentPosition?
+        private var unconfirmed: [SentPosition] = []
+
+        mutating func send(_ position: SentPosition) {
+            unconfirmed = (unconfirmed + [position]).suffix(Self.unconfirmedLimit)
+        }
+
+        mutating func confirm(_ position: SentPosition) {
+            confirmed = position
+            if let index = unconfirmed.firstIndex(where: { $0.id == position.id }) {
+                unconfirmed.removeFirst(index + 1)
+            }
+        }
+
+        /// Forgets a place that never reached the server.
+        mutating func withdraw(_ position: SentPosition) {
+            unconfirmed.removeAll { $0.id == position.id }
+        }
+
+        func contains(slot: Int, isFinished: Bool) -> Bool {
+            (unconfirmed + [confirmed].compactMap(\.self)).contains {
+                $0.slot == slot && $0.isFinished == isFinished
+            }
+        }
+    }
+
+    /// Settles one server position against this device's row for the same edition. The newest wins, unless
+    /// the row is a turn saved since its reader last settled.
+    private func reconcileServerPosition(
+        _ position: TaiyakuPositionDTO,
+        detail: TaiyakuWorkDetail,
+        edition: Edition?,
+        volumeID: String
+    ) -> ServerPositionOutcome {
+        let row = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: position.edition)
+        let settled = row.flatMap(settledRow(for:))
+        let turn = waitingTurn(volumeID: volumeID, editionKey: position.edition, since: settled)
+        let outcome = compareServerPosition(
+            position,
+            settled: settled,
+            detail: detail,
+            edition: edition,
+            volumeID: volumeID
+        )
+        switch outcome {
+        case .localIsNewer:
+            keepTurn(volumeID: volumeID, laterThan: position)
+            return outcome
+        case .conflict, .unknown:
+            return outcome
+        case .samePlace:
+            guard turn == nil else {
+                keepTurn(volumeID: volumeID, laterThan: position)
+                return .localIsNewer
+            }
+            settled.map(markSynced)
+            return .samePlace
+        case .serverIsNewer(let remote):
+            guard let turn else {
+                adoptServerPosition(remote)
+                return outcome
+            }
+            guard names(position, samePlaceAs: turn, detail: detail) else { return .conflict(remote) }
+            markSynced(turn)
+            return .samePlace
+        }
+    }
+
+    /// Settles a row that names the place the server already holds.
+    private func markSynced(_ row: ReadingProgress) {
+        // A row still to be sent is this device's own place, which the server took without its answer arriving.
+        if pendingRow(volumeID: row.volumeID, editionKey: row.editionKey) != nil {
+            markShown(volumeID: row.volumeID, editionKey: row.editionKey)
+        }
+        try? progressStore.markSynced(
+            volumeID: row.volumeID,
+            editionKey: row.editionKey,
+            ifUpdatedAtAtMost: row.updatedAt
+        )
+        turnBaselines[syncKey(row.volumeID, row.editionKey)] = nil
+    }
+
+    private func pendingRow(volumeID: String, editionKey: String) -> ReadingProgress? {
+        try? progressStore.fetchUnsyncedProgress(volumeID: volumeID, editionKey: editionKey)
+    }
+
+    /// The row still to be sent for an edition, unless it is the place that was settled on.
+    private func waitingTurn(
+        volumeID: String,
+        editionKey: String,
+        since settled: ReadingProgress?
+    ) -> ReadingProgress? {
+        pendingRow(volumeID: volumeID, editionKey: editionKey)
+            .flatMap { $0.updatedAt == settled?.updatedAt ? nil : $0 }
+    }
+
+    private func pendingRows(volumeID: String) -> [ReadingProgress] {
+        ((try? progressStore.fetchUnsyncedProgress()) ?? []).filter { $0.volumeID == volumeID }
+    }
+
+    private func syncKey(_ volumeID: String, _ editionKey: String) -> String {
+        "\(volumeID)\0\(editionKey)"
+    }
+
+    /// Decides whether the server's position is newer than the row settled on here, without changing either.
+    ///
+    /// The server stamps a position when it arrives, so this device's own position comes back looking
+    /// newer. Adopting it would swap an exact `bookLocator` for one rounded to the nearest text block,
+    /// which can fall in the chapter before, so the local row stays when both name the same slot. A place
+    /// this device sent before its latest turn can look newer too, when the server's clock runs ahead or
+    /// nothing had been settled on yet.
+    private func compareServerPosition(
+        _ position: TaiyakuPositionDTO,
+        settled: ReadingProgress?,
+        detail: TaiyakuWorkDetail,
+        edition: Edition?,
+        volumeID: String
+    ) -> ServerPositionOutcome {
+        guard detail.editions[position.edition] != nil else { return .unknown }
+        var remote = TaiyakuClient.readingProgress(from: position, detail: detail, volumeID: volumeID)
+        if remote.totalPages == 0 {
+            remote.totalPages = edition?.pageCount ?? 0
+        }
+        if edition?.mediaKind == .epub, remote.bookLocator == nil, remote.totalPages > 0 {
+            remote.bookLocator = Self.proportionalBookLocator(
+                pageIndex: remote.pageIndex,
+                totalPages: remote.totalPages
+            )
+        }
+
+        let syncKey = syncKey(volumeID, position.edition)
+        latestPositionTimes[syncKey] = max(latestPositionTimes[syncKey] ?? .distantPast, remote.updatedAt)
+        if let settled {
+            guard remote.updatedAt > settled.updatedAt else { return .localIsNewer }
+            guard !names(position, samePlaceAs: settled, detail: detail) else { return .samePlace }
+        }
+        if let own = sentPositions[syncKey],
+           own.contains(slot: position.slot, isFinished: position.end != nil)
+        {
+            return .localIsNewer
+        }
+        return .serverIsNewer(remote)
+    }
+
+    private func names(
+        _ position: TaiyakuPositionDTO,
+        samePlaceAs row: ReadingProgress,
+        detail: TaiyakuWorkDetail
+    ) -> Bool {
+        guard let place = detail.progressPayload(
+            editionKey: row.editionKey,
+            pageIndex: row.pageIndex,
+            isCompleted: row.isCompleted,
+            bookProgress: row.bookLocator?.bookProgress
+        ) else { return false }
+        return place.slot == position.slot && (place.end != nil) == (position.end != nil)
+    }
+
+    /// Puts the server's position in place of this device's row, so that nothing is left to send over it.
+    private func adoptServerPosition(_ remote: ReadingProgress) {
+        let syncKey = syncKey(remote.volumeID, remote.editionKey)
+        unshownPositions.insert(syncKey)
+        progressSyncTasks.removeValue(forKey: syncKey)?.cancel()
+        progressSyncGeneration[syncKey] = (progressSyncGeneration[syncKey] ?? 0) &+ 1
+        try? progressStore.saveProgress(remote, needsSync: false)
+        sentPositions[syncKey] = nil
+        turnBaselines[syncKey] = nil
+    }
+
+    // MARK: - Reader Position Holds
+
+    /// The rows a reader last settled on, kept while it does not know the server's position.
+    ///
+    /// A turn taken meanwhile is newer than anything the server holds. Comparing the turn would always
+    /// let it win over a position another device left, so the server is compared with these instead.
+    private struct ProgressHold {
+        let owner: UUID
+        var settled: [String: ReadingProgress]
+    }
+
+    /// The row behind a turn that outlived its hold, such as one left by a reader that closed while the
+    /// server could not be read. The turn is still compared with this row, until it is sent or replaced.
+    ///
+    /// Kept in memory only, so after a relaunch the newest position wins.
+    private struct TurnBaseline {
+        /// `nil` when the turn was the first in its edition.
+        let settled: ReadingProgress?
+    }
+
+    /// What a reader learned from the server about its volume.
+    struct ServerReading {
+        let answer: ReaderPositionGate.ServerAnswer
+        /// Newer positions in the other editions that also hold a turn saved here.
+        var conflicts: [String: ReadingProgress] = [:]
+    }
+
+    /// Saves this volume's turns without sending them until the hold is released.
+    ///
+    /// A reader that opens while the last one is still comparing takes over its hold, and the turns the
+    /// last one left unsent keep their baselines.
+    func holdProgress(volumeID: String, owner: UUID) {
+        guard progressHolds[volumeID]?.owner != owner else { return }
+        endHold(of: volumeID)
+        let rows = (try? progressStore.fetchProgress(volumeID: volumeID)) ?? []
+        progressHolds[volumeID] = ProgressHold(
+            owner: owner,
+            settled: rows.reduce(into: [:]) { $0[$1.editionKey] = settledRow(for: $1) }
+        )
+    }
+
+    /// Ends a hold. `sendingSaved` also sends the turns saved during it, each once the server is found to
+    /// hold nothing newer: the reader only asked about the edition on screen.
+    func releaseProgress(of volume: Volume, owner: UUID, sendingSaved: Bool) {
+        guard progressHolds[volume.id]?.owner == owner else { return }
+        endHold(of: volume.id)
+        guard sendingSaved, let source = source(id: volume.sourceID), source.baseURL != nil else { return }
+        for row in pendingRows(volumeID: volume.id) {
+            scheduleRemoteProgressSync(progress: row, source: source, debounce: false, reconcilingFirst: true)
+        }
+    }
+
+    private func endHold(of volumeID: String) {
+        guard let hold = progressHolds.removeValue(forKey: volumeID) else { return }
+        for row in pendingRows(volumeID: volumeID) {
+            let settled = hold.settled[row.editionKey]
+            if row.updatedAt != settled?.updatedAt {
+                turnBaselines[syncKey(volumeID, row.editionKey)] = TurnBaseline(settled: settled)
+            }
+        }
+    }
+
+    /// Ends any comparison for an edition the reader has finished or marked. Turns saved in the volume's
+    /// other editions are still compared.
+    private func overruleServerPosition(volumeID: String, editionKey: String) {
+        endHold(of: volumeID)
+        turnBaselines[syncKey(volumeID, editionKey)] = nil
+        markShown(volumeID: volumeID, editionKey: editionKey)
+    }
+
+    /// Records that a reader knows what the server holds for an edition.
+    func markShown(volumeID: String, editionKey: String) {
+        unshownPositions.remove(syncKey(volumeID, editionKey))
+    }
+
+    /// Records that a reader has left the stored position of an edition, so that it was on screen, whether or
+    /// not the server has answered since. It was not if the reader opened at a place of its own, or if the
+    /// position was stored later: the reader's hold is not settled on it then.
+    func markSettledPlaceShown(volumeID: String, editionKey: String, owner: UUID) {
+        guard unshownPositions.contains(syncKey(volumeID, editionKey)),
+              let hold = progressHolds[volumeID], hold.owner == owner,
+              let settled = hold.settled[editionKey],
+              let row = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: editionKey),
+              row.updatedAt == settled.updatedAt
+        else {
+            return
+        }
+        markShown(volumeID: volumeID, editionKey: editionKey)
+    }
+
+    /// Takes a stored position nobody has been shown as settled on only if a reader opens at it. One stored
+    /// after the reader's page was chosen is compared with nothing, so that it is still offered.
+    func settleHold(openingAt place: ReadingProgress, owner: UUID) {
+        guard unshownPositions.contains(syncKey(place.volumeID, place.editionKey)),
+              progressHolds[place.volumeID]?.owner == owner,
+              // A turn saved over the position is not the position.
+              pendingRow(volumeID: place.volumeID, editionKey: place.editionKey) == nil,
+              let row = try? progressStore.fetchProgress(volumeID: place.volumeID, editionKey: place.editionKey)
+        else {
+            return
+        }
+        // A finished volume opens at its first page.
+        let isShown = place.pageIndex == (row.isCompleted ? 0 : row.pageIndex)
+        progressHolds[place.volumeID]?.settled[place.editionKey] = isShown ? row : nil
+    }
+
+    /// Compares a volume's editions with nothing where their row is a server position nobody has been
+    /// shown, so that the position is still offered to a reader that comes to the edition at another page.
+    func compareAfresh(volumeID: String, owner: UUID) {
+        guard let hold = progressHolds[volumeID], hold.owner == owner else { return }
+        progressHolds[volumeID]?.settled = hold.settled.filter { editionKey, _ in
+            !unshownPositions.contains(syncKey(volumeID, editionKey))
+        }
+    }
+
+    /// Takes `server` as the position a reader has settled on, so that only a later one counts as newer.
+    func settleHold(on server: ReadingProgress, owner: UUID) {
+        guard progressHolds[server.volumeID]?.owner == owner else { return }
+        progressHolds[server.volumeID]?.settled[server.editionKey] = server
+    }
+
+    /// Puts the server's position in place of the turns saved during a hold.
+    func keepServerPosition(_ server: ReadingProgress, owner: UUID) {
+        guard progressHolds[server.volumeID]?.owner == owner else { return }
+        adoptServerPosition(server)
+    }
+
+    /// Keeps the server's positions in the editions a reader has turned away from, as its place is now in
+    /// `editionKey`. A turn with a baseline was left by a reader that could not ask, so it goes on waiting.
+    func settleOtherEditions(_ conflicts: [String: ReadingProgress], besides editionKey: String?, owner: UUID) {
+        for (key, server) in conflicts where key != editionKey && turnBaselines[syncKey(server.volumeID, key)] == nil {
+            keepServerPosition(server, owner: owner)
+        }
+    }
+
+    /// Compares the server's position in `editionKey` with the one the hold settled on, and settles the
+    /// volume's other editions. Returns `nil` once the hold belongs to another reader.
+    func readServerPosition(
+        for volume: Volume,
+        editionKey: String,
+        owner: UUID
+    ) async -> ServerReading? {
+        guard let source = source(id: volume.sourceID), let baseURL = source.baseURL else {
+            return ServerReading(answer: .unknown)
+        }
+        let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: source)?.taiyakuCredentials,
+            session: taiyakuURLSession
+        )
+        let detail = await workDetail(volumeID: volume.id, slug: slug, client: client)
+        let positions = try? await fetchPositions(of: volume.id, slug: slug, client: client)
+
+        guard let hold = progressHolds[volume.id], hold.owner == owner else { return nil }
+        guard let detail, let positions else { return ServerReading(answer: .unknown) }
+
+        let editions = (try? catalogStore.fetchVolume(id: volume.id, includeEPUB: true))?.editions ?? volume.editions
+        var answer = ReaderPositionGate.ServerAnswer.notNewer
+        var conflicts: [String: ReadingProgress] = [:]
+        for position in positions {
+            let edition = editions.first(where: { $0.key == position.edition })
+            if position.edition == editionKey {
+                switch compareServerPosition(
+                    position,
+                    settled: hold.settled[editionKey],
+                    detail: detail,
+                    edition: edition,
+                    volumeID: volume.id
+                ) {
+                case .serverIsNewer(let remote):
+                    answer = .newer(remote)
+                case .unknown:
+                    answer = .unknown
+                case .localIsNewer:
+                    keepTurn(volumeID: volume.id, laterThan: position)
+                case .samePlace:
+                    // With a new time, the place the reader settled on would look like a turn and be sent again.
+                    if waitingTurn(
+                        volumeID: volume.id,
+                        editionKey: editionKey,
+                        since: hold.settled[editionKey]
+                    ) != nil {
+                        keepTurn(volumeID: volume.id, laterThan: position)
+                    }
+                case .conflict:
+                    break
+                }
+            } else if case .conflict(let remote) = reconcileServerPosition(
+                position,
+                detail: detail,
+                edition: edition,
+                volumeID: volume.id
+            ) {
+                conflicts[position.edition] = remote
+            }
+        }
+        return ServerReading(answer: answer, conflicts: conflicts)
+    }
+
+    /// The row to compare a server position with: the one a reader had settled on when `row` is a turn saved
+    /// since, otherwise `row` itself. A finished row stands on its own once its reader has closed, because no
+    /// position another device left can be further on.
+    private func settledRow(for row: ReadingProgress) -> ReadingProgress? {
+        if let hold = progressHolds[row.volumeID] {
+            return hold.settled[row.editionKey]
+        }
+        guard !row.isCompleted, let baseline = turnBaselines[syncKey(row.volumeID, row.editionKey)] else {
+            return row
+        }
+        return baseline.settled
     }
 
     // MARK: - Reader Launching & Page Providers
@@ -3859,8 +4475,9 @@ public final class AppEnvironment {
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
 
+        let sends = confirmedSends[volume.id]
         async let detailTask = client.fetchWorkDetail(slug: slug)
-        async let positionsTask = client.fetchPositions(work: slug)
+        async let positionsTask = fetchPositions(of: volume.id, slug: slug, client: client)
 
         let detail: TaiyakuWorkDetail?
         var detailFetchError: Error?
@@ -3873,10 +4490,14 @@ public final class AppEnvironment {
             detailFetchError = error
         }
 
-        let remotePositions: [TaiyakuPositionDTO]
+        var remotePositions: [TaiyakuPositionDTO]
         var progressFetchError: Error?
         do {
             remotePositions = try await positionsTask
+            // A send can also land after the positions were read, while the detail was still on its way.
+            if confirmedSends[volume.id] != sends {
+                remotePositions = try await fetchPositions(of: volume.id, slug: slug, client: client)
+            }
         } catch {
             remotePositions = []
             progressFetchError = error
@@ -3997,46 +4618,36 @@ public final class AppEnvironment {
         }
         let targetEditions = isBookTarget ? bookEditions : comicEditions
 
-        // Reconcile server positions against local ProgressStore (newest updatedAt wins).
-        let localPositions = (try? progressStore.fetchProgress(volumeID: volume.id)) ?? []
-        let localByEdition = Dictionary(uniqueKeysWithValues: localPositions.map { ($0.editionKey, $0) })
+        // Reconcile server positions against local ProgressStore (newest updatedAt wins). Without the detail
+        // a slot is not a page, and this device's own position cannot be told from another's.
         let targetKeys = Set(targetEditions.map(\.key))
-        var didAdoptRemoteProgress = false
+        var adoptedProgress: [String: ReadingProgress] = [:]
+        var conflictingProgress: [String: ReadingProgress] = [:]
+        var unmappedEditionKeys: Set<String> = []
 
-        for position in remotePositions {
-            if !targetKeys.isEmpty && !targetKeys.contains(position.edition) {
-                continue
-            }
-            if targetKeys.isEmpty && detail?.editions[position.edition]?.isBook == true {
-                continue
-            }
-            var remoteProgress = TaiyakuClient.readingProgress(
-                from: position,
-                detail: detail,
-                volumeID: volume.id
-            )
-            let matchedEdition = targetEditions.first(where: { $0.key == position.edition })
-            if remoteProgress.totalPages == 0 {
-                remoteProgress.totalPages = matchedEdition?.pageCount ?? 0
-            }
-            if matchedEdition?.mediaKind == .epub,
-               remoteProgress.bookLocator == nil,
-               remoteProgress.totalPages > 0
-            {
-                remoteProgress.bookLocator = Self.proportionalBookLocator(
-                    pageIndex: remoteProgress.pageIndex,
-                    totalPages: remoteProgress.totalPages
-                )
-            }
-
-            if let local = localByEdition[position.edition] {
-                if remoteProgress.updatedAt > local.updatedAt {
-                    try? progressStore.saveProgress(remoteProgress, needsSync: false)
-                    didAdoptRemoteProgress = true
+        if let detail {
+            for position in remotePositions {
+                if !targetKeys.isEmpty && !targetKeys.contains(position.edition) {
+                    continue
                 }
-            } else {
-                try? progressStore.saveProgress(remoteProgress, needsSync: false)
-                didAdoptRemoteProgress = true
+                if targetKeys.isEmpty && detail.editions[position.edition]?.isBook == true {
+                    continue
+                }
+                switch reconcileServerPosition(
+                    position,
+                    detail: detail,
+                    edition: targetEditions.first(where: { $0.key == position.edition }),
+                    volumeID: volume.id
+                ) {
+                case .unknown:
+                    unmappedEditionKeys.insert(position.edition)
+                case .localIsNewer, .samePlace:
+                    break
+                case .serverIsNewer(let remote):
+                    adoptedProgress[position.edition] = remote
+                case .conflict(let remote):
+                    conflictingProgress[position.edition] = remote
+                }
             }
         }
 
@@ -4096,7 +4707,10 @@ public final class AppEnvironment {
             resolvedEditionKey: resolvedEditionKey,
             resolvedPageIndex: resolvedPageIndex,
             resolvedBookLocator: resolvedBookLocator,
-            didAdoptRemoteProgress: didAdoptRemoteProgress
+            adoptedProgress: adoptedProgress,
+            conflictingProgress: conflictingProgress,
+            didReadServerPositions: detail != nil && progressFetchError == nil,
+            unmappedEditionKeys: unmappedEditionKeys
         )
     }
 
@@ -4718,6 +5332,7 @@ private struct ReaderSessionHostView: View {
                 let isFadingOut = entry.id == handoffState.fadingOutSessionID
 
                 ReaderPresentationView(
+                    environment: environment,
                     session: entry.session,
                     previousVolumeShortLabel: entry.previousVolumeShortLabel,
                     isActiveSession: isInteractive,
@@ -4903,6 +5518,7 @@ private struct ReaderSessionHostView: View {
 @MainActor
 private struct ReaderPresentationView: View {
     @Environment(AppEnvironment.self) private var environment
+    @Environment(\.scenePhase) private var scenePhase
 
     let session: ReaderSession
     let previousVolumeShortLabel: String?
@@ -4935,16 +5551,16 @@ private struct ReaderPresentationView: View {
         activeSwitchID != nil
     }
     @State private var isAwaitingHydration: Bool
-    @State private var isProgressWriteAllowed: Bool
-    @State private var hasUserNavigated = false
+    @State private var progressSession: ReaderProgressSession
+    @State private var positionProbe: ReaderPositionProbe
     @State private var hasHandedOff = false
-    @State private var pendingUserProgress: ReadingProgress?
     @State private var latestReportedProgress: ReadingProgress?
     @State private var reconciledTarget: ReconciledReaderTarget?
     @State private var loadError: String?
     @State private var hydrationGeneration = 0
 
     init(
+        environment: AppEnvironment,
         session: ReaderSession,
         previousVolumeShortLabel: String? = nil,
         isActiveSession: Bool = true,
@@ -4989,7 +5605,15 @@ private struct ReaderPresentationView: View {
         )
 
         _isAwaitingHydration = State(initialValue: shouldAwaitInitialHydration)
-        _isProgressWriteAllowed = State(initialValue: session.source?.kind != .taiyaku)
+
+        let probe = ReaderPositionProbe()
+        _positionProbe = State(initialValue: probe)
+        _progressSession = State(initialValue: ReaderProgressSession(
+            environment: environment,
+            session: session,
+            isShowing: { probe.isShowing($0) },
+            hasBeenScrolled: { probe.hasBeenScrolled }
+        ))
     }
 
     private var activeEdition: Edition? {
@@ -5077,7 +5701,17 @@ private struct ReaderPresentationView: View {
             editionSwitchTask?.cancel()
             editionSwitchTask = nil
             activeSwitchID = nil
-            flushPendingUserProgressIfNeeded()
+            progressSession.close()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                progressSession.sceneLeftForeground()
+            case .active:
+                progressSession.sceneReturnedToForeground()
+            default:
+                break
+            }
         }
         .task(id: hydrationGeneration) {
             await hydrateIfNeeded()
@@ -5173,11 +5807,14 @@ private struct ReaderPresentationView: View {
             isActiveSession: isActiveSession,
             managesStatusBar: false,
             initialPreferences: environment.preferences.bookPreferences,
+            reconciledTarget: reconciledTarget,
+            serverPositionOffer: serverPositionOffer,
+            positionProbe: positionProbe,
             currentVolumeShortLabel: currentShortLabel,
             nextVolumeHint: nextHint,
             previousVolumeHint: previousHint,
-            onProgressChange: { progress in
-                handleReaderProgress(progress)
+            onProgressChange: { progress, began in
+                handleReaderProgress(progress, began: began)
             },
             onPreferencesChange: { updatedBookPrefs in
                 environment.preferences.bookPreferences = updatedBookPrefs
@@ -5203,7 +5840,7 @@ private struct ReaderPresentationView: View {
                 onHUDVisibilityChange(visible)
             },
             onDismiss: {
-                flushPendingUserProgressIfNeeded()
+                progressSession.close()
                 onCloseReader()
             }
         )
@@ -5275,6 +5912,8 @@ private struct ReaderPresentationView: View {
             initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
             workDetail: workDetail,
             reconciledTarget: reconciledTarget,
+            serverPositionOffer: serverPositionOffer,
+            positionProbe: positionProbe,
             currentVolumeShortLabel: currentShortLabel,
             nextVolumeHint: nextHint,
             previousVolumeHint: previousHint,
@@ -5285,8 +5924,8 @@ private struct ReaderPresentationView: View {
                     directProvider: session.directPageProvider
                 )
             },
-            onProgressChange: { progress in
-                handleReaderProgress(progress)
+            onProgressChange: { progress, began in
+                handleReaderProgress(progress, began: began)
             },
             onRegroupBreakpointsChange: { editionKey, breakpoints in
                 environment.saveRegroupBreakpoints(
@@ -5320,7 +5959,7 @@ private struct ReaderPresentationView: View {
                 onHUDVisibilityChange(visible)
             },
             onDismiss: {
-                flushPendingUserProgressIfNeeded()
+                progressSession.close()
                 onCloseReader()
             }
         )
@@ -5367,8 +6006,6 @@ private struct ReaderPresentationView: View {
         let finalChapterIndex = isBookSession
             ? loadedEPUBArchive.map { max(0, $0.spine.count - 1) }
             : nil
-
-        flushPendingUserProgressIfNeeded(evenIfHandedOff: true)
 
         let pinnedFinalPage = max(0, totalPages - 1)
         let pinnedFinalLocator: BookLocator? = isBookSession
@@ -5430,8 +6067,6 @@ private struct ReaderPresentationView: View {
         let activeKey = currentActiveEditionKey ?? "default"
         let mediaKind = currentActiveMediaKind
 
-        flushPendingUserProgressIfNeeded(evenIfHandedOff: true)
-
         let pinnedStartLocator: BookLocator? = isBookSession
             ? BookLocator(chapterIndex: 0, chapterProgress: 0.0, bookProgress: 0.0)
             : nil
@@ -5470,36 +6105,52 @@ private struct ReaderPresentationView: View {
         onAdvanceToNextVolume(currentSnapshot, previousSession, nil)
     }
 
-    private func handleReaderProgress(_ progress: ReadingProgress) {
+    private func handleReaderProgress(_ progress: ReadingProgress, began: TimeInterval) {
         guard !hasHandedOff else { return }
-        hasUserNavigated = true
         if liveEditionKey != progress.editionKey {
             liveEditionKey = progress.editionKey
         }
         latestReportedProgress = progress
-        if isProgressWriteAllowed {
-            environment.saveProgress(
-                progress,
-                sourceID: session.volume.sourceID,
-                seriesID: session.volume.seriesID,
-                refreshUI: false,
-                debounceSync: true
+        progressSession.readerMoved(to: progress, began: began)
+    }
+
+    private var serverPositionOffer: ServerPositionOffer? {
+        progressSession.offer.map { position in
+            ServerPositionOffer(
+                position: position,
+                onAccept: {
+                    guard let server = progressSession.acceptOffer() else { return }
+                    reconciledTarget = ReconciledReaderTarget(
+                        editionKey: server.editionKey,
+                        pageIndex: server.pageIndex,
+                        bookProgress: server.bookLocator?.bookProgress
+                    )
+                },
+                onDismiss: {
+                    progressSession.dismissOffer()
+                }
             )
-        } else {
-            pendingUserProgress = progress
         }
     }
 
-    private func flushPendingUserProgressIfNeeded(evenIfHandedOff: Bool = false) {
-        guard evenIfHandedOff || !hasHandedOff else { return }
-        guard hasUserNavigated, let pending = pendingUserProgress else { return }
-        pendingUserProgress = nil
-        environment.saveProgress(
-            pending,
-            sourceID: session.volume.sourceID,
-            seriesID: session.volume.seriesID,
-            refreshUI: false,
-            debounceSync: false
+    /// Records the place a reader that has not been moved shows.
+    private func showOpeningPlace() {
+        guard let edition = activeEdition else { return }
+        let totalPages = edition.pageCount
+        let pageIndex: Int
+        if isBookSession, let bookProgress = resolvedInitialLocator?.bookProgress, bookProgress.isFinite {
+            pageIndex = Int((min(max(bookProgress, 0.0), 1.0) * Double(max(0, totalPages - 1))).rounded())
+        } else {
+            pageIndex = resolvedInitialPage
+        }
+        progressSession.show(
+            ReadingProgress(
+                volumeID: session.volume.id,
+                editionKey: edition.key,
+                pageIndex: pageIndex,
+                totalPages: totalPages,
+                bookLocator: isBookSession ? resolvedInitialLocator : nil
+            )
         )
     }
 
@@ -5520,13 +6171,11 @@ private struct ReaderPresentationView: View {
             await hydrateTaiyakuDetailIfNeeded()
         case .opds:
             if isBookSession {
-                isProgressWriteAllowed = true
                 await loadInitialBookArchive()
             } else {
                 await hydrateOPDSManifestIfNeeded()
             }
         case .local, .none:
-            isProgressWriteAllowed = true
             if isBookSession {
                 await loadInitialBookArchive()
             } else {
@@ -5540,7 +6189,8 @@ private struct ReaderPresentationView: View {
         guard session.source?.kind == .taiyaku,
               session.directPageProvider == nil
         else {
-            isProgressWriteAllowed = true
+            progressSession.openedWithoutServer()
+            showOpeningPlace()
             if isBookSession {
                 await loadInitialBookArchive()
             } else {
@@ -5549,6 +6199,8 @@ private struct ReaderPresentationView: View {
             }
             return
         }
+
+        progressSession.open()
 
         if !isBookSession,
            let currentActive = activeEdition,
@@ -5583,11 +6235,10 @@ private struct ReaderPresentationView: View {
                     ? "This work has no readable EPUB editions."
                     : "This work has no readable comic editions."
                 isAwaitingHydration = false
-                isProgressWriteAllowed = true
                 return
             }
 
-            if !hasUserNavigated {
+            if !progressSession.hasMoved {
                 if targetIsBook {
                     resolvedEditionKey = prep.resolvedEditionKey
                     liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
@@ -5624,13 +6275,18 @@ private struct ReaderPresentationView: View {
                 }
             }
 
-            isProgressWriteAllowed = true
+            // Settled only once the reader can be shown: an offer nobody saw must not replace the local place.
             if targetIsBook {
-                await loadInitialBookArchive()
+                if await loadInitialBookArchive() {
+                    progressSession.opened(with: prep)
+                }
             } else {
+                showOpeningPlace()
                 runHandoffComicPreflightIfNeeded()
+                if loadError == nil {
+                    progressSession.opened(with: prep)
+                }
                 isAwaitingHydration = false
-                flushPendingUserProgressIfNeeded()
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -5641,27 +6297,32 @@ private struct ReaderPresentationView: View {
             } ?? false
 
             if canOpenOffline {
-                isProgressWriteAllowed = true
                 if isBookSession {
-                    await loadInitialBookArchive()
+                    if await loadInitialBookArchive() {
+                        progressSession.openedWithoutAnswer()
+                    }
                 } else {
+                    showOpeningPlace()
                     runHandoffComicPreflightIfNeeded()
+                    if loadError == nil {
+                        progressSession.openedWithoutAnswer()
+                    }
                     isAwaitingHydration = false
-                    flushPendingUserProgressIfNeeded()
                 }
             } else {
                 loadError = "Could not connect to server. \(error.localizedDescription)"
                 isAwaitingHydration = false
-                isProgressWriteAllowed = true
             }
         }
     }
 
-    private func loadInitialBookArchive() async {
+    /// Returns `true` when the book can be shown.
+    @discardableResult
+    private func loadInitialBookArchive() async -> Bool {
         guard let targetEdition = activeEdition else {
             loadError = "This work has no readable EPUB editions."
             isAwaitingHydration = false
-            return
+            return false
         }
 
         do {
@@ -5673,7 +6334,7 @@ private struct ReaderPresentationView: View {
             let archive = try await Task.detached(priority: .userInitiated) {
                 try EPUBArchive(fileURL: localURL)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
 
             if session.landAtEnd {
                 let lastChapter = max(0, archive.spine.count - 1)
@@ -5691,13 +6352,13 @@ private struct ReaderPresentationView: View {
             loadedEPUBEditionKey = targetEdition.key
             loadedEPUBArchive = archive
             isAwaitingHydration = false
-            isProgressWriteAllowed = true
-            flushPendingUserProgressIfNeeded()
+            showOpeningPlace()
+            return true
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
             loadError = "Could not open EPUB. \(error.localizedDescription)"
             isAwaitingHydration = false
-            isProgressWriteAllowed = true
+            return false
         }
     }
 

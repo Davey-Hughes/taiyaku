@@ -453,7 +453,8 @@ struct ReaderFilmstripView: View {
     let layoutMode: PageLayoutMode
     let pageProvider: (any PageProvider)?
     let thumbnailCache: PageThumbnailCache
-    let onSelectSlot: (PageSlot) -> Void
+    /// `began` is the system uptime at which the finger went down on the card.
+    let onSelectSlot: (_ slot: PageSlot, _ began: TimeInterval) -> Void
     let onRegroupAction: (FilmstripRegroupActionKind) -> Void
 
     private var metrics: FilmstripMetrics {
@@ -497,7 +498,7 @@ struct ReaderFilmstripView: View {
                             editionKey: editionKey,
                             pageProvider: pageProvider,
                             thumbnailCache: thumbnailCache,
-                            onSelect: { onSelectSlot(slot) },
+                            onSelect: { began in onSelectSlot(slot, began) },
                             onRegroupAction: onRegroupAction
                         )
                         .id(slot)
@@ -574,7 +575,7 @@ private struct FilmstripSlotCard: View {
     let editionKey: String
     let pageProvider: (any PageProvider)?
     let thumbnailCache: PageThumbnailCache
-    let onSelect: () -> Void
+    let onSelect: (_ began: TimeInterval) -> Void
     let onRegroupAction: (FilmstripRegroupActionKind) -> Void
 
     @State private var showingRegroupPopover = false
@@ -642,7 +643,7 @@ private struct FilmstripSlotCard: View {
         .accessibilityLabel(accessibilityTitle)
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction {
-            onSelect()
+            onSelect(ProcessInfo.processInfo.systemUptime)
         }
         .accessibilityActions {
             ForEach(presentation.contextActions) { action in
@@ -748,7 +749,7 @@ private struct FilmstripSlotCard: View {
 /// `ScrollView` panning without SwiftUI `.contextMenu`'s sluggish hold/lift animation.
 private struct FilmstripFastPressOverlay: UIViewRepresentable {
     let enablesLongPress: Bool
-    let onTap: () -> Void
+    let onTap: (_ began: TimeInterval) -> Void
     let onLongPress: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -777,6 +778,7 @@ private struct FilmstripFastPressOverlay: UIViewRepresentable {
 
         view.addGestureRecognizer(longPress)
         view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(context.coordinator.touchDownRecorder)
         context.coordinator.longPressRecognizer = longPress
         return view
     }
@@ -787,19 +789,21 @@ private struct FilmstripFastPressOverlay: UIViewRepresentable {
         context.coordinator.longPressRecognizer?.isEnabled = enablesLongPress
     }
 
+    @MainActor
     final class Coordinator: NSObject {
-        var onTap: () -> Void
+        var onTap: (TimeInterval) -> Void
         var onLongPress: () -> Void
+        let touchDownRecorder = TouchDownRecorder()
         weak var longPressRecognizer: UILongPressGestureRecognizer?
 
-        init(onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
+        init(onTap: @escaping (TimeInterval) -> Void, onLongPress: @escaping () -> Void) {
             self.onTap = onTap
             self.onLongPress = onLongPress
         }
 
         @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended else { return }
-            onTap()
+            onTap(touchDownRecorder.tapBegan)
         }
 
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {

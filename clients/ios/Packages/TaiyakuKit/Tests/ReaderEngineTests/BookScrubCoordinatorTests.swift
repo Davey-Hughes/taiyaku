@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 import Testing
 @testable import ReaderEngine
@@ -335,5 +336,57 @@ struct BookScrubCoordinatorTests {
             pagesInChapter: 1
         )
         #expect(singlePage == "5%")
+    }
+
+    @Test func testPageIndexForProgressMatchesWhereAJumpLands() {
+        #expect(BookScrubCoordinator.pageIndex(forProgress: 0.0, pagesInChapter: 12) == 0)
+        #expect(BookScrubCoordinator.pageIndex(forProgress: 0.46, pagesInChapter: 12) == 5)
+        #expect(BookScrubCoordinator.pageIndex(forProgress: 1.0, pagesInChapter: 12) == 11)
+        #expect(BookScrubCoordinator.pageIndex(forProgress: .nan, pagesInChapter: 12) == 0)
+        #expect(BookScrubCoordinator.pageIndex(forProgress: 0.9, pagesInChapter: 1) == 0)
+    }
+
+    @Test func testScrolledPositionIsInViewOnlyWithinTheCurrentScreen() {
+        func isInView(_ progress: Double) -> Bool {
+            BookScrubCoordinator.isInView(
+                progress: progress,
+                currentProgress: 0.5,
+                scrollableLength: 8_000,
+                viewportLength: 800
+            )
+        }
+        #expect(isInView(0.5))
+        #expect(isInView(0.59))
+        #expect(!isInView(0.61))
+        #expect(!isInView(0.49))
+    }
+
+    @Test func testServerPositionOfferNamesPageOrShareRead() {
+        let comic = ReadingProgress(volumeID: "v", editionKey: "raw", pageIndex: 149, totalPages: 200)
+        #expect(ServerPositionOffer.title(for: comic) == "Continue from page 150")
+
+        let book = ReadingProgress(
+            volumeID: "v",
+            editionKey: "novel",
+            pageIndex: 150,
+            totalPages: 200,
+            bookLocator: BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 150.0 / 199.0)
+        )
+        #expect(ServerPositionOffer.title(for: book) == "Continue from 75%")
+    }
+
+    @Test func testServerPositionOfferSaysWhenTheVolumeIsFinished() {
+        let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 1)
+        for bookLocator in [nil, locator] {
+            let finished = ReadingProgress(
+                volumeID: "v",
+                editionKey: "raw",
+                pageIndex: 199,
+                totalPages: 200,
+                isCompleted: true,
+                bookLocator: bookLocator
+            )
+            #expect(ServerPositionOffer.title(for: finished) == "Finished on another device. Go to the last page")
+        }
     }
 }
