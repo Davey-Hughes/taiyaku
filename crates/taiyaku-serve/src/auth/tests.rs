@@ -36,6 +36,14 @@ fn concrete(pattern: &str) -> String {
         .replace("{number}", "0")
 }
 
+fn guard_request(pattern: &str) -> axum::http::request::Builder {
+    if pattern == "/api/library/marks" {
+        Request::post(pattern).header(header::CONTENT_TYPE, "application/json")
+    } else {
+        Request::get(concrete(pattern))
+    }
+}
+
 /// **Every guarded route refuses an anonymous request, enumerated from the
 /// router's own route list rather than from a checklist.**
 ///
@@ -87,6 +95,7 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/library/works/{slug}",
         "/api/library/search",
         "/api/library/status",
+        "/api/library/marks",
         // Spec C3 §7's proposals inbox, which is admin-gated *inside* each
         // handler — so it is doubly important that it is guarded here first:
         // an anonymous request has no `Principal` for that gate to read at
@@ -182,7 +191,7 @@ async fn every_route_refuses_an_anonymous_request() {
         let tmp = crate::test_support::Fixture::new("auth-enum");
         let state = Arc::new(crate::test_support::state(&tmp));
         let response = build_router(state)
-            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .oneshot(guard_request(pattern).body(Body::empty()).unwrap())
             .await
             .expect("router answers");
         assert_eq!(
@@ -820,7 +829,7 @@ async fn every_guarded_response_refuses_a_shared_cache() {
         let credential = crate::test_support::fixture_authorization();
         let response = build_router(Arc::new(state))
             .oneshot(
-                Request::get(&path)
+                guard_request(pattern)
                     .header("authorization", &credential)
                     .body(Body::empty())
                     .unwrap(),
@@ -1674,8 +1683,8 @@ async fn every_route_declares_its_grant_posture() {
         })
         .count();
     assert_eq!(
-        driven, 29,
-        "29 of the guarded routes must be classified Refuses, Filters or \
+        driven, 30,
+        "30 of the guarded routes must be classified Refuses, Filters or \
          RefusesAndFilters and driven by the proofs below — a route's \
          posture changed without this count moving to match, so a route \
          this suite believes it proves may no longer be one it does. It was \
@@ -1730,15 +1739,15 @@ async fn every_route_declares_its_grant_posture() {
         // path with two of them. All four are driven with real `PATCH` requests
         // just below instead.
         //
-        // **The two OPDS library feeds' placeholder is a library, not a
-        // work**, so they are driven in their own block below, against this
-        // fixture's two libraries.
+        // The OPDS library feeds and the marks POST take their selections
+        // differently, so their own blocks below drive the appropriate inputs.
         if matches!(
             *pattern,
             "/api/library/works/{slug}"
                 | "/api/library/series/{id}"
                 | "/api/library/editions/{id}"
                 | "/api/library/members/{id}"
+                | "/api/library/marks"
                 | "/opds/v1.2/libraries/{library}/works"
                 | "/opds/v1.2/libraries/{library}/works/by-work"
         ) {
@@ -2076,14 +2085,15 @@ async fn every_route_declares_its_grant_posture() {
             continue;
         }
         // See the identical skip in the wholly-hidden-work loop above: the
-        // four metadata routes, or addressed by a library, and driven in their
-        // own block above.
+        // four metadata routes, the library feeds and the marks POST are
+        // driven in their own blocks.
         if matches!(
             *pattern,
             "/api/library/works/{slug}"
                 | "/api/library/series/{id}"
                 | "/api/library/editions/{id}"
                 | "/api/library/members/{id}"
+                | "/api/library/marks"
                 | "/opds/v1.2/libraries/{library}/works"
                 | "/opds/v1.2/libraries/{library}/works/by-work"
         ) {
@@ -2905,6 +2915,71 @@ async fn every_route_declares_its_grant_posture() {
         proven_filters.insert(pattern);
     }
 
+    let marks = "/api/library/marks";
+    assert!(
+        table.iter().any(|&(pattern, posture)| pattern == marks
+            && matches!(posture, GrantPosture::RefusesAndFilters)),
+        "{marks} refuses explicit hidden selections and filters series expansion"
+    );
+    let withheld_work: i64 = refuses_state
+        .library
+        .conn()
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .expect("the withheld work");
+    for body in [
+        serde_json::json!({"action": "read", "works": [withheld_work], "series": []}),
+        serde_json::json!({"action": "read", "works": [], "series": [1]}),
+    ] {
+        let response = refuses_router
+            .clone()
+            .oneshot(
+                Request::post(marks)
+                    .header(header::AUTHORIZATION, &credential)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+    }
+    let (_, state, _fixture, ids) = crate::test_support::router_over_a_series_in_two_libraries();
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "UPDATE user SET role = 'user', every_library = 0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        taiyaku_library::account::grant_library(&conn, 1, ids.manga).unwrap();
+    }
+    let reader = crate::test_support::authenticating(build_router(state.clone()), &state.library);
+    let response = crate::test_support::send_json(
+        &reader,
+        axum::http::Method::POST,
+        marks,
+        &serde_json::json!({"action": "read", "works": [], "series": [ids.series]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let volumes: Vec<f64> = state
+        .library
+        .conn()
+        .prepare(
+            "SELECT volume FROM progress JOIN work ON work.id = progress.work_id ORDER BY volume",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        volumes,
+        [1.0, 2.0, 3.0, 4.0],
+        "the hidden fifth volume was skipped"
+    );
+    proven_filters.insert(marks);
+
     for (pattern, posture) in &table {
         if matches!(
             posture,
@@ -3009,7 +3084,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
             counted(|p| matches!(p, NarrowingPosture::Translates)),
             counted(|p| matches!(p, NarrowingPosture::KeepsUnseen)),
         ],
-        [18, 6, 1],
+        [19, 6, 1],
         "the Narrows, Translates and KeepsUnseen routes, each driven below: a route \
          moved between them, or added, without its count moving here is one this suite no \
          longer proves what it was declared to do"
@@ -3277,6 +3352,37 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
                     mangas == administrators,
                     "{pattern}: Manga's {manga} does not answer as the administrator's {full}"
                 );
+            }
+            // Kids' last visible page is in the middle of the full edition.
+            NarrowingPosture::Narrows if *pattern == "/api/library/marks" => {
+                let reader = Reader::KidsOnly;
+                let body = serde_json::json!({"action": "read", "works": [], "series": [series]});
+                let (status, _, body) = asked(
+                    &merged,
+                    reader,
+                    Method::POST,
+                    pattern,
+                    None,
+                    Some(body.to_string()),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::NO_CONTENT,
+                    "{}",
+                    String::from_utf8_lossy(&body)
+                );
+                let progress = crate::test_support::get_json(
+                    merged.router(reader),
+                    &format!("/api/works/{slug}/progress"),
+                )
+                .await;
+                assert_eq!(progress["positions"][0]["slot"], 2);
+                assert_eq!(
+                    progress["positions"][0]["end"]["at"]["sha256"],
+                    part2.sha256
+                );
+                assert_eq!(progress["positions"][0]["end"]["at"]["page"], 2);
             }
             // Manga's answer names neither part2's `sha256` nor its file, and
             // differs from Both's, which sees `raw` whole through
@@ -4159,6 +4265,32 @@ async fn no_route_names_or_sends_a_spare() {
     let (mut images, mut files, mut naming_the_shown_copy) = (Vec::new(), Vec::new(), Vec::new());
     for (pattern, posture) in crate::routes::narrowing_postures() {
         if matches!(posture, NarrowingPosture::NoPages { .. }) {
+            continue;
+        }
+        if pattern == "/api/library/marks" {
+            // The write sends no body; inspect the saved end's anchor instead.
+            let response = spared
+                .send(
+                    Request::post(pattern)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "action": "read", "works": [], "series": [series]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let progress = spared.get(&format!("/api/works/{slug}/progress")).await;
+            let text = String::from_utf8_lossy(progress.body());
+            assert!(!spared.names_the_spare(&text), "{text}");
+            let progress: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                progress["positions"][0]["end"]["at"]["sha256"],
+                spared.shown_sha256
+            );
             continue;
         }
         let uri = concrete(pattern);

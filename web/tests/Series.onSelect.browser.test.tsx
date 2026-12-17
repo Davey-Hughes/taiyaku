@@ -6,6 +6,7 @@ import '../src/index.css'
 import * as library from '../src/library'
 import * as metadata from '../src/metadata'
 import { deferred, settleUntil } from './support/async'
+import { byHand, clickAt } from './support/byHand'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
 import { seriesPage } from './support/seriesPage'
@@ -253,5 +254,41 @@ describe('the Series page’s on-select panel while its Title field is edited (O
       1000,
     )
     expect(tiles()[0].querySelector('.metadata-editor')).toBeNull()
+  })
+
+  it('lets the same Select button cancel entry while the real editor saves', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const save = deferred<metadata.PatchResult>()
+    vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
+    const { host, tiles, box } = await firstPanelOpen()
+    await real(() => userEvent.click(box))
+    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+
+    const select = host.querySelector('.select-entry') as HTMLButtonElement
+    await byHand(() => clickAt(select))
+    expect(select.textContent).toBe('Select')
+    expect(select.getAttribute('aria-pressed')).toBe('true')
+    expect(host.querySelector('.select-row')).toBeNull()
+    expect(editorIn(tiles())[0]).toBe(true)
+    expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+      ['kagami-v01', { title: `${LONG_TITLE} (2)` }],
+    ])
+
+    await byHand(async () => {
+      await mouse.press()
+      await mouse.release()
+    })
+    expect(select.getAttribute('aria-pressed')).toBe('false')
+    await real(async () => {
+      save.resolve(stored(`${LONG_TITLE} (2)`))
+    })
+    expect(host.querySelector('.select-row')).toBeNull()
+    expect(tiles()[0].querySelector('a')).not.toBeNull()
+    await real(() => userEvent.hover(tiles()[1].querySelector('a') as Element))
+    await settleUntil(
+      'the second volume’s editor',
+      () => editorIn(tiles())[1],
+      1000,
+    )
   })
 })

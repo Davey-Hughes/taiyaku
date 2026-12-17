@@ -10,6 +10,8 @@ import {
 } from '../src/browseModule'
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
+import { SeriesGrid } from '../src/SeriesGrid'
+import { useCoverSelection } from '../src/useCoverSelection'
 import { VolumeTile } from '../src/VolumeTile.tsx'
 import { useGridPanel } from '../src/volumeTile'
 import { flush, land } from './support/async'
@@ -375,6 +377,85 @@ describe('SeriesGrid, together and apart', () => {
       { name: 'Series', titles: ['Middle Series'] },
       { name: 'Books', titles: ['Winter Lamp', 'Autumn Lamp'] },
     ])
+  })
+
+  it('uses the drawn order across sections for a Shift-click after keyboard toggles', async () => {
+    const mixed = [
+      tiles[0],
+      tiles[1],
+      bookTile(book({ id: 2, title: 'Autumn Lamp', slug: 'autumn-lamp' })),
+    ]
+    function Grid() {
+      const state = useGridPanel({
+        tiles: mixed,
+        library: undefined,
+        onLateRefusal: () => undefined,
+      })
+      const selection = useCoverSelection('grid', undefined)
+      return <SeriesGrid tiles={mixed} state={state} selection={selection} />
+    }
+    const host = mount(
+      <BrowsePrefsContext
+        value={{
+          ...browseModule.defaults,
+          seriesAndBooks: 'apart',
+          panel: 'on-select',
+        }}
+      >
+        <MemoryRouter>
+          <Grid />
+        </MemoryRouter>
+      </BrowsePrefsContext>,
+    )
+    const dot = need(
+      host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Select Middle Series"]',
+      ),
+      'series dot',
+    )
+    const firstChild = dot.closest('li')?.firstElementChild
+    expect(dot.closest('a')).toBeNull()
+    await flush(() => dot.click())
+    const toggles = [
+      ...host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),
+    ]
+    expect(toggles.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Middle Series',
+      'Winter Lamp',
+      'Autumn Lamp',
+    ])
+    expect(toggles[0].closest('li')?.firstElementChild).toBe(firstChild)
+    // jsdom dispatches the key but does not synthesize a native button's click.
+    for (const key of [' ', 'Enter']) {
+      const before = toggles[0].getAttribute('aria-pressed')
+      await flush(() => {
+        toggles[0].focus()
+        const native = toggles[0].dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key,
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+        if (native) toggles[0].click()
+      })
+      expect(toggles[0].getAttribute('aria-pressed')).not.toBe(before)
+    }
+    await flush(() => {
+      toggles[2].dispatchEvent(
+        new MouseEvent('click', {
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    })
+    expect(toggles.map((b) => b.getAttribute('aria-pressed'))).toEqual([
+      'true',
+      'true',
+      'true',
+    ])
+    expect(host.querySelector('a, .tile-panel, .panel-open')).toBeNull()
   })
 
   /**

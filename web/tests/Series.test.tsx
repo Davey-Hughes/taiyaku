@@ -285,6 +285,100 @@ describe('Series, grid layout', () => {
     })
   })
 
+  it('series keeps its title and marks works not preview editions', async () => {
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [work({ id: 42, editions: [edition(), edition({ key: 'en' })] })],
+    })
+    const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      const host = await settleWith(
+        { editionSelector: true, panel: 'off' },
+        who(),
+        '/series/7?edition=en&library=3',
+      )
+      expect(host.querySelector('.volumes a[download]')).not.toBeNull()
+      const select = host.querySelector<HTMLButtonElement>('.select-entry')
+      expect(select).not.toBeNull()
+      await act(async () => select?.click())
+      expect(host.querySelector('h1')?.textContent).toBe(
+        'Go-Toubun no Hanayome',
+      )
+      expect(host.querySelector('.volumes a')).toBeNull()
+      expect(host.querySelector('select')?.value).toBe('en')
+      expect(host.querySelector('.volumes img')?.getAttribute('src')).toContain(
+        coverOf('gotoubun-v01', 'en'),
+      )
+      const volume = host.querySelector<HTMLButtonElement>(
+        '.volumes button[aria-pressed]',
+      )
+      expect(volume?.getAttribute('aria-label')).toBe(
+        'Go-Toubun no Hanayome v01',
+      )
+      await act(async () => volume?.click())
+      const unread = [...host.querySelectorAll('button')].find(
+        (node) => node.textContent === 'Mark as unread',
+      )
+      await act(async () => unread?.click())
+      expect(fetch).toHaveBeenCalledTimes(1)
+      const [url, init] = fetch.mock.calls[0]
+      expect(url).toBe('/api/library/marks?library=3')
+      expect(JSON.parse(init.body)).toEqual({
+        action: 'unread',
+        works: [42],
+        series: [],
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('table has no Select', async () => {
+    const host = await settleWith({ layout: 'table' })
+    expect(host.querySelector('table')).not.toBeNull()
+    expect(
+      [...host.querySelectorAll('button')].map((node) => node.textContent),
+    ).not.toContain('Select')
+  })
+
+  it('clears the mark refusal and choices when Select is toggled off', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response('mark refused', { status: 409 })),
+    )
+    try {
+      const host = await settle()
+      const tile = host.querySelector('.volumes li')
+      expect(tile).not.toBeNull()
+      const select = host.querySelector<HTMLButtonElement>('.select-entry')!
+      await act(async () => select.click())
+      await act(async () =>
+        tile!.querySelector<HTMLButtonElement>('[aria-pressed]')!.click(),
+      )
+      await act(async () =>
+        [...host.querySelectorAll('button')]
+          .find((b) => b.textContent === 'Mark as unread')!
+          .click(),
+      )
+      expect(
+        host.querySelector('.page-head .select-row [role="alert"]')
+          ?.textContent,
+      ).toContain('mark refused')
+      expect(host.querySelector('.select-entry')).toBe(select)
+      await act(async () => select.click())
+      expect(host.querySelector('[role="alert"]')).toBeNull()
+      expect(host.querySelector('.volumes li')).toBe(tile)
+      await act(async () => select.click())
+      expect(host.querySelector('.select-count')?.textContent).toBe(
+        '0 selected',
+      )
+      expect(tile!.querySelector('[aria-pressed="true"]')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('asks for the series named in the URL', async () => {
     await settle()
     expect(vi.mocked(library.oneSeries).mock.calls).toEqual([[7, undefined]])

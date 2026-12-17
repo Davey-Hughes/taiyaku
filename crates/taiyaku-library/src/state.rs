@@ -58,9 +58,9 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use taiyaku_core::{
     Axis, Direction, Edition, Kind, MemberPage, RegionMember, Sidecar, SlotOf, TruthDoc,
     TruthEdition, TruthRegion,
@@ -269,8 +269,8 @@ pub fn put_progress_in(
 /// `put_progress_leaves_completed_at_and_read_count_alone` in
 /// this module's `tests.rs`.
 ///
-/// **`updated: None` stamps `datetime('now')` and is what every live write
-/// passes.** `Some` exists for one caller: `migrate::apply_progress`,
+/// **`updated: None` stamps `datetime('now')`.** `Some` is used by
+/// `migrate::apply_progress`,
 /// reinstating positions out of a `taiyaku.progress.json` this project
 /// exported from this very column. Stamping *those* now lands every position
 /// a reader holds in the same second, which collapses
@@ -317,7 +317,7 @@ pub(crate) fn put_progress_at_with_end(
     upsert_progress(conn, work_id, user_id, progress, updated, at.as_ref(), end)
 }
 
-fn progress_anchor(
+pub(crate) fn progress_anchor(
     conn: &Connection,
     work_id: i64,
     progress: &Progress,
@@ -375,6 +375,52 @@ fn upsert_progress(
     Ok(())
 }
 
+/// Write in the caller's write transaction, keeping the row first in the
+/// ordering used by the reader. Other editions may already have a timestamp
+/// from this second or from a clock ahead of ours.
+pub(crate) fn upsert_live_progress(
+    tx: &Transaction<'_>,
+    work: i64,
+    user: i64,
+    progress: &Progress,
+    at: Option<&MemberPage>,
+    end: Option<&EndObservation>,
+) -> Result<(), String> {
+    let updated: Option<String> = tx
+        .query_row(
+            "SELECT datetime(updated, '+1 second')
+               FROM progress
+              WHERE user_id = ?1 AND work_id = ?2 AND edition <> ?3
+                AND updated >= datetime('now')
+              ORDER BY updated DESC, edition ASC
+              LIMIT 1",
+            params![user, work, progress.edition],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("reading the latest progress time for work {work}, user {user}: {e}"))?
+        .flatten();
+    upsert_progress(tx, work, user, progress, updated.as_deref(), at, end)?;
+
+    // Explicitly imported times can be outside SQLite's date format or
+    // range. Check the actual stored head before committing a live save.
+    let first: String = tx
+        .query_row(
+            "SELECT edition FROM progress WHERE user_id = ?1 AND work_id = ?2
+              ORDER BY updated DESC, edition ASC LIMIT 1",
+            params![user, work],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("checking the newest progress for work {work}, user {user}: {e}"))?;
+    if first != progress.edition {
+        return Err(format!(
+            "cannot put edition `{}` ahead of `{first}` for work {work}, user {user}",
+            progress.edition
+        ));
+    }
+    Ok(())
+}
+
 /// When a reader's progress save reached its handler, after authentication
 /// and the body's read: later than every arrival taken before it in this
 /// process.
@@ -396,6 +442,44 @@ impl Arrival {
 /// [`put_progress_in_order`] checks each save against.
 #[derive(Debug, Default)]
 pub struct ProgressOrder(Mutex<HashMap<(i64, i64), Arrival>>);
+
+pub(crate) struct ProgressWrite<'a> {
+    pub(crate) tx: Transaction<'a>,
+    written: MutexGuard<'a, HashMap<(i64, i64), Arrival>>,
+}
+
+impl ProgressOrder {
+    pub(crate) fn begin<'a>(&'a self, conn: &'a Connection) -> rusqlite::Result<ProgressWrite<'a>> {
+        // Take SQLite's write lock first, so no writer can change the store
+        // between the order check and this transaction's writes.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let written = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(ProgressWrite { tx, written })
+    }
+}
+
+impl ProgressWrite<'_> {
+    pub(crate) fn superseded(&self, user: i64, work: i64, arrival: Arrival) -> bool {
+        self.written
+            .get(&(user, work))
+            .is_some_and(|latest| *latest > arrival)
+    }
+
+    pub(crate) fn commit(
+        mut self,
+        user: i64,
+        arrival: Arrival,
+        works: impl IntoIterator<Item = i64>,
+    ) -> rusqlite::Result<()> {
+        // Keep the order lock until the committed arrivals are recorded, so
+        // the next writer sees both. A failed commit records nothing.
+        self.tx.commit()?;
+        for work in works {
+            self.written.insert((user, work), arrival);
+        }
+        Ok(())
+    }
+}
 
 /// What [`put_progress_in_order`] did with a position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,36 +545,24 @@ pub fn put_progress_in_order_with_end(
         Option<&MemberPage>,
     ) -> Result<Option<EndObservation>, String>,
 ) -> Result<Landed, String> {
-    // IMMEDIATE whatever `conn` was configured with, so the check below runs
-    // holding the store's write lock and no other save writes between it and
-    // this one's write.
-    let held = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+    let held = order
+        .begin(conn)
         .map_err(|e| format!("starting a progress write for work {work_id}: {e}"))?;
-    // Held from the check until the arrival is recorded after the commit, so
-    // the next save is never checked against a store this one has written
-    // and `order` does not yet show. Recorded only once the commit succeeds,
-    // so a save that failed never makes an older one skip its write.
-    let mut written = order.0.lock().unwrap_or_else(PoisonError::into_inner);
-    if written
-        .get(&(user_id, work_id))
-        .is_some_and(|latest| *latest > arrival)
-    {
+    if held.superseded(user_id, work_id, arrival) {
         return Ok(Landed::Superseded);
     }
-    let at = progress_anchor(&held, work_id, progress, numbering)?;
-    let end = observe(&held, at.as_ref())?;
-    upsert_progress(
-        &held,
+    let at = progress_anchor(&held.tx, work_id, progress, numbering)?;
+    let end = observe(&held.tx, at.as_ref())?;
+    upsert_live_progress(
+        &held.tx,
         work_id,
         user_id,
         progress,
-        None,
         at.as_ref(),
         end.as_ref(),
     )?;
-    held.commit()
+    held.commit(user_id, arrival, [work_id])
         .map_err(|e| format!("committing progress for work {work_id}: {e}"))?;
-    written.insert((user_id, work_id), arrival);
     Ok(Landed::Written)
 }
 

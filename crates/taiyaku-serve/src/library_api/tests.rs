@@ -970,6 +970,17 @@ fn two_volumes_of_two_editions() -> (
     test_support::Fixture,
     [String; 2],
 ) {
+    two_volumes_with_book(None)
+}
+
+fn two_volumes_with_book(
+    paragraph: Option<&str>,
+) -> (
+    axum::Router,
+    std::sync::Arc<crate::ServeState>,
+    test_support::Fixture,
+    [String; 2],
+) {
     let fixture = test_support::Fixture::new("next-volume-card");
     for (dir, pages) in [("hub", 4), ("other", 3)] {
         for (volume, more) in [("v01", 0), ("v02", 1)] {
@@ -1029,9 +1040,379 @@ fn two_volumes_of_two_editions() -> (
         let slugs: Vec<String> = works.into_iter().map(|(slug, ..)| slug).collect();
         <[String; 2]>::try_from(slugs).expect("two volumes")
     };
+    if let Some(paragraph) = paragraph {
+        let tree = fixture.join("books");
+        test_support::write_test_epub(
+            &tree.join("Book/Book v01.epub"),
+            "Book",
+            None,
+            None,
+            None,
+            &[paragraph],
+        );
+        let conn = library.conn();
+        let root = taiyaku_library::scan::add_root(&conn, &tree).expect("adds the book's root");
+        taiyaku_library::scan::scan_root(&conn, &root).expect("scans the book");
+        taiyaku_library::derive::derive(&conn).expect("derives the book");
+    }
     let works = crate::works::from_library(&library).expect("projects the scanned works");
     let (router, state) = test_support::router_over(library, crate::Works::fixed(works), &fixture);
     (router, state, fixture, slugs)
+}
+
+fn marks_reader(
+    state: &std::sync::Arc<crate::ServeState>,
+    name: &str,
+    library: Option<i64>,
+) -> axum::Router {
+    let user = {
+        use taiyaku_library::account;
+        let conn = state.library.conn();
+        conn.execute(
+            "INSERT INTO user (name, password_hash, role) VALUES (?1, 'unused', 'user')",
+            [name],
+        )
+        .expect("creates a reader");
+        let user = conn.last_insert_rowid();
+        if let Some(library) = library {
+            account::grant_library(&conn, user, library).expect("grants one library");
+        } else {
+            account::set_every_library(&conn, user).expect("grants every library");
+        }
+        user
+    };
+    test_support::authenticating_as(crate::build_router(state.clone()), &state.library, user)
+}
+
+async fn post_marks(
+    router: &axum::Router,
+    query: &str,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, String) {
+    let response = test_support::send_json(
+        router,
+        axum::http::Method::POST,
+        &format!("/api/library/marks{query}"),
+        &body,
+    )
+    .await;
+    (response.status(), test_support::body_string(response).await)
+}
+
+fn mark_work(state: &crate::ServeState, slug: &str) -> (i64, i64) {
+    state
+        .library
+        .conn()
+        .query_row(
+            "SELECT id, series_id FROM work WHERE slug = ?1",
+            [slug],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the work and its series")
+}
+
+fn mark_book(state: &crate::ServeState) -> (String, i64) {
+    state
+        .library
+        .conn()
+        .query_row(
+            "SELECT slug, series_id FROM work WHERE id = (SELECT work_id FROM edition
+         JOIN member ON member.edition_id = edition.id WHERE member.path LIKE '%.epub')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the book and its series")
+}
+
+#[tokio::test]
+async fn a_reader_marks_a_comic_and_book_then_clears_only_their_own_positions() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let (_, state, fixture, [first, next]) = two_volumes_with_book(Some("One block."));
+    let reader = marks_reader(&state, "marks reader", None);
+    let other = marks_reader(&state, "other reader", None);
+    let (first_id, comic_series) = mark_work(&state, &first);
+    let (next_id, _) = mark_work(&state, &next);
+    let (book, book_series) = mark_book(&state);
+    let first_progress = format!("/api/works/{first}/progress");
+    let book_progress = format!("/api/works/{book}/progress");
+    let comic_page = format!("/api/library/series/{comic_series}");
+
+    put_position(&reader, &first, "en", 1).await;
+    put_position(&reader, &first, "raw", 0).await;
+    put_position(&other, &first, "raw", 1).await;
+    let other_before = get_json(&other, &first_progress).await;
+
+    assert_eq!(
+        post_marks(&reader, "", json!({
+            "action": "read", "works": [first_id, first_id], "series": [book_series, book_series]
+        })).await,
+        (StatusCode::NO_CONTENT, String::new())
+    );
+    #[cfg(unix)]
+    assert!(
+        std::fs::read_dir(state.book_cache_dir())
+            .expect("book cache directory")
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "zst")),
+        "marking an EPUB populates the server's disk book cache"
+    );
+    let home = get_json(&reader, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&next));
+    assert_eq!(slugs_on(&home, "read").len(), 2);
+    assert_eq!(card_on(&home, "read", &first)["opens"], "raw");
+    assert_eq!(card_on(&home, "read", &book)["unread"], false);
+    let progress = get_json(&reader, &first_progress).await;
+    let positions = progress["positions"].as_array().expect("positions");
+    assert_eq!(positions.len(), 2);
+    let raw = positions.iter().find(|p| p["edition"] == "raw").unwrap();
+    assert_eq!(raw["slot"], 2);
+    assert_eq!(raw["end"]["kind"], "comic");
+    let en = positions.iter().find(|p| p["edition"] == "en").unwrap();
+    assert_eq!(en["slot"], 1);
+    assert!(en.get("end").is_none());
+
+    let book_position = &get_json(&reader, &book_progress).await["positions"][0];
+    let reopened = get_json(&reader, &format!("/api/works/{book}/book")).await;
+    let edition = &reopened["editions"][book_position["edition"].as_str().unwrap()];
+    assert_eq!(book_position["slot"], 0);
+    assert_eq!(edition["blocks"][0]["text"], "One block.");
+    let revision = edition["progress_revision"]
+        .as_str()
+        .expect("served end evidence");
+    assert_eq!(
+        book_position["end"],
+        json!({"kind": "epub", "revision": revision})
+    );
+    assert_eq!(
+        get_json(&reader, &comic_page).await["works"][0]["unread"],
+        false
+    );
+    assert_eq!(
+        get_json(&reader, "/api/library/search?q=Series").await["series"][0]["unread"],
+        1
+    );
+
+    std::fs::rename(
+        fixture.join("books/Book/Book v01.epub"),
+        fixture.join("offline.epub"),
+    )
+    .expect("the EPUB is unavailable by the time the reader clears it");
+    for (work, series) in [(next_id, vec![]), (first_id, vec![book_series])] {
+        assert_eq!(
+            post_marks(
+                &reader,
+                "",
+                json!({"action": "unread", "works": [work], "series": series})
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        let home = get_json(&reader, "/api/library/home").await;
+        if work == next_id {
+            assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&next));
+        } else {
+            assert!(slugs_on(&home, "continuing").is_empty());
+            assert!(slugs_on(&home, "read").is_empty());
+        }
+    }
+    for path in [&first_progress, &book_progress] {
+        assert_eq!(get(&reader, path).await.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        get_json(&reader, &comic_page).await["works"][0]["unread"],
+        true
+    );
+    assert_eq!(
+        get_json(&reader, "/api/library/search?q=Series").await["series"][0]["unread"],
+        2
+    );
+    assert_eq!(get_json(&other, &first_progress).await, other_before);
+}
+
+#[tokio::test]
+async fn an_unresolved_terminal_epub_image_rejects_the_whole_batch() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let (_, state, fixture, [comic, _]) =
+        two_volumes_with_book(Some(r#"One block.<img src="missing.png" alt="ending"/>"#));
+    let reader = marks_reader(&state, "marks reader", None);
+    let (comic_id, _) = mark_work(&state, &comic);
+    let (book, book_series) = mark_book(&state);
+    put_position(&reader, &comic, "raw", 0).await;
+    let progress = format!("/api/works/{comic}/progress");
+    let before = get_json(&reader, &progress).await;
+    let doc = get_json(&reader, &format!("/api/works/{book}/book")).await;
+    let edition = doc["editions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(edition["blocks"].as_array().unwrap().len(), 1);
+    assert!(edition["image_version"].is_string(), "archive was verified");
+    assert!(
+        edition.get("progress_revision").is_none(),
+        "terminal image is unresolved"
+    );
+
+    let (status, body) = post_marks(
+        &reader,
+        "",
+        json!({
+            "action": "read", "works": [comic_id], "series": [book_series]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        !body.contains("Book")
+            && !body.contains("missing.png")
+            && !body.contains(fixture.path().to_str().unwrap()),
+        "{body}"
+    );
+    assert_eq!(get_json(&reader, &progress).await, before);
+}
+
+#[tokio::test]
+async fn a_replaced_epub_on_disk_rejects_the_whole_batch() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let (_, state, fixture, [comic, _]) = two_volumes_with_book(Some("Original block."));
+    let reader = marks_reader(&state, "marks reader", None);
+    let (comic_id, _) = mark_work(&state, &comic);
+    let (book, book_series) = mark_book(&state);
+
+    test_support::write_test_epub(
+        &fixture.join("books/Book/Book v01.epub"),
+        "Book",
+        None,
+        None,
+        None,
+        &["Replaced block on disk."],
+    );
+
+    let (status, body) = post_marks(
+        &reader,
+        "",
+        json!({
+            "action": "read", "works": [comic_id], "series": [book_series]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        "The selection has changed or is unavailable. Refresh and try again."
+    );
+    for slug in [&comic, &book] {
+        assert_eq!(
+            get(&reader, &format!("/api/works/{slug}/progress"))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reader_cannot_mark_explicit_hidden_targets_and_a_series_skips_hidden_siblings() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let (_, state, _fixture, ids) = test_support::router_over_a_series_in_two_libraries();
+    let reader = marks_reader(&state, "manga", Some(ids.manga));
+    let kids = marks_reader(&state, "kids", Some(ids.kids));
+    let held = get_json(&reader, &format!("/api/library/series/{}", ids.series)).await;
+    let hidden = get_json(&kids, &format!("/api/library/series/{}", ids.series)).await;
+    let held_id = held["works"][0]["id"].as_i64().unwrap();
+    let hidden_id = hidden["works"][0]["id"].as_i64().unwrap();
+    let mut rejection = None;
+    for (query, id) in [
+        (String::new(), hidden_id),
+        (String::new(), i64::MAX),
+        (format!("?library={}", ids.kids), held_id),
+    ] {
+        let (status, body) = post_marks(
+            &reader,
+            &query,
+            json!({"action": "read", "works": [id], "series": []}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(rejection.get_or_insert_with(|| body.clone()), &body);
+    }
+    for (body, expected) in [
+        (
+            json!({"action": "read", "works": [], "series": []}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "read", "works": [0], "series": []}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "read", "works": [held_id]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"action": "finish", "works": [held_id], "series": []}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"action": "read", "works": [held_id], "series": [], "user": 1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(post_marks(&reader, "", body).await.0, expected);
+    }
+    assert_eq!(
+        post_marks(
+            &reader,
+            "",
+            json!({"action": "read", "works": [], "series": [ids.series]})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let positions: Vec<i64> = state
+        .library
+        .conn()
+        .prepare("SELECT work_id FROM progress ORDER BY work_id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(positions.len(), 4);
+    assert!(positions.contains(&held_id) && !positions.contains(&hidden_id));
+
+    let both = marks_reader(&state, "both", None);
+    assert_eq!(
+        post_marks(
+            &both,
+            &format!("?library={}", ids.kids),
+            json!({
+                "action": "read", "works": [], "series": [ids.series]
+            })
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let both_series = get_json(&both, &format!("/api/library/series/{}", ids.series)).await;
+    let unread: Vec<_> = both_series["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|work| work["unread"].as_bool().unwrap())
+        .collect();
+    assert_eq!(unread, [true, true, true, true, false]);
 }
 
 /// A next volume is listed on Continue as the ordinary card, so the client

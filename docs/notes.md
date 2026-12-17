@@ -41295,3 +41295,53 @@ working tree and pass once restored:
   instead of `'(page 3) | page 3'`); removing `PageAnnotations`'s
   `[aria-hidden="true"]` filter failed the annotation overlay test (`tab` left
   `604 < 700`).
+
+## Mark as read and unread on a copied library (2026-12-15)
+
+O810's branch client and all-features server ran together against a fresh
+database with 14 works in 15 editions (four series and one unfiled work).
+The media were copies of real CBZs, EPUBs and PDFs; both scan schedules
+were Off after setup. Desktop Chromium at 1440 × 900 used disposable
+non-admin accounts. The preview account opened Library with three Continue
+covers. The hover dot entered Select mode with a checked cover and empty rings
+on the others; Escape closed it. The RuriDragon series grid's Select button
+showed three empty rings with Mark as read disabled.
+
+- **Read a comic from Continue.** RuriDragon volume 1 went from slot 24 to
+  verified end slot 172. Its Continue card was replaced by volume 2
+  (which still had no saved position), and volume 1 appeared in Home's
+  Read list. Reopening from the series grid drew the decoded final image,
+  page 173, without changing the saved position.
+- **Read a long EPUB from a series grid.** Harry Potter volume 1 went from
+  block 190 to block 3247 of 3,248 extracted blocks, with end evidence
+  matching the served EPUB revision. Home showed volume 1 in Read and
+  volume 2 in Continue, with no saved position on volume 2. Reopening
+  showed the final glyph in the scrolling viewport without changing the
+  saved position. For both read actions, the work was already counted as
+  opened: the series work's unread flag stayed false and its series'
+  search unread count stayed at two for RuriDragon and six for Harry Potter.
+- **Reset a multi-edition work from search.** Selecting the Oshi no Ko
+  series result (one work, volume 3) and marking it unread removed both
+  of the acting reader's edition positions. Its work left Continue, was
+  unread in Home's Added list and the series listing, and the search
+  result's unread count rose from zero to one. Both readers' note responses
+  and ETags stayed identical. The second reader's four positions across
+  the comic, EPUB and two Oshi no Ko editions were identical when compared
+  before the first action and after the last action.
+
+Following the owner preview, cover selection was revised to use hollow
+transparent hover and unselected rings, an 18 × 18 px checked circle with a rim
+and shadow centred on the empty ring, a compact stable Select toolbar keeping
+the header and first cover still, automatic exit when deselecting the last
+cover, and a persistent in-place Select toggle with no separate × button. Live
+read-only checks against the same copied library in Chromium 151.0.7922.34
+(fine pointer, zero browser API writes) verified Library and RuriDragon at
+320 px and 1440 px (`Select` coordinates unchanged across 0 and 1 selected,
+idle header heights and first cover `y` unchanged at 0 selected and on exit,
+18 × 18 px checked badge centred on the empty ring, no ×) and Interdimensional
+at 650 px (603 px header, 271 px title box and glyph line fixed on selection
+toggles while mark actions stacked).
+
+This run used the standalone web build. It did not measure PDF marking,
+touch or paginated EPUB reopening, server-rendered first paint, library
+narrowing or concurrent writes.

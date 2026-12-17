@@ -38,6 +38,7 @@ mod layout;
 pub mod lease;
 pub mod libraries;
 pub mod librarydoc;
+pub mod marks;
 pub mod matches;
 pub mod migrate;
 mod next_volume;
