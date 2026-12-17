@@ -12,26 +12,28 @@
 //! slug — to the numeric `work_id` those functions need
 //! (`works::find_row`, `works::row_id_for_write`).
 
+use rusqlite::Connection;
 use serde::{Deserialize, Deserializer};
-use taiyaku_core::{MemberPage, Sidecar, SlotOf};
+use taiyaku_core::{FromFull, MemberPage, Sidecar, SlotOf};
 use taiyaku_library::account::Access;
-use taiyaku_library::state::{self, Arrival, Numbering};
+use taiyaku_library::saves::{Knew, SaveId};
+use taiyaku_library::state::{self, Arrival, Checked, Numbering, Put};
 use taiyaku_library::{EndObservation, Library, Position, Progress};
 
 use crate::view::View;
 use crate::works::{self, Mint, NoRow, Work};
 
-/// Every position this reader holds on this work, newest first.
+/// Every position this reader holds on this work, newest first, shown to them
+/// or not: what a save is placed against. A reader is sent [`sent_in`].
 ///
 /// An empty vector where nothing was ever recorded. "Never opened" is an empty
 /// set and "on the first page" is a set holding slot 0, and conflating them
 /// would reopen a work at its cover forever.
 ///
-/// A work with no row in `library`'s `work` table answers empty without
-/// touching `progress` at all: `works::find_row` never creates a row.
+/// A work with no `work` row answers empty: `works::find_row` creates none.
 ///
 /// Each slot is in `numbered` (O244), and each `at` names the stored page
-/// unless it is a spare (O240). Evidence is sent only with a matching grant.
+/// unless it is a spare (O240). No evidence is carried.
 ///
 /// # Errors
 ///
@@ -44,33 +46,92 @@ pub fn load(
     work: &Work,
     user_id: i64,
     numbered: &Sidecar,
-    account: Option<&Access>,
 ) -> Result<Vec<Position>, String> {
     let conn = library.read();
     let Some(work_id) = works::find_row(&conn, work)? else {
         return Ok(Vec::new());
     };
     let spares = state::spare_digests_of(&conn, work_id)?;
-    let numbering = Numbering::Document(numbered);
-    let mut positions = match account {
-        Some(account) => {
-            state::progress_anchored_for_reader(&conn, work_id, user_id, numbering, account)?
-        }
-        None => state::progress_anchored_in(&conn, work_id, user_id, numbering)?,
-    };
-    // A spare's digest is sent to no reader.
+    let mut positions =
+        state::progress_anchored_in(&conn, work_id, user_id, Numbering::Document(numbered))?;
     for position in &mut positions {
         crate::view::withhold_spare(&mut position.at, numbered, &spares);
-        if account.is_none() {
-            position.end = None;
-        }
+        position.end = None;
     }
     Ok(positions)
+}
+
+/// The positions `account` is sent on this work, newest first, each numbered
+/// as `view` sends its edition, with the evidence that still holds.
+///
+/// The one place that narrows them, so a checked save is judged by what a read
+/// would answer. `conn` is the caller's for the same reason: the check reads in
+/// its own write transaction ([`store_checked`]).
+///
+/// # Errors
+///
+/// As [`load`], or if the current layout cannot be read.
+pub(crate) fn sent_in(
+    conn: &Connection,
+    work_id: i64,
+    user_id: i64,
+    view: &View,
+    account: &Access,
+) -> Result<Vec<Position>, String> {
+    let full = view.full();
+    let spares = state::spare_digests_of(conn, work_id)?;
+    let mut positions = state::progress_anchored_for_reader(
+        conn,
+        work_id,
+        user_id,
+        Numbering::Document(full),
+        account,
+    )?;
+    // A position on an edition outside the grant is left out, as
+    // `get_sidecar` leaves the edition out, and so is one past a narrowed
+    // edition's end; one on a page it hides is sent as the nearest page before
+    // it (spec §3.8).
+    positions.retain_mut(|position| {
+        // A spare's digest is sent to no reader.
+        crate::view::withhold_spare(&mut position.at, full, &spares);
+        let slot = match view.slot_from_full(&position.edition, position.slot) {
+            Some(FromFull::Visible(slot)) => slot,
+            Some(FromFull::Hidden { fallback }) => {
+                // A comic observation names the saved page; an EPUB revision
+                // is independent of the resume block.
+                if matches!(position.end, Some(EndObservation::Comic { .. })) {
+                    position.end = None;
+                }
+                fallback
+            }
+            Some(FromFull::Outside) | None => return false,
+        };
+        // Found in the numbering the stored slot was resolved in (settled
+        // call 10).
+        let resolves = full
+            .editions
+            .get(&position.edition)
+            .zip(position.at.as_ref())
+            .and_then(|(edition, at)| edition.slot_of(at, full.work.reading))
+            .is_some();
+        let at = view.anchor_sent(&position.edition, slot, position.at.as_ref(), resolves);
+        position.end = observation_sent(position, view, slot, at.as_ref());
+        position.at = at;
+        position.slot = slot;
+        true
+    });
+    Ok(positions)
+}
+
+/// The body a read and a refused save both answer with.
+pub(crate) fn body_sent(positions: &[Position]) -> serde_json::Value {
+    serde_json::json!({ "positions": positions })
 }
 
 /// Record where the reader got to, unless a save of theirs on this work that
 /// arrived after `arrival` is already written, which answers as a written one
 /// would: the stored position is the newer (`state::put_progress_in_order_with_end`).
+/// For a body with neither `save` nor `knew`; [`store_checked`] takes the rest.
 ///
 /// The library row bridging `work`'s slug to a numeric `work_id` is minted
 /// here if none exists and `mint` allows it — see `works::row_id_for_write`.
@@ -107,19 +168,72 @@ pub fn store(
             let Some((account, end)) = observation else {
                 return Ok(None);
             };
-            let accepts = taiyaku_library::finished::accepts_observation(
-                tx,
-                account,
-                work_id,
-                &progress.edition,
-                saved,
-                &end,
-            )?;
-            Ok(accepts.then_some(end))
+            accepted(tx, account, work_id, &progress.edition, saved, end)
         },
     )
     .map_err(NoRow::Failed)?;
     Ok(())
+}
+
+/// Record `put` as `state::put_checked_progress` does: judged by the positions
+/// a read would answer `account` now, which a refusal answers.
+///
+/// # Errors
+///
+/// As [`store`].
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn store_checked(
+    library: &Library,
+    work: &Work,
+    user_id: i64,
+    put: Put<'_>,
+    save: Option<&SaveId>,
+    knew: Option<&Knew>,
+    view: &View,
+    account: &Access,
+    arrival: Arrival,
+    mint: Mint,
+    end: Option<EndObservation>,
+) -> Result<Checked, NoRow> {
+    let conn = library.saving().map_err(NoRow::Failed)?;
+    let work_id = works::row_id_for_write(&conn, work, mint)?;
+    state::put_checked_progress(
+        &conn,
+        library.progress_order(),
+        arrival,
+        work_id,
+        user_id,
+        put,
+        save,
+        knew,
+        Numbering::Document(view.full()),
+        // On `tx`, never `library.read()`: for an in-memory library that waits
+        // for the connection this save already holds.
+        |tx| sent_in(tx, work_id, user_id, view, account),
+        |tx, saved| {
+            let (Put::Place(progress), Some(end)) = (put, end) else {
+                return Ok(None);
+            };
+            accepted(tx, account, work_id, &progress.edition, saved, end)
+        },
+    )
+    .map_err(NoRow::Failed)
+}
+
+/// `end`, if it matches the current end of `edition` and the page `saved`
+/// that the save in `conn`'s transaction stores.
+fn accepted(
+    conn: &Connection,
+    account: &Access,
+    work_id: i64,
+    edition: &str,
+    saved: Option<&MemberPage>,
+    end: EndObservation,
+) -> Result<Option<EndObservation>, String> {
+    let accepts = taiyaku_library::finished::accepts_observation(
+        conn, account, work_id, edition, saved, &end,
+    )?;
+    Ok(accepts.then_some(end))
 }
 
 /// A position as a reader's `PUT` sends it: [`Progress`] and the page the
@@ -133,6 +247,21 @@ pub(crate) struct Body {
     pub(crate) at: Option<MemberPage>,
     #[serde(default, deserialize_with = "optional_observation")]
     pub(crate) end: Option<EndObservation>,
+    /// This save's id. Without it the server makes one.
+    #[serde(default, deserialize_with = "given")]
+    pub(crate) save: Option<SaveId>,
+    /// The ids of the saves the client knew. Without the key the save may
+    /// replace a position the client did not know.
+    #[serde(default, deserialize_with = "given")]
+    pub(crate) knew: Option<Knew>,
+}
+
+// A `null` is refused: read as a missing `knew`, it would turn a checked save
+// into an unchecked one.
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 // An unrecognized observation is still an ordinary position save.
@@ -171,7 +300,7 @@ impl Body {
 
 /// Carry catalog-validated evidence into the exact projection this response
 /// uses. The registry may still be numbered from a different layout.
-pub(crate) fn observation_sent(
+fn observation_sent(
     position: &Position,
     view: &View,
     slot: u32,
@@ -212,7 +341,8 @@ pub(crate) fn observation_sent(
 pub(crate) enum Placed {
     /// Write it on this slot, in the account's numbering.
     Slot(u32),
-    /// Leave the stored row as it is.
+    /// Keep the stored row's slot and page: a body with `save` or `knew` gives
+    /// the row a new id, and one with neither writes nothing.
     Kept,
     /// Refuse it: a page the account is not sent, and not the row's.
     Refused,
@@ -221,7 +351,7 @@ pub(crate) enum Placed {
 /// Where a position's `at` puts it on `edition` as `view` sends it, `stored`
 /// the page its row there names. A page found wins over the slot sent, a
 /// half no longer held going to its page's first slot (pre-deploy decision
-/// 6). Equality decides only a page not found, and writes nothing, since the
+/// 6). Equality decides only a page not found, and writes no place, since the
 /// writer would tie the row to the page its slot shows now. Asked first, it
 /// would skip the write that makes this edition the one resumed (spec gap 4).
 pub(crate) fn place(

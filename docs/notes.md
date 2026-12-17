@@ -42013,3 +42013,86 @@ tests in `App.test.tsx` and the cache-hit test in `App.browser.test.tsx`;
 bypassing `pageCohort.settled()` failed the deferral test in `App.test.tsx` and
 the deferred-network test in `App.browser.test.tsx`; removing `holdFirst` from
 the companion `<PageView>` failed the gap-leave cohort test in `App.test.tsx`.
+
+## Checked position saves on a real library (2026-12-17)
+
+A save of a position that names the saves its client knew is refused where one
+it missed stands in the way, and a save that sends only its own id is refused
+where a later one overtook it. The rules, their order and the answers are in
+`docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`, "The
+protocol" and "Server". The refusal is a 409 and not a 412, which answers an
+`If-Match` header on the notes and alignment routes: here the condition is in
+the body.
+
+### What the check costs
+
+Release builds of the branch and of `main`, each over its own copy of one
+store, on a 32-core Linux machine with other work running. The volume has
+positions in 4 editions of 198 to 217 pages, the most editions and the most
+pages of any volume in that library. Saves with `save` and `knew`, saves with
+neither and saves to `main` took turns one by one over kept-alive connections,
+200 of each to a run and 5 runs, each save after an untimed `GET`. Times are in
+milliseconds, over the 1,000 saves of a row.
+
+| Store | Save | Median | 95 % | Slowest | Over 100 ms |
+| --- | --- | --- | --- | --- | --- |
+| NVMe, load 24 to 27 | checked | 24.9 | 40.3 | 524 | 10 |
+| | neither key | 24.7 | 38.4 | 605 | 9 |
+| | `main` | 24.6 | 37.8 | 684 | 6 |
+| In memory, load 24 | checked | 1.46 | 2.19 | 4.5 | 0 |
+| | neither key | 1.26 | 1.88 | 3.4 | 0 |
+| | `main` | 1.37 | 1.97 | 4.4 | 0 |
+
+- **The check adds 0.1 to 0.3 ms to a run's median**, seen only with the store
+  in memory. On the drive the wait for the commit hides it.
+- **The slowest save on the drive is the machine's, not the check's.** The
+  slowest checked save of a run was from 188 ms below to 47 ms above the slowest
+  with neither key, and 21 of the 25 saves over 100 ms had another within two
+  rounds, whatever their kind.
+- Clients that send neither key are as fast as on `main`.
+
+### What was checked on the copy
+
+The store was a copy of a real library's, its archives read in place and
+read-only. It held no positions, so 487 were made through `main`'s API before
+the upgrade, on 404 volumes: 349 with one edition read, 41 with two and 14 with
+four. 47 of them carry end evidence.
+
+- **The upgrade** took 0.15 s with its backup. Every position got an id, all
+  different, and no other column changed.
+- **Two sign-ins of one account:** a save that knew the position landed; one
+  that did not was refused with the body of the next `GET`, and landed when
+  sent with the ids in it. Of two sent at once with the same ids exactly one
+  landed, 50 times of 50. A retry changed nothing, `updated` included. An
+  unknown finish in another edition refused a turn, an unknown place there did
+  not.
+- **A cleared volume** refused a save that knew a position in any edition, with
+  no positions in the answer, and took one that knew none.
+- **A save with its id alone** replaced a place it did not know. Its retry after
+  a turn in another edition left that edition first. Held back with a later save
+  behind one write lock, 10 times, exactly one of the two landed, each of them 5
+  times, and the other was told of it. With neither key the earlier one always
+  got its 204.
+- **A book, a volume with joined spreads and a page whose file is gone:** the
+  same refusal, answer and retry held on an EPUB, with and without the page in
+  the body, on both halves of a spread, and for a finish of each. On the lost
+  page a save replaced the id and nothing else.
+- **A malformed `save` or `knew`** was a 422 that stored nothing, `null`
+  included.
+- **An old client:** 3,715 requests to each build over 52 volumes, refused ones
+  included, got the same status and body apart from `save` and the second of
+  writing, and left the same rows apart from the id and the time.
+
+`main` answers the save that did not know the position with a 204 and replaces
+it, so the requests can tell the builds apart.
+
+### What was not
+
+- Positions from real reading, or a store with more than one reader's.
+- The web client in a browser and the iOS app: the requests had the shape the
+  web client sends, from a script.
+- A volume whose scan found its joined spreads. The library had none, so
+  `taiyaku align` measured them and they were imported, or set on the scanned
+  edition of the same file.
+- An account that sees part of a volume, and a derive that moves positions after
+  the upgrade. Tests cover both.

@@ -749,7 +749,7 @@ fn reader_progress_keeps_its_place_when_a_scan_makes_end_evidence_stale() {
             .expect("reads the reader's place")
     };
     let mut expected = vec![Position {
-        edition: key,
+        edition: key.clone(),
         slot: 1,
         updated: time.into(),
         at: Some(MemberPage {
@@ -758,6 +758,7 @@ fn reader_progress_keeps_its_place_when_a_scan_makes_end_evidence_stale() {
             page: 1,
             half: None,
         }),
+        save: crate::test_support::save_id(&conn, 1, work, &key),
         end: Some(end),
     }];
     assert_eq!(

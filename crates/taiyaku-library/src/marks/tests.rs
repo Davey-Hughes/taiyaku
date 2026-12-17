@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     EndObservation, Progress,
-    state::{self, Landed, Numbering},
+    saves::{Knew, SaveId},
+    state::{self, Checked, Landed, Numbering, Put},
 };
 use crate::{Library, account, browse, derive, scan};
 
@@ -881,4 +882,109 @@ fn resolution_inside_the_write_snapshot_detects_replaced_targets() {
     tx.execute("UPDATE work SET series_id = NULL WHERE id = ?1", [work])
         .expect("removes the last work of the selected series");
     assert_eq!(recheck(), Err(MarkError::Changed));
+}
+
+#[test]
+fn a_read_mark_gives_the_position_a_new_id() {
+    let (library, work) = restricted_editions();
+    let conn = library.conn();
+    let ids = |conn: &Connection| -> Vec<(String, Option<String>)> {
+        conn.prepare("SELECT edition, save_id FROM progress WHERE user_id = 2 ORDER BY edition")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .unwrap()
+    };
+    let before = ids(&conn);
+    let prepared = on_works(&conn, 2, vec![work], Action::Read);
+    apply(
+        &conn,
+        library.progress_order(),
+        Arrival::next(),
+        &prepared,
+        |_| unreachable!(),
+    )
+    .unwrap();
+
+    let after = ids(&conn);
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(b, a)| b != a).collect();
+    assert_eq!(
+        changed.len(),
+        1,
+        "one position was written: {before:?} {after:?}"
+    );
+    assert!(
+        changed[0].1.1.is_some(),
+        "the marked position carries an id"
+    );
+}
+
+/// A save that knew nothing, or sent no list, is told what a mark that arrived
+/// after it left: no position, or the finish in the other edition.
+#[test]
+fn a_save_overtaken_by_a_mark_is_refused() {
+    let nothing = Knew::default();
+    for (action, left, knew) in [
+        (Action::Unread, None, Some(&nothing)),
+        (Action::Unread, None, None),
+        (Action::Read, Some("raw"), Some(&nothing)),
+        (Action::Read, Some("raw"), None),
+    ] {
+        let case = format!("{action:?}, knew {knew:?}");
+        let (library, ..) = browse::tests::two_root_library();
+        let conn = library.conn();
+        conn.execute("UPDATE work SET hub = 'raw'", []).unwrap();
+        let work = conn
+            .query_row("SELECT id FROM work", [], |row| row.get(0))
+            .unwrap();
+        let (save, mark) = (Arrival::next(), Arrival::next());
+        let prepared = on_works(&conn, 1, vec![work], action);
+        apply(
+            &conn,
+            library.progress_order(),
+            mark,
+            &prepared,
+            |_| unreachable!(),
+        )
+        .unwrap();
+
+        let answer = state::put_checked_progress(
+            &conn,
+            library.progress_order(),
+            save,
+            work,
+            1,
+            Put::Place(&Progress {
+                edition: "en".into(),
+                slot: 0,
+            }),
+            Some(&SaveId::try_from("p1".to_string()).unwrap()),
+            knew,
+            Numbering::Store,
+            |tx| state::progress_anchored_for_reader(tx, work, 1, Numbering::Store, &Access::Every),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+
+        let Checked::Refused(positions) = answer else {
+            panic!("{case}: the save was stored over the mark");
+        };
+        assert_eq!(
+            positions.first().map(|p| p.edition.as_str()),
+            left,
+            "{case}"
+        );
+        assert!(
+            positions
+                .iter()
+                .all(|p| matches!(p.end, Some(EndObservation::Comic { .. }))),
+            "{case}: {positions:?}"
+        );
+        assert_eq!(
+            state::progress(&conn, work, 1).unwrap().len(),
+            positions.len()
+        );
+    }
 }

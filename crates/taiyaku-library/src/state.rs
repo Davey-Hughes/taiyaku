@@ -66,6 +66,7 @@ use taiyaku_core::{
     TruthEdition, TruthRegion,
 };
 
+use crate::saves::{self, Knew, SaveId, Verdict};
 use crate::{EndObservation, Note, Notes, Position, Progress, Region, TextRange};
 
 // --- progress ----------------------------------------------------------
@@ -104,14 +105,15 @@ pub fn progress_in(
     read_progress(conn, work_id, user_id, numbering, None).map(|mut positions| {
         for position in &mut positions {
             position.at = None;
+            position.save = None;
         }
         positions
     })
 }
 
-/// [`progress_in`], each position's `at` the page its row names, as stored,
-/// whether or not `numbering` holds it: what serve sends a reader to echo
-/// (O240). The unanchored export read carries no `at`.
+/// [`progress_in`], with each position's `save`, and its `at` the page its row
+/// names, as stored, whether or not `numbering` holds it: what serve sends a
+/// reader to echo (O240). The unanchored export read carries neither.
 ///
 /// # Errors
 ///
@@ -153,7 +155,8 @@ fn read_progress(
 ) -> Result<Vec<Position>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT edition, slot, updated, at_sha256, at_nth, at_page, at_half, end_observation
+            "SELECT edition, slot, updated, at_sha256, at_nth, at_page, at_half, end_observation,
+                    save_id
                FROM progress
               WHERE work_id = ?1 AND user_id = ?2
               ORDER BY updated DESC, edition ASC",
@@ -167,6 +170,7 @@ fn read_progress(
                     slot: row.get(1)?,
                     updated: row.get(2)?,
                     at: None,
+                    save: row.get(8)?,
                     end: EndObservation::from_column(row, 7)?,
                 },
                 AtColumns {
@@ -314,7 +318,16 @@ pub(crate) fn put_progress_at_with_end(
     end: Option<&EndObservation>,
 ) -> Result<(), String> {
     let at = progress_anchor(conn, work_id, progress, numbering)?;
-    upsert_progress(conn, work_id, user_id, progress, updated, at.as_ref(), end)
+    upsert_progress(
+        conn,
+        work_id,
+        user_id,
+        progress,
+        None,
+        updated,
+        at.as_ref(),
+        end,
+    )
 }
 
 pub(crate) fn progress_anchor(
@@ -331,11 +344,18 @@ pub(crate) fn progress_anchor(
         .and_then(|(edition, reading)| edition.member_page(progress.slot, reading)))
 }
 
+/// SQL for the id of a save that sent none. Never NULL: a position without an
+/// id counts as known ([`saves::judge`]), so any save could replace it.
+const RANDOM_SAVE_ID: &str = "lower(hex(randomblob(16)))";
+
+/// The row takes the id `save`, or a random one for a save that sent none.
+#[expect(clippy::too_many_arguments)]
 fn upsert_progress(
     conn: &Connection,
     work_id: i64,
     user_id: i64,
     progress: &Progress,
+    save: Option<&SaveId>,
     updated: Option<&str>,
     at: Option<&MemberPage>,
     end: Option<&EndObservation>,
@@ -346,10 +366,12 @@ fn upsert_progress(
         .transpose()
         .map_err(|e| format!("serialising end evidence for work {work_id}, user {user_id}: {e}"))?;
     conn.execute(
-        "INSERT INTO progress
+        &format!(
+            "INSERT INTO progress
            (user_id, work_id, edition, slot, updated, at_sha256, at_nth, at_page, at_half,
-            end_observation)
-         VALUES (?1, ?2, ?3, ?4, coalesce(?5, datetime('now')), ?6, ?7, ?8, ?9, ?10)
+            end_observation, save_id)
+         VALUES (?1, ?2, ?3, ?4, coalesce(?5, datetime('now')), ?6, ?7, ?8, ?9, ?10,
+                 coalesce(?11, {RANDOM_SAVE_ID}))
          ON CONFLICT(user_id, work_id, edition) DO UPDATE SET
            slot = excluded.slot,
            updated = excluded.updated,
@@ -357,7 +379,9 @@ fn upsert_progress(
            at_nth = excluded.at_nth,
            at_page = excluded.at_page,
            at_half = excluded.at_half,
-           end_observation = excluded.end_observation",
+           end_observation = excluded.end_observation,
+           save_id = excluded.save_id"
+        ),
         params![
             user_id,
             work_id,
@@ -368,7 +392,8 @@ fn upsert_progress(
             nth,
             page,
             half,
-            end
+            end,
+            save.map(SaveId::as_str)
         ],
     )
     .map_err(|e| format!("writing progress for work {work_id}, user {user_id}: {e}"))?;
@@ -383,6 +408,7 @@ pub(crate) fn upsert_live_progress(
     work: i64,
     user: i64,
     progress: &Progress,
+    save: Option<&SaveId>,
     at: Option<&MemberPage>,
     end: Option<&EndObservation>,
 ) -> Result<(), String> {
@@ -400,7 +426,7 @@ pub(crate) fn upsert_live_progress(
         .optional()
         .map_err(|e| format!("reading the latest progress time for work {work}, user {user}: {e}"))?
         .flatten();
-    upsert_progress(tx, work, user, progress, updated.as_deref(), at, end)?;
+    upsert_progress(tx, work, user, progress, save, updated.as_deref(), at, end)?;
 
     // Explicitly imported times can be outside SQLite's date format or
     // range. Check the actual stored head before committing a live save.
@@ -439,7 +465,8 @@ impl Arrival {
 }
 
 /// The latest [`Arrival`] written for each `(user_id, work_id)`, which
-/// [`put_progress_in_order`] checks each save against.
+/// [`put_progress_in_order`] and [`put_checked_progress`] check each save
+/// against.
 #[derive(Debug, Default)]
 pub struct ProgressOrder(Mutex<HashMap<(i64, i64), Arrival>>);
 
@@ -475,7 +502,12 @@ impl ProgressWrite<'_> {
         // the next writer sees both. A failed commit records nothing.
         self.tx.commit()?;
         for work in works {
-            self.written.insert((user, work), arrival);
+            // A checked save may replace one that arrived after it. Its own
+            // arrival would let an unchecked save from between the two land.
+            self.written
+                .entry((user, work))
+                .and_modify(|latest| *latest = arrival.max(*latest))
+                .or_insert(arrival);
         }
         Ok(())
     }
@@ -551,19 +583,164 @@ pub fn put_progress_in_order_with_end(
     if held.superseded(user_id, work_id, arrival) {
         return Ok(Landed::Superseded);
     }
-    let at = progress_anchor(&held.tx, work_id, progress, numbering)?;
-    let end = observe(&held.tx, at.as_ref())?;
-    upsert_live_progress(
-        &held.tx,
-        work_id,
-        user_id,
-        progress,
-        at.as_ref(),
-        end.as_ref(),
+    put_place(
+        &held.tx, work_id, user_id, progress, None, numbering, observe,
     )?;
     held.commit(user_id, arrival, [work_id])
         .map_err(|e| format!("committing progress for work {work_id}: {e}"))?;
     Ok(Landed::Written)
+}
+
+/// Write `progress` in the caller's write transaction, with the page its slot
+/// shows and the evidence `observe` gives for that page.
+fn put_place(
+    tx: &Transaction<'_>,
+    work_id: i64,
+    user_id: i64,
+    progress: &Progress,
+    save: Option<&SaveId>,
+    numbering: Numbering<'_>,
+    observe: impl FnOnce(
+        &Transaction<'_>,
+        Option<&MemberPage>,
+    ) -> Result<Option<EndObservation>, String>,
+) -> Result<(), String> {
+    let at = progress_anchor(tx, work_id, progress, numbering)?;
+    let end = observe(tx, at.as_ref())?;
+    upsert_live_progress(
+        tx,
+        work_id,
+        user_id,
+        progress,
+        save,
+        at.as_ref(),
+        end.as_ref(),
+    )
+}
+
+/// What a save asks [`put_checked_progress`] to store.
+#[derive(Clone, Copy, Debug)]
+pub enum Put<'a> {
+    Place(&'a Progress),
+    /// The page is on no slot now and the row already names it: store the id
+    /// alone.
+    SamePage {
+        edition: &'a str,
+        at: &'a MemberPage,
+    },
+}
+
+/// What [`put_checked_progress`] did with a save.
+#[must_use = "a refusal has to be answered with the positions it holds"]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checked {
+    /// The stored position is this save's, under its id if it sent one.
+    Stored,
+    /// Nothing was written. The client did not know what is stored, or a save
+    /// that sent no list was overtaken, or the row of a [`Put::SamePage`] names
+    /// another page by now or is gone, whatever the client knew. These are the
+    /// positions the account is shown, newest first.
+    Refused(Vec<Position>),
+}
+
+/// Record where a reader got to, for a save that sent its id or the ids it
+/// knew, unless [`saves::judge`], or [`saves::judge_unlisted`] without `knew`,
+/// refuses it, or the row of a [`Put::SamePage`] names another page or is gone.
+///
+/// `shown` reads the positions `GET` would show the account, newest first, in
+/// the write transaction: an earlier read could miss a save that landed since.
+/// Only these are held against `knew`, as a refusal over a hidden row could not
+/// name it and would not end. An overtaken save's ends with its next send.
+///
+/// A save that writes nothing records no arrival, so an older one still lands.
+///
+/// # Errors
+///
+/// As [`put_progress_at`], or if `shown` or `observe` fails; the arrival is
+/// then not recorded.
+#[expect(clippy::too_many_arguments)]
+pub fn put_checked_progress(
+    conn: &Connection,
+    order: &ProgressOrder,
+    arrival: Arrival,
+    work_id: i64,
+    user_id: i64,
+    put: Put<'_>,
+    save: Option<&SaveId>,
+    knew: Option<&Knew>,
+    numbering: Numbering<'_>,
+    shown: impl FnOnce(&Transaction<'_>) -> Result<Vec<Position>, String>,
+    observe: impl FnOnce(
+        &Transaction<'_>,
+        Option<&MemberPage>,
+    ) -> Result<Option<EndObservation>, String>,
+) -> Result<Checked, String> {
+    let held = order
+        .begin(conn)
+        .map_err(|e| format!("starting a progress write for work {work_id}: {e}"))?;
+    let positions = shown(&held.tx)?;
+    let edition = match put {
+        Put::Place(progress) => &progress.edition,
+        Put::SamePage { edition, .. } => edition,
+    };
+    let overtaken = held.superseded(user_id, work_id, arrival);
+    let verdict = match knew {
+        Some(knew) => saves::judge(&positions, edition, save, knew, overtaken),
+        None => saves::judge_unlisted(&positions, edition, save, overtaken),
+    };
+    match verdict {
+        Verdict::Landed => return Ok(Checked::Stored),
+        Verdict::Refuse => return Ok(Checked::Refused(positions)),
+        Verdict::Write => {}
+    }
+    match put {
+        Put::Place(progress) => put_place(
+            &held.tx, work_id, user_id, progress, save, numbering, observe,
+        )?,
+        Put::SamePage { edition, at } => {
+            if !put_save_id(&held.tx, work_id, user_id, edition, at, save)? {
+                return Ok(Checked::Refused(positions));
+            }
+        }
+    }
+    held.commit(user_id, arrival, [work_id])
+        .map_err(|e| format!("committing progress for work {work_id}: {e}"))?;
+    Ok(Checked::Stored)
+}
+
+/// Give the position on `edition` the id `save`, or a random one, where its
+/// row still names the page `at`. `false` if it names another page or is gone.
+fn put_save_id(
+    tx: &Transaction<'_>,
+    work_id: i64,
+    user_id: i64,
+    edition: &str,
+    at: &MemberPage,
+    save: Option<&SaveId>,
+) -> Result<bool, String> {
+    let (sha256, nth, page, half) = at_columns(Some(at));
+    let written = tx
+        .execute(
+            &format!(
+                "UPDATE progress SET save_id = coalesce(?1, {RANDOM_SAVE_ID})
+              WHERE user_id = ?2 AND work_id = ?3 AND edition = ?4
+                AND at_sha256 = ?5 AND at_nth = ?6 AND at_page = ?7 AND at_half IS ?8"
+            ),
+            params![
+                save.map(SaveId::as_str),
+                user_id,
+                work_id,
+                edition,
+                sha256,
+                nth,
+                page,
+                half
+            ],
+        )
+        .map_err(|e| {
+            format!("writing the save id of work {work_id}, user {user_id}, `{edition}`: {e}")
+        })?;
+    Ok(written == 1)
 }
 
 // --- anchors (O244) --------------------------------------------------------

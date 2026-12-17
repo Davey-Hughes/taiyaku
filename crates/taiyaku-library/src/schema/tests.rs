@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_nine() {
-    assert_eq!(SCHEMA_VERSION, 49);
+fn the_schema_version_is_fifty() {
+    assert_eq!(SCHEMA_VERSION, 50);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3917,7 +3917,7 @@ fn proposal_processing_from_47() {
     assert!(missing.contains("no such table"), "{missing}");
 
     migrate(&conn).expect("upgrade to the current schema");
-    assert_eq!(version(&conn).expect("read schema version"), 49);
+    assert_eq!(version(&conn).expect("read schema version"), 50);
     assert_eq!(
         rows_of(&conn, "SELECT state, created_rule_id FROM proposal"),
         [[r#"Text("accepted")"#.to_owned(), "Integer(100)".to_owned()]]
@@ -6326,4 +6326,59 @@ fn migration_47_adds_custom_cover_columns_and_preserves_existing_rows() {
         ),
         [["Integer(21)", "Integer(11)", r#"Text("raw")"#, "Null"]]
     );
+}
+
+#[test]
+fn migration_50_gives_every_position_an_id_of_its_own() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..49]).expect("migrates to 49");
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'kaguya-v01', 'Kaguya v01', 'rtl', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (70, 7, 'raw', 'Raw'), (71, 7, 'en', 'English');",
+    )
+    .expect("seeds a schema-49 work");
+    conn.execute(
+        "INSERT INTO progress
+           (user_id, work_id, edition, slot, updated, completed_at, read_count,
+            at_sha256, at_nth, at_page, at_half, end_observation)
+         VALUES (1, 7, 'raw', 89, '2026-12-01 10:00:00', '2026-12-02', 3,
+                 'volume', 0, 89, NULL, ?1),
+                (1, 7, 'en', 4, '2026-12-03 11:00:00', NULL, 1,
+                 'volume', 0, 4, 'left', NULL)",
+        [r#"{"kind":"comic","at":{"sha256":"volume","nth":0,"page":89}}"#],
+    )
+    .expect("seeds two positions");
+    let columns = "SELECT user_id, work_id, edition, slot, updated, completed_at, read_count,
+                          at_sha256, at_nth, at_page, at_half, end_observation
+                     FROM progress ORDER BY edition";
+    let before = rows_of(&conn, columns);
+
+    migrate_with(&conn, &MIGRATIONS[..50]).expect("migrates to 50");
+
+    assert_eq!(version(&conn).expect("reads the version"), 50);
+    assert_eq!(
+        rows_of(&conn, columns),
+        before,
+        "every other column as it was"
+    );
+    let ids: Vec<String> = conn
+        .prepare("SELECT save_id FROM progress ORDER BY edition")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect()
+        })
+        .expect("reads the ids");
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        assert!(
+            id.len() == 32 && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+            "32 lowercase hex characters: {id}"
+        );
+    }
+    assert_ne!(ids[0], ids[1], "an id of each position's own");
 }
