@@ -5490,6 +5490,8 @@ async fn an_account_granted_only_a_library_with_no_dir_sees_nothing() {
              INSERT INTO series_title (series_id, title, kind, is_primary)
              VALUES (1, 'W', 'english', 1);
              UPDATE work SET series_id = 1, volume = 1.0;
+             INSERT INTO reading_direction_series (user_id, target_id, direction, revision)
+             VALUES (1, 1, 'rtl', 1);
              INSERT INTO library (id, name) VALUES (90, 'Directoryless');",
         )
         .expect("puts the work in a series, beside a library with no directory");

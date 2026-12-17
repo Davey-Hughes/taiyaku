@@ -348,6 +348,70 @@ pub(crate) fn root_clause(access: &Access) -> String {
     root_clause_for("e", access)
 }
 
+/// Whether a series contains a nonmissing work with a visible edition.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn visible_series_exists(
+    conn: &Connection,
+    access: &Access,
+    id: i64,
+) -> rusqlite::Result<bool> {
+    Ok(matching_visible_work(conn, access, "w.series_id = ?", &id)?.is_some())
+}
+
+/// Resolve the work ID of a visible, nonmissing standalone work from its slug.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn visible_standalone_by_slug(
+    conn: &Connection,
+    access: &Access,
+    slug: &str,
+) -> rusqlite::Result<Option<i64>> {
+    Ok(
+        matching_visible_work(conn, access, "w.series_id IS NULL AND w.slug = ?", &slug)?
+            .map(|(id, _)| id),
+    )
+}
+
+/// Resolve the slug of a visible, nonmissing standalone work from its work ID.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn visible_standalone_slug(
+    conn: &Connection,
+    access: &Access,
+    id: i64,
+) -> rusqlite::Result<Option<String>> {
+    Ok(
+        matching_visible_work(conn, access, "w.series_id IS NULL AND w.id = ?", &id)?
+            .map(|(_, slug)| slug),
+    )
+}
+
+fn matching_visible_work(
+    conn: &Connection,
+    access: &Access,
+    predicate: &str,
+    target: &dyn rusqlite::ToSql,
+) -> rusqlite::Result<Option<(i64, String)>> {
+    let clause = root_clause(access);
+    let sql = format!(
+        "SELECT w.id, w.slug
+           FROM work w
+          WHERE {predicate} AND w.missing_since IS NULL
+            AND EXISTS (SELECT 1 FROM edition e WHERE e.work_id = w.id{clause})
+          LIMIT 1"
+    );
+    let bound = access.bound().iter().map(|id| id as &dyn rusqlite::ToSql);
+    let params = params_from_iter(std::iter::once(target).chain(bound));
+    query_row(conn, &sql, params, |row| Ok((row.get(0)?, row.get(1)?))).optional()
+}
+
 /// [`root_clause`], against an edition alias the caller names.
 ///
 /// **The alias is a parameter because [`aligned_clause`] restricts two

@@ -7052,3 +7052,117 @@ fn custom_cover_lookups_enforce_access_grants_and_edition_cascade() {
         Some(None)
     );
 }
+
+#[test]
+fn visible_series_and_standalone_helpers_respect_grants_missing_and_filing() {
+    let library = Library::open_in_memory().expect("in-memory library");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (10, '/lib-a'), (20, '/lib-b');
+         INSERT INTO series (id, sort_title)
+         VALUES (11, 'Visible Series'),
+                (12, 'Missing Series'),
+                (13, 'Other Root Series');
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub, missing_since)
+         VALUES (101, 11, 'ck-101', 'series-visible', 'Series Visible', 'rtl', 'raw', NULL),
+                (102, 12, 'ck-102', 'series-missing', 'Series Missing', 'rtl', 'raw', 1000),
+                (103, 13, 'ck-103', 'series-other', 'Series Other', 'rtl', 'raw', NULL),
+                (201, NULL, 'ck-201', 'solo-alpha', 'Solo Alpha', 'rtl', 'raw', NULL),
+                (202, NULL, 'ck-202', 'solo-missing', 'Solo Missing', 'rtl', 'raw', 1000),
+                (203, NULL, 'ck-203', 'solo-other', 'Solo Other', 'rtl', 'raw', NULL);
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (101, 101, 'raw', 'raw'),
+                (102, 102, 'raw', 'raw'),
+                (103, 103, 'raw', 'raw'),
+                (201, 201, 'raw', 'raw'),
+                (202, 202, 'raw', 'raw'),
+                (203, 203, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (101, 101, 0, '/lib-a/s1.cbz', 'sha-101', 10, 10),
+                (102, 102, 0, '/lib-a/s2.cbz', 'sha-102', 10, 10),
+                (103, 103, 0, '/lib-b/s3.cbz', 'sha-103', 10, 20),
+                (201, 201, 0, '/lib-a/w1.cbz', 'sha-201', 10, 10),
+                (202, 202, 0, '/lib-a/w2.cbz', 'sha-202', 10, 10),
+                (203, 203, 0, '/lib-b/w3.cbz', 'sha-203', 10, 20);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, sha256)
+         VALUES (10, 's1.cbz', 'file', 'zip', 100, 0, 'sha-101'),
+                (10, 's2.cbz', 'file', 'zip', 100, 0, 'sha-102'),
+                (20, 's3.cbz', 'file', 'zip', 100, 0, 'sha-103'),
+                (10, 'w1.cbz', 'file', 'zip', 100, 0, 'sha-201'),
+                (10, 'w2.cbz', 'file', 'zip', 100, 0, 'sha-202'),
+                (20, 'w3.cbz', 'file', 'zip', 100, 0, 'sha-203');",
+    )
+    .expect("seeding");
+
+    let root_a = Access::roots(vec![10]);
+    let root_b = Access::roots(vec![20]);
+
+    // Series visibility: nonmissing work under a granted root only.
+    assert!(visible_series_exists(&conn, &Access::Every, 11).expect("series 11 every"));
+    assert!(visible_series_exists(&conn, &root_a, 11).expect("series 11 root A"));
+    assert!(!visible_series_exists(&conn, &root_b, 11).expect("series 11 root B"));
+    assert!(!visible_series_exists(&conn, &Access::Every, 12).expect("missing series 12"));
+    assert!(visible_series_exists(&conn, &root_b, 13).expect("series 13 root B"));
+    assert!(!visible_series_exists(&conn, &root_a, 13).expect("series 13 root A"));
+    assert!(!visible_series_exists(&conn, &Access::Every, 999).expect("unknown series"));
+
+    // Standalone lookup by slug: visible, nonmissing, and outside any series.
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &Access::Every, "solo-alpha").expect("solo every"),
+        Some(201)
+    );
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &root_a, "solo-alpha").expect("solo root A"),
+        Some(201)
+    );
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &root_b, "solo-alpha").expect("solo root B"),
+        None
+    );
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &Access::Every, "solo-missing").expect("solo missing"),
+        None
+    );
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &Access::Every, "series-visible").expect("series work"),
+        None
+    );
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &root_b, "solo-other").expect("solo other root B"),
+        Some(203)
+    );
+    assert_eq!(
+        visible_standalone_by_slug(&conn, &Access::Every, "no-such-slug").expect("unknown slug"),
+        None
+    );
+
+    // Standalone slug lookup by work ID: mirrors slug-to-ID visibility rules.
+    assert_eq!(
+        visible_standalone_slug(&conn, &Access::Every, 201).expect("slug every"),
+        Some("solo-alpha".to_string())
+    );
+    assert_eq!(
+        visible_standalone_slug(&conn, &root_a, 201).expect("slug root A"),
+        Some("solo-alpha".to_string())
+    );
+    assert_eq!(
+        visible_standalone_slug(&conn, &root_b, 201).expect("slug root B"),
+        None
+    );
+    assert_eq!(
+        visible_standalone_slug(&conn, &Access::Every, 202).expect("slug missing"),
+        None
+    );
+    assert_eq!(
+        visible_standalone_slug(&conn, &Access::Every, 101).expect("slug of series work"),
+        None
+    );
+    assert_eq!(
+        visible_standalone_slug(&conn, &root_b, 203).expect("slug other root B"),
+        Some("solo-other".to_string())
+    );
+    assert_eq!(
+        visible_standalone_slug(&conn, &Access::Every, 999).expect("slug unknown"),
+        None
+    );
+}

@@ -23,6 +23,13 @@ public struct SeriesDetailView: View {
         let targetVolumes: [Volume]
     }
 
+    private struct SeriesDirectionMenuState {
+        let source: Source
+        let target: DirectionTarget
+        let choice: DirectionChoice
+        let scopeLabel: String
+    }
+
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -31,6 +38,8 @@ public struct SeriesDetailView: View {
 
     @State private var hydratedSeries: Series?
     @State private var volumes: [Volume] = []
+    @State private var cachedSeriesMediaKinds: Set<MediaKind>?
+    @State private var cachedDirectionContext: DirectionContext?
     @State private var isHydratingRemote = false
     @State private var hasLoadedLocalVolumes = false
     @State private var hasCompletedInitialHydration = false
@@ -93,6 +102,13 @@ public struct SeriesDetailView: View {
         }
         .navigationTitle(liveSeries.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let directionState = seriesDirectionMenuState {
+                ToolbarItem(placement: .topBarTrailing) {
+                    seriesDirectionMenu(state: directionState)
+                }
+            }
+        }
         .coordinatedChildSheet(
             item: $pickerRequest,
             activeModalID: $activeModalID,
@@ -118,6 +134,110 @@ public struct SeriesDetailView: View {
         }
         .task(id: hydrationTaskID) {
             await hydrateRemoteOnAppear()
+        }
+    }
+
+    // MARK: - Reading Direction Menu
+
+    private var seriesDirectionMenuState: SeriesDirectionMenuState? {
+        guard let source = environment.source(id: liveSeries.sourceID),
+              let context = cachedDirectionContext,
+              let target = context.target
+        else {
+            return nil
+        }
+        let volumesWithEditions = volumes.map { volume -> Volume in
+            var copy = volume
+            copy.editions = availableEditions(for: volume)
+            return copy
+        }
+        guard DirectionPresentation.shouldShowSeriesDirectionControl(
+            volumes: volumesWithEditions,
+            catalogMediaKinds: cachedSeriesMediaKinds,
+            directionContext: context
+        ) else {
+            return nil
+        }
+        let choice = environment.directionCoordinator.choice(for: context, source: source)
+        return SeriesDirectionMenuState(
+            source: source,
+            target: target,
+            choice: choice,
+            scopeLabel: DirectionPresentation.scopeLabel(for: context)
+        )
+    }
+
+    private func seriesDirectionMenu(state: SeriesDirectionMenuState) -> some View {
+        let isRTL = state.choice.effective == .rtl
+        let isPinned = state.choice.override != nil
+        let symbolName: String
+        switch (isRTL, isPinned) {
+        case (true, true):
+            symbolName = "arrow.left.circle.fill"
+        case (true, false):
+            symbolName = "arrow.left.circle"
+        case (false, true):
+            symbolName = "arrow.right.circle.fill"
+        case (false, false):
+            symbolName = "arrow.right.circle"
+        }
+
+        return Menu {
+            Section(state.scopeLabel) {
+                Button {
+                    setSeriesDirection(nil, state: state)
+                } label: {
+                    directionMenuOptionLabel(
+                        DirectionPresentation.automaticLabel(inherited: state.choice.inherited),
+                        isSelected: state.choice.override == nil
+                    )
+                }
+                Button {
+                    setSeriesDirection(.rtl, state: state)
+                } label: {
+                    directionMenuOptionLabel(
+                        DirectionPresentation.fullLabel(.rtl),
+                        isSelected: state.choice.override == .rtl
+                    )
+                }
+                Button {
+                    setSeriesDirection(.ltr, state: state)
+                } label: {
+                    directionMenuOptionLabel(
+                        DirectionPresentation.fullLabel(.ltr),
+                        isSelected: state.choice.override == .ltr
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: symbolName)
+        }
+        .accessibilityLabel("Reading Direction")
+        .accessibilityValue(
+            state.choice.override == nil
+                ? DirectionPresentation.automaticLabel(inherited: state.choice.inherited)
+                : DirectionPresentation.fullLabel(state.choice.effective)
+        )
+    }
+
+    @ViewBuilder
+    private func directionMenuOptionLabel(_ title: String, isSelected: Bool) -> some View {
+        if isSelected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    private func setSeriesDirection(
+        _ direction: ReadingDirection?,
+        state: SeriesDirectionMenuState
+    ) {
+        guard state.choice.override != direction else { return }
+        do {
+            try environment.directionCoordinator.set(direction, for: state.target, source: state.source)
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
         }
     }
 
@@ -761,11 +881,12 @@ public struct SeriesDetailView: View {
 
     private func loadVolumes() {
         do {
-            volumes = try environment.catalogStore.fetchVolumes(
+            let loadedVolumes = try environment.catalogStore.fetchVolumes(
                 seriesID: series.id,
                 taiyakuLibraryID: taiyakuLibraryID,
                 includeEPUB: true
             )
+            volumes = loadedVolumes
             if let taiyakuLibraryID,
                let scoped = try? environment.catalogStore.fetchSeries(
                    sourceID: series.sourceID,
@@ -776,6 +897,25 @@ public struct SeriesDetailView: View {
                 hydratedSeries = scoped
             } else if let global = environment.series.first(where: { $0.id == series.id }) {
                 hydratedSeries = global
+            }
+            let volumesWithEditions = loadedVolumes.map { volume -> Volume in
+                var copy = volume
+                copy.editions = availableEditions(for: volume)
+                return copy
+            }
+            cachedSeriesMediaKinds = DirectionPresentation.singleSeriesMediaKinds(
+                seriesID: series.id,
+                loadedVolumes: volumesWithEditions,
+                taiyakuLibraryID: taiyakuLibraryID,
+                catalogStore: environment.catalogStore
+            )
+            if let source = environment.source(id: liveSeries.sourceID) {
+                cachedDirectionContext = DirectionIdentity(catalogStore: environment.catalogStore).context(
+                    for: liveSeries,
+                    source: source
+                )
+            } else {
+                cachedDirectionContext = nil
             }
             hasLoadedLocalVolumes = true
         } catch {

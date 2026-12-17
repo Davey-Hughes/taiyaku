@@ -2742,6 +2742,10 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         ),
     ];
     routes.push(("/api/me", get(crate::session::whoami)));
+    routes.push((
+        "/api/me/reading-direction",
+        get(crate::reading_direction::get).put(crate::reading_direction::put),
+    ));
     routes.push(("/api/about", get(crate::about::about)));
     routes.push((
         "/api/keys",
@@ -3167,6 +3171,7 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
                 reason: "who the caller is, not what they may see",
             },
         ),
+        ("/api/me/reading-direction", RefusesAndFilters),
         (
             "/api/about",
             GrantIndependent {
@@ -3735,6 +3740,7 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/works/{work}/book/pins", ADMIN),
         ("/api/works/{work}/alignments", ADMIN),
         ("/api/me", OWN),
+        ("/api/me/reading-direction", OWN),
         ("/api/about", OWN),
         ("/api/keys", OWN),
         ("/api/keys/{id}", OWN),

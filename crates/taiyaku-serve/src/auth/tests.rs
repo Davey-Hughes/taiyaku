@@ -75,6 +75,7 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/works/{work}/book/pins",
         "/api/works/{work}/alignments",
         "/api/me",
+        "/api/me/reading-direction",
         "/api/about",
         "/api/keys",
         "/api/keys/{id}",
@@ -207,6 +208,20 @@ async fn every_route_refuses_an_anonymous_request() {
             response.status()
         );
     }
+    let tmp = crate::test_support::Fixture::new("auth-reading-direction-put");
+    let router = build_router(Arc::new(crate::test_support::state(&tmp)));
+    assert_eq!(
+        router
+            .oneshot(
+                Request::put("/api/me/reading-direction")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 /// **The other half of the enumeration.**
@@ -1693,8 +1708,8 @@ async fn every_route_declares_its_grant_posture() {
         })
         .count();
     assert_eq!(
-        driven, 32,
-        "32 of the guarded routes must be classified Refuses, Filters or \
+        driven, 33,
+        "33 of the guarded routes must be classified Refuses, Filters or \
          RefusesAndFilters and driven by the proofs below — a route's \
          posture changed without this count moving to match, so a route \
          this suite believes it proves may no longer be one it does. It was \
@@ -1776,6 +1791,7 @@ async fn every_route_declares_its_grant_posture() {
                 | "/api/library/marks"
                 | "/opds/v1.2/libraries/{library}/works"
                 | "/opds/v1.2/libraries/{library}/works/by-work"
+                | "/api/me/reading-direction"
         ) {
             continue;
         }
@@ -1929,6 +1945,66 @@ async fn every_route_declares_its_grant_posture() {
     // the test rather than silently passing as "declared."
     let mut proven_filters: std::collections::HashSet<&'static str> =
         std::collections::HashSet::new();
+
+    let directions = "/api/me/reading-direction";
+    let put_direction = |library, sequence| {
+        let write = serde_json::json!({
+            "target": {"kind": "library", "id": library},
+            "direction": "rtl",
+            "seed": false,
+            "writer": "7e3c4438-6cb3-45be-93fa-7717bbdd405d",
+            "sequence": sequence
+        });
+        Request::put(directions)
+            .header("authorization", &credential)
+            .header("content-type", "application/json")
+            .body(Body::from(write.to_string()))
+            .unwrap()
+    };
+    assert_eq!(
+        refuses_router
+            .clone()
+            .oneshot(put_direction(refuses_withheld, 1))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    taiyaku_library::account::grant_library(&refuses_state.library.conn(), 1, refuses_withheld)
+        .unwrap();
+    for (library, sequence) in [(refuses_withheld, 1), (refuses_held, 2)] {
+        assert_eq!(
+            refuses_router
+                .clone()
+                .oneshot(put_direction(library, sequence))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    taiyaku_library::account::revoke_library(&refuses_state.library.conn(), 1, refuses_withheld)
+        .unwrap();
+    let response = refuses_router
+        .clone()
+        .oneshot(
+            Request::get(directions)
+                .header("authorization", &credential)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&crate::test_support::body_string(response).await).unwrap();
+    assert_eq!(
+        snapshot,
+        serde_json::json!({"user_id":1,"entries":[
+            {"target":{"kind":"library","id":refuses_held},"direction":"rtl","revision":1}
+        ]})
+    );
+    proven_filters.insert(directions);
 
     let tmp2 = crate::test_support::Fixture::new("grant-posture-filters-a");
     let (works_router, works_state) = two_works_one_withheld(&tmp2);
@@ -2137,6 +2213,7 @@ async fn every_route_declares_its_grant_posture() {
                 | "/api/library/marks"
                 | "/opds/v1.2/libraries/{library}/works"
                 | "/opds/v1.2/libraries/{library}/works/by-work"
+                | "/api/me/reading-direction"
         ) {
             continue;
         }
@@ -3173,7 +3250,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
     );
     assert_eq!(
         counted(|p| matches!(p, NarrowingPosture::NoPages { .. })),
-        58,
+        59,
         "the NoPages routes, declared and not driven: a route moved here from a driven posture \
          moves this count and one above, and a new route that reads no pages moves this alone"
     );

@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_eight() {
-    assert_eq!(SCHEMA_VERSION, 48);
+fn the_schema_version_is_forty_nine() {
+    assert_eq!(SCHEMA_VERSION, 49);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3917,7 +3917,7 @@ fn proposal_processing_from_47() {
     assert!(missing.contains("no such table"), "{missing}");
 
     migrate(&conn).expect("upgrade to the current schema");
-    assert_eq!(version(&conn).expect("read schema version"), 48);
+    assert_eq!(version(&conn).expect("read schema version"), 49);
     assert_eq!(
         rows_of(&conn, "SELECT state, created_rule_id FROM proposal"),
         [[r#"Text("accepted")"#.to_owned(), "Integer(100)".to_owned()]]

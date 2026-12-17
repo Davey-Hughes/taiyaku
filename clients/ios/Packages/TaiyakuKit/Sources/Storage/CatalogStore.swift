@@ -474,6 +474,36 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// Returns all Taiyaku remote library IDs containing `seriesID` under `sourceID`.
+    /// Reads series-wide projections from `taiyaku_library_series` (including synthetic unfiled
+    /// series) so disjoint volume distributions or scoped detail refreshes do not narrow the set.
+    public func directionLibraryIDs(forSeriesID seriesID: String, sourceID: String) throws -> Set<Int> {
+        try database.dbQueue.read { db in
+            let remoteIDs = try Int.fetchAll(
+                db,
+                sql: """
+                SELECT DISTINCT l.remoteID
+                FROM taiyaku_library_series ls
+                INNER JOIN taiyaku_libraries l ON l.id = ls.libraryID
+                WHERE ls.seriesID = ? AND ls.sourceID = ? AND l.sourceID = ?
+                """,
+                arguments: [seriesID, sourceID, sourceID]
+            )
+            return Set(remoteIDs)
+        }
+    }
+
+    /// Returns `true` when `series` contains a row matching `(id, sourceID)`.
+    public func seriesExists(id: String, sourceID: String) throws -> Bool {
+        try database.dbQueue.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM series WHERE id = ? AND sourceID = ? LIMIT 1",
+                arguments: [id, sourceID]
+            ) != nil
+        }
+    }
+
     /// Recomputes `volumeCount` and `unreadCount` for every series in `sourceID` from `reading_progress`.
     public func recalculateUnreadCounts(sourceID: String) throws {
         try database.dbQueue.write { db in

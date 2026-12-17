@@ -14434,8 +14434,9 @@ fn a_pdf_earlier_builds_left_uncounted_is_counted_after_the_upgrade() {
     let tree = crate::tests::tempdir("scan-pdf-upgrade");
     let meta = std::fs::metadata(copy_pdf_fixture("colours.pdf", &tree.path().join(PDF)))
         .expect("stats the copy");
-    let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
+    let mut conn = Connection::open_in_memory().expect("open");
+    Library::configure(&mut conn).expect("configure library connection");
+    crate::schema::migrate_to_before_reading_direction(&conn).expect("start at schema 48");
     let root = add_root(&conn, tree.path()).expect("add");
     conn.execute_batch(
         "DROP TABLE proposal_processing;

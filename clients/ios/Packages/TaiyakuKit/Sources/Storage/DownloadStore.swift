@@ -11,6 +11,7 @@ public struct DownloadRecord: Identifiable, Sendable, Hashable, Codable {
     public var remoteURL: URL?
     public var state: DownloadState
     public var updatedAt: Date
+    public var directionContext: DirectionContext?
 
     public init(
         sourceID: String,
@@ -18,7 +19,8 @@ public struct DownloadRecord: Identifiable, Sendable, Hashable, Codable {
         editionKey: String,
         remoteURL: URL? = nil,
         state: DownloadState,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        directionContext: DirectionContext? = nil
     ) {
         self.sourceID = sourceID
         self.volumeID = volumeID
@@ -26,6 +28,7 @@ public struct DownloadRecord: Identifiable, Sendable, Hashable, Codable {
         self.remoteURL = remoteURL
         self.state = state
         self.updatedAt = updatedAt
+        self.directionContext = directionContext
     }
 }
 
@@ -172,11 +175,13 @@ public struct DownloadStore: Sendable {
     }
 
     /// Enqueues an edition download (or resets an existing entry to `.queued`).
+    /// Passing a `nil` `directionContext` preserves any previously saved context for retries.
     public func enqueue(
         sourceID: String,
         volumeID: String,
         editionKey: String,
-        remoteURL: URL? = nil
+        remoteURL: URL? = nil,
+        directionContext: DirectionContext? = nil
     ) throws {
         let cols = DownloadStateCodec.encode(
             .queued,
@@ -186,13 +191,15 @@ public struct DownloadStore: Sendable {
             files: files
         )
         let now = Date().timeIntervalSince1970
+        let contextData = try Self.encodeDirectionContext(directionContext)
         try database.dbQueue.write { db in
             try db.execute(
                 sql: """
                 INSERT INTO downloads (
                     sourceID, volumeID, editionKey, remoteURL,
-                    stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt,
+                    directionContext
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(sourceID, volumeID, editionKey) DO UPDATE SET
                     remoteURL = COALESCE(excluded.remoteURL, downloads.remoteURL),
                     stateKind = excluded.stateKind,
@@ -201,7 +208,8 @@ public struct DownloadStore: Sendable {
                     localPath = excluded.localPath,
                     byteSize = excluded.byteSize,
                     errorReason = excluded.errorReason,
-                    updatedAt = excluded.updatedAt
+                    updatedAt = excluded.updatedAt,
+                    directionContext = COALESCE(excluded.directionContext, downloads.directionContext)
                 """,
                 arguments: [
                     sourceID,
@@ -215,8 +223,41 @@ public struct DownloadStore: Sendable {
                     cols.byteSize,
                     cols.errorReason,
                     now,
+                    contextData,
                 ]
             )
+        }
+    }
+
+    /// Updates persisted `directionContext` snapshots on existing download rows in one transaction.
+    public func updateDirectionContexts(
+        _ updates: [(sourceID: String, volumeID: String, editionKey: String, directionContext: DirectionContext)]
+    ) throws {
+        guard !updates.isEmpty else { return }
+        let encodedUpdates = try updates.map { update in
+            (
+                sourceID: update.sourceID,
+                volumeID: update.volumeID,
+                editionKey: update.editionKey,
+                data: try Self.encodeDirectionContext(update.directionContext)
+            )
+        }
+        try database.dbQueue.write { db in
+            for update in encodedUpdates {
+                try db.execute(
+                    sql: """
+                    UPDATE downloads
+                    SET directionContext = ?
+                    WHERE sourceID = ? AND volumeID = ? AND editionKey = ?
+                    """,
+                    arguments: [
+                        update.data,
+                        update.sourceID,
+                        update.volumeID,
+                        update.editionKey,
+                    ]
+                )
+            }
         }
     }
 
@@ -295,11 +336,36 @@ public struct DownloadStore: Sendable {
                 db,
                 sql: """
                 SELECT sourceID, volumeID, editionKey, remoteURL,
-                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
+                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt,
+                       directionContext
                 FROM downloads
                 WHERE sourceID = ? AND volumeID = ? AND editionKey = ?
                 """,
                 arguments: [sourceID, volumeID, editionKey]
+            )
+            return row.map(decodeRecord(from:))
+        }
+    }
+
+    /// Fetches a single download record for `(sourceID, volumeID)` that carries a saved
+    /// `directionContext` without scanning unrelated download rows.
+    public func fetchDownloadWithDirectionContext(
+        sourceID: String,
+        volumeID: String
+    ) throws -> DownloadRecord? {
+        try database.dbQueue.read { db in
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT sourceID, volumeID, editionKey, remoteURL,
+                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt,
+                       directionContext
+                FROM downloads
+                WHERE sourceID = ? AND volumeID = ? AND directionContext IS NOT NULL
+                ORDER BY updatedAt DESC, editionKey ASC
+                LIMIT 1
+                """,
+                arguments: [sourceID, volumeID]
             )
             return row.map(decodeRecord(from:))
         }
@@ -312,7 +378,8 @@ public struct DownloadStore: Sendable {
                 db,
                 sql: """
                 SELECT sourceID, volumeID, editionKey, remoteURL,
-                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
+                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt,
+                       directionContext
                 FROM downloads
                 ORDER BY updatedAt DESC, sourceID ASC, volumeID ASC, editionKey ASC
                 """
@@ -344,15 +411,24 @@ public struct DownloadStore: Sendable {
         }
     }
 
+    private static func encodeDirectionContext(_ context: DirectionContext?) throws -> Data? {
+        try context.map { try JSONEncoder().encode($0) }
+    }
+
     private func decodeRecord(from row: Row) -> DownloadRecord {
         let remoteURLString: String? = row["remoteURL"]
+        let directionContextData: Data? = row["directionContext"]
+        let directionContext = directionContextData.flatMap {
+            try? JSONDecoder().decode(DirectionContext.self, from: $0)
+        }
         return DownloadRecord(
             sourceID: row["sourceID"],
             volumeID: row["volumeID"],
             editionKey: row["editionKey"],
             remoteURL: remoteURLString.flatMap(URL.init(string:)),
             state: DownloadStateCodec.decode(from: row, files: files),
-            updatedAt: Date(timeIntervalSince1970: row["updatedAt"])
+            updatedAt: Date(timeIntervalSince1970: row["updatedAt"]),
+            directionContext: directionContext
         )
     }
 }

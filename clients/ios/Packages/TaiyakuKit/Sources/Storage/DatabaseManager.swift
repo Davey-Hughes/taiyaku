@@ -284,6 +284,84 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v8_download_direction_context") { db in
+            let columns = Set(try db.columns(in: "downloads").map(\.name))
+            if !columns.contains("directionContext") {
+                try db.alter(table: "downloads") { t in
+                    t.add(column: "directionContext", .blob)
+                }
+            }
+        }
+
+        migrator.registerMigration("v9_reading_direction_store") { db in
+            try db.create(table: "direction_clean_choices", options: [.ifNotExists]) { t in
+                t.column("scopeKey", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("targetKey", .text).notNull()
+                t.column("direction", .text)
+                t.column("revision", .integer)
+                t.primaryKey(["scopeKey", "targetKey"])
+            }
+            try db.create(
+                index: "idx_direction_clean_choices_sourceID",
+                on: "direction_clean_choices",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "direction_writers", options: [.ifNotExists]) { t in
+                t.primaryKey("scopeKey", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("writer", .text).notNull()
+                t.column("lastSequence", .integer).notNull().defaults(to: 0)
+            }
+            try db.create(
+                index: "idx_direction_writers_sourceID",
+                on: "direction_writers",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "direction_frozen_writes", options: [.ifNotExists]) { t in
+                t.primaryKey("scopeKey", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("targetKey", .text).notNull()
+                t.column("direction", .text)
+                t.column("seed", .boolean).notNull()
+                t.column("writer", .text).notNull()
+                t.column("sequence", .integer).notNull()
+                t.column("payloadJSON", .blob).notNull()
+            }
+            try db.create(
+                index: "idx_direction_frozen_writes_sourceID",
+                on: "direction_frozen_writes",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "direction_pending_edits", options: [.ifNotExists]) { t in
+                t.column("scopeKey", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("targetKey", .text).notNull()
+                t.column("direction", .text)
+                t.column("seed", .boolean).notNull().defaults(to: false)
+                t.column("orderSeq", .integer).notNull()
+                t.primaryKey(["scopeKey", "targetKey"])
+            }
+            try db.create(
+                index: "idx_direction_pending_edits_scope_order",
+                on: "direction_pending_edits",
+                columns: ["scopeKey", "orderSeq"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_direction_pending_edits_sourceID",
+                on: "direction_pending_edits",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

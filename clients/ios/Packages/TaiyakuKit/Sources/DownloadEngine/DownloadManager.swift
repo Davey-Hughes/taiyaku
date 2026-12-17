@@ -449,6 +449,7 @@ public final class DownloadManager {
         var remoteURL: URL
         var authHeader: String?
         var mediaKind: MediaKind?
+        var directionContext: DirectionContext?
     }
 
     public private(set) var downloads: [String: DownloadRecord] = [:]
@@ -512,7 +513,8 @@ public final class DownloadManager {
                         editionKey: record.editionKey,
                         remoteURL: remoteURL,
                         authHeader: nil,
-                        mediaKind: Self.inferredMediaKind(from: remoteURL)
+                        mediaKind: Self.inferredMediaKind(from: remoteURL),
+                        directionContext: record.directionContext
                     )
                 }
                 switch record.state {
@@ -723,22 +725,37 @@ public final class DownloadManager {
         editionKey: String,
         remoteURL: URL,
         authHeader: String? = nil,
-        mediaKind: MediaKind? = nil
+        mediaKind: MediaKind? = nil,
+        directionContext: DirectionContext? = nil
     ) throws -> String {
         let id = Self.downloadID(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
         let resolvedMediaKind = mediaKind
             ?? metadataByID[id]?.mediaKind
             ?? Self.inferredMediaKind(from: remoteURL)
+        let resolvedDirectionContext = directionContext
+            ?? downloads[id]?.directionContext
+            ?? metadataByID[id]?.directionContext
         metadataByID[id] = DownloadMetadata(
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey,
             remoteURL: remoteURL,
             authHeader: authHeader,
-            mediaKind: resolvedMediaKind
+            mediaKind: resolvedMediaKind,
+            directionContext: resolvedDirectionContext
         )
 
         if activeIDs.contains(id) || queuedIDs.contains(id) || pendingReconnectionIDs.contains(id) {
+            if let directionContext, downloads[id]?.directionContext != directionContext {
+                try updateDirectionContexts([
+                    (
+                        sourceID: sourceID,
+                        volumeID: volumeID,
+                        editionKey: editionKey,
+                        directionContext: directionContext
+                    ),
+                ])
+            }
             return id
         }
 
@@ -751,7 +768,8 @@ public final class DownloadManager {
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey,
-            remoteURL: remoteURL
+            remoteURL: remoteURL,
+            directionContext: resolvedDirectionContext
         )
         downloads[id] = DownloadRecord(
             sourceID: sourceID,
@@ -759,12 +777,36 @@ public final class DownloadManager {
             editionKey: editionKey,
             remoteURL: remoteURL,
             state: .queued,
-            updatedAt: now()
+            updatedAt: now(),
+            directionContext: resolvedDirectionContext
         )
         queuedIDs.append(id)
 
         startNextQueuedIfPossible()
         return id
+    }
+
+    /// Updates persisted and in-memory `directionContext` snapshots on existing downloads.
+    public func updateDirectionContexts(
+        _ updates: [(sourceID: String, volumeID: String, editionKey: String, directionContext: DirectionContext)]
+    ) throws {
+        guard !updates.isEmpty else { return }
+        try downloadStore.updateDirectionContexts(updates)
+        for update in updates {
+            let id = Self.downloadID(
+                sourceID: update.sourceID,
+                volumeID: update.volumeID,
+                editionKey: update.editionKey
+            )
+            if var record = downloads[id] {
+                record.directionContext = update.directionContext
+                downloads[id] = record
+            }
+            if var meta = metadataByID[id] {
+                meta.directionContext = update.directionContext
+                metadataByID[id] = meta
+            }
+        }
     }
 
     /// Pauses an active or queued download, preserving resume data if produced by the transport.
@@ -888,7 +930,8 @@ public final class DownloadManager {
             editionKey: meta.editionKey,
             remoteURL: meta.remoteURL,
             authHeader: meta.authHeader,
-            mediaKind: meta.mediaKind
+            mediaKind: meta.mediaKind,
+            directionContext: meta.directionContext ?? downloads[id]?.directionContext
         )
     }
 
@@ -946,13 +989,15 @@ public final class DownloadManager {
             state: .remote
         )
         let existingRemoteURL = downloads[id]?.remoteURL ?? metadataByID[id]?.remoteURL
+        let existingDirectionContext = downloads[id]?.directionContext ?? metadataByID[id]?.directionContext
         downloads[id] = DownloadRecord(
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey,
             remoteURL: existingRemoteURL,
             state: .remote,
-            updatedAt: now()
+            updatedAt: now(),
+            directionContext: existingDirectionContext
         )
 
         if wasActive {
@@ -1461,7 +1506,8 @@ public final class DownloadManager {
                 editionKey: record.editionKey,
                 remoteURL: remoteURL,
                 authHeader: nil,
-                mediaKind: Self.inferredMediaKind(from: remoteURL)
+                mediaKind: Self.inferredMediaKind(from: remoteURL),
+                directionContext: record.directionContext
             )
             metadataByID[id] = created
             return created

@@ -850,7 +850,7 @@ public struct TaiyakuClient: Sendable {
         )
     }
 
-    private func performRawRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func performRawRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw TaiyakuAPIError.invalidResponse
@@ -858,13 +858,13 @@ public struct TaiyakuClient: Sendable {
         return (data, httpResponse)
     }
 
-    private func performDataRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func performDataRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, httpResponse) = try await performRawRequest(request)
         try validateSuccess(httpResponse, data: data)
         return (data, httpResponse)
     }
 
-    private func validateSuccess(_ response: HTTPURLResponse, data: Data) throws {
+    func validateSuccess(_ response: HTTPURLResponse, data: Data) throws {
         if response.statusCode == 401 {
             throw TaiyakuAPIError.unauthorized
         }
@@ -874,7 +874,7 @@ public struct TaiyakuClient: Sendable {
         }
     }
 
-    private func buildEndpointURL(
+    func buildEndpointURL(
         encodedPath: String,
         queryItems: [URLQueryItem] = []
     ) -> URL {
