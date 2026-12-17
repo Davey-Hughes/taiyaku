@@ -14774,7 +14774,8 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "ALTER TABLE edition DROP COLUMN custom_cover_sha256;
+        "DROP TABLE proposal_processing;
+         ALTER TABLE edition DROP COLUMN custom_cover_sha256;
          ALTER TABLE work DROP COLUMN custom_cover_sha256;
          ALTER TABLE series DROP COLUMN custom_cover_sha256;
          ALTER TABLE scan_entry DROP COLUMN held_author;

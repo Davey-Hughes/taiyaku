@@ -730,7 +730,10 @@ describe('ProposalRow', () => {
     vi.useFakeTimers()
     try {
       const changes: number[] = []
-      vi.mocked(curation.acceptProposal).mockResolvedValue({ rule_id: 91 })
+      vi.mocked(curation.acceptProposal).mockResolvedValue({
+        rule_id: 91,
+        sequence: 14,
+      })
       const host = await settle(
         <ul>
           <ProposalRow
@@ -779,7 +782,11 @@ describe('ProposalRow', () => {
     expect(host.querySelector('.loading')?.textContent).toBe(
       'Reading the evidence…',
     )
-    expect(host.querySelector('.sides')).toBeNull()
+    const placeholder = host.querySelector('.evidence-placeholder')
+    expect(placeholder?.getAttribute('aria-hidden')).toBe('true')
+    expect(
+      placeholder?.querySelector('a, button, input, select, [tabindex]'),
+    ).toBeNull()
     expect(host.querySelector('[role="alert"]')).toBeNull()
   })
 

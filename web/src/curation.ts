@@ -13,6 +13,8 @@
  * to the server.
  */
 import { getJson, sendJson } from './api'
+import { statusOf } from './config'
+import { messageOf } from './message'
 
 /**
  * One `proposal` row, as both routes echo it. The list sends a superset —
@@ -177,6 +179,7 @@ export interface Inbox {
 /** What an accept wrote. */
 export interface Accepted {
   rule_id: number
+  sequence: number
 }
 
 /** `?state=&kind=&min_score=` — an absent field asks the server's own default. */
@@ -269,6 +272,15 @@ export const acceptProposal = (id: number, rule: Rule): Promise<Accepted> =>
   expectBody(
     sendJson<Accepted>(`/api/library/proposals/${id}/accept`, 'POST', rule),
   )
+
+/** A conflict means the cutoff is stale; the caller reads the feed again. */
+export async function retryProposalUpdate(sequence: number): Promise<void> {
+  try {
+    await sendJson<void>('/api/library/proposals/retry', 'POST', { sequence })
+  } catch (error) {
+    if (statusOf(messageOf(error)) !== 409) throw error
+  }
+}
 
 /** Undo an accept: the rule is deleted and the proposals it answered reopen. */
 export const unacceptProposal = (id: number) =>
@@ -380,8 +392,7 @@ export const relation = (kind: string): string =>
  * what it cannot, and what it discards.
  *
  * **And it says when.** An accept changes no `edition` row: it writes the rule
- * and marks the proposal accepted, and the next scan is what derives anything
- * from it.
+ * and marks the proposal accepted; the server applies the rule automatically.
  */
 export function consequence(
   target: { title: string },
@@ -399,11 +410,11 @@ export function consequence(
       : ''
   return `Accepting will: ${parts.join(' · ')} to series ${target.title}, from ${
     res.works_moved
-  } works${more}, and keep every volume number as-is. Nothing on disk is touched, and nothing in the library changes until the next scan.`
+  } works${more}, and keep every volume number as-is. The server applies the rule automatically. Source archives stay unchanged.`
 }
 
 /**
- * What an accept also does on the next scan, drawn beneath [`consequence`].
+ * What applying a proposal rule can do, shown even while awaiting a preview.
  *
  * A separate line rather than another clause of that sentence, because it is
  * not part of what accepting is *for*: the new edition is created and is
@@ -417,7 +428,7 @@ export function consequence(
  * how many works are in reach.
  *
  * The fold (`derive::superseded`, `fold::absorb`) removes the superseded works
- * on the same scan and carries a reader's position, notes and marked pages
+ * as the rule is applied and carries a reader's position, notes and marked pages
  * onto the surviving edition, proved against real archives in `docs/notes.md`.
  * What the sentence cannot promise is that the fold always succeeds:
  * `fold::absorb` refuses per work, leaving it standing, wherever moving a
@@ -455,7 +466,7 @@ export function consequence(
  * rather than refused over, which is the clause before it.
  */
 export const THE_FOLD =
-  'Accepting folds these works together on the next scan: the volumes named above are removed as their own works, and the reader positions, notes, marked pages and alignments on them move onto this edition wherever they can — a page this edition already has marked keeps its own marks, where both sides hold a place in one edition only the newer survives, and where both sides align the same two editions a hand-corrected alignment wins over one that is not, and otherwise this edition keeps its own. What the fold cannot carry it discards with the works: their tags, their places in reading lists, and any alignment it cannot place exactly on these pages, one that would align an edition with itself, and a hand-corrected one this edition’s own hand-corrected alignment outranks. A fold that cannot move a reader’s own state safely, or would leave a place or note on either side, or an alignment already on this edition, naming a different page, refuses instead, leaving the volumes standing rather than losing anything.'
+  'If you accept, the server applies the rule automatically and folds these works together when safe: the affected volumes are removed as their own works, and the reader positions, notes, marked pages and alignments on them move onto this edition wherever they can — a page this edition already has marked keeps its own marks, where both sides hold a place in one edition only the newer survives, and where both sides align the same two editions a hand-corrected alignment wins over one that is not, and otherwise this edition keeps its own. What the fold cannot carry it discards with the works: their tags, their places in reading lists, and any alignment it cannot place exactly on these pages, one that would align an edition with itself, and a hand-corrected one this edition’s own hand-corrected alignment outranks. A fold that cannot move a reader’s own state safely, or would leave a place or note on either side, or an alignment already on this edition, naming a different page, refuses instead, leaving the volumes standing rather than losing anything.'
 
 /**
  * The refusal sentences a candidate rule runs into — one line per condition

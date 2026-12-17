@@ -38,7 +38,8 @@ type JobRead = (Arc<Job>, Snapshot, Vec<(i64, String)>);
 /// in a browser ([`crate::session::administers`]) is also sent every running
 /// job, passes too, with its kind and a scan's volumes written so far; any
 /// other caller only the libraries it is granted, with no count and no path,
-/// since a job's counts and directories cover libraries it may not see.
+/// since a job's counts and directories cover libraries it may not see. Only
+/// browser administrators receive the proposal worker's snapshot.
 pub(crate) async fn feed(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
@@ -82,6 +83,7 @@ pub(crate) fn feed_body(
             "ended": ended,
             "written": written,
             "libraries": held_json(&held),
+            "proposal_update": state.jobs_ended.proposals.snapshot(),
             "jobs": jobs
                 .iter()
                 .map(|(job, snapshot, libraries)| job_json(job, *snapshot, libraries))

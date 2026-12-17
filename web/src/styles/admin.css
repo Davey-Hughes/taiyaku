@@ -82,6 +82,17 @@
   margin-bottom: var(--space-4);
 }
 
+/* A report can make the page scroll; reserve its gutter before it arrives. */
+.library > main:has(.proposals) {
+  scrollbar-gutter: stable;
+}
+
+@media (width < 900px) or (height < 500px) {
+  :root:not(:has(.reader-route, .reader)):has(.proposals) {
+    scrollbar-gutter: stable;
+  }
+}
+
 .proposal-list {
   list-style: none;
   margin: 0;
@@ -292,6 +303,7 @@
 }
 
 .proposal-detail .side {
+  container: proposal-side / inline-size;
   min-width: 0;
   display: grid;
   align-content: start;
@@ -327,7 +339,8 @@
  * which is the one thing this row exists for. `object-fit: cover` crops to
  * the box rather than letterboxing, and the box is the shape a manga page
  * roughly is. */
-.proposal-detail .pages img {
+.proposal-detail .pages img,
+.proposal-detail .page-placeholder {
   display: block;
   width: 4.5rem;
   aspect-ratio: 2 / 3;
@@ -344,6 +357,15 @@
   font-family: ui-monospace, monospace;
   font-size: var(--text-meta);
   overflow-wrap: anywhere;
+  /* Both states budget for wrapped absolute paths, which the inbox does
+   * not know. A longer path can still grow without hiding any segment. */
+  min-block-size: 2lh;
+}
+
+@container proposal-side (width < 24rem) {
+  .proposal-detail .directories {
+    min-block-size: 3lh;
+  }
 }
 
 /* No filled background behind the path. The monospace face and the smaller
@@ -407,6 +429,9 @@
 .proposal-detail .lab {
   margin: 0 0 var(--space-1);
   font-size: var(--text-meta);
+  /* Use heading metrics for the decorative placeholder too; inheriting
+   * body line-height on it would displace both the evidence and the form. */
+  line-height: 1.25;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
@@ -418,6 +443,15 @@
   display: grid;
   gap: var(--space-1);
   font-size: var(--text-ui);
+  /* A short answer still occupies the space reserved for the usual pair. */
+  min-block-size: calc(2lh + var(--space-1));
+}
+
+@container inbox (width < 29rem) {
+  .proposal-detail .reasons {
+    /* The suffix signal can wrap on the narrow comparison. */
+    min-block-size: calc(3lh + var(--space-1));
+  }
 }
 
 /* `.proposal-list li` above gives every `<li>` under this screen a box, which
@@ -486,6 +520,52 @@
   font-size: var(--text-ui);
 }
 
+.proposal-detail .evidence-reading {
+  display: grid;
+}
+
+.proposal-detail .evidence-reading > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.proposal-detail .loading {
+  align-self: start;
+  justify-self: start;
+}
+
+.proposal-detail .evidence-placeholder .side:first-child .side-role {
+  visibility: hidden;
+}
+
+.proposal-detail .placeholder-line {
+  min-block-size: 1lh;
+  background:
+    linear-gradient(var(--surface), var(--surface)) left center / 65% 0.65em
+    no-repeat;
+}
+
+.proposal-detail .placeholder-text {
+  color: transparent;
+  background:
+    repeating-linear-gradient(
+      to bottom,
+      transparent 0 0.25lh,
+      var(--surface) 0.25lh 0.75lh,
+      transparent 0.75lh 1lh
+    )
+    left / 75% 100% no-repeat;
+}
+
+.proposal-detail .evidence-placeholder .fact {
+  box-sizing: border-box;
+  min-block-size: calc(1lh + 2 * var(--space-1) + 1px);
+}
+
+.proposal-detail .evidence-placeholder .compare {
+  color: transparent;
+}
+
 /* Accepting is a form — C3 §3 — and it sits at the foot of the panel rather
  * than on the collapsed line, where Dismiss is. That asymmetry is the whole
  * shape of the screen: dismissing decides nothing and needs no evidence,
@@ -509,6 +589,32 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2) var(--space-3);
+}
+
+/* A select's option text must not change how many fields fit on the row
+ * when the placeholder hands over to the form. */
+.rule-fields > .field {
+  flex: 1 1 calc(25% - var(--space-3));
+}
+
+@container inbox (width < 38rem) {
+  .rule-fields > .field {
+    flex-basis: calc(50% - var(--space-3));
+  }
+}
+
+.proposal-detail .placeholder-control {
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  font-size: var(--text-ui);
+}
+
+/* Single-line inputs, selects and their placeholders take the same space.
+ * Size the border box in line units so a larger control font grows the row
+ * without letting native widgets change the position of the action. */
+:where(.rule-fields) .field > :is(input, select, .placeholder-control) {
+  box-sizing: border-box;
+  block-size: calc(1lh + 2 * var(--space-1) + 2px);
 }
 
 /* Scoped to the screens that opted in, not bare — a bare `.field` would also
@@ -591,6 +697,7 @@
  * what lets a coarse pointer win the tie; `base.css.test.ts` pins that this
  * rule and its companion never drift apart. */
 @media (pointer: coarse) {
+  .proposal-detail .placeholder-control,
   .proposal-detail .field input,
   .rule-form .field input,
   .proposal-detail .field select,
@@ -615,8 +722,42 @@
  * `--text` on every ground (`index.css.test.ts`). */
 .proposal-detail .accept-form .scope {
   flex: 1 0 100%;
-  color: var(--muted);
   font-size: var(--text-meta);
+}
+
+.proposal-detail .accept-form .scope:not(.placeholder-text) {
+  color: var(--muted);
+}
+
+.proposal-detail .why,
+.proposal-detail .accept-failure,
+.proposal-detail .evidence-failure {
+  overflow-wrap: anywhere;
+}
+
+/* Short answers and the checking line share the ordinary preview's space.
+ * Longer previews, refusals and errors can grow with their content. */
+.proposal-detail .preview-answer {
+  min-block-size: 2lh;
+  font-size: var(--text-ui);
+}
+
+@container inbox (width < 48rem) {
+  .proposal-detail .preview-answer {
+    min-block-size: 3lh;
+  }
+}
+
+@container inbox (width < 34rem) {
+  .proposal-detail .preview-answer {
+    min-block-size: 5lh;
+  }
+}
+
+@container inbox (width < 24rem) {
+  .proposal-detail .preview-answer {
+    min-block-size: 6lh;
+  }
 }
 
 .proposal-detail .refusals {
@@ -668,6 +809,11 @@
   font: inherit;
   font-size: var(--text-ui);
   cursor: pointer;
+}
+
+.proposal-detail .evidence-placeholder .accept {
+  color: transparent;
+  cursor: default;
 }
 
 /* **Not `--muted`, unlike the other two disabled controls on this screen.**
@@ -1458,6 +1604,18 @@
   align-items: baseline;
   gap: var(--space-2);
   font-size: var(--text-ui);
+}
+
+.proposals .weak-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* Keep the slot so a newly available report cannot shift the comparison. */
+.proposal-report-jump:disabled {
+  visibility: hidden;
 }
 
 .library-page .holds,
@@ -2915,6 +3073,8 @@
      anything that wants to floor a tab deliberately. */
   :where(.proposals, .account, .config, .about)
   button:not(:where(.proposal-tabs, .preview-tabs) > button),
+  .proposal-detail .placeholder-control,
+  .proposal-detail .evidence-placeholder :is(.accept, .compare),
   :where(.proposals, .config) .field :where(input, select, textarea) {
     /* **A floor on the rendered box, not on its content.** In standards
        mode the UA stylesheet gives `<select>` and `<button>` `border-box`

@@ -83,7 +83,7 @@
  * target at no width at all.
  */
 import { useEffect, useRef, useState } from 'react'
-import { AcceptForm } from './AcceptForm'
+import { AcceptForm, AcceptFormPlaceholder } from './AcceptForm'
 import { pageUrl, thumbUrl } from './api'
 import {
   type Detail,
@@ -227,12 +227,88 @@ function SidePanel({ side, which }: { side: Side; which: Which }) {
   )
 }
 
+function ArtworkNote({ placeholder = false }: { placeholder?: boolean }) {
+  return (
+    <div className={placeholder ? 'measured placeholder-text' : 'measured'}>
+      <p>
+        <b>Nothing here compared the artwork.</b> Every line above is a fact
+        about <i>names and counts</i>. <code>duplicates --against</code> already
+        answers “are these the same volume” from the pages themselves, and it
+        has not been run.
+      </p>
+      {placeholder ? (
+        <span className="compare">Compare v01</span>
+      ) : (
+        <button type="button" className="compare" disabled>
+          Compare v01
+        </button>
+      )}
+      <p className="not-yet">
+        Not wired up yet: matching editions by content does not show its scores
+        here.
+      </p>
+    </div>
+  )
+}
+
+/**
+ * The inbox already knows both titles, so those lines can wrap as they will
+ * in the comparison. Thumbnail counts, reasons and rule availability are
+ * unknown until detail arrives; reserve room for a typical answer.
+ */
+function EvidencePlaceholder({ proposal }: { proposal: ListedProposal }) {
+  const titles = [proposal.subject_title, proposal.target_title]
+  return (
+    <div className="evidence-reading">
+      <div className="evidence-placeholder" aria-hidden="true">
+        <div className="sides">
+          {titles.map((title, index) =>
+            title === null ? null : (
+              <div className="side" key={index === 0 ? 'subject' : 'target'}>
+                <p className="side-role placeholder-line" />
+                <h2 className="side-title placeholder-text">{title}</h2>
+                <div className="pages">
+                  <span className="page-placeholder" />
+                  <span className="page-placeholder" />
+                  <span className="page-placeholder" />
+                </div>
+                <p className="directories placeholder-text" />
+                <div className="facts">
+                  <div className="fact placeholder-line" />
+                  <div className="fact placeholder-line" />
+                  <div className="fact placeholder-line" />
+                  <div className="fact placeholder-line" />
+                </div>
+                <div className="volume-list">
+                  <span className="vol placeholder-text">1</span>
+                </div>
+              </div>
+            ),
+          )}
+        </div>
+        <div className="lab placeholder-line" />
+        <div className="reasons placeholder-text" />
+        <ArtworkNote placeholder />
+        {proposal.state === 'open' &&
+          proposal.target_title !== null &&
+          (proposal.kind === 'edition-of' ||
+            proposal.kind === 'same-series') && <AcceptFormPlaceholder />}
+      </div>
+      <p className="loading" role="status">
+        Reading the evidence…
+      </p>
+    </div>
+  )
+}
+
 /** Everything the store hands over for one proposal, drawn. */
 function Evidence({
   detail,
+  libraryRevision,
   onAccepted,
 }: {
   detail: Detail
+  libraryRevision: number
   onAccepted: () => void
 }) {
   return (
@@ -257,21 +333,7 @@ function Evidence({
           </li>
         ))}
       </ul>
-      <div className="measured">
-        <p>
-          <b>Nothing here compared the artwork.</b> Every line above is a fact
-          about <i>names and counts</i>. <code>duplicates --against</code>{' '}
-          already answers “are these the same volume” from the pages themselves,
-          and it has not been run.
-        </p>
-        <button type="button" className="compare" disabled>
-          Compare v01
-        </button>
-        <p className="not-yet">
-          Not wired up yet: matching editions by content does not show its
-          scores here.
-        </p>
-      </div>
+      <ArtworkNote />
       {detail.proposal.state === 'open' && detail.rule === null && (
         <p className="no-rule">
           There is no rule this proposal could be accepted as, as it stands.
@@ -290,6 +352,7 @@ function Evidence({
           id={detail.proposal.id}
           rule={detail.rule}
           target={detail.target}
+          libraryRevision={libraryRevision}
           onAccepted={onAccepted}
         />
       )}
@@ -300,11 +363,13 @@ function Evidence({
 export function ProposalRow({
   proposal,
   expanded,
+  libraryRevision = 0,
   onToggle,
   onChanged,
 }: {
   proposal: ListedProposal
   expanded: boolean
+  libraryRevision?: number
   onToggle: () => void
   /** A write moved both the list and its counts — ask the server again. */
   onChanged: () => void
@@ -441,9 +506,13 @@ export function ProposalRow({
               {failure}
             </p>
           ) : detail === undefined ? (
-            <p className="loading">Reading the evidence…</p>
+            <EvidencePlaceholder proposal={proposal} />
           ) : (
-            <Evidence detail={detail} onAccepted={onChanged} />
+            <Evidence
+              detail={detail}
+              libraryRevision={libraryRevision}
+              onAccepted={onChanged}
+            />
           )}
         </div>
       )}

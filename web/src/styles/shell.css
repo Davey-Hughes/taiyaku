@@ -681,6 +681,55 @@ a.account-button {
   padding-block-end: var(--page-area-end);
 }
 
+/* Reserve the lines even while idle so a phase change leaves the page and
+ * its controls in place. The title can shrink before the phase text does. */
+.proposal-status {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  gap: var(--space-3);
+  min-width: 0;
+  min-block-size: 1.5em;
+  padding-inline: 1.5rem;
+  color: var(--muted);
+  font-size: var(--text-ui);
+  line-height: 1.5;
+}
+
+.proposal-status-line {
+  display: flex;
+  gap: 0.25em;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.proposal-status-subject,
+.proposal-library-progress {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proposal-update-problem {
+  margin-block: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-inline-start: 2px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.proposal-update-problem p {
+  margin-block: 0 var(--space-2);
+}
+
+.library:has(> .proposal-status) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.library:has(> .proposal-status) > .sidebar-column {
+  grid-row: 1 / -1;
+}
+
 /* The skip link (O174): the first stop on every library screen, drawn only
  * while it has focus. Fixed in both states, so it is never a cell of
  * `.library`'s grid; above the phone bar and the drawer. */
@@ -975,6 +1024,12 @@ a.account-button {
     overflow-y: visible;
     padding: var(--space-4);
     padding-block-end: var(--page-area-end);
+  }
+
+  .proposal-status {
+    display: block;
+    block-size: 3em;
+    padding-inline: var(--space-4);
   }
 
   /* Off-canvas, and `visibility: hidden` as well, so neither Tab nor a screen

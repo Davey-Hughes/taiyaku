@@ -30,7 +30,7 @@
 //! moved.
 //!
 //! A store that fails during any of the writes is **500**, as a store
-//! failing anywhere else here is (O70). `accept_with`, `unaccept`, `dismiss`
+//! failing anywhere else here is (O70). `accept_queued`, `unaccept`, `dismiss`
 //! and `reopen` answer `Result<Offer<_>, String>`: [`made`] turns the refusal
 //! into [`NoAnswer::Refused`], and each handler turns the `Err` beside it into
 //! [`NoAnswer::Failed`] — and nothing here reads the sentence to decide which.
@@ -86,7 +86,7 @@ use taiyaku_library::derive::{self, DeriveReport};
 use taiyaku_library::proposals::{self, Filter, Offer, ProposedRule};
 use taiyaku_library::{copies, lease, matches};
 
-use crate::{ServeState, auth::Principal};
+use crate::{ServeState, auth::Principal, proposal_apply};
 
 /// The state the inbox counts its kind tabs within when the query names none.
 ///
@@ -113,7 +113,7 @@ enum NoAnswer {
     Missing(i64),
     /// A refusal about the state of the library — see this module's own doc
     /// comment for why that is a 409 — and nothing else: the sentence of an
-    /// `Offer::Refused` from `accept_with`, `unaccept`, `dismiss` or `reopen`,
+    /// `Offer::Refused` from `accept_queued`, `unaccept`, `dismiss` or `reopen`,
     /// handed to the client whole by [`made`].
     ///
     /// **A store fault never reaches it (O70).** Those functions return a
@@ -542,9 +542,9 @@ pub(crate) async fn resolution(
 }
 
 /// `POST /api/library/proposals/{id}/accept` — write exactly the rule in the
-/// body.
+/// body and queue its application.
 ///
-/// The rule is handed to [`taiyaku_library::proposals::accept_with`]
+/// The rule is handed to [`taiyaku_library::proposals::accept_queued`]
 /// unexamined by this module: every refusal an accept makes is that
 /// function's, so there is one place they are expressed and one place to read
 /// in order to know what they are.
@@ -568,8 +568,13 @@ pub(crate) async fn accept(
     let written = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
         present(&conn, id)?;
-        let rule_id = made(proposals::accept_with(&conn, id, &rule).map_err(NoAnswer::Failed)?)?;
-        Ok::<_, NoAnswer>(serde_json::json!({ "rule_id": rule_id }))
+        let (rule_id, sequence) =
+            made(proposals::accept_queued(&conn, id, &rule).map_err(NoAnswer::Failed)?)?;
+        state.jobs_ended.proposals.requested(sequence);
+        drop(conn);
+        // A committed decision still needs applying if its HTTP client went away.
+        proposal_apply::kick(&state);
+        Ok::<_, NoAnswer>(serde_json::json!({ "rule_id": rule_id, "sequence": sequence }))
     })
     .await;
 
@@ -577,6 +582,36 @@ pub(crate) async fn accept(
         Ok(Ok(body)) => Json(body).into_response(),
         Ok(Err(no_answer)) => no_answer.into_response(),
         Err(why) => panicked("accepting a proposal", &why),
+    }
+}
+
+/// `POST /api/library/proposals/retry` — resume the currently failed update.
+pub(crate) async fn retry(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    let Some(sequence) = body.get("sequence").and_then(serde_json::Value::as_i64) else {
+        return NoAnswer::Unusable("sequence must be an integer".to_owned()).into_response();
+    };
+    let retried = tokio::task::spawn_blocking(move || {
+        if !proposal_apply::retry(&state, sequence).map_err(NoAnswer::Failed)? {
+            return Err(NoAnswer::Refused(
+                "That proposal update is no longer waiting to be retried.".to_owned(),
+            ));
+        }
+        Ok(())
+    })
+    .await;
+
+    match retried {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("retrying a proposal update", &why),
     }
 }
 
@@ -1064,4 +1099,4 @@ pub(crate) fn deriving_holding<T, E: Refusal>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
