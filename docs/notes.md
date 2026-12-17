@@ -41345,3 +41345,153 @@ toggles while mark actions stacked).
 This run used the standalone web build. It did not measure PDF marking,
 touch or paginated EPUB reopening, server-rendered first paint, library
 narrowing or concurrent writes.
+
+## Two-page first open: a pair drawn together (2026-12-15)
+
+O907, found by the owner on Dinomania in two-page mode, where one page of a pair
+rendered well after the other and the first stood bright against the black area.
+
+### What was measured
+
+Headless Chromium at `1440 × 900`, `deviceScaleFactor` 1, against `taiyaku serve`
+(a release build) on a copied store, through a proxy that held chosen page images
+back 1.5 s. The proxy rather than Playwright's `route`, which turns the HTTP cache
+off. A `requestAnimationFrame` loop recorded, at each change, which page each cell
+drew, whether it was painted and how wide the cell was. "Before" is the branch
+that closes O892 and O893.
+
+| Case | Before | After |
+| --- | --- | --- |
+| Dinomania opened on pages 1 and 2, either one held | the other alone for about 1.5 s | both in one frame |
+| One page switched to two, page 2 held | page 1 alone for about 1.5 s | both in one frame |
+| `spreads.pdf` opened on a joined spread, held | drawn as it arrives | the same |
+| `berserk-v01`, pair to pair, one half held | the old pair stays, then both in one frame | the same |
+| `spreads.pdf`, spread to pair | the spread in one half, the other empty, until the pair comes | fixed next, as O908 |
+| `spreads.pdf`, pair to spread | the first page across both halves until the spread comes | fixed next, as O908 |
+
+**The hold adds no wait of its own.** From the cells mounting to both pages
+painted, over four opens with nothing held and eight with one page held on each
+build: 13 to 42 ms before and 16 to 40 ms after with nothing held; 1,512 to
+1,552 ms before and 1,516 to 1,535 ms after with one held. Each page was
+requested once in every open, so the off-screen decode and the drawn image share
+one fetch.
+
+### Why a held cell has no `src`
+
+Keeping the `src` and hiding the image would have looked the same and misled what
+reads the element. The route takes the first `load` in the page area for the first
+page drawn, the note overlay measures an image once it has a size, and the check
+for a finished volume is asked again on `load`, which a reveal does not fire. With
+no `src` each of them sees a page that is not there yet. Three needed telling:
+
+- `complete` is true of an image with no `src`, so `whenViewSettled` would let
+  fetch-ahead go before the first pair had drawn.
+- Complete with no width is also how a broken image reads, so the reader being
+  made ready for the next volume (`whenOpeningImagesReady`) would have reported a
+  pair's first page as one that could not be loaded.
+- The record of what the cells draw (`useDrawnSrcs`) outlives them, and the note
+  overlay looks for its page again only when that record changes. Back in two
+  pages at the place it left, the pair's release changed nothing in it, so right
+  to left the note's tab stayed over the other page. A held cell now reports
+  `undefined`. Found by the whole-branch review, in Chromium.
+
+The same review found a held cell that could stay empty until the next turn. A
+turn's decode is skipped when it is superseded and newer work waits, decided once
+for both cells; with the queue full as a pair mounted and one cell's page changed
+before a slot freed, that skipped the only decode of the cell whose page had not.
+Nothing is superseded now until something has been drawn. The same skip on an
+ordinary turn is older than this branch and is O909.
+
+### Hand-mutation checks
+
+Each applied to the working tree, its tests run and the change reverted: the hold
+left off both cells, and off the second alone, failed `GroupView.test.tsx` and the
+cold-open test in `regroup.browser.test.tsx`; a lone page held too failed
+`GroupView.test.tsx`; the held image not hidden failed `PageView.test.tsx`; an
+image with no `src` counted as settled failed `firstView.test.tsx`; one taken for
+a broken image as the next volume opens failed `firstView.test.tsx`,
+`App.test.tsx` and `volumeBoundary.browser.test.tsx`. After the
+review: a held cell not reported failed `PageView.test.tsx` and
+`regroup.browser.test.tsx`'s two note cases; a decode skipped before anything was
+drawn, and one never skipped afterwards, each failed `PageView.test.tsx`.
+
+`PageView.browser.test.tsx`'s "presents both halves of a pair in the same frame"
+passed with the defect in place: it stamped `onShown` at mount, which both cells
+call in one commit whatever has painted. Its replacement holds one half's decode
+and asserts that neither cell has a source until it is let go.
+
+## Two-page turns: pages and layout in one step (2026-12-15)
+
+O908. The owner, turning pages on the build of the section above, still saw the
+right page come in late with a flash, at Dinomania's printed pages 18 and 19 (the
+file's 17 and 18), a pair reached from a joined spread.
+
+### Why the check above missed it
+
+It read each image's `complete` and each cell's width once a frame, and held
+pages back 1.5 s. It did show the spread squeezed into one half, and that was put
+down to the hold, on the reasoning that a prefetched turn would hide it. It does
+not: a decode is a few milliseconds even when warm, and the second fault below is
+not about loading at all. What settles a flash is the frames that were drawn.
+
+### What was measured
+
+Chromium's composited frames (CDP `Page.startScreencast`, every frame), with
+nothing held back, turning from slot 4 through 20 groups: pairs, joined spreads
+and lone pages. Each half of each frame was compared with the group left and the
+group reached; a frame where either half is neither, or the two halves disagree,
+is a wrong one. "Before" is the branch that closes O892 and O893.
+
+| | Before | After |
+| --- | --- | --- |
+| 1978 × 1332, `deviceScaleFactor` 1 | 8 of 20 turns | 0 of 20 |
+| 989 × 666, `deviceScaleFactor` 2 | 8 of 20 turns | 0 of 20 |
+| 14 turns 70 ms apart, frames that are no whole group | 9 of 23 | 0 of 14 |
+| 14 turns 150 ms apart, every second page 500 ms late | 9 of 18 | 0 of 10 |
+
+The same 8 turns were wrong at both sizes, all between groups of different shapes;
+the wrong frames stood for 11 to 31 ms. Turns between two pairs, or two spreads,
+had none.
+
+Firefox and WebKit were read from Playwright's video, which is coarser (25 frames
+a second). Firefox had 4 wrong turns of 20 before, the owner's pair among them, and
+none after; one frame after the fix has a band of the new pages across both old
+ones, which is the recorder reading a frame being painted. WebKit had none in this
+run, before or after, and one before in an earlier run, so it says little.
+
+### The two faults
+
+- **The layout came from the group turned to, the pictures from the one left.**
+  `wide` and the hugs changed on the keypress; the spread being left was drawn in
+  one half beside an empty one until the pair had decoded. This was a choice:
+  read off two cells drawing one URL, `wide` would have resized the artwork
+  whenever they briefly matched. Carrying the layout with the picture needs no
+  such inference.
+- **The layout followed the pictures a render late.** `PageView` reported what it
+  drew from an effect, after the commit that drew it, so the cell hidden for a
+  spread was still hidden when the pair's pages were in place: the new left page
+  stood beside an empty half for a frame or more. The report is now made in the
+  batch that draws.
+
+### A layout waits for both its pages
+
+The first build of this took a group's layout with the first of its pages to be
+drawn. The whole-branch review found the case that breaks: `b` while a turn loads
+changes one cell's page, and where that one came first the lone page's layout hid
+the very cell that had it, beside the page being left; with the decode queue full,
+O909 made that last until the next turn. A layout is now taken only once both
+cells draw its pages. The recheck found the same from the other side, where the
+group being left has one page and its layout stays meanwhile: while the cells draw
+pages of two groups, a layout for one page is not applied. Every such case shows
+two pages, as it did before this work.
+
+### Hand-mutation checks
+
+The layout taken from the target, the hugs alone taken from it, the report made
+after the render, and one cell compared instead of two each failed
+`GroupView.test.tsx` or `PageView.test.tsx`; the first three also failed
+`regroup.browser.test.tsx`'s turn test, which reads the page area at every commit
+and found three and four states where there should be two. The layout not refreshed
+when the reading direction moves a lone page, taken with one of its pages, kept
+while the cells draw two groups' pages, and kept back while unbuffered each failed
+`GroupView.test.tsx`.

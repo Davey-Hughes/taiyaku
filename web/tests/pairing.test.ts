@@ -5,9 +5,7 @@ import {
   correctionTiles,
   type Group,
   groups,
-  hiddenCell,
   savedSlot,
-  secondCellAlone,
   stepToGroup,
 } from '../src/pairing'
 import { bSlots, odd, whole } from './support/fixtures'
@@ -229,89 +227,6 @@ describe('cellsFor', () => {
     )
     // A real spread is the one thing that does change it.
     expect(cellsFor({ slots: [4, 5], spread: true }, 'ltr').wide).toBe(true)
-  })
-})
-
-describe('secondCellAlone', () => {
-  const pair = cellsFor({ slots: [2, 3] }, 'ltr')
-  const solo = cellsFor({ slots: [7] }, 'ltr')
-  const spread = cellsFor({ slots: [4, 5], spread: true }, 'ltr')
-
-  // Nothing reported yet — a group's first frame — so there is no screen to
-  // read and the target's own answer stands.
-  it('falls back to the target while neither cell has reported', () => {
-    expect(secondCellAlone(pair, {})).toBe(false)
-    expect(secondCellAlone(solo, {})).toBe(true)
-    expect(secondCellAlone(spread, {})).toBe(true)
-  })
-
-  // One cell reporting is not two cells reporting. Half a report is exactly
-  // the mid-turn state this exists to ride out.
-  it('falls back to the target while only one cell has reported', () => {
-    expect(secondCellAlone(pair, { first: 'a.png' })).toBe(false)
-    expect(secondCellAlone(solo, { second: 'a.png' })).toBe(true)
-  })
-
-  // State moves on the keypress and the pictures wait for their decode, so the
-  // target can say "a pair" while both cells still draw one page.
-  it('is alone when both cells draw one page, whatever the target says', () => {
-    expect(secondCellAlone(pair, { first: 'a.png', second: 'a.png' })).toBe(
-      true,
-    )
-  })
-
-  it('is not alone when the cells draw two pages, whatever the target says', () => {
-    expect(secondCellAlone(solo, { first: 'a.png', second: 'b.png' })).toBe(
-      false,
-    )
-    expect(secondCellAlone(spread, { first: 'a.png', second: 'b.png' })).toBe(
-      false,
-    )
-  })
-
-  // Compared by value: the two cells are handed URLs built by the same
-  // function, so a mirrored cell holds an equal string rather than a shared
-  // reference to a special one.
-  it('compares the two sources by value', () => {
-    const url = '/api/works/w/en/pages/4'
-    expect(secondCellAlone(pair, { first: url, second: `${url}` })).toBe(true)
-  })
-})
-
-describe('hiddenCell', () => {
-  const pairLtr = cellsFor({ slots: [2, 3] }, 'ltr')
-  const pairRtl = cellsFor({ slots: [2, 3] }, 'rtl')
-  const soloLtr = cellsFor({ slots: [7] }, 'ltr')
-  const soloRtl = cellsFor({ slots: [7] }, 'rtl')
-  const spread = cellsFor({ slots: [4, 5], spread: true }, 'rtl')
-
-  it('follows the target on initial mount before both cells report', () => {
-    expect(hiddenCell(soloRtl, {}, 'rtl')).toBe('first')
-    expect(hiddenCell(soloLtr, {}, 'ltr')).toBe('second')
-    expect(hiddenCell(spread, {}, 'rtl')).toBe('second')
-    expect(hiddenCell(spread, {}, 'ltr')).toBe('second')
-    expect(hiddenCell(pairRtl, {}, 'rtl')).toBeUndefined()
-    expect(hiddenCell(pairLtr, {}, 'ltr')).toBeUndefined()
-  })
-
-  // Leaving a solo page onto a pair keeps the mirrored solo side hidden until
-  // the incoming pair decodes, so an RTL solo page never jumps left for a frame.
-  it('keeps the reading-direction mirror cell hidden mid-flick onto a pair', () => {
-    expect(
-      hiddenCell(pairRtl, { first: 'a.png', second: 'a.png' }, 'rtl'),
-    ).toBe('first')
-    expect(
-      hiddenCell(pairLtr, { first: 'a.png', second: 'a.png' }, 'ltr'),
-    ).toBe('second')
-  })
-
-  it('leaves both cells visible mid-flick onto a solo page while two pages remain drawn', () => {
-    expect(
-      hiddenCell(soloRtl, { first: 'a.png', second: 'b.png' }, 'rtl'),
-    ).toBeUndefined()
-    expect(
-      hiddenCell(soloLtr, { first: 'a.png', second: 'b.png' }, 'ltr'),
-    ).toBeUndefined()
   })
 })
 

@@ -200,9 +200,8 @@ export interface Cells {
    * `second` (`hidden` marks which cell is the hidden mirror).
    *
    * `GroupView.tsx` hides `first` for `rtl` solo (`hidden: 'first'`) and
-   * `second` for `ltr` solo and `wide` spreads (`hidden: 'second'`). Until
-   * both cells draw, this tells it apart from a pair; `secondCellAlone` has
-   * the rule. The hidden mirror must not also be *counted* on screen.
+   * `second` for `ltr` solo and `wide` spreads (`hidden: 'second'`). The
+   * hidden mirror must not also be *counted* on screen.
    */
   alone: boolean
   /**
@@ -274,58 +273,6 @@ export function cellsFor(group: Group, reading: 'rtl' | 'ltr'): Cells {
   }
   const [first, second] = reading === 'rtl' ? [b, a] : [a, b]
   return { wide: false, alone: false, first, second }
-}
-
-/**
- * Whether the second cell is showing a real second page or a mirror of the
- * first — read off what is **drawn**, not off the target.
- *
- * **Two different questions, and only one of them follows the pixels.**
- * `cellsFor`'s `wide` — does the drawn page span both cells — is a fact about
- * the *page* and is taken from the target: a joined spread is one
- * double-width image whichever generation is showing, and reading it off the
- * drawn sources would make a mid-flick coincidence (two cells briefly holding
- * one URL) resize the artwork.
- *
- * `alone` governs whether the second cell is *visible*, and that does follow
- * the pixels. State moves on the keypress and the pictures wait for their
- * decode, so keying this on the target would make the layout flap during a
- * flick, with the artwork never changing at all. `cellsFor` gives both cells
- * the same URL exactly when a group has one page to draw, so "both cells are
- * drawing the same source" *is* that question, asked of the screen instead of
- * predicted.
- *
- * Until both cells have reported something, there is nothing on screen to read
- * and the target's own answer stands. That is the state a freshly mounted
- * group is in, which is why `drawn` is held above the component that draws it
- * — a `two` → `scroll` → `two` excursion unmounts the cells, and state that
- * came back empty would fall to the predicted value for exactly the frame this
- * exists to fix.
- */
-export function secondCellAlone(
-  target: Cells,
-  drawn: { first?: string; second?: string },
-): boolean {
-  const drawnBoth = drawn.first !== undefined && drawn.second !== undefined
-  return drawnBoth ? drawn.first === drawn.second : target.alone
-}
-
-/**
- * Which cell holds a mirror rather than a distinct page on screen, read off
- * what is drawn while both cells have reported and off `target` before then.
- *
- * Falling back to `reading` when `target` is an ordinary pair (`target.hidden`
- * omitted) keeps an outgoing `rtl` solo page in the right cell until the
- * incoming pair finishes decoding.
- */
-export function hiddenCell(
-  target: Cells,
-  drawn: { first?: string; second?: string },
-  reading: 'rtl' | 'ltr',
-): 'first' | 'second' | undefined {
-  const alone = secondCellAlone(target, drawn)
-  if (!alone) return undefined
-  return target.hidden ?? (reading === 'rtl' ? 'first' : 'second')
 }
 
 /**
