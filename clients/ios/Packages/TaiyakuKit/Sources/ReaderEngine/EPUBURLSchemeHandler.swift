@@ -218,7 +218,11 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 isPaged: preferences.layoutMode == .paged,
                 isVertical: isVertical
             )
-            let injected = BookThemeCSSGenerator.injectReaderAssets(into: htmlString, css: css)
+            let injected = BookThemeCSSGenerator.injectReaderAssets(
+                into: htmlString,
+                css: css,
+                isXHTML: mime == "application/xhtml+xml"
+            )
             return ResourcePayload(
                 data: Data(injected.utf8),
                 contentType: "text/html; charset=utf-8",

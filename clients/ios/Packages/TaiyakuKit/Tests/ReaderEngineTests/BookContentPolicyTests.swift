@@ -177,7 +177,7 @@ struct BookContentPolicyTests {
         """
     }
 
-    private static func page(head: String = "", body: String) -> String {
+    static func page(head: String = "", body: String) -> String {
         """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE html>
@@ -189,7 +189,7 @@ struct BookContentPolicyTests {
         "<meta http-equiv=\"refresh\" content=\"0;url=\(base)/refresh\"/>"
     }
 
-    private static func makeArchive(
+    static func makeArchive(
         in directory: URL,
         chapters: [String],
         otherFiles: [(String, String)] = [],
@@ -240,7 +240,7 @@ struct BookContentPolicyTests {
     /// Waits for what a test depends on. The limit is far beyond what a loaded machine needs, and ends
     /// the test when the condition can no longer be met.
     @MainActor
-    private static func wait(
+    static func wait(
         _ limit: Duration = .seconds(30),
         until condition: @MainActor () async throws -> Bool
     ) async throws -> Bool {
@@ -499,7 +499,7 @@ struct BookContentPolicyTests {
         #expect(notices.isEmpty)
     }
 
-    private static func lines(_ count: Int, _ attributes: String = "") -> String {
+    static func lines(_ count: Int, _ attributes: String = "") -> String {
         (1...count).map { "<p \(attributes)>Line \($0) of a chapter that fills several pages.</p>" }.joined()
     }
 
@@ -808,14 +808,25 @@ struct BookContentPolicyTests {
         #expect(book.controller.currentSnapshot.chapterIndex == 0)
         #expect(book.preloaded("c1.xhtml") != nil)
 
+        // Wait for chapter 1's own progress report before recording turns for the link click.
+        var reportedChapterOne = false
+        book.controller.onProgressChange = { progress, _ in
+            if progress.bookLocator?.chapterIndex == 1 { reportedChapterOne = true }
+        }
         book.controller.turnToNextChapter()
-        #expect(try await Self.wait { book.open?.url?.lastPathComponent == "c1.xhtml" && book.open?.isLoading == false })
-        var turns: [TimeInterval] = []
-        book.controller.onProgressChange = { _, began in turns.append(began) }
+        #expect(try await Self.wait {
+            reportedChapterOne && book.open?.url?.lastPathComponent == "c1.xhtml" && book.open?.isLoading == false
+        })
+        var turns: [(chapter: Int?, began: TimeInterval)] = []
+        book.controller.onProgressChange = { progress, began in
+            turns.append((progress.bookLocator?.chapterIndex, began))
+        }
         let beforeClick = ProcessInfo.processInfo.systemUptime
         _ = try await book.open?.evaluateJavaScript("\(click), 1")
-        #expect(try await Self.wait { book.controller.currentSnapshot.chapterIndex == 2 && !turns.isEmpty })
-        #expect(turns.allSatisfy { $0 >= beforeClick })
+        #expect(try await Self.wait {
+            book.controller.currentSnapshot.chapterIndex == 2 && turns.contains { $0.chapter == 2 }
+        })
+        #expect(turns.allSatisfy { $0.began >= beforeClick })
     }
 
     @Test("A form named after a method of document stops neither the bridge nor the text for readers without scripts")
@@ -1089,11 +1100,11 @@ struct BookContentPolicyTests {
 
     /// A book in the reader, in a window of its own.
     @MainActor
-    private final class OpenBook {
+    final class OpenBook {
         let controller: BookReaderViewController
         /// Whether the first chapter has been laid out and shown.
         private(set) var isReady = false
-        private let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
         private let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-open-book-\(UUID().uuidString)", isDirectory: true)
 
@@ -1148,7 +1159,7 @@ struct BookContentPolicyTests {
     }
 
     @MainActor
-    private static func makeReader(
+    static func makeReader(
         _ archive: EPUBArchive,
         preferences: BookReaderPreferences = BookReaderPreferences(layoutMode: .paged),
         at locator: BookLocator? = nil

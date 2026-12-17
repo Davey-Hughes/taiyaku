@@ -4813,10 +4813,7 @@ public final class AppEnvironment {
         )
 
         inFlightEPUBCacheTasks[cacheKey] = download
-        guard let waiterID = download.reserveWaiter() else {
-            throw CancellationError()
-        }
-        return try await download.awaitResult(waiterID: waiterID)
+        return try await download.awaitResult(waiterID: download.starterID)
     }
 
     private nonisolated static func persistValidatedEPUBDownload(
@@ -5335,12 +5332,15 @@ public final class AppEnvironment {
     }
 }
 
-private final class InFlightEPUBCacheDownload: @unchecked Sendable {
+final class InFlightEPUBCacheDownload: @unchecked Sendable {
     private let lock = NSLock()
     private let task: Task<URL, Error>
+    /// The place of the caller that starts the download. It is taken from the start, because the download
+    /// can end before that caller gets to wait, and its file or its error is still that caller's.
+    let starterID = UUID()
     private var waiters: [UUID: CheckedContinuation<URL, Error>] = [:]
     private var cancelledIDs: Set<UUID> = []
-    private var pendingRegistrations: Int = 0
+    private var pendingRegistrations: Int = 1
     private var result: Result<URL, Error>?
     private var isAbandoned = false
     private var onComplete: (@MainActor @Sendable (InFlightEPUBCacheDownload) -> Void)?
