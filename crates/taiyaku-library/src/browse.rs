@@ -181,6 +181,8 @@ pub struct SeriesCard {
     pub cover: Option<CoverTarget>,
     /// The primary author of the series' cover edition, when known.
     pub author: Option<String>,
+    /// The SHA-256 digest of a custom cover uploaded for this series, when set.
+    pub custom_cover_sha256: Option<String>,
 }
 
 /// One edition of one work, as a series page or a work page shows it.
@@ -204,6 +206,8 @@ pub struct EditionCard {
     pub book: bool,
     /// The primary author declared by this edition's book, when known.
     pub author: Option<String>,
+    /// The SHA-256 digest of a custom cover uploaded for this edition, when set.
+    pub custom_cover_sha256: Option<String>,
 }
 
 /// One work, with only the editions this caller may see.
@@ -252,6 +256,8 @@ pub struct WorkCard {
     /// The primary author of the `opens` edition (falling back to the first
     /// edition with an author), when known.
     pub author: Option<String>,
+    /// The SHA-256 digest of a custom cover uploaded for this work, when set.
+    pub custom_cover_sha256: Option<String>,
 }
 
 /// One edition pair's alignment, as §3's panel shows it.
@@ -636,12 +642,11 @@ fn aligned_clause(access: &Access, account: &Access) -> String {
 /// The id of series `s`'s cover edition for this caller, as a scalar subquery:
 /// NULL when no edition of the series holds a member the caller may see.
 ///
-/// **One ordering for both of [`cover_work`]'s steps.** Only editions with a
-/// visible member are ranked, so a hidden hand-set cover is excluded; the
-/// hand-set work ranks first, then editions whose first paged visible member
-/// is not a known-coverless EPUB, then [`SERIES_ORDER`], the chapter entry
-/// standing as cover only where no other work can. [`series`] and
-/// [`cover_target`] both read this so grid and `307` agree for one access (`library` narrows it).
+/// [`series`] and [`cover_target`] share this order so the grid and `307`
+/// agree for one grant. Among editions with a visible member, the hand-set
+/// work ranks first, then editions with art: a custom cover or a first paged
+/// visible member that is not a known-coverless EPUB. [`SERIES_ORDER`] then
+/// keeps the chapter entry behind the other works.
 ///
 /// Within the work, an edition holding no chapter comes before key order, so
 /// a chapter joined to a volume by name never stands for the volume's own
@@ -663,12 +668,16 @@ fn cover_edition(access: &Access) -> String {
           WHERE cs.id = s.id
             AND EXISTS (SELECT 1 FROM member m WHERE m.edition_id = e.id{joined})
           ORDER BY (w.id IS cs.cover_work_id) DESC,
-                   COALESCE((SELECT {coverless}
-                               FROM member fm
-                               {fm_scan}
-                              WHERE fm.edition_id = e.id AND fm.pages > 0{fm_seen}
-                              ORDER BY fm.ordinal
-                              LIMIT 1), 0),
+                   CASE
+                       WHEN e.custom_cover_sha256 IS NOT NULL
+                         OR w.custom_cover_sha256 IS NOT NULL THEN 0
+                       ELSE COALESCE((SELECT {coverless}
+                                        FROM member fm
+                                        {fm_scan}
+                                       WHERE fm.edition_id = e.id AND fm.pages > 0{fm_seen}
+                                       ORDER BY fm.ordinal
+                                        LIMIT 1), 1)
+                   END,
                    {SERIES_ORDER},
                    EXISTS (SELECT 1 FROM member cm
                             WHERE cm.edition_id = e.id AND cm.copy_chapter = 1),
@@ -816,7 +825,8 @@ fn series_cards(
     // `COUNT(DISTINCT …)` everywhere else would hide.
     let sql = format!(
         "SELECT g.id, g.title, g.works, g.editions, g.aligned, s.cover_work_id, g.added,
-                g.unread, cw.id, cw.slug, ce.key, {page}, {author}
+                g.unread, cw.id, cw.slug, ce.key, {page},
+                cw.custom_cover_sha256, ce.custom_cover_sha256, {author}, s.custom_cover_sha256
            FROM (SELECT s.id AS id,
                         {SERIES_TITLE} AS title,
                         COUNT(DISTINCT w.id) AS works,
@@ -862,7 +872,8 @@ fn series_cards(
                 added: row.get(6)?,
                 unread: row.get(7)?,
                 cover: cover_at(row, 8)?,
-                author: row.get(13)?,
+                author: row.get(15)?,
+                custom_cover_sha256: row.get(16)?,
             })
         })
         .map_err(|e| format!("listing series: {e}"))?;
@@ -907,7 +918,7 @@ fn editions_by_work(
     let page = page_zero_member("e", account);
     let sql = format!(
         "SELECT e.work_id, e.id, e.key, e.label, COUNT(m.id), COALESCE(SUM(m.pages), 0),
-                {page}
+                {page}, e.custom_cover_sha256
            FROM edition e
            LEFT JOIN member m ON m.edition_id = e.id{joined}
           WHERE 1 = 1{clause} AND e.work_id IN (SELECT value FROM json_each(?))
@@ -941,6 +952,7 @@ fn editions_by_work(
                     page_zero_path: row.get(7)?,
                     book: false,
                     author: None,
+                    custom_cover_sha256: row.get(8)?,
                 },
             ))
         })
@@ -1091,26 +1103,42 @@ pub fn books_among(conn: &Connection, edition_ids: &[i64]) -> Result<HashSet<i64
         .collect())
 }
 
-fn filter_edition_keys(
+struct WorkEditionRow {
+    id: i64,
+    key: String,
+    custom_cover_sha256: Option<String>,
+}
+
+fn work_edition_rows(
     conn: &Connection,
     work_id: i64,
-    keep: impl Fn(&EditionMeta) -> bool,
-) -> Result<HashSet<String>, String> {
+) -> Result<impl Iterator<Item = (WorkEditionRow, Option<EditionMeta>)> + use<>, String> {
     let failed = |e: rusqlite::Error| format!("reading the editions of work {work_id}: {e}");
-    let keyed: Vec<(i64, String)> = conn
-        .prepare_cached("SELECT id, key FROM edition WHERE work_id = ?1")
+    let keyed: Vec<WorkEditionRow> = conn
+        .prepare_cached(
+            "SELECT e.id, e.key,
+                    COALESCE(e.custom_cover_sha256, w.custom_cover_sha256)
+               FROM edition e
+               JOIN work w ON w.id = e.work_id
+              WHERE e.work_id = ?1",
+        )
         .map_err(failed)?
-        .query_map([work_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([work_id], |row| {
+            Ok(WorkEditionRow {
+                id: row.get(0)?,
+                key: row.get(1)?,
+                custom_cover_sha256: row.get(2)?,
+            })
+        })
         .map_err(failed)?
         .collect::<rusqlite::Result<_>>()
         .map_err(failed)?;
-    let ids: Vec<i64> = keyed.iter().map(|(id, _)| *id).collect();
-    let meta = edition_meta_among(conn, &Access::Every, &ids)?;
-    Ok(keyed
-        .into_iter()
-        .filter(|(id, _)| meta.get(id).is_some_and(&keep))
-        .map(|(_, key)| key)
-        .collect())
+    let ids: Vec<i64> = keyed.iter().map(|row| row.id).collect();
+    let mut meta = edition_meta_among(conn, &Access::Every, &ids)?;
+    Ok(keyed.into_iter().map(move |row| {
+        let facts = meta.remove(&row.id);
+        (row, facts)
+    }))
 }
 
 /// The keys of work `work_id`'s editions that are books, as [`books_among`]
@@ -1121,17 +1149,52 @@ fn filter_edition_keys(
 ///
 /// Returns an error if SQLite fails.
 pub fn book_keys(conn: &Connection, work_id: i64) -> Result<HashSet<String>, String> {
-    filter_edition_keys(conn, work_id, |meta| meta.book)
+    Ok(work_edition_rows(conn, work_id)?
+        .filter_map(|(row, meta)| meta.is_some_and(|meta| meta.book).then_some(row.key))
+        .collect())
 }
 
 /// The keys of work `work_id`'s editions whose first paged member is a
-/// recounted reflowable EPUB with no built-in raster cover.
+/// recounted reflowable EPUB with no built-in raster cover and no custom cover
+/// on the edition or work.
 ///
 /// # Errors
 ///
 /// Returns an error if SQLite fails.
 pub fn coverless_book_keys(conn: &Connection, work_id: i64) -> Result<HashSet<String>, String> {
-    filter_edition_keys(conn, work_id, |meta| meta.coverless.unwrap_or(false))
+    Ok(work_edition_metadata(conn, work_id)?.coverless)
+}
+
+/// Edition metadata for one OPDS work feed. The feed uses only the entries
+/// the viewer is allowed to see.
+#[derive(Debug, Default)]
+pub struct WorkEditionMetadata {
+    pub books: HashSet<String>,
+    pub coverless: HashSet<String>,
+    pub custom_covers: HashMap<String, String>,
+}
+
+/// Read book classification and effective artwork for all of a work's editions.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+pub fn work_edition_metadata(
+    conn: &Connection,
+    work_id: i64,
+) -> Result<WorkEditionMetadata, String> {
+    let mut result = WorkEditionMetadata::default();
+    for (row, meta) in work_edition_rows(conn, work_id)? {
+        if meta.as_ref().is_some_and(|meta| meta.book) {
+            result.books.insert(row.key.clone());
+        }
+        if let Some(digest) = row.custom_cover_sha256 {
+            result.custom_covers.insert(row.key, digest);
+        } else if meta.and_then(|meta| meta.coverless).unwrap_or(false) {
+            result.coverless.insert(row.key);
+        }
+    }
+    Ok(result)
 }
 
 /// How many of each edition's members no longer exist on disk.
@@ -1256,8 +1319,17 @@ fn alignments_of(
 }
 
 /// One row of [`works_of`]'s listing: id, slug, title, volume, range's end,
-/// hub and whether an alignment is in the grant.
-type WorkRow = (i64, String, String, Option<f64>, Option<f64>, String, bool);
+/// hub, custom cover digest, and whether an alignment is in the grant.
+type WorkRow = (
+    i64,
+    String,
+    String,
+    Option<f64>,
+    Option<f64>,
+    String,
+    Option<String>,
+    bool,
+);
 
 /// The works matching `predicate`, with only the editions this caller may see.
 ///
@@ -1284,7 +1356,8 @@ fn works_of(
     // [`pair_bound`] in the `SELECT` list, then the edition join's roots,
     // then `extra`. See the module header.
     let sql = format!(
-        "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub, {aligned}
+        "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub,
+                         w.custom_cover_sha256, {aligned}
            FROM work w
            {listed}
           WHERE {predicate}
@@ -1307,6 +1380,7 @@ fn works_of(
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
             ))
         })
         .map_err(|e| format!("listing works: {e}"))?
@@ -1321,29 +1395,32 @@ fn works_of(
 
     Ok(rows
         .into_iter()
-        .map(|(id, slug, title, volume, volume_end, hub, aligned)| {
-            let editions = editions.remove(&id).unwrap_or_default();
-            let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
-            let unread = !positions.contains_key(&id);
-            let opened = opening_edition(&editions, &hub, positions.get(&id), |e| &e.key);
-            let author = opened
-                .and_then(|e| e.author.clone())
-                .or_else(|| editions.iter().find_map(|e| e.author.clone()));
-            let opens = opened.map_or(hub, |e| e.key.clone());
-            WorkCard {
-                id,
-                slug,
-                title,
-                volume,
-                volume_end,
-                editions,
-                aligned,
-                pages,
-                opens,
-                unread,
-                author,
-            }
-        })
+        .map(
+            |(id, slug, title, volume, volume_end, hub, custom_cover_sha256, aligned)| {
+                let editions = editions.remove(&id).unwrap_or_default();
+                let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
+                let unread = !positions.contains_key(&id);
+                let opened = opening_edition(&editions, &hub, positions.get(&id), |e| &e.key);
+                let author = opened
+                    .and_then(|e| e.author.clone())
+                    .or_else(|| editions.iter().find_map(|e| e.author.clone()));
+                let opens = opened.map_or(hub, |e| e.key.clone());
+                WorkCard {
+                    id,
+                    slug,
+                    title,
+                    volume,
+                    volume_end,
+                    editions,
+                    aligned,
+                    pages,
+                    opens,
+                    unread,
+                    author,
+                    custom_cover_sha256,
+                }
+            },
+        )
         .collect())
 }
 
@@ -1931,6 +2008,10 @@ pub struct CoverTarget {
     pub page_zero_sha256: Option<String>,
     /// That member's path, as [`EditionCard::page_zero_path`] holds it.
     pub page_zero_path: Option<String>,
+    /// The SHA-256 digest of a custom cover uploaded for the cover work, when set.
+    pub work_custom_cover_sha256: Option<String>,
+    /// The SHA-256 digest of a custom cover uploaded for the cover edition, when set.
+    pub edition_custom_cover_sha256: Option<String>,
 }
 
 /// One query for the cover, rather than building every `WorkCard` in the
@@ -1946,28 +2027,75 @@ fn cover_target(
     let cover = cover_edition(access);
     let page = page_zero_member("ce", access);
     let sql = format!(
-        "SELECT cw.id, cw.slug, ce.key, {page}
+        "SELECT cw.id, cw.slug, ce.key, {page}, cw.custom_cover_sha256, ce.custom_cover_sha256
            FROM series s
            LEFT JOIN edition ce ON ce.id = {cover}
            LEFT JOIN work cw ON cw.id = ce.work_id
           WHERE s.id = ?"
     );
-    // `{page}`'s roots, once per column, then `{cover}`'s, in text order.
-    let mut params: Vec<&dyn rusqlite::ToSql> = access
-        .bound()
-        .iter()
-        .map(|r| r as &dyn rusqlite::ToSql)
-        .collect();
-    params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
-    let cover_roots: Vec<i64> = cover_edition_bound(access).collect();
-    params.extend(cover_roots.iter().map(|r| r as &dyn rusqlite::ToSql));
-    params.push(&series_id);
-    query_row(conn, &sql, params.as_slice(), |row| cover_at(row, 0))
+    let params = cover_target_bound(access).chain([series_id]);
+    query_row(conn, &sql, rusqlite::params_from_iter(params), |row| {
+        cover_at(row, 0)
+    })
 }
 
-/// The [`CoverTarget`] in the five columns from `at`: the work's id and slug,
-/// the edition's key and [`page_zero_member`]'s two. `None` where the work's
-/// id is NULL, as a `LEFT JOIN` to no cover edition leaves it.
+/// `{page}`'s roots, once per column, then `{cover}`'s, in text order.
+fn cover_target_bound(access: &Access) -> impl Iterator<Item = i64> + '_ {
+    access
+        .bound()
+        .iter()
+        .chain(access.bound())
+        .copied()
+        .chain(cover_edition_bound(access))
+}
+
+/// What the series cover route can serve under the caller's grant.
+#[derive(Debug)]
+pub enum SeriesCover {
+    Custom(String),
+    Fallback(CoverTarget),
+}
+
+/// Resolve the series override or its fallback from one SQLite snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn series_cover(
+    conn: &Connection,
+    access: &Access,
+    id: i64,
+) -> Result<Option<SeriesCover>, String> {
+    let cover = cover_edition(access);
+    let page = page_zero_member("ce", access);
+    let visible = visible_series(access);
+    // Only rank fallback editions when there's no series override to serve.
+    let sql = format!(
+        "SELECT s.custom_cover_sha256,
+                cw.id, cw.slug, ce.key, {page}, cw.custom_cover_sha256, ce.custom_cover_sha256
+           FROM series s
+           LEFT JOIN edition ce ON ce.id = CASE WHEN s.custom_cover_sha256 IS NULL THEN {cover} END
+           LEFT JOIN work cw ON cw.id = ce.work_id
+          WHERE s.id = ?
+            AND CASE WHEN s.custom_cover_sha256 IS NULL THEN ce.id IS NOT NULL ELSE {visible} END"
+    );
+    let params = cover_target_bound(access)
+        .chain([id])
+        .chain(access.bound().iter().copied());
+    query_row(conn, &sql, rusqlite::params_from_iter(params), |row| {
+        if let Some(digest) = row.get::<_, Option<String>>(0)? {
+            return Ok(Some(SeriesCover::Custom(digest)));
+        }
+        Ok(cover_at(row, 1)?.map(SeriesCover::Fallback))
+    })
+    .optional()
+    .map(Option::flatten)
+    .map_err(|e| format!("reading the cover of series {id}: {e}"))
+}
+
+/// The [`CoverTarget`] in the seven columns from `at`: the work's id and slug,
+/// the edition's key, [`page_zero_member`]'s two, and the work/edition custom
+/// cover digests. `None` where the work's id is NULL.
 fn cover_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<CoverTarget>> {
     let Some(work_id) = row.get::<_, Option<i64>>(at)? else {
         return Ok(None);
@@ -1978,7 +2106,119 @@ fn cover_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<Cover
         edition: row.get(at + 2)?,
         page_zero_sha256: row.get(at + 3)?,
         page_zero_path: row.get(at + 4)?,
+        work_custom_cover_sha256: row.get(at + 5)?,
+        edition_custom_cover_sha256: row.get(at + 6)?,
     }))
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "distinguishes an absent or hidden target (None) from a visible target with no custom cover (Some(None))"
+)]
+fn custom_cover_lookup(
+    conn: &Connection,
+    access: &Access,
+    sql: &str,
+    trailing: &[&dyn rusqlite::ToSql],
+    what: &str,
+) -> Result<Option<Option<String>>, String> {
+    let mut params: Vec<&dyn rusqlite::ToSql> = access
+        .bound()
+        .iter()
+        .map(|r| r as &dyn rusqlite::ToSql)
+        .collect();
+    params.extend_from_slice(trailing);
+    query_row(conn, sql, params.as_slice(), |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("reading custom cover for {what}: {e}"))
+}
+
+/// The `custom_cover_sha256` digest of series `id` when visible under `access`.
+///
+/// Returns `Ok(None)` when the series does not exist or `access` sees no
+/// present edition in it, and `Ok(Some(digest))` otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn series_custom_cover(
+    conn: &Connection,
+    access: &Access,
+    id: i64,
+) -> Result<Option<Option<String>>, String> {
+    let visible = visible_series(access);
+    let sql = format!(
+        "SELECT s.custom_cover_sha256
+           FROM series s
+          WHERE {visible}
+            AND s.id = ?"
+    );
+    custom_cover_lookup(conn, access, &sql, &[&id], &format!("series {id}"))
+}
+
+/// Whether series `s` has a present edition visible to the caller.
+fn visible_series(access: &Access) -> String {
+    let clause = root_clause(access);
+    format!(
+        "EXISTS (SELECT 1 FROM work w
+                 JOIN edition e ON e.work_id = w.id{clause}
+                 WHERE w.series_id = s.id AND w.missing_since IS NULL)"
+    )
+}
+
+/// The `custom_cover_sha256` digest of work `slug` when visible under `access`.
+///
+/// Returns `Ok(None)` when the work does not exist or `access` sees no
+/// edition of it, and `Ok(Some(digest))` otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn work_custom_cover(
+    conn: &Connection,
+    access: &Access,
+    slug: &str,
+) -> Result<Option<Option<String>>, String> {
+    let clause = root_clause(access);
+    let sql = format!(
+        "SELECT w.custom_cover_sha256
+           FROM work w
+          WHERE EXISTS (SELECT 1 FROM edition e WHERE e.work_id = w.id{clause})
+            AND w.slug = ?"
+    );
+    custom_cover_lookup(conn, access, &sql, &[&slug], &format!("work `{slug}`"))
+}
+
+/// The effective custom cover digest (`COALESCE(e.custom_cover_sha256,
+/// w.custom_cover_sha256)`) of edition `edition` on work `slug` when visible
+/// under `access`.
+///
+/// Returns `Ok(None)` when the work or edition does not exist or `access` hides
+/// that edition, and `Ok(Some(digest))` otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn edition_custom_cover(
+    conn: &Connection,
+    access: &Access,
+    slug: &str,
+    edition: &str,
+) -> Result<Option<Option<String>>, String> {
+    let clause = root_clause(access);
+    let sql = format!(
+        "SELECT COALESCE(e.custom_cover_sha256, w.custom_cover_sha256)
+           FROM work w
+           JOIN edition e ON e.work_id = w.id{clause}
+          WHERE w.slug = ? AND e.key = ?"
+    );
+    custom_cover_lookup(
+        conn,
+        access,
+        &sql,
+        &[&slug, &edition],
+        &format!("`{slug}` edition `{edition}`"),
+    )
 }
 
 /// One member of an edition as [`visible_members`] reads it from the store.

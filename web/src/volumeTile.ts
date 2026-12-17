@@ -8,14 +8,18 @@ import { useMemo } from 'react'
 import { type BrowsePrefs, keepsApart, useBrowsePrefs } from './browseModule'
 import type { Tile } from './library'
 import { layPanel } from './tilePanel'
-import { type PanelState, useVolumePanel } from './volumePanel'
+import {
+  type PanelScreen,
+  type PanelState,
+  useVolumePanel,
+} from './volumePanel'
 
 /**
  * The state of the panel `SeriesGrid` opens on the books among `tiles`,
  * drawn for `library`, held by the page that draws the grid: Library draws
  * it anew at a search and a load while the page stays, and a press out, the
  * choice held behind it and a refusal landing later stay with the page.
- * `drawn`, `onLateRefusal` and `onDerived` are `PanelScreen`'s, but
+ * `drawn`, `onLateRefusal` and `onDetailChanged` are `PanelScreen`'s, but
  * `onLateRefusal` is required here: `SeriesGrid` draws no `late` of its
  * own, so a refusal landing once its panel has closed is said only where the
  * caller says it, and a caller leaving it out would drop it unsaid.
@@ -25,13 +29,15 @@ export function useGridPanel({
   library,
   drawn,
   onLateRefusal,
-  onDerived,
+  onDetailChanged,
+  coverWrites,
 }: {
   tiles: readonly Tile[]
   library: number | undefined
   drawn?: unknown
   onLateRefusal: (sentence: string) => void
-  onDerived?: (slug: string) => void
+  onDetailChanged?: PanelScreen['onDetailChanged']
+  coverWrites?: PanelScreen['coverWrites']
 }): PanelState {
   const prefs = useBrowsePrefs()
   const { panel } = prefs
@@ -55,7 +61,8 @@ export function useGridPanel({
     page: library,
     drawn,
     onLateRefusal,
-    onDerived,
+    onDetailChanged,
+    coverWrites,
   })
 }
 

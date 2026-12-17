@@ -24,6 +24,7 @@ mod corpus;
 mod cover;
 // Documented in curation.rs alone, for the reason given at `mod config_api`.
 mod curation;
+mod custom_covers;
 mod dictionary;
 mod dirs_api;
 mod document;
@@ -223,6 +224,8 @@ pub struct ServeState {
     /// The directories `GET /api/library/dirs` may list beneath:
     /// `--dirs`, or `TAIYAKU_DIRS`. Empty lists nothing.
     pub dirs: Vec<std::path::PathBuf>,
+    /// Content-addressed store for uploaded custom covers (`None` for `:memory:`).
+    pub custom_covers_dir: Option<std::path::PathBuf>,
 }
 
 /// One root's scan, as the registry in [`ServeState::scans`] tracks it —
@@ -656,6 +659,9 @@ pub async fn serve(
 
     announce_dirs(&dirs, &mut |line| eprintln!("{line}"));
 
+    let custom_covers_dir = library
+        .path()
+        .map(taiyaku_library::custom_cover::directory_for);
     let state = Arc::new(ServeState {
         library,
         works,
@@ -670,6 +676,7 @@ pub async fn serve(
         fingerprints,
         matches,
         dirs,
+        custom_covers_dir,
     });
 
     // §4's other half: expired sessions are deleted lazily on lookup, and swept

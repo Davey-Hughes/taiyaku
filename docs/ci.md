@@ -7,9 +7,9 @@ to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
 
 | Job | Runs |
 | --- | ---- |
-| `lint` | `cargo fmt --check`, then installs `libarchive-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
-| `test` | installs `strace` and `libarchive-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the comment guard, `scripts/check-comments.mjs` |
-| `default-features` | the build a plain `cargo build` makes, with no libarchive installed: fails if the default dependency graph reaches `compress-tools` or any `hayro` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
+| `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
+| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the comment guard, `scripts/check-comments.mjs` |
+| `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
 | `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after the five above pass**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when its commit is main's tip (a refresh re-pushes, with patched packages, the `sha-<7>` of the commit it built and, at the tip, `:latest`) — see "The image job" |
@@ -78,14 +78,31 @@ workspace's own crates and nothing they depend on.
 
 `taiyaku-read` reads RAR through libarchive, a C library, behind its
 `rar-libarchive` feature, and draws PDF pages through hayro, which is pure
-Rust, behind its `pdf-hayro` feature. `taiyaku-library`, `taiyaku-serve` and
-`taiyaku-cli` each pass both features down, and both are off by default, so a
-plain `cargo build` needs neither libarchive nor its headers, and reads no RAR
-and no PDF. `lint` and `test` build with `--all-features`, installing
-`libarchive-dev` from Debian's archive for it, and `wasm` builds two crates
+Rust, behind its `pdf-hayro` feature; `taiyaku-serve` decodes AVIF custom covers
+and reader pages through libdav1d behind its `avif-dav1d` feature. `taiyaku-library`,
+`taiyaku-serve` and `taiyaku-cli` pass the applicable features down, and all
+three are off by default, so a plain `cargo build` needs neither libarchive nor
+libdav1d nor their headers, reads no RAR or PDF, and cannot decode AVIF.
+Full-size reader pages already stored as AVIF still pass through as their
+original bytes without a decoder. `lint` and
+`test` build with `--all-features`, installing `libarchive-dev` and
+`libdav1d-dev` from Debian's archive for them, and `wasm` builds two crates
 that never reach `taiyaku-read`, so without this job nothing would compile the
 default build, or run the tests that pin how it refuses a RAR or a PDF: by
 name, saying this build of taiyaku reads no RAR, or no PDF.
+
+The AVIF feature pins `image` from the
+[`fix/avif-essential-properties` branch](https://github.com/Davey-Hughes/image/tree/fix/avif-essential-properties).
+Keep that branch published while the pin is in use so Cargo can fetch the
+revision. It retains the upstream fixes for dav1d exhausting its input
+without producing a picture and for mismatched alpha dimensions. It also
+honors `SpecCompliance::Strict` for AVIF, selecting mp4parse's Normal mode.
+This rejects a primary image with an unsupported essential crop or layer
+selection instead of rendering the wrong region or resolution. The parser
+checks alpha separately and can omit an unsupported alpha item while still
+returning the primary image. Taiyaku opts in for AVIF decoding; other formats
+still use the crates.io release. Remove the pin when a compatible release
+includes both decoder fixes and the AVIF compliance option.
 
 hayro needs nothing installed, so PDF is a feature for another reason: on by
 default, every crate that depends on `taiyaku-read` would have to declare
@@ -93,26 +110,27 @@ default, every crate that depends on `taiyaku-read` would have to declare
 longer prove the refusal (decision D1 of
 `docs/superpowers/specs/2026-12-09-pdf-reading-design.md`).
 
-`default-features` installs no libarchive, and that is the point. Its first
-step after the tools fails when `cargo tree --workspace -e normal,build,dev
---prefix none`, with no features, holds `compress-tools v`, or starts a line
-with a crate whose name starts `hayro` (`hayro`, `hayro-jbig2`,
-`hayro-jpeg2000` and the rest), so a checkout whose path holds `hayro` does
-not trip it, and prints the crates that pulled them in. The `dev` edges are there because a
-dev-dependency that turned either feature on would reach every default test
-build: it would link
-libarchive into it, or compile the PDF backend in and so stop the tests that
-pin a build without one (`cfg(not(pdf))`) from running, without a word. No
-build fails for hayro, so for PDF the guard is the only check. Then clippy,
-clippy's pedantic lints on production code, the doc-link check and
+`default-features` installs no libarchive or libdav1d, and that is the point.
+Its first step after the tools fails when `cargo tree --workspace -e
+normal,build,dev --prefix none`, with no features, holds `compress-tools v`, or
+starts a line with a crate whose name starts `hayro` (`hayro`, `hayro-jbig2`,
+`hayro-jpeg2000` and the rest) or `dav1d` (`dav1d`, `dav1d-sys`), so a
+checkout whose path holds either name does not trip it, and prints the crates
+that pulled them in. The `dev` edges are there because a dev-dependency that
+turned any of those features on would reach every default test build: it would
+link libarchive or libdav1d into it, or compile the PDF backend in and so stop
+the tests that pin a build without one (`cfg(not(pdf))`) from running, without
+a word. No build fails for hayro, so for PDF the guard is the only check. Then
+clippy, clippy's pedantic lints on production code, the doc-link check and
 `cargo nextest run --workspace`, all without features. Of the two pedantic
 steps, only this job's compiles the production code under `taiyaku-read`'s
 `#[cfg(not(rar))]` and `#[cfg(not(pdf))]`, since the `lint` job's builds with
-every feature on, which compiles that code out. `check-all.sh` runs the same steps after the test
-job's, on a machine that has libarchive, so there the guard is what shows the
-default graph does without it; and it refuses to start at all without
-libarchive's development files (`pkg-config libarchive`), naming the packages
-to install, because the lint and test jobs need them.
+every feature on, which compiles that code out. `check-all.sh` runs the same
+steps after the test job's, on a machine that has libarchive and libdav1d, so
+there the guard is what shows the default graph does without them; and it
+refuses to start at all without libarchive's (`pkg-config libarchive`) and
+dav1d's (`pkg-config dav1d`) development files, naming the packages to install,
+because the lint and test jobs need them (`rar-libarchive` and `avif-dav1d`).
 
 `compress-tools` comes from the owner's fork on GitHub, pinned by commit in
 the workspace's `[patch.crates-io]` until a release carries its fixes (O382).
@@ -2615,8 +2633,9 @@ fixes it by making the scratch copy honour the same file `git` already does.
 **Every feature is on.** `.cargo/mutants.toml` sets `all_features = true`:
 `taiyaku-read`'s RAR backend compiles only with `rar-libarchive`, so a sweep
 without it would build none of that file, and every mutant there would be
-missed. So the sweep's container installs `libarchive-dev` beside `strace`,
-and a local sweep needs libarchive's development files, as the gate does.
+missed. So the sweep's container installs `libarchive-dev` and `libdav1d-dev`
+beside `strace`, and a local sweep needs libarchive's and dav1d's development
+files, as the gate does.
 
 **`env -u TAIYAKU_CORPUS`, for the reason "Two profiles, and the gate that
 took an hour" above already gives `cargo test`.** `cargo-mutants` rebuilds and

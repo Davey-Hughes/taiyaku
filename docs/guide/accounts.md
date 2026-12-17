@@ -29,6 +29,9 @@ this address, built from the origin the page was loaded from, with a Copy
 address button only in a secure context (https, or localhost) that has the
 Clipboard API.
 
+Custom thumbnail links change when the edition's effective cover changes.
+Unversioned thumbnail URLs remain usable.
+
 Use your account name as the username and an API key as the password — a key
 is shown once, because only its hash is stored:
 

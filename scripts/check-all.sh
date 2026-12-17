@@ -137,6 +137,18 @@ EOF
   exit 1
 fi
 
+# --- dav1d's development files, which are not a CI job ---
+# --all-features also turns on taiyaku-serve's avif-dav1d feature, which links libdav1d via pkg-config.
+if ! pkg-config --exists 'dav1d >= 1.3.0' 2>/dev/null; then
+  cat >&2 <<'EOF'
+error: dav1d 1.3.0 or newer is required (pkg-config 'dav1d >= 1.3.0').
+The gate builds with --all-features, which turns on taiyaku-serve's avif-dav1d
+feature and links libdav1d. Install libdav1d-dev and pkg-config (Debian, Ubuntu),
+dav1d and pkgconf (Arch), or dav1d (Homebrew), then run this again. A plain cargo build does not need them.
+EOF
+  exit 1
+fi
+
 # --- a coverage build another rustc made, which is not a CI job ---
 # Checked before the lint job, so a stale build is refused in seconds rather
 # than after it and a full instrumented build. Local only: CI's coverage build is
@@ -342,7 +354,7 @@ fi
 # installed; here libarchive is installed, so the guard is what proves the default graph does without it.
 # hayro's crates need nothing installed, so in CI too the guard is the only check that keeps them out.
 # After the status.md test-count check, because `nextest run` rewrites the JUnit report it reads.
-echo; echo "==> no RAR or PDF backend in the default build"
+echo; echo "==> no RAR, PDF, or dav1d backend in the default build"
 tree=$(cargo tree --workspace -e normal,build,dev --prefix none)
 case "$tree" in
   *"compress-tools v"*)
@@ -356,6 +368,14 @@ crates=$(printf '%s\n' "$tree" | sed -n 's/^\(hayro[^ ]*\) v.*/\1/p' | sort -u)
 if [ -n "$crates" ]; then
   echo "error: the default build depends on hayro's crates, the PDF backend; only a PDF feature may bring them in:" >&2
   for crate in $crates; do
+    cargo tree --workspace -e normal,build,dev -i "$crate" >&2
+  done
+  exit 1
+fi
+dav1d_crates=$(printf '%s\n' "$tree" | sed -n 's/^\(dav1d[^ ]*\) v.*/\1/p' | sort -u)
+if [ -n "$dav1d_crates" ]; then
+  echo "error: the default build depends on dav1d, which links libdav1d; only the avif-dav1d feature may bring it in:" >&2
+  for crate in $dav1d_crates; do
     cargo tree --workspace -e normal,build,dev -i "$crate" >&2
   done
   exit 1

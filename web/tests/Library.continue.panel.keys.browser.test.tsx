@@ -340,10 +340,11 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    // Into the panel, a title typed, and on to its last stop; the Title
-    // field's save goes as focus leaves it, and is held out.
+    // Into the panel, a title typed, and on past the cover control to its
+    // last stop; the Title field's save goes as focus leaves it, and is held
+    // out.
     const typed = `${TITLES[1]} (2)`
-    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}')
+    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}')
     // The fixture tells: focus on the panel's last stop, a save out.
     expect({
       focus: focusIn(host),
@@ -375,7 +376,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
 
     await keys('{Tab}{Enter}')
     await waitFor('card 3’s panel', () => openFor(host, cardsIn(host)[2]))
-    await keys('{Tab}{Tab}{Tab}')
+    await keys('{Tab}{Tab}{Tab}{Tab}')
     // The fixture tells: focus on the last card's panel's last stop.
     expect(focusIn(host)).toBe('the panel’s ↓ Download')
     await keys('{Tab}')
@@ -395,7 +396,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
     // A title typed, then on past the panel's end: the save sent as focus
     // leaves the field fails, and the panel stays open to say so.
-    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}')
+    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}{Tab}')
     await waitFor(
       'the failure',
       () => panelIn(host)?.querySelector('p.failure') != null,
@@ -433,7 +434,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}')
+    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}{Tab}')
     await waitFor(
       'the failure',
       () => panelIn(host)?.querySelector('p.failure') != null,
@@ -461,7 +462,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
     // Split… asks; its confirm, the next stop, sends it.
-    await keys('{Tab}{Tab}{Enter}')
+    await keys('{Tab}{Tab}{Tab}{Enter}')
     await waitFor(
       'the Split’s question',
       () =>
@@ -538,9 +539,9 @@ describe('Escape from a Continue card’s panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    await keys('{Tab}{Tab}')
-    // The fixture tells: focus on a stop in the panel past its Title
-    // field, whose own Escape puts its title back.
+    await keys('{Tab}{Tab}{Tab}')
+    // The fixture tells: focus on the panel's current stop past its Title
+    // and cover controls, whose own Escape puts its title back.
     expect(focusIn(host)).toBe('the panel’s Split…')
 
     await keys('{Escape}')
@@ -568,9 +569,9 @@ describe('Escape from a Continue card’s panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}')
     await waitFor('card 1’s panel', () => panelFor(host, 0))
-    await keys('{Tab}{Tab}')
+    await keys('{Tab}{Tab}{Tab}')
     // The fixture tells: focus on a stop in card 1's panel past its Title
-    // field.
+    // and cover controls.
     expect({ focus: focusIn(host), panel: titleIn(host) }).toEqual({
       focus: 'the panel’s Split…',
       panel: TITLES[0],
@@ -606,7 +607,7 @@ describe('A Continue card’s panel in on-select mode by keyboard (O417)', () =>
       'Tab from card 1’s link',
     ).toEqual({ focus: 'the panel’s Title field', panel: TITLES[0] })
 
-    await keys('{Tab}')
+    await keys('{Tab}{Tab}')
     // The fixture tells: focus on the panel's last stop, an on-select panel
     // offering no ↓ Download.
     expect(focusIn(host)).toBe('the panel’s Split…')

@@ -38,23 +38,61 @@ import { invalidateLibraryViews } from './pageReads'
  * could not be read. `editions` are the work's own, which carry the content
  * match marks an administrator is sent; the series' cards carry none.
  */
-export type Detail =
-  | {
-      alignments: AlignmentCard[]
-      editions: EditionCard[]
-      kept_apart: KeptApart[]
-      /** In no series: the panel calls it a book, and a volume otherwise. */
-      book: boolean
-    }
-  | { error: string }
+interface KnownDetail {
+  alignments: AlignmentCard[]
+  editions: EditionCard[]
+  kept_apart: KeptApart[]
+  /** In no series: the panel calls it a book, and a volume otherwise. */
+  book: boolean
+  /** Whether this work holds a custom cover; sent to an administrator alone. */
+  custom_cover?: boolean
+}
+
+export type Detail = KnownDetail | { error: string }
+
+export interface CoverFlags {
+  work?: boolean
+  editions: ReadonlyMap<string, boolean | undefined>
+}
+
+type CoverChange = { edition: string | undefined; customCover: boolean }
+type CoverAction = 'upload' | 'reset'
+
+export interface CoverWrites {
+  busy: ReadonlyMap<string, CoverAction>
+  begin: (slug: string, action: CoverAction) => (() => void) | undefined
+}
+
+/** One write per work on the page, even while its editor unmounts. */
+export function useCoverWrites(): CoverWrites {
+  const pending = useRef(new Map<string, CoverAction>())
+  const [busy, setBusy] = useState<ReadonlyMap<string, CoverAction>>(
+    () => new Map(),
+  )
+  const publish = () => setBusy(new Map(pending.current))
+  return {
+    busy,
+    begin: (slug, action) => {
+      // Two actions can arrive before the disabled controls are rendered.
+      if (pending.current.has(slug)) return undefined
+      pending.current.set(slug, action)
+      publish()
+      return () => {
+        pending.current.delete(slug)
+        publish()
+      }
+    },
+  }
+}
 
 /** The parts of work `w` its panel draws. */
-function detailOf(w: WorkDetail): Detail {
+function detailOf(w: WorkDetail): KnownDetail {
   return {
     alignments: w.alignments,
     editions: w.editions,
     kept_apart: w.kept_apart ?? [],
     book: w.series === null,
+    ...(w.custom_cover === undefined ? {} : { custom_cover: w.custom_cover }),
   }
 }
 
@@ -219,11 +257,12 @@ export interface PanelScreen {
    */
   onLateRefusal?: (sentence: string) => void
   /**
-   * Hears that a press on `slug`'s marks has answered, its derive run:
-   * another hook's `forget`, where two screens on one page each read a
+   * Hears that an edit changed `slug`'s detail: another hook's `forget`,
+   * where two screens on one page each read a
    * work's detail of their own (Library's Continue row and its grid).
    */
-  onDerived?: (slug: string) => void
+  onDetailChanged?: (slug: string, cover?: CoverChange) => void
+  coverWrites?: CoverWrites
 }
 
 /** What `useVolumePanel(screen)` answers. */
@@ -285,10 +324,22 @@ export interface PanelState {
   /** Drops `slug`'s refusal, as a new question is asked. */
   forgetRefusal: (slug: string) => void
   /**
-   * Drops `slug`'s detail, read before a derive another screen's press ran:
+   * Drops `slug`'s detail after an edit in another panel:
    * its panel open now reads it again, and one opened later reads it anew.
    */
-  forget: (slug: string) => void
+  forget: (slug: string, cover?: CoverChange) => void
+  /**
+   * Last confirmed values by slug, independent of the open panel and of the
+   * edition list a tile or a successful detail read supplies.
+   */
+  coverFlags: Record<string, CoverFlags>
+  coverWrites: CoverWrites
+  /** Records a confirmed cover edit and refreshes this panel and any sibling. */
+  coverChanged: (
+    slug: string,
+    edition: string | undefined,
+    customCover: boolean,
+  ) => void
   /**
    * Sends `run` as volume `slug`'s one press out on its marks, unless one
    * is, then reads again; whether it went. `answered` runs as it answers.
@@ -319,8 +370,10 @@ export function useVolumePanel({
   page,
   drawn,
   onLateRefusal,
-  onDerived,
+  onDetailChanged,
+  coverWrites,
 }: PanelScreen): PanelState {
+  const ownCoverWrites = useCoverWrites()
   const [open, setOpen] = useState<string | undefined>()
   // Keyed by slug and kept for the life of the page. **The cache is what makes
   // `on-select` affordable**: the panel then follows the pointer and the focus
@@ -339,6 +392,24 @@ export function useVolumePanel({
   ) => {
     detailNow.current = next(detailNow.current)
     setDetail(detailNow.current)
+  }
+  // Keep flags through close and failed reads, independently of edition
+  // membership. Only an accepted successful read replaces them.
+  const [coverFlags, setCoverFlags] = useState<Record<string, CoverFlags>>({})
+  // Callers check the request order before handing us a result, so an
+  // overtaken success cannot overwrite a confirmed edit.
+  const receiveDetail = (slug: string, next: Detail) => {
+    putDetail((prev) => ({ ...prev, [slug]: next }))
+    if ('error' in next) return
+    setCoverFlags((prev) => ({
+      ...prev,
+      [slug]: {
+        work: next.custom_cover,
+        editions: new Map(
+          next.editions.map((edition) => [edition.key, edition.custom_cover]),
+        ),
+      },
+    }))
   }
   // A volume's press on its marks, and a choice of copy held behind it, live
   // here rather than in its panel, which a close unmounts: the latest choice
@@ -614,14 +685,10 @@ export function useVolumePanel({
     }
     fetchWork(slug)
       .then((w) => {
-        if (landed()) putDetail((prev) => ({ ...prev, [slug]: detailOf(w) }))
+        if (landed()) receiveDetail(slug, detailOf(w))
       })
       .catch((err: unknown) => {
-        if (!landed()) return
-        putDetail((prev) => ({
-          ...prev,
-          [slug]: { error: messageOf(err) },
-        }))
+        if (landed()) receiveDetail(slug, { error: messageOf(err) })
       })
       .then(() => {
         sendChoice(slug)
@@ -649,7 +716,7 @@ export function useVolumePanel({
    * press is held until it draws the new state.
    */
   const rereadAfterMatch = (slug: string, to: Landing): Promise<void> => {
-    onDerived?.(slug)
+    onDetailChanged?.(slug)
     if (works !== undefined) pressedOn.current = { slug, from: works }
     void invalidateLibraryViews()
     const shown = opened.current
@@ -664,34 +731,48 @@ export function useVolumePanel({
         Object.entries(prev).filter(([one]) => one === slug || one === shown),
       ),
     )
-    /** `one`'s detail read again, or `undefined` once a newer read is sent. */
-    const readAgain = (one: string): Promise<Detail | undefined> => {
+    const readAgain = (one: string, beforeDraw?: () => void): Promise<void> => {
       const newest = sendRead(one)
       return fetchWork(one)
         .then(detailOf, (err: unknown): Detail => ({ error: messageOf(err) }))
-        .then((next) => (newest() ? next : undefined))
+        .then((next) => {
+          if (!newest()) return
+          beforeDraw?.()
+          receiveDetail(one, next)
+        })
     }
     // The panel open now, when another volume's, keeps its detail drawn and
     // is read again at once: nothing else reads it while it stays open.
     if (shown !== undefined && shown !== slug) {
-      void readAgain(shown).then((next) => {
-        if (next === undefined) return
-        putDetail((prev) => ({ ...prev, [shown]: next }))
-      })
+      void readAgain(shown)
     }
-    return readAgain(slug).then((next) => {
-      if (next === undefined) return
+    return readAgain(slug, () => {
       landing.current = { ...to, slug }
-      putDetail((prev) => ({ ...prev, [slug]: next }))
     })
   }
 
-  const forget = (slug: string) => {
+  const forget: PanelState['forget'] = (slug, cover) => {
+    if (cover !== undefined) {
+      const { edition, customCover } = cover
+      setCoverFlags((prev) => {
+        const flags = prev[slug] ?? { editions: new Map<string, boolean>() }
+        return {
+          ...prev,
+          [slug]:
+            edition === undefined
+              ? { ...flags, work: customCover }
+              : {
+                  ...flags,
+                  editions: new Map(flags.editions).set(edition, customCover),
+                },
+        }
+      })
+    }
     if (opened.current === slug) {
       readDetail(slug)
       return
     }
-    // A read still out was sent before that derive.
+    // A read still out was sent before the edit.
     newestRead.current[slug] = (newestRead.current[slug] ?? 0) + 1
     putDetail((prev) => without(prev, slug))
   }
@@ -960,6 +1041,15 @@ export function useVolumePanel({
       setRefused((prev) => without(prev, slug))
     },
     forget,
+    coverFlags,
+    coverWrites: coverWrites ?? ownCoverWrites,
+    coverChanged: (slug, edition, customCover) => {
+      const cover = { edition, customCover }
+      // Number the replacement read (or invalidate the pending read if the
+      // panel closed) in both panels before any older request can draw again.
+      forget(slug, cover)
+      onDetailChanged?.(slug, cover)
+    },
     press,
     choices,
     chooseCopy,

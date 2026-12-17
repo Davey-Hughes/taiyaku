@@ -1105,3 +1105,118 @@ async fn the_sweep_of_a_state_reads_its_book_cache_under_the_cap() {
         assert!(!path.exists(), "{} goes", path.display());
     }
 }
+
+#[test]
+fn custom_cover_digests_on_series_work_and_edition_stay_held() {
+    let store = store("sweep-custom-covers");
+    let series_sha = "11".repeat(32);
+    let work_sha = "22".repeat(32);
+    let edition_sha = "33".repeat(32);
+    for sha in [&series_sha, &work_sha, &edition_sha] {
+        assert_ne!(sha, &store.held);
+        assert_ne!(sha, UNHELD);
+    }
+
+    {
+        let conn = store.library.conn();
+        let series_id: i64 = conn
+            .query_row("SELECT id FROM series LIMIT 1", [], |row| row.get(0))
+            .expect("reads a series id");
+        let work_id: i64 = conn
+            .query_row("SELECT id FROM work LIMIT 1", [], |row| row.get(0))
+            .expect("reads a work id");
+        let edition_id: i64 = conn
+            .query_row("SELECT id FROM edition LIMIT 1", [], |row| row.get(0))
+            .expect("reads an edition id");
+        conn.execute(
+            "UPDATE series SET custom_cover_sha256 = ?1 WHERE id = ?2",
+            rusqlite::params![&series_sha, series_id],
+        )
+        .expect("sets series custom cover");
+        conn.execute(
+            "UPDATE work SET custom_cover_sha256 = ?1 WHERE id = ?2",
+            rusqlite::params![&work_sha, work_id],
+        )
+        .expect("sets work custom cover");
+        conn.execute(
+            "UPDATE edition SET custom_cover_sha256 = ?1 WHERE id = ?2",
+            rusqlite::params![&edition_sha, edition_id],
+        )
+        .expect("sets edition custom cover");
+    }
+
+    let started = started();
+    let series_cover = cover::cache_path_at(&store.covers, &series_sha, 256, None);
+    let work_cover = cover::cache_path_at(&store.covers, &work_sha, 512, None);
+    let edition_cover = cover::cache_path_at(&store.covers, &edition_sha, 768, None);
+    let orphan_cover = cover::cache_path_at(&store.covers, UNHELD, 512, None);
+    for path in [&series_cover, &work_cover, &edition_cover] {
+        plant_used(path, 100, started, 1);
+    }
+    plant_used(&orphan_cover, 50, started, 1);
+
+    let custom_dir =
+        taiyaku_library::custom_cover::directory_for(&store.fixture.path().join("db/library.db"));
+    std::fs::create_dir_all(&custom_dir).expect("makes custom-covers dir");
+    let source_upload = custom_dir.join(&series_sha);
+    plant(&source_upload, 123);
+
+    let swept = store.sweep(started).expect("sweeps");
+    assert_eq!(
+        swept,
+        Swept {
+            orphans: tally(1, 50),
+            left: tally(3, 300),
+            ..Swept::default()
+        }
+    );
+    assert!(!orphan_cover.exists(), "unheld cover goes as orphan");
+    for path in [&series_cover, &work_cover, &edition_cover] {
+        assert!(path.exists(), "{} stays held", path.display());
+    }
+    assert!(
+        source_upload.exists(),
+        "custom-covers source upload is never swept"
+    );
+
+    let member_tile =
+        cover::thumb_cache_path(&store.thumbs, &store.held, 0, cover::THUMB_LONG_EDGE, None);
+    plant_used(&member_tile, 100, started, 4);
+    plant_used(&series_cover, 100, started, 3);
+    plant_used(&work_cover, 100, started, 2);
+    plant_used(&edition_cover, 100, started, 1);
+
+    let capped = store.sweep_capped(200, started);
+    assert_eq!(
+        capped,
+        Swept {
+            evicted: tally(2, 200),
+            left: tally(2, 200),
+            ..Swept::default()
+        }
+    );
+    assert!(!member_tile.exists(), "oldest member tile is evicted first");
+    assert!(
+        !series_cover.exists(),
+        "next oldest custom cover is evicted by LRU"
+    );
+    assert!(work_cover.exists(), "newer work custom cover stays");
+    assert!(edition_cover.exists(), "newest edition custom cover stays");
+
+    store
+        .library
+        .conn()
+        .execute("UPDATE work SET custom_cover_sha256 = NULL", [])
+        .expect("clears work custom cover");
+    let after_clear = store.sweep(started).expect("sweeps after clear");
+    assert_eq!(
+        after_clear,
+        Swept {
+            orphans: tally(1, 100),
+            left: tally(1, 100),
+            ..Swept::default()
+        }
+    );
+    assert!(!work_cover.exists(), "cleared work cover becomes orphan");
+    assert!(edition_cover.exists(), "edition cover still stays");
+}

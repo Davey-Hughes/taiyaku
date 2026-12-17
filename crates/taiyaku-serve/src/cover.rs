@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use image::metadata::Orientation;
 use sha2::Digest as _;
 use taiyaku_read::{MAX_DECODE_ALLOC, exif_orientation};
 
@@ -38,7 +39,7 @@ use crate::limit::{Priority, PriorityPermit, PrioritySemaphore};
 ///
 /// Large enough for a grid on a tablet, small enough that generating one is
 /// not the slow part of opening a feed.
-const LONG_EDGE: u32 = 512;
+pub(crate) const LONG_EDGE: u32 = 512;
 
 /// The long edge of a filmstrip tile, in pixels — the size every tile was
 /// served at until O134, and still the one a request that does not ask for
@@ -101,7 +102,7 @@ const _: () = {
 /// `LONG_EDGE` is folded into the cache path separately, since it is the
 /// parameter most likely to move on its own (a higher-DPI target screen);
 /// this covers everything else about how a cover is produced.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
 fn has_ascii_extension(member_path: &str, suffix: &str) -> bool {
     member_path
@@ -187,7 +188,17 @@ fn tagged(key: String, tag: Option<&str>) -> String {
 /// stale size or format. `tag` is the member's [`render_tag`], for the same
 /// reason.
 pub fn cache_path(dir: &Path, sha256: &str, tag: Option<&str>) -> PathBuf {
-    keyed_path(dir, sha256, LONG_EDGE, FORMAT_VERSION, tag)
+    cache_path_at(dir, sha256, LONG_EDGE, tag)
+}
+
+/// Where a cover for `sha256` at `long_edge` is cached.
+pub(crate) fn cache_path_at(
+    dir: &Path,
+    sha256: &str,
+    long_edge: u32,
+    tag: Option<&str>,
+) -> PathBuf {
+    keyed_path(dir, sha256, long_edge, FORMAT_VERSION, tag)
 }
 
 /// Where a filmstrip tile for one page of one member is cached, at
@@ -262,8 +273,12 @@ fn keyed_path(
 ) -> PathBuf {
     dir.join(format!(
         "{}.jpg",
-        tagged(format!("{sha256}-{long_edge}v{format_version}"), tag)
+        cover_key_at(sha256, long_edge, format_version, tag)
     ))
+}
+
+fn cover_key_at(sha256: &str, long_edge: u32, format_version: u32, tag: Option<&str>) -> String {
+    tagged(format!("{sha256}-{long_edge}v{format_version}"), tag)
 }
 
 /// Where a **reading-sized** page is cached — one per member, offset and long
@@ -362,6 +377,20 @@ pub(crate) fn tile_version(sha256: &str, offset: u32, tag: Option<&str>) -> Stri
     cover_version_at(sha256, offset, FORMAT_VERSION, JXL_JPEG_VERSION, tag)
 }
 
+/// One URL version for a custom cover, named by the default JPEG's cache stem.
+/// Clients can append any supported `w` to the same address.
+pub(crate) fn custom_cover_version(sha256: &str) -> String {
+    cover_key_at(sha256, LONG_EDGE, FORMAT_VERSION, None)
+}
+
+/// The `ETag` for a cached custom cover at `long_edge`, matching `cover_at`'s cache stem.
+pub(crate) fn custom_cover_etag(sha256: &str, long_edge: u32) -> String {
+    format!(
+        "\"{}\"",
+        cover_key_at(sha256, long_edge, FORMAT_VERSION, None)
+    )
+}
+
 /// The `?v=` of every image of a book edition whose one member has
 /// `sha256`: one per edition rather than per image, because the index is
 /// already in the address. The images go out as the book holds them, so the
@@ -437,7 +466,7 @@ pub fn jxl_jpeg_cache_path(dir: &Path, sha256: &str, offset: u32) -> PathBuf {
 /// `FORMAT_VERSION`'s counterpart for reading-sized pages, versioned separately
 /// so a change to how a *page* is produced does not throw away every cover and
 /// tile in a large library, or the reverse.
-const PAGE_FORMAT_VERSION: u32 = 3;
+const PAGE_FORMAT_VERSION: u32 = 4;
 
 /// The largest long edge this server will resize to.
 ///
@@ -455,30 +484,157 @@ pub const MAX_FIT_LONG_EDGE: u32 = 4096;
 /// account may not stream.
 pub const COVER_LONG_EDGES: [u32; 3] = [256, 512, 768];
 
-/// A page's width and height, from its header alone.
-///
-/// `into_dimensions` parses the SOF marker and stops, where `decode` would
-/// rasterise the whole frame, so this costs a small fraction of a full decode.
+/// Maximum accepted custom cover upload body size (16 MiB).
+pub(crate) const MAX_CUSTOM_COVER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Why a custom cover upload was rejected during validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CustomCoverReject {
+    Empty,
+    UnsupportedMediaType(String),
+    InvalidImage(String),
+}
+
+fn is_avif(bytes: &[u8]) -> bool {
+    let Some(size_bytes) = bytes.get(..4) else {
+        return false;
+    };
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
+    let (header_len, box_end) = if box_size == 1 {
+        let Some(ext) = bytes.get(8..16) else {
+            return false;
+        };
+        let large_size = u64::from_be_bytes([
+            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+        ]);
+        if large_size < 20 {
+            return false;
+        }
+        let end = usize::try_from(large_size)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        (16usize, end)
+    } else {
+        if box_size != 0 && box_size < 12 {
+            return false;
+        }
+        let end = if box_size == 0 {
+            bytes.len()
+        } else {
+            usize::try_from(box_size)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len())
+        };
+        (8usize, end)
+    };
+    let Some(major) = bytes.get(header_len..header_len + 4) else {
+        return false;
+    };
+    if matches!(major, b"avif" | b"avis") {
+        return true;
+    }
+    if major != b"mif1" {
+        return false;
+    }
+    // Skip the 4-byte major brand and 4-byte minor_version before scanning compatible_brands.
+    bytes.get(header_len + 8..box_end).is_some_and(|brands| {
+        brands
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| matches!(b, b"avif" | b"avis"))
+    })
+}
+
+fn sniffed_image_reader(
+    page: &[u8],
+) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, std::io::Error> {
+    crate::jxl::register();
+    let cursor = std::io::Cursor::new(page);
+    if is_avif(page) {
+        Ok(image::ImageReader::with_format(
+            cursor,
+            image::ImageFormat::Avif,
+        ))
+    } else {
+        image::ImageReader::new(cursor).with_guessed_format()
+    }
+}
+
+/// Validates uploaded custom cover bytes by sniffing magic bytes and decoding under `MAX_DECODE_ALLOC`.
+pub(crate) fn validate_custom_cover(bytes: &[u8]) -> Result<(), CustomCoverReject> {
+    if bytes.is_empty() {
+        return Err(CustomCoverReject::Empty);
+    }
+    crate::jxl::register();
+    let is_jxl = bytes.starts_with(crate::source::JXL_CODESTREAM)
+        || bytes.starts_with(crate::source::JXL_CONTAINER);
+    let guessed = if is_jxl {
+        None
+    } else if is_avif(bytes) {
+        Some(Ok(image::ImageFormat::Avif))
+    } else {
+        Some(image::guess_format(bytes))
+    };
+    if let Some(guessed) = guessed {
+        match guessed {
+            Ok(
+                image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif,
+            ) => {}
+            Ok(image::ImageFormat::Avif) => {
+                #[cfg(not(feature = "avif-dav1d"))]
+                return Err(CustomCoverReject::UnsupportedMediaType(
+                    "AVIF custom covers require building with the avif-dav1d feature".to_string(),
+                ));
+            }
+            Ok(other) => {
+                return Err(CustomCoverReject::UnsupportedMediaType(format!(
+                    "unsupported cover image format {other:?}; expected JPEG, PNG, WebP, GIF, AVIF, or JXL"
+                )));
+            }
+            Err(_) => {
+                return Err(CustomCoverReject::UnsupportedMediaType(
+                    "unsupported cover image format; expected JPEG, PNG, WebP, GIF, AVIF, or JXL"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    decode_limited(bytes, "custom cover")
+        .map(|_| ())
+        .map_err(CustomCoverReject::InvalidImage)
+}
+
+/// A page's width and height. Constructing an AVIF decoder reads a picture;
+/// reader requests do this under a generation permit.
 pub(crate) fn image_dimensions(page: &[u8]) -> Result<(u32, u32), String> {
+    let mut reader =
+        sniffed_image_reader(page).map_err(|e| format!("fit: undecodable page: {e}"))?;
+    #[cfg(feature = "avif-dav1d")]
+    if reader.format() == Some(image::ImageFormat::Avif) {
+        return avif::decoder(page)
+            .and_then(|mut decoder| avif::dimensions(&mut decoder))
+            .map_err(|e| format!("fit: unreadable dimensions: {e}"));
+    }
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(page))
-        .with_guessed_format()
-        .map_err(|e| format!("fit: undecodable page: {e}"))?;
     reader.limits(limits);
     reader
         .into_dimensions()
         .map_err(|e| format!("fit: unreadable dimensions: {e}"))
 }
 
-/// Whether a page already fits inside `long_edge`, from its header alone, its
-/// size remembered so [`cached_fits_within`] can answer without the header.
+/// Whether a page already fits inside `long_edge`, its size remembered so
+/// [`cached_fits_within`] can answer without another probe.
 ///
 /// **`true` means "serve the original bytes"**: re-encoding a page already
 /// within the request costs quality for no pixels gained.
-///
-/// **No permit, and O111 is why**: a page that fits decodes nothing, so only
-/// [`resize_to_long_edge`] takes one.
 pub(crate) fn fits_within(
     sha256: &str,
     offset: u32,
@@ -521,9 +677,20 @@ fn resize_to_long_edge(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
     // `CatmullRom` rather than `Lanczos3`: both cost the same here, and Lanczos
     // rings on high-contrast edges — every panel border and every letter on the
     // page. A little softness is a better failure than haloed ink.
-    let orientation = exif_orientation(page);
-    let decoded = decode_limited(page, "fit")?;
-    let scaled = decoded.resize(
+    let (image, orientation) = decode_limited(page, "fit")?;
+    resize_decoded(
+        &image,
+        orientation.or_else(|| exif_orientation(page)),
+        long_edge,
+    )
+}
+
+fn resize_decoded(
+    image: &image::DynamicImage,
+    orientation: Option<Orientation>,
+    long_edge: u32,
+) -> Result<Vec<u8>, String> {
+    let scaled = image.resize(
         long_edge,
         long_edge,
         image::imageops::FilterType::CatmullRom,
@@ -555,10 +722,9 @@ pub(crate) type Offloaded<T> = Result<Result<T, String>, tokio::task::JoinError>
 /// fits is `Fitted::Original` (uncached: archive bytes are cheapest).
 /// Returns `Ok(None)` without caching when `page()` yields `Ok(None)`.
 ///
-/// **Reading pages take the permit for resize alone (O111)** so unresized
-/// pages don't queue behind a cold filmstrip, holding fetched bytes across the
-/// queue. **`Background` covers (O133) take it before fetching** so a cold
-/// grid holds no queued page buffers.
+/// Reading pages take a permit for resizing or probing AVIF dimensions.
+/// Cheap fits (O111) still bypass the queue. Background covers (O133) take a
+/// permit before fetching so a cold grid holds no queued page buffers.
 pub(crate) async fn cached_or_generated_page<P>(
     dir: &Path,
     sha256: &str,
@@ -609,43 +775,73 @@ where
     let path = page_cache_path(dir, sha256, offset, long_edge, tag);
     let dir = dir.to_path_buf();
     let sha256 = sha256.to_string();
-    if priority == Priority::Background {
+    let pending = if priority == Priority::Background {
         let probe = path.clone();
         if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
             return Ok(Ok(Some(Fitted::Resized(found))));
         }
-        let permit = GENERATION_LIMIT.acquire(priority).await;
-        return tokio::task::spawn_blocking(move || {
-            match probed(&path, &sha256, offset, long_edge, page)? {
-                Probed::Made(found) => Ok(Some(Fitted::Resized(found))),
-                Probed::Missing => Ok(None),
-                Probed::Fits(fetched) => Ok(Some(Fitted::Original(fetched))),
-                Probed::Needs(fetched) => {
-                    resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize)
-                        .map(Fitted::Resized)
-                        .map(Some)
-                }
-            }
+        PendingPage::Fetch(page)
+    } else {
+        let probe = path.clone();
+        let probe_sha = sha256.clone();
+        match tokio::task::spawn_blocking(move || {
+            probed(&probe, &probe_sha, offset, long_edge, page)
         })
-        .await;
-    }
-    let probe = path.clone();
-    let fetched =
-        match tokio::task::spawn_blocking(move || probed(&probe, &sha256, offset, long_edge, page))
-            .await?
+        .await?
         {
             Ok(Probed::Made(found)) => return Ok(Ok(Some(Fitted::Resized(found)))),
             Ok(Probed::Missing) => return Ok(Ok(None)),
             Ok(Probed::Fits(fetched)) => return Ok(Ok(Some(Fitted::Original(fetched)))),
-            Ok(Probed::Needs(fetched)) => fetched,
+            Ok(Probed::Avif(fetched)) => PendingPage::Probe(fetched),
+            Ok(Probed::NeedsResize(fetched)) => PendingPage::Resize(fetched),
             Err(why) => return Ok(Err(why)),
-        };
+        }
+    };
     let permit = GENERATION_LIMIT.acquire(priority).await;
     tokio::task::spawn_blocking(move || {
         // A request for the same page that queued ahead of this one has made
         // it by now, and a file read is cheaper than a second decode.
         if let Some(found) = cached(&path) {
             return Ok(Some(Fitted::Resized(found)));
+        }
+        let (fetched, check_fit) = match pending {
+            PendingPage::Fetch(page) => {
+                let Some(fetched) = page()? else {
+                    return Ok(None);
+                };
+                (fetched, true)
+            }
+            PendingPage::Probe(fetched) => (fetched, true),
+            PendingPage::Resize(fetched) => (fetched, false),
+        };
+        #[cfg(feature = "avif-dav1d")]
+        if check_fit && is_avif(fetched.as_ref()) {
+            // The decoder already holds the picture used for the fit check.
+            let mut decoder = avif::decoder(fetched.as_ref())
+                .map_err(|e| format!("fit: undecodable page: {e}"))?;
+            let (width, height) = avif::dimensions(&mut decoder)?;
+            remember_dimensions(&sha256, offset, (width, height));
+            if within_long_edge(width, height, long_edge) {
+                drop(decoder);
+                return Ok(Some(Fitted::Original(fetched)));
+            }
+            return resized(
+                permit,
+                &path,
+                &dir,
+                fetched.as_ref(),
+                long_edge,
+                |_, edge| {
+                    let (image, orientation) =
+                        avif::decode(decoder).map_err(|e| format!("fit: undecodable page: {e}"))?;
+                    resize_decoded(&image, Some(orientation), edge)
+                },
+            )
+            .map(Fitted::Resized)
+            .map(Some);
+        }
+        if check_fit && fits_within(&sha256, offset, fetched.as_ref(), long_edge)? {
+            return Ok(Some(Fitted::Original(fetched)));
         }
         resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize)
             .map(Fitted::Resized)
@@ -654,17 +850,22 @@ where
     .await
 }
 
-/// What a reading page's probe found: the resized page already cached, no
-/// cover to read, or the fetched page and whether it fits.
+enum PendingPage<P, Fetch> {
+    Fetch(Fetch),
+    Probe(P),
+    Resize(P),
+}
+
+/// What a reading page's probe found without taking a generation permit.
 enum Probed<P> {
     Made(Vec<u8>),
     Missing,
     Fits(P),
-    Needs(P),
+    Avif(P),
+    NeedsResize(P),
 }
 
-/// The cache, then the fetch and the header: everything a reading page learns
-/// before it knows whether it needs a permit.
+/// Check the cache and fetch the page, probing dimensions only for cheap fits.
 fn probed<P: AsRef<[u8]>>(
     path: &Path,
     sha256: &str,
@@ -678,10 +879,17 @@ fn probed<P: AsRef<[u8]>>(
     let Some(fetched) = page()? else {
         return Ok(Probed::Missing);
     };
-    if fits_within(sha256, offset, fetched.as_ref(), long_edge)? {
+    if cfg!(feature = "avif-dav1d")
+        && sniffed_image_reader(fetched.as_ref())
+            .map_err(|e| format!("fit: undecodable page: {e}"))?
+            .format()
+            == Some(image::ImageFormat::Avif)
+    {
+        Ok(Probed::Avif(fetched))
+    } else if fits_within(sha256, offset, fetched.as_ref(), long_edge)? {
         Ok(Probed::Fits(fetched))
     } else {
-        Ok(Probed::Needs(fetched))
+        Ok(Probed::NeedsResize(fetched))
     }
 }
 
@@ -859,15 +1067,25 @@ pub(crate) fn cached_fits_within(sha256: &str, offset: u32, long_edge: u32) -> b
 ///
 /// `what` names the caller in the error, so a failure says whether a cover, a
 /// tile or a reading page could not be read.
-fn decode_limited(page: &[u8], what: &str) -> Result<image::DynamicImage, String> {
+fn decode_limited(
+    page: &[u8],
+    what: &str,
+) -> Result<(image::DynamicImage, Option<Orientation>), String> {
+    let mut reader =
+        sniffed_image_reader(page).map_err(|e| format!("{what}: undecodable page: {e}"))?;
+    #[cfg(feature = "avif-dav1d")]
+    if reader.format() == Some(image::ImageFormat::Avif) {
+        return avif::decoder(page)
+            .and_then(avif::decode)
+            .map(|(image, orientation)| (image, Some(orientation)))
+            .map_err(|e| format!("{what}: undecodable page: {e}"));
+    }
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(page))
-        .with_guessed_format()
-        .map_err(|e| format!("{what}: undecodable page: {e}"))?;
     reader.limits(limits);
     reader
         .decode()
+        .map(|image| (image, None))
         .map_err(|e| format!("{what}: undecodable page: {e}"))
 }
 
@@ -882,7 +1100,7 @@ fn decode_limited(page: &[u8], what: &str) -> Result<image::DynamicImage, String
 /// the same reason.
 fn encode_jpeg(
     mut image: image::DynamicImage,
-    orientation: Option<image::metadata::Orientation>,
+    orientation: Option<Orientation>,
     what: &str,
 ) -> Result<Vec<u8>, String> {
     if let Some(orientation) = orientation {
@@ -913,7 +1131,8 @@ fn thumbnail_at(
     let orientation = exif_orientation(page);
     // Decoded first even for a page handed back whole, so that bytes that are
     // not an image fail as a cover's, not as the page route's "fit".
-    let decoded = decode_limited(page, "cover")?;
+    let (decoded, container_orientation) = decode_limited(page, "cover")?;
+    let orientation = container_orientation.or(orientation);
     decoded_size((decoded.width(), decoded.height()));
     if within_long_edge(decoded.width(), decoded.height(), long_edge) {
         // A whole JPEG is its own bytes, as the reading page hands back a page
@@ -989,7 +1208,8 @@ fn jpeg_of_jxl(page: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(original) = crate::jxl::rebuilt_jpeg(page).filter(|jpeg| whole_jpeg(jpeg)) {
         return Ok(original);
     }
-    let flat = onto_white(decode_limited(page, "jxl")?);
+    let (decoded, _) = decode_limited(page, "jxl")?;
+    let flat = onto_white(decoded);
     let mut out = Vec::new();
     flat.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
         &mut out,
@@ -1035,6 +1255,7 @@ fn onto_white(image: image::DynamicImage) -> image::RgbImage {
 ///
 /// The cover is cached by the member and its `tag` alone; `offset`, the cover
 /// page's offset within it, names only whose size a made cover remembers.
+#[cfg(test)]
 pub(crate) async fn cached_or_generated(
     dir: &Path,
     sha256: &str,
@@ -1043,18 +1264,84 @@ pub(crate) async fn cached_or_generated(
     priority: Priority,
     page: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
 ) -> Offloaded<Option<Vec<u8>>> {
-    let remembered = sha256.to_string();
-    at_path(
-        cache_path(dir, sha256, tag),
-        dir.to_path_buf(),
-        priority,
+    cover_at(
+        dir,
+        sha256,
+        Some(offset),
+        LONG_EDGE,
+        tag,
+        CoverPermit::Queue(priority),
         page,
-        move |bytes| {
-            thumbnail_at(&bytes, LONG_EDGE, |dims| {
-                remember_dimensions(&remembered, offset, dims);
-            })
-        },
     )
+    .await
+    .map(|result| result.map(CoverImage::into_bytes))
+}
+
+/// Read a cached cover at `long_edge`, or make one and cache it.
+#[cfg(test)]
+pub(crate) async fn cached_or_generated_at(
+    dir: &Path,
+    sha256: &str,
+    long_edge: u32,
+    priority: Priority,
+    page: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
+) -> Offloaded<Option<Vec<u8>>> {
+    cover_at(
+        dir,
+        sha256,
+        None,
+        long_edge,
+        None,
+        CoverPermit::Queue(priority),
+        page,
+    )
+    .await
+    .map(|result| result.map(CoverImage::into_bytes))
+}
+
+pub(crate) enum CoverPermit {
+    Queue(Priority),
+    Held(PriorityPermit<'static>),
+}
+
+pub(crate) enum CoverImage {
+    Ready(Vec<u8>),
+    Missing(PriorityPermit<'static>),
+}
+
+impl CoverImage {
+    fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Ready(bytes) => Some(bytes),
+            Self::Missing(_) => None,
+        }
+    }
+}
+
+/// Read or generate a cover, retaining the permit on a missing original
+/// so a caller can retry a target that changed while it queued.
+pub(crate) async fn cover_at(
+    dir: &Path,
+    sha256: &str,
+    remember_offset: Option<u32>,
+    long_edge: u32,
+    tag: Option<&str>,
+    permit: CoverPermit,
+    page: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
+) -> Offloaded<CoverImage> {
+    let remembered = sha256.to_string();
+    let path = if long_edge == LONG_EDGE {
+        cache_path(dir, sha256, tag)
+    } else {
+        cache_path_at(dir, sha256, long_edge, tag)
+    };
+    at_path_with_permit(path, dir.to_path_buf(), permit, page, move |bytes| {
+        thumbnail_at(&bytes, long_edge, |dims| {
+            if let Some(offset) = remember_offset {
+                remember_dimensions(&remembered, offset, dims);
+            }
+        })
+    })
     .await
 }
 
@@ -1092,14 +1379,6 @@ pub(crate) async fn cached_or_generated_thumb(
     .await
 }
 
-/// The shared body: the cache probe without the permit, the fetch and the
-/// generation inside it, then `publish`.
-///
-/// The generation is a closure so each caller keeps calling the entry point its
-/// doc names instead of `at_path` re-deriving it from a number. **The fetch is
-/// inside the permit**: a cover or a tile always decodes, so fetching first
-/// would only hold its page through the wait. The cache is probed again under
-/// the permit, for a request that queued behind its duplicate.
 async fn at_path<P: Send + 'static>(
     path: PathBuf,
     dir: PathBuf,
@@ -1107,26 +1386,49 @@ async fn at_path<P: Send + 'static>(
     page: impl FnOnce() -> Result<Option<P>, String> + Send + 'static,
     generate: impl FnOnce(P) -> Result<Vec<u8>, String> + Send + 'static,
 ) -> Offloaded<Option<Vec<u8>>> {
-    let probe = path.clone();
-    if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
-        return Ok(Ok(Some(found)));
-    }
-    let permit = GENERATION_LIMIT.acquire(priority).await;
+    at_path_with_permit(path, dir, CoverPermit::Queue(priority), page, generate)
+        .await
+        .map(|result| result.map(CoverImage::into_bytes))
+}
+
+/// Fetch only once a permit is held so cold requests do not keep the original
+/// in memory through the wait. Probe again under the permit in case a request
+/// queued ahead of this one populated the cache.
+async fn at_path_with_permit<P: Send + 'static>(
+    path: PathBuf,
+    dir: PathBuf,
+    permit: CoverPermit,
+    page: impl FnOnce() -> Result<Option<P>, String> + Send + 'static,
+    generate: impl FnOnce(P) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Offloaded<CoverImage> {
+    let permit = match permit {
+        CoverPermit::Held(permit) => permit,
+        CoverPermit::Queue(priority) => {
+            let probe = path.clone();
+            if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
+                return Ok(Ok(CoverImage::Ready(found)));
+            }
+            GENERATION_LIMIT.acquire(priority).await
+        }
+    };
     tokio::task::spawn_blocking(move || {
         if let Some(found) = cached(&path) {
-            return Ok(Some(found));
+            return Ok(CoverImage::Ready(found));
         }
         let Some(fetched) = page()? else {
-            return Ok(None);
+            return Ok(CoverImage::Missing(permit));
         };
         let generated = generate(fetched)?;
         // Given back before the write, for `resized`'s reason.
         drop(permit);
         publish(&path, &dir, &generated);
-        Ok(Some(generated))
+        Ok(CoverImage::Ready(generated))
     })
     .await
 }
+
+#[cfg(feature = "avif-dav1d")]
+mod avif;
 
 #[cfg(test)]
 mod tests;

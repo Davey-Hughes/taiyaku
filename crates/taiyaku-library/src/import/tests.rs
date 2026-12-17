@@ -2786,3 +2786,48 @@ fn a_scan_writes_a_pdf_editions_spreads_only_where_it_holds_none() {
         ]
     );
 }
+
+#[test]
+fn a_rescan_preserves_editions_custom_cover_sha256() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let two = two_edition_doc();
+    let id = sidecar(&conn, &two, Path::new("/x/taiyaku.json")).expect("initial import");
+
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = ?1 WHERE work_id = ?2 AND key = 'raw'",
+        rusqlite::params!["raw-cover-digest", id],
+    )
+    .expect("sets raw custom cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = ?1 WHERE work_id = ?2 AND key = 'en'",
+        rusqlite::params!["en-cover-digest", id],
+    )
+    .expect("sets en custom cover");
+
+    let again = scanned(&conn, &as_scanned(&two), None).expect("rescan");
+    assert_eq!(again, id);
+
+    let covers = |work_id: i64| -> Vec<(String, Option<String>)> {
+        conn.prepare("SELECT key, custom_cover_sha256 FROM edition WHERE work_id = ?1 ORDER BY key")
+            .and_then(|mut s| {
+                s.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .expect("reads edition custom covers")
+    };
+    assert_eq!(
+        covers(id),
+        vec![
+            ("en".to_string(), Some("en-cover-digest".to_string())),
+            ("raw".to_string(), Some("raw-cover-digest".to_string())),
+        ]
+    );
+
+    // Dropping an edition in a document import does not leak its cover onto surviving editions.
+    sidecar(&conn, &hub_only_doc(), Path::new("/x/taiyaku.json")).expect("document reimport");
+    assert_eq!(
+        covers(id),
+        vec![("raw".to_string(), Some("raw-cover-digest".to_string()))]
+    );
+}

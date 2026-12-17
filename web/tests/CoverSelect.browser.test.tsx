@@ -52,6 +52,11 @@ const READER: Me = {
   can_stream: true,
   can_stamp: false,
 }
+const ADMIN: Me = {
+  ...READER,
+  user_id: 1,
+  admin: true,
+}
 const LONG_TITLE =
   'The chronicles of a distant library, its travelling readers and the stories they left behind'
 const CONTINUING = inProgress(12)
@@ -217,6 +222,37 @@ it.each([
 
     await click('Select')
     await expect.element(page.getByRole('alert')).not.toBeInTheDocument()
+    expect(document.activeElement).toBe(need(host, '.select-entry'))
+    expect(geometry(host), 'after cancel').toEqual(before)
+  },
+)
+
+it.each([390, 1280])(
+  'Series holds its admin head and covers in place at %d px through Select entry, a failed mark and cancel',
+  async (width) => {
+    onTestFinished(pointerRulesAs(width === 390 ? 'phone' : 'mouse'))
+    const host = await drawn('Series', width, ADMIN)
+    expect(host.querySelector('.series-cover-button')).not.toBeNull()
+    const before = geometry(host)
+    const response = deferred<void>()
+    vi.mocked(library.markCovers).mockReturnValueOnce(response.promise)
+
+    await click('Select')
+    expect(host.querySelector('.series-cover-button')).toBeNull()
+    expect(geometry(host), 'after entry').toEqual(before)
+
+    await click(BOOKS[0].title)
+    await click('Mark as read')
+    await expect.element(button('Mark as read')).toBeDisabled()
+    expect(geometry(host), 'while waiting for the mark').toEqual(before)
+
+    await flush(() => response.reject(new Error(REFUSAL)))
+    await expect.element(page.getByRole('alert')).toHaveTextContent(REFUSAL)
+    expect(geometry(host), 'with the retry alert drawn').toEqual(before)
+
+    await click('Select')
+    await expect.element(page.getByRole('alert')).not.toBeInTheDocument()
+    expect(host.querySelector('.series-cover-button')).not.toBeNull()
     expect(document.activeElement).toBe(need(host, '.select-entry'))
     expect(geometry(host), 'after cancel').toEqual(before)
   },

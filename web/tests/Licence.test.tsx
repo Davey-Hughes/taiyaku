@@ -48,10 +48,11 @@ const JETBRAINS_MONO = read(resolve('@fontsource/jetbrains-mono/LICENSE'))
 const HAYRO = local('../src/licences/hayro-LICENSE-MIT.txt')
 const FOXIT = local('../src/licences/foxit-fonts-LICENSE.txt')
 const CMAPS = local('../src/licences/adobe-cmaps-LICENSE.txt')
+const DAV1D = local('../src/licences/dav1d-COPYING.txt')
 const LIBARCHIVE = local('../src/licences/libarchive-COPYING.txt')
 
 /** What the page draws after its header and contents: a section per work. */
-const WORKS_DRAWN = Array.from({ length: 17 }, () => 'settings-section')
+const WORKS_DRAWN = Array.from({ length: 18 }, () => 'settings-section')
 
 /**
  * The licence page as a first visit in this tab draws it: a module of its
@@ -188,7 +189,7 @@ function parts(section: HTMLElement) {
 }
 
 describe('Licence', () => {
-  it('draws taiyaku’s licence first, then each font’s, then hayro’s and the two works it carries, then libarchive’s', async () => {
+  it('draws taiyaku’s licence first, then the fonts, hayro and the two works it carries, dav1d, and libarchive', async () => {
     const host = await settle()
     expect(
       [...host.querySelectorAll('.settings-section h2')].map(
@@ -211,6 +212,7 @@ describe('Licence', () => {
       'hayro',
       'Foxit fonts',
       'Adobe CMaps',
+      'dav1d',
       'libarchive',
     ])
   })
@@ -315,6 +317,15 @@ describe('Licence', () => {
     },
   )
 
+  it('says dav1d decodes AVIF covers in a build with AVIF support and is BSD-2-Clause, above the full text of its COPYING', async () => {
+    const { terms, text } = parts(section(await settle(), 'dav1d'))
+    expect(terms).toBe(
+      'The library used to decode AVIF custom covers in a build with AVIF support (the container image is one), licensed under the BSD 2-Clause License (BSD-2-Clause).',
+    )
+    expect(text).toContain('Copyright © 2018-2019, VideoLAN and dav1d authors')
+    expect(text).toBe(DAV1D)
+  })
+
   it('says libarchive reads RAR in a build with RAR support and is BSD-2-Clause, above the full text of its COPYING', async () => {
     const { terms, text } = parts(section(await settle(), 'libarchive'))
     expect(terms).toBe(
@@ -402,6 +413,7 @@ describe('Licence', () => {
       ['hayro (MIT OR Apache-2.0)', '#hayro'],
       ['Foxit fonts (BSD-3-Clause)', '#foxit-fonts'],
       ['Adobe CMaps (BSD-3-Clause)', '#adobe-cmaps'],
+      ['dav1d (BSD-2-Clause)', '#dav1d'],
       ['libarchive (BSD-2-Clause)', '#libarchive'],
     ])
     expect(
@@ -431,6 +443,7 @@ describe('Licence', () => {
       [1, true, 'hayro'],
       [1, true, 'Foxit fonts'],
       [1, true, 'Adobe CMaps'],
+      [1, true, 'dav1d'],
       [1, true, 'libarchive'],
     ])
   })
@@ -517,6 +530,7 @@ describe('Licence', () => {
     ['#hayro', 'hayro'],
     ['#foxit-fonts', 'Foxit fonts'],
     ['#adobe-cmaps', 'Adobe CMaps'],
+    ['#dav1d', 'dav1d'],
     ['#libarchive', 'libarchive'],
   ])(
     'loaded with %s, puts focus on the heading of %s, on a first visit and on a return',
@@ -660,6 +674,7 @@ describe('Licence', () => {
         ['hayro', 'hayro'],
         ['Foxit fonts', 'foxit-fonts'],
         ['Adobe CMaps', 'adobe-cmaps'],
+        ['dav1d', 'dav1d'],
         ['libarchive', 'libarchive'],
       ].map((heading) => ({
         heading,

@@ -377,27 +377,36 @@ a.account-button {
 
 /* After the 24.5rem single-row controls and the gap, leave 16.75rem for the title. */
 @container series-head (21rem <= inline-size < 42rem) {
-  .series-head-actions .select-tools {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-tools {
     /* The toggle stays centred while the actions share View's column. */
     --series-action-row: max(44px, var(--head-row));
     grid-template-rows: repeat(2, var(--series-action-row));
     row-gap: var(--space-1);
   }
 
-  .series-head-actions {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions {
     flex-basis: min(52%, 11rem);
   }
 
-  .series-head-actions .select-entry {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-entry {
     grid-area: 1 / 3 / 3 / 4;
     margin-inline-start: var(--space-3);
   }
 
-  .series-head-actions .select-view {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-view {
     grid-area: 1 / 4 / 3 / 5;
   }
 
-  .series-head-actions .select-count-slot {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-count-slot {
     grid-area: 1 / 3;
     inline-size: auto;
     contain: inline-size;
@@ -406,11 +415,15 @@ a.account-button {
     font-size: var(--text-ui);
   }
 
-  .series-head-actions .select-count {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-count {
     inline-size: 10ch;
   }
 
-  .series-head-actions :is(.select-read, .select-unread) {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    :is(.select-read, .select-unread) {
     inline-size: auto;
     block-size: 100%;
     contain: inline-size;
@@ -419,12 +432,35 @@ a.account-button {
     padding-inline: var(--space-1);
   }
 
-  .series-head-actions .select-read {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-read {
     grid-area: 1 / 4;
   }
 
-  .series-head-actions .select-unread {
+  :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
+    .series-head-actions
+    .select-unread {
     grid-area: 2 / 4;
+  }
+}
+
+/* Narrow admin Series headers stack above Cover, Select and View so the title keeps a full row. */
+@container series-head (inline-size < 42rem) {
+  .page-head[data-series-grid][data-series-cover-edit] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .page-head[data-series-grid][data-series-cover-edit]
+    .series-head-actions
+    .select-tools {
+    min-block-size: var(--head-row);
+  }
+
+  .page-head[data-series-grid][data-series-cover-edit] .series-head-actions {
+    margin-inline-start: 0;
   }
 }
 

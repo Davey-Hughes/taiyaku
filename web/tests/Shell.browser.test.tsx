@@ -2496,6 +2496,7 @@ describe('the licence page’s contents, under the phone bar', () => {
       ['hayro', '#hayro', true, true, true],
       ['Foxit fonts', '#foxit-fonts', true, true, true],
       ['Adobe CMaps', '#adobe-cmaps', true, true, true],
+      ['dav1d', '#dav1d', true, true, true],
       ['libarchive', '#libarchive', true, true, true],
     ])
   })

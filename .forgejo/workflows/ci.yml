@@ -85,20 +85,19 @@ jobs:
       - name: Build volumes
         run: |
           ./scripts/ci-volumes.sh || echo "not using a build volume: scripts/ci-volumes.sh failed"
-      - name: Install libarchive's headers
+      - name: Install libarchive and dav1d headers
         # Both clippy steps, the doc links and the check at the declared Rust
         # version below build with `--all-features`, which turns on
-        # `taiyaku-read`'s `rar-libarchive` and links the system libarchive,
-        # found through the image's own pkg-config. Here rather than first, so a
-        # formatting failure costs no download.
+        # `rar-libarchive` and `avif-dav1d` and links the system libraries via
+        # pkg-config. Here rather than first, so a formatting failure costs no download.
         #
         # From Debian's archive rather than a pinned tarball, for the reason
         # the `test` job's strace step gives: apt checks every package against
         # the archive's signed Release file.
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends libarchive-dev
-          pkg-config --modversion libarchive
+          apt-get install -y -qq --no-install-recommends libarchive-dev libdav1d-dev
+          pkg-config --modversion libarchive dav1d
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # `broken_intra_doc_links` only, in private items' docs too: an unresolved
@@ -212,9 +211,9 @@ jobs:
           echo "bc2a998567816eef7b087b920036f49fb89aa2a8a603f6a3d84098be160b62c5  /tmp/nextest.tar.gz" | sha256sum -c -
           tar -xzf /tmp/nextest.tar.gz -C /usr/local/bin
           cargo nextest --version
-      # `libarchive-dev` for the `--all-features` run below, whose RAR tests
-      # read through the system libarchive; the `lint` job's install says why apt.
-      - name: Install strace and libarchive's headers
+      # `libarchive-dev` and `libdav1d-dev` for the `--all-features` run below,
+      # whose RAR and AVIF tests link the system libraries; the `lint` job's install says why apt.
+      - name: Install strace, libarchive, and dav1d headers
         # O104's three tests assert the syscalls `atomic::write` and
         # `stamp::rewrite_one` make — the staged file synced before the
         # rename, its directory after — by re-running themselves under strace,
@@ -229,9 +228,9 @@ jobs:
         # `-y` and `-o`, all far older than trixie's strace 6.13.
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends strace libarchive-dev
+          apt-get install -y -qq --no-install-recommends strace libarchive-dev libdav1d-dev
           strace -V
-          pkg-config --modversion libarchive
+          pkg-config --modversion libarchive dav1d
       - name: Tests, with coverage
         id: rust_coverage
         # `cargo llvm-cov nextest` runs the tests — this is the test step, not
@@ -437,7 +436,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends strace
           strace -V
-      - name: No RAR or PDF backend in the default build
+      - name: No RAR, PDF, or dav1d backend in the default build
         # Every edge a default build or its tests compile, with no feature on.
         # `scripts/check-all.sh` holds the same lines.
         run: |
@@ -454,6 +453,14 @@ jobs:
           if [ -n "$crates" ]; then
             echo "error: the default build depends on hayro's crates, the PDF backend; only a PDF feature may bring them in:" >&2
             for crate in $crates; do
+              cargo tree --workspace -e normal,build,dev -i "$crate" >&2
+            done
+            exit 1
+          fi
+          dav1d_crates=$(printf '%s\n' "$tree" | sed -n 's/^\(dav1d[^ ]*\) v.*/\1/p' | sort -u)
+          if [ -n "$dav1d_crates" ]; then
+            echo "error: the default build depends on dav1d, which links libdav1d; only the avif-dav1d feature may bring it in:" >&2
+            for crate in $dav1d_crates; do
               cargo tree --workspace -e normal,build,dev -i "$crate" >&2
             done
             exit 1

@@ -93,6 +93,8 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/library/series/{id}",
         "/api/library/series/{id}/cover",
         "/api/library/works/{slug}",
+        "/api/library/works/{slug}/cover",
+        "/api/library/works/{slug}/{edition}/cover",
         "/api/library/search",
         "/api/library/status",
         "/api/library/marks",
@@ -122,6 +124,9 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/library/series/{id}",
         "/api/library/editions/{id}",
         "/api/library/members/{id}",
+        "/api/library/series/{id}/cover",
+        "/api/library/works/{slug}/cover",
+        "/api/library/works/{slug}/{edition}/cover",
         // Spec C3 §6's ComicInfo write-back — admin-gated, and gated again on
         // `can_stamp`, which an administrator does not inherit.
         "/api/library/works/{slug}/stamp-comicinfo",
@@ -1288,6 +1293,7 @@ fn router_with_material_under_a_withheld_root(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: Some(root.join("custom-covers")),
     });
     (build_router(state.clone()), state)
 }
@@ -1391,6 +1397,7 @@ fn two_works_one_withheld(dir: &std::path::Path) -> (axum::Router, Arc<ServeStat
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     (build_router(state.clone()), state)
 }
@@ -1525,6 +1532,7 @@ fn one_work_two_editions_split_across_roots(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: Some(root.join("custom-covers")),
     });
     (build_router(state.clone()), state)
 }
@@ -1608,6 +1616,7 @@ fn one_book_two_editions_split_across_roots(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     (build_router(state.clone()), state)
 }
@@ -1683,8 +1692,8 @@ async fn every_route_declares_its_grant_posture() {
         })
         .count();
     assert_eq!(
-        driven, 30,
-        "30 of the guarded routes must be classified Refuses, Filters or \
+        driven, 32,
+        "32 of the guarded routes must be classified Refuses, Filters or \
          RefusesAndFilters and driven by the proofs below — a route's \
          posture changed without this count moving to match, so a route \
          this suite believes it proves may no longer be one it does. It was \
@@ -1704,13 +1713,15 @@ async fn every_route_declares_its_grant_posture() {
          the alignments route is one fewer, `GrantIndependent` for O86's \
          reason: O58 makes it admin-only, so no caller of it holds a grant to \
          refuse against. The book route raised it to 26, `Filters` as the work \
-         document it mirrors is, the scan feed to 27, `Filters` by library, and the \
+         document it mirrors is, the scan feed to 27, `Filters` by library, the \
          book's images route to 28, `Refuses` as the page route it stands beside does, \
-         and the characters route to 29, `Refuses` as the book's images route beside it is"
+         the characters route to 29, `Refuses` as the book's images route beside it is, \
+         marks to 30, and custom cover reads to 32 (`works/{{slug}}/cover` Filters and \
+         `works/{{slug}}/{{edition}}/cover` Refuses)"
     );
     assert_eq!(
         table.len() - driven,
-        48,
+        51,
         "the remaining guarded routes must be GrantIndependent — \
          see the `driven` assertion just above, which this one is the other \
          half of. A new admin-only route is GrantIndependent: it changes who \
@@ -1726,6 +1737,20 @@ async fn every_route_declares_its_grant_posture() {
     // sends a route to its own block. ----
     let tmp = crate::test_support::Fixture::new("grant-posture-refuses");
     let (refuses_router, refuses_state) = router_with_material_under_a_withheld_root(&tmp);
+    let custom_png =
+        crate::test_support::solid_image([40, 200, 40], 16, 16, image::ImageFormat::Png);
+    let custom_sha = taiyaku_library::custom_cover::write_bytes(
+        refuses_state.custom_covers_dir.as_ref().unwrap(),
+        &custom_png,
+    )
+    .expect("writes custom cover");
+    {
+        let conn = refuses_state.library.conn();
+        taiyaku_library::custom_cover::set_work_cover(&conn, "t", Some(&custom_sha))
+            .expect("sets hidden work cover");
+        taiyaku_library::custom_cover::set_edition_cover(&conn, "t", "raw", Some(&custom_sha))
+            .expect("sets hidden edition cover");
+    }
     for (pattern, posture) in &table {
         if !matches!(
             posture,
@@ -2069,6 +2094,21 @@ async fn every_route_declares_its_grant_posture() {
     let tmp3 = crate::test_support::Fixture::new("grant-posture-split");
     let (split_router, split_state) = one_work_two_editions_split_across_roots(&tmp3);
     let split_slug = split_state.works.snapshot()[0].id.clone();
+    let split_custom_sha = taiyaku_library::custom_cover::write_bytes(
+        split_state.custom_covers_dir.as_ref().unwrap(),
+        &custom_png,
+    )
+    .expect("writes split custom cover");
+    {
+        let conn = split_state.library.conn();
+        taiyaku_library::custom_cover::set_edition_cover(
+            &conn,
+            &split_slug,
+            "raw",
+            Some(&split_custom_sha),
+        )
+        .expect("sets withheld raw custom cover");
+    }
 
     // `Refuses`, again: the withheld half (`raw`) of a work that also keeps
     // a granted half (`en`) must still 404. Only the negative case is
@@ -2127,6 +2167,7 @@ async fn every_route_declares_its_grant_posture() {
         }
         let path = pattern
             .replace("{work}", &split_slug)
+            .replace("{slug}", &split_slug)
             .replace("{edition}", "raw")
             .replace("{index}", "0")
             .replace("{number}", "0")
@@ -2711,7 +2752,47 @@ async fn every_route_declares_its_grant_posture() {
             .expect("unsets the hand-set cover");
         conn.execute("DELETE FROM work WHERE id = ?1", [withheld_work])
             .expect("removes the withheld work");
+        taiyaku_library::custom_cover::set_edition_cover(&conn, &split_slug, "raw", None)
+            .expect("clears raw custom cover before remaining proofs");
+        taiyaku_library::custom_cover::set_work_cover(&conn, &split_slug, Some(&split_custom_sha))
+            .expect("sets work cover on split work");
     }
+    let work_cover_hidden = refuses_router
+        .clone()
+        .oneshot(
+            Request::get("/api/library/works/t/cover")
+                .header("authorization", &credential)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(
+        work_cover_hidden.status(),
+        StatusCode::NOT_FOUND,
+        "/api/library/works/{{slug}}/cover must 404 on a wholly withheld work"
+    );
+    let work_cover_split = split_router
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/library/works/{split_slug}/cover"))
+                .header("authorization", &credential)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(
+        work_cover_split.status(),
+        StatusCode::OK,
+        "/api/library/works/{{slug}}/cover must serve when en is granted"
+    );
+    {
+        let conn = split_state.library.conn();
+        taiyaku_library::custom_cover::set_work_cover(&conn, &split_slug, None)
+            .expect("clears split work custom cover");
+    }
+    proven_filters.insert("/api/library/works/{slug}/cover");
 
     // `/opds/v1.2/works` names no edition at all — only a count, read through
     // `browse::visible_editions` (the same bulk query `routes::list_works` uses
@@ -3091,7 +3172,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
     );
     assert_eq!(
         counted(|p| matches!(p, NarrowingPosture::NoPages { .. })),
-        52,
+        57,
         "the NoPages routes, declared and not driven: a route moved here from a driven posture \
          moves this count and one above, and a new route that reads no pages moves this alone"
     );
@@ -3805,6 +3886,7 @@ fn no_module_answers_the_role_question_alone() {
         ("backup_api.rs", include_str!("../backup_api.rs")),
         ("routes.rs", include_str!("../routes.rs")),
         ("library_api.rs", include_str!("../library_api.rs")),
+        ("custom_covers.rs", include_str!("../custom_covers.rs")),
     ];
 
     for (name, source) in sources {
@@ -3881,6 +3963,9 @@ const REFUSE_A_DEVICE_CREDENTIAL: &[&str] = &[
     "/api/library/series/{id}",
     "/api/library/editions/{id}",
     "/api/library/members/{id}",
+    "/api/library/series/{id}/cover",
+    "/api/library/works/{slug}/cover",
+    "/api/library/works/{slug}/{edition}/cover",
     "/api/library/works/{slug}/stamp-comicinfo",
     "/api/library/users",
     "/api/library/users/{id}",
