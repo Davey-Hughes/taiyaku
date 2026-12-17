@@ -1,6 +1,7 @@
 import ArchiveReader
 import CoreModels
 import Foundation
+import os
 
 #if canImport(CoreGraphics)
 import CoreGraphics
@@ -48,6 +49,29 @@ public struct PageDecodeConfig: Sendable, Hashable {
         self.memoryBudgetBytes = max(16 * 1024 * 1024, memoryBudgetBytes)
         self.countLimit = max(8, countLimit)
         self.prefetchRadius = max(0, prefetchRadius)
+    }
+
+    /// Memory one decoded strip may take: an eighth of the budget, so that the whole prefetch window fits.
+    /// A budget too small for that gives a strip what a 2:3 page takes, and `StripPlan` holds fewer.
+    public var stripByteLimit: Int {
+        max(memoryBudgetBytes / (2 * prefetchRadius + 2), maxPixelSize * maxPixelSize * 2 / 3 * 4)
+    }
+
+    /// The longest side a texture may have on the GPUs iOS 17 runs on.
+    private static let maxTextureSize = 16384
+
+    /// Resolves the long edge to decode a page of this size at.
+    ///
+    /// A strip is drawn as wide as the screen, so it gets half of `maxPixelSize` across, as much as the
+    /// tallest page read whole. One that would then exceed `stripByteLimit` or the texture size is
+    /// decoded narrower, in proportion.
+    public func decodedLongEdge(width: Int, height: Int) -> Int {
+        guard PageShape.isStrip(width: width, height: height) else { return maxPixelSize }
+        let ratio = Double(height) / Double(width)
+        let widthInLimit = (Double(stripByteLimit / 4) / ratio).squareRoot()
+        // In steps of four pixels: rows are padded to 16 bytes, and the padding would go over the limit.
+        let decodedWidth = min(Double(maxPixelSize / 2), (widthInLimit / 4).rounded(.down) * 4)
+        return max(maxPixelSize, min(Int(decodedWidth * ratio), Self.maxTextureSize))
     }
 
     /// Creates a decode configuration sized to the user's `ReaderPreferences` cache budget.
@@ -141,13 +165,15 @@ public enum PagePrefetchError: Error, LocalizedError, Sendable {
 ///
 /// Multiple callers requesting the same `PageCacheKey` share a single detached decode task.
 /// Cancelling one waiter immediately unblocks that waiter with `CancellationError` without
-/// disrupting sibling waiters; cancelling the last waiter cancels the underlying detached task.
+/// disrupting sibling waiters; cancelling the last waiter cancels the underlying detached task,
+/// unless the prefetch window wants the page too.
 public actor PageLoadCoordinator<Value: Sendable> {
     private struct InFlightEntry {
         let id: UUID
         let task: Task<Value, Error>
         var waiters: [UUID: CheckedContinuation<Value, Error>]
-        var isPrefetchOnly: Bool
+        /// Whether the prefetch window wants the page, so that it goes on loading without a waiter.
+        var isPrefetch: Bool
     }
 
     private var inFlight: [PageCacheKey: InFlightEntry] = [:]
@@ -162,7 +188,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
     /// Loads `key` on demand, coalescing with any active load or promoting an active prefetch.
     ///
     /// Cancelling the caller's task immediately resumes it with `CancellationError`, and cancels
-    /// the underlying detached work if no other waiters remain.
+    /// the underlying detached work if no other waiters remain and no prefetch wants the page.
     public func load(
         key: PageCacheKey,
         priority: TaskPriority = .userInitiated,
@@ -190,7 +216,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
         }
     }
 
-    /// Starts a background prefetch task for `key` if not already in flight.
+    /// Starts a background prefetch task for `key`, or adopts the load already in flight.
     public func startPrefetch(
         key: PageCacheKey,
         priority: TaskPriority = .utility,
@@ -198,6 +224,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
         onComplete: (@Sendable (PageCacheKey, Value) -> Void)? = nil
     ) {
         if let existing = inFlight[key], !existing.task.isCancelled {
+            inFlight[key]?.isPrefetch = true
             return
         }
 
@@ -220,22 +247,33 @@ public actor PageLoadCoordinator<Value: Sendable> {
             id: entryID,
             task: task,
             waiters: [:],
-            isPrefetchOnly: true
+            isPrefetch: true
         )
     }
 
-    /// Cancels prefetch-only tasks matching `keys` without interrupting any entry with active waiters.
-    public func cancelPrefetches(keys: Set<PageCacheKey>) {
+    /// Keeps the loads in flight for `keys` going when their last waiter leaves.
+    public func adoptAsPrefetches(keys: Set<PageCacheKey>) {
         for key in keys {
-            guard let entry = inFlight[key], entry.isPrefetchOnly, entry.waiters.isEmpty else {
-                continue
-            }
-            entry.task.cancel()
-            inFlight.removeValue(forKey: key)
+            inFlight[key]?.isPrefetch = true
         }
     }
 
-    /// Cancels all background prefetch-only tasks.
+    /// Cancels the prefetches matching `keys`. One with active waiters goes on until they leave.
+    public func cancelPrefetches(keys: Set<PageCacheKey>) {
+        for key in keys {
+            guard let entry = inFlight[key], entry.isPrefetch else {
+                continue
+            }
+            if entry.waiters.isEmpty {
+                entry.task.cancel()
+                inFlight.removeValue(forKey: key)
+            } else {
+                inFlight[key]?.isPrefetch = false
+            }
+        }
+    }
+
+    /// Cancels all background prefetches.
     public func cancelAllPrefetches() {
         cancelPrefetches(keys: Set(inFlight.keys))
     }
@@ -280,7 +318,6 @@ public actor PageLoadCoordinator<Value: Sendable> {
 
         if var existing = inFlight[key], !existing.task.isCancelled {
             existing.waiters[waiterID] = continuation
-            existing.isPrefetchOnly = false
             inFlight[key] = existing
             return
         }
@@ -304,7 +341,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
             id: entryID,
             task: task,
             waiters: [waiterID: continuation],
-            isPrefetchOnly: false
+            isPrefetch: false
         )
     }
 
@@ -316,7 +353,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
         }
         continuation.resume(throwing: CancellationError())
 
-        if entry.waiters.isEmpty && !entry.isPrefetchOnly {
+        if entry.waiters.isEmpty && !entry.isPrefetch {
             entry.task.cancel()
             inFlight.removeValue(forKey: key)
         } else {
@@ -353,10 +390,48 @@ public enum PageImageDecoder: Sendable {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize),
         ]
-        if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
-            return thumbnail
+        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return image.map(asOnPaper)
+    }
+
+    /// Draws a transparent image on white, as the server does with a page it resizes: the views behind a
+    /// page are black. One deeper than 8 bits a channel is drawn at 8, since the memory limits count four
+    /// bytes a pixel and the screen shows no more.
+    private static func asOnPaper(_ image: CGImage) -> CGImage {
+        let isOpaque = [.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
+        guard !isOpaque || image.bitsPerPixel > 32 else { return image }
+        let isGray = image.colorSpace?.model == .monochrome
+        let layout = isGray
+            ? CGImageAlphaInfo.none.rawValue
+            : CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let fallbackSpace = CGColorSpace(name: isGray ? CGColorSpace.genericGrayGamma2_2 : CGColorSpace.sRGB)
+        // Not every colour space can be drawn in at 8 bits.
+        for space in [image.colorSpace, fallbackSpace].compactMap({ $0 }) {
+            guard let context = CGContext(
+                data: nil,
+                width: image.width,
+                height: image.height,
+                bitsPerComponent: 8,
+                bytesPerRow: (image.width * (isGray ? 1 : 4) + 15) & ~15,
+                space: space,
+                bitmapInfo: layout
+            ) else { continue }
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(bounds)
+            context.interpolationQuality = .none
+            context.draw(image, in: bounds)
+            return context.makeImage() ?? image
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return image
+    }
+
+    /// Decodes a page at the size `config` gives a page of its shape, a strip wide enough to read.
+    public static func decodePage(from data: Data, config: PageDecodeConfig) -> CGImage? {
+        let size = probeDimensions(from: data)
+        let longEdge = size.map { config.decodedLongEdge(width: $0.width, height: $0.height) }
+        return decodeCGImage(from: data, maxPixelSize: longEdge ?? config.maxPixelSize)
     }
 
     /// Reads image pixel dimensions without full decode, applying EXIF orientation swaps.
@@ -381,34 +456,157 @@ public enum PageImageDecoder: Sendable {
 #endif
 
 #if canImport(UIKit)
-/// Thread-safe wrapper around `NSCache` allowing zero-hop synchronous lookups from `@MainActor`.
+/// Thread-safe store of decoded pages allowing zero-hop synchronous lookups from `@MainActor`.
+///
+/// Pages live in an `NSCache` at the size they came. What `StripPlan` keeps of the strips is held beside
+/// it, and the `NSCache` gives up the memory that takes.
 private final class DecodedImageMemoryCache: @unchecked Sendable {
-    private let cache: NSCache<NSString, UIImage>
+    private struct HeldStrip {
+        /// The page as it was first shown, too narrow to read. An `NSCache` short of memory does not drop
+        /// the page furthest from the reader first, and one dropped near them would be fetched again.
+        var page: UIImage?
+        var encoded: Data?
+        var image: UIImage?
 
-    init(config: PageDecodeConfig) {
+        var cost: Int {
+            [page, image].compactMap { $0 }.reduce(encoded?.count ?? 0) { $0 + DecodedImageMemoryCache.cost(of: $1) }
+        }
+    }
+
+    private let cache: NSCache<NSString, UIImage>
+    private let budget: Int
+    private let lock = NSLock()
+    private var costs: [PageCacheKey: Int] = [:]
+    private var strips: [PageCacheKey: HeldStrip] = [:]
+    private var stripsOnScreen: Set<PageCacheKey> = []
+    private var stripsWithPageKept: Set<PageCacheKey> = []
+    private let notificationCenter: NotificationCenter
+    private var observers: [any NSObjectProtocol] = []
+
+    init(config: PageDecodeConfig, notificationCenter: NotificationCenter) {
         let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = config.memoryBudgetBytes
         cache.countLimit = config.countLimit
         self.cache = cache
+        budget = config.memoryBudgetBytes
+        self.notificationCenter = notificationCenter
+        // An `NSCache` empties itself at these times. The strips beside it have to be let go by hand.
+        observers = [
+            UIApplication.didReceiveMemoryWarningNotification,
+            UIApplication.didEnterBackgroundNotification,
+        ].map { name in
+            notificationCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.dropStripsOffScreen()
+            }
+        }
     }
 
+    deinit {
+        observers.forEach(notificationCenter.removeObserver)
+    }
+
+    /// The page at reading width if it is held so, and else as it came.
     func image(for key: PageCacheKey) -> UIImage? {
-        cache.object(forKey: key.storageKey as NSString)
+        stripImage(for: key) ?? pageImage(for: key)
     }
 
-    func setImage(_ image: UIImage, for key: PageCacheKey) {
-        let cost: Int
-        if let cgImage = image.cgImage {
-            cost = cgImage.bytesPerRow * cgImage.height
-        } else {
-            let pixels = image.size.width * image.scale * image.size.height * image.scale
-            cost = max(1, Int(pixels * 4))
+    func pageImage(for key: PageCacheKey) -> UIImage? {
+        lock.withLock { strips[key]?.page } ?? cache.object(forKey: key.storageKey as NSString)
+    }
+
+    func setPageImage(_ image: UIImage, for key: PageCacheKey) {
+        let cost = Self.cost(of: image)
+        lock.withLock {
+            costs[key] = cost
+            if stripsWithPageKept.contains(key) { strips[key, default: HeldStrip()].page = image }
         }
         cache.setObject(image, forKey: key.storageKey as NSString, cost: cost)
     }
 
+    func stripImage(for key: PageCacheKey) -> UIImage? {
+        lock.withLock { strips[key]?.image }
+    }
+
+    func encodedStrip(for key: PageCacheKey) -> Data? {
+        lock.withLock { strips[key]?.encoded }
+    }
+
+    func holdStrip(_ image: UIImage, for key: PageCacheKey) {
+        lock.withLock { strips[key, default: HeldStrip()].image = image }
+    }
+
+    func holdEncodedStrip(_ data: Data, for key: PageCacheKey) {
+        lock.withLock { strips[key, default: HeldStrip()].encoded = data }
+    }
+
+    /// Memory left for strips beside the pages in `window`, which are fetched again if they do not fit.
+    func roomForStrips(besides window: [PageCacheKey]) -> Int {
+        max(0, budget - lock.withLock { pageCost(of: window) })
+    }
+
+    /// Lets go of every strip not named, and gives the other pages the memory that is left, or at least
+    /// what the ones in `window` take.
+    func keepStrips(
+        pages: Set<PageCacheKey>,
+        encoded: Set<PageCacheKey>,
+        decoded: Set<PageCacheKey>,
+        onScreen: Set<PageCacheKey>,
+        besides window: [PageCacheKey]
+    ) {
+        let limit = lock.withLock {
+            for key in Set(strips.keys).union(pages) {
+                let strip = strips[key]
+                let kept = HeldStrip(
+                    page: pages.contains(key) ? strip?.page ?? cache.object(forKey: key.storageKey as NSString) : nil,
+                    encoded: encoded.contains(key) ? strip?.encoded : nil,
+                    image: decoded.contains(key) ? strip?.image : nil
+                )
+                strips[key] = kept.cost > 0 ? kept : nil
+            }
+            stripsOnScreen = onScreen
+            stripsWithPageKept = pages
+            let held = strips.values.reduce(0) { $0 + $1.cost }
+            return min(budget, max(budget - held, pageCost(of: window.filter { !pages.contains($0) })))
+        }
+        // A limit of zero means none.
+        if cache.totalCostLimit != max(1, limit) { cache.totalCostLimit = max(1, limit) }
+    }
+
     func removeAll() {
         cache.removeAllObjects()
+        lock.withLock { strips.removeAll() }
+    }
+
+    private func dropStripsOffScreen() {
+        lock.withLock {
+            strips = strips.filter { stripsOnScreen.contains($0.key) }.mapValues {
+                HeldStrip(page: $0.page, image: $0.image)
+            }
+        }
+    }
+
+    /// One not decoded yet is taken to be as large as the largest, or the room would shrink as it comes in.
+    private func pageCost(of window: [PageCacheKey]) -> Int {
+        let guess = window.compactMap { costs[$0] }.max() ?? 0
+        return window.reduce(0) { $0 + (costs[$1] ?? guess) }
+    }
+
+    static func cost(of image: UIImage) -> Int {
+        if let cgImage = image.cgImage {
+            return cgImage.bytesPerRow * cgImage.height
+        }
+        let pixels = image.size.width * image.scale * image.size.height * image.scale
+        return max(1, Int(pixels * 4))
+    }
+}
+
+/// Decodes strips one at a time, across readers: decoding one takes its full size in memory for a moment.
+actor StripDecodeQueue {
+    static let shared = StripDecodeQueue()
+
+    func run(_ decode: @Sendable () -> UIImage?) throws -> UIImage? {
+        try Task.checkCancellation()
+        return autoreleasepool { decode() }
     }
 }
 
@@ -418,20 +616,61 @@ private final class DecodedImageMemoryCache: @unchecked Sendable {
 /// `UIImage.preparingForDisplay()`, coalesces duplicate in-flight loads with waiter-tracked
 /// cancellation, notifies listeners of decoded dimensions (for dynamic spread detection),
 /// and cancels stale prefetch tasks outside the active window.
+///
+/// A long strip is shown first as `pageData` gives it, decoded like any page and too narrow to read.
+/// Told which pages are on screen, the cache then decodes the strips there and next in line from their
+/// original pages, as `StripPlan` orders it, and hands each to the strip handler.
 public actor PagePrefetchCache {
     public typealias DimensionsHandler = @Sendable (_ key: PageCacheKey, _ width: Int, _ height: Int) -> Void
+    public typealias StripHandler = @Sendable (_ key: PageCacheKey, _ image: UIImage) -> Void
+
+    /// The pages on screen, the reader's own first, and where their edition comes from.
+    private struct Reading {
+        let pages: [Int]
+        let pageCount: Int
+        let editionKey: String
+        let provider: any PageProvider
+
+        func key(_ page: Int) -> PageCacheKey {
+            PageCacheKey(editionKey: editionKey, pageIndex: page)
+        }
+    }
+
+    private struct RunningStep {
+        let id: UUID
+        let editionKey: String
+        let step: StripPlan.Step
+        let task: Task<Void, Never>
+        /// Set when the app has been away since the step began, and its connection may be lost.
+        var wasAppAway = false
+    }
 
     public let config: PageDecodeConfig
     private let memoryCache: DecodedImageMemoryCache
     private let coordinator = PageLoadCoordinator<UIImage>()
     private var dimensionsHandler: DimensionsHandler?
+    private var stripHandler: StripHandler?
+
+    private var reading: Reading?
+    /// Every strip met so far, so that one returned to is known for what it is.
+    private var strips: [PageCacheKey: StripRecord] = [:]
+    /// Strips whose original turned out to be no wider than the page shown.
+    private var stripsShownWhole: Set<PageCacheKey> = []
+    /// Pages that have loaded or failed to at least once, strips or not.
+    private var pagesSettled: Set<PageCacheKey> = []
+    private var runningStep: RunningStep?
+    /// Set while originals cannot be had. Only pages on screen are asked for then.
+    private var isOriginalFetchFailing = false
+    /// Set from outside the actor, so that whatever already waits for its turn here finds it.
+    private let closed = OSAllocatedUnfairLock(initialState: false)
 
     public init(
         config: PageDecodeConfig = .default,
+        notificationCenter: NotificationCenter = .default,
         onDimensionsDecoded: DimensionsHandler? = nil
     ) {
         self.config = config
-        self.memoryCache = DecodedImageMemoryCache(config: config)
+        self.memoryCache = DecodedImageMemoryCache(config: config, notificationCenter: notificationCenter)
         self.dimensionsHandler = onDimensionsDecoded
     }
 
@@ -440,9 +679,24 @@ public actor PagePrefetchCache {
         dimensionsHandler = handler
     }
 
+    /// Sets or replaces the callback invoked whenever a strip has been decoded at reading width.
+    public func setStripHandler(_ handler: StripHandler?) {
+        stripHandler = handler
+    }
+
     /// Synchronous RAM cache check safe to call directly on `@MainActor` inside `cellForItemAt`.
     nonisolated public func cachedImage(editionKey: String, pageIndex: Int) -> UIImage? {
         memoryCache.image(for: PageCacheKey(editionKey: editionKey, pageIndex: pageIndex))
+    }
+
+    /// The page as `pageData` gave it, a strip included.
+    nonisolated public func cachedPage(editionKey: String, pageIndex: Int) -> UIImage? {
+        memoryCache.pageImage(for: PageCacheKey(editionKey: editionKey, pageIndex: pageIndex))
+    }
+
+    /// The page at reading width, if it is a strip and held so.
+    nonisolated public func cachedStrip(editionKey: String, pageIndex: Int) -> UIImage? {
+        memoryCache.stripImage(for: PageCacheKey(editionKey: editionKey, pageIndex: pageIndex))
     }
 
     /// Fetches and decodes a page off the main thread, coalescing with any existing load for the same key.
@@ -458,28 +712,15 @@ public actor PagePrefetchCache {
             return cached
         }
 
-        let maxPixelSize = config.maxPixelSize
         let cache = memoryCache
         let onDimensions = dimensionsHandler
 
         return try await coordinator.load(
             key: key,
             priority: priority,
-            operation: {
-                try Task.checkCancellation()
-                let data = try await provider.pageData(at: pageIndex)
-                try Task.checkCancellation()
-                guard !data.isEmpty else {
-                    throw PagePrefetchError.emptyData
-                }
-                guard let decoded = Self.decodeUIImage(from: data, maxPixelSize: maxPixelSize) else {
-                    throw PagePrefetchError.decodeFailed(pageIndex: pageIndex)
-                }
-                try Task.checkCancellation()
-                return decoded
-            },
+            operation: loadOperation(for: key, provider: provider),
             onComplete: { completedKey, decoded in
-                cache.setImage(decoded, for: completedKey)
+                cache.setPageImage(decoded, for: completedKey)
                 Self.notifyDimensions(decoded, key: completedKey, handler: onDimensions)
             }
         )
@@ -522,8 +763,8 @@ public actor PagePrefetchCache {
         )
 
         await coordinator.cancelPrefetches(keys: plan.toCancel)
+        await coordinator.adoptAsPrefetches(keys: inFlight.subtracting(plan.toCancel))
 
-        let maxPixelSize = config.maxPixelSize
         let cache = memoryCache
         let onDimensions = dimensionsHandler
 
@@ -531,21 +772,9 @@ public actor PagePrefetchCache {
             await coordinator.startPrefetch(
                 key: key,
                 priority: .utility,
-                operation: {
-                    try Task.checkCancellation()
-                    let data = try await provider.pageData(at: key.pageIndex)
-                    try Task.checkCancellation()
-                    guard !data.isEmpty else {
-                        throw PagePrefetchError.emptyData
-                    }
-                    guard let decoded = Self.decodeUIImage(from: data, maxPixelSize: maxPixelSize) else {
-                        throw PagePrefetchError.decodeFailed(pageIndex: key.pageIndex)
-                    }
-                    try Task.checkCancellation()
-                    return decoded
-                },
+                operation: loadOperation(for: key, provider: provider),
                 onComplete: { completedKey, decoded in
-                    cache.setImage(decoded, for: completedKey)
+                    cache.setPageImage(decoded, for: completedKey)
                     Self.notifyDimensions(decoded, key: completedKey, handler: onDimensions)
                 }
             )
@@ -559,13 +788,253 @@ public actor PagePrefetchCache {
 
     /// Cancels every in-flight task (both on-demand and prefetch) without purging already-decoded images.
     public func cancelAll() async {
+        stopStrips()
         await coordinator.cancelAll()
+    }
+
+    /// Whether the reader has closed, and nothing more is loaded for it.
+    nonisolated var isClosed: Bool { closed.withLock { $0 } }
+
+    /// Ends the cache's work for good. From this call on nothing begins, whatever was waiting to, and what is
+    /// under way is cancelled.
+    nonisolated func close() {
+        closed.withLock { $0 = true }
+        Task {
+            await setDimensionsHandler(nil)
+            await setStripHandler(nil)
+            await cancelAll()
+        }
     }
 
     /// Cancels all in-flight tasks and purges the decoded image cache.
     public func clearAll() async {
+        stopStrips()
         await coordinator.cancelAll()
         memoryCache.removeAll()
+    }
+
+    /// Fetches a page and decodes it like any other, a strip included, so that it shows soon.
+    private nonisolated func loadOperation(
+        for key: PageCacheKey,
+        provider: any PageProvider
+    ) -> @Sendable () async throws -> UIImage {
+        let maxPixelSize = config.maxPixelSize
+        let cache = memoryCache
+        return { [weak self] in
+            do {
+                try Task.checkCancellation()
+                guard self?.isClosed == false else { throw CancellationError() }
+                let held = cache.encodedStrip(for: key)
+                let data: Data
+                if let held {
+                    data = held
+                } else {
+                    data = try await provider.pageData(at: key.pageIndex)
+                    await self?.noteAnswer(from: key.editionKey)
+                }
+                try Task.checkCancellation()
+                guard !data.isEmpty else {
+                    throw PagePrefetchError.emptyData
+                }
+                guard let decoded = Self.decodePage(from: data, maxPixelSize: maxPixelSize) else {
+                    throw PagePrefetchError.decodeFailed(pageIndex: key.pageIndex)
+                }
+                try Task.checkCancellation()
+                await self?.notePage(
+                    key,
+                    data: data,
+                    shownSize: decoded.size,
+                    fittedLongEdge: held == nil ? provider.fittedLongEdge : nil
+                )
+                return decoded
+            } catch {
+                if !Task.isCancelled { await self?.noteFailedPage(key) }
+                throw error
+            }
+        }
+    }
+
+    // MARK: - Strips at reading width
+
+    /// Tells the cache which pages are on screen, the reader's own first, so that the strips there are
+    /// the first to be decoded wide enough to read.
+    public func setPagesOnScreen(
+        _ pages: [Int],
+        pageCount: Int,
+        editionKey: String,
+        provider: any PageProvider
+    ) {
+        let before = reading?.editionKey == editionKey ? reading?.pages ?? [] : []
+        if reading?.editionKey != editionKey { isOriginalFetchFailing = false }
+        let reading = Reading(pages: pages, pageCount: pageCount, editionKey: editionKey, provider: provider)
+        self.reading = reading
+        // A strip that was in view before its turn came is come to once it is the reader's own page.
+        for page in pages where !before.contains(page) || (page == pages.first && page != before.first) {
+            strips[reading.key(page)]?.retry(for: .visit)
+        }
+        advanceStrips()
+    }
+
+    /// Forgets which originals could not be had, for a reader who returns to the app. The system ends the
+    /// connections of an app it suspends, and the request under way may be found to have failed only now.
+    public func retryAfterAppWasAway() {
+        runningStep?.wasAppAway = true
+        isOriginalFetchFailing = false
+        for key in strips.keys { strips[key]?.forgetFailure() }
+        advanceStrips()
+    }
+
+    /// Records that the edition's server can be reached.
+    private func noteAnswer(from editionKey: String) {
+        for key in strips.keys where key.editionKey == editionKey {
+            strips[key]?.retry(for: .answer)
+        }
+    }
+
+    /// Records a page that could not be loaded. The strips around it no longer wait for it.
+    private func noteFailedPage(_ key: PageCacheKey) {
+        pagesSettled.insert(key)
+        advanceStrips()
+    }
+
+    /// Records a page that has loaded, and whether it is a strip shown too narrow to read. Without a
+    /// `fittedLongEdge` its data is the original already.
+    private func notePage(_ key: PageCacheKey, data: Data, shownSize: CGSize, fittedLongEdge: Int?) {
+        pagesSettled.insert(key)
+        if PageShape.isStrip(width: Int(shownSize.width), height: Int(shownSize.height)),
+           !stripsShownWhole.contains(key),
+           let size = PageImageDecoder.probeDimensions(from: data)
+        {
+            if let fittedLongEdge {
+                if size.height >= fittedLongEdge { strips[key] = strips[key] ?? StripRecord() }
+            } else {
+                holdOriginal(data, size: size, for: key, shownWidth: Int(shownSize.width))
+            }
+        }
+        advanceStrips()
+    }
+
+    private func holdOriginal(_ data: Data, size: (width: Int, height: Int), for key: PageCacheKey, shownWidth: Int) {
+        let longEdge = min(config.decodedLongEdge(width: size.width, height: size.height), size.height)
+        let width = size.width * longEdge / size.height
+        guard PageShape.isStrip(width: size.width, height: size.height), width > shownWidth else {
+            strips[key] = nil
+            stripsShownWhole.insert(key)
+            return
+        }
+        strips[key, default: StripRecord()].encodedBytes = data.count
+        strips[key]?.decodedBytes = width * longEdge * 4
+        // Without a place to read from there is nothing to say what to let go of again.
+        if reading != nil { memoryCache.holdEncodedStrip(data, for: key) }
+    }
+
+    /// Lets go of the strips the reader has left behind and takes the next step for the ones ahead.
+    private func advanceStrips() {
+        guard !isClosed, let reading, let readerPage = reading.pages.first, !strips.isEmpty else { return }
+        let window = SpreadLayoutCalculator.prefetchIndices(
+            around: readerPage,
+            pageCount: reading.pageCount,
+            radius: config.prefetchRadius
+        )
+        let windowKeys = window.map(reading.key)
+        // A failure is forgotten once the reader has gone, or one lost connection would last for good.
+        for key in strips.keys where !windowKeys.contains(key) {
+            strips[key]?.forgetFailure()
+        }
+
+        var records: [Int: StripRecord] = [:]
+        for (key, record) in strips where key.editionKey == reading.editionKey {
+            var record = record
+            record.holdsEncoded = memoryCache.encodedStrip(for: key) != nil
+            record.holdsDecoded = memoryCache.stripImage(for: key) != nil
+            records[key.pageIndex] = record
+        }
+        let running = runningStep.flatMap { $0.editionKey == reading.editionKey ? $0.step : nil }
+        let plan = StripPlan.compute(
+            pagesOnScreen: reading.pages,
+            pageCount: reading.pageCount,
+            radius: config.prefetchRadius,
+            strips: records,
+            running: running,
+            settled: Set((reading.pages + window).filter { pagesSettled.contains(reading.key($0)) }),
+            fetchesAhead: !isOriginalFetchFailing,
+            imageLimit: config.stripByteLimit,
+            room: memoryCache.roomForStrips(besides: windowKeys)
+        )
+        memoryCache.keepStrips(
+            pages: Set(windowKeys.filter { strips[$0] != nil }),
+            encoded: Set(plan.keptEncoded.map(reading.key)),
+            decoded: Set(plan.keptDecoded.map(reading.key)),
+            onScreen: Set(reading.pages.map(reading.key)),
+            besides: windowKeys
+        )
+        if let running, running == plan.next { return }
+        runningStep?.task.cancel()
+        runningStep = nil
+        if let next = plan.next { start(next, in: reading) }
+    }
+
+    private func start(_ step: StripPlan.Step, in reading: Reading) {
+        let id = UUID()
+        let task: Task<Void, Never>
+        switch step {
+        case let .fetch(page):
+            let provider = reading.provider
+            let key = reading.key(page)
+            task = Task.detached(priority: reading.pages.contains(page) ? .userInitiated : .utility) { [weak self] in
+                let data = try? await provider.originalPageData(at: page)
+                await self?.finishFetch(id, of: key, data: data)
+            }
+        case let .decode(page):
+            let key = reading.key(page)
+            let config = config
+            let encoded = memoryCache.encodedStrip(for: key)
+            // Never in the background: a page that comes on screen meanwhile waits for it.
+            task = Task.detached(priority: .userInitiated) { [weak self] in
+                let image = try? await StripDecodeQueue.shared.run {
+                    encoded.flatMap { PageImageDecoder.decodePage(from: $0, config: config) }.map(Self.prepared)
+                }
+                await self?.finishDecode(id, of: key, image: image)
+            }
+        }
+        runningStep = RunningStep(id: id, editionKey: reading.editionKey, step: step, task: task)
+    }
+
+    private func finishFetch(_ id: UUID, of key: PageCacheKey, data: Data?) {
+        guard let step = runningStep, step.id == id else { return }
+        runningStep = nil
+        if let data, let size = PageImageDecoder.probeDimensions(from: data) {
+            isOriginalFetchFailing = false
+            noteAnswer(from: key.editionKey)
+            let shownWidth = memoryCache.pageImage(for: key).map { Int($0.size.width) } ?? 0
+            holdOriginal(data, size: size, for: key, shownWidth: shownWidth)
+        } else if !step.wasAppAway {
+            let isRetry = strips[key]?.retries.isEmpty == false
+            // A strip that fails again may be the only one that does, so the others are still fetched ahead.
+            if !isRetry { isOriginalFetchFailing = true }
+            // One asked for ahead of time gets another chance when the reader comes to it.
+            if isRetry || reading?.pages.contains(key.pageIndex) == true { strips[key]?.failure = .fetch }
+        }
+        advanceStrips()
+    }
+
+    private func finishDecode(_ id: UUID, of key: PageCacheKey, image: UIImage?) {
+        guard runningStep?.id == id else { return }
+        runningStep = nil
+        if let image {
+            strips[key]?.decodedBytes = DecodedImageMemoryCache.cost(of: image)
+            memoryCache.holdStrip(image, for: key)
+            stripHandler?(key, image)
+        } else {
+            strips[key]?.failure = .decode
+        }
+        advanceStrips()
+    }
+
+    private func stopStrips() {
+        reading = nil
+        runningStep?.task.cancel()
+        runningStep = nil
     }
 
     private nonisolated static func notifyDimensions(
@@ -587,15 +1056,19 @@ public actor PagePrefetchCache {
         handler(key, width, height)
     }
 
-    private nonisolated static func decodeUIImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+    private nonisolated static func decodePage(from data: Data, maxPixelSize: Int) -> UIImage? {
         if let cgImage = PageImageDecoder.decodeCGImage(from: data, maxPixelSize: maxPixelSize) {
-            let image = UIImage(cgImage: cgImage)
-            return image.preparingForDisplay() ?? image
+            return prepared(cgImage)
         }
         if let fallback = UIImage(data: data) {
             return fallback.preparingForDisplay() ?? fallback
         }
         return nil
+    }
+
+    private nonisolated static func prepared(_ cgImage: CGImage) -> UIImage {
+        let image = UIImage(cgImage: cgImage)
+        return image.preparingForDisplay() ?? image
     }
 }
 #endif
