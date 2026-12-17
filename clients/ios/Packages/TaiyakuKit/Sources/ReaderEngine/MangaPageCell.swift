@@ -197,6 +197,42 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         return token
     }
 
+    var pages: [Int] { slot.pageIndices }
+
+    var showsError: Bool { !errorLabel.isHidden }
+
+    /// Pages of the cell's slot that have no image yet.
+    var pagesWithoutImage: [Int] {
+        pages.filter { image(forPage: $0) == nil }
+    }
+
+    /// The image the cell holds for a page, which can outlive the one in the cache.
+    func image(forPage pageIndex: Int) -> UIImage? {
+        imageView(forPage: pageIndex)?.image
+    }
+
+    private func imageView(forPage pageIndex: Int) -> UIImageView? {
+        switch slot {
+        case let .single(page):
+            return page == pageIndex ? leftImageView : nil
+        case let .pair(leading, trailing):
+            if pageIndex == leading {
+                return readingDirection == .rtl ? rightImageView : leftImageView
+            }
+            if pageIndex == trailing {
+                return readingDirection == .rtl ? leftImageView : rightImageView
+            }
+            return nil
+        }
+    }
+
+    /// Puts the same page at another resolution in place of the image shown. The layout and the zoom stay
+    /// as they are, so nothing moves under the reader.
+    func replaceImage(_ image: UIImage, forPage pageIndex: Int) {
+        guard let imageView = imageView(forPage: pageIndex), imageView.image != nil else { return }
+        imageView.image = image
+    }
+
     /// Applies an asynchronously decoded image if `expectedToken` still matches the cell.
     public func applyImage(_ image: UIImage, forPage pageIndex: Int, expectedToken: UUID) {
         guard configurationToken == expectedToken else { return }
