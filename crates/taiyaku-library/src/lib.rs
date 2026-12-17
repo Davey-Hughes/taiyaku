@@ -56,6 +56,7 @@ pub mod reach;
 pub mod reading_direction;
 pub mod relocate;
 pub mod rules;
+pub mod saves;
 pub mod scan;
 pub mod schedule;
 pub mod schema;
@@ -118,8 +119,8 @@ pub struct Progress {
 /// **Separate from [`Progress`], which is the write shape.** `Progress` is the
 /// body of `PUT /api/works/{work}/progress`, where `updated` is the store's to
 /// set: putting it on `Progress` would ask a client to invent a timestamp the
-/// server then ignores. Beside `at`, which only serve's read fills, the two
-/// are one field apart and that field is the whole distinction.
+/// server then ignores. Beside `at` and `save`, which only serve's read fills,
+/// the two are one field apart and that field is the whole distinction.
 ///
 /// **A sibling `taiyaku.progress.json` is the one place a time arrives from
 /// outside the store**, and it arrives as this crate's own export of these
@@ -150,6 +151,12 @@ pub struct Position {
     /// the slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<taiyaku_core::MemberPage>,
+    /// The id of the save that wrote the row, filled as `at` is, by
+    /// `state::progress_anchored_in` and `progress_anchored_for_reader` for
+    /// serve alone. Every other read leaves it out, and no import write reads
+    /// it: the next save names it to show it knew of the position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<String>,
     /// The original observation, subject to validation against the current reader view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<EndObservation>,

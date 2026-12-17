@@ -1417,3 +1417,26 @@ fn a_document_that_is_not_per_user_is_settled_by_the_marker_alone() {
         "ground truth is library-wide, so no user owns it"
     );
 }
+
+#[test]
+fn an_exported_progress_document_names_no_save() {
+    let dir = tempdir();
+    let library = crate::Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let id = a_work_with_notes_and_progress(&conn, &dir);
+    let stored = crate::test_support::save_id(&conn, THE_READER, id, "raw")
+        .expect("the fixture's position carries an id");
+
+    conn.execute(
+        "UPDATE progress SET end_observation = ?1 WHERE work_id = ?2",
+        rusqlite::params![r#"{"kind":"epub","revision":"epub-v1:x:1"}"#, id],
+    )
+    .expect("an observed end, which makes the document the version that carries `end`");
+
+    work(&conn, id, THE_READER, None).expect("export");
+
+    let text = std::fs::read_to_string(dir.path().join("taiyaku.progress.json")).expect("reads");
+    assert!(text.contains("\"taiyaku_progress\": 2"), "{text}");
+    assert!(!text.contains("\"save\""), "{text}");
+    assert!(!text.contains(&stored), "{text}");
+}

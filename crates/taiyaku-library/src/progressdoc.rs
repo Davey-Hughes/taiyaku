@@ -101,6 +101,7 @@ impl<'de> Deserialize<'de> for ProgressDoc {
                         slot: p.slot,
                         updated: p.updated,
                         at: p.at,
+                        save: None,
                         end: None,
                     })
                     .collect(),

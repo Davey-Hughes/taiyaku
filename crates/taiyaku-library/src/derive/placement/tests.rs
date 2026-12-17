@@ -4725,7 +4725,18 @@ fn a_position_past_placed_chapters_counts_the_volume_read() {
                 page: 1,
                 half: None,
             };
-            let mut expected = vec![place[0].clone(), a_mark(1, v01, "fan", 3, &end, updated)];
+            let mut expected = vec![
+                place[0].clone(),
+                a_mark(
+                    1,
+                    v01,
+                    "fan",
+                    3,
+                    &end,
+                    updated,
+                    &crate::test_support::save_id(&conn, 1, v01, "fan").expect("an id"),
+                ),
+            ];
             expected.sort_by_key(work_id_of);
             expected
         } else {

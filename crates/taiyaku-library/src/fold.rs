@@ -2510,9 +2510,9 @@ fn move_positions(
     conn.execute(
         "INSERT INTO progress
            (user_id, work_id, edition, slot, updated, completed_at, read_count,
-            at_sha256, at_nth, at_page, at_half, end_observation)
+            at_sha256, at_nth, at_page, at_half, end_observation, save_id)
          SELECT user_id, ?2, ?4, slot, updated, completed_at, read_count,
-                at_sha256, at_nth, at_page, at_half, end_observation
+                at_sha256, at_nth, at_page, at_half, end_observation, save_id
            FROM progress WHERE work_id = ?1 AND edition = ?3
          ON CONFLICT(user_id, work_id, edition) DO UPDATE SET
            slot = excluded.slot,
@@ -2523,7 +2523,8 @@ fn move_positions(
            at_nth = excluded.at_nth,
            at_page = excluded.at_page,
            at_half = excluded.at_half,
-           end_observation = excluded.end_observation
+           end_observation = excluded.end_observation,
+           save_id = excluded.save_id
          WHERE excluded.updated > progress.updated",
         rusqlite::params![from_work, into_work, from_key, into_key],
     )

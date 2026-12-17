@@ -557,9 +557,9 @@ fn land(
         (Row::Position { user_id }, How::Copy) => conn.execute(
             "INSERT INTO progress
                (user_id, work_id, edition, slot, updated, completed_at, read_count,
-                at_sha256, at_nth, at_page, at_half, end_observation)
+                at_sha256, at_nth, at_page, at_half, end_observation, save_id)
              SELECT user_id, ?1, ?2, ?3, updated, completed_at, read_count,
-                    at_sha256, at_nth, at_page, at_half, end_observation
+                    at_sha256, at_nth, at_page, at_half, end_observation, save_id
                FROM progress WHERE user_id = ?4 AND work_id = ?5 AND edition = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, from_key],
         ),

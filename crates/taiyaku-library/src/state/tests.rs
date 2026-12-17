@@ -3332,3 +3332,539 @@ fn copies_aside_picks_the_earliest_offset_and_prefers_a_chapter_match() {
         "sp_chap clamps to aa's last page rather than spilling into xx"
     );
 }
+
+#[test]
+fn every_write_of_a_position_gives_it_a_new_id() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let at = |conn: &Connection| {
+        crate::test_support::save_id(conn, 1, work, "raw-mono")
+            .expect("a written position has an id")
+    };
+    let progress = Progress {
+        edition: "raw-mono".into(),
+        slot: 2,
+    };
+    put_progress_at(&conn, work, 1, &progress, None, Numbering::Store).unwrap();
+    let mut ids = vec![at(&conn)];
+    for _ in 0..2 {
+        put_progress_in_order(
+            &conn,
+            library.progress_order(),
+            Arrival::next(),
+            work,
+            1,
+            &progress,
+            Numbering::Store,
+        )
+        .unwrap();
+        ids.push(at(&conn));
+    }
+    for (i, id) in ids.iter().enumerate() {
+        assert!(
+            id.len() == 32 && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+            "{id}"
+        );
+        assert!(!ids[..i].contains(id), "three writes, three ids: {ids:?}");
+    }
+}
+
+fn a_save_id(id: &str) -> SaveId {
+    SaveId::try_from(id.to_string()).expect("a valid save id")
+}
+
+/// The saves `ids` known on `raw-mono`, the edition [`a_work`] has.
+fn knew(ids: &[&str]) -> Knew {
+    let ids = ids.iter().map(|id| (*id).to_string()).collect();
+    Knew::try_from(BTreeMap::from([("raw-mono".to_string(), ids)])).expect("valid ids")
+}
+
+fn on_raw_mono(slot: u32) -> Progress {
+    Progress {
+        edition: "raw-mono".into(),
+        slot,
+    }
+}
+
+/// Reader 1's `slot` on `raw-mono` as the save `id`, from a client that knew
+/// the saves `known` there and is shown every position.
+fn put_checked(
+    conn: &Connection,
+    order: &ProgressOrder,
+    arrival: Arrival,
+    work: i64,
+    slot: u32,
+    (id, known): (&str, &[&str]),
+) -> Checked {
+    put_checked_progress(
+        conn,
+        order,
+        arrival,
+        work,
+        1,
+        Put::Place(&on_raw_mono(slot)),
+        Some(&a_save_id(id)),
+        Some(&knew(known)),
+        Numbering::Store,
+        |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
+        |_, _| Ok(None),
+    )
+    .expect("a checked save is answered")
+}
+
+/// Every column of every position, as stored.
+fn stored_rows(conn: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = conn
+        .prepare("SELECT * FROM progress ORDER BY user_id, work_id, edition")
+        .expect("prepares the read of every column");
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+        .and_then(Iterator::collect)
+        .expect("reads every column")
+}
+
+/// The answer is what the account was shown, not the rows: the slot shown here
+/// is in no row. The refusal leaves no arrival either, so a save that arrived
+/// before it is still written.
+#[test]
+fn a_refused_save_changes_nothing() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let order = library.progress_order();
+    let end = EndObservation::Comic {
+        at: an_anchor("deadbeef", 0, 299, None),
+    };
+    put_progress_at_with_end(
+        &conn,
+        work,
+        1,
+        &on_raw_mono(299),
+        Some("2026-01-02 00:00:00"),
+        Numbering::Store,
+        Some(&end),
+    )
+    .expect("a finished position");
+    conn.execute(
+        "UPDATE progress SET completed_at = '2026-01-01', read_count = 3, save_id = 'w1'",
+        [],
+    )
+    .expect("its reading history");
+    let before = stored_rows(&conn);
+    let mut shown = progress_anchored_in(&conn, work, 1, Numbering::Store).expect("positions");
+    shown[0].slot = 7;
+    let (earlier, refused) = (Arrival::next(), Arrival::next());
+
+    let answer = put_checked_progress(
+        &conn,
+        order,
+        refused,
+        work,
+        1,
+        Put::Place(&on_raw_mono(12)),
+        Some(&a_save_id("p1")),
+        Some(&knew(&["w0"])),
+        Numbering::Store,
+        |_| Ok(shown.clone()),
+        |_, _| panic!("a refused save's end must not be evaluated"),
+    );
+
+    assert_eq!(answer, Ok(Checked::Refused(shown)));
+    assert_eq!(stored_rows(&conn), before);
+    assert_eq!(
+        put_in_order(&conn, order, earlier, (1, work), 4),
+        Ok(Landed::Written)
+    );
+}
+
+/// The position already stored is one the account is not shown, so the save
+/// need not know it.
+#[test]
+fn a_checked_save_stores_its_id_and_its_evidence() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    put_progress(&conn, work, 1, &on_raw_mono(3)).expect("a position not shown");
+
+    let answer = put_checked_progress(
+        &conn,
+        library.progress_order(),
+        Arrival::next(),
+        work,
+        1,
+        Put::Place(&on_raw_mono(299)),
+        Some(&a_save_id("p1")),
+        Some(&knew(&[])),
+        Numbering::Store,
+        |_| Ok(Vec::new()),
+        |_, at| Ok(at.cloned().map(|at| EndObservation::Comic { at })),
+    );
+
+    assert_eq!(answer, Ok(Checked::Stored));
+    let held = progress_anchored_in(&conn, work, 1, Numbering::Store).expect("positions");
+    let end = EndObservation::Comic {
+        at: an_anchor("deadbeef", 0, 299, None),
+    };
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].slot, held[0].save.as_deref(), &held[0].end),
+        (299, Some("p1"), &Some(end))
+    );
+}
+
+/// Neither kind of retry writes or leaves an arrival, so a save that arrived
+/// between the first send and the retry is still written.
+#[test]
+fn a_landed_retry_writes_nothing() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let order = library.progress_order();
+    let [first, between, retry, same_page_retry] = [(); 4].map(|()| Arrival::next());
+    assert_eq!(
+        put_checked(&conn, order, first, work, 299, ("p1", &[])),
+        Checked::Stored
+    );
+    conn.execute("UPDATE progress SET updated = '2026-01-02 00:00:00'", [])
+        .expect("sets the time back");
+    let before = stored_rows(&conn);
+    let place = on_raw_mono(299);
+    let at = an_anchor("deadbeef", 0, 299, None);
+
+    for (arrival, put) in [
+        (retry, Put::Place(&place)),
+        (
+            same_page_retry,
+            Put::SamePage {
+                edition: "raw-mono",
+                at: &at,
+            },
+        ),
+    ] {
+        let answer = put_checked_progress(
+            &conn,
+            order,
+            arrival,
+            work,
+            1,
+            put,
+            Some(&a_save_id("p1")),
+            Some(&knew(&[])),
+            Numbering::Store,
+            |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
+            |_, _| panic!("a landed save's end must not be evaluated"),
+        );
+        assert_eq!(answer, Ok(Checked::Stored), "{put:?}");
+        assert_eq!(stored_rows(&conn), before, "{put:?}");
+    }
+
+    assert_eq!(
+        put_in_order(&conn, order, between, (1, work), 4),
+        Ok(Landed::Written)
+    );
+}
+
+/// The second save knew the first, so it replaces it even where it arrived
+/// first; the first did not know the second, so it never does.
+#[test]
+fn a_readers_own_saves_end_at_the_newest_in_either_landing_order() {
+    for (arrives_first, lands_first) in [("s1", "s1"), ("s1", "s2"), ("s2", "s1"), ("s2", "s2")] {
+        let case = format!("{arrives_first} arrived first, {lands_first} landed first");
+        let library = Library::open_in_memory().expect("library");
+        let conn = library.conn();
+        let work = a_work(&conn);
+        let order = library.progress_order();
+        let [w, earlier, later] = [(); 3].map(|()| Arrival::next());
+        let (at_s1, at_s2) = if arrives_first == "s1" {
+            (earlier, later)
+        } else {
+            (later, earlier)
+        };
+        let s1 = || put_checked(&conn, order, at_s1, work, 11, ("s1", &["w"]));
+        let s2 = || put_checked(&conn, order, at_s2, work, 12, ("s2", &["w", "s1"]));
+        let held = || progress_anchored_in(&conn, work, 1, Numbering::Store).expect("positions");
+        assert_eq!(
+            put_checked(&conn, order, w, work, 10, ("w", &[])),
+            Checked::Stored
+        );
+
+        if lands_first == "s1" {
+            assert_eq!(s1(), Checked::Stored, "{case}");
+            assert_eq!(s2(), Checked::Stored, "{case}");
+        } else {
+            assert_eq!(s2(), Checked::Stored, "{case}");
+            assert_eq!(s1(), Checked::Refused(held()), "{case}");
+        }
+
+        let held = held();
+        assert_eq!(held.len(), 1, "{case}");
+        assert_eq!(
+            (held[0].slot, held[0].save.as_deref()),
+            (12, Some("s2")),
+            "{case}"
+        );
+    }
+}
+
+/// A checked save may replace one that arrived after it. An unchecked save
+/// that arrived between the two is still older than what was written.
+#[test]
+fn an_arrival_never_goes_back() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let order = library.progress_order();
+    let [a, b, c] = [(); 3].map(|()| Arrival::next());
+
+    assert_eq!(
+        put_checked(&conn, order, c, work, 10, ("c", &[])),
+        Checked::Stored
+    );
+    assert_eq!(
+        put_checked(&conn, order, a, work, 11, ("a", &["c"])),
+        Checked::Stored
+    );
+
+    assert_eq!(
+        put_in_order(&conn, order, b, (1, work), 12),
+        Ok(Landed::Superseded)
+    );
+    assert_eq!(held_slot(&conn, (1, work)), Some(11));
+}
+
+/// The row keeps its time, its history and its evidence. One that names
+/// another page by now, or is gone, refuses the save and takes no arrival. The
+/// same page in another reader's row or another work's is not touched, and a
+/// save that sends no id still gives the row a new one.
+#[test]
+fn the_same_page_takes_only_the_id() {
+    use rusqlite::types::Value;
+
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    conn.execute(
+        "INSERT INTO work (content_key, slug, title, reading, hub)
+         SELECT 'second-content', 'second-work', 'Second', reading, hub FROM work",
+        [],
+    )
+    .expect("a second work");
+    let second = conn.last_insert_rowid();
+    let order = library.progress_order();
+    for place in [(work, 1), (work, 2), (second, 1)] {
+        a_place_on(&conn, place, "raw-mono", 7, ("gone", 3));
+    }
+    conn.execute(
+        r#"UPDATE progress SET completed_at = '2026-01-01', read_count = 3, save_id = 'w1',
+             end_observation = '{"kind":"comic","at":{"sha256":"gone","nth":0,"page":3}}'
+           WHERE user_id = 1 AND work_id = ?1"#,
+        [work],
+    )
+    .expect("its id, history and evidence");
+    let before = stored_rows(&conn);
+    let shown = progress_anchored_in(&conn, work, 1, Numbering::Store).expect("positions");
+    let [earlier, same, unnamed, between, refused] = [(); 5].map(|()| Arrival::next());
+    let put = |arrival, edition, at: &MemberPage, save: Option<&SaveId>| {
+        put_checked_progress(
+            &conn,
+            order,
+            arrival,
+            work,
+            1,
+            Put::SamePage { edition, at },
+            save,
+            Some(&knew(&["w1", "p1"])),
+            Numbering::Store,
+            |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
+            |_, _| panic!("a page on no slot has no end to evaluate"),
+        )
+        .expect("a checked save is answered")
+    };
+    let p1 = a_save_id("p1");
+
+    for (edition, at) in [
+        ("raw-mono", an_anchor("other", 0, 3, None)),
+        ("raw-mono", an_anchor("gone", 1, 3, None)),
+        ("raw-mono", an_anchor("gone", 0, 4, None)),
+        ("raw-mono", an_anchor("gone", 0, 3, Some(Half::Left))),
+        ("en", an_anchor("gone", 0, 3, None)),
+    ] {
+        assert_eq!(
+            put(refused, edition, &at, Some(&p1)),
+            Checked::Refused(shown.clone()),
+            "{edition} {at:?}"
+        );
+        assert_eq!(stored_rows(&conn), before, "{edition} {at:?}");
+    }
+
+    let at = an_anchor("gone", 0, 3, None);
+    assert_eq!(put(same, "raw-mono", &at, Some(&p1)), Checked::Stored);
+    let mut renamed = before;
+    for value in renamed.iter_mut().flatten() {
+        if *value == Value::Text("w1".into()) {
+            *value = Value::Text("p1".into());
+        }
+    }
+    assert_eq!(stored_rows(&conn), renamed);
+
+    assert_eq!(put(unnamed, "raw-mono", &at, None), Checked::Stored);
+    let id = crate::test_support::save_id(&conn, 1, work, "raw-mono");
+    assert!(id.as_deref().is_some_and(|id| id != "p1"), "{id:?}");
+    assert_eq!(
+        put_in_order(&conn, order, earlier, (1, work), 4),
+        Ok(Landed::Superseded)
+    );
+    assert_eq!(
+        put_in_order(&conn, order, between, (1, work), 4),
+        Ok(Landed::Written)
+    );
+}
+
+/// Reader 1's `put` as the save `id`, from a client that sent no list and is
+/// shown every position.
+fn put_unlisted(
+    conn: &Connection,
+    order: &ProgressOrder,
+    arrival: Arrival,
+    work: i64,
+    put: Put<'_>,
+    id: &str,
+) -> Checked {
+    put_checked_progress(
+        conn,
+        order,
+        arrival,
+        work,
+        1,
+        put,
+        Some(&a_save_id(id)),
+        None,
+        Numbering::Store,
+        |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
+        |_, _| Ok(None),
+    )
+    .expect("a save that sent its id is answered")
+}
+
+/// A 204 would tell the finish's client that the finish is stored. Whether the
+/// turn that landed first is another device's or the reader's own shows in the
+/// id the client is answered.
+#[test]
+fn a_finish_without_a_list_is_refused_where_a_later_save_stands() {
+    for (later, known) in [("t1", ["w1"].as_slice()), ("p2", &["w1", "f1"])] {
+        let library = Library::open_in_memory().expect("library");
+        let conn = library.conn();
+        let work = a_work(&conn);
+        let order = library.progress_order();
+        let [w, finish, turn] = [(); 3].map(|()| Arrival::next());
+        assert_eq!(
+            put_checked(&conn, order, w, work, 10, ("w1", &[])),
+            Checked::Stored
+        );
+        assert_eq!(
+            put_checked(&conn, order, turn, work, 12, (later, known)),
+            Checked::Stored
+        );
+        conn.execute("UPDATE progress SET updated = '2026-01-02 00:00:00'", [])
+            .expect("sets the time back");
+        let before = stored_rows(&conn);
+
+        let place = on_raw_mono(299);
+        let answer = put_unlisted(&conn, order, finish, work, Put::Place(&place), "f1");
+
+        let Checked::Refused(positions) = answer else {
+            panic!("{later}: the finish was answered as stored");
+        };
+        assert_eq!(positions.len(), 1, "{later}");
+        assert_eq!(
+            (positions[0].slot, positions[0].save.as_deref()),
+            (12, Some(later))
+        );
+        assert_eq!(stored_rows(&conn), before, "{later}");
+    }
+}
+
+/// Written again, the finish would take the time of its retry and go ahead of
+/// the turn made since in another edition, where the reader is.
+#[test]
+fn a_landed_retry_without_a_list_writes_nothing() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let order = library.progress_order();
+    let [first, overtaken, turn, retry] = [(); 4].map(|()| Arrival::next());
+    let place = on_raw_mono(299);
+    let finish = |arrival| put_unlisted(&conn, order, arrival, work, Put::Place(&place), "f1");
+    assert_eq!(finish(first), Checked::Stored);
+    let en = Progress {
+        edition: "en".into(),
+        slot: 3,
+    };
+    assert_eq!(
+        put_progress_in_order(&conn, order, turn, work, 1, &en, Numbering::Store),
+        Ok(Landed::Written)
+    );
+    conn.execute_batch(
+        "UPDATE progress SET updated = '2026-01-01 00:00:00' WHERE edition = 'raw-mono';
+         UPDATE progress SET updated = '2026-01-02 00:00:00' WHERE edition = 'en';",
+    )
+    .expect("sets the times back");
+    let before = stored_rows(&conn);
+
+    for (case, arrival) in [("overtaken", overtaken), ("the newest arrival", retry)] {
+        assert_eq!(finish(arrival), Checked::Stored, "{case}");
+        assert_eq!(stored_rows(&conn), before, "{case}");
+    }
+}
+
+/// The client knew nothing of the stored place. The row takes the id and keeps
+/// the rest, unless a later save stands or it names another page by now.
+#[test]
+fn a_lost_page_takes_the_id_of_a_save_without_a_list() {
+    use rusqlite::types::Value;
+
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let order = library.progress_order();
+    a_place_on(&conn, (work, 1), "raw-mono", 7, ("gone", 3));
+    conn.execute(
+        "UPDATE progress SET completed_at = '2026-01-01', read_count = 3, save_id = 'w1'",
+        [],
+    )
+    .expect("its id and history");
+    let mut rows = stored_rows(&conn);
+    let [overtaken, first, moved] = [(); 3].map(|()| Arrival::next());
+    let put = |arrival, page, id| {
+        let at = an_anchor("gone", 0, page, None);
+        let edition = "raw-mono";
+        put_unlisted(
+            &conn,
+            order,
+            arrival,
+            work,
+            Put::SamePage { edition, at: &at },
+            id,
+        )
+    };
+
+    assert_eq!(put(first, 3, "f1"), Checked::Stored);
+    for value in rows.iter_mut().flatten() {
+        if *value == Value::Text("w1".into()) {
+            *value = Value::Text("f1".into());
+        }
+    }
+    assert_eq!(stored_rows(&conn), rows);
+
+    let shown = progress_anchored_in(&conn, work, 1, Numbering::Store).expect("positions");
+    for (case, arrival, page) in [("overtaken", overtaken, 3), ("another page", moved, 4)] {
+        assert_eq!(
+            put(arrival, page, "f2"),
+            Checked::Refused(shown.clone()),
+            "{case}"
+        );
+        assert_eq!(stored_rows(&conn), rows, "{case}");
+    }
+}

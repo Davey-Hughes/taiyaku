@@ -2679,6 +2679,8 @@ fn a_stamp_giving_both_copies_one_digest_keeps_each_copys_rows() {
     let copies = listed_twice();
     let conn = copies.fixture.conn();
     let work_id = copies.fixture.work_id;
+    let id = crate::test_support::save_id(&conn, 1, work_id, "raw");
+    assert!(id.is_some(), "the fixture's position carries an id");
     record_digests(
         &conn,
         work_id,
@@ -2688,6 +2690,11 @@ fn a_stamp_giving_both_copies_one_digest_keeps_each_copys_rows() {
         ],
     );
 
+    assert_eq!(
+        crate::test_support::save_id(&conn, 1, work_id, "raw"),
+        id,
+        "a re-keyed position keeps its id"
+    );
     assert_eq!(
         (notes_on(&conn, work_id), positions_on(&conn, work_id)),
         (

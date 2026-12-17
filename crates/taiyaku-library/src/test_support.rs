@@ -20,6 +20,21 @@ use rusqlite::Connection;
 use crate::Library;
 use crate::progress::{Step, Watch};
 
+/// The id of the save behind a position, read by SQL: `None` only for a
+/// position whose id is NULL.
+///
+/// # Panics
+///
+/// If there is no such position, or the read fails.
+pub fn save_id(conn: &Connection, user: i64, work: i64, edition: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT save_id FROM progress WHERE user_id = ?1 AND work_id = ?2 AND edition = ?3",
+        rusqlite::params![user, work, edition],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|e| panic!("reading the save id of edition `{edition}`: {e}"))
+}
+
 /// Link directory `root_id` into library `library_id` as well, by SQL: for a
 /// fixture whose directory need not exist, so cannot be linked by the add.
 ///

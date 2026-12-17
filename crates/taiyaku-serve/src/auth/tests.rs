@@ -3438,7 +3438,6 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
                         &work,
                         merged.user_id(reader),
                         &work.sidecar(),
-                        None,
                     )
                     .expect("reads progress")
                     .into_iter()
@@ -4233,8 +4232,8 @@ fn a_reader_may_stamp_only_when_the_column_says_so() {
 /// `Mutex<Connection>` (`taiyaku-library/src/lib.rs`): a lock a spawned thread
 /// can hold for a controlled span, and any handler that calls `library.conn()`
 /// inside its `spawn_blocking` closure blocks on it for as long as the guard is
-/// held. `get_progress` does exactly that (`crate::progress::load` →
-/// `library.conn()`), so the mutex serves as the controlled block.
+/// held. `get_progress` does exactly that (`library.read()`, which is
+/// `library.conn()` in memory), so the mutex serves as the controlled block.
 ///
 /// **The block's release is gated on the canary, not a fixed sleep.** A fixed
 /// sleep shorter than the watchdog's own deadline would let an unwrapped

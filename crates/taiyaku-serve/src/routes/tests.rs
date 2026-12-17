@@ -328,7 +328,7 @@ async fn progress_round_trips_through_the_api() {
 
     // Pin the exact shape at both levels: the top-level object carries
     // exactly `positions`, and each element of it carries exactly edition,
-    // slot, updated and at — no other top-level field, and no field leaking
+    // slot, updated, at and save — no other top-level field, and no field leaking
     // into (or missing from) an element.
     let top_keys: std::collections::HashSet<_> = doc
         .as_object()
@@ -351,9 +351,10 @@ async fn progress_round_trips_through_the_api() {
             "edition".to_string(),
             "slot".to_string(),
             "updated".to_string(),
-            "at".to_string()
+            "at".to_string(),
+            "save".to_string()
         ]),
-        "each position must have exactly edition, slot, updated and at fields"
+        "each position must have exactly edition, slot, updated, at and save fields"
     );
 
     assert_eq!(entry["edition"].as_str().unwrap(), "raw");
@@ -545,6 +546,480 @@ async fn the_last_slot_of_a_spread_carrying_edition_is_in_range() {
         StatusCode::NO_CONTENT,
         "4 pages with one spread is 5 slots, so slot 4 is the last one: {message}"
     );
+}
+
+/// A save that sends `save` or `knew`, over one scanned work whose editions
+/// `raw` and `en` have four pages each.
+mod a_checked_save {
+    use super::*;
+    use crate::test_support::{self, Fixture};
+    use axum::http::Method;
+    use serde::Deserialize as _;
+    use serde_json::{Value, json};
+    use taiyaku_library::{
+        saves::{Knew, SaveId},
+        state,
+    };
+
+    /// Long enough for a save to pass the guard and take its arrival in the
+    /// handler, which has to come before the arrival of what overtakes it.
+    const ARRIVED: std::time::Duration = std::time::Duration::from_millis(500);
+
+    struct Served {
+        router: Router,
+        state: Arc<crate::ServeState>,
+        uri: String,
+        _fixture: Fixture,
+    }
+
+    struct Answer {
+        status: StatusCode,
+        content_type: Option<String>,
+        body: String,
+    }
+
+    impl Answer {
+        async fn of(response: Response) -> Self {
+            Self {
+                status: response.status(),
+                content_type: response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .map(|kind| kind.to_str().expect("a content type is text").to_owned()),
+                body: test_support::body_string(response).await,
+            }
+        }
+    }
+
+    /// A position as stored: its edition, slot, time and save id.
+    type Stored = (String, u32, String, String);
+
+    impl Served {
+        fn new() -> Self {
+            let (router, state, fixture, slug) =
+                test_support::router_over_a_live_library_with_an_edge();
+            Self {
+                router,
+                state,
+                uri: format!("/api/works/{slug}/progress"),
+                _fixture: fixture,
+            }
+        }
+
+        /// Over a fixed registry's work that the store has no row for.
+        fn never_imported() -> Self {
+            let fixture = Fixture::new("checked-save-no-row");
+            let state = Arc::new(test_support::state(&fixture));
+            assert_eq!(work_rows(&state), 0, "the fixture: no work row");
+            Self {
+                router: build_router(Arc::clone(&state)),
+                state,
+                uri: "/api/works/t/progress".to_owned(),
+                _fixture: fixture,
+            }
+        }
+
+        async fn put(&self, body: &Value) -> Answer {
+            self.put_raw(&body.to_string()).await
+        }
+
+        async fn put_raw(&self, body: &str) -> Answer {
+            Answer::of(test_support::send_raw(&self.router, Method::PUT, &self.uri, body).await)
+                .await
+        }
+
+        /// The answer to `body`, sent first, where `later` arrived after it
+        /// and was written before it. It waits for the work's document
+        /// meanwhile, which `later` must not read.
+        #[expect(
+            clippy::result_large_err,
+            reason = "the closure's `Err` is the `Response` `Work::update` answers with"
+        )]
+        async fn overtaken(&self, body: &Value, later: impl AsyncFnOnce()) -> Answer {
+            let work = Arc::clone(&self.state.works.snapshot()[0]);
+            let (held, holds) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _ = work.update(|document| {
+                    held.send(()).expect("the test waits for the lock");
+                    // An error is the test's own panic, which ends the hold too.
+                    let _ = released.recv();
+                    Ok((Arc::clone(document), ()))
+                });
+            });
+            holds.recv().expect("the document is held");
+
+            let (router, uri, body) = (self.router.clone(), self.uri.clone(), body.to_string());
+            let waiting = tokio::spawn(async move {
+                let response = test_support::send_raw(&router, Method::PUT, &uri, &body).await;
+                Answer::of(response).await
+            });
+            tokio::time::sleep(ARRIVED).await;
+            later().await;
+            let answered = waiting.is_finished();
+            drop(release);
+            holder.join().expect("the holder ends");
+            let answer = waiting.await.expect("the save ran");
+            assert!(!answered, "answered before `later`: {}", answer.body);
+            answer
+        }
+
+        /// `slot` of `raw` written as the save `id` of a client that knew the
+        /// saves `knew`, past the route, which would wait for the document.
+        fn writes(&self, slot: u32, id: &str, knew: &Value) {
+            let (library, work) = (&self.state.library, self.work());
+            let answer = state::put_checked_progress(
+                &library.conn(),
+                library.progress_order(),
+                state::Arrival::next(),
+                work,
+                1,
+                Put::Place(&crate::Progress {
+                    edition: "raw".into(),
+                    slot,
+                }),
+                Some(&SaveId::try_from(id.to_owned()).expect("a valid id")),
+                Some(&Knew::deserialize(knew).expect("valid ids")),
+                state::Numbering::Store,
+                |tx| state::progress_anchored_in(tx, work, 1, state::Numbering::Store),
+                |_, _| Ok(None),
+            )
+            .expect("the save is answered");
+            assert_eq!(answer, Checked::Stored, "{id}");
+        }
+
+        fn work(&self) -> i64 {
+            self.state
+                .library
+                .conn()
+                .query_row("SELECT id FROM work", [], |row| row.get(0))
+                .expect("the one work")
+        }
+
+        async fn marks_unread(&self) {
+            let marked = test_support::send_json(
+                &self.router,
+                Method::POST,
+                "/api/library/marks",
+                &json!({ "action": "unread", "works": [self.work()], "series": [] }),
+            )
+            .await;
+            assert_eq!(marked.status(), StatusCode::NO_CONTENT);
+            assert_eq!(self.stored(), [], "the fixture: marked unread");
+        }
+
+        /// `body` saved, which must be answered 204.
+        async fn saves(&self, body: &Value) {
+            let answer = self.put(body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::NO_CONTENT,
+                "{body}: {}",
+                answer.body
+            );
+        }
+
+        /// `body` must be refused with the next read's body, which is returned.
+        async fn refuses(&self, body: &Value) -> Value {
+            let answer = self.put(body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::CONFLICT,
+                "{body}: {}",
+                answer.body
+            );
+            assert_eq!(answer.content_type.as_deref(), Some("application/json"));
+            let next = test_support::body_string(test_support::get(&self.router, &self.uri).await);
+            assert_eq!(answer.body, next.await, "{body}: the next read's body");
+            serde_json::from_str(&answer.body).expect("a progress document")
+        }
+
+        async fn sent(&self) -> Value {
+            test_support::get_json(&self.router, &self.uri).await
+        }
+
+        fn stored(&self) -> Vec<Stored> {
+            self.state
+                .library
+                .conn()
+                .prepare("SELECT edition, slot, updated, save_id FROM progress ORDER BY edition")
+                .and_then(|mut rows| {
+                    rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .collect()
+                })
+                .expect("the stored positions")
+        }
+    }
+
+    /// Exactly the ids in `answer`, as a save's `knew`.
+    fn ids(answer: &Value) -> Value {
+        answer["positions"]
+            .as_array()
+            .expect("positions")
+            .iter()
+            .map(|p| {
+                let edition = p["edition"].as_str().expect("an edition").to_owned();
+                (edition, json!([p["save"]]))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    /// Read as a missing key, a malformed one would be an unchecked save.
+    #[tokio::test]
+    async fn a_null_or_malformed_save_or_knew_is_refused() {
+        let served = Served::new();
+        let id = |length: usize| "a".repeat(length);
+        let many = |count: usize| (0..count).map(|n| format!("i{n}")).collect::<Vec<_>>();
+        for (key, value) in [
+            ("save", json!(null)),
+            ("save", json!("")),
+            ("save", json!(id(65))),
+            ("knew", json!(null)),
+            ("knew", json!(["w1"])),
+            ("knew", json!({ "en": many(65) })),
+            ("knew", json!({ "en": [""] })),
+            ("knew", json!({ "en": [id(65)] })),
+        ] {
+            let mut body = json!({ "edition": "raw", "slot": 1 });
+            body[key] = value;
+            let answer = served.put(&body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}: {}",
+                answer.body
+            );
+            assert_eq!(served.stored(), [], "{body}");
+        }
+
+        // It knows the place stored, or its ids would name cleared ones.
+        served
+            .saves(&json!({ "edition": "raw", "slot": 0, "save": "i0" }))
+            .await;
+        served
+            .saves(&json!({
+                "edition": "raw", "slot": 1, "save": id(64), "knew": { "raw": many(64) }
+            }))
+            .await;
+    }
+
+    /// With the last of two `knew` keys kept, a save would be judged by less
+    /// than the client sent.
+    #[tokio::test]
+    async fn a_repeated_save_or_knew_is_refused() {
+        let served = Served::new();
+        for repeated in [
+            r#""save":"p1","save":"p2""#,
+            r#""save":"p1","knew":{"raw":["w1"]},"knew":{}"#,
+        ] {
+            let body = format!(r#"{{"edition":"raw","slot":1,{repeated}}}"#);
+            let answer = served.put_raw(&body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}: {}",
+                answer.body
+            );
+            assert_eq!(served.stored(), [], "{body}");
+        }
+    }
+
+    /// The row a write makes for the work is no reason to write the position:
+    /// an id the client names was cleared with the old row.
+    #[tokio::test]
+    async fn a_save_for_a_work_without_a_row_is_checked() {
+        let served = Served::never_imported();
+        let turn = json!({ "edition": "raw", "slot": 1, "save": "p1", "knew": { "raw": ["w1"] } });
+        let answer = served.put(&turn).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        assert_eq!(served.stored(), [], "a refusal writes nothing");
+
+        let served = Served::never_imported();
+        served
+            .saves(&json!({ "edition": "raw", "slot": 1, "save": "p1", "knew": {} }))
+            .await;
+        let stored = served.stored();
+        assert_eq!((stored[0].1, stored[0].3.as_str()), (1, "p1"));
+    }
+
+    #[tokio::test]
+    async fn a_save_that_knew_the_position_is_stored_under_its_id() {
+        let served = Served::new();
+        served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
+        let knew = ids(&served.sent().await);
+
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "p1", "knew": knew }))
+            .await;
+
+        let sent = served.sent().await;
+        assert_eq!(sent["positions"][0]["slot"], 2, "{sent}");
+        assert_eq!(sent["positions"][0]["save"], "p1", "{sent}");
+    }
+
+    /// The refusal holds all a client needs for its next save to be accepted.
+    #[tokio::test]
+    async fn a_save_that_did_not_know_is_answered_with_the_position() {
+        let served = Served::new();
+        served.saves(&json!({ "edition": "en", "slot": 3 })).await;
+        served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
+        let before = served.stored();
+
+        let refused = served
+            .refuses(&json!({
+                "edition": "raw", "slot": 2, "save": "p1", "knew": { "raw": ["w1"] }
+            }))
+            .await;
+        assert_eq!(served.stored(), before, "a refusal writes nothing");
+
+        served
+            .saves(&json!({
+                "edition": "raw", "slot": 2, "save": "p2", "knew": ids(&refused)
+            }))
+            .await;
+        let stored = served.stored();
+        assert_eq!(stored[0], before[0], "`en` is left alone");
+        assert_eq!((stored[1].1, stored[1].3.as_str()), (2, "p2"));
+    }
+
+    /// Nothing stored is a 204 to a read, so the refusal alone says that what
+    /// the client knew was cleared.
+    #[tokio::test]
+    async fn a_save_after_a_clear_is_answered_with_no_positions() {
+        let served = Served::new();
+        served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
+        let knew = ids(&served.sent().await);
+        served.marks_unread().await;
+
+        let turn = json!({ "edition": "raw", "slot": 2, "save": "p1", "knew": knew });
+        let answer = served.put(&turn).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        assert_eq!(answer.content_type.as_deref(), Some("application/json"));
+        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        assert_eq!(served.stored(), [], "a refusal writes nothing");
+
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "p2", "knew": {} }))
+            .await;
+        assert_eq!(served.stored()[0].3, "p2");
+    }
+
+    /// The client knew a place in `raw` alone, and its reader had gone on to
+    /// `en` when the volume was marked unread.
+    #[tokio::test]
+    async fn a_clear_is_seen_from_another_edition() {
+        let served = Served::new();
+        served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
+        let knew = ids(&served.sent().await);
+        served.marks_unread().await;
+
+        let turn = json!({ "edition": "en", "slot": 2, "save": "p1", "knew": knew });
+        let answer = served.put(&turn).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        assert_eq!(served.stored(), [], "a refusal writes nothing");
+
+        served
+            .saves(&json!({ "edition": "en", "slot": 2, "save": "p2", "knew": {} }))
+            .await;
+        assert_eq!(served.stored()[0].3, "p2");
+    }
+
+    #[tokio::test]
+    async fn a_save_that_sends_no_list_is_not_checked() {
+        let served = Served::new();
+        served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
+
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "p1" }))
+            .await;
+
+        let stored = served.stored();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!((stored[0].1, stored[0].3.as_str()), (2, "p1"));
+    }
+
+    /// A 204 would tell the finish's client that the finish is stored. The
+    /// turn is another device's, then the reader's own.
+    #[tokio::test]
+    async fn a_finish_without_a_list_is_answered_with_the_later_turn() {
+        for (turn, knew) in [("t1", json!(["w1"])), ("p2", json!(["w1", "f1"]))] {
+            let served = Served::new();
+            served
+                .saves(&json!({ "edition": "raw", "slot": 0, "save": "w1" }))
+                .await;
+
+            let finish = json!({ "edition": "raw", "slot": 3, "save": "f1" });
+            let answer = served
+                .overtaken(&finish, async || {
+                    served.writes(2, turn, &json!({ "raw": knew }));
+                })
+                .await;
+
+            assert_eq!(answer.status, StatusCode::CONFLICT, "{turn}");
+            assert_eq!(answer.content_type.as_deref(), Some("application/json"));
+            let next = test_support::get(&served.router, &served.uri).await;
+            assert_eq!(answer.body, test_support::body_string(next).await);
+            let stored = served.stored();
+            assert_eq!(stored.len(), 1, "{stored:?}");
+            assert_eq!((stored[0].1, stored[0].3.as_str()), (2, turn));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finish_without_a_list_is_told_of_a_later_clear() {
+        let served = Served::new();
+        served
+            .saves(&json!({ "edition": "raw", "slot": 0, "save": "w1" }))
+            .await;
+
+        let finish = json!({ "edition": "raw", "slot": 3, "save": "f1" });
+        let answer = served
+            .overtaken(&finish, async || served.marks_unread().await)
+            .await;
+
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        assert_eq!(served.stored(), [], "a refusal writes nothing");
+    }
+
+    /// A client that sends neither key knows no 409.
+    #[tokio::test]
+    async fn a_save_with_neither_key_is_not_told_that_it_was_overtaken() {
+        let served = Served::new();
+
+        let place = json!({ "edition": "raw", "slot": 3 });
+        let answer = served
+            .overtaken(&place, async || {
+                served.writes(2, "t1", &json!({}));
+            })
+            .await;
+
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (StatusCode::NO_CONTENT, "")
+        );
+        let stored = served.stored();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!((stored[0].1, stored[0].3.as_str()), (2, "t1"));
+    }
+
+    /// Written again, the finish would go ahead of the turn made since in
+    /// another edition, where the reader is.
+    #[tokio::test]
+    async fn a_retry_without_a_list_that_landed_is_answered_and_not_written() {
+        let served = Served::new();
+        let finish = json!({ "edition": "raw", "slot": 3, "save": "f1" });
+        served.saves(&finish).await;
+        served.saves(&json!({ "edition": "en", "slot": 1 })).await;
+        let before = served.stored();
+
+        served.saves(&finish).await;
+
+        assert_eq!(served.stored(), before);
+    }
 }
 
 /// The extensions `auth::guard` leaves on a request from the fixture's
@@ -7201,7 +7676,7 @@ async fn a_position_on_an_edition_outside_the_grant_is_refused_as_one_the_work_d
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     let found = state.find_blocking(&slug).expect("the work");
-    let held = crate::progress::load(&state.library, &found, 1, &found.sidecar(), None)
+    let held = crate::progress::load(&state.library, &found, 1, &found.sidecar())
         .expect("reads the positions");
     let editions: Vec<&str> = held.iter().map(|p| p.edition.as_str()).collect();
     assert_eq!(editions, ["en"], "the positions the store holds");
@@ -7752,17 +8227,21 @@ async fn a_position_saved_after_its_works_row_is_gone_answers_404_and_mints_no_r
     delete_the_row_of(&state, &slug);
     let rows = work_rows(&state);
 
-    let request = Request::put(format!("/api/works/{slug}/progress"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(r#"{{"edition":"{edition}","slot":0}}"#)))
-        .unwrap();
-    let (status, _, said) = answered_with_tag(&router, request).await;
+    for checked in ["", r#","save":"p1""#, r#","knew":{}"#] {
+        let body = format!(r#"{{"edition":"{edition}","slot":0{checked}}}"#);
+        let request = Request::put(format!("/api/works/{slug}/progress"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let (status, _, said) = answered_with_tag(&router, request).await;
 
-    assert_eq!(
-        (status, said),
-        (StatusCode::NOT_FOUND, format!("no work `{slug}`"))
-    );
-    assert_eq!(work_rows(&state), rows, "the save minted a work row");
+        assert_eq!(
+            (status, said),
+            (StatusCode::NOT_FOUND, format!("no work `{slug}`")),
+            "{body}"
+        );
+        assert_eq!(work_rows(&state), rows, "{body} minted a work row");
+    }
 }
 
 /// As [`a_position_saved_after_its_works_row_is_gone_answers_404_and_mints_no_row`],
@@ -10185,7 +10664,6 @@ mod narrowing {
             &the_work(&merged),
             merged.user_id(Reader::MangaOnly),
             &the_sidecar(&merged),
-            None,
         )
         .expect("reads the positions");
         let held: Vec<(&str, u32)> = held.iter().map(|p| (p.edition.as_str(), p.slot)).collect();
@@ -12032,6 +12510,29 @@ mod narrowing {
         (positions, body)
     }
 
+    #[tokio::test]
+    async fn the_progress_read_sends_each_positions_save() {
+        let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+        the_administrators_document(&merged).await;
+        put_raw_as_the_administrator(&merged, 6).await;
+        let user = merged.user_id(Reader::Administrator);
+        let stored: String = merged
+            .state
+            .library
+            .conn()
+            .query_row(
+                "SELECT save_id FROM progress WHERE user_id = ?1 AND edition = 'raw'",
+                [user],
+                |row| row.get(0),
+            )
+            .expect("the stored id");
+
+        let (sent, body) = sent_positions(&merged, Reader::Administrator).await;
+
+        assert_eq!(sent.len(), 1, "{body}");
+        assert_eq!(sent[0]["save"], serde_json::json!(stored), "{body}");
+    }
+
     /// Settled call 9a: once Kids' directory is gone, slot 5 shows part3's
     /// fourth page, where in the numbering the turn was made in it showed
     /// part3's first. Its `at` places it on that first page, slot 2.
@@ -12177,6 +12678,170 @@ mod narrowing {
             position_row(&merged, Reader::Administrator, "raw"),
             held,
             "its slot and page as stored"
+        );
+    }
+
+    /// As [`a_position_naming_its_own_lost_page_is_left_as_it_is`], but a 204
+    /// to a save that sent its id means the row carries it. One that sent no
+    /// list need not know the place. One with neither key writes nothing, not
+    /// even a new id, which other devices would not know.
+    #[tokio::test]
+    async fn a_turn_on_its_own_lost_page_takes_the_check() {
+        let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+        the_administrators_document(&merged).await;
+        let part2 = digest(&merged, "k/Foo v01 part2.cbz");
+        put_raw_as_the_administrator(&merged, 3).await;
+        remove_kids_directory(&merged);
+        reread(&merged);
+        let held = position_row(&merged, Reader::Administrator, "raw");
+        assert_eq!(
+            held,
+            on(3, &part2, 1),
+            "the fixture: on part2's second page"
+        );
+        let (_, before) = sent_positions(&merged, Reader::Administrator).await;
+        let sent: serde_json::Value = serde_json::from_str(&before).expect("positions");
+        let turn = |keys: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "edition": "raw",
+                "slot": 3,
+                "at": { "sha256": part2, "nth": 0, "page": 1 }
+            });
+            for (key, value) in keys.as_object().expect("the keys of a save") {
+                body[key] = value.clone();
+            }
+            body
+        };
+
+        for (keys, answers) in [
+            (serde_json::json!({}), (StatusCode::NO_CONTENT, "")),
+            (
+                serde_json::json!({ "save": "p1", "knew": { "raw": ["w1"] } }),
+                (StatusCode::CONFLICT, before.as_str()),
+            ),
+        ] {
+            let body = turn(keys);
+            let (status, answered) = put_position(&merged, Reader::Administrator, &body).await;
+            assert_eq!((status, answered.as_str()), answers, "{body}");
+            let (_, after) = sent_positions(&merged, Reader::Administrator).await;
+            assert_eq!(after, before, "{body}: nothing is written");
+        }
+
+        for (id, keys) in [
+            ("f1", serde_json::json!({ "save": "f1" })),
+            (
+                "p1",
+                serde_json::json!({ "save": "p1", "knew": { "raw": ["f1"] } }),
+            ),
+        ] {
+            let body = turn(keys);
+            let (status, answered) = put_position(&merged, Reader::Administrator, &body).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}: {answered}");
+            assert_eq!(
+                position_row(&merged, Reader::Administrator, "raw"),
+                held,
+                "{body}: its slot and page as stored"
+            );
+            let (mut after, sent_now) = sent_positions(&merged, Reader::Administrator).await;
+            assert_eq!(after[0]["save"], id, "{sent_now}");
+            after[0]["save"] = sent["positions"][0]["save"].clone();
+            assert_eq!(after[0], sent["positions"][0], "all but the id as it was");
+        }
+    }
+
+    /// A refusal over a row the account is not shown could not name it, so no
+    /// later save would pass.
+    #[tokio::test]
+    async fn a_hidden_position_neither_refuses_nor_shows() {
+        let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+        the_administrators_document(&merged).await;
+        hold_position(&merged, Reader::MangaOnly, 9);
+        assert_eq!(
+            positions(&merged, Reader::MangaOnly).await,
+            None,
+            "the fixture: past the end of what Manga sees"
+        );
+
+        let (status, answered) = put_position(
+            &merged,
+            Reader::MangaOnly,
+            &serde_json::json!({ "edition": "raw", "slot": 1, "save": "p1", "knew": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answered}");
+        let (sent, body) = sent_positions(&merged, Reader::MangaOnly).await;
+        assert_eq!(sent.len(), 1, "{body}");
+        assert_eq!(sent[0]["save"], "p1", "{body}");
+
+        hold_position(&merged, Reader::MangaOnly, 9);
+        let turn = |slot: u32| serde_json::json!({ "edition": "en", "slot": slot });
+        let (status, answered) = put_position(&merged, Reader::MangaOnly, &turn(1)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answered}");
+        let mut unknowing = turn(2);
+        unknowing["knew"] = serde_json::json!({});
+        let (status, answered) = put_position(&merged, Reader::MangaOnly, &unknowing).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answered}");
+        let (sent, body) = sent_positions(&merged, Reader::MangaOnly).await;
+        assert_eq!(answered, body, "what the next read is sent");
+        assert_eq!(sent.len(), 1, "{body}");
+        assert_eq!(
+            (&sent[0]["edition"], &sent[0]["slot"]),
+            (&serde_json::json!("en"), &serde_json::json!(1)),
+            "{body}"
+        );
+    }
+
+    /// Here for the fixture's archives: an end is accepted only on a member
+    /// whose format was scanned.
+    #[tokio::test]
+    async fn an_unknown_finish_in_another_edition_refuses_a_turn() {
+        let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+        the_administrators_document(&merged).await;
+        let reader = Reader::MangaOnly;
+        let raw = serde_json::json!({ "edition": "raw", "slot": 1, "save": "r1" });
+        let (status, answered) = put_position(&merged, reader, &raw).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answered}");
+        let last = serde_json::json!({
+            "sha256": digest(&merged, "m-en/Foo v01.cbz"), "nth": 0, "page": 4
+        });
+        let finish = serde_json::json!({
+            "edition": "en", "slot": 4, "at": last, "save": "e1",
+            "end": { "kind": "comic", "at": last }
+        });
+        let (status, answered) = put_position(&merged, reader, &finish).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answered}");
+        let (sent, before) = sent_positions(&merged, reader).await;
+        assert_eq!(
+            (&sent[0]["edition"], &sent[0]["end"]),
+            (&finish["edition"], &finish["end"]),
+            "the fixture: the newest is a finish in `en`: {before}"
+        );
+
+        let turn = |knew: serde_json::Value| {
+            let mut body = serde_json::json!({ "edition": "raw", "slot": 2, "save": "r2" });
+            body["knew"] = knew;
+            body
+        };
+        let unknown = turn(serde_json::json!({ "raw": ["r1"] }));
+        let (status, answered) = put_position(&merged, reader, &unknown).await;
+        assert_eq!(
+            (status, &answered),
+            (StatusCode::CONFLICT, &before),
+            "both positions as they were"
+        );
+        assert_eq!(
+            sent_positions(&merged, reader).await.1,
+            before,
+            "not written"
+        );
+
+        let known = turn(serde_json::json!({ "raw": ["r1"], "en": ["e1"] }));
+        let (status, answered) = put_position(&merged, reader, &known).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answered}");
+        assert_eq!(
+            position_row(&merged, reader, "raw").map(|row| row.0),
+            Some(5),
+            "Manga's slot 2 is full slot 5"
         );
     }
 
@@ -12723,6 +13388,61 @@ mod a_save_waiting_for_the_write_lock {
             [StatusCode::OK, StatusCode::PRECONDITION_FAILED],
             "{answered:?}"
         );
+    }
+
+    /// Two saves that knew the same position, both waiting for the lock: each
+    /// knew all there was when it was sent, so only a read made once the lock
+    /// is held can refuse the second.
+    #[tokio::test]
+    async fn of_two_saves_that_knew_the_same_position_one_is_refused() {
+        let (router, state, _fixture, slug) =
+            crate::test_support::router_over_a_live_library_with_an_edge();
+        let save = |body: serde_json::Value| {
+            let uri = format!("/api/works/{slug}/progress");
+            timed(
+                router.clone(),
+                sent(Method::PUT, uri, None, body.to_string()),
+            )
+        };
+        let (status, body, _) =
+            save(serde_json::json!({ "edition": "raw", "slot": 0, "save": "w1" })).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let turn = |id: &str, slot: u32| {
+            save(serde_json::json!({
+                "edition": "raw", "slot": slot, "save": id, "knew": { "raw": ["w1"] }
+            }))
+        };
+        let holder = the_lock_held(&state);
+        let first = tokio::spawn(turn("p1", 1));
+        let second = tokio::spawn(turn("p2", 2));
+        tokio::time::sleep(IN_FLIGHT).await;
+        let waiting = !(first.is_finished() || second.is_finished());
+        holder.execute_batch("ROLLBACK").expect("releases the lock");
+
+        let mut answered = Vec::new();
+        for (id, save) in [("p1", first), ("p2", second)] {
+            let (status, body, _) = save.await.expect("the save ran");
+            answered.push((status, id, body));
+        }
+        assert!(
+            waiting,
+            "a save had its answer before the lock went: {answered:?}"
+        );
+        answered.sort_by_key(|(status, ..)| *status);
+        let statuses: Vec<StatusCode> = answered.iter().map(|(status, ..)| *status).collect();
+        assert_eq!(
+            statuses,
+            [StatusCode::NO_CONTENT, StatusCode::CONFLICT],
+            "{answered:?}"
+        );
+        let held = crate::test_support::get(&router, &format!("/api/works/{slug}/progress")).await;
+        let held = crate::test_support::body_string(held).await;
+        let positions: serde_json::Value = serde_json::from_str(&held).expect("positions");
+        assert_eq!(
+            positions["positions"][0]["save"], answered[0].1,
+            "the stored id is the 204's: {held}"
+        );
+        assert_eq!(answered[1].2, held, "the refusal is sent what landed");
     }
 
     /// Between two of one reader's saves, longer than SQLite's busy handler

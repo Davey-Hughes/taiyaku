@@ -20,6 +20,7 @@ fn comic_end_evidence_requires_the_terminal_slot_in_the_response_view() {
         slot: last,
         updated: String::new(),
         at: Some(at.clone()),
+        save: None,
         end: Some(EndObservation::Comic { at: at.clone() }),
     };
     let original = View::build(doc.clone(), None).unwrap();
@@ -56,6 +57,7 @@ fn comic_end_evidence_requires_an_exact_half_instead_of_its_whole_page() {
         slot: last + 1,
         updated: String::new(),
         at: Some(half.clone()),
+        save: None,
         end: Some(EndObservation::Comic { at: half.clone() }),
     };
     let split = View::build(std::sync::Arc::new(split), None).unwrap();
@@ -94,6 +96,7 @@ fn epub_end_evidence_requires_the_response_members_revision() {
         slot: 0,
         updated: String::new(),
         at: None,
+        save: None,
         end: Some(EndObservation::Epub {
             revision: "epub-v1:archive:2".into(),
         }),
@@ -105,6 +108,29 @@ fn epub_end_evidence_requires_the_response_members_revision() {
     assert_eq!(observation_sent(&position, &view, 0, None), None);
 }
 
+/// The bodies of `docs/contracts/position-saves.json`: the one a client sends
+/// is read whole, and each answer is what is sent for the positions it holds.
+#[test]
+fn the_contracts_bodies_are_read_and_sent() {
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/contracts/position-saves.json"
+    ))
+    .expect("the contract parses");
+    let wire = &contract["wire"];
+
+    let put: Body = serde_json::from_value(wire["put"].clone()).expect("a save's body");
+    assert_eq!((put.edition.as_str(), put.slot), ("en", 11));
+    assert_eq!(put.save.as_ref().map(SaveId::as_str), Some("p1"));
+    let knew = put.knew.expect("the ids the client knew");
+    assert!(knew.has("en", "w1") && knew.has("raw", "r1"), "{knew:?}");
+
+    for answer in ["get", "refusedEmpty"] {
+        let positions: Vec<Position> =
+            serde_json::from_value(wire[answer]["positions"].clone()).expect("positions");
+        assert_eq!(body_sent(&positions), wire[answer], "{answer}");
+    }
+}
+
 /// A work with nothing recorded must be distinguishable from one recorded
 /// at slot 0 — "never opened" and "on the first page" are different, and a
 /// reader that conflates them reopens at the cover forever.
@@ -114,7 +140,7 @@ fn absent_progress_is_not_the_same_as_slot_zero() {
     let work = crate::test_support::work(&tmp);
     let library = library();
 
-    let before = load(&library, &work, 1, &work.sidecar(), None).unwrap();
+    let before = load(&library, &work, 1, &work.sidecar()).unwrap();
     store(
         &library,
         &work,
@@ -129,7 +155,7 @@ fn absent_progress_is_not_the_same_as_slot_zero() {
         None,
     )
     .unwrap();
-    let after = load(&library, &work, 1, &work.sidecar(), None).unwrap();
+    let after = load(&library, &work, 1, &work.sidecar()).unwrap();
 
     assert_eq!(before, Vec::new(), "nothing recorded yet");
     assert_eq!(
@@ -225,7 +251,7 @@ fn storing_progress_mints_exactly_one_bridge_row_for_a_work_the_library_never_im
         first_id, second_id,
         "the second write reuses the first's row"
     );
-    let loaded = load(&library, &work, 1, &work.sidecar(), None).unwrap();
+    let loaded = load(&library, &work, 1, &work.sidecar()).unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].edition, "raw");
     assert_eq!(loaded[0].slot, 2);
@@ -240,7 +266,7 @@ fn loading_progress_for_an_unregistered_work_creates_no_row() {
     let work = crate::test_support::work(&tmp);
     let library = library();
 
-    let loaded = load(&library, &work, 1, &work.sidecar(), None).unwrap();
+    let loaded = load(&library, &work, 1, &work.sidecar()).unwrap();
 
     let row = crate::works::find_row(&library.conn(), &work).unwrap();
     assert_eq!(loaded, Vec::new());

@@ -972,6 +972,7 @@ pub(crate) fn a_mark(
     slot: i64,
     at: &MemberPage,
     updated: &str,
+    save: &str,
 ) -> Stored {
     let evidence =
         serde_json::to_string(&EndObservation::Comic { at: at.clone() }).expect("serialises");
@@ -988,6 +989,7 @@ pub(crate) fn a_mark(
         ("at_page", Value::Integer(at.page.into())),
         ("at_half", Value::Null),
         ("end_observation", Value::Text(evidence)),
+        ("save_id", Value::Text(save.to_string())),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_string(), value))
@@ -1021,7 +1023,8 @@ fn a_marked_volume_is_finished_and_dated_when_read() {
             &volume.key,
             5,
             &page_of_member(&conn, 1, 2),
-            READ_AT
+            READ_AT,
+            &crate::test_support::save_id(&conn, 1, volume.work, &volume.key).expect("an id")
         )],
         "slot 5, after the spread: c002's page 2"
     );
@@ -1083,7 +1086,8 @@ fn a_narrowed_grant_marks_the_last_page_it_sees() {
             &volume.key,
             1,
             &page_of_member(&conn, 0, 1),
-            READ_AT
+            READ_AT,
+            &crate::test_support::save_id(&conn, 2, volume.work, &volume.key).expect("an id")
         )],
         "slot 1, before the spread: c001's page 1"
     );
@@ -1137,4 +1141,47 @@ fn nothing_is_marked_where_the_grant_sees_no_page_or_a_member_is_not_paged() {
         (Marked::NoEnd, vec![]),
         "every library, c002 seen and not paged"
     );
+}
+
+#[test]
+fn mark_read_gives_the_position_an_id_and_a_later_put_a_new_one() {
+    let volume = a_volume_in_two_directories();
+    let conn = volume.library.conn();
+    let id = || crate::test_support::save_id(&conn, 1, volume.work, &volume.key);
+
+    mark_read(&conn, 1, volume.work, &volume.key, READ_AT).expect("marks");
+    let marked = id().expect("a marked position carries an id");
+
+    put_progress_at(
+        &conn,
+        volume.work,
+        1,
+        &Progress {
+            edition: volume.key.clone(),
+            slot: 5,
+        },
+        None,
+        Numbering::Store,
+    )
+    .expect("puts");
+    assert_ne!(id().expect("an id"), marked);
+}
+
+#[test]
+fn a_followed_position_takes_its_id_along_whether_moved_or_copied() {
+    for how in [How::Move, How::Copy] {
+        let conn = s_and_t();
+        place(&conn, S, 1, 4);
+        let carried = crate::test_support::save_id(&conn, 1, S, "raw").expect("an id");
+        without_y_on(&conn, S);
+
+        let followed = follow(&conn, (S, "raw"), &[raw(T)], how).expect("follows");
+
+        assert_eq!(followed.positions, 1, "{how:?}");
+        assert_eq!(
+            crate::test_support::save_id(&conn, 1, T, "raw"),
+            Some(carried),
+            "{how:?}"
+        );
+    }
 }

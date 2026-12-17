@@ -1135,3 +1135,27 @@ fn a_declared_version_is_a_non_negative_integer_under_the_key_or_nothing() {
         );
     }
 }
+
+#[test]
+fn an_imported_position_gets_a_save_id_of_its_own_not_the_documents() {
+    let root = scratch("progress-save-ignored");
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let (work_id, path) = a_work(&conn, &root);
+    write_sibling(
+        &root,
+        "progress.json",
+        r#"{"taiyaku_progress":2,"positions":[
+             {"edition":"raw-mono","slot":299,"updated":"2026-08-27 09:00:00","save":"x"}]}"#,
+    );
+
+    let report = work(&conn, work_id, THE_READER, &path).expect("migrates");
+    assert_eq!(report.progress, Some(ProgressOutcome::Applied));
+
+    let stored = crate::test_support::save_id(&conn, THE_READER, work_id, "raw-mono")
+        .expect("the position has an id");
+    assert!(
+        stored.len() == 32 && stored.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "a fresh id, not the document's: {stored}"
+    );
+}
