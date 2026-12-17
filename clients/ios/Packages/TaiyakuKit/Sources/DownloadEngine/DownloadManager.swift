@@ -15,14 +15,14 @@ public enum DownloadEngineError: Error, Sendable, Equatable {
 public struct DownloadRequest: Sendable, Hashable {
     public let id: String
     public let remoteURL: URL
-    public let authHeader: String?
+    public let authHeader: SourceAuthorization?
     public let resumeData: Data?
     public let attempt: UInt64
 
     public init(
         id: String,
         remoteURL: URL,
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         resumeData: Data? = nil,
         attempt: UInt64 = 0
     ) {
@@ -78,13 +78,30 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     private var attemptsByTaskIdentifier: [Int: UInt64] = [:]
     private var finishedTaskIdentifiers: Set<Int> = []
     private var suppressedCancelTaskIdentifiers: Set<Int> = []
+    private var refusedRedirectsByTaskIdentifier: [Int: RefusedRedirect] = [:]
     private var backgroundCompletionHandler: (@Sendable () -> Void)?
     private var didFinishBackgroundEventsPendingHandler = false
+    private let configurationOverride: URLSessionConfiguration?
 
-    public init(
+    public convenience init(
         sessionIdentifier: String = BackgroundURLSessionTransport.defaultSessionIdentifier,
         stagingDirectory: URL? = nil
     ) {
+        self.init(
+            sessionIdentifier: sessionIdentifier,
+            stagingDirectory: stagingDirectory,
+            configurationOverride: nil
+        )
+    }
+
+    /// `configurationOverride` stands in for the background configuration, which a process without an
+    /// app bundle cannot use.
+    init(
+        sessionIdentifier: String,
+        stagingDirectory: URL?,
+        configurationOverride: URLSessionConfiguration?
+    ) {
+        self.configurationOverride = configurationOverride
         self.sessionIdentifier = sessionIdentifier
         self.stagingDirectory = stagingDirectory ?? FileManager.default.temporaryDirectory
         super.init()
@@ -203,25 +220,43 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
 
     /// Builds a cookie-less `URLRequest` for a background archive download.
     public static func makeURLRequest(for request: DownloadRequest) -> URLRequest {
-        var urlRequest = URLRequest(url: request.remoteURL)
+        var urlRequest = URLRequest(url: request.remoteURL, authorization: request.authHeader)
         urlRequest.httpShouldHandleCookies = false
-        if let authHeader = request.authHeader, !authHeader.isEmpty {
-            urlRequest.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
         return urlRequest
+    }
+
+    /// A task that goes on from the request's resume data, or `nil` when the download has to start afresh.
+    ///
+    /// Resume data repeats the request it was made from, password and all, and the source may have another
+    /// address or password by now. The address differs without an edit when the server redirected the
+    /// download and the new place was asked for with the credential.
+    private static func continuedTask(
+        for request: DownloadRequest,
+        sending urlRequest: URLRequest,
+        in session: URLSession
+    ) -> URLSessionDownloadTask? {
+        guard let resumeData = request.resumeData else { return nil }
+        let task = session.downloadTask(withResumeData: resumeData)
+        if let repeated = task.originalRequest, let address = repeated.url {
+            let credential = repeated.value(forHTTPHeaderField: "Authorization")
+            let isOnTheSourcesServer = credential != nil && request.authHeader?.covers(address) == true
+            if credential == urlRequest.value(forHTTPHeaderField: "Authorization"),
+               address == urlRequest.url || isOnTheSourcesServer
+            {
+                return task
+            }
+        }
+        task.cancel()
+        return nil
     }
 
     public func startDownload(_ request: DownloadRequest) {
         let task: URLSessionDownloadTask = lock.withLock {
             didFinishBackgroundEventsPendingHandler = false
             let activeSession = ensureSessionLocked()
-            let downloadTask: URLSessionDownloadTask
-            if let resumeData = request.resumeData {
-                downloadTask = activeSession.downloadTask(withResumeData: resumeData)
-            } else {
-                let urlRequest = Self.makeURLRequest(for: request)
-                downloadTask = activeSession.downloadTask(with: urlRequest)
-            }
+            let urlRequest = Self.makeURLRequest(for: request)
+            let downloadTask = Self.continuedTask(for: request, sending: urlRequest, in: activeSession)
+                ?? activeSession.downloadTask(with: urlRequest)
             downloadTask.taskDescription = request.id
             tasksByID[request.id] = downloadTask
             idsByTaskIdentifier[downloadTask.taskIdentifier] = request.id
@@ -274,6 +309,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             attemptsByTaskIdentifier.removeAll()
             finishedTaskIdentifiers.removeAll()
             suppressedCancelTaskIdentifiers.removeAll()
+            refusedRedirectsByTaskIdentifier.removeAll()
             backgroundCompletionHandler = nil
             didFinishBackgroundEventsPendingHandler = false
             return current
@@ -286,7 +322,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             return existing
         }
         let created = URLSession(
-            configuration: makeSessionConfiguration(),
+            configuration: configurationOverride ?? makeSessionConfiguration(),
             delegate: self,
             delegateQueue: nil
         )
@@ -327,6 +363,9 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        if holdRefusedRedirect(of: downloadTask) {
+            return
+        }
         let (id, attempt, handler): (String?, UInt64, (@Sendable (DownloadTransportEvent) -> Void)?) = lock.withLock {
             let resolvedID = idsByTaskIdentifier.removeValue(forKey: downloadTask.taskIdentifier) ?? downloadTask.taskDescription
             let attempt = attemptsByTaskIdentifier.removeValue(forKey: downloadTask.taskIdentifier) ?? 0
@@ -366,6 +405,13 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         task: URLSessionTask,
         didCompleteWithError error: (any Error)?
     ) {
+        let redirect = lock.withLock {
+            refusedRedirectsByTaskIdentifier.removeValue(forKey: task.taskIdentifier)
+        }
+        if error == nil, let redirect, let statusCode = redirect.statusCode {
+            settle(redirect, refusedWith: statusCode, task: task)
+            return
+        }
         let (id, attempt, handler, alreadyFinished, suppressedCancel): (
             String?,
             UInt64,
@@ -398,6 +444,109 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         }
         let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         handler?(.failed(id: id, attempt: attempt, reason: error.localizedDescription, resumeData: resumeData))
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        let requestedURL = task.originalRequest?.url
+        let target = metrics.transactionMetrics.lazy.compactMap(\.request.url).first { $0 != requestedURL }
+        lock.withLock {
+            refusedRedirectsByTaskIdentifier[task.taskIdentifier, default: RefusedRedirect()].target = target
+        }
+    }
+
+    // MARK: - Refused redirects
+
+    /// What is known about a task that a server refused after a redirect.
+    private struct RefusedRedirect {
+        /// Set once the refusal has arrived.
+        var statusCode: Int?
+        /// Where the first redirect of the chain led.
+        var target: URL?
+        /// How many redirects of this download have been followed by a task of their own.
+        var followed = 0
+    }
+
+    private static let maxFollowedRedirects = 16
+
+    /// Takes note of a refusal that may only mean the credential was lost on the way.
+    ///
+    /// A background session follows redirects without asking its delegate and removes `Authorization`
+    /// from every one. Which servers the chain went through is known when the task completes.
+    private func holdRefusedRedirect(of task: URLSessionDownloadTask) -> Bool {
+        guard let response = task.response as? HTTPURLResponse,
+              ForeignServerRefusal.isRefusalWithoutCredential(response),
+              let original = task.originalRequest,
+              original.value(forHTTPHeaderField: "Authorization") != nil,
+              response.url != original.url
+        else {
+            return false
+        }
+        lock.withLock {
+            refusedRedirectsByTaskIdentifier[task.taskIdentifier, default: RefusedRedirect()]
+                .statusCode = response.statusCode
+        }
+        return true
+    }
+
+    /// Asks the redirect's target again, with the credential, when it is on the same server as the
+    /// address that redirected. Otherwise reports the download as failed.
+    private func settle(_ redirect: RefusedRedirect, refusedWith statusCode: Int, task: URLSessionTask) {
+        let (followUp, event, handler): (
+            URLSessionDownloadTask?,
+            DownloadTransportEvent?,
+            (@Sendable (DownloadTransportEvent) -> Void)?
+        ) = lock.withLock {
+            let taskIdentifier = task.taskIdentifier
+            let id = idsByTaskIdentifier.removeValue(forKey: taskIdentifier) ?? task.taskDescription
+            let attempt = attemptsByTaskIdentifier.removeValue(forKey: taskIdentifier) ?? 0
+            if let id, tasksByID[id]?.taskIdentifier == taskIdentifier {
+                tasksByID.removeValue(forKey: id)
+            }
+            let wasStopped = suppressedCancelTaskIdentifiers.remove(taskIdentifier) != nil
+            guard let id, !wasStopped, let original = task.originalRequest else {
+                return (nil, nil, nil)
+            }
+
+            let from = original.url.flatMap(WebOrigin.init)
+            let to = redirect.target.flatMap(WebOrigin.init)
+            if let target = redirect.target, let from, let to, from.sharesCredential(with: to),
+               redirect.followed < Self.maxFollowedRedirects
+            {
+                var request = original
+                request.url = target
+                let next = ensureSessionLocked().downloadTask(with: request)
+                next.taskDescription = id
+                tasksByID[id] = next
+                idsByTaskIdentifier[next.taskIdentifier] = id
+                attemptsByTaskIdentifier[next.taskIdentifier] = attempt
+                refusedRedirectsByTaskIdentifier[next.taskIdentifier] = RefusedRedirect(
+                    followed: redirect.followed + 1
+                )
+                return (next, nil, nil)
+            }
+
+            var reason = (200...299).contains(statusCode)
+                ? "The server sent a web page instead of the file."
+                : "HTTP error \(statusCode)"
+            if let from, let to, !from.sharesCredential(with: to) {
+                // Only a task that carried the credential comes here.
+                let refusal = ForeignServerRefusal(
+                    cause: .redirect(from: from, droppedCredential: true),
+                    server: to,
+                    statusCode: statusCode
+                )
+                reason = refusal.localizedDescription
+            }
+            return (nil, .failed(id: id, attempt: attempt, reason: reason, resumeData: nil), eventHandler)
+        }
+        followUp?.resume()
+        if let event {
+            handler?(event)
+        }
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -447,7 +596,7 @@ public final class DownloadManager {
         let volumeID: String
         let editionKey: String
         var remoteURL: URL
-        var authHeader: String?
+        var authHeader: SourceAuthorization?
         var mediaKind: MediaKind?
         var directionContext: DirectionContext?
     }
@@ -462,7 +611,7 @@ public final class DownloadManager {
 
     @ObservationIgnored private let downloadStore: DownloadStore
     @ObservationIgnored private let transport: any DownloadTransport
-    @ObservationIgnored private let authHeaderProvider: (@Sendable (String) -> String?)?
+    @ObservationIgnored private let authHeaderProvider: (@Sendable (String) -> SourceAuthorization?)?
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var metadataByID: [String: DownloadMetadata] = [:]
     @ObservationIgnored private var resumeDataByID: [String: Data] = [:]
@@ -482,7 +631,7 @@ public final class DownloadManager {
         maxConcurrentDownloads: Int = 2,
         progressPersistInterval: TimeInterval = DownloadManager.defaultProgressPersistInterval,
         progressPublishInterval: TimeInterval = DownloadManager.defaultProgressPublishInterval,
-        authHeaderProvider: (@Sendable (String) -> String?)? = nil,
+        authHeaderProvider: (@Sendable (String) -> SourceAuthorization?)? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         let directory = downloadsDirectory ?? Self.defaultDownloadsDirectory()
@@ -724,7 +873,7 @@ public final class DownloadManager {
         volumeID: String,
         editionKey: String,
         remoteURL: URL,
-        authHeader: String? = nil,
+        authHeader: SourceAuthorization? = nil,
         mediaKind: MediaKind? = nil,
         directionContext: DirectionContext? = nil
     ) throws -> String {
@@ -735,6 +884,7 @@ public final class DownloadManager {
         let resolvedDirectionContext = directionContext
             ?? downloads[id]?.directionContext
             ?? metadataByID[id]?.directionContext
+        let knownURL = metadataByID[id]?.remoteURL
         metadataByID[id] = DownloadMetadata(
             sourceID: sourceID,
             volumeID: volumeID,
@@ -746,6 +896,10 @@ public final class DownloadManager {
         )
 
         if activeIDs.contains(id) || queuedIDs.contains(id) || pendingReconnectionIDs.contains(id) {
+            if knownURL != remoteURL {
+                // It belongs to the file at the address before.
+                resumeDataByID.removeValue(forKey: id)
+            }
             if let directionContext, downloads[id]?.directionContext != directionContext {
                 try updateDirectionContexts([
                     (
@@ -849,7 +1003,7 @@ public final class DownloadManager {
     ///
     /// Pass `authHeader` when resuming persisted downloads after an app relaunch so authenticated
     /// servers receive fresh credentials.
-    public func resume(id: String, authHeader: String? = nil) throws {
+    public func resume(id: String, authHeader: SourceAuthorization? = nil) throws {
         guard let record = downloads[id] else { return }
 
         if let authHeader, var meta = metadata(for: id) {
@@ -878,6 +1032,103 @@ public final class DownloadManager {
         default:
             break
         }
+    }
+
+    /// A transfer that was stopped for a change of its source.
+    private struct StoppedTransfer {
+        let generation: UInt64?
+        let resumeData: Data?
+    }
+
+    /// Changes the address or the credential of a source while none of its transfers is running.
+    ///
+    /// The system repeats the request of a running transfer by itself when the connection breaks, also
+    /// while the app is not running. So every transfer of the source has ended before `save` stores the new
+    /// values. `save` must leave the old ones in place when it throws; the transfers then go on as before.
+    ///
+    /// With a new credential they start again, and go on where they stopped only if their request does not
+    /// change. After a move they stay paused, and the waiting ones are paused with them, since the address of
+    /// their files is the one from before.
+    public func changeSource<Result>(
+        _ sourceID: String,
+        movesAddress: Bool,
+        save: () throws -> Result
+    ) async throws -> Result {
+        // A transfer that an earlier launch left running may not have been taken up yet.
+        let found = await withCheckedContinuation { continuation in
+            transport.reconnectActiveDownloads { continuation.resume(returning: $0) }
+        }
+        var stopped: [String: StoppedTransfer] = [:]
+        while true {
+            // Another may have been started while the last ones stopped. Nothing may wait between this
+            // check and `save`.
+            let running = downloads.values.filter { record in
+                let isStopped = stopped[record.id].map { $0.generation == generationByID[record.id] } ?? false
+                return record.sourceID == sourceID && !isStopped
+                    && (isTransferring(record) || found.contains(record.id))
+            }
+            if running.isEmpty { break }
+            let stops = running.map { record in
+                (id: record.id, generation: generationByID[record.id], end: Task { await stopTransfer(record.id) })
+            }
+            for stop in stops {
+                stopped[stop.id] = StoppedTransfer(generation: stop.generation, resumeData: await stop.end.value)
+            }
+        }
+        // What ended by itself in the meantime, or was paused or deleted, is left as it is.
+        stopped = stopped.filter { id, transfer in
+            transfer.generation == generationByID[id] && downloads[id].map(isTransferring) == true
+        }
+        let result: Result
+        do {
+            result = try save()
+        } catch {
+            startAgain(stopped)
+            throw error
+        }
+        if movesAddress {
+            // All at once, because a place that becomes free goes to the next download that waits.
+            let waiting = queuedIDs.filter { downloads[$0]?.sourceID == sourceID }
+            queuedIDs.removeAll(where: waiting.contains)
+            leavePaused(stopped.keys + waiting)
+        } else {
+            startAgain(stopped)
+        }
+        return result
+    }
+
+    /// Whether a request of the download may be under way. A file that has arrived needs no more of them.
+    private func isTransferring(_ record: DownloadRecord) -> Bool {
+        isDownloadingState(record.state) && activeCommitTokenByID[record.id] == nil
+    }
+
+    private func stopTransfer(_ id: String) async -> Data? {
+        await withCheckedContinuation { continuation in
+            transport.pauseDownload(id: id) { continuation.resume(returning: $0) }
+        }
+    }
+
+    private func startAgain(_ transfers: [String: StoppedTransfer]) {
+        for (id, transfer) in transfers {
+            guard let record = downloads[id] else { continue }
+            _ = removeActiveTracking(for: id)
+            resumeDataByID[id] = transfer.resumeData
+            settle(.queued, for: record)
+            queuedIDs.insert(id, at: 0)
+        }
+        startNextQueuedIfPossible()
+    }
+
+    private func leavePaused(_ ids: some Sequence<String>) {
+        for id in ids {
+            guard let record = downloads[id] else { continue }
+            _ = removeActiveTracking(for: id)
+            bumpGeneration(for: id)
+            lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
+            settle(.paused, for: record)
+        }
+        startNextQueuedIfPossible()
     }
 
     /// Cancels an active, queued, or paused download and resets its state to `.remote`.
@@ -1112,7 +1363,8 @@ public final class DownloadManager {
             try? persistState(initialState, for: record, timestamp: startTime)
 
             let resumeData = resumeDataByID.removeValue(forKey: nextID)
-            let resolvedAuthHeader = authHeaderProvider?(meta.sourceID) ?? meta.authHeader
+            // A provider that has no credential says that the source has none now.
+            let resolvedAuthHeader = authHeaderProvider.map { $0(meta.sourceID) } ?? meta.authHeader
             let request = DownloadRequest(
                 id: nextID,
                 remoteURL: meta.remoteURL,
@@ -1185,7 +1437,12 @@ public final class DownloadManager {
                 _ = removeActiveTracking(for: id)
                 lastProgressPersistAtByID.removeValue(forKey: id)
                 lastProgressPublishAtByID.removeValue(forKey: id)
-                settle(.failed(reason: "HTTP error \(statusCode)"), for: record)
+                let requested = metadata(for: id)
+                let authorization = authHeaderProvider?(record.sourceID) ?? requested?.authHeader
+                let refusal = requested.flatMap {
+                    authorization?.refusal(statusCode: statusCode, requestedURL: $0.remoteURL)
+                }
+                settle(.failed(reason: refusal?.localizedDescription ?? "HTTP error \(statusCode)"), for: record)
                 startNextQueuedIfPossible()
                 return
             }

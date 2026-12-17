@@ -2,6 +2,7 @@ import Foundation
 import ImageIO
 import ArchiveReader
 import CoreModels
+import OPDSClient
 
 /// Credentials accepted by `taiyaku-serve`'s `Authorization: Basic` middleware.
 ///
@@ -90,26 +91,38 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
 public struct TaiyakuClient: Sendable {
     public let baseURL: URL
     public let credentials: TaiyakuCredentials?
-    private let session: URLSession
+    private let session: URLSession?
+    private let sessions: AuthenticatedSessionPool
 
+    /// Requests go through the source's own session in `sessions`, or through `session` when there is one.
     public init(
         baseURL: URL,
         credentials: TaiyakuCredentials? = nil,
-        session: URLSession = .shared
+        session: URLSession? = nil,
+        sessions: AuthenticatedSessionPool = .shared
     ) {
         self.baseURL = baseURL
         self.credentials = credentials
         self.session = session
+        self.sessions = sessions
     }
 
-    /// Builds a `URLRequest` with the configured `Authorization: Basic` header and no stale HTTP cache.
+    /// A gate in front of the server may need its cookie back on every request, also when the server itself
+    /// wants no sign-in.
+    private var authorization: SourceAuthorization? {
+        SourceAuthorization(
+            headerValue: credentials?.authorizationHeaderValue,
+            sourceURL: baseURL,
+            keepsCookies: true
+        )
+    }
+
+    /// Builds a `URLRequest` with no stale HTTP cache and, when `url` is on this server, the
+    /// configured `Authorization: Basic` header.
     public func authorizedRequest(for url: URL, method: String = "GET") -> URLRequest {
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, authorization: authorization)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        if let credentials {
-            request.setValue(credentials.authorizationHeaderValue, forHTTPHeaderField: "Authorization")
-        }
         return request
     }
 
@@ -866,7 +879,12 @@ public struct TaiyakuClient: Sendable {
     }
 
     func performRawRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        if let session {
+            (data, response) = try await session.data(for: request, authorization: authorization)
+        } else {
+            (data, response) = try await sessions.data(for: request, authHeader: authorization)
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw TaiyakuAPIError.invalidResponse
         }

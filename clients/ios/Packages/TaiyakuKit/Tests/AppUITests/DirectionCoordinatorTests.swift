@@ -674,8 +674,7 @@ struct DirectionCoordinatorTests {
         )
 
         // Initial source points to server1 as User A (id 7).
-        let sourceA = try env.saveSource(
-            existingID: "tyk-shared",
+        let sourceA = try await env.saveSource(
             kind: .taiyaku,
             name: "Main",
             baseURL: server1.baseURL,
@@ -704,7 +703,7 @@ struct DirectionCoordinatorTests {
         await putEntered.wait()
 
         // Replace credentials on the SAME source ID to switch to User B (id 8) on server1.
-        let sourceB = try env.saveSource(
+        let sourceB = try await env.saveSource(
             existingID: sourceA.id,
             kind: .taiyaku,
             name: "Main",
@@ -750,7 +749,7 @@ struct DirectionCoordinatorTests {
         }
         await getEntered.wait()
 
-        let sourceServer2 = try env.saveSource(
+        let sourceServer2 = try await env.saveSource(
             existingID: sourceA.id,
             kind: .taiyaku,
             name: "Main",
@@ -791,8 +790,7 @@ struct DirectionCoordinatorTests {
             userDefaults: defaults,
             urlSession: server.makeSession()
         )
-        let source = try env.saveSource(
-            existingID: "tyk-old",
+        let source = try await env.saveSource(
             kind: .taiyaku,
             name: "Old Server",
             baseURL: server.baseURL,
@@ -855,16 +853,14 @@ struct DirectionCoordinatorTests {
         #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(404), libraries: [.library(1)]), source: source).override == nil)
 
         // 5. No preference traffic for OPDS or local import sources.
-        let opdsSource = try env.saveSource(
-            existingID: "opds-1",
+        let opdsSource = try await env.saveSource(
             kind: .opds,
             name: "OPDS",
             baseURL: server.baseURL,
             sourceCredentials: nil,
             replaceCredentials: true
         )
-        let localSource = try env.saveSource(
-            existingID: "local-1",
+        let localSource = try await env.saveSource(
             kind: .local,
             name: "Local Imports",
             baseURL: nil,
@@ -1024,8 +1020,7 @@ struct DirectionCoordinatorTests {
             userDefaults: defaults,
             urlSession: server.makeSession()
         )
-        let source = try env.saveSource(
-            existingID: "tyk-500",
+        let source = try await env.saveSource(
             kind: .taiyaku,
             name: "Catalog OK",
             baseURL: server.baseURL,
@@ -1058,8 +1053,7 @@ struct DirectionCoordinatorTests {
             userDefaults: defaults,
             urlSession: server.makeSession()
         )
-        let source = try env.saveSource(
-            existingID: "tyk-del",
+        let source = try await env.saveSource(
             kind: .taiyaku,
             name: "Delete Me",
             baseURL: server.baseURL,
@@ -1227,8 +1221,7 @@ struct DirectionCoordinatorTests {
             userDefaults: defaults,
             urlSession: session
         )
-        let opdsSource = try env.saveSource(
-            existingID: "opds-retire",
+        let opdsSource = try await env.saveSource(
             kind: .opds,
             name: "OPDS",
             baseURL: baseURL,

@@ -3,8 +3,9 @@ name: ios
 # Runs TaiyakuKit SwiftPM unit tests and an XcodeGen iOS Simulator app build on
 # the optional macOS host runner. Kept outside `ci.yml` and off `main`'s
 # required checks so an offline Mac never blocks pull requests or `docker`.
-# Simulator tests and the loopback cookie test stay local because the runner's
-# sandbox blocks CoreSimulatorService and 127.0.0.1 TCP (docs/ci.md).
+# Simulator tests and the tests that start a server on 127.0.0.1 stay local,
+# because the runner's sandbox blocks CoreSimulatorService and that address
+# (docs/ci.md).
 
 on:
   push:
@@ -61,8 +62,9 @@ jobs:
           git clean -ffdx
       - name: SwiftPM unit tests
         env:
-          # The macOS runner's sandbox blocks 127.0.0.1 connections, so skip
-          # only the loopback cookie test; run it locally when cookie handling changes.
+          # The macOS runner's sandbox blocks 127.0.0.1 connections, so skip only
+          # the tests that start a server there. docs/ci.md names them and says
+          # when to run them locally.
           TAIYAKU_SKIP_LOOPBACK_TESTS: "1"
         run: |
           set -euo pipefail

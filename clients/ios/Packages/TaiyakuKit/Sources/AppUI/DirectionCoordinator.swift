@@ -49,7 +49,7 @@ public final class DirectionCoordinator {
 
     @ObservationIgnored private let store: DirectionStore
     @ObservationIgnored private let userDefaults: UserDefaults
-    @ObservationIgnored private let urlSession: URLSession
+    @ObservationIgnored private let urlSession: URLSession?
     @ObservationIgnored private var deviceDefaultProvider: @MainActor () -> ReadingDirection
     @ObservationIgnored private var credentialsProvider: @MainActor (Source) -> SourceCredentials?
     @ObservationIgnored private var sourceLookup: (@MainActor (String) -> Source?)?
@@ -71,7 +71,7 @@ public final class DirectionCoordinator {
     public init(
         store: DirectionStore,
         userDefaults: UserDefaults = .standard,
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         deviceDefault: @escaping @MainActor () -> ReadingDirection = { .rtl },
         credentialsProvider: @escaping @MainActor (Source) -> SourceCredentials? = { _ in nil },
         sourceLookup: (@MainActor (String) -> Source?)? = nil
@@ -317,10 +317,13 @@ public final class DirectionCoordinator {
                 }
             }
 
-            var currentSource = initialSource
             while true {
                 self.needsAnotherSyncPass.remove(sourceID)
-                await self.performSingleSyncPass(for: currentSource)
+                // A caller that began before an edit still has the source as it was then.
+                let source = self.sourceLookup?(sourceID)
+                    ?? self.latestSyncSource[sourceID]
+                    ?? initialSource
+                await self.performSingleSyncPass(for: source)
 
                 guard !Task.isCancelled,
                       self.inFlightSyncTokens[sourceID] == token,
@@ -328,13 +331,6 @@ public final class DirectionCoordinator {
                 else {
                     break
                 }
-                let nextSource = self.latestSyncSource[sourceID]
-                    ?? self.sourceLookup?(sourceID)
-                    ?? currentSource
-                guard nextSource.kind == .taiyaku, nextSource.baseURL != nil else {
-                    break
-                }
-                currentSource = nextSource
             }
         }
         inFlightSyncTasks[sourceID] = task

@@ -151,7 +151,7 @@ struct BookThemeCSSGeneratorTests {
         #expect(!css.contains("overflow-x: auto"))
     }
 
-    @Test func testInjectsStyleAndScriptIntoXHTMLWithoutBreakingXMLDeclaration() {
+    @Test func testInjectsStyleIntoXHTMLWithoutBreakingXMLDeclaration() {
         let xhtml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE html>
@@ -162,32 +162,25 @@ struct BookThemeCSSGeneratorTests {
         """
         let injected = BookThemeCSSGenerator.injectReaderAssets(
             into: xhtml,
-            css: "body { color: #111; }",
-            script: "window.__ready = true;"
+            css: "body { color: #111; }"
         )
         #expect(injected.hasPrefix("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
         #expect(injected.contains("<style id=\"taiyaku-reader-style\">"))
         #expect(injected.contains("body { color: #111; }"))
-        #expect(injected.contains("<script id=\"taiyaku-reader-script\">"))
-        #expect(injected.contains("window.__ready = true;"))
-        // Style placed before </head> and script before </body>.
+        #expect(!injected.contains("<script"))
+        // Style placed before </head>.
         let styleRange = injected.range(of: "taiyaku-reader-style")!
         let headEndRange = injected.range(of: "</head>")!
-        let scriptRange = injected.range(of: "taiyaku-reader-script")!
-        let bodyEndRange = injected.range(of: "</body>")!
         #expect(styleRange.lowerBound < headEndRange.lowerBound)
-        #expect(scriptRange.lowerBound < bodyEndRange.lowerBound)
     }
 
     @Test func testInjectsIntoMinimalHTMLFragmentMissingHeadAndBody() {
         let fragment = "<p>Bare paragraph</p>"
         let injected = BookThemeCSSGenerator.injectReaderAssets(
             into: fragment,
-            css: "p { margin: 0; }",
-            script: "console.log(1);"
+            css: "p { margin: 0; }"
         )
         #expect(injected.contains("<style id=\"taiyaku-reader-style\">"))
-        #expect(injected.contains("<script id=\"taiyaku-reader-script\">"))
         #expect(injected.contains("Bare paragraph"))
     }
 
@@ -387,7 +380,7 @@ struct BookThemeCSSGeneratorTests {
         #expect(BookThemeCSSGenerator.columnCount(for: prefs, viewportWidth: .nan) == 1)
     }
 
-    @Test func testNonHTMLSpineDocumentWrapsRasterAndSVGWithBridgeInjection() {
+    @Test func testNonHTMLSpineDocumentWrapsRasterAndSVGWithStyleInjection() {
         let rasterURL = URL(string: "taiyaku-epub://book/OEBPS/Images/cover.jpg")!
         let rasterDoc = BookThemeCSSGenerator.makeNonHTMLSpineDocument(
             data: Data([0xFF, 0xD8, 0xFF]),
@@ -396,12 +389,10 @@ struct BookThemeCSSGeneratorTests {
         )
         let injectedRaster = BookThemeCSSGenerator.injectReaderAssets(
             into: rasterDoc,
-            css: "body {}",
-            script: "window.__ready=true;"
+            css: "body {}"
         )
         #expect(injectedRaster.contains("<img src=\"taiyaku-epub://book/OEBPS/Images/cover.jpg\""))
         #expect(injectedRaster.contains("id=\"taiyaku-reader-style\""))
-        #expect(injectedRaster.contains("id=\"taiyaku-reader-script\""))
 
         let svgBytes = Data("""
         <?xml version="1.0" encoding="UTF-8"?>
@@ -416,12 +407,10 @@ struct BookThemeCSSGeneratorTests {
         )
         let injectedSVG = BookThemeCSSGenerator.injectReaderAssets(
             into: svgDoc,
-            css: "body {}",
-            script: "window.__ready=true;"
+            css: "body {}"
         )
         #expect(injectedSVG.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""))
         #expect(injectedSVG.contains("<image href=\"../Images/cover.jpg\""))
-        #expect(injectedSVG.contains("id=\"taiyaku-reader-script\""))
         // Only the outer XHTML wrapper should start with <?xml, not a nested prolog inside <body>.
         #expect(injectedSVG.components(separatedBy: "<?xml").count == 2)
     }

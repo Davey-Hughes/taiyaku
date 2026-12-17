@@ -2300,7 +2300,7 @@ struct EndOfVolumeTests {
         #expect(abs(anchor.normalizedY - 0.70) < 0.01)
     }
 
-    private static func writeStoredZIP(to url: URL, entries: [(String, Data)]) throws {
+    static func writeStoredZIP(to url: URL, entries: [(String, Data)]) throws {
         var archiveData = Data()
         var centralDirectory = Data()
 
