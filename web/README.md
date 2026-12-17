@@ -51,7 +51,7 @@ handoffs. It mounts the adjacent work in a hidden slot, keeps the current
 volume visible until the other is ready, then promotes the same mounted
 reader and replaces the URL.
 
-`Sidebar.tsx` draws the Libraries heading and list; `Shell.tsx` puts the build's label (`VersionLabel.tsx`), More (`AccountMenu.tsx`) and the theme switch at its foot, in that order, wraps every screen but the reader and the `/search` redirect, and owns the one status fetch they need. The browse preferences are behind the View button on the Library view and on a series page (`ViewMenu.tsx`), generated from `browseModule.ts` exactly as `Settings.tsx` is generated from the reader's module registry.
+`Sidebar.tsx` draws the Libraries heading and list; `Shell.tsx` puts the build's label (`VersionLabel.tsx`), More (`AccountMenu.tsx`) and the theme switch at its foot, in that order, wraps every screen but the reader and the `/search` redirect, and owns the one status fetch they need. The browse preferences are behind the View button on the Library view and on a series page (`ViewMenu.tsx`), generated from `browseModule.ts` exactly as `Settings.tsx` is generated from the reader's module registry. Cover selection (`CoverSelect.tsx`, `useCoverSelection.ts`, `coverSelection.ts`) runs on Library (Continue, the grid and search hits) and on a series page's grid layout, entered from a cover's hover ring or the **Select** toggle beside View to mark selected works or series read or unread through `POST /api/library/marks`.
 
 `/proposals`, `/config/*` and `/account` are the proposals inbox, the configuration screens and the account screen (`Proposals.tsx`, `Config.tsx`, `Account.tsx`), each in the shell. Any other path redirects to `/`.
 

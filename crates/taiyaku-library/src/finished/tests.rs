@@ -29,7 +29,8 @@ pub(crate) fn comic_position(conn: &Connection, work: i64, edition: &str, slot: 
 /// spreads on page 3, in `c002`, and page 6, in `c003`. So each directory
 /// alone ends on a different slot, and a count that took every spread differs
 /// from one that took only those before the end.
-fn three_member_edition() -> (Library, [i64; 3], (i64, String), Vec<crate::tests::TempDir>) {
+pub(crate) fn three_member_edition()
+-> (Library, [i64; 3], (i64, String), Vec<crate::tests::TempDir>) {
     let dirs: Vec<_> = [("a", "c001", 2), ("b", "c002", 3), ("c", "c003", 4)]
         .into_iter()
         .map(|(label, chapter, pages)| {
@@ -461,6 +462,171 @@ fn scanned_book() -> (Library, scan::Root, crate::tests::TempDir) {
 fn book_digest(conn: &Connection) -> String {
     conn.query_row("SELECT sha256 FROM member", [], |row| row.get(0))
         .expect("the book's member digest")
+}
+
+#[test]
+fn manual_end_matches_the_readers_end() {
+    use taiyaku_core::Half;
+
+    let (library, [a, b, _], edition, _dirs) = three_member_edition();
+    let conn = library.conn();
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 4 FROM edition UNION ALL SELECT id, 'credit', 4 FROM edition",
+        [],
+    )
+    .expect("c002 ends in a spread marked as a credit");
+    let digest: String = conn
+        .query_row("SELECT sha256 FROM member WHERE ordinal = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("c002's digest");
+    let grant = Access::roots(vec![b]);
+    let resolve = || {
+        manual_ends(&conn, &grant, std::slice::from_ref(&edition))
+            .expect("resolves the manual end")
+            .remove(&edition)
+    };
+    let candidate = resolve().expect("c002 has a grant-visible end");
+    let at = MemberPage {
+        sha256: digest,
+        nth: 0,
+        page: 2,
+        half: Some(Half::Left),
+    };
+    assert_eq!(
+        candidate,
+        ManualEnd {
+            slot: 6,
+            at: at.clone(),
+            proof: ManualProof::Paged(EndObservation::Comic { at: at.clone() })
+        },
+        "hidden prefix and tail, full slot numbering, last half of the final credit"
+    );
+    let accepts = |access: &Access, at: &MemberPage| {
+        accepts_observation(
+            &conn,
+            access,
+            edition.0,
+            &edition.1,
+            Some(at),
+            &EndObservation::Comic { at: at.clone() },
+        )
+        .expect("checks proof")
+    };
+    assert!(accepts(&grant, &at));
+    assert!(!accepts(&Access::roots(vec![a]), &at));
+    assert!(
+        !accepts(&Access::Every, &at),
+        "a grant that sees the tail has a later end"
+    );
+    assert!(!accepts(
+        &grant,
+        &MemberPage {
+            half: Some(Half::Right),
+            ..at
+        }
+    ));
+    conn.execute(
+        "UPDATE scan_entry SET format = 'pdf' WHERE root_id = ?1",
+        [b],
+    )
+    .expect("stores the visible member as PDF");
+    assert_eq!(resolve().is_some(), Format::Pdf.is_readable());
+    conn.execute(
+        "UPDATE scan_entry SET format = '7z' WHERE root_id = ?1",
+        [b],
+    )
+    .expect("sets an unsupported format");
+    assert!(resolve().is_none());
+    conn.execute(
+        "UPDATE scan_entry SET format = 'dir' WHERE root_id = ?1",
+        [b],
+    )
+    .expect("restores the paged format");
+    conn.execute("UPDATE member SET pages = 0 WHERE ordinal = 1", [])
+        .expect("empties the sole visible member");
+    assert!(resolve().is_none());
+}
+
+#[test]
+fn manual_book_end_is_a_candidate_for_one_block_and_rejects_a_changed_revision() {
+    let (library, root, dir) = scanned_book();
+    let conn = library.conn();
+    let _ = taiyaku_read::test_support::epub(dir.path(), "Story.epub", &["Only block."]);
+    scan::scan_root(&conn, &root).expect("scans the one-block book");
+    derive::derive(&conn).expect("derives the one-block book");
+    let (_, edition) = edition_with_pages(&conn, 1);
+    let grant = Access::roots(vec![root.id]);
+    let digest = book_digest(&conn);
+    let revision = format!("epub-v1:{digest}:1");
+    let resolve = || {
+        manual_ends(&conn, &grant, std::slice::from_ref(&edition))
+            .expect("resolves the book end")
+            .remove(&edition)
+    };
+    let candidate = resolve().expect("a one-block EPUB has a candidate at zero");
+    let prepared = crate::marks::prepare(
+        &conn,
+        1,
+        None,
+        &crate::marks::Selection {
+            works: vec![edition.0],
+            series: vec![],
+        },
+        crate::marks::Action::Read,
+    )
+    .expect("prepares the book without opening its file");
+    assert_eq!(
+        prepared.books(),
+        [crate::marks::BookInput {
+            work: edition.0,
+            edition: edition.1.clone(),
+            path: dir.path().join("Story.epub").to_str().unwrap().into(),
+            digest: digest.clone(),
+            block_count: 1,
+            revision: revision.clone(),
+        }]
+    );
+    assert_eq!(
+        candidate,
+        ManualEnd {
+            slot: 0,
+            at: MemberPage {
+                sha256: digest,
+                nth: 0,
+                page: 0,
+                half: None
+            },
+            proof: ManualProof::Book {
+                path: dir.path().join("Story.epub").to_str().unwrap().into(),
+                block_count: 1,
+                revision: revision.clone(),
+            },
+        }
+    );
+    let observation = EndObservation::Epub { revision };
+    let accepts = || {
+        accepts_observation(
+            &conn,
+            &grant,
+            edition.0,
+            &edition.1,
+            Some(&candidate.at),
+            &observation,
+        )
+        .expect("checks the book's current DB identity")
+    };
+    assert!(accepts());
+    let _ = taiyaku_read::test_support::epub(dir.path(), "Story.epub", &["Changed block."]);
+    assert_eq!(
+        resolve().as_ref(),
+        Some(&candidate),
+        "the DB candidate alone cannot detect changes on disk"
+    );
+    scan::scan_root(&conn, &root).expect("scans the same-count replacement before derive");
+    assert!(resolve().is_none());
+    assert!(!accepts());
 }
 
 #[test]

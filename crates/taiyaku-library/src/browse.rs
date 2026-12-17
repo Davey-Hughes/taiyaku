@@ -76,7 +76,7 @@
 // the short name, so with the path spelled out in full every such mutant would
 // fail to *compile* and be reported `unviable`, which is a zero-survivor result
 // that establishes nothing about the function.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension as _, params_from_iter};
 
@@ -569,6 +569,12 @@ fn narrowed(
     }
 }
 
+const PRESENT_WORK: &str = "w.missing_since IS NULL";
+
+fn listed_editions(access: &Access) -> String {
+    format!("JOIN edition e ON e.work_id = w.id{}", root_clause(access))
+}
+
 /// The two `AND EXISTS` halves that keep an alignment row `a` only when
 /// **both** of the editions it names survive `access`'s filter and `account`
 /// sees both whole ([`whole_clause_for`]).
@@ -774,7 +780,7 @@ fn series_cards(
     hits: Option<&str>,
 ) -> Result<Vec<SeriesCard>, String> {
     let aligned = aligned_clause(access, account);
-    let clause = root_clause(access);
+    let editions = listed_editions(access);
     let cover = cover_edition(access);
     let page = page_zero_member("ce", account);
     let author = edition_author("ce", account);
@@ -819,8 +825,8 @@ fn series_cards(
                         MAX(w.id) AS added,
                         COUNT(DISTINCT CASE WHEN p.work_id IS NULL THEN w.id END) AS unread
                    FROM series s
-                   JOIN work w ON w.series_id = s.id AND w.missing_since IS NULL
-                   JOIN edition e ON e.work_id = w.id{clause}
+                   JOIN work w ON w.series_id = s.id AND {PRESENT_WORK}
+                   {editions}
                    LEFT JOIN progress p ON p.work_id = w.id AND p.user_id = ?
                    LEFT JOIN series_title st ON st.series_id = s.id
                    {filter}
@@ -1273,14 +1279,14 @@ fn works_of(
     order: &str,
 ) -> Result<Vec<WorkCard>, String> {
     let aligned = aligned_clause(access, account);
-    let clause = root_clause(access);
+    let listed = listed_editions(access);
     // Placeholders bind in text order, all anonymous: `aligned`'s
     // [`pair_bound`] in the `SELECT` list, then the edition join's roots,
     // then `extra`. See the module header.
     let sql = format!(
         "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub, {aligned}
            FROM work w
-           JOIN edition e ON e.work_id = w.id{clause}
+           {listed}
           WHERE {predicate}
           ORDER BY {order}"
     );
@@ -1319,31 +1325,11 @@ fn works_of(
             let editions = editions.remove(&id).unwrap_or_default();
             let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
             let unread = !positions.contains_key(&id);
-            // **O84.** `restore`'s rule, server-side: the stored position's
-            // edition when the grant still shows it, the hub otherwise.
-            let named = positions
-                .get(&id)
-                .filter(|edition| editions.iter().any(|e| &&e.key == edition))
-                .map_or(hub, Clone::clone);
-            // **And `routes::filter_sidecar_editions`' rule after it, which a
-            // hidden hub makes load-bearing.** That function substitutes a hub
-            // the grant hides with the first surviving edition in key order,
-            // so the reader never opens the hidden one — and `opens` naming it
-            // anyway would point this guard at an edition that is not on the
-            // screen and never opens, which reads as "not unreadable" whatever
-            // the real one has lost. `editions_by_work` returns each work's
-            // editions in key order, the same order that function's
-            // `BTreeMap::keys().next()` takes.
-            let opens = if editions.iter().any(|e| e.key == named) {
-                named
-            } else {
-                editions.first().map_or(named, |e| e.key.clone())
-            };
-            let author = editions
-                .iter()
-                .find(|e| e.key == opens)
+            let opened = opening_edition(&editions, &hub, positions.get(&id), |e| &e.key);
+            let author = opened
                 .and_then(|e| e.author.clone())
                 .or_else(|| editions.iter().find_map(|e| e.author.clone()));
+            let opens = opened.map_or(hub, |e| e.key.clone());
             WorkCard {
                 id,
                 slug,
@@ -1359,6 +1345,22 @@ fn works_of(
             }
         })
         .collect())
+}
+
+/// Pick the given position's edition if listed, then the hub, then the first
+/// visible key, as the served sidecar substitutes for a hidden hub.
+/// `editions` is in key order.
+fn opening_edition<'a, T>(
+    editions: &'a [T],
+    hub: &str,
+    newest: Option<&String>,
+    key: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    let find = |wanted: &str| editions.iter().find(|e| key(e) == wanted);
+    newest
+        .and_then(|edition| find(edition))
+        .or_else(|| find(hub))
+        .or_else(|| editions.first())
 }
 
 /// The edition each of `work_ids` holds this reader's **newest** position in.
@@ -1441,11 +1443,153 @@ pub fn one_series(
         &listed,
         access,
         user_id,
-        "w.series_id = ? AND w.missing_since IS NULL",
+        &format!("w.series_id = ? AND {PRESENT_WORK}"),
         &[&id],
         SERIES_ORDER,
     )?;
     Ok(Some((card, works)))
+}
+
+/// Allow space for grant parameters and the two parameters per edition end.
+pub(crate) const MARK_BATCH: usize = 400;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorkIdentity {
+    content_key: String,
+    imported: String,
+    series_id: Option<i64>,
+}
+
+/// Resolve only the requested IDs. `None` means the scope is unavailable or
+/// a required ID has no visible match. Explicit works always require a match;
+/// a caller comparing the expanded set may allow series to contribute no works.
+pub(crate) fn marked_works(
+    conn: &Connection,
+    account: &Access,
+    library: Option<i64>,
+    works: &[i64],
+    series: &[i64],
+    require_series_match: bool,
+) -> Result<Option<BTreeMap<i64, WorkIdentity>>, String> {
+    let Some(listed) = narrowed(conn, account, library)? else {
+        return Ok(None);
+    };
+    let editions = listed_editions(&listed);
+    let mut targets = BTreeMap::new();
+    for (column, ids, require_match) in [
+        ("w.id", works, true),
+        ("w.series_id", series, require_series_match),
+    ] {
+        for chunk in ids.chunks(MARK_BATCH) {
+            let wanted = holes(chunk.len());
+            let sql = format!(
+                "SELECT DISTINCT {column}, w.id, w.content_key, w.imported, w.series_id
+                   FROM work w
+                   {editions}
+                  WHERE {PRESENT_WORK} AND {column} IN ({wanted})"
+            );
+            let params = listed.bound().iter().chain(chunk);
+            let mut stmt =
+                prepare(conn, &sql).map_err(|e| format!("preparing the selected works: {e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(params), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        WorkIdentity {
+                            content_key: row.get(2)?,
+                            imported: row.get(3)?,
+                            series_id: row.get(4)?,
+                        },
+                    ))
+                })
+                .map_err(|e| format!("listing selected works: {e}"))?;
+            let mut found = HashSet::new();
+            for row in rows {
+                let (selected, work, identity) =
+                    row.map_err(|e| format!("reading selected works: {e}"))?;
+                found.insert(selected);
+                targets.insert(work, identity);
+            }
+            if require_match && found.len() != chunk.len() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(targets))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpeningEdition {
+    pub(crate) id: i64,
+    pub(crate) key: String,
+}
+
+/// Openings for a batch already filtered to the listing's works. Resolve using
+/// the account's full grant, which can include editions outside that listing.
+pub(crate) fn opening_editions(
+    conn: &Connection,
+    account: &Access,
+    user: i64,
+    works: &[i64],
+) -> Result<HashMap<i64, OpeningEdition>, String> {
+    let listed = listed_editions(account);
+    let wanted = holes(works.len());
+    let sql = format!(
+        "SELECT w.id, w.hub, e.id, e.key
+           FROM work w
+           {listed}
+          WHERE w.id IN ({wanted})
+          ORDER BY w.id, e.key"
+    );
+    let mut stmt =
+        prepare(conn, &sql).map_err(|e| format!("preparing the selected editions: {e}"))?;
+    let rows = stmt
+        .query_map(
+            params_from_iter(account.bound().iter().chain(works)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    OpeningEdition {
+                        id: row.get(2)?,
+                        key: row.get(3)?,
+                    },
+                ))
+            },
+        )
+        .map_err(|e| format!("listing selected editions: {e}"))?;
+    let mut by_work = HashMap::<i64, (String, Vec<OpeningEdition>)>::new();
+    for row in rows {
+        let (work, hub, edition) = row.map_err(|e| format!("reading selected editions: {e}"))?;
+        by_work
+            .entry(work)
+            .or_insert_with(|| (hub, Vec::new()))
+            .1
+            .push(edition);
+    }
+    let positions = if matches!(account, Access::Every) {
+        // The unrestricted progress route keeps every row, and the reader
+        // falls back to the hub if the first row's edition no longer exists.
+        opens_by_work(conn, user, works)?
+    } else {
+        let asked = by_work
+            .iter()
+            .flat_map(|(&work, (_, editions))| editions.iter().map(move |e| (work, e.key.clone())))
+            .collect::<Vec<_>>();
+        let resumes = crate::finished::mark_resumes(conn, account, user, works, &asked)?;
+        for (&work, (_, editions)) in &mut by_work {
+            editions.retain(|e| resumes.editions.contains(&(work, e.key.clone())));
+        }
+        resumes.positions
+    };
+    Ok(by_work
+        .into_iter()
+        .filter_map(|(work, (hub, editions))| {
+            let edition = opening_edition(&editions, &hub, positions.get(&work), |e| &e.key)?;
+            Some((work, edition.clone()))
+        })
+        .collect())
 }
 
 /// Sort the chapter entry last, since its missing volume would sort it first.

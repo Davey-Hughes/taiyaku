@@ -228,6 +228,222 @@ a.account-button {
   margin-left: auto;
 }
 
+.select-tools {
+  position: relative;
+  display: grid;
+  flex: 1;
+  min-inline-size: 0;
+  grid-template-columns: minmax(0, 1fr) auto auto max-content;
+  align-items: center;
+  font-size: var(--text-ui);
+}
+
+.select-tools .search-box {
+  grid-area: 1 / 1 / 2 / 3;
+}
+
+.select-entry {
+  grid-area: 1 / 3;
+  margin-inline: var(--space-3);
+}
+
+.select-entry[aria-pressed="true"] {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--bg);
+}
+
+.select-view {
+  grid-area: 1 / 4;
+}
+
+/* View's width anchors Select even when the mark actions replace View. */
+.select-view[inert] {
+  visibility: hidden;
+}
+
+.select-error {
+  position: absolute;
+  z-index: 6;
+  inset: calc(100% + var(--space-1)) 0 auto;
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: 0 4px 16px var(--scrim);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.select-count-slot {
+  display: grid;
+  grid-area: 1 / 4;
+  grid-template-columns: minmax(0, 1fr);
+  contain: inline-size;
+  justify-items: end;
+}
+
+.select-count {
+  /* Reserve room for the digits so counting never moves the buttons. */
+  inline-size: 10ch;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  line-height: 1.2;
+}
+
+:is(.select-read, .select-unread) {
+  box-sizing: border-box;
+  min-block-size: 2rem;
+  /* Let two lines fit the head's idle height on narrow mouse layouts. */
+  padding: 0 var(--space-2);
+  line-height: 1.2;
+}
+
+.select-read {
+  grid-area: 1 / 1;
+  justify-self: end;
+  max-inline-size: calc(100% - var(--space-2));
+  margin-inline-end: var(--space-2);
+}
+
+.select-unread {
+  grid-area: 1 / 2;
+}
+
+/* Measure the head rather than the viewport to allow for scrollbar gutters. */
+.page-head:has(.select-tools) {
+  container: cover-head / inline-size;
+}
+
+@container cover-head (inline-size < 23rem) {
+  .select-row .select-entry {
+    margin-inline-start: var(--space-1);
+  }
+
+  .select-row .select-count-slot {
+    grid-area: 1 / 2;
+    inline-size: 6.25ch;
+    contain: none;
+    font-size: var(--text-badge);
+  }
+
+  .select-row .select-count {
+    inline-size: 100%;
+  }
+
+  .select-row :is(.select-read, .select-unread) {
+    padding-inline: var(--space-1);
+  }
+
+  .select-row .select-read {
+    max-inline-size: 100%;
+    margin-inline-end: 0;
+  }
+
+  .select-row .select-unread {
+    grid-area: 1 / 4;
+    contain: inline-size;
+  }
+}
+
+@container cover-head (inline-size < 18rem) {
+  .select-row .select-read {
+    /* Keep a two-line label beside the count at the smallest gutter width. */
+    padding-inline: 2px;
+  }
+}
+
+/* The title keeps its width when the mark actions take the place of View. */
+.series-head-actions {
+  flex: 0 0 24.5rem;
+  margin-inline-start: auto;
+}
+
+.library > main:has(> .page-head[data-series-grid]) {
+  container: series-head / inline-size;
+}
+
+@container series-head (21rem <= inline-size < 35rem) {
+  .page-head[data-series-grid] {
+    gap: var(--space-2);
+  }
+
+  .page-head[data-series-grid] h1 {
+    font-size: var(--text-h2);
+    overflow-wrap: anywhere;
+  }
+}
+
+/* After the 24.5rem single-row controls and the gap, leave 16.75rem for the title. */
+@container series-head (21rem <= inline-size < 42rem) {
+  .series-head-actions .select-tools {
+    /* The toggle stays centred while the actions share View's column. */
+    --series-action-row: max(44px, var(--head-row));
+    grid-template-rows: repeat(2, var(--series-action-row));
+    row-gap: var(--space-1);
+  }
+
+  .series-head-actions {
+    flex-basis: min(52%, 11rem);
+  }
+
+  .series-head-actions .select-entry {
+    grid-area: 1 / 3 / 3 / 4;
+    margin-inline-start: var(--space-3);
+  }
+
+  .series-head-actions .select-view {
+    grid-area: 1 / 4 / 3 / 5;
+  }
+
+  .series-head-actions .select-count-slot {
+    grid-area: 1 / 3;
+    inline-size: auto;
+    contain: inline-size;
+    align-self: start;
+    justify-items: center;
+    font-size: var(--text-ui);
+  }
+
+  .series-head-actions .select-count {
+    inline-size: 10ch;
+  }
+
+  .series-head-actions :is(.select-read, .select-unread) {
+    inline-size: auto;
+    block-size: 100%;
+    contain: inline-size;
+    justify-self: stretch;
+    margin: 0;
+    padding-inline: var(--space-1);
+  }
+
+  .series-head-actions .select-read {
+    grid-area: 1 / 4;
+  }
+
+  .series-head-actions .select-unread {
+    grid-area: 2 / 4;
+  }
+}
+
+@container series-head (inline-size < 21rem) {
+  .page-head[data-series-grid] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .series-head-actions .select-tools {
+    min-block-size: var(--head-row);
+  }
+
+  .series-head-actions {
+    margin-inline-start: 0;
+  }
+}
+
 .view-button {
   display: inline-flex;
   align-items: center;
@@ -798,10 +1014,17 @@ a.account-button {
   .account-links a,
   .account-button,
   .view-button,
+  .select-entry,
+  .select-read,
+  .select-unread,
   .view-panel label,
   .view-panel button,
   .field-slider input[type="range"] {
     min-height: 44px;
+  }
+
+  :is(.select-entry, .select-read, .select-unread) {
+    min-inline-size: 44px;
   }
 
   .theme-control label {

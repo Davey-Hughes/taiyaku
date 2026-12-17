@@ -2203,9 +2203,12 @@ describe('The reader’s way back with no series known, after a reload, from the
         scroller.scrollTop = y
         await idle()
         const left = scrolled(host)
-        // Pressed on its cover's top: a press with no point first scrolls
-        // the whole link into view, and its foot lies past the view's.
-        await userEvent.click(need(host, tile), { position: { x: 10, y: 10 } })
+        // Press near the cover's top, clear of the Select dot. A press
+        // without an offset can scroll the link's foot into view.
+        const link = need(host, tile)
+        await userEvent.click(link, {
+          position: { x: link.clientWidth / 2, y: 10 },
+        })
         await answered(host)
         const opened = [here(), idx(), beneath()]
         const entries = history.length

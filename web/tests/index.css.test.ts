@@ -31,6 +31,10 @@ type Scheme = (typeof SCHEMES)[number]
 
 const cssSource = [shellSource, librarySource, adminSource].join('\n')
 
+it('keeps the mark refusal out of the cover layout', () => {
+  expect(ruleBody('.select-error')).toMatch(/position:\s*absolute/)
+})
+
 /**
  * Every stylesheet under `src/`, by path — `index.css` and every partial in
  * `styles/`, the ones `ruleBody` below reads and the ones it does not — for

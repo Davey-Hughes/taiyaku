@@ -5,6 +5,8 @@
  */
 import { useBrowsePrefs } from './browseModule'
 import { Cover } from './Cover'
+import type { CoverKey, CoverList } from './coverSelection'
+import { CoverToggle } from './CoverSelect'
 import { useGate } from './gate'
 import {
   type EditionCard,
@@ -12,6 +14,7 @@ import {
   unreadable,
   type WorkCard,
 } from './library'
+import type { CoverSelection } from './useCoverSelection'
 import type { PanelState } from './volumePanel'
 import { VolumePanel } from './VolumePanel.tsx'
 import { VolumeReaderLink } from './VolumeReaderLink'
@@ -92,6 +95,9 @@ export function VolumeTile({
   eager,
   state,
   meta,
+  selection,
+  selectionList = 'volumes',
+  order = [],
 }: {
   w: WorkCard
   /** The edition drawn; `undefined` where the volume lacks the one chosen. */
@@ -100,11 +106,38 @@ export function VolumeTile({
   state: PanelState
   /** A line under the title, as a series tile's count is. */
   meta?: string
+  selection?: CoverSelection
+  selectionList?: CoverList
+  order?: readonly CoverKey[]
 }) {
   const { panel } = useBrowsePrefs()
+  const selecting = selection?.active === true
   const mayDownload = useGate()?.who.can_download === true
   const warning = (
     <span className="unreadable">files missing — cannot be opened</span>
+  )
+  const lost = unreadable(w)
+  const cover = (
+    <VolumeCover
+      w={w}
+      shown={shown}
+      eager={eager}
+      counted={meta === undefined}
+    />
+  )
+  const caption = (
+    <>
+      <span className="title">{w.title}</span>
+      {meta !== undefined &&
+        (lost ? (
+          <span className="tile-count">
+            <span className="meta">{meta}</span> {warning}
+          </span>
+        ) : (
+          <span className="meta">{meta}</span>
+        ))}
+      {lost && meta === undefined && <> {warning}</>}
+    </>
   )
   // One download per tile (O283): at the foot of the open panel
   // where the tile has `i`, and otherwise on the cover's corner
@@ -142,17 +175,17 @@ export function VolumeTile({
   // description of one that does.
   return (
     <li
-      ref={state.open === w.slug ? state.tile : undefined}
+      ref={!selecting && state.open === w.slug ? state.tile : undefined}
       className={shown ? undefined : 'without'}
       onFocusCapture={
-        panel === 'on-select'
-          ? () => {
-              state.focused(w.slug)
+        !selecting && panel === 'on-select'
+          ? (event) => {
+              if (!event.target.matches('.cover-dot')) state.focused(w.slug)
             }
           : undefined
       }
       onMouseEnter={
-        panel === 'on-select'
+        !selecting && panel === 'on-select'
           ? () => {
               state.pointed(w.slug)
             }
@@ -165,7 +198,7 @@ export function VolumeTile({
           by. The open panel stays out of it, under the tile's
           laid box and above every cover. */}
       <div className="tile-body">
-        {unreadable(w) ? (
+        {lost || selecting ? (
           // **O62 — the link is the treatment, not a badge.** This is the
           // grid, the *default* layout (`browseModule.defaults.layout` is
           // `'grid'`), so the guard `Series.tsx`'s `Table` carries has to be
@@ -174,38 +207,20 @@ export function VolumeTile({
           // volume keeps its name — withholding that too would read as a
           // library that has lost the work rather than one that cannot open it.
           <span
-            className="tile-unreadable"
-            tabIndex={panel === 'on-select' ? -1 : undefined}
+            className={lost ? 'tile-unreadable' : 'cover-static'}
+            tabIndex={!selecting && panel === 'on-select' ? -1 : undefined}
           >
-            <VolumeCover
-              w={w}
-              shown={shown}
-              eager={eager}
-              counted={meta === undefined}
-            />
-            <span className="title">{w.title}</span>
-            {meta === undefined ? (
-              <> {warning}</>
-            ) : (
-              <span className="tile-count">
-                <span className="meta">{meta}</span> {warning}
-              </span>
-            )}
+            {cover}
+            {caption}
           </span>
         ) : (
           <VolumeReaderLink work={w}>
-            <VolumeCover
-              w={w}
-              shown={shown}
-              eager={eager}
-              counted={meta === undefined}
-            />
-            <span className="title">{w.title}</span>
-            {meta !== undefined && <span className="meta">{meta}</span>}
+            {cover}
+            {caption}
           </VolumeReaderLink>
         )}
-        {panel !== 'button' && download}
-        {panel === 'button' && (
+        {!selecting && panel !== 'button' && download}
+        {!selecting && panel === 'button' && (
           <button
             type="button"
             className="panel-open"
@@ -218,8 +233,17 @@ export function VolumeTile({
             i
           </button>
         )}
+        {selection && (
+          <CoverToggle
+            selection={selection}
+            list={selectionList}
+            order={order}
+            cover={`book:${w.id}`}
+            title={w.title}
+          />
+        )}
       </div>
-      {state.open === w.slug && (
+      {!selecting && state.open === w.slug && (
         // The drawn panel, placed absolutely by `library.css`
         // under its tile and over the rows below, so nothing
         // moves as it opens; `followTile` sets its left and

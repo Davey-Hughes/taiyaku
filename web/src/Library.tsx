@@ -38,11 +38,14 @@ import { preloadBook } from './bookPreload'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { useContinueRow } from './continueRow'
 import { Cover } from './Cover'
+import type { CoverKey } from './coverSelection'
+import { CoverToggle, SelectRow } from './CoverSelect'
 import { type EmptyKind, EmptyState } from './EmptyState'
 import { tabbablesIn } from './focus'
 import { useGate } from './gate'
 import {
   type Chip,
+  coverKeyOfTile,
   editionDownload,
   firstScreenCovers,
   type Grid,
@@ -93,6 +96,7 @@ import { SearchBar } from './SearchBar'
 import { useKeptScroll } from './scrollKeeper'
 import { boxStateOf, SEARCH_BOX_ID, useSearchHits } from './searchHits'
 import { inRowView, layUnderRow } from './tilePanel'
+import { afterClosingPanels, useCoverSelection } from './useCoverSelection'
 import { usePage } from './usePage'
 import { useVolumePanel } from './volumePanel'
 import { useGridPanel } from './volumeTile'
@@ -395,6 +399,7 @@ export function Library() {
   const q = unsearchable ? '' : (params.get('q') ?? '')
   const searching = q !== ''
   const location = useLocation()
+  const selectionScope = `${location.key}:${location.search}:${prefs.continueStrip}:${offered}`
   const arrival = useNavigationType()
   // The box writes `?q=` with `replace` and its tag (O223). Back or Forward
   // restores an entry with the tag it was left with, a push is never the
@@ -569,6 +574,10 @@ export function Library() {
   // `main`, as one that takes the card away does. One array per read, which
   // the hook compares to tell a read's answer from a render.
   const continuing = home?.continuing
+  const continueOrder = useMemo(
+    () => continuing?.map((w): CoverKey => `book:${w.id}`) ?? [],
+    [continuing],
+  )
   const panelCards = useMemo(
     () => continuing?.filter((w) => !unreadable(w)),
     [continuing],
@@ -756,6 +765,20 @@ export function Library() {
     onLateRefusal: rowPanel.sayLate,
     onDerived: rowPanel.forget,
   })
+  // A typed search can still be drawing the previous query's covers.
+  const currentHits = hitsDrawn && hits?.query === q
+  const selectable = useMemo(
+    () =>
+      new Set<CoverKey>([
+        ...(stripDrawn ? continueOrder : []),
+        ...(currentHits ? hitTiles : gridDrawn === 'grid' ? visible : []).map(
+          coverKeyOfTile,
+        ),
+      ]),
+    [stripDrawn, continueOrder, currentHits, hitTiles, gridDrawn, visible],
+  )
+  const coverSelection = useCoverSelection(selectionScope, narrowed, selectable)
+  const selection = afterClosingPanels(coverSelection, rowPanel, gridPanel)
 
   return (
     <>
@@ -770,8 +793,18 @@ export function Library() {
         data-panel={panel === 'off' ? undefined : panel}
       >
         <h1 className="visually-hidden">{entry?.name ?? 'Library'}</h1>
-        {offered && <SearchBar placeholder={placeholder} />}
-        <ViewMenu keys={LIBRARY_VIEW} />
+        {offered ? (
+          <SelectRow
+            scope={selectionScope}
+            selection={selection}
+            before={<SearchBar placeholder={placeholder} />}
+            disabled={searching && hits?.query !== q}
+          >
+            <ViewMenu keys={LIBRARY_VIEW} />
+          </SelectRow>
+        ) : (
+          <ViewMenu keys={LIBRARY_VIEW} />
+        )}
       </div>
       {failure !== undefined && <p role="alert">{failure}</p>}
       {rowPanel.late.map((one) => (
@@ -799,6 +832,7 @@ export function Library() {
                 library={narrowed}
                 state={gridPanel}
                 firstScreen={firstGrid}
+                selection={currentHits ? selection : undefined}
               />
             </>
           )}
@@ -818,16 +852,19 @@ export function Library() {
                 {home.continuing.map((w, i) => {
                   const link = unreadable(w) ? undefined : readerLinkProps(w)
                   const lost = link === undefined
-                  const selects = !lost && panel === 'on-select'
-                  const drawsPanel = openCard?.slug === w.slug
+                  const selects =
+                    !selection.active && !lost && panel === 'on-select'
+                  const drawsPanel =
+                    !selection.active && openCard?.slug === w.slug
                   return (
                     <li
                       key={w.slug}
                       ref={drawsPanel ? rowPanel.tile : undefined}
                       onFocusCapture={
                         selects
-                          ? () => {
-                              rowPanel.focused(w.slug)
+                          ? (event) => {
+                              if (!event.target.matches('.cover-dot'))
+                                rowPanel.focused(w.slug)
                             }
                           : undefined
                       }
@@ -840,18 +877,22 @@ export function Library() {
                           : undefined
                       }
                     >
-                      {lost ? (
+                      {lost || selection.active ? (
                         // **O62 — the link is the treatment, not a badge.** This
                         // strip is the likeliest place to meet a work whose files
                         // just vanished: the reader was mid-read when they went,
                         // so this is exactly where an unguarded link would send
                         // them back into a page that cannot load. The volume
                         // keeps its name, same as `Series.tsx`'s `Table`.
-                        <span className="tile-unreadable">
+                        <span
+                          className={lost ? 'tile-unreadable' : 'cover-static'}
+                        >
                           <ContinueCard w={w} eager={i < firstRow} />
-                          <span className="unreadable">
-                            files missing — cannot be opened
-                          </span>
+                          {lost && (
+                            <span className="unreadable">
+                              files missing — cannot be opened
+                            </span>
+                          )}
                         </span>
                       ) : (
                         <Link
@@ -880,7 +921,7 @@ export function Library() {
                       {/* In the card, never in its link, and not a child of
                         the list, whose first two children `useContinueRow`
                         reads the row's pitch from. */}
-                      {!lost && panel === 'button' && (
+                      {!selection.active && !lost && panel === 'button' && (
                         <button
                           type="button"
                           className="panel-open"
@@ -894,11 +935,20 @@ export function Library() {
                           i
                         </button>
                       )}
+                      {offered && (
+                        <CoverToggle
+                          selection={selection}
+                          list="continue"
+                          order={continueOrder}
+                          cover={`book:${w.id}`}
+                          title={w.title}
+                        />
+                      )}
                     </li>
                   )
                 })}
               </ul>
-              {openCard !== undefined && (
+              {!selection.active && openCard !== undefined && (
                 <VolumePanel
                   id={rowPanelId}
                   state={rowPanel}
@@ -969,6 +1019,7 @@ export function Library() {
                 library={narrowed}
                 state={gridPanel}
                 firstScreen={firstGrid}
+                selection={offered ? selection : undefined}
               />
             </>
           )}

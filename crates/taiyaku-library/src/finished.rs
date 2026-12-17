@@ -477,5 +477,144 @@ fn epub_revision(layout: &Layout) -> Option<String> {
         .then(|| EndObservation::epub_revision(&member.sha256, member.pages))
 }
 
+pub(crate) struct MarkResumes {
+    pub(crate) editions: HashSet<Asked>,
+    pub(crate) positions: HashMap<i64, String>,
+}
+
+/// The editions a restricted reader is sent, and each work's first position
+/// that would survive progress reads under the same grant.
+pub(crate) fn mark_resumes(
+    conn: &Connection,
+    account: &Access,
+    user: i64,
+    works: &[i64],
+    editions: &[Asked],
+) -> Result<MarkResumes, String> {
+    let mut layouts = HashMap::new();
+    // The work batch can hold more than one edition per work.
+    for batch in editions.chunks(crate::browse::MARK_BATCH) {
+        layouts.extend(
+            layouts_of(conn, account, batch)?
+                .into_iter()
+                .filter(|(_, layout)| {
+                    layout.visible.iter().all(|&seen| seen)
+                        || layout
+                            .edition
+                            .members
+                            .iter()
+                            .zip(&layout.visible)
+                            .any(|(member, &seen)| seen && member.pages > 0)
+                }),
+        );
+    }
+    let wanted = holes(works.len());
+    let sql = format!(
+        "SELECT p.work_id, p.edition, p.slot, p.at_sha256, p.at_nth, p.at_page, p.at_half
+           FROM progress p
+          WHERE p.user_id = ? AND p.work_id IN ({wanted})
+          ORDER BY p.work_id, p.updated DESC, p.edition"
+    );
+    let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing mark positions: {e}"))?;
+    let failed = |e| format!("reading mark positions: {e}");
+    let params = std::iter::once(&user).chain(works);
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params))
+        .map_err(failed)?;
+    let mut positions = HashMap::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let asked: Asked = (row.get(0).map_err(failed)?, row.get(1).map_err(failed)?);
+        let std::collections::hash_map::Entry::Vacant(entry) = positions.entry(asked.0) else {
+            continue;
+        };
+        let Some(layout) = layouts.get(&asked) else {
+            continue;
+        };
+        let (work, edition) = asked;
+        let at = at_from_columns(AtColumns {
+            sha256: row.get(3).map_err(failed)?,
+            nth: row.get(4).map_err(failed)?,
+            page: row.get(5).map_err(failed)?,
+            half: row.get(6).map_err(failed)?,
+        })
+        .map_err(|e| {
+            format!("the mark position of user {user} on work {work}, edition `{edition}` has {e}")
+        })?;
+        if keeps_mark_position(layout, row.get(2).map_err(failed)?, at.as_ref()) {
+            entry.insert(edition);
+        }
+    }
+    Ok(MarkResumes {
+        editions: layouts.into_keys().collect(),
+        positions,
+    })
+}
+
+fn keeps_mark_position(layout: &Layout, stored: u32, at: Option<&MemberPage>) -> bool {
+    if layout.visible.iter().all(|&seen| seen) {
+        return true;
+    }
+    let edition = &layout.edition;
+    let reading = layout.reading;
+    let slot = crate::state::resolve_position(Some((edition, reading)), stored, at);
+    // Both Visible and Hidden survive narrowing. A moved copy anchor and the
+    // stale-anchor clamp both land in the full edition, so looking up spares
+    // could change the surviving slot but not whether it survives.
+    (slot as usize) < edition.slots(reading).len()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ManualEnd {
+    pub(crate) slot: u32,
+    pub(crate) at: MemberPage,
+    pub(crate) proof: ManualProof,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ManualProof {
+    Paged(EndObservation),
+    Book {
+        path: String,
+        block_count: u32,
+        revision: String,
+    },
+}
+
+/// Derive deliberate end candidates in the full edition's numbering. A book
+/// candidate names the scan revision; it does not establish file proof.
+pub(crate) fn manual_ends(
+    conn: &Connection,
+    account: &Access,
+    editions: &[Asked],
+) -> Result<HashMap<Asked, ManualEnd>, String> {
+    Ok(layouts_of(conn, account, editions)?
+        .into_iter()
+        .filter_map(|(asked, layout)| {
+            let slot = end_of(&layout.edition, &layout.visible, layout.reading)?;
+            let at = layout.edition.member_page(slot, layout.reading)?;
+            let proof = if let Some(revision) = epub_revision(&layout) {
+                let member = layout
+                    .edition
+                    .members
+                    .iter()
+                    .zip(&layout.visible)
+                    .find_map(|(member, visible)| visible.then_some(member))?;
+                ManualProof::Book {
+                    path: member.path.clone(),
+                    block_count: member.pages,
+                    revision,
+                }
+            } else {
+                let end = EndObservation::Comic { at: at.clone() };
+                if !approves(&layout, Some(&at), &end) {
+                    return None;
+                }
+                ManualProof::Paged(end)
+            };
+            Some((asked, ManualEnd { slot, at, proof }))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

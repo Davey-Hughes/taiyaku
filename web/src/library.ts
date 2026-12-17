@@ -11,7 +11,8 @@
  * this chip keep" a pure function over data the browser already holds — and a
  * pure function is the part worth testing.
  */
-import { getJson } from './api'
+import { getJson, sendJson } from './api'
+import type { CoverKey, MarkAction } from './coverSelection'
 import type { SeriesTitle } from './metadata'
 import { PHONE_LAYOUT_PARTS } from './phoneLayout'
 
@@ -304,6 +305,25 @@ export const narrowedTo = (path: string, library?: number) =>
     ? path
     : `${path}${path.includes('?') ? '&' : '?'}library=${library}`
 
+export async function markCovers(
+  action: MarkAction,
+  keys: ReadonlySet<CoverKey>,
+  library?: number,
+): Promise<void> {
+  const works: number[] = []
+  const series: number[] = []
+  for (const key of keys) {
+    const [kind, id] = key.split(':')
+    if (kind === 'book') works.push(Number(id))
+    else series.push(Number(id))
+  }
+  await sendJson(narrowedTo('/api/library/marks', library), 'POST', {
+    action,
+    works,
+    series,
+  })
+}
+
 export const home = (library?: number, isResponseCurrent?: () => boolean) =>
   getJson<HomeLists>(
     narrowedTo('/api/library/home', library),
@@ -499,8 +519,11 @@ export type Sort = 'title' | 'added'
 const titleOf = (tile: Tile) =>
   tile.kind === 'series' ? tile.series.title : tile.work.title
 
-export const tileKey = (tile: Tile) =>
+export const coverKeyOfTile = (tile: Tile): CoverKey =>
   tile.kind === 'series' ? `series:${tile.series.id}` : `book:${tile.work.id}`
+
+// First paint matches these against keys read as strings from the document.
+export const tileKey: (tile: Tile) => string = coverKeyOfTile
 
 const addedOf = (tile: Tile) =>
   tile.kind === 'series' ? tile.series.added : tile.work.id

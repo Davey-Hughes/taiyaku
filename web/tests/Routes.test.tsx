@@ -155,6 +155,8 @@ vi.mock('../src/library', async (importOriginal) => ({
   status: vi.fn().mockResolvedValue({ libraries: [] }),
   // The real tiles of a grid, a pure function too.
   tilesOf: (await importOriginal<typeof import('../src/library')>()).tilesOf,
+  coverKeyOfTile: (await importOriginal<typeof import('../src/library')>())
+    .coverKeyOfTile,
   tileMatchesChip: () => true,
   sortedTiles: (t: unknown[]) => t,
   // `/series/:id` is wired to `Series`, which fetches `oneSeries` on mount — a

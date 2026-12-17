@@ -35,6 +35,8 @@ use std::sync::Arc;
 use taiyaku_library::browse::{self, CoverTarget};
 use taiyaku_library::{copies, matches};
 
+pub(crate) mod marks;
+
 /// A `browse` failure, which is a 500 rather than anything a caller can fix:
 /// a sentence naming `what`, and `why`, the store's own text, in the log
 /// alone (O387). rusqlite words a prepare SQLite refuses at a position as the

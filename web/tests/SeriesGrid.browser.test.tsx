@@ -681,7 +681,7 @@ describe('the library grid’s tiles as the owner approved them', () => {
     )
     expect({
       seriesTile: shadow(series),
-      seriesLink: shadow(series.querySelector(':scope > a')),
+      seriesLink: shadow(series.querySelector('a[href^="/series/"]')),
       bookCover: shadow(coverIn(book)),
       bookTile: shadow(book),
     }).toEqual({

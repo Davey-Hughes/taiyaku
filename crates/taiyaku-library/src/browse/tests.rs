@@ -64,6 +64,48 @@ pub(crate) fn two_root_library() -> (
     (library, en_id, raw_id, en, raw)
 }
 
+#[test]
+fn marked_work_lookup_can_allow_an_empty_series_but_still_requires_explicit_works() {
+    let (library, ..) = two_root_library();
+    let conn = library.conn();
+    let (work, series): (i64, i64) = conn
+        .query_row("SELECT id, series_id FROM work", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    conn.execute("INSERT INTO series (sort_title) VALUES ('Empty')", [])
+        .unwrap();
+    let empty = conn.last_insert_rowid();
+    let lookup = |works: &[i64], series: &[i64], require_series_match| {
+        marked_works(
+            &conn,
+            &Access::Every,
+            None,
+            works,
+            series,
+            require_series_match,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(lookup(&[work], &[empty], true), None);
+    assert_eq!(
+        lookup(&[work], &[empty], false)
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [work],
+    );
+    assert_eq!(
+        lookup(&[], &[series, empty], false)
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [work],
+    );
+    assert_eq!(lookup(&[work + 1], &[series, empty], false), None);
+}
+
 /// Two libraries, scanned and derived.
 ///
 /// - **Manga**: the English and raw directories of `two_root_library`, edition

@@ -266,6 +266,96 @@ describe('the library screen', () => {
     vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
   })
 
+  it.each(['button', 'on-select'] as const)(
+    'selects Continue and a grid tile in one operation (%s panels)',
+    async (panel) => {
+      const lamp = work({ id: 14, slug: 'lamp', title: 'Lamp' })
+      const lost = work({
+        id: 19,
+        slug: 'lost',
+        title: 'Lost',
+        editions: lamp.editions.map((edition) => ({ ...edition, missing: 1 })),
+      })
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [lamp, lost],
+        added: [],
+        read: [],
+      })
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [series()],
+        unfiled: [lamp],
+      })
+      const fetch = vi
+        .fn()
+        .mockResolvedValue(new Response(null, { status: 204 }))
+      vi.stubGlobal('fetch', fetch)
+      serveFeed({ ended: 0, libraries: [] })
+      const host = await showAt('/?library=1', defaultStatus, undefined, {
+        panel,
+      })
+      const row = host.querySelector('.continue')!
+      const grid = host.querySelector('.grid')!
+      const action = (text: string) => {
+        const found = [...host.querySelectorAll('button')].find(
+          (node) => node.textContent === text,
+        )
+        if (!found) throw new Error(`no ${text} button`)
+        return found
+      }
+      const toggle = (scope: Element, label: string) => {
+        const found = scope.querySelector<HTMLButtonElement>(
+          `button[aria-pressed][aria-label="${label}"]`,
+        )
+        if (!found) throw new Error(`no ${label} toggle`)
+        return found
+      }
+
+      await press(action('Select'))
+      expect(action('Mark as read').disabled).toBe(true)
+      expect(action('Mark as unread').disabled).toBe(true)
+      await press(action('Select'))
+      expect(document.activeElement).toBe(action('Select'))
+      await press(row.querySelector('button[aria-label="Select Lamp"]')!)
+      expect(toggle(grid, 'Lamp').getAttribute('aria-pressed')).toBe('true')
+      await flush(() => toggle(grid, 'Lamp').focus())
+      await press(toggle(grid, 'Lamp'))
+      expect(host.querySelector('.select-row')).toBeNull()
+      expect(document.activeElement).toBe(action('Select'))
+      expect(row.querySelector('a')).not.toBeNull()
+      expect(fetch).not.toHaveBeenCalled()
+      await press(row.querySelector('button[aria-label="Select Lost"]')!)
+      await press(toggle(grid, 'Lamp'))
+      await press(toggle(row, 'Lost'))
+      expect(toggle(row, 'Lamp').getAttribute('aria-pressed')).toBe('true')
+      expect(toggle(row, 'Lost').getAttribute('aria-pressed')).toBe('false')
+      await press(toggle(row, 'Lost'))
+      await press(toggle(grid, 'A Series'))
+      await flush(() => {
+        toggle(row, 'Lamp').focus()
+        toggle(grid, 'Lamp').parentElement?.dispatchEvent(
+          new MouseEvent('mouseover', { bubbles: true }),
+        )
+      })
+      expect(host.textContent).toContain('3 selected')
+      expect(row.querySelector('.unreadable')?.textContent).toContain(
+        'files missing',
+      )
+      expect(
+        host.querySelector('.continue a, .grid a, .tile-panel, .panel-open'),
+      ).toBeNull()
+      await press(action('Mark as read'))
+      expect(fetch).toHaveBeenCalledTimes(1)
+      const [url, init] = fetch.mock.calls[0]
+      expect(url).toBe('/api/library/marks?library=1')
+      expect(JSON.parse(init.body)).toEqual({
+        action: 'read',
+        works: [14, 19],
+        series: [1],
+      })
+      expect(row.querySelector('a')).not.toBeNull()
+    },
+  )
+
   it('lists every series it was given, with a link to each', async () => {
     vi.mocked(library.grid).mockResolvedValue({
       series: [
@@ -280,6 +370,51 @@ describe('the library screen', () => {
       '/series/1',
       '/series/2',
     ])
+  })
+
+  it('keeps the mark refusal with the Select row until Escape', async () => {
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [series()],
+      unfiled: [],
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(
+            'The selection has changed or is unavailable. Refresh and try again.',
+            { status: 409 },
+          ),
+        ),
+    )
+    serveFeed({ ended: 0, libraries: [] })
+    const host = await show()
+    const tile = host.querySelector('.grid li')
+    expect(tile).not.toBeNull()
+    await press(host.querySelector('.select-entry')!)
+    await press(tile!.querySelector('[aria-pressed]')!)
+    await press(
+      [...host.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Mark as read',
+      )!,
+    )
+    expect(
+      host.querySelector('.page-head .select-row [role="alert"]')?.textContent,
+    ).toBe(
+      'The selection has changed or is unavailable. Refresh and try again.',
+    )
+    await flush(() =>
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    )
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(host.querySelector('.grid li')).toBe(tile)
   })
 
   it('links each tile of a library’s page to its series as that library holds it — spec §3.6', async () => {
@@ -2748,10 +2883,14 @@ describe('the library page’s View panel — spec §2', () => {
   it('draws the search box, then View, in the top row — spec §2', async () => {
     const host = await mountWithView()
     expect(
-      [...(host.querySelector('.page-head')?.children ?? [])].map(
-        (child) => child.className,
-      ),
-    ).toEqual(['visually-hidden', 'search-box', 'view-menu'])
+      [...host.querySelectorAll('.page-head input, .page-head button')]
+        .slice(0, 3)
+        .map((control) =>
+          control.getAttribute('type') === 'search'
+            ? 'Search'
+            : control.textContent?.trim(),
+        ),
+    ).toEqual(['Search', 'Select', 'View'])
   })
 
   it('holds Continue strip, Back from reading, Panel, Cover size, Show full grid titles, Series and books, Always show aligned and Reset, in sentence case', async () => {
@@ -3058,7 +3197,11 @@ describe('the Continue row’s panel — O417', () => {
    * in the panel takes its card away. Drawn again with another `panel`, the
    * same page sees the preference change, as View's control changes it.
    */
-  const rowTree = (panel: BrowsePrefs['panel'], me?: Me) => (
+  const rowTree = (
+    panel: BrowsePrefs['panel'],
+    me?: Me,
+    after?: React.ReactNode,
+  ) => (
     <GateContext
       value={me === undefined ? undefined : { who: me, signOut: () => {} }}
     >
@@ -3074,6 +3217,7 @@ describe('the Continue row’s panel — O417', () => {
                     element={<p className="reader" />}
                   />
                 </Routes>
+                {after}
               </main>
             </div>
           </StatusContext.Provider>
@@ -3082,10 +3226,14 @@ describe('the Continue row’s panel — O417', () => {
     </GateContext>
   )
   /** `rowTree` mounted, its reads landed and its row drawn. */
-  const row = async (panel: BrowsePrefs['panel'], me?: Me) => {
+  const row = async (
+    panel: BrowsePrefs['panel'],
+    me?: Me,
+    after?: React.ReactNode,
+  ) => {
     let host!: HTMLElement
     await act(async () => {
-      host = mount(rowTree(panel, me))
+      host = mount(rowTree(panel, me, after))
     })
     await land()
     if (host.querySelector('section.continue') === null) {
@@ -3139,6 +3287,35 @@ describe('the Continue row’s panel — O417', () => {
       ),
       'Title field',
     )
+
+  it('waits for the Continue panel to save its title before entering Select', async () => {
+    const saved = deferred<Awaited<ReturnType<typeof metadata.patchWork>>>()
+    vi.mocked(metadata.patchWork).mockReturnValue(saved.promise)
+    const host = await row('button', who({ admin: true }))
+    await pressI(host, 0)
+    const field = fieldIn(host)
+    await flush(() => field.focus())
+    await typeInto(field, 'Bride, the second')
+    await press(need(host.querySelector('.select-entry'), 'Select button'))
+    expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+      ['bride-v02', { title: 'Bride, the second' }],
+    ])
+    expect(panelOf(host)).not.toBeNull()
+    expect(host.querySelector('.select-row')).toBeNull()
+    await flush(() =>
+      saved.resolve({
+        taiyaku_library: 1,
+        updated: '2026-11-22T00:00:00Z',
+        title: 'Bride, the second',
+        persisted: true,
+      }),
+    )
+    await land()
+    expect(panelOf(host)).toBeNull()
+    expect(host.querySelector('.select-row')?.textContent).toContain(
+      '0 selected',
+    )
+  })
   const focusOn = (el: HTMLElement) =>
     flush(() => {
       el.focus()
@@ -3823,6 +4000,109 @@ describe('the Continue row’s panel — O417', () => {
         }
         return parent?.tagName
       })
+
+    const startWithTitleSave = async () => {
+      const saved = deferred<Awaited<ReturnType<typeof metadata.patchWork>>>()
+      vi.mocked(metadata.patchWork).mockReturnValueOnce(saved.promise)
+      const host = await row(
+        'on-select',
+        who({ admin: true }),
+        <Link to="/?sort=added">Change sort</Link>,
+      )
+      await hoverOn(linkOf(cards(host)[0]))
+      const field = fieldIn(host)
+      await focusOn(field)
+      await typeInto(field, 'Bride, the second')
+      const select = need(
+        host.querySelector<HTMLButtonElement>('.select-entry'),
+        'Select',
+      )
+      await press(select)
+      expect(panelOf(host)).not.toBeNull()
+      expect(host.querySelector('.select-row')).toBeNull()
+      expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+        ['bride-v02', { title: 'Bride, the second' }],
+      ])
+      const finish = () =>
+        flush(() =>
+          saved.resolve({
+            taiyaku_library: 1,
+            updated: '2026-11-22T00:00:00Z',
+            title: 'Bride, the second',
+            persisted: true,
+          }),
+        )
+      return { host, saved, select, finish }
+    }
+
+    it('keeps the grid panel closed while Select waits on the Continue editor', async () => {
+      const { host, select, finish } = await startWithTitleSave()
+      const book = need(
+        lampTile(host).querySelector<HTMLAnchorElement>('a'),
+        'book link',
+      )
+      await hoverOn(book)
+      await focusOn(book)
+      expect(panelsDrawn(host)).toEqual(['Continue'])
+      expect(vi.mocked(library.work)).not.toHaveBeenCalledWith('lamp-alone')
+      await finish()
+      expect(host.querySelector('.select-row')).not.toBeNull()
+      expect(host.querySelector('.select-entry')).toBe(select)
+      await press(select)
+      expect(panelsDrawn(host)).toEqual([])
+      await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+      expect(panelsDrawn(host)).toEqual(['Lamp Alone'])
+    })
+
+    it('releases both panels when the title save is refused during entry', async () => {
+      const { host, saved, select } = await startWithTitleSave()
+      expect(select.textContent).toBe('Select')
+      expect(select.getAttribute('aria-pressed')).toBe('true')
+      await flush(() => saved.reject(new Error('Title refused')))
+      expect(select.getAttribute('aria-pressed')).toBe('false')
+      expect(panelOf(host)?.textContent).toContain('Title refused')
+      await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+      expect(panelsDrawn(host)).toContain('Lamp Alone')
+      expect(host.querySelector('.select-row')).toBeNull()
+    })
+
+    it('gives the open panel Escape first while Select is waiting on its save', async () => {
+      const { host, select, finish } = await startWithTitleSave()
+      await focusOn(select)
+      await pressEscape()
+      expect(select.getAttribute('aria-pressed')).toBe('true')
+      expect(panelsDrawn(host)).toEqual(['Continue'])
+      expect(host.querySelector('.select-row')).toBeNull()
+
+      await finish()
+      expect(vi.mocked(metadata.patchWork)).toHaveBeenCalledTimes(1)
+      expect(panelsDrawn(host)).toEqual([])
+      expect(host.querySelector('.select-row')).not.toBeNull()
+      await pressEscape()
+      expect(host.querySelector('.select-row')).toBeNull()
+      expect(panelsDrawn(host)).toEqual([])
+      await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+      expect(panelsDrawn(host)).toEqual(['Lamp Alone'])
+    })
+
+    it.each(['toggling Select off', 'navigation'])(
+      'drops pending entry on %s while the title is saving',
+      async (exit) => {
+        const { host, select, finish } = await startWithTitleSave()
+        if (exit === 'toggling Select off') {
+          await press(select)
+        } else {
+          await press(
+            need(host.querySelector('a[href="/?sort=added"]'), 'sort link'),
+          )
+        }
+        await finish()
+        expect(select.getAttribute('aria-pressed')).toBe('false')
+        expect(host.querySelector('.select-row')).toBeNull()
+        await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+        expect(panelsDrawn(host)).toContain('Lamp Alone')
+      },
+    )
 
     it('a book’s panel and a Continue card’s are never drawn together', async () => {
       const host = await row('button')
@@ -6146,6 +6426,57 @@ describe('the search bar — spec §2', () => {
     expect(host.querySelector('.search-hits .grid .title')?.textContent).toBe(
       '五等分の花嫁',
     )
+  })
+
+  it('selects search hits without losing the query', async () => {
+    const host = await viewAt('/?library=1&q=花嫁&show=unread')
+    const select = host.querySelector<HTMLButtonElement>('.select-entry')
+    expect(select).not.toBeNull()
+    await press(select!)
+    expect(boxOf(host)).toBeNull()
+    const hit = host.querySelector<HTMLButtonElement>(
+      '.search-hits button[aria-label="五等分の花嫁"]',
+    )
+    expect(hit).not.toBeNull()
+    await press(hit!)
+    expect(host.textContent).toContain('1 selected')
+    expect(urlOf(host)).toEqual({ library: '1', q: '花嫁', show: 'unread' })
+    expect(host.querySelector('.select-entry')).toBe(select)
+    expect(select!.getAttribute('aria-pressed')).toBe('true')
+    await press(select!)
+    expect(select!.getAttribute('aria-pressed')).toBe('false')
+    expect(urlOf(host)).toEqual({ library: '1', q: '花嫁', show: 'unread' })
+    expect(boxOf(host)?.value).toBe('花嫁')
+    expect(host.querySelector('.search-hits a')?.getAttribute('href')).toBe(
+      '/series/7?library=1',
+    )
+    expect(vi.mocked(library.search)).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not select stale hits during a typed query’s wait', async () => {
+    const host = await viewAt('/?q=花嫁')
+    expect(host.querySelector('.search-hits .cover-dot')).not.toBeNull()
+    const response = deferred<library.SearchHits>()
+    vi.mocked(library.search).mockReturnValueOnce(response.promise)
+    await setValue(host, 'Akira')
+    const entry = host.querySelector<HTMLButtonElement>('.select-entry')
+    expect(entry?.disabled).toBe(true)
+    expect(host.querySelector('.search-hits .cover-dot')).toBeNull()
+    expect(host.querySelector('.search-hits a')?.textContent).toContain(
+      '五等分の花嫁',
+    )
+    await settle()
+    await flush(() =>
+      response.resolve({
+        query: 'Akira',
+        series: [hit({ title: 'Akira' })],
+        unfiled: [],
+      }),
+    )
+    expect(entry?.disabled).toBe(false)
+    expect(
+      host.querySelector('.search-hits button[aria-label="Select Akira"]'),
+    ).not.toBeNull()
   })
 
   it('a search draws its hits in title order, books among series, together, and in two sections apart', async () => {

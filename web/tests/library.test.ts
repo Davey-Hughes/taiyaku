@@ -8,6 +8,7 @@ import {
   grid,
   home,
   libraryParam,
+  markCovers,
   oneSeries,
   readerPath,
   search,
@@ -88,6 +89,39 @@ const json = (body: unknown) =>
   })
 
 describe('the browse client', () => {
+  it('marks the selected works and series together in the requested scope', async () => {
+    const fetchMock = vi.fn(() => new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await markCovers('read', new Set(['book:7', 'series:7', 'book:8']), 7)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/api/library/marks?library=7',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'read', works: [7, 8], series: [7] }),
+      },
+    )
+
+    fetchMock.mockClear()
+    await markCovers('unread', new Set(['series:7']))
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/library/marks', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'unread', works: [], series: [7] }),
+    })
+  })
+
+  it('rejects a stale selection when the marks endpoint returns 409', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => new Response(null, { status: 409 })),
+    )
+    await expect(markCovers('read', new Set(['book:7']), 7)).rejects.toThrow(
+      /: 409/,
+    )
+  })
+
   it('asks for the grid without a library, and with one', async () => {
     // A fresh `Response` per call, not `mockResolvedValue` with one shared
     // instance: `Response.json()` consumes its body stream, so the same

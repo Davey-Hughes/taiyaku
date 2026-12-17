@@ -570,7 +570,7 @@
 /* A card's link, and not the open card's ↓ Download beside the list;
  * `:where()` holds the rule at the specificity of `.continue a`. */
 .continue > :where(ul) a,
-.continue .tile-unreadable {
+.continue :is(.tile-unreadable, .cover-static) {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -611,17 +611,16 @@
   gap: 0;
 }
 
-:where(.grid > li > a, .grid > li > .tile-body > :first-child) > .cover-box {
+:where(.grid > li > .tile-body > :first-child) > .cover-box {
   grid-row: 1;
 }
 
-:where(.grid > li > a, .grid > li > .tile-body > :first-child) > .title {
+:where(.grid > li > .tile-body > :first-child) > .title {
   grid-row: 2;
   align-self: start;
 }
 
-:where(.grid > li > a, .grid > li > .tile-body > :first-child)
-  > :is(.meta, .tile-count) {
+:where(.grid > li > .tile-body > :first-child) > :is(.meta, .tile-count) {
   grid-row: 3;
 }
 
@@ -631,7 +630,7 @@
   gap: 0.35rem;
 }
 
-:where(.grid > li > a, .grid > li > .tile-body > :first-child)
+:where(.grid > li > .tile-body > :first-child)
   > :is(.title, .meta, .tile-count) {
   margin-block-start: 0.35rem;
 }
@@ -670,8 +669,8 @@
  * reads as plain text, not an accent-coloured link. */
 .grid li a,
 .volumes li a,
-.grid li .tile-unreadable,
-.volumes li .tile-unreadable {
+.grid li :is(.tile-unreadable, .cover-static),
+.volumes li :is(.tile-unreadable, .cover-static) {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
@@ -847,7 +846,7 @@
  * is a form field drawn as the rest of the form. The Continue row's arm keeps
  * to the list for the same reason: the open card's panel is in the row's
  * section. `:where()` keeps both arms at the specificity of the first. */
-:is(.grid, .volumes) :where(a, .tile-unreadable) > .title,
+:is(.grid, .volumes) :where(a, .tile-unreadable, .cover-static) > .title,
 .continue > :where(ul) .title {
   font-family: var(--font-title);
   font-size: var(--text-ui);
@@ -857,7 +856,7 @@
 }
 
 :is(.grid, .volumes):where(:not([data-full-titles]))
-  :where(a, .tile-unreadable)
+  :where(a, .tile-unreadable, .cover-static)
   > .title,
 .continue > :where(ul) .title {
   display: -webkit-box;
@@ -1144,6 +1143,91 @@
 .continue,
 .continue > ul > li {
   position: relative;
+}
+
+.cover-toggle,
+.cover-dot {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.cover-toggle[aria-disabled="true"] {
+  background: transparent;
+}
+
+.cover-indicator {
+  position: absolute;
+  inset: 0.25rem auto auto 0.25rem;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  inline-size: 24px;
+  block-size: 24px;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text);
+}
+
+:is(.cover-dot, .cover-toggle:where([aria-pressed="false"]))
+  .cover-indicator::after {
+  --ring-edge: color-mix(in srgb, var(--art-edge-faint) 68%, transparent);
+  content: "";
+  inline-size: 12px;
+  block-size: 12px;
+  border: 2px solid color-mix(in srgb, var(--art-caption-text) 74%, transparent);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px var(--ring-edge),
+    inset 0 0 0 1px var(--ring-edge);
+}
+
+.cover-toggle[aria-pressed="true"] .cover-indicator {
+  /* Match the ring's 18 px outer diameter around the same center. */
+  inline-size: 18px;
+  block-size: 18px;
+  margin: 3px;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--art-caption-text) 32%, transparent),
+    0 1px 2px var(--art-edge-faint);
+}
+
+.cover-indicator svg {
+  inline-size: 14px;
+  block-size: 14px;
+}
+
+.cover-dot {
+  display: none;
+  inset: 0.25rem auto auto 0.25rem;
+  inline-size: 24px;
+  block-size: 24px;
+}
+
+.cover-dot .cover-indicator {
+  inset: 0;
+}
+
+/* The dot is a shortcut for the mouse; Select in the head serves touch and
+ * keyboard without inserting stops among the cover links and their panels. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+  .cover-dot {
+    display: block;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  li:is(:hover, :has(:focus-visible)) .cover-dot {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 /* `i` on the cover's bottom-right corner, nearest the panel it opens, and ↓
