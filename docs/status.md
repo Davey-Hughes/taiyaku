@@ -182,6 +182,16 @@ holds it, by that directory's rules. Specs `2026-10-05-libraries-design.md`
 and, for libraries whose directories overlap,
 `2026-11-02-overlapping-libraries-design.md` (its PRs 1, 2 and 3).
 
+**Web proposal acceptance updates the library in the background.** The
+administrator's badge and open inbox refresh after library changes,
+including CLI scans. Accepting a proposal saves its rule and queues an
+update from the recorded scan data, even with the scan schedule Off.
+The web app shows waiting, applying and completion while browsing, and
+Proposals shows the latest problem with Retry when available. Completion
+describes the library update; check a volume's editions to confirm a join.
+Page-content matching has its own library-wide progress, and CLI acceptance
+still needs a derive or scan. See [Proposals](guide/libraries.md#proposals).
+
 ## What is built
 
 The web comic and EPUB readers offer an adjacent volume, when there is one,
@@ -192,8 +202,8 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 6837 tests, plus 7,660 in `web/`'s TypeScript — 2,615 in the `node`
-project and 5,045 in the `jsdom` one — and 3,869 cases run across 87 files
+Six crates, 6865 tests, plus 7,700 in `web/`'s TypeScript — 2,627 in the `node`
+project and 5,073 in the `jsdom` one — and 3,882 cases run across 87 files
 (99 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 56 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,
@@ -283,7 +293,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Twenty-six of the 6837 are standing checks in
+`rayon` exactly as `align` already did. Twenty-six of the 6865 are standing checks in
 the corpus run (`corpus::`) — seventeen in `crates/taiyaku-cli` (ten in `src/corpus.rs`,
 three in `src/corpus/tests.rs` and four in `src/score_corpus.rs`; the three in
 `corpus/tests.rs` and two of `score_corpus.rs`'s, which run on fixtures, need

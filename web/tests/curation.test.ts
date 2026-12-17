@@ -130,13 +130,12 @@ describe('consequence', () => {
     expect(line).toContain('official')
     expect(line).toContain('9 works')
     expect(line).not.toContain('15')
-    expect(line).toContain('Nothing on disk is touched')
-    // **The verb, pinned (O73).** Nothing moves *on disk* — the fold that
-    // follows moves rows, not files — so the line must not say `move`.
+    expect(line).toContain('Source archives stay unchanged')
+    expect(line).not.toContain('Nothing on disk is touched')
     expect(line).not.toContain('move')
     expect(line).toContain('from 9 works')
-    // And when: the accept writes a rule and changes no `edition` row.
-    expect(line).toContain('until the next scan')
+    expect(line).toContain('applies the rule automatically')
+    expect(line).not.toContain('next scan')
     expect(line).not.toContain('language')
     // The sentence's whole job is naming what accepting does *to what* — a
     // version that renders "to series (unknown)" reads identically on every
@@ -197,12 +196,16 @@ describe('consequence', () => {
 describe('THE_FOLD', () => {
   it('describes the fold rather than the duplication it closed', () => {
     // The fold (`derive::superseded`, `fold::absorb`) removes the superseded
-    // work on the next scan and carries a reader's own state onto the
+    // work when the rule applies and carries a reader's own state onto the
     // surviving edition, so the line describes the fold and names no open
     // item (O73). This pins that it does, and that the rarer refusal path —
     // where moving a reader's own state would not be safe — is named rather
     // than silently dropped.
+    expect(THE_FOLD).toContain(
+      'If you accept, the server applies the rule automatically',
+    )
     expect(THE_FOLD).toContain('folds these works together')
+    expect(THE_FOLD).not.toContain('next scan')
     expect(THE_FOLD).toContain('refuses instead')
     expect(THE_FOLD).not.toContain('O73')
   })

@@ -48,6 +48,7 @@ mod metadata;
 pub mod notes;
 mod opds;
 mod progress;
+mod proposal_apply;
 mod registry;
 mod reqlog;
 mod routes;
@@ -97,7 +98,7 @@ pub use works::{Work, from_library, load_works, work_id};
 /// server, as [`ServeState::scans`] is, so each count is this server's alone.
 #[derive(Debug, Default)]
 pub struct FeedMarks {
-    /// Raised as each scan job is marked ended, as each match pass's derive
+    /// Raised as each scan job is marked ended, as each proposal or match derive
     /// ends, and as `cli_watch` sees another process's writes (a scan, or any
     /// write that moves the store's structure version) or this server's own
     /// outside a job: the feed's `ended`, so a page that polls between two
@@ -109,6 +110,8 @@ pub struct FeedMarks {
     /// `written`, so an open Library view reads its grid again while the job
     /// runs, without the re-read of everything a job's end makes.
     pub written: std::sync::atomic::AtomicU64,
+    /// The proposal worker's progress as seen by browser administrators.
+    pub(crate) proposals: proposal_apply::Coordinator,
 }
 
 /// Everything a request needs: which works exist, and where pages come from.
@@ -769,6 +772,7 @@ pub async fn serve(
     };
     let listener = listen(addr).await.map_err(|e| format!("{addr}: {e}"))?;
     eprintln!("taiyaku serve listening on http://{addr}");
+    proposal_apply::startup(&state);
 
     // O8: after the bind, deliberately — including the order of these two
     // lines on stderr, since "listening" arriving before the resolution

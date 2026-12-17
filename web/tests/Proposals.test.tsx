@@ -1,9 +1,13 @@
 import { act } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as curation from '../src/curation'
 import { Proposals } from '../src/Proposals'
+import { askScanFeed, useScanFeed } from '../src/scanFeed'
 import { InboxRefreshContext } from '../src/shell'
+import { deferred, flush } from './support/async'
+import { typeInto } from './support/input'
 import { mount } from './support/mount'
+import { serveFeed } from './support/scanFeed'
 
 // Following `Series.test.tsx`'s `vi.mock` shape. `screen`/`userEvent` are not
 // used here — this repo has no `@testing-library/*` dependency at all
@@ -27,6 +31,8 @@ vi.mock('../src/curation', async (importOriginal) => ({
   proposalDetail: vi.fn(),
   dismissProposal: vi.fn(),
   reopenProposal: vi.fn(),
+  resolution: vi.fn(),
+  acceptProposal: vi.fn(),
 }))
 
 const proposal = (
@@ -70,6 +76,43 @@ const evidenceFor = (p: curation.ListedProposal): curation.Detail => ({
   reasons: [],
   rule: null,
 })
+
+/** Give the row a valid offer and let the form's first preview land. */
+async function openDraft(host: HTMLElement, row: curation.ListedProposal) {
+  vi.mocked(curation.proposalDetail).mockResolvedValue({
+    ...evidenceFor(row),
+    rule: {
+      kind: 'prefix',
+      pattern: 'Publisher/Go-Toubun no Hanayome - Full Color Edition/',
+      root_id: 1,
+      match_on: 'path',
+      set_series: row.target_title,
+      set_edition_key: 'full-color',
+      set_kind: 'official',
+      set_language: null,
+      note: '',
+    },
+  })
+  vi.mocked(curation.resolution).mockResolvedValue({
+    also_resolves: [],
+    collateral: [],
+    targets_reached: [],
+    entries_matched: 15,
+    subject_reached: true,
+    works_moved: 14,
+  })
+  const disclosure = host.querySelector<HTMLButtonElement>('.disclosure')
+  if (!disclosure) throw new Error('no proposal rendered')
+  await click(disclosure)
+  await act(async () => vi.advanceTimersByTimeAsync(300))
+  const pattern = host.querySelector<HTMLInputElement>(
+    'input[aria-label="Pattern"]',
+  )
+  const accept = host.querySelector<HTMLButtonElement>('button.accept')
+  if (!pattern || !accept) throw new Error('no form rendered')
+  expect(accept.disabled).toBe(false)
+  return { pattern, accept }
+}
 
 /** Mount and let the initial fetch settle — two flushes, as `Series.test.tsx` explains. */
 async function settle(): Promise<HTMLElement> {
@@ -126,11 +169,97 @@ describe('Proposals', () => {
   // finding someone else's correct call instead of making its own.
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(curation.listProposals).mockReset()
     vi.mocked(curation.proposalDetail).mockResolvedValue(
       evidenceFor(proposal()),
     )
     vi.mocked(curation.dismissProposal).mockResolvedValue(undefined)
     vi.mocked(curation.reopenProposal).mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('refresh preserves active draft', async () => {
+    vi.useFakeTimers()
+    const feed = serveFeed({ ended: 0, libraries: [], jobs: [] })
+    function InboxWithFeed() {
+      useScanFeed()
+      return <Proposals />
+    }
+    const row = proposal()
+    const kept = { proposals: [row], counts: { 'edition-of': 1 } }
+    const gone = { proposals: [], counts: {} }
+    const list = vi.mocked(curation.listProposals).mockResolvedValue(kept)
+    const host = mount(<InboxWithFeed />)
+    await flush()
+    await click(weakBox(host))
+    const { pattern, accept } = await openDraft(host, row)
+    pattern.focus()
+    await typeInto(pattern, 'Publisher/')
+    await act(async () => vi.advanceTimersByTimeAsync(300))
+    expect(accept.disabled).toBe(false)
+
+    const stale = deferred<curation.Inbox>()
+    list.mockReturnValueOnce(stale.promise)
+    const end = async (ended: number) => {
+      feed.answer({ ended, libraries: [], jobs: [] })
+      await act(async () => {
+        await askScanFeed()
+      })
+    }
+    await end(1)
+    expect(accept.disabled).toBe(true)
+    list.mockResolvedValueOnce({
+      proposals: [{ ...row, subject_title: 'Go-Toubun — Full Color' }],
+      counts: { 'edition-of': 1 },
+    })
+    await end(2)
+    expect(host.querySelector('.disclosure')?.textContent).toContain(
+      'Go-Toubun — Full Color',
+    )
+    await flush(() => stale.resolve(gone))
+    expect(document.activeElement).toBe(pattern)
+    expect(pattern.value).toBe('Publisher/')
+    expect(weakBox(host).checked).toBe(true)
+    expect(lastCall()).toEqual({ state: 'open', kind: undefined, min_score: 0 })
+    await act(async () => vi.advanceTimersByTimeAsync(300))
+    expect(accept.disabled).toBe(false)
+    expect(curation.resolution).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ pattern: 'Publisher/' }),
+    )
+
+    list.mockResolvedValueOnce(gone)
+    await end(3)
+    expect(host.querySelector('.proposal-detail')).toBeNull()
+    await end(4)
+    expect(
+      host.querySelector('.disclosure')?.getAttribute('aria-expanded'),
+    ).toBe('false')
+    expect(host.querySelector('.proposal-detail')).toBeNull()
+  })
+
+  it('keeps an acknowledged form disabled when the list reload fails', async () => {
+    vi.useFakeTimers()
+    const row = proposal()
+    vi.mocked(curation.listProposals)
+      .mockResolvedValueOnce({ proposals: [row], counts: { 'edition-of': 1 } })
+      .mockRejectedValueOnce(new Error('list reload failed'))
+    const acknowledgement = { rule_id: 91, sequence: 1 }
+    vi.mocked(curation.acceptProposal).mockResolvedValue(acknowledgement)
+    const host = await settle()
+    const { accept } = await openDraft(host, row)
+
+    await click(accept)
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      'list reload failed',
+    )
+    expect(host.querySelector('button.accept')).toBe(accept)
+    expect(accept.disabled).toBe(true)
+    await click(accept)
+    expect(curation.acceptProposal).toHaveBeenCalledTimes(1)
   })
 
   it('gives every row its own proposal, not the first one three times', async () => {
@@ -486,7 +615,11 @@ describe('Proposals', () => {
     let host: HTMLElement | undefined
     await act(async () => {
       host = mount(
-        <InboxRefreshContext.Provider value={() => recounts.push(1)}>
+        <InboxRefreshContext.Provider
+          value={() => {
+            recounts.push(1)
+          }}
+        >
           <Proposals />
         </InboxRefreshContext.Provider>,
       )
@@ -495,13 +628,13 @@ describe('Proposals', () => {
     })
     if (!host) throw new Error('nothing mounted')
 
-    expect(recounts).toHaveLength(0)
+    expect(recounts).toHaveLength(1)
 
     const dismiss = host.querySelector('li button.dismiss')
     if (!dismiss) throw new Error('no dismiss control rendered')
     await click(dismiss)
 
-    expect(recounts).toHaveLength(1)
+    expect(recounts).toHaveLength(2)
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 open')
   })
 
@@ -1040,7 +1173,11 @@ describe('Proposals', () => {
     let host: HTMLElement | undefined
     await act(async () => {
       host = mount(
-        <InboxRefreshContext.Provider value={() => recounts.push(1)}>
+        <InboxRefreshContext.Provider
+          value={() => {
+            recounts.push(1)
+          }}
+        >
           <Proposals />
         </InboxRefreshContext.Provider>,
       )
@@ -1061,7 +1198,7 @@ describe('Proposals', () => {
     expect(vi.mocked(curation.listProposals).mock.calls.length).toBe(calls + 1)
     expect(lastCall().state).toBe('dismissed')
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 dismissed')
-    expect(recounts).toHaveLength(1)
+    expect(recounts).toHaveLength(2)
   })
   it('heads the list with the state it was fetched for, while the next list is on its way', async () => {
     // Held, not resolved at once: the header, the counts and the empty

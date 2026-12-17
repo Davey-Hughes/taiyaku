@@ -1,10 +1,15 @@
-import { act } from 'react'
+import { act, type ReactNode, useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import { page } from 'vitest/browser'
+import { commands, page } from 'vitest/browser'
+import { thumbUrl } from '../src/api'
 import * as curation from '../src/curation'
 import '../src/index.css'
 import { Proposals } from '../src/Proposals'
+import type { Batch } from '../src/scanFeed'
+import { ProposalProcessingContext } from '../src/shell'
+import { deferred, flush } from './support/async'
 import { mount } from './support/mount'
+import { coarseRulesOn } from './support/pointer'
 
 /**
  * The collapsed inbox row, laid out — which is the one thing about it neither
@@ -37,9 +42,15 @@ vi.mock('../src/curation', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/curation')>()),
   listProposals: vi.fn(),
   proposalDetail: vi.fn(),
+  resolution: vi.fn(),
   dismissProposal: vi.fn(),
   reopenProposal: vi.fn(),
 }))
+
+vi.mock('../src/api', async (importOriginal) => {
+  const api = await importOriginal<typeof import('../src/api')>()
+  return { ...api, thumbUrl: vi.fn(api.thumbUrl) }
+})
 
 const ROWS: curation.ListedProposal[] = [
   {
@@ -102,21 +113,128 @@ const ROWS: curation.ListedProposal[] = [
   },
 ]
 
+const ORDINARY_DETAIL: curation.Detail = {
+  proposal: ROWS[0],
+  subject: {
+    series_id: 1,
+    title: ROWS[0].subject_title,
+    directories: ['/books/Monster - The Perfect Edition - Colored'],
+    volume_count: 9,
+    volumes: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    root_name: 'Books',
+    first_volume: {
+      work_slug: 'colored-v01',
+      edition_key: 'colored',
+      page_count: 192,
+      formats: ['cbz'],
+      interior: [19, 96],
+    },
+  },
+  target: {
+    series_id: 2,
+    title: 'Monster - The Perfect Edition',
+    directories: ['/books/Monster - The Perfect Edition'],
+    volume_count: 9,
+    volumes: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    root_name: 'Books',
+    first_volume: {
+      work_slug: 'mono-v01',
+      edition_key: 'raw',
+      page_count: 190,
+      formats: ['cbz'],
+      interior: [19, 95],
+    },
+  },
+  reasons: [
+    {
+      sign: '+',
+      text: 'the suffix "Colored" matches the edition word "Colored"',
+    },
+    { sign: '+', text: 'both hold 9 volume(s)' },
+  ],
+  rule: {
+    root_id: 1,
+    kind: 'prefix',
+    pattern: 'Monster - The Perfect Edition - Colored/',
+    match_on: 'path',
+    set_series: 'Monster - The Perfect Edition',
+    set_edition_key: 'colored',
+    set_kind: 'official',
+    set_language: null,
+    note: 'accepted from proposal 1: "Monster - The Perfect Edition - Colored" is "Monster - The Perfect Edition"',
+  },
+}
+
+// One six-page CBZ on each side, as in the Task 6 Go-Toubun comparison.
+const goToubun = ROWS[1]
+const goToubunSide = (
+  seriesId: number,
+  title: string,
+  work: string,
+): curation.Side => ({
+  series_id: seriesId,
+  title,
+  directories: [`/tmp/opencode/taiyaku-proposals.sample/library/${title}`],
+  volume_count: 1,
+  volumes: [1],
+  root_name: 'library',
+  first_volume: {
+    work_slug: work,
+    edition_key: 'raw',
+    page_count: 6,
+    formats: ['zip'],
+    interior: [1, 3],
+  },
+})
+const LIVE_DETAIL: curation.Detail = {
+  proposal: {
+    ...goToubun,
+    reason: goToubun.reason.replace('14 volume(s)', '1 volume(s)'),
+  },
+  subject: goToubunSide(
+    3,
+    goToubun.subject_title,
+    'go-toubun-no-hanayome-full-color-edition-v01',
+  ),
+  target: goToubunSide(4, 'Go-Toubun no Hanayome', 'go-toubun-no-hanayome-v01'),
+  reasons: [
+    {
+      sign: '+',
+      text: 'the suffix "Full Color Edition" matches the edition word "Color"',
+    },
+    { sign: '+', text: 'both hold 1 volume(s)' },
+  ],
+  rule: {
+    root_id: 1,
+    kind: 'prefix',
+    pattern: 'Go-Toubun no Hanayome - Full Color Edition/',
+    match_on: 'path',
+    set_series: 'Go-Toubun no Hanayome',
+    set_edition_key: 'full-color-edition',
+    set_kind: 'official',
+    set_language: null,
+    note: 'accepted from proposal 2: "Go-Toubun no Hanayome - Full Color Edition" is "Go-Toubun no Hanayome"',
+  },
+}
+
 /** The inbox at one window width, inside the sidebar-plus-main shell it lives in. */
-async function inboxAt(width: number): Promise<HTMLElement> {
-  await page.viewport(width, 640)
+async function inboxAt(
+  width: number,
+  height = 640,
+  proposals = ROWS,
+  content: ReactNode = <Proposals />,
+): Promise<HTMLElement> {
+  await page.viewport(width, height)
   vi.mocked(curation.listProposals).mockResolvedValue({
-    proposals: ROWS,
+    proposals,
     counts: { 'edition-of': 29, 'same-series': 2, align: 1 },
   })
   let host: HTMLElement | undefined
   await act(async () => {
     host = mount(
-      <div className="library" style={{ height: '640px' }}>
+      <div className="library" style={{ height: `${height}px` }}>
         <div className="sidebar-column" />
-        <main>
-          <Proposals />
-        </main>
+        <main>{content}</main>
       </div>,
     )
     await Promise.resolve()
@@ -130,6 +248,12 @@ async function inboxAt(width: number): Promise<HTMLElement> {
 }
 
 const rows = (host: HTMLElement) => [...host.querySelectorAll('li')]
+
+function element<T extends Element>(parent: Element, selector: string): T {
+  const found = parent.querySelector<T>(selector)
+  if (!found) throw new Error(`no ${selector} in the proposal`)
+  return found
+}
 
 const boxOf = (row: Element, selector: string): number =>
   row.querySelector(selector)?.getBoundingClientRect().width ?? 0
@@ -241,4 +365,228 @@ describe('the collapsed inbox row, in a browser', () => {
     const withTarget = rows(host)[0]?.getBoundingClientRect().height ?? 0
     expect(targetless.getBoundingClientRect().height).toBeLessThan(withTarget)
   })
+
+  it.each([
+    { width: 390, height: 844, evidence: ORDINARY_DETAIL, pointer: 'fine' },
+    { width: 1280, height: 900, evidence: ORDINARY_DETAIL, pointer: 'fine' },
+    { width: 390, height: 844, evidence: LIVE_DETAIL, pointer: 'fine' },
+    { width: 1280, height: 900, evidence: LIVE_DETAIL, pointer: 'fine' },
+    { width: 390, height: 844, evidence: LIVE_DETAIL, pointer: 'coarse' },
+  ])(
+    'holds the $evidence.target.title comparison steady while loading at $width px ($pointer pointer)',
+    async ({ width, height, evidence, pointer }) => {
+      const detail = deferred<curation.Detail>()
+      const resolution = deferred<curation.Resolution>()
+      vi.mocked(curation.proposalDetail).mockReturnValueOnce(detail.promise)
+      vi.mocked(curation.resolution)
+        .mockReset()
+        .mockReturnValueOnce(resolution.promise)
+      const run = `proposal-${evidence.proposal.id}-${width}-${pointer}`
+      const imageIds = [evidence.subject, evidence.target].flatMap((side) => {
+        const volume = side?.first_volume
+        if (!volume) throw new Error('fixture must have a volume on both sides')
+        return [0, ...volume.interior].map(
+          (index) => `${volume.work_slug}-${index}`,
+        )
+      })
+      vi.mocked(thumbUrl).mockImplementation(
+        (work, _edition, index) =>
+          `/served-image.svg?run=${run}&image=${work}-${index}&width=240&height=90`,
+      )
+      await commands.serveImages(run, imageIds)
+      let restorePointer: (() => void) | undefined
+      try {
+        if (pointer === 'coarse') restorePointer = coarseRulesOn()
+        const listed = ROWS.find((row) => row.id === evidence.proposal.id)
+        if (!listed) throw new Error('fixture must have a listing')
+        const host = await inboxAt(width, height, [
+          { ...listed, reason: evidence.proposal.reason },
+          ...ROWS.filter((row) => row.id !== listed.id),
+        ])
+        const [first, next] = rows(host)
+        const header = element<HTMLButtonElement>(first, '.disclosure')
+        const top = (el: Element) => el.getBoundingClientRect().top
+        const headerTop = top(header)
+        const steady = (el: Element, before: number) =>
+          expect(Math.abs(top(el) - before)).toBeLessThanOrEqual(1)
+
+        await flush(() => header.click())
+        const loading = element(first, '.loading')
+        expect(loading.textContent).toBe('Reading the evidence…')
+        const nextTop = top(next)
+        const placeholderFields = [
+          ...first.querySelectorAll('.placeholder-control'),
+        ].map(top)
+        expect(placeholderFields).toHaveLength(5)
+        const placeholderAccept = top(
+          element(first, '.evidence-placeholder .accept'),
+        )
+        const targetSelector = '.side:nth-child(2) .side-title'
+        const placeholderTarget = top(element(first, targetSelector))
+        steady(header, headerTop)
+
+        await flush(() => detail.resolve(evidence))
+        const fields = [
+          ...first.querySelectorAll('.rule-fields input, .rule-fields select'),
+        ]
+        expect(fields).toHaveLength(5)
+        const accept = element<HTMLButtonElement>(first, 'button.accept')
+        if (pointer === 'coarse') {
+          expect(accept.getBoundingClientRect().height).toBeGreaterThanOrEqual(
+            44,
+          )
+        }
+        for (const [index, field] of fields.entries()) {
+          expect
+            .soft(
+              Math.abs(top(field) - placeholderFields[index]),
+              field.getAttribute('aria-label') ?? '',
+            )
+            .toBeLessThanOrEqual(1)
+        }
+        expect
+          .soft(Math.abs(top(accept) - placeholderAccept), 'Accept')
+          .toBeLessThanOrEqual(1)
+        expect
+          .soft(
+            Math.abs(top(element(first, targetSelector)) - placeholderTarget),
+            'target title',
+          )
+          .toBeLessThanOrEqual(1)
+        const images = [...first.querySelectorAll('img')]
+        expect(images).toHaveLength(6)
+        await vi.waitFor(async () =>
+          expect(await commands.imagesAsked(run)).toHaveLength(6),
+        )
+        expect(images.every((img) => !img.complete)).toBe(true)
+        const fieldsTop = fields.map((field) => ({ field, before: top(field) }))
+        const acceptTop = top(accept)
+        steady(header, headerTop)
+        expect
+          .soft(Math.abs(top(next) - nextTop), 'after detail')
+          .toBeLessThanOrEqual(1)
+        expect(accept.disabled).toBe(true)
+
+        await Promise.all(imageIds.map((id) => commands.releaseImage(run, id)))
+        await Promise.all(images.map((img) => img.decode()))
+        steady(header, headerTop)
+        for (const { field, before } of fieldsTop) steady(field, before)
+        expect
+          .soft(Math.abs(top(next) - nextTop), 'after images')
+          .toBeLessThanOrEqual(1)
+        expect(accept.disabled).toBe(true)
+        const warning = element(first, '.the-fold')
+        expect.soft(warning.checkVisibility()).toBe(true)
+        expect.soft(warning.textContent).toContain('reader positions')
+
+        await vi.waitFor(() => expect(curation.resolution).toHaveBeenCalled())
+        await flush(() =>
+          resolution.resolve({
+            also_resolves: [],
+            collateral: [],
+            targets_reached: [],
+            entries_matched: evidence.subject.volume_count,
+            subject_reached: true,
+            works_moved: evidence.subject.volume_count,
+          }),
+        )
+        steady(header, headerTop)
+        for (const { field, before } of fieldsTop) steady(field, before)
+        steady(accept, acceptTop)
+        steady(next, nextTop)
+        expect(accept.disabled).toBe(false)
+      } finally {
+        restorePointer?.()
+        vi.mocked(thumbUrl).mockReset()
+        await commands.stopServingImages(run)
+      }
+    },
+  )
+})
+
+it('keeps the edited comparison steady when a warning report arrives', async () => {
+  const warning: Batch = {
+    first: 1,
+    through: 1,
+    outcome: 'updated',
+    messages: [
+      'The library could not write the hand metadata for this volume.',
+    ],
+  }
+  let showWarning!: () => void
+  function Inbox() {
+    const [problem, setProblem] = useState<Batch | null>(null)
+    showWarning = () => setProblem(warning)
+    return (
+      <ProposalProcessingContext.Provider
+        value={{
+          problem,
+          recordAcceptance: () => {},
+          notice: undefined,
+          libraryActivity: [],
+          retryThrough: undefined,
+          dismissedReport: undefined,
+          dismissReport: () => {},
+        }}
+      >
+        <Proposals />
+      </ProposalProcessingContext.Provider>
+    )
+  }
+
+  vi.mocked(curation.proposalDetail).mockResolvedValueOnce({
+    ...ORDINARY_DETAIL,
+    subject: { ...ORDINARY_DETAIL.subject, first_volume: null },
+    target: ORDINARY_DETAIL.target && {
+      ...ORDINARY_DETAIL.target,
+      first_volume: null,
+    },
+  })
+  vi.mocked(curation.resolution).mockResolvedValue({
+    also_resolves: [],
+    collateral: [],
+    targets_reached: [],
+    entries_matched: 9,
+    subject_reached: true,
+    works_moved: 9,
+  })
+  const host = await inboxAt(390, 844, [ROWS[0]], <Inbox />)
+  const first = element(host, '.proposal-list > li')
+  const disclosure = element<HTMLButtonElement>(first, '.disclosure')
+  vi.useFakeTimers()
+  let pattern: HTMLInputElement
+  let accept: HTMLButtonElement
+  try {
+    await flush(() => disclosure.click())
+    pattern = element(first, '.pattern input')
+    accept = element(first, '.accept')
+    await flush(() => {
+      pattern.focus({ preventScroll: true })
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        'value',
+      )?.set?.call(pattern, 'Edited prefix/')
+      pattern.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => vi.advanceTimersByTimeAsync(300))
+    expect(accept.disabled).toBe(false)
+  } finally {
+    vi.useRealTimers()
+  }
+  const measured = [disclosure, pattern, accept]
+  const before = measured.map((el) => el.getBoundingClientRect().top)
+  expect(host.querySelector('.proposal-update-problem')).toBeNull()
+
+  await flush(showWarning)
+  const report = element(host, '.proposal-update-problem')
+  expect(report.textContent).toContain(warning.messages[0])
+  expect(measured.map((el) => el.getBoundingClientRect().top)).toEqual(before)
+  expect(pattern.value).toBe('Edited prefix/')
+  expect(document.activeElement).toBe(pattern)
+  const jump = page.getByRole('button', { name: 'View update report' })
+  await expect.element(jump).toBeVisible()
+  await flush(() =>
+    element<HTMLButtonElement>(host, '.proposal-report-jump').click(),
+  )
+  expect(document.activeElement).toBe(report)
 })

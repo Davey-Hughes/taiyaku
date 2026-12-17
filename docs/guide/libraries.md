@@ -244,6 +244,12 @@ moved where a rule's literal `set_series` set its series, or an administrator
 set its title, volume or series by hand. Unticking the box undoes that
 library's joins at the next derive and keeps the scores.
 
+After accepting a proposal, you may also see **Library · Matching editions**
+in the web app. Its counts describe the library-wide comparison pass, not
+the volumes in the proposal. A [proposal update](#proposals) applies the
+saved rule to files already recorded in the store and respects the library's
+matching settings.
+
 ### Taking a join apart
 
 **An administrator can take a join apart.** On a volume's `i` panel in its
@@ -303,6 +309,34 @@ by the migrations and scoped to every root, not seeded per root by a scan.
 
 ## Proposals
 
+The web app's **More → Proposals** inbox shows an administrator suggestions
+from the library, such as a colour edition that may belong with another
+series. The badge counts open proposals at or above the usual score
+threshold, regardless of the filters in the inbox. The badge and any open
+inbox refresh after a scan (including a CLI scan) or a library update.
+
+1. Expand a proposal in **Open** to compare the two sides. Review or edit
+   the suggested rule and wait for the preview to finish. It estimates what
+   the current rule would do; the server checks the rule again when you
+   press **Accept**.
+2. Press **Accept**. Once the server saves the rule, the proposal leaves
+   **Open**. The server queues a library update using files it has already
+   scanned. This works with the scan schedule **Off**, and you can leave
+   Proposals while the update runs.
+3. Follow the status while browsing the library. It says when decisions
+   are waiting, when the server is applying edition changes, and when the
+   library has updated. Several decisions can share one update, and one
+   decision can answer several proposals. To see whether a particular
+   volume joined, open its series and check the volume's editions.
+
+If the update fails, the rule is still saved. Select **View update report**
+in **Proposals** for the latest failure or warning, including whether the
+catalog could not be refreshed or library metadata could not be written.
+Use **Retry** there if offered; it reruns the update with the current rules
+and does not accept the proposal again.
+
+### From the command line
+
 ```sh
 taiyaku library proposals
 taiyaku library proposals --accept 3
@@ -317,8 +351,10 @@ taiyaku library proposals --unaccept 3
 an inbox, not an action: "this directory may be the colour edition of that
 series", say.
 
-`--accept` writes a narrow rule scoped to the proposal's own root, and
-re-derive picks it up. `--dismiss` records "no" so it stops being asked;
+`--accept` writes a narrow rule scoped to the proposal's own directory.
+Run `taiyaku library derive` to apply it, or let a later scan apply it.
+CLI acceptance does not queue the web app's background update.
+`--dismiss` records "no" so it stops being asked;
 `--dismissed` lists the dismissed ones and `--reopen` takes one back.
 `--accepted` lists the accepted ones, and `--unaccept` undoes an accept: that
 removes its rule and reopens every proposal the rule answered, and leaves
@@ -341,15 +377,12 @@ client can render it before sending the plain `DELETE` that actually removes
 anything; sent without `?dry_run=true`, a `DELETE` reports those same counts
 as it takes them, in one step.
 
-`PUT /api/library/rules` is the third, and it is the first thing in this
-product that *applies* a rule. Every other rules route wrote the rule table
-and returned, so an edit changed the rules and nothing else until the next
-scan; this one replaces the set and re-derives the library in a single
-transaction, then reports what it actually did — against what the preview
-predicted — and which accepted proposals it reopened. It is not the same as
-`POST .../rules/import`, which mints fresh ids by design and so reopens every
-accepted proposal whose rule it replaces: that is right for a rule document
-carried in from another library and wrong for a save.
+`PUT /api/library/rules` is the third. It replaces the set and re-derives
+the library in a single transaction, then reports what it actually did —
+against what the preview predicted — and which accepted proposals it
+reopened. `POST .../rules/import` mints fresh ids by design and so reopens
+every accepted proposal whose rule it replaces: that is right for a rule
+document carried in from another library and wrong for a save.
 
 ## The rule editor
 

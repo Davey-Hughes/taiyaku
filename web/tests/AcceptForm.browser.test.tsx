@@ -5,6 +5,7 @@ import * as curation from '../src/curation'
 import '../src/index.css'
 import tokensSource from '../src/styles/tokens.css?raw'
 import { ProposalRow } from '../src/ProposalRow'
+import { deferred, flush } from './support/async'
 import { mount } from './support/mount'
 
 /**
@@ -49,6 +50,12 @@ vi.mock('../src/curation', async (importOriginal) => ({
   dismissProposal: vi.fn(),
   resolution: vi.fn(),
   acceptProposal: vi.fn(),
+}))
+
+vi.mock('../src/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/api')>()),
+  thumbUrl: () =>
+    'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="72" height="108"/>',
 }))
 
 const LISTED: curation.ListedProposal = {
@@ -156,11 +163,12 @@ async function panelAt(
   width: number,
   scheme: 'light' | 'dark',
   answer: curation.Resolution = NARROW,
+  detail: curation.Detail = DETAIL,
 ): Promise<HTMLElement> {
   await page.viewport(width, 900)
   document.body.replaceChildren()
   document.documentElement.style.colorScheme = scheme
-  vi.mocked(curation.proposalDetail).mockResolvedValue(DETAIL)
+  vi.mocked(curation.proposalDetail).mockResolvedValue(detail)
   vi.mocked(curation.resolution).mockResolvedValue(answer)
   let host: HTMLElement | undefined
   await act(async () => {
@@ -362,6 +370,65 @@ describe('the accept form, in a browser', () => {
       expect(refused.border).toBe('dashed')
       expect(getComputedStyle(enabled).borderStyle).toBe('solid')
     }
+  })
+
+  it('wraps refusal on a phone', async () => {
+    const title = 'KaguyaSama'.repeat(20)
+    const host = await panelAt(390, 'light', {
+      ...COLLATERAL,
+      collateral: [title],
+    })
+    const refusal = host.querySelector<HTMLLIElement>('.refusals li')
+    const control = host.querySelector<HTMLButtonElement>('button.accept')
+    if (!refusal || !control)
+      throw new Error('missing refusal or Accept control')
+    expect(refusal.textContent).toContain(title)
+    expect(control.disabled).toBe(true)
+    expect(refusal.scrollWidth).toBeLessThanOrEqual(refusal.clientWidth)
+    expect(refusal.scrollHeight).toBeLessThanOrEqual(refusal.clientHeight)
+    expect(refusal.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      control.getBoundingClientRect().top,
+    )
+    fitsItsColumn(host)
+  })
+
+  it('lets a directory path grow beyond the reserved lines without clipping', async () => {
+    const path = `/library/${'Long unabridged publisher directory name/'.repeat(6)}Go-Toubun`
+    const host = await panelAt(390, 'light', NARROW, {
+      ...DETAIL,
+      subject: { ...DETAIL.subject, directories: [path] },
+    })
+    const directory = host.querySelector('.side .directories')
+    if (!directory) throw new Error('no directory on the panel')
+    expect(directory.textContent).toBe(path)
+    expect(directory.scrollHeight).toBeLessThanOrEqual(directory.clientHeight)
+    expect(directory.scrollWidth).toBeLessThanOrEqual(directory.clientWidth)
+    expect(directory.clientHeight).toBeGreaterThan(
+      3 * parseFloat(getComputedStyle(directory).lineHeight),
+    )
+    expect(directory.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      box(host, '.rule-fields').top,
+    )
+    fitsItsColumn(host)
+  })
+
+  it('shows Accepting… during the POST', async () => {
+    const response =
+      deferred<Awaited<ReturnType<typeof curation.acceptProposal>>>()
+    vi.mocked(curation.acceptProposal).mockReturnValueOnce(response.promise)
+    const host = await panelAt(390, 'light')
+    const control = host.querySelector<HTMLButtonElement>('button.accept')
+    if (!control) throw new Error('no Accept control rendered')
+    expect(control.disabled).toBe(false)
+    await flush(() => control.click())
+    expect(control.disabled).toBe(true)
+    expect(control.textContent).toBe('Accepting…')
+    await flush(() => response.reject(new Error('The rule was refused')))
+    expect(control.disabled).toBe(false)
+    expect(control.textContent).toBe('Accept')
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      'The rule was refused',
+    )
   })
 
   it('paints the tokens `index.css.test.ts` computes its ratios from', async () => {

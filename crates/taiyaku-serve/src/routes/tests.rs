@@ -21,6 +21,25 @@ fn build_router(state: Arc<crate::ServeState>) -> axum::Router {
     crate::test_support::authenticating(super::build_router(state), &library)
 }
 
+#[tokio::test]
+async fn proposal_retry_requires_an_integer_sequence() {
+    let (router, _state, _fixture) = crate::test_support::router_over_a_file_backed_library();
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "sequence": "1" }),
+        serde_json::json!({ "sequence": 1.5 }),
+    ] {
+        let response = crate::test_support::send_json(
+            &router,
+            axum::http::Method::POST,
+            "/api/library/proposals/retry",
+            &body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 /// The three shapes a reader depends on: the work list to find a work, the
 /// sidecar verbatim so the client can resolve without asking again, and a
 /// page by index. A 404 for an edition that does not exist matters as much

@@ -7,6 +7,7 @@ import {
   Routes,
   UNSAFE_createMemoryHistory,
   useLocation,
+  useNavigate,
 } from 'react-router'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
@@ -31,7 +32,7 @@ import { licenceTextsLanded } from './support/licence'
 import { focused } from './support/focused'
 import { lengthOf } from './support/length'
 import { scrollNeverEnds, stillPage, wheeledTo } from './support/motion'
-import { beforeUnmount, mount } from './support/mount'
+import { beforeUnmount, mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 import {
   areaOf,
@@ -42,7 +43,7 @@ import {
   pressArea,
 } from './support/pointer'
 import { rootFontAt } from './support/rootFont'
-import { serveFeed } from './support/scanFeed'
+import { matchPass, serveFeed } from './support/scanFeed'
 import { lowered, SIDEBAR_HEIGHT } from './support/shortWindow'
 
 /**
@@ -308,6 +309,150 @@ beforeEach(() => {
     read: [],
   })
   vi.mocked(library.grid).mockResolvedValue({ series: SERIES, unfiled: [] })
+})
+
+describe('proposal processing in the shell', () => {
+  it.each([390, 1440])(
+    'keeps proposal processing across the library and out of the reader at %i px',
+    async (width) => {
+      await page.viewport(width, 844)
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
+      const pending = {
+        requested: 1,
+        completed: 0,
+        applying_through: null,
+        retryable_through: null,
+        phase: 'waiting' as const,
+        latest: null,
+        problem: null,
+      }
+      const scans = {
+        ended: 0,
+        libraries: [],
+        proposal_update: { ...pending, requested: 0, phase: 'idle' as const },
+      }
+      const server = serveFeed(scans)
+      const fromFeed = globalThis.fetch
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).includes('/works/reading-now')
+          ? new Promise<Response>(() => {})
+          : fromFeed(input, init),
+      )
+      const Navigation = () => {
+        const navigate = useNavigate()
+        return (
+          <>
+            <button
+              type="button"
+              id="to-library"
+              onClick={() => void navigate('/')}
+            >
+              Library
+            </button>
+            <button
+              type="button"
+              id="to-reader"
+              onClick={() => void navigate('/read/reading-now')}
+            >
+              Read
+            </button>
+            <button type="button" id="back" onClick={() => void navigate(-1)}>
+              Back
+            </button>
+          </>
+        )
+      }
+      const draw = (admin: boolean) => (
+        <MemoryRouter initialEntries={['/proposals']}>
+          <GateContext.Provider
+            value={{
+              who: {
+                user_id: 1,
+                admin,
+                can_download: false,
+                can_stream: false,
+                can_stamp: false,
+              },
+              signOut: () => {},
+            }}
+          >
+            <AppRoutes />
+            <Navigation />
+          </GateContext.Provider>
+        </MemoryRouter>
+      )
+      const host = mount(draw(true))
+      const selector = '.proposal-status-line'
+      const visible = () =>
+        host.querySelector(selector)?.checkVisibility({
+          checkVisibilityCSS: true,
+        }) === true
+      const click = (selector: string) =>
+        flush(() => need<HTMLButtonElement>(host, selector).click())
+      const stateButton = '.proposal-states button'
+      await settleUntil(
+        'inbox controls',
+        () => !!host.querySelector(stateButton),
+        3000,
+      )
+      const top = need(host, stateButton).getBoundingClientRect().top
+
+      server.answer({ ...scans, proposal_update: pending, jobs: [matchPass()] })
+      await flush(() => document.dispatchEvent(new Event('visibilitychange')))
+      await settleUntil('proposal status', visible, 3000)
+      expect(need(host, selector).textContent).toContain('waiting to apply')
+      expect(need(host, '.proposal-library-progress').textContent).toContain(
+        'Matching editions',
+      )
+      expect(need(host, stateButton).getBoundingClientRect().top).toBe(top)
+      const controls =
+        width === 390
+          ? [stateButton, '.phone-bar .menu-button', '.phone-bar .search']
+          : [stateButton, '.sidebar-column .account-button']
+      for (const control of controls) {
+        expect(
+          overlapOf(
+            areaOf(need(host, '.proposal-status').getBoundingClientRect()),
+            areaOf(need(host, control).getBoundingClientRect()),
+          ),
+        ).toBe(0)
+      }
+
+      await click('#to-library')
+      await settleUntil(
+        'library controls',
+        () => !!host.querySelector('.library-chips'),
+        3000,
+      )
+      expect(visible()).toBe(true)
+      await click('#to-reader')
+      expect(need(host, '.reader-route').checkVisibility()).toBe(true)
+      expect(visible()).toBe(false)
+      const readingPolls = server.polls()
+      server.answer({
+        ...scans,
+        proposal_update: { ...pending, phase: 'applying', applying_through: 1 },
+      })
+      await settleUntil(
+        'poll during reading',
+        () => server.polls() > readingPolls,
+        3000,
+      )
+      await click('#back')
+      await click('#back')
+      await settleUntil(
+        'inbox again',
+        () => !!host.querySelector(stateButton),
+        3000,
+      )
+      expect(need(host, selector).textContent).toContain(
+        'Applying edition changes…',
+      )
+      rerender(draw(false))
+      expect(visible()).toBe(false)
+      expect(host.querySelector('.proposal-status')).toBeNull()
+    },
+  )
 })
 
 describe('the shell at 390 px', () => {
