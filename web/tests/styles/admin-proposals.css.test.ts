@@ -194,6 +194,17 @@ describe('the inbox tile height follows the stylesheet', () => {
     const [w, h] = ratio!.split('/').map((n) => Number(n.trim()))
     expect(TILE_HEIGHT_PX).toBe((contentWidthPx * h) / w)
   })
+
+  it('reserves the same thumbnail box while the evidence is loading', () => {
+    const [thumbnail] = bodiesFor('.proposal-detail .pages img')
+    const [placeholder] = bodiesFor('.proposal-detail .page-placeholder')
+    expect(placeholder).toBeDefined()
+    for (const property of ['width', 'aspect-ratio', 'border']) {
+      expect(declared(placeholder, property)).toBe(
+        declared(thumbnail, property),
+      )
+    }
+  })
 })
 
 /**

@@ -459,6 +459,92 @@ async fn every_curation_route_refuses_a_reader() {
             "{method} {path} answered a reader"
         );
     }
+
+    let retry = send_json(
+        &router,
+        Method::POST,
+        "/api/library/proposals/retry",
+        &serde_json::json!({ "sequence": 1 }),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::FORBIDDEN);
+    let feed = get_json(&router, "/api/library/scans").await;
+    assert!(feed.get("proposal_update").is_none(), "{feed}");
+}
+
+#[tokio::test]
+async fn accept_applies_with_scans_off() {
+    let (fixture, library, _db) = a_file_backed_library("accept-scans-off");
+    {
+        let conn = library.conn();
+        conn.execute("UPDATE root SET scan_interval_secs = 0", [])
+            .expect("turn off scans");
+        conn.execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, at_sha256, at_nth, at_page)
+             SELECT 1, w.id, e.key, 1, m.sha256, 0, 1
+             FROM work w JOIN edition e ON e.work_id = w.id JOIN member m ON m.edition_id = e.id
+             WHERE m.path LIKE '%Full Color Edition%'",
+            [],
+        )
+        .expect("seed a reading position on the edition being moved");
+    }
+    let works = crate::Works::library(&library).expect("project the initial works");
+    let (router, state) = test_support::router_over(std::sync::Arc::new(library), works, &fixture);
+    assert_eq!(state.works.len(), 2);
+    let id = the_one_open_proposal(&state);
+    let rule = previewed_rule(&router, id).await;
+    let response = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/library/proposals/{id}/accept"),
+        &rule,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = test_support::body_string(response).await;
+    let accepted: serde_json::Value = serde_json::from_str(&body).expect("accept body");
+    assert_eq!(accepted["sequence"], 1, "{body}");
+
+    let update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let feed = get_json(&router, "/api/library/scans").await;
+            let update = &feed["proposal_update"];
+            if update["completed"] == 1 || update["phase"] == "failed" {
+                break update.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("proposal worker finishes without a scan");
+    assert_eq!(
+        update,
+        serde_json::json!({
+            "requested": 1, "completed": 1, "applying_through": null, "phase": "idle",
+            "startup_completed": 0, "retryable_through": null,
+            "latest": { "first": 1, "through": 1, "outcome": "updated", "messages": [] },
+            "problem": null,
+        })
+    );
+    let works = get_json(&router, "/api/works").await;
+    assert_eq!(works.as_array().map(Vec::len), Some(1), "{works}");
+    assert_eq!(
+        works[0]["editions"].as_array().map(Vec::len),
+        Some(2),
+        "{works}"
+    );
+    let slug = works[0]["slug"].as_str().expect("the joined work's slug");
+    let position: (String, i64, i64) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT edition, slot, at_page FROM progress
+             WHERE work_id = (SELECT id FROM work WHERE slug = ?1)",
+            [slug],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("position still belongs to the served work");
+    assert_eq!(position, ("full-color-edition".into(), 1, 1));
 }
 
 #[tokio::test]
@@ -535,6 +621,12 @@ async fn a_rule_that_would_move_an_unrelated_series_is_refused_with_its_name() {
     // caller.
     assert_eq!(accepted_rules(&state), 0, "a refused accept writes no rule");
     assert_eq!(proposal_state(&state, id), "open");
+    assert_eq!(
+        taiyaku_library::proposal_processing::read(&state.library.conn())
+            .expect("processing state")
+            .requested,
+        0
+    );
 }
 
 /// The dry run behind the form: the same route, the same fixture, two rules,
@@ -1484,7 +1576,7 @@ fn an_administrator() -> crate::auth::Principal {
 /// **File-backed, unlike every other fixture in this module**: over an
 /// in-memory library `working()` is the guard `conn()` would be, and there is
 /// no second connection to open.
-fn a_file_backed_library(
+pub(crate) fn a_file_backed_library(
     label: &str,
 ) -> (
     test_support::Fixture,

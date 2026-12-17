@@ -78,6 +78,36 @@ async function turn(state: DocumentVisibilityState) {
 
 const idle = (ended: number): ScanFeed => ({ ended, libraries: [] })
 
+it('active polling follows pending decisions', async () => {
+  const update = {
+    requested: 9,
+    completed: 8,
+    applying_through: null,
+    retryable_through: null,
+    phase: 'waiting' as const,
+    latest: null,
+    problem: null,
+  }
+  const waiting = { ...idle(1), proposal_update: update }
+  const server = serveFeed(waiting)
+  mount(<Ended />)
+  await wait(0)
+  expect(server.polls()).toBe(1)
+
+  server.answer({
+    ...waiting,
+    proposal_update: { ...update, phase: 'applying', applying_through: 9 },
+  })
+  await wait(SCAN_POLL_MS)
+  expect(server.polls()).toBe(2)
+
+  server.answer(idle(1))
+  await wait(SCAN_POLL_MS)
+  expect(server.polls()).toBe(3)
+  await wait(SCAN_POLL_MS)
+  expect(server.polls()).toBe(3)
+})
+
 /** The feed while `job` runs, each library it holds at its step. */
 const running = (ended: number, job: FeedJob = feedJob()): ScanFeed => ({
   ended,

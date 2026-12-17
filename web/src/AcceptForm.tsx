@@ -1,7 +1,7 @@
 /**
  * Accept, as a form — spec C3 §3 and §7.
  *
- * **Accepting writes a rule, and nothing else.** Derivation has exactly one
+ * **Accepting writes a rule and queues derivation.** Derivation has exactly one
  * input — `scan_entry` swept through the rule set — so a direct write to
  * `series` or `edition` would be a second one, and the next `derive` would
  * decide the same material again without it. What this control produces is
@@ -65,17 +65,12 @@
  * offers a button that fails; and a guard drawn as a warning beside a live
  * button reads as a suggestion rather than as a refusal.
  *
- * **It is disabled while the answer in hand is not this rule's, too.** Each
- * edit does two things: it clears the resolution on screen, *and* it bumps
- * the sequence number so a sweep already in flight for the rule being
- * replaced is discarded rather than rendered. The second is what a widening
- * needs: the mount sweep goes out a quarter-second after the panel opens,
- * and a pattern widened while it is out would otherwise draw the narrow
- * rule's counts under the wide rule with Accept live. The server does not
- * backstop that: a widening whose extra matches are the subjects of other
- * open proposals lands in `also_resolves`, not `collateral`, so no refusal
- * fires and `accept_with` writes the wide rule against the narrow rule's
- * numbers.
+ * **The answer must match both the edited rule and the library revision.**
+ * Each edit or observed library change hides the old answer in the render
+ * that shows the new inputs. A sequence number keeps a late sweep from
+ * replacing a newer answer. Without both guards, widening while a sweep is
+ * out could show the narrow rule's counts with Accept live, or a scan could
+ * leave Accept live on a count it has already changed.
  *
  * **That guard covers a stale `Resolution` and nothing else — in particular
  * not a stale `rule`, which is a different failure and is not fixed here.**
@@ -127,6 +122,7 @@ import { debounce } from './debounce'
 import { messageOf } from './message'
 import { ACCEPTED_PROPOSALS, RULES } from './pageReads'
 import { invalidate } from './reads'
+import { useRecordAcceptance } from './shell'
 
 /**
  * The two `rules::RuleKind` values a rule written from a proposal can take.
@@ -158,15 +154,53 @@ const orNull = (value: string): string | null => (value === '' ? null : value)
 /** How long the typing has to stop for before the library is swept. */
 const RESOLUTION_DEBOUNCE_MS = 250
 
+const ROOT_SCOPE =
+  'However wide this is made, it is matched under one root only — the one the subject sits under.'
+
+export function AcceptFormPlaceholder() {
+  return (
+    <div className="accept-form">
+      <div className="lab placeholder-line" />
+      <div className="rule-fields">
+        <div className="field pattern">
+          <span className="placeholder-line" />
+          <span className="placeholder-control" />
+        </div>
+        <p className="scope placeholder-text">{ROOT_SCOPE}</p>
+        {['match', 'key', 'kind', 'language'].map((field) => (
+          <div key={field} className="field">
+            <span className="placeholder-line" />
+            <span className="placeholder-control" />
+          </div>
+        ))}
+      </div>
+      <div className="why">
+        <div className="preview-answer placeholder-line" />
+        {/* The actual copy reserves its wrapped height at any text size. */}
+        <p className="the-fold placeholder-text">{THE_FOLD}</p>
+      </div>
+      <span className="accept placeholder-text">Accept</span>
+    </div>
+  )
+}
+
+type PreviewRequest = { candidate: Rule; libraryRevision: number }
+type PreviewAnswer = { request: PreviewRequest } & (
+  | { preview: Resolution; failure?: never }
+  | { preview?: never; failure: string }
+)
+
 export function AcceptForm({
   id,
   rule,
   target,
+  libraryRevision = 0,
   onAccepted,
 }: {
   id: number
   rule: Rule
   target: Side
+  libraryRevision?: number
   /** The rule was written — the list and its counts both moved. */
   onAccepted: () => void
 }) {
@@ -176,12 +210,14 @@ export function AcceptForm({
   const [editionKind, setEditionKind] = useState(rule.set_kind ?? '')
   const [language, setLanguage] = useState(rule.set_language ?? '')
 
-  const [preview, setPreview] = useState<Resolution>()
-  const [previewFailure, setPreviewFailure] = useState<string>()
+  const [answer, setAnswer] = useState<PreviewAnswer>()
   const [failure, setFailure] = useState<string>()
-  const [accepting, setAccepting] = useState(false)
+  const [submission, setSubmission] = useState<
+    'idle' | 'accepting' | 'accepted'
+  >('idle')
   const latest = useRef(0)
   const whyId = useId()
+  const recordAcceptance = useRecordAcceptance()
 
   /**
    * The rule as edited. Spread from the one the server offered, so every
@@ -198,73 +234,62 @@ export function AcceptForm({
     }),
     [rule, matchKind, pattern, editionKey, editionKind, language],
   )
+  const request = useMemo<PreviewRequest>(
+    () => ({ candidate, libraryRevision }),
+    [candidate, libraryRevision],
+  )
 
   /**
    * One debounced sweep for the life of the component — a fresh one per
    * render would have nothing pending to collapse into.
    *
-   * The candidate is an argument rather than a closure read, so the call that
-   * survives the debounce carries the rule that was standing when the typing
-   * stopped. A sequence number, because three sweeps in flight may return in
-   * any order, and `cancelled` flags solve unmount rather than overtaking.
+   * The request is an argument so the sweep that survives the debounce
+   * measures the rule that was standing when the typing stopped.
    */
   const ask = useMemo(
     () =>
-      debounce((candidateRule: Rule) => {
-        const seq = ++latest.current
-        resolution(id, candidateRule)
+      debounce((request: PreviewRequest, seq: number) => {
+        resolution(id, request.candidate)
           .then((next) => {
             if (seq !== latest.current) return
-            setPreview(next)
-            setPreviewFailure(undefined)
+            setAnswer({ request, preview: next })
           })
           .catch((err: unknown) => {
             if (seq !== latest.current) return
-            setPreviewFailure(messageOf(err))
+            setAnswer({ request, failure: messageOf(err) })
           })
       }, RESOLUTION_DEBOUNCE_MS),
     [id],
   )
 
   useEffect(() => {
-    // **Two acts, not one.** Bumping the sequence invalidates the sweep
-    // *already sent* for the rule being replaced: without it that sweep would
-    // still satisfy `seq === latest.current` when it answered, and render the
-    // previous rule's measurement — its consequence sentence, its counts and
-    // an enabled Accept — under the candidate that had replaced it. Clearing
-    // is the other half, and covers the window before anything is sent at all.
-    latest.current += 1
-    setPreview(undefined)
-    setPreviewFailure(undefined)
-    ask(candidate)
+    ask(request, latest.current)
     return () => {
-      // The row can be collapsed mid-debounce, and `debounce.ts` reserves
-      // `cancel` for exactly that: there is no longer a screen for the
-      // answer to land on.
+      latest.current += 1
       ask.cancel()
     }
-  }, [ask, candidate])
+  }, [ask, request])
 
+  const current = answer?.request === request ? answer : undefined
+  const preview = current?.preview
+  const previewFailure = current?.failure
   const reasons = preview === undefined ? [] : refusals(preview)
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    setAccepting(true)
+    setSubmission('accepting')
     setFailure(undefined)
-    acceptProposal(id, candidate)
-      .then(() => {
+    acceptProposal(id, candidate).then(
+      ({ sequence }) => {
         // The accept wrote a rule and moved this proposal to accepted, so
         // the rules and the accepted proposals Rules draws are out of date.
         void invalidate(RULES, ACCEPTED_PROPOSALS)
-        // It marks no Library view: an accept changes no series or edition.
-        // The rule it writes changes them only when the library is derived
-        // again, by a scan or a Rules save, and the screens that see either
-        // end mark the views themselves.
+        // The scan feed refreshes Library views when derivation finishes.
         // **Deliberately not re-enabled here.** `onAccepted` is `Proposals`'
         // `reload`, which returns as soon as it has bumped a counter — the
         // list it re-asks for is still in flight when this handler returns,
         // and this row stays on screen for the whole of that round trip.
-        // Setting `accepting` false anywhere in this path, before that call
+        // Setting the submission back to idle here, before that call
         // or after it, puts a live Accept back under the pointer for a
         // proposal the server has already moved to `accepted`; the second
         // POST comes back 409 and `sendJson` renders it as a red
@@ -276,15 +301,18 @@ export function AcceptForm({
         // the reload *fails* instead, the list keeps its own banner and its
         // Retry and this button stays dead — which is right, because the
         // accept it would repeat has already happened.
+        setSubmission('accepted')
+        recordAcceptance(sequence, target.title)
         onAccepted()
-      })
-      .catch((err: unknown) => {
+      },
+      (err: unknown) => {
         // The failure path does re-enable, and has to: nothing was written,
         // the row is not going anywhere, and a second attempt is the only
         // thing left to do.
-        setAccepting(false)
+        setSubmission('idle')
         setFailure(messageOf(err))
-      })
+      },
+    )
   }
 
   return (
@@ -316,7 +344,7 @@ export function AcceptForm({
         <p className="scope">
           {rule.root_id === null
             ? 'This rule is not tied to a root: however narrow the pattern, it is matched under every one.'
-            : 'However wide this is made, it is matched under one root only — the one the subject sits under.'}
+            : ROOT_SCOPE}
         </p>
         <label className="field match-kind">
           <span>Match as</span>
@@ -374,42 +402,36 @@ export function AcceptForm({
           paragraphs keep the assertive `role="alert"` they need without a
           second live role wrapping them. */}
       <div className="why" id={whyId} aria-live="polite">
-        {previewFailure !== undefined ? (
-          <p className="preview-failure" role="alert">
-            {previewFailure}
-          </p>
-        ) : preview === undefined ? (
-          <p className="checking">Working out what this rule would do…</p>
-        ) : reasons.length > 0 ? (
-          /* The refusals in place of the consequence, not beneath it:
-             `consequence` opens "Accepting will:", which is not true of a rule
-             the server would refuse. */
-          <ul className="refusals">
-            {reasons.map((line) => (
-              <li key={line}>{line}</li>
-            ))}
-          </ul>
-        ) : (
-          /* Two paragraphs, inside the same block Accept is
-             `aria-describedby` — the fold this accept sets off (O73) is a
-             consequence of pressing the button, so a screen reader reading
-             the control reads it, and it sits below the sentence rather than
-             inside it because `consequence` says what accepting is *for*. */
-          <>
+        <div className="preview-answer">
+          {previewFailure !== undefined ? (
+            <p className="preview-failure" role="alert">
+              {previewFailure}
+            </p>
+          ) : preview === undefined ? (
+            <p className="checking">Working out what this rule would do…</p>
+          ) : reasons.length > 0 ? (
+            <ul className="refusals">
+              {reasons.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          ) : (
             <p className="consequence">
               {consequence(target, candidate, preview)}
             </p>
-            <p className="the-fold">{THE_FOLD}</p>
-          </>
-        )}
+          )}
+        </div>
+        <p className="the-fold">{THE_FOLD}</p>
       </div>
       <button
         type="submit"
         className="accept"
         aria-describedby={whyId}
-        disabled={accepting || preview === undefined || reasons.length > 0}
+        disabled={
+          submission !== 'idle' || preview === undefined || reasons.length > 0
+        }
       >
-        Accept
+        {submission === 'accepting' ? 'Accepting…' : 'Accept'}
       </button>
       {failure !== undefined && (
         <p className="accept-failure" role="alert">

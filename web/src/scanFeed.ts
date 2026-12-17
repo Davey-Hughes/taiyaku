@@ -102,6 +102,28 @@ export interface FeedJob {
   ready: number | null
 }
 
+export interface Batch {
+  /** Inclusive bounds in decision order, independent of the proposal count. */
+  first: number
+  through: number
+  outcome: 'updated' | 'derive_failed' | 'refresh_failed'
+  messages: string[]
+}
+
+export interface ProposalUpdate {
+  requested: number
+  completed: number
+  /** Completed in the store at server startup, even before a local refresh. */
+  startup_completed?: number
+  applying_through: number | null
+  /** Only the cutoff the server will currently accept for retry. */
+  retryable_through?: number | null
+  phase: 'idle' | 'waiting' | 'applying' | 'failed'
+  latest: Batch | null
+  /** The last failure or warning can outlive a newer successful batch. */
+  problem: Batch | null
+}
+
 /** What the feed answers. */
 export interface ScanFeed {
   /**
@@ -124,6 +146,8 @@ export interface ScanFeed {
   libraries: { id: number; step: ScanStep }[]
   /** Every running job, sent to an administrator only. */
   jobs?: FeedJob[]
+  /** Omitted when this caller cannot see proposal processing. */
+  proposal_update?: ProposalUpdate
 }
 
 /** The feed sampled for this document's first render. */
@@ -181,6 +205,7 @@ let latest: ScanFeed | undefined
  * that answers within it.
  */
 let stale = false
+let failed = false
 /**
  * Sets `stale` when it fires. A subscribe cancels it, which alone keeps the
  * mark off while a page draws the feed.
@@ -241,6 +266,8 @@ function ask(): void {
       // The last answer is kept: one failed read says nothing of the scan.
       if (id !== asked) return
       if (latest === undefined) missed = true
+      failed = true
+      for (const listener of listeners) listener()
       settle(undefined)
       timer = setTimeout(ask, FEED_IDLE_MS)
     },
@@ -272,13 +299,18 @@ function publish(answer: ScanFeed): void {
   // Before the listeners are told, so a view reading the answer and the mark
   // draws one state in one render.
   stale = false
+  failed = false
   for (const listener of listeners) listener()
   settle(answer)
+  // Applying saved decisions need not appear as a scan job. Keep polling
+  // promptly while one is in progress or still waiting for the worker.
   timer = setTimeout(
     ask,
     answer.libraries.length > 0 ||
       fingerprintJob(answer) !== undefined ||
-      matchJob(answer) !== undefined
+      matchJob(answer) !== undefined ||
+      answer.proposal_update?.phase === 'waiting' ||
+      answer.proposal_update?.phase === 'applying'
       ? SCAN_POLL_MS
       : FEED_IDLE_MS,
   )
@@ -338,6 +370,8 @@ function subscribe(listener: () => void): () => void {
   }
 }
 
+const noSubscription = () => () => {}
+
 function stop(): void {
   clearTimeout(timer)
   timer = undefined
@@ -360,12 +394,12 @@ function stop(): void {
  * The feed's last answer published, `undefined` before the first; drawn
  * again on each one published. While any component draws it, the tab polls.
  */
-export function useScanFeed(): ScanFeed | undefined {
+export function useScanFeed(enabled = true): ScanFeed | undefined {
   const initial = useContext(DocumentScans)
   return useSyncExternalStore(
-    subscribe,
-    () => latest,
-    () => initial,
+    enabled ? subscribe : noSubscription,
+    () => (enabled ? latest : undefined),
+    () => (enabled ? initial : undefined),
   )
 }
 
@@ -383,23 +417,29 @@ export function useScanFeedStale(): boolean {
   )
 }
 
+/** The last live read failed; the kept answer is no evidence of completion. */
+export function useScanFeedFailed(enabled = true): boolean {
+  return useSyncExternalStore(
+    enabled ? subscribe : noSubscription,
+    () => enabled && failed,
+    () => false,
+  )
+}
+
 /**
- * Asks the feed now, for a page that has just started or cancelled a scan,
- * and hands back the answer once it is published, which for one that ends a
- * scan is once the reads it sent have landed or `SCAN_END_HOLD_MS` has
- * passed: `undefined` where it failed, or where nothing was asked because
- * nothing draws the feed or the tab is hidden, so a caller is never held for
- * good. An ask this sent and still out is shared; a poll still out is not,
- * since it may have been sent before the caller's write was answered, and is
- * overtaken.
+ * Hands back the published feed, after the bounded wait for any scan-end
+ * reads. Returns `undefined` when the read fails or polling is inactive.
  */
-export function askScanFeed(): Promise<ScanFeed | undefined> {
+export function askScanFeed(fresh = false): Promise<ScanFeed | undefined> {
   if (listeners.size === 0 || document.visibilityState === 'hidden') {
     return Promise.resolve(undefined)
   }
   return new Promise((resolve) => {
     waiting.push(resolve)
-    if (askedNow === asked) return
+    // A timed poll can predate a caller's write, so only reuse an explicit
+    // ask. A caller that just saved a decision can require a fresh read
+    // because even the explicit ask may have sampled the older queue.
+    if (!fresh && askedNow === asked) return
     ask()
     askedNow = asked
   })
@@ -602,6 +642,7 @@ export function resetScanFeed(): void {
   clearTimeout(staleTimer)
   staleTimer = undefined
   stale = false
+  failed = false
   latest = undefined
   missed = false
 }

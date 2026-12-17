@@ -6,6 +6,6 @@
   "crates/taiyaku-serve": 0.1714,
   "crates/taiyaku-wasm": 0.3230,
   "web/src": 0.3495,
-  "web/tests": 0.1180,
+  "web/tests": 0.1088,
   "scripts": 0.2865
 }

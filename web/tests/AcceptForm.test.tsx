@@ -236,8 +236,11 @@ describe('AcceptForm', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.clearAllMocks()
-    vi.mocked(curation.resolution).mockResolvedValue(clear())
-    vi.mocked(curation.acceptProposal).mockResolvedValue({ rule_id: 91 })
+    vi.mocked(curation.resolution).mockReset().mockResolvedValue(clear())
+    vi.mocked(curation.acceptProposal).mockResolvedValue({
+      rule_id: 91,
+      sequence: 14,
+    })
   })
 
   afterEach(() => {
@@ -572,7 +575,7 @@ describe('AcceptForm', () => {
   it('says what the accept also does, inside what describes the button', async () => {
     // **What the accept also does — O73.** The consequence sentence says a new
     // edition is added; what it cannot say inside "Accepting will:" is that the
-    // works the material comes from are folded away on the next scan, carrying
+    // works the material comes from are folded away when the rule applies, carrying
     // a reader's own position, notes and marked pages onto the new edition.
     // That is a real consequence of pressing this control, so it goes inside
     // the described block rather than somewhere else on the panel — a screen
@@ -607,19 +610,31 @@ describe('AcceptForm', () => {
     )
   })
 
-  it('says nothing about what is left standing when the rule is refused', async () => {
-    // A refusal replaces the consequence, and this line is a clause of the
-    // consequence — an accept that will not happen leaves nothing standing.
-    vi.mocked(curation.resolution).mockResolvedValue(
-      clear({ collateral: ['Kaguya-sama wa Kokurasetai'] }),
-    )
+  it('keeps the reader-data warning visible and described while checking', async () => {
+    const reply = deferred<curation.Resolution>()
+    vi.mocked(curation.resolution).mockReturnValueOnce(reply.promise)
     const { host } = await ready()
 
-    await typeInto(pattern(host), 'Publisher/')
-    await settle()
+    const warning = control(host, '.the-fold')
+    expect(warning.textContent).toContain(
+      'If you accept, the server applies the rule automatically',
+    )
+    expect(warning.textContent).toContain('reader positions')
+    expect(accept(host).disabled).toBe(true)
+    const description = accept(host).getAttribute('aria-describedby') ?? ''
+    expect(
+      description
+        .split(' ')
+        .some((id) => document.getElementById(id)?.contains(warning)),
+    ).toBe(true)
 
-    expect(host.querySelector('.the-fold')).toBeNull()
+    await act(async () => {
+      reply.resolve(clear({ collateral: ['Kaguya-sama wa Kokurasetai'] }))
+    })
+    expect(host.querySelector('.the-fold')).toBe(warning)
+    expect(refusalLines(host)[0]).toContain('Kaguya-sama wa Kokurasetai')
     expect(host.querySelector('.consequence')).toBeNull()
+    expect(accept(host).disabled).toBe(true)
   })
 
   it('refuses on a target it would stamp, not only on collateral', async () => {
@@ -778,6 +793,49 @@ describe('AcceptForm', () => {
     expect(control(host, '.consequence')).toBeTruthy()
   })
 
+  it('old preview cannot unlock changed library', async () => {
+    const old = deferred<curation.Resolution>()
+    const fresh = deferred<curation.Resolution>()
+    vi.mocked(curation.resolution)
+      .mockResolvedValueOnce(clear())
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(fresh.promise)
+
+    const offered = rule()
+    const proposedTarget = target()
+    const form = (libraryRevision: number) => {
+      const props = {
+        id: 1,
+        rule: offered,
+        target: proposedTarget,
+        libraryRevision,
+        onAccepted: () => {},
+      }
+      return <AcceptForm {...props} />
+    }
+    const host = mount(form(0))
+    await settle()
+    expect(accept(host).disabled).toBe(false)
+
+    await typeInto(pattern(host), 'Publisher/')
+    await settle()
+    rerender(form(1))
+    await act(async () => old.resolve(clear({ works_moved: 27 })))
+    expect(pattern(host).value).toBe('Publisher/')
+    expect(accept(host).disabled).toBe(true)
+    expect(host.querySelector('.consequence')).toBeNull()
+
+    await settle()
+    expect(curation.resolution).toHaveBeenLastCalledWith(1, {
+      ...offered,
+      pattern: 'Publisher/',
+    })
+    expect(accept(host).disabled).toBe(true)
+    await act(async () => fresh.resolve(clear({ works_moved: 54 })))
+    expect(accept(host).disabled).toBe(false)
+    expect(control(host, '.consequence').textContent).toContain('54 works')
+  })
+
   it('keeps the answer to the last rule edited, not the last one to arrive', async () => {
     // Two sweeps of a library of thousands do not have to return in the
     // order they were sent. The slow one is sent first and answers last, so
@@ -913,16 +971,18 @@ describe('AcceptForm', () => {
     // In flight: a second press would write a second rule, and `accept_with`
     // records only the last one it wrote.
     expect(accept(host).disabled).toBe(true)
+    expect(accept(host).textContent).toBe('Accepting…')
     expect(accepted).toHaveLength(0)
 
     await act(async () => {
-      finish({ rule_id: 91 })
+      finish({ rule_id: 91, sequence: 14 })
       await Promise.resolve()
       await Promise.resolve()
     })
     // Both the list and the tab counts moved — the same reload dismissing
     // asks for.
     expect(accepted).toHaveLength(1)
+    expect(accept(host).textContent).toBe('Accept')
   })
 
   it('stays disabled once the accept succeeds, through the reload it starts', async () => {
@@ -1020,7 +1080,10 @@ describe('AcceptForm, and what Rules draws', () => {
     vi.useFakeTimers()
     vi.clearAllMocks()
     vi.mocked(curation.resolution).mockResolvedValue(clear())
-    vi.mocked(curation.acceptProposal).mockResolvedValue({ rule_id: 91 })
+    vi.mocked(curation.acceptProposal).mockResolvedValue({
+      rule_id: 91,
+      sequence: 14,
+    })
     vi.mocked(curation.listProposals).mockResolvedValue({
       proposals: [],
       counts: {},

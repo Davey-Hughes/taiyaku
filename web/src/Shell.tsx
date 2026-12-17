@@ -46,9 +46,12 @@ import { usePhoneBar } from './phoneBar'
 import { SIDEBAR_LAYOUT } from './phoneLayout'
 import { resetPrefs, savePrefs } from './prefs'
 import { landFocus } from './landFocus'
+import { ProposalStatus } from './ProposalStatus'
+import { onScanEnd, useScanFeed } from './scanFeed'
 import {
   InboxRefreshContext,
   PreparedLibraryReads,
+  ProposalProcessingContext,
   STATUS_FAILED,
   StatusContext,
   useDocumentPaint,
@@ -87,6 +90,12 @@ const AS_DIALOG = {
   'aria-label': 'Menu',
 } as const
 
+/** Keeps the tab's shared feed polling for the admin badge on any screen. */
+function AdminScanFeed() {
+  useScanFeed()
+  return null
+}
+
 export function Shell({ children }: { children: React.ReactNode }) {
   // **`admin` gates More's proposals and settings entries, and only the
   // gate knows who is asking.** `undefined` — no gate above, which means a test
@@ -94,6 +103,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   // what an account may *see* is the server's to enforce, and this chooses
   // only what to draw.
   const admin = useGate()?.who.admin ?? false
+  const processing = useContext(ProposalProcessingContext)
   // **Not a page**, so nothing waits on it: the sidebar draws the status
   // once it is known, and a failed read is said above the screen while the
   // libraries already drawn stay. Read when the shell mounts, and again
@@ -171,9 +181,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
   // count is an ornament on a link that works without it; the link is drawn
   // either way, and putting a second `role="alert"` over every screen in the
   // library because a badge could not be fetched would be the failure
-  // reporting more than the failure costs. `undefined` — never fetched, still
-  // in flight, or failed — draws no badge, which is `useLibraryStatus`'s own
-  // rule for the same three states.
+  // reporting more than the failure costs. Keep the last count until a newer
+  // read succeeds.
   const [openProposals, setOpenProposals] = useState<number | undefined>()
   const [inboxReads, setInboxReads] = useState(0)
   const refreshInbox = useCallback(() => setInboxReads((n) => n + 1), [])
@@ -188,14 +197,21 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!admin) return
     let cancelled = false
-    listProposals({ state: 'open', min_score: INBOX_MIN_SCORE })
-      .then((inbox) => {
-        if (cancelled) return
-        setOpenProposals(inboxTotal(inbox.counts))
-      })
-      .catch(() => {})
+    let latest = 0
+    const readCount = () => {
+      const request = ++latest
+      listProposals({ state: 'open', min_score: INBOX_MIN_SCORE })
+        .then((inbox) => {
+          if (cancelled || request !== latest) return
+          setOpenProposals(inboxTotal(inbox.counts))
+        })
+        .catch(() => {})
+    }
+    const stop = onScanEnd(readCount)
+    readCount()
     return () => {
       cancelled = true
+      stop()
     }
   }, [admin, inboxReads])
 
@@ -304,6 +320,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
               (statusFailure === undefined ? undefined : STATUS_FAILED)
             }
           >
+            {admin && processing === undefined && <AdminScanFeed />}
             <div className={classes} data-cover-size={coverSizeOf(prefs)}>
               {/* O174: a sighted keyboard user's way past the sidebar. Focus
                   moves by hand rather than by following `#content`, which
@@ -448,6 +465,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   onClick={closeMenu}
                 />
               )}
+              {admin && <ProposalStatus />}
               <main id="content" ref={mainRef} inert={menuOpen}>
                 {failure !== undefined && <p role="alert">{failure}</p>}
                 <PreparedLibraryReads value={prepared}>

@@ -96,7 +96,7 @@
  * longer carries it. `EmptyState` then names the kind and points at `All`,
  * which is the control that undoes it and is already on screen.
  */
-import { useEffect, useState } from 'react'
+import { type Ref, useContext, useEffect, useRef, useState } from 'react'
 import {
   INBOX_MIN_SCORE,
   type Inbox,
@@ -105,15 +105,35 @@ import {
   listProposals,
   PROPOSAL_STATES,
   type ProposalState,
+  retryProposalUpdate,
 } from './curation'
 import { EmptyState } from './EmptyState'
+import { useGate } from './gate'
 import { ProposalRow } from './ProposalRow'
-import { useInboxRefresh } from './shell'
+import { askScanFeed, type Batch, onScanEnd } from './scanFeed'
+import {
+  ProposalProcessingContext,
+  proposalReportKey,
+  useInboxRefresh,
+} from './shell'
 import { messageOf } from './message'
 import { useDocumentTitle } from './title'
 
 export function Proposals() {
   useDocumentTitle('Proposals')
+  if (useGate()?.who.admin === false) {
+    return (
+      <p role="alert">
+        The proposals inbox is only available to administrators.
+      </p>
+    )
+  }
+  return <ProposalInbox />
+}
+
+function ProposalInbox() {
+  const processing = useContext(ProposalProcessingContext)
+  const reportRef = useRef<HTMLElement>(null)
   const [loaded, setLoaded] = useState<
     { inbox: Inbox; state: ProposalState } | undefined
   >()
@@ -123,14 +143,14 @@ export function Proposals() {
   const [expanded, setExpanded] = useState<number | null>(null)
   const [failure, setFailure] = useState<string | undefined>()
   const [reloads, setReloads] = useState(0)
+  const [libraryRevision, setLibraryRevision] = useState(0)
 
-  // **The sidebar's count moves with this list, or the two contradict each
-  // other on this very screen.** `Shell` fetches the count once, when it
-  // mounts; an accept or a dismiss re-reads the list below but would leave
-  // that badge reading one more than the header beside it. A
-  // no-op wherever no shell sits above this screen, which is every test that
-  // mounts it alone.
+  // The badge uses its own score threshold, so ask Shell to reconcile it
+  // on entry and after a decision rather than using the list's filtered count.
   const refreshInbox = useInboxRefresh()
+  useEffect(() => {
+    refreshInbox()
+  }, [refreshInbox])
 
   /** Ask the server the same question again — see this file's doc comment. */
   const reload = () => {
@@ -144,22 +164,35 @@ export function Proposals() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: `reloads` is a trigger, not a closure read — the body reads only `state`, `kind` and `showWeak`. Removing it, which is what this rule suggests, would leave an accept, a dismiss or a reopen showing a stale list until a filter was touched.
   useEffect(() => {
     let cancelled = false
-    listProposals({
-      state,
-      kind,
-      min_score: showWeak ? 0 : INBOX_MIN_SCORE,
+    let latest = 0
+    const readInbox = () => {
+      const request = ++latest
+      listProposals({
+        state,
+        kind,
+        min_score: showWeak ? 0 : INBOX_MIN_SCORE,
+      })
+        .then((next) => {
+          if (cancelled || request !== latest) return
+          setLoaded({ inbox: next, state })
+          setExpanded((id) =>
+            next.proposals.some((proposal) => proposal.id === id) ? id : null,
+          )
+          setFailure(undefined)
+        })
+        .catch((err: unknown) => {
+          if (cancelled || request !== latest) return
+          setFailure(messageOf(err))
+        })
+    }
+    const stop = onScanEnd(() => {
+      setLibraryRevision((revision) => revision + 1)
+      readInbox()
     })
-      .then((next) => {
-        if (cancelled) return
-        setLoaded({ inbox: next, state })
-        setFailure(undefined)
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return
-        setFailure(messageOf(err))
-      })
+    readInbox()
     return () => {
       cancelled = true
+      stop()
     }
   }, [state, kind, showWeak, reloads])
 
@@ -176,6 +209,13 @@ export function Proposals() {
   if (kind !== undefined && !(kind in counts)) {
     tabs.push([kind, 0])
   }
+  const problem = processing?.problem
+  const reportKey = problem == null ? undefined : proposalReportKey(problem)
+  const retry =
+    reportKey !== undefined && processing?.retryThrough === problem?.through
+  const reportVisible =
+    reportKey !== undefined &&
+    (retry || reportKey !== processing?.dismissedReport)
 
   return (
     <div className="proposals">
@@ -256,6 +296,14 @@ export function Proposals() {
           />
           Show weak proposals
         </label>
+        <button
+          type="button"
+          className="proposal-report-jump"
+          disabled={!reportVisible}
+          onClick={() => reportRef.current?.focus()}
+        >
+          View update report
+        </button>
       </div>
       {inbox !== undefined && proposals.length === 0 ? (
         <EmptyState
@@ -282,12 +330,92 @@ export function Proposals() {
               key={p.id}
               proposal={p}
               expanded={expanded === p.id}
+              libraryRevision={libraryRevision}
               onToggle={() => setExpanded((e) => (e === p.id ? null : p.id))}
               onChanged={reload}
             />
           ))}
         </ul>
       )}
+      {problem != null && reportKey !== undefined && reportVisible && (
+        <ProposalProblem
+          key={reportKey}
+          ref={reportRef}
+          batch={problem}
+          retry={retry}
+          dismiss={() => processing?.dismissReport(reportKey)}
+        />
+      )}
     </div>
+  )
+}
+
+const REPORT_WORDS: Record<Batch['outcome'], string> = {
+  updated: 'Library updated with warnings.',
+  derive_failed: 'The rule was saved, but the library may be partly updated.',
+  refresh_failed:
+    'The store was updated, but the catalog could not be refreshed.',
+}
+
+function ProposalProblem({
+  batch,
+  retry,
+  dismiss,
+  ref,
+}: {
+  batch: Batch
+  retry: boolean
+  dismiss: () => void
+  ref: Ref<HTMLElement>
+}) {
+  const [retrying, setRetrying] = useState(false)
+  const [failure, setFailure] = useState<string>()
+  const retryUpdate = async () => {
+    setRetrying(true)
+    setFailure(undefined)
+    try {
+      await retryProposalUpdate(batch.through)
+      await askScanFeed(true)
+    } catch (error) {
+      setFailure(messageOf(error))
+    } finally {
+      setRetrying(false)
+    }
+  }
+  return (
+    <section
+      className="proposal-update-problem"
+      aria-label="Proposal update report"
+      tabIndex={-1}
+      ref={ref}
+    >
+      <p>
+        <strong>
+          {batch.first === batch.through
+            ? `Decision ${batch.through}`
+            : `Decisions ${batch.first}–${batch.through}`}
+        </strong>
+        {' · '}
+        {REPORT_WORDS[batch.outcome]}
+      </p>
+      {batch.messages.map((message) => (
+        <p key={message}>{message}</p>
+      ))}
+      {retry ? (
+        <button
+          type="button"
+          className="retry"
+          onClick={retryUpdate}
+          disabled={retrying}
+        >
+          {retrying ? 'Retrying…' : 'Retry'}
+        </button>
+      ) : (
+        <button type="button" onClick={dismiss}>
+          Dismiss report
+        </button>
+      )}
+      {failure !== undefined && <p role="alert">{failure}</p>}
+    </section>
   )
 }

@@ -178,7 +178,7 @@ async fn the_feed_answers_an_admin_each_running_job_with_its_step_counts_dirs_an
 
     assert_eq!(
         keys_of(&body),
-        ["ended", "jobs", "libraries", "written"],
+        ["ended", "jobs", "libraries", "proposal_update", "written"],
         "{body}"
     );
     assert!(body["ended"].is_u64(), "{body}");

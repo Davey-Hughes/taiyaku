@@ -2817,7 +2817,7 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         // drives each one for a 401, `auth::tests::every_route_declares_its
         // _grant_posture` asserts its posture table's route set against this
         // function's exactly, and `curation::tests::every_curation_route
-        // _refuses_a_reader` drives all seven of these methods for a 403.
+        // _refuses_a_reader` drives these methods for a 403.
         ("/api/library/proposals", get(crate::curation::list)),
         ("/api/library/proposals/{id}", get(crate::curation::detail)),
         (
@@ -2831,6 +2831,10 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         (
             "/api/library/proposals/{id}/dismiss",
             axum::routing::post(crate::curation::dismiss).delete(crate::curation::reopen),
+        ),
+        (
+            "/api/library/proposals/retry",
+            axum::routing::post(crate::curation::retry),
         ),
         // Content matching's Split and its Undo, admin-only as the inbox is:
         // `curation::tests::every_curation_route_refuses_a_reader` drives both
@@ -3283,6 +3287,13 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
                           and no grant narrows which ones exist. The DELETE \
                           half takes that answer back, for the whole library \
                           the same way",
+            },
+        ),
+        (
+            "/api/library/proposals/retry",
+            GrantIndependent {
+                reason: "retries one failed update of the whole library, \
+                          independent of the administrator's own grants",
             },
         ),
         (
@@ -3757,6 +3768,7 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/proposals/{id}/resolution", ADMIN),
         ("/api/library/proposals/{id}/accept", ADMIN),
         ("/api/library/proposals/{id}/dismiss", ADMIN),
+        ("/api/library/proposals/retry", ADMIN),
         ("/api/library/matches/{id}/split", ADMIN),
         ("/api/library/copies/{sha256}/pick", ADMIN),
         (

@@ -8,6 +8,7 @@
 import { createContext, useContext, useSyncExternalStore } from 'react'
 import type { Grid, LibraryStatus } from './library'
 import type { PreparedReads } from './reads'
+import type { Batch } from './scanFeed'
 
 /** Set only at the document's initial route, before an in-app navigation. */
 export const FirstLibraryDraw = createContext(false)
@@ -87,9 +88,9 @@ export function useStatusFailed(): boolean {
  *
  * **This exists because the two numbers are on screen together.** The inbox
  * re-reads its own list after an accept or a dismiss; the sidebar's count is
- * fetched once, when the shell mounts. Without a way to say "that write moved
- * your number too", accepting a proposal leaves a badge reading 3 beside a
- * header reading 2, on the same screen, until a navigation. The alternative —
+ * fetched separately. Without a way to say "that write moved your number
+ * too", accepting a proposal can leave a badge reading 3 beside a header
+ * reading 2 on the same screen. The alternative —
  * having the inbox *publish* its own total upward — was not taken: the inbox
  * asks at whichever threshold "Show weak proposals" is currently on, so
  * leaving the screen with weak shown would leave the badge counting a set
@@ -97,7 +98,45 @@ export function useStatusFailed(): boolean {
  */
 export const InboxRefreshContext = createContext<() => void>(() => {})
 
-/** Re-read the open-proposals count after a write that moved it. */
+/** Re-read the open-proposals count on inbox entry or after a decision. */
 export function useInboxRefresh(): () => void {
   return useContext(InboxRefreshContext)
+}
+
+export function proposalReportKey(batch: Batch): string {
+  return JSON.stringify([
+    batch.first,
+    batch.through,
+    batch.outcome,
+    batch.messages,
+  ])
+}
+
+export interface ProposalNotice {
+  before: string
+  subject?: string
+  after?: string
+  announcement?: string
+}
+
+interface ProposalProcessingState {
+  recordAcceptance: (sequence: number, title: string) => void
+  notice: ProposalNotice | undefined
+  libraryActivity: string[]
+  problem: Batch | null
+  retryThrough: number | undefined
+  dismissedReport: string | undefined
+  dismissReport: (report: string) => void
+}
+
+export const ProposalProcessingContext = createContext<
+  ProposalProcessingState | undefined
+>(undefined)
+
+const ignoreAcceptance = () => {}
+
+export function useRecordAcceptance(): ProposalProcessingState['recordAcceptance'] {
+  return (
+    useContext(ProposalProcessingContext)?.recordAcceptance ?? ignoreAcceptance
+  )
 }

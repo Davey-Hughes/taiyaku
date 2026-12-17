@@ -32,6 +32,7 @@ import { ABOUT } from './support/about'
 import { deferred, settleUntil } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
 import { mount, rerender } from './support/mount'
+import { serveFeed } from './support/scanFeed'
 import { fakeStorage } from './support/storage'
 
 const ports = vi.hoisted(() => ({
@@ -1192,6 +1193,8 @@ describe('ebook body warming from an ordinary reader link', () => {
     const cache = await import('../src/bookPreload')
     const fetch = vi.fn(respond)
     vi.stubGlobal('fetch', fetch)
+    // Visibility changes wake the admin's feed independently of book warming.
+    serveFeed({ ended: 0, libraries: [], jobs: [] })
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     return {
       requested: () => fetch.mock.calls.map(([url]) => url),
@@ -1446,6 +1449,7 @@ describe('ebook body warming from an ordinary reader link', () => {
       import('../src/reads'),
     ])
     vi.stubGlobal('fetch', async () => Response.json(ADMIN.who))
+    serveFeed({ ended: 0, libraries: [], jobs: [] })
     const host = mount(
       <Gate>
         <MemoryRouter initialEntries={['/series/7']}>

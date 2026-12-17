@@ -1,6 +1,6 @@
 use crate::proposals::Offer;
 use crate::scan::tests::{fixture, write_pages};
-use crate::{Library, derive, proposals, scan};
+use crate::{Library, derive, proposal_processing, proposals, scan};
 
 /// What a write made, where the test needs it made: a refusal or a store
 /// failure fails the test with what it said.
@@ -2309,6 +2309,63 @@ fn accepting_a_widened_rule_accepts_every_proposal_it_resolves() {
         )
         .expect("count");
     assert_eq!(pointing, 3, "each records the rule that answered it");
+}
+
+#[test]
+fn one_decision_many_rows() {
+    let library = library_with_three_colour_editions();
+    let conn = library.conn();
+    let (first, rule) = grouped_accept_candidate(&conn);
+
+    let (rule_id, sequence) = made(proposals::accept_queued(&conn, first, &rule));
+    assert_eq!(sequence, 1);
+    let pointing: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM proposal WHERE state = 'accepted' AND created_rule_id = ?1",
+            [rule_id],
+            |row| row.get(0),
+        )
+        .expect("count accepted proposals");
+    assert_eq!(pointing, 3);
+    assert_eq!(proposal_processing::read(&conn).unwrap().requested, 1);
+
+    refusal_of(proposals::accept_queued(&conn, first, &rule));
+    assert_eq!(proposal_processing::read(&conn).unwrap().requested, 1);
+
+    made(proposals::unaccept(&conn, first));
+    proposals::accept(&conn, first).expect("accept through the CLI entry point");
+    assert_eq!(proposal_processing::read(&conn).unwrap().requested, 1);
+}
+
+#[test]
+fn queue_write_rolls_back_rule() {
+    let library = library_with_three_colour_editions();
+    let conn = library.conn();
+    let (first, rule) = grouped_accept_candidate(&conn);
+    conn.execute_batch(
+        "CREATE TRIGGER reject_queue_write BEFORE UPDATE ON proposal_processing
+         WHEN (SELECT count(*) FROM proposal WHERE state = 'accepted') = 3
+         BEGIN SELECT RAISE(ABORT, 'simulated queue failure'); END;",
+    )
+    .expect("install queue write failure after all three proposal updates");
+
+    let error = proposals::accept_queued(&conn, first, &rule).expect_err("queue write fails");
+    assert!(error.contains("simulated queue failure"), "{error}");
+    assert_eq!(accepted_rules(&conn), 0);
+    let open = proposals::open(&conn, 0.0).expect("read open proposals");
+    assert_eq!(open.iter().filter(|p| p.kind == "edition-of").count(), 3);
+    assert!(open.iter().all(|p| p.created_rule_id.is_none()));
+    assert_eq!(proposal_processing::read(&conn).unwrap().requested, 0);
+}
+
+fn grouped_accept_candidate(conn: &rusqlite::Connection) -> (i64, proposals::ProposedRule) {
+    proposals::raise(conn).expect("raise");
+    let first = proposals::open(conn, 0.0).expect("open").remove(0);
+    let mut rule = proposals::preview(conn, first.id).expect("preview");
+    rule.kind = "regex".to_string();
+    rule.pattern = "^(?<series>.+) - Full Color Edition/".to_string();
+    rule.root_id = None;
+    (first.id, rule)
 }
 
 #[test]

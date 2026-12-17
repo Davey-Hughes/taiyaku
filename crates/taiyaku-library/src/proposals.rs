@@ -582,11 +582,9 @@ fn acceptable_proposal(conn: &Connection, id: i64) -> Result<Offer<AcceptablePro
 /// Refuse `proposal` if it is not `open` or has no `target_id` to write a
 /// rule against.
 ///
-/// **One helper, three callers, deliberately.** [`accept_with`] is a `pub fn`
-/// that C3's `POST /api/library/proposals/{id}/accept` calls with an
-/// admin-supplied rule, so it cannot assume its caller came through [`preview`]
-/// first. Expressing the refusals twice would be two places for them to drift;
-/// this is the one place they are expressed, and every caller asks it.
+/// [`accept_with`] and [`accept_queued`] take a supplied rule, so they cannot
+/// assume their caller came through [`preview`] first. Sharing the refusals
+/// keeps the checks consistent for every caller.
 ///
 /// **Over a `Proposal` already read, rather than reading its own row.** That
 /// is what lets [`evidence`] — which has one in hand — tell these
@@ -771,11 +769,34 @@ fn offered_rule(
 /// a write fails, the dry run's reads included. A refusal is not an error:
 /// see [`Offer`] for why the two are kept apart.
 pub fn accept_with(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Offer<i64>, String> {
+    accept_recording(conn, id, rule, |_, rule_id| Ok(rule_id))
+}
+
+/// Accept as in [`accept_with`] and record one pending library update in the
+/// same transaction. Returns the rule ID and the decision sequence.
+///
+/// # Errors
+///
+/// As [`accept_with`], and if the pending update cannot be recorded.
+pub fn accept_queued(
+    conn: &Connection,
+    id: i64,
+    rule: &ProposedRule,
+) -> Result<Offer<(i64, i64)>, String> {
+    accept_recording(conn, id, rule, |tx, rule_id| {
+        crate::proposal_processing::enqueue(tx).map(|sequence| (rule_id, sequence))
+    })
+}
+
+fn accept_recording<T>(
+    conn: &Connection,
+    id: i64,
+    rule: &ProposedRule,
+    record: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<T, String>,
+) -> Result<Offer<T>, String> {
     // The refusals about the *proposal* rather than the rule, made
-    // here as well as in `preview` and `offered_rule`: this is a `pub fn`,
-    // and C3's accept route hands it a rule out of a request body without
-    // any guarantee `preview` was ever called. One helper, three callers —
-    // see `acceptable`'s own doc.
+    // here as well as in `preview` and `offered_rule`: the browser can submit
+    // a rule without first asking for a preview.
     //
     // Its answer is dropped: what the rule would decide, and whose material
     // that is, is `resolves`' question, and it reads the proposal's own two
@@ -1059,10 +1080,11 @@ pub fn accept_with(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Of
         }
     }
 
+    let accepted = record(&tx, rule_id)?;
     tx.commit()
         .map_err(|e| format!("committing the accept of proposal {id}: {e}"))?;
 
-    Ok(Offer::Made(rule_id))
+    Ok(Offer::Made(accepted))
 }
 
 /// Accept proposal `id` with the rule [`preview`] derives for it.
@@ -1075,8 +1097,7 @@ pub fn accept_with(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Of
 /// error — the fold [`preview`] makes of its own. That is this function's
 /// contract because its one caller outside tests, `taiyaku library proposals
 /// --accept`, prints either and exits 1 on it. A caller answering a refusal
-/// and a failure differently calls [`accept_with`] itself, as `taiyaku-serve`
-/// does.
+/// and a failure differently calls [`accept_with`] or [`accept_queued`].
 pub fn accept(conn: &Connection, id: i64) -> Result<i64, String> {
     accept_with(conn, id, &preview(conn, id)?)?.or_refusal()
 }

@@ -162,7 +162,7 @@ const HOOKS: Record<string, string[]> = {
     'truncated',
   ],
   './ProposalRow.test.tsx': ['page'],
-  './Proposals.test.tsx': ['tab', 'weak-check'],
+  './Proposals.test.tsx': ['tab'],
   './RuleEditor.test.tsx': ['held-edit', 'refused', 'save', 'saved'],
   './RuleList.test.tsx': [
     'add-rule',

@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_seven() {
-    assert_eq!(SCHEMA_VERSION, 47);
+fn the_schema_version_is_forty_eight() {
+    assert_eq!(SCHEMA_VERSION, 48);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3897,6 +3897,45 @@ fn migration_46_adds_epub_cover_and_author_columns() {
             ],
         ]
     );
+}
+
+#[test]
+fn proposal_processing_from_47() {
+    let dir = crate::tests::tempdir("proposal-processing-from-47");
+    let db = dir.path().join("library.sqlite");
+    let conn = Connection::open(&db).expect("open database");
+    migrate_with(&conn, &MIGRATIONS[..47]).expect("migrate to 47");
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'colour'), (2, 'raw');
+         INSERT INTO rule (id, ordinal, kind, pattern, match_on, set_series)
+         VALUES (100, 100, 'prefix', 'Colour/', 'path', 'raw');
+         INSERT INTO proposal (id, kind, subject_id, target_id, score, reason, state, created_rule_id)
+         VALUES (1, 'edition-of', 1, 2, 2, 'colour edition', 'accepted', 100);",
+    )
+    .expect("seed a previously accepted proposal");
+    let missing = crate::proposal_processing::read(&conn).expect_err("47 has no processing queue");
+    assert!(missing.contains("no such table"), "{missing}");
+
+    migrate(&conn).expect("upgrade to the current schema");
+    assert_eq!(version(&conn).expect("read schema version"), 48);
+    assert_eq!(
+        rows_of(&conn, "SELECT state, created_rule_id FROM proposal"),
+        [[r#"Text("accepted")"#.to_owned(), "Integer(100)".to_owned()]]
+    );
+    assert_proposal_processing_idle(&conn);
+    drop(conn);
+
+    let conn = Connection::open(&db).expect("reopen database");
+    migrate(&conn).expect("migrate on reopen");
+    assert_proposal_processing_idle(&conn);
+}
+
+fn assert_proposal_processing_idle(conn: &Connection) {
+    let state = crate::proposal_processing::read(conn).expect("read processing state");
+    assert_eq!((state.requested, state.completed), (0, 0));
+    assert!(state.failed_through.is_none());
+    assert!(state.latest.is_none());
+    assert!(state.problem.is_none());
 }
 
 /// Every edition the store holds was placed by its name, so none starts with a
@@ -6258,7 +6297,7 @@ fn migration_47_adds_custom_cover_columns_and_preserves_existing_rows() {
     )
     .expect("seeds schema-46 rows");
 
-    migrate(&conn).expect("migrates to 47");
+    migrate_with(&conn, &MIGRATIONS[..47]).expect("migrates to 47");
 
     assert_eq!(version(&conn).expect("reads the version"), 47);
     assert_eq!(

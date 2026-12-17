@@ -50,6 +50,7 @@ pub mod preview;
 pub mod progress;
 pub mod progressdoc;
 pub mod project;
+pub mod proposal_processing;
 pub mod proposals;
 pub mod reach;
 pub mod relocate;

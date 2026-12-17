@@ -41,6 +41,7 @@ import {
 } from './keptPage'
 import { Library } from './Library.tsx'
 import { Reveals } from './pageSlot'
+import { ProposalProcessing } from './ProposalStatus'
 import { ReaderSessionHost } from './ReaderSessionHost'
 import {
   LazyAbout,
@@ -172,9 +173,8 @@ const PAGE_ROUTES = (
       see that file's own doc comment for why the list and the routes it
       implies live together. Every other route here is a leaf.
 
-      No admin guard, like `/proposals` above: a non-admin who types this
-      reaches it and is shown the server's own 403 sentence, which is what
-      `api.ts`'s `getJson` makes possible.
+      No admin guard: a non-admin who types this reaches it and is shown
+      the server's own 403 sentence, which `api.ts`'s `getJson` makes possible.
     */}
     <Route
       path="/config/*"
@@ -266,7 +266,10 @@ export function AppRoutes({ initial }: { initial?: InitialDocument }) {
     previousBook.current = bookWork
   }, [bookWork, isReader])
   return (
-    <>
+    <ProposalProcessing
+      adminId={gate?.who.admin ? gate.who.user_id : undefined}
+      shellVisible={!isReader && page !== undefined && !page.hidden}
+    >
       {page && (
         <Activity key={page.id} mode={page.hidden ? 'hidden' : 'visible'}>
           {/* The provider, not `<Routes location>`: react-router wraps the
@@ -297,6 +300,6 @@ export function AppRoutes({ initial }: { initial?: InitialDocument }) {
       {isReader && (
         <ReaderDrawn value={readerDrawn}>{READER_ROUTES}</ReaderDrawn>
       )}
-    </>
+    </ProposalProcessing>
   )
 }

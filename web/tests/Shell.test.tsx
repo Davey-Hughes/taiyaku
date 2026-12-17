@@ -1,5 +1,5 @@
 import { act } from 'react'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import { Link, MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as aboutApi from '../src/about'
 import type { Me } from '../src/api'
@@ -10,7 +10,9 @@ import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as library from '../src/library'
 import { Library } from '../src/Library.tsx'
 import { LIBRARY_STATUS } from '../src/pageReads'
+import { Proposals } from '../src/Proposals'
 import { invalidate } from '../src/reads'
+import { askScanFeed, FEED_IDLE_MS } from '../src/scanFeed'
 import { Series } from '../src/Series'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { Shell } from '../src/Shell.tsx'
@@ -22,6 +24,7 @@ import {
 import { ABOUT } from './support/about'
 import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
+import { serveFeed } from './support/scanFeed'
 import { fakeStorage } from './support/storage'
 
 // `home`, `grid` and `oneSeries` for the tests that mount a page under the
@@ -319,15 +322,18 @@ describe('Shell', () => {
     // reader` asserts on *not* having been called, and without this it reads
     // the admin mounts above it.
     vi.clearAllMocks()
+    serveFeed({ ended: 0, libraries: [], jobs: [] })
     vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
     vi.mocked(library.status).mockResolvedValue({
       libraries: [{ id: 1, name: 'Manga', scanned: true }],
       restricted: false,
     })
-    vi.mocked(curation.listProposals).mockResolvedValue({
-      proposals: [],
-      counts: { 'edition-of': 5, 'same-series': 2 },
-    })
+    vi.mocked(curation.listProposals)
+      .mockReset()
+      .mockResolvedValue({
+        proposals: [],
+        counts: { 'edition-of': 5, 'same-series': 2 },
+      })
     vi.mocked(library.home).mockResolvedValue({
       continuing: [],
       added: [],
@@ -348,6 +354,7 @@ describe('Shell', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.useRealTimers()
   })
 
   it('fetches the status once and offers it to what it renders', async () => {
@@ -504,7 +511,86 @@ describe('Shell', () => {
     )
   })
 
+  it('refreshes open count without a click', async () => {
+    vi.useFakeTimers()
+    const feed = serveFeed({ ended: 0, libraries: [], jobs: [] })
+    const answers = vi.mocked(curation.listProposals)
+    const stale = deferred<curation.Inbox>()
+    let thresholdCount = Promise.resolve<curation.Inbox>({
+      proposals: [],
+      counts: { 'edition-of': 7 },
+    })
+    answers.mockImplementation(({ min_score } = {}) =>
+      min_score === 0
+        ? Promise.resolve({ proposals: [], counts: { 'edition-of': 12 } })
+        : thresholdCount,
+    )
+    const host = await settle(
+      <Shell>
+        <Proposals />
+      </Shell>,
+      who({ admin: true }),
+    )
+    const badge = () =>
+      host.querySelector('.account-button .count')?.textContent
+    expect(badge()).toBe('7')
+    await flush(() =>
+      host.querySelector<HTMLInputElement>('.weak-check input')?.click(),
+    )
+    expect(host.querySelector('h1')?.textContent).toContain('12 open')
+
+    thresholdCount = stale.promise
+    feed.answer({ ended: 1, libraries: [], jobs: [] })
+    await act(async () => vi.advanceTimersByTimeAsync(FEED_IDLE_MS))
+
+    thresholdCount = Promise.resolve({
+      proposals: [],
+      counts: { 'edition-of': 4 },
+    })
+    feed.answer({ ended: 2, libraries: [], jobs: [] })
+    await act(async () => vi.advanceTimersByTimeAsync(FEED_IDLE_MS))
+    expect(badge()).toBe('4')
+    expect(feed.polls()).toBe(3)
+    expect(host.querySelector('h1')?.textContent).toContain('12 open')
+
+    await flush(() =>
+      stale.resolve({ proposals: [], counts: { 'edition-of': 9 } }),
+    )
+    expect(badge()).toBe('4')
+
+    const failed = deferred<curation.Inbox>()
+    thresholdCount = failed.promise
+    feed.answer({ ended: 3, libraries: [], jobs: [] })
+    await act(async () => vi.advanceTimersByTimeAsync(FEED_IDLE_MS))
+    await flush(() => failed.reject(new Error('badge read failed')))
+    expect(badge()).toBe('4')
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('reconciles badge on entry', async () => {
+    const host = await settle(
+      <Shell>
+        <Routes>
+          <Route path="/" element={<Link to="/proposals">Open inbox</Link>} />
+          <Route path="/proposals" element={<Proposals />} />
+        </Routes>
+      </Shell>,
+      who({ admin: true }),
+    )
+    const badge = () =>
+      host.querySelector('.account-button .count')?.textContent
+    expect(badge()).toBe('7')
+    vi.mocked(curation.listProposals).mockResolvedValue({
+      proposals: [],
+      counts: { 'edition-of': 4 },
+    })
+    await flush(() => host.querySelector<HTMLAnchorElement>('main a')?.click())
+    expect(host.querySelector('h1')?.textContent).toContain('4 open')
+    expect(badge()).toBe('4')
+  })
+
   it('asks for no count at all for a reader, who has no inbox to count', async () => {
+    const feed = serveFeed({ ended: 0, libraries: [] })
     await settle(
       <Shell>
         <p>x</p>
@@ -512,6 +598,23 @@ describe('Shell', () => {
       who({ admin: false }),
     )
     expect(vi.mocked(curation.listProposals)).not.toHaveBeenCalled()
+    await act(async () => {
+      await askScanFeed()
+    })
+    expect(feed.polls()).toBe(0)
+  })
+
+  it('does not request proposals when a reader opens the inbox URL', async () => {
+    const host = await settle(
+      <Shell>
+        <Proposals />
+      </Shell>,
+      who({ admin: false }),
+    )
+    expect(vi.mocked(curation.listProposals)).not.toHaveBeenCalled()
+    expect(host.querySelector('[role="alert"]')?.textContent).toMatch(
+      /administrator/,
+    )
   })
 
   /**

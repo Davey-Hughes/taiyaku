@@ -104,6 +104,12 @@ what it is, and links on to `/about/licence`, which gives taiyaku's licence,
 the fonts', hayro's and the two works it carries, dav1d's, and libarchive's,
 each above its full text, under a list of contents linking to each.
 
+For administrators, **More** counts open proposals and always excludes weak
+ones, regardless of the inbox filters. After an
+[acceptance](libraries.md#proposals), the web app shows the update status
+in Proposals and while browsing the library. The reader itself stays
+clear of these notices.
+
 If a Library switch stalls, press **Escape** to stay on the current Library.
 Select the destination again to retry without waiting for the abandoned
 switch to finish.
