@@ -238,6 +238,67 @@ fn a_position_moves_onto_the_edition_holding_the_same_archive() {
     );
 }
 
+/// A move carries the id of the save with the row, and a conflict leaves the
+/// id of whichever row stands.
+#[test]
+fn a_moved_position_takes_its_id_along() {
+    let (conn, from, into) = folded_pair();
+    put_progress(
+        &conn,
+        from,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 33,
+        },
+    )
+    .expect("the reader's place on the superseded work");
+    let carried = crate::test_support::save_id(&conn, 1, from, "raw").expect("an id");
+
+    folded(&conn, from, into);
+
+    assert_eq!(
+        crate::test_support::save_id(&conn, 1, into, "full-color"),
+        Some(carried),
+        "onto a free edition the id arrives unchanged"
+    );
+
+    let (conn, from, into) = folded_pair();
+    crate::state::put_progress_at(
+        &conn,
+        into,
+        1,
+        &Progress {
+            edition: "full-color".into(),
+            slot: 4,
+        },
+        Some("2000-01-01 00:00:00"),
+        crate::state::Numbering::Store,
+    )
+    .expect("an older place already on the target's edition");
+    put_progress(
+        &conn,
+        from,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 33,
+        },
+    )
+    .expect("a newer place on the superseded work");
+    let older = crate::test_support::save_id(&conn, 1, into, "full-color").expect("an id");
+    let newer = crate::test_support::save_id(&conn, 1, from, "raw").expect("an id");
+    assert_ne!(older, newer);
+
+    folded(&conn, from, into);
+
+    assert_eq!(
+        crate::test_support::save_id(&conn, 1, into, "full-color"),
+        Some(newer),
+        "onto a held edition the newer row's id stands"
+    );
+}
+
 /// `completed_at` and `read_count` come across: they are facts about reading
 /// this rendition, and the rendition is what moved.
 ///
@@ -409,6 +470,8 @@ fn end_evidence_survives_a_fold_resequence_only_on_the_same_page_and_half() {
             &[("raw", "bbb", 8, source_spreads)],
         );
         place(&conn, 2, 1, "raw", 7);
+        let id = crate::test_support::save_id(&conn, 1, 2, "raw");
+        assert!(id.is_some(), "the fixture's position carries an id");
         let evidence = r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":7}}"#;
         conn.execute(
             "UPDATE progress SET end_observation = ?1, at_half = NULL",
@@ -419,6 +482,11 @@ fn end_evidence_survives_a_fold_resequence_only_on_the_same_page_and_half() {
         folded(&conn, 2, 1);
 
         assert_eq!(position_slot(&conn, 1, 1, "raw"), 8);
+        assert_eq!(
+            crate::test_support::save_id(&conn, 1, 1, "raw"),
+            id,
+            "a renumbered position, and one that loses its end, keep their id"
+        );
         let end: Option<String> = conn
             .query_row("SELECT end_observation FROM progress", [], |row| row.get(0))
             .expect("reading the moved observation");

@@ -181,7 +181,7 @@ fn write_target(tx: &Transaction<'_>, user: i64, target: &Target) -> Result<(), 
             revision: revision.clone(),
         },
     };
-    state::upsert_live_progress(tx, work, user, &progress, at.as_ref(), Some(&end))
+    state::upsert_live_progress(tx, work, user, &progress, None, at.as_ref(), Some(&end))
         .map_err(MarkError::Store)
 }
 

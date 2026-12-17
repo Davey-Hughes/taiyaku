@@ -18,8 +18,8 @@ use axum::{
     routing::get,
 };
 
-use taiyaku_core::FromFull;
 use taiyaku_library::account::Access;
+use taiyaku_library::state::{Checked, Put};
 
 use crate::{ServeState, Work};
 
@@ -524,17 +524,20 @@ pub(crate) async fn work(state: &Arc<ServeState>, id: &str) -> Result<Arc<Work>,
 
 /// Why a progress request could not be answered.
 ///
-/// Two kinds, and they are not one status: a work this server does not hold, or
-/// an edition or slot the work does not have, is the client's mistake and a
-/// 404; a SQLite read or write that fails is this server's and a 500.
-/// `get_page` needs no such type because both of its failures are 404s. Here
-/// the distinction has to survive the trip back out of `spawn_blocking`, which
-/// flattens a handler's failures into one `Result` however different they were
-/// on the way in.
+/// Three kinds, and they are not one status: a work this server does not hold,
+/// or an edition or slot the work does not have, is the client's mistake and a
+/// 404; a save refused over what is stored is a 409; a SQLite read or write that
+/// fails is this server's and a 500. `get_page` needs no such type because
+/// both of its failures are 404s. Here the distinction has to survive the trip
+/// back out of `spawn_blocking`, which flattens a handler's failures into one
+/// `Result` however different they were on the way in.
 #[derive(Debug)]
 enum NoProgress {
     NotFound(String),
     Failed(String),
+    /// A save that was refused over what is stored: the positions its account
+    /// is sent.
+    Refused(Vec<taiyaku_library::Position>),
 }
 
 impl From<crate::works::NoRow> for NoProgress {
@@ -553,6 +556,11 @@ impl IntoResponse for NoProgress {
             // A save's own connection names the store's path when it cannot
             // open one (O267), and a read's names its statement (O387).
             Self::Failed(message) => store_failed(&message),
+            Self::Refused(positions) => (
+                StatusCode::CONFLICT,
+                axum::Json(crate::progress::body_sent(&positions)),
+            )
+                .into_response(),
         }
     }
 }
@@ -2048,63 +2056,23 @@ async fn get_progress(
     // it unchanged.
     let loaded = tokio::task::spawn_blocking(move || {
         let found = state.find_blocking(&id).map_err(NoProgress::NotFound)?;
-        crate::progress::load(&state.library, &found, user_id, view.full(), Some(&account))
-            .map(|mut positions| {
-                // A position on an edition outside the grant is left out, as
-                // `get_sidecar` leaves the edition out, and so is one past a
-                // narrowed edition's end; one on a page it hides is sent as
-                // the nearest page before it (spec §3.8). With none left the
-                // answer below is 204, nothing recorded.
-                positions.retain_mut(|position| {
-                    let slot = match view.slot_from_full(&position.edition, position.slot) {
-                        Some(FromFull::Visible(slot)) => slot,
-                        Some(FromFull::Hidden { fallback }) => {
-                            // A comic observation names the saved page; an
-                            // EPUB revision is independent of the resume block.
-                            if matches!(
-                                position.end,
-                                Some(taiyaku_library::EndObservation::Comic { .. })
-                            ) {
-                                position.end = None;
-                            }
-                            fallback
-                        }
-                        Some(FromFull::Outside) | None => return false,
-                    };
-                    // Found in the numbering the stored slot was resolved in
-                    // (settled call 10).
-                    let full = view.full();
-                    let resolves = full
-                        .editions
-                        .get(&position.edition)
-                        .zip(position.at.as_ref())
-                        .and_then(|(edition, at)| edition.slot_of(at, full.work.reading))
-                        .is_some();
-                    let at =
-                        view.anchor_sent(&position.edition, slot, position.at.as_ref(), resolves);
-                    position.end =
-                        crate::progress::observation_sent(position, &view, slot, at.as_ref());
-                    position.at = at;
-                    position.slot = slot;
-                    true
-                });
-                positions
-            })
+        let conn = state.library.read();
+        let Some(work_id) = crate::works::find_row(&conn, &found).map_err(NoProgress::Failed)?
+        else {
+            return Ok(Vec::new());
+        };
+        crate::progress::sent_in(&conn, work_id, user_id, &view, &account)
             .map_err(NoProgress::Failed)
     })
     .await;
 
     match loaded {
-        // Nothing recorded is not an error: a work never opened has no
-        // position, and 404 would say the work does not exist. An empty set
-        // is that same fact, and it stays a status code rather than becoming
-        // a document a client has to unpack.
+        // Nothing to send is not an error: a work never opened has no
+        // position, and 404 would say the work does not exist. A reader whose
+        // positions are all withheld gets the same answer, and it stays a
+        // status code rather than becoming a document a client has to unpack.
         Ok(Ok(positions)) if positions.is_empty() => StatusCode::NO_CONTENT.into_response(),
-        // The positions the closure above let through, newest first:
-        // `crate::progress::load`'s order, kept.
-        Ok(Ok(positions)) => {
-            axum::Json(serde_json::json!({ "positions": positions })).into_response()
-        }
+        Ok(Ok(positions)) => axum::Json(crate::progress::body_sent(&positions)).into_response(),
         Ok(Err(refusal)) => refusal.into_response(),
         Err(e) => panicked("progress read", &e),
     }
@@ -2114,6 +2082,10 @@ async fn get_progress(
 /// the reader, is placed by that page and its slot is not read
 /// (`progress::place`, O240); one without is read by its slot, range-checked
 /// in the document sent (O3).
+///
+/// A body with `save` or `knew` is judged by the positions a read would answer
+/// (`taiyaku_library::saves`), and a refusal is a 409 that holds them. A body
+/// with neither is never refused over what is stored.
 async fn put_progress(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
@@ -2150,11 +2122,32 @@ async fn put_progress(
         let edition = sidecar.editions.get(&body.edition).ok_or_else(|| {
             NoProgress::NotFound(format!("no edition `{}` in work `{id}`", body.edition))
         })?;
+        let mint = crate::works::Mint::of(&state.works);
+        let (save, knew) = (body.save.take(), body.knew.take());
+        let judged = save.is_some() || knew.is_some();
+        let checked = |put: Put<'_>, end| {
+            let answer = crate::progress::store_checked(
+                &state.library,
+                &found,
+                user_id,
+                put,
+                save.as_ref(),
+                knew.as_ref(),
+                &view,
+                &account,
+                arrival,
+                mint,
+                end,
+            )?;
+            match answer {
+                Checked::Stored => Ok(()),
+                Checked::Refused(positions) => Err(NoProgress::Refused(positions)),
+            }
+        };
         let sent = match &body.at {
             Some(at) => {
-                let held =
-                    crate::progress::load(&state.library, &found, user_id, view.full(), None)
-                        .map_err(NoProgress::Failed)?;
+                let held = crate::progress::load(&state.library, &found, user_id, view.full())
+                    .map_err(NoProgress::Failed)?;
                 let stored = held
                     .iter()
                     .find(|position| position.edition == body.edition)
@@ -2175,7 +2168,16 @@ async fn put_progress(
                 };
                 match crate::progress::place(&view, &body.edition, &at, stored) {
                     crate::progress::Placed::Slot(slot) => slot,
-                    crate::progress::Placed::Kept => return Ok(()),
+                    crate::progress::Placed::Kept => {
+                        if !judged {
+                            return Ok(());
+                        }
+                        let put = Put::SamePage {
+                            edition: &body.edition,
+                            at: &at,
+                        };
+                        return checked(put, None);
+                    }
                     crate::progress::Placed::Refused => {
                         return Err(NoProgress::NotFound(format!(
                             "this position names a page that `{}` of work `{id}` does not have",
@@ -2213,13 +2215,14 @@ async fn put_progress(
                     body.edition
                 ))
             })?;
-        let observation = body
-            .observation(&view, sent, slot)
-            .map(|end| (&account, end));
+        let end = body.observation(&view, sent, slot);
         let progress = crate::Progress {
             edition: body.edition,
             slot,
         };
+        if judged {
+            return checked(Put::Place(&progress), end);
+        }
         crate::progress::store(
             &state.library,
             &found,
@@ -2227,8 +2230,8 @@ async fn put_progress(
             &progress,
             view.full(),
             arrival,
-            crate::works::Mint::of(&state.works),
-            observation,
+            mint,
+            end.map(|end| (&account, end)),
         )
         .map_err(NoProgress::from)
     })

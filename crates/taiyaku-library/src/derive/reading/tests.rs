@@ -877,6 +877,7 @@ fn read_to_the_end(
         i64::from(last),
         &page_of(&digest_of(conn, name), last),
         READ_AT,
+        &crate::test_support::save_id(conn, user, work, key).expect("an id"),
     )
 }
 
@@ -1262,15 +1263,16 @@ fn each_source_edition_is_put_in_page_order_once() {
     let mut volumes = [(v19, "Series - v19.cbz"), (v20, "Series - v20.cbz")];
     volumes.sort_unstable();
     let mut expected = table(&conn, "progress");
+    let mut report = DeriveReport::default();
+    PAGE_ORDERS.with(|built| built.set(0));
+
+    read_through_volumes(&conn, &before, &wrote, &mut report).expect("reads through");
+    // Each mark's id is made by the write, so the rows are read after it.
     for (user, _) in &readers {
         for (work, name) in volumes {
             expected.push(read_to_the_end(&conn, *user, work, "raw", name, 3));
         }
     }
-    let mut report = DeriveReport::default();
-    PAGE_ORDERS.with(|built| built.set(0));
-
-    read_through_volumes(&conn, &before, &wrote, &mut report).expect("reads through");
 
     assert_eq!(
         (

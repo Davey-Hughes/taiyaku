@@ -70,6 +70,7 @@ fn export_writes_the_versioned_form_only() {
         slot: 11,
         updated: "2026-08-27 09:00:00".into(),
         at: None,
+        save: None,
         end: None,
     }])
     .expect("serialising");
@@ -90,6 +91,7 @@ fn direct_v1_serde_omits_end_evidence() {
             page: 11,
             half: None,
         }),
+        save: None,
         end: Some(EndObservation::Epub {
             revision: "epub-v1:abc:12".into(),
         }),

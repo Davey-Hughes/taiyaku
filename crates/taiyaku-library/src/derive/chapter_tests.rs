@@ -2349,7 +2349,15 @@ fn an_entry_whose_chapters_all_join_their_volumes_leaves_the_series_page_and_its
             (table(&conn, "progress"), table(&conn, "note")),
             (
                 vec![
-                    a_mark(1, v18, key, read_to.1, &read_at, updated),
+                    a_mark(
+                        1,
+                        v18,
+                        key,
+                        read_to.1,
+                        &read_at,
+                        updated,
+                        &crate::test_support::save_id(&conn, 1, v18, key).expect("an id")
+                    ),
                     moved(&rows.0[0], v19, 1)
                 ],
                 vec![moved(&rows.1[0], v19, 1)]

@@ -81,7 +81,10 @@ fn upgrade_48_and_reopen() {
 
     {
         let db = Library::open(&path).expect("upgrade 48");
-        assert_eq!(schema::version(&db.conn()).expect("upgraded version"), 49);
+        assert_eq!(
+            schema::version(&db.conn()).expect("upgraded version"),
+            schema::SCHEMA_VERSION
+        );
         assert_entries(&db, READER, &[]);
         apply_write(
             &db,

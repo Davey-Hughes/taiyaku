@@ -1,0 +1,35 @@
+{
+  "wire": {
+    "get": {"positions":[{"edition":"en","slot":11,"updated":"2026-12-16 09:00:00","save":"w1"},{"edition":"raw","slot":4,"updated":"2026-12-15 20:30:00","save":"r1"}]},
+    "put": {"edition":"en","slot":11,"save":"p1","knew":{"en":["w1"],"raw":["r1"]}},
+    "refusedEmpty": {"positions":[]}
+  },
+  "server": [
+    {"name":"nothing stored, nothing known","stored":[],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{}},"verdict":"write"},
+    {"name":"the known place","stored":[{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"write"},
+    {"name":"another device's place","stored":[{"edition":"en","save":"w2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
+    {"name":"nothing known over a place","stored":[{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{}},"verdict":"refuse"},
+    {"name":"its own earlier save, unanswered","stored":[{"edition":"en","save":"p1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1","p1"]}},"verdict":"write"},
+    {"name":"a retry that had landed","stored":[{"edition":"en","save":"p2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"landed"},
+    {"name":"a retry that had landed, overtaken","stored":[{"edition":"en","save":"p2","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"landed"},
+    {"name":"a retry replaced since","stored":[{"edition":"en","save":"w3","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
+    {"name":"cleared","stored":[],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
+    {"name":"cleared, then turned in another edition","stored":[],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"raw":["r1"]}},"verdict":"refuse"},
+    {"name":"an empty list names nothing that was cleared","stored":[],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"raw":[]}},"verdict":"write"},
+    {"name":"cleared, then read in another edition","stored":[{"edition":"raw","save":"r2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
+    {"name":"first save in an edition","stored":[{"edition":"raw","save":"r1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"raw":["r1"]}},"verdict":"write"},
+    {"name":"a newer place in another edition","stored":[{"edition":"raw","save":"r2","finished":false},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r1"]}},"verdict":"write"},
+    {"name":"an unknown finish in another edition","stored":[{"edition":"raw","save":"r2","finished":true},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
+    {"name":"a known finish in another edition","stored":[{"edition":"raw","save":"r2","finished":true},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r2"]}},"verdict":"write"},
+    {"name":"an older unknown finish in another edition","stored":[{"edition":"en","save":"w1","finished":false},{"edition":"raw","save":"r2","finished":true}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"write"},
+    {"name":"the id known in the wrong edition","stored":[{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"raw":["w1"]}},"verdict":"refuse"},
+    {"name":"overtaken by a save it knew","stored":[{"edition":"en","save":"p1","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2","knew":{"en":["p1"]}},"verdict":"write"},
+    {"name":"overtaken in another edition","stored":[{"edition":"raw","save":"r2","finished":false},{"edition":"en","save":"w1","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
+    {"name":"overtaken in another edition it knew","stored":[{"edition":"raw","save":"r2","finished":false},{"edition":"en","save":"w1","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r2"]}},"verdict":"write"},
+    {"name":"overtaken by a clear, nothing known","stored":[],"overtaken":true,"put":{"edition":"en","save":"p2","knew":{}},"verdict":"refuse"},
+    {"name":"no list, over a place it did not know","stored":[{"edition":"en","save":"w2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2"},"verdict":"write"},
+    {"name":"no list, overtaken","stored":[{"edition":"en","save":"w2","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"refuse"},
+    {"name":"no list, overtaken by a clear","stored":[],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"refuse"},
+    {"name":"no list, a retry that had landed, overtaken","stored":[{"edition":"en","save":"p2","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"landed"}
+  ]
+}
