@@ -226,7 +226,12 @@ pub(super) fn follow_chapters(
         let followed = if stood.chapters_aside {
             follow_naming(conn, from, &onto, &stood.named)?
         } else {
-            follow(conn, from, &onto, How::Move)?
+            let how = if stood.members.is_empty() {
+                How::Move
+            } else {
+                How::MoveChapter
+            };
+            follow(conn, from, &onto, how)?
         };
         report.moved_positions += followed.positions;
         report.moved_notes += followed.notes;

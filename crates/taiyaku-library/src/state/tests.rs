@@ -2728,6 +2728,50 @@ fn a_position_on_a_spares_page_past_the_first_member_opens_the_next_members_page
         (12, Some(an_anchor("xx", 0, 1, None))),
         "the spare's page 11: page 1 of the shown copy's second file"
     );
+    conn.execute("UPDATE spare SET copy_chapter = 1 WHERE sha256 = 'sp'", [])
+        .expect("the spare is a chapter filed under the volume");
+    assert_eq!(
+        opens(&conn, work, 4, "raw"),
+        (12, Some(an_anchor("xx", 0, 1, None))),
+        "a chapter filed under the volume still opens across its parts"
+    );
+}
+
+#[test]
+fn a_position_on_a_chapter_spare_clamps_before_the_next_chapter() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    conn.execute(
+        "UPDATE member SET copy_chapter = 1 WHERE sha256 IN ('aa', 'xx')",
+        [],
+    )
+    .expect("raw shows two chapters");
+    conn.execute("UPDATE spare SET copy_chapter = 1 WHERE sha256 = 'sp'", [])
+        .expect("sp is a chapter copy filed under aa");
+    a_place_on(&conn, (work, 4), "raw", 2, ("sp", 11));
+
+    assert_eq!(
+        opens(&conn, work, 4, "raw"),
+        (10, Some(an_anchor("aa", 0, 9, None))),
+        "the spare's page 11 stops at aa's last page"
+    );
+    assert_eq!(
+        progress_anchored_in(&conn, work, 4, Numbering::Store).expect("reads the place")[0].at,
+        Some(an_anchor("sp", 0, 11, None))
+    );
+
+    let mut doc = crate::project::sidecar(&conn, work).expect("reads the reader's layout");
+    let raw = doc.editions.get_mut("raw").expect("raw");
+    raw.members.swap(0, 1);
+    raw.spreads.clear();
+    let position = &progress_anchored_in(&conn, work, 4, Numbering::Document(&doc))
+        .expect("reads the place")[0];
+    assert_eq!(
+        (position.slot, position.at.clone()),
+        (13, Some(an_anchor("sp", 0, 11, None))),
+        "the document's earlier chapter does not change which chapter the spare opens"
+    );
 }
 
 /// Copies spec §6: a note on a spare's page stays at its stored slot, `stale`,
@@ -3235,5 +3279,56 @@ fn spare_digests_are_each_spare_of_each_of_the_works_editions() {
         spare_digests_of(&conn, 9),
         Ok(BTreeSet::new()),
         "no work 9, so no spares"
+    );
+}
+
+#[test]
+fn copies_aside_picks_the_earliest_offset_and_prefers_a_chapter_match() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    conn.execute(
+        "UPDATE member SET copy_chapter = 1 WHERE sha256 IN ('aa', 'xx')",
+        [],
+    )
+    .expect("raw shows two chapters");
+    for (sha256, path, ordinal, pages_before, copy_chapter) in [
+        ("sp_early", "/x/raw/sp_early_a.cbz", 2, 0, None),
+        ("sp_early", "/x/raw/sp_early_b.cbz", 3, 10, None),
+        ("sp_chap", "/x/raw/sp_chap_a.cbz", 4, 0, None),
+        ("sp_chap", "/x/raw/sp_chap_b.cbz", 5, 0, Some(1)),
+    ] {
+        conn.execute(
+            "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, copy_chapter)
+             SELECT id, ?2, ?3, 12, 'name', ?4, ?5, ?6 FROM edition WHERE work_id = ?1 AND key = 'raw'",
+            params![work, sha256, path, ordinal, pages_before, copy_chapter],
+        )
+        .expect("inserts spare");
+    }
+    a_place_on(&conn, (work, 1), "raw", 2, ("sp_early", 1));
+    a_place_on(&conn, (work, 2), "raw", 2, ("sp_chap", 11));
+
+    let aside = copies_aside(&conn, work, "raw").expect("reads copies aside");
+    let early = aside.get("sp_early").expect("sp_early entry");
+    assert_eq!(
+        (early.before, early.chapter.as_ref()),
+        (0, None),
+        "same digest at two offsets keeps the earliest offset"
+    );
+    let chap = aside.get("sp_chap").expect("sp_chap entry");
+    assert_eq!(
+        (chap.before, chap.chapter.as_ref()),
+        (0, Some(&("aa".to_owned(), 0))),
+        "at the same offset, a chapter-matched row wins over an unmatched one"
+    );
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (1, Some(an_anchor("aa", 0, 1, None))),
+        "sp_early opens at offset 0 on aa, not offset 10 on xx"
+    );
+    assert_eq!(
+        opens(&conn, work, 2, "raw"),
+        (10, Some(an_anchor("aa", 0, 9, None))),
+        "sp_chap clamps to aa's last page rather than spilling into xx"
     );
 }

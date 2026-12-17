@@ -1244,6 +1244,36 @@ fn a_same_number_pair_needs_both_marks_at_its_versions() {
     );
 }
 
+/// A `same_number` pair waits on its other chapter's mark when it has none at
+/// all, as when it has one of older versions: c-a's lookup stores the pair,
+/// and until c-b's own lookup marks it the pair is not read.
+#[test]
+fn a_same_number_pair_whose_other_side_has_no_mark_is_not_readable() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::SameNumber, "c-a", "c-b", 0.7)],
+        &[],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-a's lookup");
+
+    assert_eq!(
+        readable(&conn),
+        Ok(vec![]),
+        "c-b, its other side, never looked up: none"
+    );
+
+    store(&conn, "c-b", &[], &[], &a_mark(VERSION, 1)).expect("stores c-b's lookup");
+    assert_eq!(
+        readable(&conn),
+        Ok(pair_rows(&conn, &[("c-a", "c-b")])),
+        "c-b marked at the pair's versions: the pair, every field as stored"
+    );
+}
+
 /// A chapter no lookup has reached since a new print keeps its pairs under
 /// its own mark: the versions current for a pair are its chapter's, never the
 /// newest in the store.
@@ -1272,5 +1302,41 @@ fn a_chapter_not_looked_up_since_a_new_print_keeps_its_pairs() {
         readable(&conn),
         Ok(pair_rows(&conn, &[("c-a", "v-a"), ("c-b", "v-b")])),
         "both chapters' pairs, each under its own mark"
+    );
+}
+
+/// Two chapters of one number are copies from the copy bar up, where each has
+/// the eight slots a match needs: either may be the short side, the row naming
+/// the smaller digest first. A chapter in a volume is no copy of it, whatever
+/// C. Each refused pair fails one part of the rule alone.
+#[test]
+fn a_copy_pair_links_at_the_copy_bar_with_eight_slots_a_side() {
+    let under_the_bar = f64::from_bits(COPY_BAR.to_bits() - 1);
+    let links = |kind, c, (chapter_slots, other_slots)| {
+        links_copies(&NewChapterPair {
+            chapter_slots,
+            other_slots,
+            ..a_pair(kind, "c-a", "c-b", c)
+        })
+    };
+
+    assert_eq!(
+        [
+            ("at the bar", links(Kind::SameNumber, COPY_BAR, (8, 8))),
+            (
+                "just under it",
+                links(Kind::SameNumber, under_the_bar, (8, 8))
+            ),
+            ("a short chapter side", links(Kind::SameNumber, 1.0, (7, 8))),
+            ("a short other side", links(Kind::SameNumber, 1.0, (8, 7))),
+            ("a volume pair", links(Kind::Volume, 1.0, (8, 8))),
+        ],
+        [
+            ("at the bar", true),
+            ("just under it", false),
+            ("a short chapter side", false),
+            ("a short other side", false),
+            ("a volume pair", false),
+        ]
     );
 }

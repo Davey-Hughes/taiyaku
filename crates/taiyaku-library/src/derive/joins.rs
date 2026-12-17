@@ -925,7 +925,7 @@ pub(super) fn move_left_behind(
 /// How many of the files that joined from each [`origin`] went to each
 /// series. The origin names the series a file's name gave it, so a directory
 /// holding two series leads only the one whose files joined.
-type Tallies = BTreeMap<(i64, String, Option<String>), BTreeMap<Option<String>, usize>>;
+pub(super) type Tallies = BTreeMap<(i64, String, Option<String>), BTreeMap<Option<String>, usize>>;
 
 /// Where a file comes from, as [`Tallies`] keys it: its root, its parent
 /// directory under that root, and `series`, the one its name gave it.
@@ -938,6 +938,22 @@ pub(super) fn origin<'a>(
         super::parent_of(&candidate.rel_path),
         series,
     )
+}
+
+type Leads<'a> = BTreeMap<(i64, &'a str, Option<&'a str>), &'a Option<String>>;
+
+/// An origin leads only where one series has more placements than any other.
+pub(super) fn leads(tallies: &Tallies) -> Leads<'_> {
+    tallies
+        .iter()
+        .filter_map(|((root, at, own), counts)| {
+            let (series, most) = counts.iter().max_by_key(|(_, n)| **n)?;
+            counts
+                .iter()
+                .all(|(other, n)| other == series || n < most)
+                .then_some(((*root, at.as_str(), own.as_deref()), series))
+        })
+        .collect()
 }
 
 /// Move each group no join touched into the series its files' origins lead
@@ -955,16 +971,7 @@ fn follow(
     (held, stands): (&BTreeSet<GroupKey>, &BTreeMap<GroupKey, String>),
     report: &mut DeriveReport,
 ) -> BTreeMap<GroupKey, GroupKey> {
-    let leads: BTreeMap<(i64, &str, Option<&str>), &Option<String>> = tallies
-        .iter()
-        .filter_map(|((root, at, own), counts)| {
-            let (series, most) = counts.iter().max_by_key(|(_, n)| **n)?;
-            counts
-                .iter()
-                .all(|(other, n)| other == series || n < most)
-                .then_some(((*root, at.as_str(), own.as_deref()), series))
-        })
-        .collect();
+    let leads = leads(tallies);
     let mut followed = BTreeMap::new();
     let keys: Vec<GroupKey> = groups.keys().cloned().collect();
     for key in keys {
@@ -1012,11 +1019,10 @@ fn follow(
 /// Align each two editions a content link puts on one work: the two each
 /// pair in `aligned` names, and each edition in `guests` with its work's hub
 /// (spec §4, "Alignments"); drop the solver's alignment of any other two
-/// where one's shown copy changed, as `changed` names it by work and key.
-/// In whole pages, from the work's hub, as a document's spokes start
-/// (`Anchor::Hub`), else from the higher-ranked kind, else from the smaller
-/// key. A person's alignment for the two keeps the solver's out, and is never
-/// dropped ([`crate::import::put_solver_alignment`]).
+/// where one's shown copy changed (`changed`), except those touching `owned`
+/// ([`super::placement::write_chapter_alignments`]). Starts at the hub
+/// (`Anchor::Hub`), else higher-ranked kind, else smaller key. A person's
+/// alignment keeps the solver's out ([`crate::import::put_solver_alignment`]).
 ///
 /// # Errors
 ///
@@ -1027,6 +1033,7 @@ pub(super) fn write_alignments(
     conn: &Connection,
     joins: &Joins,
     changed: &BTreeSet<(i64, String)>,
+    owned: &BTreeSet<(i64, String)>,
     work_ids: &BTreeMap<GroupKey, i64>,
     report: &mut DeriveReport,
 ) -> Result<(), String> {
@@ -1080,6 +1087,12 @@ pub(super) fn write_alignments(
                 format!("reading the alignments of edition `{key}` of work {work_id}: {e}")
             })?;
         for (from, to) in held {
+            // Chapter editions aligned on this derive belong to
+            // `write_chapter_alignments`, which updates or drops them once.
+            if owned.contains(&(*work_id, from.clone())) || owned.contains(&(*work_id, to.clone()))
+            {
+                continue;
+            }
             let two = ordered(&from, &to);
             if !wanted.get(work_id).is_some_and(|keys| keys.contains(&two)) {
                 stale.insert((*work_id, two));
@@ -1145,7 +1158,11 @@ pub(super) fn write_alignments(
                 }
                 None => false,
             };
-            if !solved && drop_solver_alignment(conn, work_id, &one, &two)? {
+            if !solved
+                && !owned.contains(&(work_id, one.clone()))
+                && !owned.contains(&(work_id, two.clone()))
+                && drop_solver_alignment(conn, work_id, &one, &two)?
+            {
                 report.dropped_alignments += 1;
             }
         }
@@ -1184,7 +1201,7 @@ fn shown_file(conn: &Connection, work_id: i64, key: &str) -> Result<Option<Strin
 /// Delete the solver's alignment between editions `one` and `two` of
 /// `work_id`, either way round, unless a person answers for it as
 /// [`crate::import::put_solver_alignment`] reads one: true when one went.
-fn drop_solver_alignment(
+pub(super) fn drop_solver_alignment(
     conn: &Connection,
     work_id: i64,
     one: &str,
@@ -1240,7 +1257,12 @@ fn edition_pages(conn: &Connection, work_id: i64, key: &str) -> Result<i64, Stri
 
 /// Whether the alignment between editions `a` and `b` of `work_id` starts at
 /// `a`: see [`write_alignments`].
-fn starts_at_a(conn: &Connection, work_id: i64, a: &str, b: &str) -> Result<bool, String> {
+pub(super) fn starts_at_a(
+    conn: &Connection,
+    work_id: i64,
+    a: &str,
+    b: &str,
+) -> Result<bool, String> {
     let failed =
         |e: rusqlite::Error| format!("reading where an alignment of work {work_id} starts: {e}");
     let hub: String = conn
@@ -1270,11 +1292,24 @@ fn starts_at_a(conn: &Connection, work_id: i64, a: &str, b: &str) -> Result<bool
 /// every page reads on one run and the figures are those of the runs stored.
 fn alignment_of(pair: &Pair, from_is_a: bool, from_key: &str, to_key: &str) -> Alignment {
     let new = &pair.new;
-    let (pages, mut runs): (u32, Vec<(PageRange, PageRange)>) = if from_is_a {
+    let (pages, runs): (u32, Vec<(PageRange, PageRange)>) = if from_is_a {
         (new.a_pages, new.runs.clone())
     } else {
         (new.b_pages, new.runs.iter().map(|&(a, b)| (b, a)).collect())
     };
+    solved(pages, runs, new.floor, from_key, to_key)
+}
+
+/// Build a solver alignment from `from_key` (of `pages` whole pages) to
+/// `to_key`: sort `runs` by the from side, fill every uncovered stretch on the
+/// from side with an unpaired run, and compute quality and solver metadata.
+pub(super) fn solved(
+    pages: u32,
+    mut runs: Vec<(PageRange, PageRange)>,
+    floor: Option<f32>,
+    from_key: &str,
+    to_key: &str,
+) -> Alignment {
     runs.sort_by_key(|(from, _)| from.start);
     let mut filled = Vec::with_capacity(2 * runs.len() + 1);
     let mut next = 0;
@@ -1302,7 +1337,7 @@ fn alignment_of(pair: &Pair, from_is_a: bool, from_key: &str, to_key: &str) -> A
         from: from_key.to_owned(),
         to: to_key.to_owned(),
         by: Source::Solver,
-        solver: new.floor.map(|floor| SolverInfo {
+        solver: floor.map(|floor| SolverInfo {
             hash: SOLVER_HASH.to_owned(),
             floor,
         }),

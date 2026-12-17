@@ -41495,3 +41495,442 @@ and found three and four states where there should be two. The layout not refres
 when the reading direction moves a lone page, taken with one of its pages, kept
 while the cells draw two groups' pages, and kept back while unbuffered each failed
 `GroupView.test.tsx`.
+
+## Content matching PR 5e-2: directories follow, chapter copies and ⇄ (2026-12-16)
+
+The chapters design's §4 ("Series" and step 2), §5 (chapter copies) and §7 (⇄
+between a volume's editions and the chapters placed in it), built over 5e-1
+(`docs/superpowers/plans/2026-12-14-content-matching-5e-2.md`). Every derive
+places anchored chapters, lets unanchored copies follow their anchored copy
+into one volume, moves unanchored loose chapters of a directory into the series
+their placed chapters lead to, folds linked copies of one chapter number per
+edition (measuring set files first and honouring O320's pause hold), lands a
+reader on a spare chapter onto its shown copy's or volume's page, and writes
+solver ⇄ alignments between each volume edition showing an anchored file and
+each chapter edition holding anchored members. The match pass now also derives
+once a chapter lookup stores a copy-link pair at the copy bar, and the volume
+panel labels copy-placed chapters and copies set aside. No migration (schema
+stays at `047_custom_covers.sql`) and no scorer bump (`SCORER_VERSION` and
+`CHAPTER_SCORER_VERSION` stay at 2). The PR closes O779, narrows O340 and
+O884, widens O400, O402 and O699, adds lines to O767 and O768, and opens O910,
+O911, O912, O913 and O914.
+
+### Decisions 1 to 13 and the owner's answers
+
+The plan's decisions 1 to 13 are implemented as follows, with the owner's
+answers of 2026-12-15 accepting all five recommendations (`questions.md` beside
+the ledger):
+
+- **Decision 1, directories follow their placed chapters.** After anchor and
+  copy-follower moves and before the chapter copy pick, `follow_directories`
+  tallies each moved chapter by its origin (`joins::origin`: primary directory,
+  parent path under it, and the series of the entry it left; O402) against the
+  pre-move series its destination volume group stands in (`stands_in`, skipping
+  groups standing in no single series). The unique-lead rule (`joins::leads`,
+  shared with PR 3's `joins::follow`) moves nothing on a tie. Every unheld
+  loose chapter in an unheld entry whose origin leads elsewhere moves, under
+  its own key, into that series' chapter entry for the libraries reaching its
+  primary directory (created where none stands), staying counted in
+  `chapters_in_entries`. A Tachidesk title's origin is its own
+  `mangas/<source>/<title>` directory, so two sources follow independently.
+- **Decision 2, copies of one number (closes O779).** A copy link is a readable
+  `same_number` pair accepted by `chapter_matches::links_copies` (`COPY_BAR`
+  0.5667 and `MIN_SLOTS` 8 on both sides) between two loose chapters whose
+  current `Candidate::place` readings are equal and not `Place::Numberless`
+  (O779) and that share a library with matching on (O779 widened). Copy sets
+  are connected components of links, read across keys and entries (including
+  entries an admin gave a series). Inside each edition of every group, a set
+  shows one copy by §3's steps without an admin's pick: taller pages (within
+  `HEIGHT_MARGIN` tying), more pages, name order, digest. Set-aside copies are
+  filed in the shown copy's own `spares` via `copy_sets::file_spare` (shared
+  with `show`), flattening held byte-duplicate spares with `copy_chapter:
+  Some(true)` so `spare_rows` loses no row. In `Mode::Full`, `derive::measure_files`
+  measures set files before `Reading` is built; in `Mode::Early`, unmeasured
+  set paths are added to `unmeasured` so `fill`'s rule 4 holds the group for
+  the full derive even when the set is filed as volume spares. O320's pause
+  hold applies per set: while a copy under a paused directory is unmeasured,
+  the set keeps the single copy stored as a `member` of an edition under that
+  key (never a `spare`), falling back to the steps where none or more than one
+  is shown.
+- **Decision 3, copy follows anchor.** An unanchored loose chapter whose copy
+  set holds anchored chapters all in one group moves into that group under its
+  own key if not in an entry held by hand (`kept_by_hand`), allowed by
+  `held_in` against the anchored copy's volume file, and sharing a matching
+  library with an anchored member's volume file. Ties across two groups leave
+  it in its entry. Followers count in `chapters_by_pages` and share `move_into`
+  with anchors.
+- **Decision 4 and owner question 5 (parts 1 A and 2 (a)), departure from
+  copies spec §5 (O912).** Where `copy_sets::Reach::spare` refuses a copy as a
+  spare — either because a library reaching it would not reach the shown copy
+  (Q5 part 1 A), or because a library reaching it has `each_copy_an_edition` on
+  (Q5 part 2 (a)) — the chapter copy stays shown as a member beside the chosen
+  copy in entries and volume chapter editions alike, rather than splitting off
+  a one-chapter `<key>-N` edition that would cut the reading sequence.
+- **Decision 5, counts.** Set-aside copies remain counted in
+  `chapters_in_entries` or `chapters_by_pages`, count in `spares`, and drop
+  from `merged`. `counted_in` recounts every group before and after. No new
+  report field is added.
+- **Decision 6 and owner question 3 (A), ⇄ alignments (O400, O910).**
+  `place_chapters` returns `Placement.anchored` for anchored chapters placed as
+  members of all-chapter editions. After `joins::write_alignments` (which leaves
+  owned chapter editions alone so `dropped_alignments` never double-counts a
+  rewritten alignment), `write_chapter_alignments` aligns each owned chapter
+  edition K with each edition V showing an anchored volume file, shifting runs
+  by preceding member pages on both sides, choosing direction by
+  `joins::starts_at_a` (hub first, better kind, smaller key), taking runs in
+  from-side order and filling gaps via `joins::solved`, keeping the lowest
+  anchor floor, and writing via `import::put_solver_alignment` (preserving a
+  person's alignment and writing nothing when unchanged). An anchor gives no
+  run and counts in `unwritten_alignments` (widening O400 per Q3 A) when its
+  pair's page counts disagree with either file's, a run is out of bounds or
+  overlaps within the anchor or with an earlier taken anchor on either side, or
+  its volume file is a spare. A spare chapter gives nothing and counts nothing.
+  A copy follower has no volume pair of its own, so where it is shown in a
+  volume's chapter edition ⇄ leaves its pages unpaired (O910). Other solver
+  alignments touching an owned chapter edition are dropped and counted in
+  `dropped_alignments`.
+- **Decision 7, equal best C against two volume copies.** Both `anchors` and
+  `copies::placed_by_pages` prefer the pair whose volume file is a shown member
+  of its edition over a spare, then the smaller digest.
+- **Decision 8, the match pass.** `Looking.linking` counts stored pairs that
+  `links_copies` accepts beside `anchoring`; `coordinate` derives once after
+  the chapters when `anchoring + linking > 0`, or'd into `derived`, and the
+  pass log line names placing and copy-linking counts separately.
+- **Decision 9 and owner questions 1 (A) and 2 (A), the panel (O911).**
+  `CopyCard.placed` reads the best readable volume pair for an anchor (by kind
+  precedence over copy pairs, then shown copy, then digest), else on any card
+  except a shown member of a chapter entry the best readable `same_number` pair
+  passing `links_copies` to another file of its work, gated on a shared
+  matching library. Per Q1 A, the web renders both with the existing `"Placed
+  by its pages · C"` wording on `how === 'name'` cards (no web change; carried
+  `How::Bytes` spares keep `"Same bytes as the shown copy"`). Per Q2 A, an
+  entry edition holding a set-aside copy lists every chapter on the panel until
+  5e-3 reworks it (O911).
+- **Decision 10, M6 and guest hands (O913).** `Hands::read` reads a work's
+  hand series only from its own editions (`e.joined_by IS NULL`) and records
+  guests' works separately (including joined editions' spares). `held_in` takes
+  the anchor's volume file so a host's hand does not hold a chapter against a
+  guest volume on that work (only its rule's literal `set_series` holds it).
+  `stands_in` reads a guest's host's hand only while this derive still joins it
+  (`Candidate::joined_by`), not after a split.
+- **Decision 11, no migration and no scorer version.** Schema stays at 047;
+  `SCORER_VERSION` and `CHAPTER_SCORER_VERSION` stay at 2.
+- **Decision 12 and 13, order and return struct.** `place_chapters` runs: read
+  libraries, pairs and hands -> anchors -> copy links, sets and followers ->
+  moves -> directory follow -> chapter copy pick with measuring ->
+  `file_joined` -> spare chapter `pages_before` -> counts, returning
+  `Placement { groups, unmeasured, anchored }`.
+- **Owner question 4 (A), Kimetsu.** Pinned with a fixture of three copies from
+  two Tachidesk title directories (Task 6) and checked on RuriDragon's real
+  copies on `manga-test`; no NAS copy rebuilt.
+
+### Findings settled during implementation and review
+
+- **Task 1's M6 finding (O913).** Filtering `e.joined_by IS NULL` alone broke
+  a chapter with no rule placed through a guest volume: on the split's derive
+  its own edition still read the host's hand and left it waiting in its entry
+  for one derive, and in the one-key shape where the guest copy was shown
+  `stands_in` lost the host's hand while still joined. Adding `held_in`'s guest
+  exemption (reading joined editions' spares as guests too) and `stands_in`'s
+  live-join condition closed both. Two narrow pre-existing lags remain and heal
+  on the next derive: when guest and host share one edition key, a split can
+  leave a chapter waiting one derive in its entry (either when the host copy
+  was shown so the guest was a spare with `pair_id` and no `joined_by`, or when
+  the guest was shown with a rule naming the host's hand series); and a guest
+  that switches host in one derive reads its old host's hand until the next
+  derive. Both are recorded in O913.
+- **Task 4's shorter-chapter clamp and in-place slot refresh.** When a chapter
+  copy is set aside as a spare in place, `How::MoveChapter` refreshes stored
+  `progress.slot` and `note.slot` onto the shown copy's page (notes stay marked
+  `stale` by `resolve_note` until their own copy shows again), skipping empty
+  writes on later derives. Where the shown copy has fewer pages than the
+  reader's offset in the set-aside copy, `state.rs::onto_the_shown_copy` clamps
+  to the shown chapter's own last page (locating the shown chapter by identity
+  for document reorders) instead of letting the whole-edition clamp send the
+  reader into the next chapter.
+- **Task 8's retired work row, hand-held destination refusal, and branch-review
+  `named_series` fix.** When directory follow empties a chapter entry, the
+  retired entry keeps its `work` row with 0 editions per §6 (`derive::retire`)
+  so reader-state addresses stay intact. Following into a destination entry held
+  by hand (by its address or its files' hands) oscillated across repeated
+  derives and is now refused (`follow_directories`), keeping those loose
+  chapters in their own entry until the hand clears. Whole-branch review also
+  caught that `Mode::Full` did not extend `named_series` after `joins::apply`
+  and `place_chapters`, causing a full derive to fail with `"no series row was
+  reconciled"` whenever directory follow created an entry in an admin hand
+  series unnamed on disk; extending `named_series` from the final groups before
+  reconciliation fixed it.
+- **Task 12 Part B's answer to 5e-1's spare-reader carry.** 5e-1's notes
+  ("What 5e-2 and 5e-3 carry (ruling 4)") left a chapter filed as its volume's spare
+  landing by its copy's `pages_before` instead of the volume page its pair
+  found. `place_spare_chapters` now computes `Spare.pages_before` for each such
+  anchored spare as `volume_offset.saturating_add(vol.start).saturating_sub(chap.start)`
+  from the pair's first run by chapter page (requiring the volume file to be a
+  shown member, matching page counts on both sides, and in-bounds run
+  endpoints), falling back to the copy's `pages_before` otherwise. A reader's
+  position on that spare now lands on the matching volume page, across
+  multi-part volumes and with leading credit pages clamped at 0.
+
+### The tests, and the defect each was watched failing against
+
+Each defect below was applied by hand, its test watched failing, and the change
+reverted; failing logs live in
+`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-2/` (not
+committed). Tests are in `derive/placement/tests.rs` unless named otherwise.
+
+- **Guest hands and `links_copies` (Task 1).**
+  `a_volume_split_from_its_host_stands_in_its_own_series_on_that_derive`,
+  `a_chapter_no_rule_holds_leaves_the_host_with_its_split_volume`,
+  `a_hand_on_the_host_holds_its_guests_chapter_against_another_volume`,
+  `a_hand_on_a_volumes_own_work_holds_a_chapter_over_its_rule`,
+  `a_rule_naming_the_hands_series_places_a_chapter_on_the_guest_shown`,
+  `a_rule_naming_the_hosts_series_keeps_a_chapter_off_the_guest_shown` and
+  `a_chapter_no_rule_holds_stays_on_the_guest_shown_until_the_split` against
+  removing `e.joined_by IS NULL`, reading a guest as handed, removing the
+  exemption, widening it to every chapter or any guest on the work, dropping
+  `joined_by` on members or spares, and ignoring guest spares. In
+  `chapter_matches/tests.rs`,
+  `a_same_number_pair_whose_other_side_has_no_mark_is_not_readable` against a
+  `NOT EXISTS` check over other versions, and
+  `a_copy_pair_links_at_the_copy_bar_with_eight_slots_a_side` against 13 bar,
+  slot-count and kind mutations.
+- **The match pass (Task 2).** In `taiyaku-serve`'s `match_pass/chapter_tests.rs`
+  and `match_pass/tests.rs`: `a_copy_pair_between_the_bars_starts_one`,
+  `a_copy_pair_under_eight_slots_starts_no_derive`,
+  `a_chapter_derive_says_the_chapters_placed_by_their_pages` and
+  `the_chapter_derive_line_names_the_copy_pairs_apart` against bars swapped,
+  copy pairs uncounted or merged with placing pairs, C read without slots,
+  counts swapped in the line, deriving on `anchoring > 0` or `linking > 0`
+  alone or `> 1`, `derived` overwritten instead of or'd, and singular/plural
+  wording flipped.
+- **Plumbing, entry copy sets, heights and pauses (Tasks 3a–3c).**
+  `derive::tests::a_copy_is_measured_once` and existing `derive::` tests
+  against dropping the measurement cache guard, overwriting copy-pick
+  unmeasured paths, and removing the frozen-directory guard.
+  `copies_of_one_number_show_one_in_the_entry`,
+  `the_margin_ties_heights_then_more_pages_and_then_the_name_win`,
+  `copies_under_two_keys_stay_two_editions` and
+  `three_copies_linked_by_two_pairs_show_one` against skipping the pick,
+  reversing height/pages/name order, ignoring `HEIGHT_MARGIN`, deducting
+  spares from entry counts, dropping held byte spares, picking across keys, and
+  omitting transitive union. `a_copy_set_is_measured_before_its_pick`,
+  `a_paused_copy_of_unknown_height_keeps_the_copy_shown`, and in
+  `derive/fill/tests.rs` `an_early_pass_waits_for_a_chapter_copys_height` and
+  `an_early_pass_waits_for_a_chapter_copy_set_filed_as_volume_spares` against
+  not measuring set files, measuring the whole edition, dropping the pause
+  hold, counting spares as shown, holding when measured, omitting early-pass
+  unmeasured paths, member-only rule 4, and always waiting on spares.
+- **Current links and spare readers (Task 4).**
+  `a_copy_pair_under_the_copy_bar_links_nothing`,
+  `a_copy_pair_whose_readings_differ_now_links_nothing`,
+  `a_byte_spares_name_does_not_change_the_primary_chapters_place`,
+  `a_place_on_a_copy_set_aside_opens_the_shown_copys_page`,
+  `a_place_past_the_shown_chapter_ends_on_that_chapters_last_page`, and
+  `state::tests::a_position_on_a_chapter_spare_clamps_before_the_next_chapter`
+  against using `SameNumber` without `links_copies`, inverting place equality,
+  treating `Numberless` as equal, letting a byte spare overwrite primary place,
+  filing spares under the first member, doubling `pages_before`, skipping slot
+  refresh, rewriting unchanged slots, bypassing per-chapter clamping, dropping
+  the shown-member chapter check, and locating the shown chapter by store
+  offset rather than identity.
+- **Copy followers and volume copy sets (Tasks 5 and 6).**
+  `an_unanchored_copy_follows_its_anchored_copy_into_the_volume`,
+  `a_copy_whose_copies_anchor_in_two_volumes_waits_in_its_entry`,
+  `a_held_copy_follows_only_into_its_series`,
+  `a_copy_no_matching_library_shares_neither_links_nor_follows`,
+  `a_copy_follows_its_split_guest_volume_unless_held_by_a_rule`,
+  `copies_from_two_tachidesk_title_directories_show_one_in_the_volume` (the
+  Kimetsu fixture), `a_copy_a_library_would_lose_stays_shown_beside_it` and
+  `a_library_showing_each_copy_keeps_chapter_copies_apart` against leaving
+  followers in entries, uncounted followers, taking first or last anchor on
+  disagreement, ignoring series holds or admin entry series, omitting link or
+  follower common-library checks, omitting the guest exemption or rule check
+  for followers, linking only within one title directory, picking before moves,
+  skipping `Reach::spare`, reversing its arguments, and ignoring
+  `each_copy_an_edition`.
+- **Panel labels (Task 7 and branch review).** In `copies/tests.rs`:
+  `a_copy_set_aside_in_its_entry_carries_its_copy_pair`,
+  `a_copy_its_copy_placed_carries_its_copy_pair_and_an_anchor_its_own`
+  (raised in the fix wave so the copy pair outscores the volume pair at 0.99
+  vs 0.95), `a_copy_pair_scored_again_under_the_copy_bar_labels_nothing` and
+  `the_label_names_the_shown_copys_pair_at_an_equal_c` against allowing copy
+  labels on entry shown cards, reading only one pair side, reading copy pairs
+  only on spares, preferring copy pairs over volume pairs or dropping kind
+  precedence, bypassing `links_copies`, omitting the shared matching-library
+  check, and breaking equal-C ties by digest alone.
+- **Directory follow (Tasks 8, 9 and branch review).**
+  `an_origin_follows_the_series_most_of_its_placed_chapters_went_to`,
+  `an_origin_follows_into_an_admin_hand_series_no_file_names`,
+  `an_origin_whose_placed_chapters_split_evenly_moves_nothing`,
+  `a_held_chapter_does_not_follow`,
+  `a_chapter_does_not_follow_into_an_entry_held_by_hand`,
+  `a_title_directory_follows_its_own_placed_chapters`,
+  `a_followed_chapter_keeps_its_librarys_entry` and
+  `a_place_on_a_chapter_that_follows_its_directory_moves_with_it` against
+  discarding moves, resolving ties to first or last series, ignoring literal
+  rule holds, tallying by group key instead of `stands_in`, ignoring a hand on
+  the destination address or destination files, dropping `parent_of` in
+  `joins::origin`, substituting the volume's root for the chapter's root,
+  skipping `reading::follow_chapters`, and omitting `named_series` extension in
+  `Mode::Full`.
+- **⇄ alignments and spare chapter reader offsets (Tasks 10–12 and branch
+  review).** `placed_chapters_align_with_their_volumes_hub_page_for_page`,
+  `a_persons_alignment_keeps_the_solvers_out`,
+  `a_second_derive_writes_the_same_alignment`,
+  `chapters_filed_as_their_volumes_spares_align_nothing`,
+  `a_chapter_copy_shown_anew_is_aligned_again_not_dropped`,
+  `an_anchor_whose_pair_counts_other_pages_adds_no_run`,
+  `chapters_on_the_same_volume_pages_align_once`,
+  `a_volume_in_two_parts_offsets_its_own_side_too`,
+  `chapters_anchored_in_two_editions_align_with_each`,
+  `an_anchor_on_a_copy_its_edition_does_not_show_writes_none`,
+  `an_equal_c_against_two_copies_aligns_from_the_shown_copys_pair`,
+  `a_place_on_a_chapter_filed_as_its_volumes_spare_opens_the_page_its_pair_found`
+  and `a_spare_chapter_adds_multipart_volume_offset_and_clamps_before_zero`
+  against dropping chapter or volume offsets, swapping sides, deleting a
+  person's alignment, rewriting unchanged solver rows, self-aligning `raw`,
+  counting spares unwritten, omitting `owned` in `joins::write_alignments`,
+  dropping page-count checks or checking only one side, writing overlapping
+  runs, reversing or ignoring from-side order, checking overlaps on the from
+  side only, aligning only the hub, miscounting cross-edition offsets, writing
+  runs from spare volumes, keeping stale alignments, picking smaller digest
+  ahead of shown copy, keeping the copy's `pages_before`, dropping
+  `chap.start` subtraction, wrapping instead of clamping at 0, and dropping
+  `place_spare_chapters`'s page-count check.
+
+### Branch mutation sweep
+
+`scripts/mutants.sh --since origin/main` ran over the branch diff in 6 h 11 m
+11 s (`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-2/mutants-sweep.log`,
+not committed): **255** mutants total — **211** caught, **17** missed, **0**
+timeout, **27** unviable (0 of the 17 in `docs/mutants-baseline.md`; 0 leftover
+processes). A test-only pass added 9 tests —
+`state::tests::copies_aside_picks_the_earliest_offset_and_prefers_a_chapter_match`
+and 8 in `derive/placement/tests.rs`
+(`a_paused_copy_keeps_a_non_first_shown_copy`,
+`two_chapter_editions_on_one_volume_each_align_separately`,
+`a_volume_in_a_following_directory_stays_in_its_own_series`,
+`linked_copies_in_separate_editions_are_not_measured`,
+`a_spare_chapter_keeps_its_copy_offset_for_spare_volumes_and_out_of_bounds_runs`,
+`a_spared_volume_keeps_its_matching_copy_over_a_same_directory_byte_duplicate`,
+`an_anchor_with_out_of_bounds_or_self_overlapping_runs_writes_none` and
+`chapters_sharing_the_same_from_run_break_ties_by_chapter_ordinal`) — killing
+**14 of 17** survivors (each watched red by hand-mutation and reverted). The
+other **3** were confirmed equivalent under `derive_in`:
+
+- `state.rs` (`copies_aside`, `<` -> `<=`): equal `(before, chapter.is_none())`
+  keys can only hold identical `CopyStart` rows under SQLite's `UNION` and
+  strictly increasing `shown.before` offsets.
+- `placement.rs` (`volume_files`, delete `!` in `shown && !existing.shown`):
+  `derive::place` collapses identical digests onto one primary candidate, so a
+  digest is visited once with `shown = true` before its spares or solely as
+  spares.
+- `alignments.rs` (`read_editions`, `&=` -> `|=`): `place_chapters` filters
+  `Placement.anchored` to all-chapter editions before `write_chapter_alignments`
+  runs, so every member of an owned chapter edition already carries
+  `copy_chapter = Some(true)`.
+
+### The real-material check
+
+Run on 2026-12-16 on the dev desktop with the branch's release build over a
+hard-linked copy of the local test library's `Volumes`, `Raw`, `Chapters` and
+`Tachidesk/mangas` directories (four roots of one library `Manga` with
+`match_by_content = 1`, `each_copy_an_edition = 0`, keyed `volumes`, `raw`,
+`chapters` and `tachidesk`). The prediction (`prediction.md` and
+`prediction-files.tsv` over 2,469 tracked files) was written strictly before
+any copy, build or scan
+(`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-2/real/`, not
+committed).
+
+- **Passes, times and memory.** All 3,476 files fingerprinted with 0 failures
+  (3,470 remaining in ≈ 9,506 s / 158 min 26 s at median 1-minute load 4.39;
+  peak `VmHWM` 574,268 kB). The match pass took ≈ 54.3–54.8 s (volume lookups
+  ≈ 20.2 s, volume derive 2.17 s, chapter lookups ≈ 28.7 s, **chapter derive
+  3.25 s** ±0.2 s). The pass logged 1,308 placing pairs and 209 copy-link pairs
+  stored, deriving 79 series, 850 works (861 rows in `work`, including 11
+  retired chapter-entry works with 0 editions), 1,117 editions and 3,356
+  members, with 583 chapters placed by their pages. A second `library scan`
+  ran in 0.450 s.
+- **Prediction vs actual (2,445 / 2,469 files exact).** 100% agreement on
+  placement (**583** predicted / **583** actual: 532 shown members — 412
+  `chapters`, 120 `tachidesk` — plus 51 `tachidesk` chapter-copy spares),
+  chapter entries (**1,885** predicted / **1,885** actual: 1,842 shown members
+  + 43 chapter-copy spares), copy followers (**4**: Kobayashi `tachidesk` c155,
+  Kobayashi `chapters` c161, RuriDragon `MangaPlus` 17 and `Official` 17),
+  directory follow (**907** loose chapters moved across **11** origins in 10
+  directories, including Kaguya-sama's 63 vs 61 margin; all 14 zero-placement
+  origins / 709 chapters unchanged), and active chapter copy sets (**55** sets producing
+  **94** chapter-copy spares — 23 decided by `height`, 28 by `pages`, 4 by
+  `name`; total store spares **120** = 26 volume + 94 chapter; `merged` =
+  2,239; `joined` = 73, `followed` = 6). All **24** file differences were **12**
+  copy-pick flips where measured page height (> 3%) overrode the unmeasured
+  fallback flagged in `prediction.md`: Frieren c138–140 (3 sets: Fan Translated
+  1580 px > Official 1145 px, +38.0%) and RuriDragon v02 ch 7–15 (9 sets: VIZ
+  Media 2250 px > Official 1800 px, +25.0%).
+- **⇄ alignments.** **130** volume-to-chapter solver alignments were written
+  across **105** volume works (predicted **129**; +1 on
+  `kaguya-sama-wa-kokurasetai-tensai-tachi-no-ren-ai-zunosen-v07`, where
+  `v7 c66` scored only `volumes` and not `raw`), totaling **607** paired runs
+  and **7,863** paired pages (129 `fragmented`, 1 `sound`), beside 141
+  volume-to-volume alignments (**271** total `by = 'solver'`). Hand-checking
+  `sousou-no-frieren-v01` (`volumes → chapters`, 5 chapter members totaling 125
+  pages against a 187-page volume) matched shifted runs, gaps, `paired = 124`,
+  `avg_run = 17.71429` and `solver_floor = 0.5625` exactly.
+- **`unwritten_alignments = 126`, `dropped_alignments = 0` (O914).** All 126
+  were chapter-alignment overlaps (0 volume-to-volume, 0 spare-volume, 0
+  page-count mismatches): **16** real duplicate-content overlaps in
+  `spy-family-v04` (O768), **1** real overlap in `ruridragon-v02`
+  (`raw → tachidesk`, VIZ ch 9 vs unlinked MangaPlus ch 9), **1** real 1-page
+  boundary overlap in `bocchi-the-rock-v06` (`c65` ending and `c66` starting on
+  vol page 81), and **108** entire chapters (20.4% of 530 anchored shown
+  chapters across 15 series: Dungeon Meshi 46 of 92, Kaguya Zunousen 21, Sono
+  Bisque Doll 11 + Semi-Colored 5, Dandadan 7, RuriDragon 6, Spy × Family 4,
+  Kobayashi 3 (1 across each of 3 series), Bocchi v01 c4, Chainsaw Man 1,
+  Go-Toubun 1, Kaguya EN 1, One-Punch Man 1)
+  refused because a length-1 stray run in `chapter_match.runs` collided with
+  another chapter's run (for example `bocchi-the-rock-v01` `c1` and `c4` both
+  matching volume page 78 on chapter page 10). Filtering stray runs in
+  `chapter_match` would raise `CHAPTER_SCORER_VERSION` (forbidden by decision
+  11), so decision 6 stays as built in 5e-2 and the finding is filed as O914.
+- **Named cases.** **Bocchi (O884):** 16 placed in `Bocchi the Rock!` v01–v07
+  (`chapters`); all 72 loose `vN cM` chapters followed into `Bocchi the Rock!`'s
+  `chapters` entry (retiring `bocchi-the-rock-chapters` to 0 editions); the 6
+  `c82–87` files stayed in `Bocchi the Rock! - Fan Translated`. **RuriDragon
+  (O767):** 89 placed (87 anchors + `MangaPlus 17` and `Official 17` copy
+  followers in `ruridragon-v03`), folded into 30 volume copy sets (51 spares,
+  38 shown = 32 chapters + 6 unlinked O767 crop-miss copies: MangaPlus ch 7, 9,
+  12, 14, 15 in v02 and VIZ ch 22 in v03); entry holds 67 chapters folded into
+  18 copy sets (33 spares, 34 shown). **Frieren:** 134 Fan Translated chapters
+  followed into `Sousou no Frieren`'s `chapters` entry beside 10 Official
+  chapters (`c138–147`), folding c138–140 with Fan Translated showing. **Spy ×
+  Family (O768):** all 18 Mangakakalot archives anchored in `spy-family-v04`
+  (`tachidesk`); 2 contributed runs (17 paired pages) and 16 were refused by
+  overlap; 103 loose chapters followed into `Spy × Family`'s `tachidesk` entry
+  beside 24 `chapters` files. All 19 One Piece Cover Stories stayed as
+  `volumes` members; Raw Zelda (`ch01-15`) derived as 15 one-file volume works.
+- **Decision 12 and isolation.** File, placement and alignment snapshots after
+  the pass's derive and after the second `library scan` diff empty, with
+  `structure_version` steady at 36,215 (0 writes). Source manifests before and
+  after differ only by +1 link count on the 3,319 hard-linked `.cbz` archives,
+  and the source `library.db` was never opened.
+
+### Limits left and what 5e-3 carries
+
+- **Open items opened here:** O910 (copy follower shown in a volume's chapter
+  edition has no ⇄ runs), O911 (entry edition holding a set-aside copy lists
+  every chapter on the panel until 5e-3), O912 (a copy a library would lose or
+  one reached by a library with `each_copy_an_edition` on stays shown beside
+  the chosen copy), O913 (one-derive split lag under one edition key and
+  single-derive host-switch lag), and O914 (108 chapters dropped from ⇄ by
+  length-1 stray runs in `chapter_match.runs`).
+- **Additional noted limits:** `write_chapter_alignments` leaves solver
+  alignments on unowned mixed chapter editions alone so it never clobbers
+  `taiyaku align --write` (which shares `by = 'solver'`); and a chapter in a
+  volume work renumbered without re-matching keeps its stale `same_number`
+  label until re-matched (no migration in 5e-2).
+- **What 5e-3 carries:** §9's chapter lines and chapter-copy pick UI, Split
+  (with its `chapter_matches::replaced` caution at version bumps and 5e-1's
+  review finding M4), Put in a volume, Undo, migration **048** (`schema.rs`
+  ends at `047_custom_covers.sql` on `main`), §6's extras
+  and ranges as items between volumes, and copies linking two series with no
+  anchor.

@@ -37,6 +37,10 @@ pub(crate) enum How {
     /// page `from` still holds, as a member or a copy aside, reads there, so
     /// it stays and is not reported.
     Move,
+    /// Like [`Self::Move`], but refresh the slot where the chapter edition
+    /// still holds a row's page as a copy aside. A note still names its own
+    /// page, so it uses the stored slot while its copy is set aside.
+    MoveChapter,
     /// For a page `from` keeps while another work shows it too: every row
     /// whose page an `Onto` holds is copied there, the source untouched.
     #[cfg_attr(
@@ -148,7 +152,8 @@ fn carry(
 
     let mut followed = Followed::default();
     let mut landed_positions: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
-    for (row, at) in rows_on(&tx, from_work, from_key)? {
+    let mut refreshed = false;
+    for (row, stored, at) in rows_on(&tx, from_work, from_key)? {
         if named.is_some_and(|named| !at.as_ref().is_some_and(|at| named.contains(&at.sha256))) {
             continue;
         }
@@ -161,11 +166,20 @@ fn carry(
             }
             continue;
         };
-        if how == How::Move
-            && source
-                .as_ref()
-                .is_some_and(|source| source.holds(&at).is_some())
+        if matches!(how, How::Move | How::MoveChapter)
+            && let Some(held) = source.as_ref().and_then(|source| source.holds(&at))
         {
+            if how == How::MoveChapter
+                && let Holds::Aside(slot) = held
+                && i64::from(slot) != stored
+            {
+                let here = Onto {
+                    work_id: from_work,
+                    key: from_key.to_owned(),
+                };
+                land(&tx, &row, from, &here, slot, how)?;
+                refreshed = true;
+            }
             continue;
         }
         let (target, slot) = match landing(&targets, &at) {
@@ -197,10 +211,9 @@ fn carry(
             Some(&readers),
         )?;
     }
-    // Only a row that lands writes, so where none did the scope is dropped,
-    // which undoes nothing, rather than committed: a derive finding every
-    // reader's row where it stands then commits no transaction for them.
-    if followed.positions == 0 && followed.notes == 0 {
+    // A derive finding every row already at its slot commits no transaction
+    // for them.
+    if !refreshed && followed.positions == 0 && followed.notes == 0 {
         return Ok(followed);
     }
     tx.commit().map_err(|e| {
@@ -275,13 +288,11 @@ fn landing(targets: &[Option<Holder>], at: &MemberPage) -> Result<(usize, u32), 
     }
 }
 
-/// Every position, then every note, on work `work_id`'s edition `key`, by
-/// reader, each with the page it names.
-fn rows_on(
-    conn: &Connection,
-    work_id: i64,
-    key: &str,
-) -> Result<Vec<(Row, Option<MemberPage>)>, String> {
+/// A reader's row, its stored slot and the page it names.
+type AnchoredRow = (Row, i64, Option<MemberPage>);
+
+/// Every position, then every note, on work `work_id`'s edition `key`, by reader.
+fn rows_on(conn: &Connection, work_id: i64, key: &str) -> Result<Vec<AnchoredRow>, String> {
     let failed = |e| format!("reading the rows on `{key}` of work {work_id}: {e}");
     let at = |row: &rusqlite::Row<'_>, first: usize| -> rusqlite::Result<AtColumns> {
         Ok(AtColumns {
@@ -293,7 +304,7 @@ fn rows_on(
     };
     let positions = conn
         .prepare(
-            "SELECT user_id, at_sha256, at_nth, at_page, at_half FROM progress
+            "SELECT user_id, slot, at_sha256, at_nth, at_page, at_half FROM progress
               WHERE work_id = ?1 AND edition = ?2 ORDER BY user_id",
         )
         .and_then(|mut statement| {
@@ -303,7 +314,8 @@ fn rows_on(
                         Row::Position {
                             user_id: row.get(0)?,
                         },
-                        at(row, 1)?,
+                        row.get(1)?,
+                        at(row, 2)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -311,7 +323,7 @@ fn rows_on(
         .map_err(failed)?;
     let notes = conn
         .prepare(
-            "SELECT user_id, id, at_sha256, at_nth, at_page, at_half FROM note
+            "SELECT user_id, id, slot, at_sha256, at_nth, at_page, at_half FROM note
               WHERE work_id = ?1 AND edition = ?2 ORDER BY user_id, id",
         )
         .and_then(|mut statement| {
@@ -322,7 +334,8 @@ fn rows_on(
                             user_id: row.get(0)?,
                             id: row.get(1)?,
                         },
-                        at(row, 2)?,
+                        row.get(2)?,
+                        at(row, 3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -331,10 +344,10 @@ fn rows_on(
     positions
         .into_iter()
         .chain(notes)
-        .map(|(row, columns)| {
+        .map(|(row, slot, columns)| {
             let at = at_from_columns(columns)
                 .map_err(|e| format!("{row:?} on `{key}` of work {work_id} has {e}"))?;
-            Ok((row, at))
+            Ok((row, slot, at))
         })
         .collect()
 }
@@ -536,7 +549,7 @@ fn land(
     how: How,
 ) -> Result<(), String> {
     let written = match (row, how) {
-        (Row::Position { user_id }, How::Move) => conn.execute(
+        (Row::Position { user_id }, How::Move | How::MoveChapter) => conn.execute(
             "UPDATE progress SET work_id = ?1, edition = ?2, slot = ?3
               WHERE user_id = ?4 AND work_id = ?5 AND edition = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, from_key],
@@ -550,7 +563,7 @@ fn land(
                FROM progress WHERE user_id = ?4 AND work_id = ?5 AND edition = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, from_key],
         ),
-        (Row::Note { user_id, id }, How::Move) => conn.execute(
+        (Row::Note { user_id, id }, How::Move | How::MoveChapter) => conn.execute(
             "UPDATE note SET work_id = ?1, edition = ?2, slot = ?3
               WHERE user_id = ?4 AND work_id = ?5 AND id = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, id],

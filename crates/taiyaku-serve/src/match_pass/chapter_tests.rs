@@ -21,7 +21,7 @@ use super::tests::{
     page, pair_of, plant_prints, polling, pool, renamed, scanned_with_prints,
     scanned_with_prints_in, spread, stored,
 };
-use super::{Hook, PassSettings, kick, listed};
+use super::{Hook, LineHook, PassSettings, kick, listed};
 use crate::ServeState;
 use crate::chapter_match::CHAPTER_SCORER_VERSION;
 use crate::fingerprint::{self, PagePrint};
@@ -531,6 +531,14 @@ fn noting_event(into: &Arc<Mutex<Vec<String>>>, event: &'static str) -> Hook {
     })
 }
 
+/// A hook that records each line the pass says.
+fn noting_lines(into: &Arc<Mutex<Vec<String>>>) -> LineHook {
+    let into = Arc::clone(into);
+    Arc::new(move |line: &str| {
+        into.lock().expect("the lines").push(line.to_owned());
+    })
+}
+
 /// Volume 2 holding chapter 12's 20 pages between 40 of its own, Official's
 /// chapter 12 under `en`, the volume's key, and VIZ's, the same pages, under
 /// `viz`: answers the store and each digest by path.
@@ -602,19 +610,17 @@ fn chapter_pairs_at_their_bars_derive_once_the_chapters_are_looked_up() {
 }
 
 /// The line the pass says after its chapter derive names the chapter pairs
-/// that started it and the chapters standing placed by their pages, not pairs
-/// at the volumes' bar and files joined by content, which the derive left
-/// as they were.
+/// that started it, the two that place a chapter apart from the one that links
+/// the chapters as copies, and the chapters standing placed by their pages,
+/// not pairs at the volumes' bar and files joined by content, which the derive
+/// left as they were.
 #[test]
 fn a_chapter_derive_says_the_chapters_placed_by_their_pages() {
     let fixture = Fixture::new("match-pass-chapter-derive-line");
     let (library, _) = chapter_12_twice_inside_volume_2(&fixture);
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
-    let noted = Arc::clone(&lines);
     let settings = PassSettings {
-        after_line: Some(Arc::new(move |line: &str| {
-            noted.lock().expect("the lines").push(line.to_owned());
-        })),
+        after_line: Some(noting_lines(&lines)),
         ..polling()
     };
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
@@ -624,8 +630,9 @@ fn a_chapter_derive_says_the_chapters_placed_by_their_pages() {
     assert_eq!(
         *lines.lock().expect("the lines"),
         [
-            "stored 2 chapter pairs that place a chapter in a volume, then derived 2 series, 1 \
-             works, 2 editions and 2 members; 2 chapters placed by their pages"
+            "stored 2 chapter pairs that place a chapter in a volume and 1 that links copies of a \
+             chapter, then derived 2 series, 1 works, 2 editions and 2 members; 2 chapters placed \
+             by their pages"
         ],
         "the pass said its chapter derive's line once"
     );
@@ -874,13 +881,17 @@ fn a_volume_pair_between_the_bars_starts_no_derive() {
     );
 }
 
-/// Official's and VIZ's chapter 12 hold the same 20 pages, which no volume
-/// holds: their pair of one number is stored at C 1.0, and starts no derive,
-/// as no derive applies a pair of one number.
+/// Official's and VIZ's chapter 12 hold the same first 12 of their 20 pages,
+/// which no volume holds: their pair of one number is stored at C 0.6, between
+/// `COPY_BAR` and `IN_VOLUME_BAR`, and links the two as copies, so the pass
+/// derives once the chapters are looked up, lists again after it, and says the
+/// pair as one that links copies, not one that places a chapter.
 #[test]
-fn a_copy_pair_starts_no_derive() {
+fn a_copy_pair_between_the_bars_starts_one() {
     let fixture = Fixture::new("match-pass-chapter-copy-pair");
-    let art = pool(155_000)[..20].to_vec();
+    let art = pool(155_000)[..12].to_vec();
+    let official = [&art[..], &pool(168_000)[..8]].concat();
+    let viz = [&art[..], &pool(169_000)[..8]].concat();
     let (library, paths) = scanned_with_prints(
         &fixture,
         &[
@@ -889,6 +900,66 @@ fn a_copy_pair_starts_no_derive() {
                 ("en", "official"),
                 VOLUME_V01,
                 pages(&pool(156_000)),
+            ),
+            (
+                "Official",
+                ("en", "official"),
+                OFFICIAL_C012,
+                pages(&official),
+            ),
+            ("VIZ", ("viz", "official"), VIZ_C012, pages(&viz)),
+        ],
+    );
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let settings = PassSettings {
+        after_line: Some(noting_lines(&lines)),
+        ..noting_steps(&events)
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    assert!(
+        (COPY_BAR..IN_VOLUME_BAR).contains(&0.6),
+        "the fixture: 0.6 is between the bars"
+    );
+    let (smaller, larger) = pair_of(&paths[OFFICIAL_C012], &paths[VIZ_C012]);
+    assert_eq!(
+        chapter_figures(&library),
+        [(smaller, larger, Kind::SameNumber, 0.6, 20, 20)],
+        "the fixture: the chapters' one pair, of one number at C 0.6 on 20 slots each"
+    );
+    assert_eq!(
+        *events.lock().expect("the events"),
+        ["listing", "derive", "listing"],
+        "one derive, and a listing after it"
+    );
+    assert_eq!(
+        *lines.lock().expect("the lines"),
+        [
+            "stored 1 chapter pair that links copies of a chapter, then derived 2 series, 3 \
+             works, 3 editions and 3 members; 0 chapters placed by their pages"
+        ],
+        "the pass said its derive's line once, naming the copy pair"
+    );
+}
+
+/// Official's and VIZ's chapter 12 are the same 7 pages, so their pair is
+/// stored at C 1.0 on 7 slots a side, under `MIN_SLOTS`: it links nothing, so
+/// the pass lists once and derives nothing.
+#[test]
+fn a_copy_pair_under_eight_slots_starts_no_derive() {
+    let fixture = Fixture::new("match-pass-chapter-copy-pair-under-eight-slots");
+    let art = pool(170_000)[..7].to_vec();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            (
+                "Volumes",
+                ("en", "official"),
+                VOLUME_V01,
+                pages(&pool(171_000)),
             ),
             ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
             ("VIZ", ("viz", "official"), VIZ_C012, pages(&art)),
@@ -900,22 +971,11 @@ fn a_copy_pair_starts_no_derive() {
 
     kicked(&state);
 
-    // Whichever chapter is looked up first stores the pair, from its side.
-    let figures: Vec<_> = (chapter_figures(&library).into_iter())
-        .map(|(chapter, other, kind, c, slots, other_slots)| {
-            (pair_of(&chapter, &other), kind, c, slots, other_slots)
-        })
-        .collect();
+    let (smaller, larger) = pair_of(&paths[OFFICIAL_C012], &paths[VIZ_C012]);
     assert_eq!(
-        figures,
-        [(
-            pair_of(&paths[OFFICIAL_C012], &paths[VIZ_C012]),
-            Kind::SameNumber,
-            1.0,
-            20,
-            20
-        )],
-        "the fixture: the chapters' one pair, of one number at C 1.0 on 20 slots each"
+        chapter_figures(&library),
+        [(smaller, larger, Kind::SameNumber, 1.0, 7, 7)],
+        "the fixture: the chapters' one pair, of one number at C 1.0 on 7 slots each"
     );
     assert_eq!(
         *events.lock().expect("the events"),
