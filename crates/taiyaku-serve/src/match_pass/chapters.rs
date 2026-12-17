@@ -4,8 +4,9 @@
 //! same workers, over the volume files and the chapters reading its number. Its
 //! pairs from [`FLOOR`] up are stored apart from `content_match`
 //! ([`chapter_matches`]), and those that place their chapter in a volume
-//! ([`chapter_matches::anchors`]) are counted towards the pass's derive after
-//! the chapters.
+//! ([`chapter_matches::anchors`]) and those that link two chapters as copies
+//! ([`chapter_matches::links_copies`]) are each counted towards the pass's
+//! derive after the chapters.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -267,12 +268,14 @@ impl Looking<'_> {
             chapter_matches::store(&conn, &entry.key, &found, &scored_against, &mark)
         });
         match stored {
-            // Only a pair that places its chapter starts a derive.
+            // Only a pair that places its chapter or links two as copies
+            // starts a derive.
             Ok(()) => {
-                let anchoring = (found.iter())
-                    .filter(|pair| chapter_matches::anchors(pair))
-                    .count();
-                self.anchoring.fetch_add(anchoring, Ordering::SeqCst);
+                let count = |accepts: fn(&NewChapterPair) -> bool| {
+                    found.iter().filter(|pair| accepts(pair)).count()
+                };
+                (self.anchoring).fetch_add(count(chapter_matches::anchors), Ordering::SeqCst);
+                (self.linking).fetch_add(count(chapter_matches::links_copies), Ordering::SeqCst);
             }
             Err(why) => say(&why),
         }

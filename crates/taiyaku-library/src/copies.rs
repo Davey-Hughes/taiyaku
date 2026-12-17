@@ -247,9 +247,9 @@ pub struct CopyCard {
     /// of pages it never compared, and a Split from its row would split a
     /// pair that never scored it.
     pub pair: Option<(i64, f64)>,
-    /// On a chapter's card found by its name ([`How::Name`] on a copy
-    /// holding a chapter): the readable chapter pair placing it in this work,
-    /// and its C ([`placed_by_pages`]). `None` on every other card.
+    /// The readable pair placing a chapter by its pages, and its C: a volume
+    /// pair on a chapter found by name, or a copy pair when the chapter is
+    /// not a shown member of a chapter entry ([`placed_by_pages`]).
     pub placed: Option<(i64, f64)>,
     /// Whether an admin's pick names its digest.
     pub picked: bool,
@@ -261,8 +261,8 @@ pub struct CopyCard {
 /// holding a chapter and no spare, its members in member order, so a chapter
 /// its pages placed there carries the pair that did ([`placed_by_pages`]).
 /// Any other edition has no entry: it has no copy to choose and no chapter to
-/// account for, a set's row ([`sets_of`]) draws each of its copies, or no
-/// page placed a chapter entry's chapters.
+/// account for, a set's row ([`sets_of`]) draws each of its copies, or a
+/// chapter entry only holds shown chapters.
 ///
 /// # Errors
 ///
@@ -358,14 +358,13 @@ pub fn copies_of(
     Ok(copies)
 }
 
-/// Each card of a chapter found by its name given the chapter pair whose
-/// pages place it in work `work_id`: the best readable pair from its digest
-/// to a file the work holds, a member or a spare, that
-/// [`crate::chapter_matches::anchors`] accepts, where one library with
-/// matching on reaches a directory of each file, as derive's placement
-/// requires of an anchor. A chapter joined by its name where no such library
-/// reaches it is there by its name, whatever pair is stored, and keeps that
-/// label.
+/// Each chapter card gets the best readable volume pair from a chapter
+/// found by name or, failing that, the best readable copy pair from either
+/// side. Both require the other file to be a member or spare of this work
+/// and a library with matching on to reach both files. A shown chapter in
+/// an entry is there by its name even when its pages link it to another copy.
+/// Read the current pairs and library settings because a pair can stop
+/// qualifying before derive changes which files the work holds.
 ///
 /// # Errors
 ///
@@ -375,23 +374,30 @@ fn placed_by_pages(
     work_id: i64,
     copies: &mut BTreeMap<String, Vec<CopyCard>>,
 ) -> Result<(), String> {
-    let by_name = |card: &CopyCard| card.how == How::Name && card.chapter;
-    if !copies.values().flatten().any(by_name) {
+    if !copies.values().flatten().any(|card| card.chapter) {
         return Ok(());
     }
     let failed = |e: rusqlite::Error| format!("reading the directories of work {work_id}: {e}");
+    let chapter_entry: bool = conn
+        .query_row(
+            "SELECT chapter_entry FROM work WHERE id = ?1",
+            [work_id],
+            |row| row.get(0),
+        )
+        .map_err(failed)?;
     let reach = crate::matches::reach(conn)?;
     // Every file the work holds, by digest, with each library with matching
-    // on that reaches one of its directories.
-    let mut libraries: HashMap<String, BTreeSet<i64>> = HashMap::new();
+    // on that reaches one of its directories, and whether any edition shows it
+    // as a member.
+    let mut libraries: HashMap<String, (BTreeSet<i64>, bool)> = HashMap::new();
     let mut stmt = conn
         .prepare(
-            "SELECT m.sha256, mr.root_id FROM member m
+            "SELECT m.sha256, mr.root_id, 1 FROM member m
                JOIN edition e ON e.id = m.edition_id
                LEFT JOIN member_root mr ON mr.member_id = m.id
               WHERE e.work_id = ?1
              UNION ALL
-             SELECT s.sha256, s.root_id FROM spare s
+             SELECT s.sha256, s.root_id, 0 FROM spare s
                JOIN edition e ON e.id = s.edition_id
               WHERE e.work_id = ?1",
         )
@@ -399,31 +405,58 @@ fn placed_by_pages(
     let mut rows = stmt.query([work_id]).map_err(failed)?;
     while let Some(row) = rows.next().map_err(failed)? {
         let root: Option<i64> = row.get(1).map_err(failed)?;
-        libraries
-            .entry(row.get(0).map_err(failed)?)
-            .or_default()
+        let shown: bool = row.get(2).map_err(failed)?;
+        let entry = libraries.entry(row.get(0).map_err(failed)?).or_default();
+        entry
+            .0
             .extend(root.and_then(|root| reach.get(&root)).into_iter().flatten());
+        entry.1 |= shown;
     }
     let pairs = crate::chapter_matches::readable(conn)?;
-    for card in copies.values_mut().flatten().filter(|card| by_name(card)) {
-        let Some(own) = libraries.get(&card.sha256) else {
+    for card in copies.values_mut().flatten().filter(|card| card.chapter) {
+        let Some((own, _)) = libraries.get(&card.sha256) else {
             continue;
         };
+        let by_name = card.how == How::Name;
+        let by_copy = !chapter_entry || !card.shown;
         card.placed = pairs
             .iter()
-            .filter(|pair| {
-                pair.new.chapter == card.sha256 && crate::chapter_matches::anchors(&pair.new)
+            .filter_map(|pair| {
+                let is_volume = by_name
+                    && pair.new.chapter == card.sha256
+                    && crate::chapter_matches::anchors(&pair.new);
+                let other = if is_volume {
+                    &pair.new.other
+                } else if by_copy && crate::chapter_matches::links_copies(&pair.new) {
+                    if pair.new.chapter == card.sha256 {
+                        &pair.new.other
+                    } else if pair.new.other == card.sha256 {
+                        &pair.new.chapter
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                };
+                Some((is_volume, pair, other))
             })
-            .filter(|pair| {
-                libraries
-                    .get(&pair.new.other)
-                    .is_some_and(|other| !own.is_disjoint(other))
+            .filter_map(|(is_volume, pair, other)| {
+                let (other_libs, other_shown) = libraries.get(other)?;
+                (!own.is_disjoint(other_libs)).then_some((is_volume, pair, other, *other_shown))
             })
-            // At an equal C, the smallest volume digest, as placement takes.
-            .max_by(|a, b| {
-                (a.new.c.total_cmp(&b.new.c)).then_with(|| b.new.other.cmp(&a.new.other))
-            })
-            .map(|pair| (pair.id, pair.new.c));
+            // An anchor explains the placement even if a copy scores higher.
+            // Within each kind, an equal C prefers a copy its edition shows,
+            // then the smallest other digest, matching placement.
+            .max_by(
+                |(a_volume, a, a_other, a_shown), (b_volume, b, b_other, b_shown)| {
+                    a_volume
+                        .cmp(b_volume)
+                        .then_with(|| a.new.c.total_cmp(&b.new.c))
+                        .then_with(|| a_shown.cmp(b_shown))
+                        .then_with(|| b_other.cmp(a_other))
+                },
+            )
+            .map(|(_, pair, _, _)| (pair.id, pair.new.c));
     }
     Ok(())
 }

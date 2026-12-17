@@ -520,21 +520,21 @@ fn listed(key: &str, name: &str, how: How, placed: Option<(i64, f64)>) -> Listed
     (key.to_owned(), name.to_owned(), how, placed)
 }
 
-/// The work holding the member named `volume`.
-fn work_of(conn: &Connection, volume: &str) -> i64 {
+/// The work holding the member with this file name.
+fn work_of(conn: &Connection, name: &str) -> i64 {
     conn.query_row(
         "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
           WHERE m.path LIKE '%/' || ?1",
-        [volume],
+        [name],
         |r| r.get(0),
     )
-    .expect(volume)
+    .expect(name)
 }
 
-/// Each file of the copies of the work holding the member named `volume`, in
+/// Each file of the copies of the work holding the named member, in
 /// the order [`copies_of`] lists them.
-fn placements(conn: &Connection, volume: &str) -> Vec<Listed> {
-    copies_of(conn, work_of(conn, volume))
+fn placements(conn: &Connection, name: &str) -> Vec<Listed> {
+    copies_of(conn, work_of(conn, name))
         .expect("reads the copies")
         .into_iter()
         .flat_map(|(key, cards)| {
@@ -627,10 +627,96 @@ fn a_placed_chapter_shown_in_its_own_edition_carries_its_pair() {
     );
 }
 
+const C004: &str = "S - c004.cbz";
+const GROUP_A: &str = "S - c005 [GroupA].cbz";
+const GROUP_B: &str = "S - c005 [GroupB].cbz";
+
+#[test]
+fn a_copy_set_aside_in_its_entry_carries_its_copy_pair() {
+    let (_tree, library) = derive::copies_in_entry("card-copy-in-entry", (1600, 1800), (3, 3));
+    let conn = library.conn();
+    derive::copy_pair(&conn, GROUP_A, GROUP_B, 0.8, 8, 8);
+
+    derive::derive(&conn).expect("derives");
+
+    let pair = pair_id(&conn, GROUP_A, GROUP_B);
+    assert_eq!(
+        placements(&conn, C004),
+        [
+            listed("fan", C004, How::Name, None),
+            listed("fan", GROUP_B, How::Name, None),
+            listed("fan", GROUP_A, How::Name, Some((pair, 0.8))),
+        ],
+        "only the copy set aside in the entry carries the pair"
+    );
+}
+
+#[test]
+fn a_copy_its_copy_placed_carries_its_copy_pair_and_an_anchor_its_own() {
+    let (_tree, library) = derive::copy_anchored("card-copy-in-volume");
+    let conn = library.conn();
+    // Score the copy pair above the volume anchor (0.95) so the anchor keeps
+    // its volume pair only by kind precedence, not by score.
+    derive::copy_pair(&conn, GROUP_A, GROUP_B, 0.99, 8, 8);
+
+    derive::derive(&conn).expect("derives");
+
+    let volume = "S v01.cbz";
+    let copy_pair = pair_id(&conn, GROUP_A, GROUP_B);
+    let volume_pair = pair_id(&conn, GROUP_A, volume);
+    assert_eq!(
+        placements(&conn, volume),
+        [
+            listed("fan", GROUP_B, How::Name, Some((copy_pair, 0.99))),
+            listed("fan", GROUP_A, How::Name, Some((volume_pair, 0.95))),
+        ],
+        "the shown follower carries the copy pair and the anchor keeps its volume pair even when \
+         the copy pair scores higher"
+    );
+}
+
+#[test]
+fn a_copy_pair_scored_again_under_the_copy_bar_labels_nothing() {
+    for matching_off in [false, true] {
+        let (_tree, library) = derive::copies_in_entry("card-copy-pair", (1600, 1800), (3, 3));
+        let conn = library.conn();
+        derive::copy_pair(&conn, GROUP_A, GROUP_B, 0.8, 8, 8);
+        derive::derive(&conn).expect("derives");
+
+        let pair = pair_id(&conn, GROUP_A, GROUP_B);
+        let cards = |placed| {
+            [
+                listed("fan", C004, How::Name, None),
+                listed("fan", GROUP_B, How::Name, None),
+                listed("fan", GROUP_A, How::Name, placed),
+            ]
+        };
+        assert_eq!(
+            placements(&conn, C004),
+            cards(Some((pair, 0.8))),
+            "before the pair stops qualifying"
+        );
+
+        let change = if matching_off {
+            derive::matching_off(&conn, "Manga");
+            "matching is off"
+        } else {
+            derive::copy_pair(&conn, GROUP_A, GROUP_B, 0.5, 8, 8);
+            "the new score is below the copy bar"
+        };
+        assert_eq!(
+            placements(&conn, C004),
+            cards(None),
+            "{change}; GroupA is still a spare"
+        );
+    }
+}
+
 /// Placement's chapter beside its volume, and v01 again under `en/`, of other
 /// bytes, so c001 pairs two files of its work: c001 carries the pair of the
-/// higher C, whichever file it names, and at an equal C the pair to the
-/// smaller digest, as placement takes.
+/// higher C, whichever file it names, and at an equal C prefers a copy its
+/// edition shows (both are shown here) and then the smaller digest, as
+/// placement takes.
 #[test]
 fn a_chapter_paired_with_two_files_of_its_work_carries_the_best_pair() {
     let (tree, library) = derive::beside_its_volume("copies-placed-best");
@@ -717,6 +803,29 @@ fn a_chapter_paired_with_two_files_of_its_work_carries_the_best_pair() {
         placements(&conn, raw),
         placed(to_raw, 0.95),
         "an equal C, to the smaller digest, raw's"
+    );
+}
+
+#[test]
+fn the_label_names_the_shown_copys_pair_at_an_equal_c() {
+    let (_tree, library) = derive::two_copies_of_v01("copies-placed-shown");
+    let conn = library.conn();
+    let (shown, spare) = ("S v01.cbz", "S v01 [scan].cbz");
+    derive::volume_pair(&conn, "S - c001.cbz", shown, 0.95, 10, 30);
+    derive::volume_pair(&conn, "S - c001.cbz", spare, 0.95, 10, 30);
+    derive::derive(&conn).expect("derives");
+
+    let to_shown = pair_id(&conn, "S - c001.cbz", shown);
+    let to_spare = pair_id(&conn, "S - c001.cbz", spare);
+    assert_ne!(to_shown, to_spare, "the fixture: two distinct pairs");
+    assert_eq!(
+        placements(&conn, shown),
+        [
+            listed("fan", "S - c001.cbz", How::Name, Some((to_shown, 0.95))),
+            listed("raw", shown, How::Name, None),
+            listed("raw", spare, How::Name, None),
+        ],
+        "at an equal C the label names the shown copy's pair rather than the spare's smaller digest"
     );
 }
 

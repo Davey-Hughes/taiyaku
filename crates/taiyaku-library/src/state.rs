@@ -721,9 +721,9 @@ pub(crate) fn resolve_note(
 /// The page a position anchored on a copy edition `key` does not show opens
 /// on the shown copy (copies spec §6): where `at` names no page of a member of
 /// `edition` and its digest is one of [`copies_aside`], the edition's page of
-/// `at`'s number in that whole copy, clamped, on `at`'s half; `None` otherwise.
-/// A copy holds the same volume, so that number is the nearest page to the one
-/// read. The anchor is never rewritten, so a place goes back to its file once
+/// `at`'s number in the shown copy, clamped to the shown chapter or whole
+/// volume, on `at`'s half; `None` otherwise.
+/// The anchor is never rewritten, so a place goes back to its file once
 /// it shows. A note never reads through here, as `resolve_note` keeps it on
 /// its page: one `follow::follow` carried here is stale until its file shows.
 ///
@@ -768,7 +768,15 @@ pub fn spare_digests_of(conn: &Connection, work_id: i64) -> Result<BTreeSet<Stri
 
 /// The copies of an edition that it does not show, by digest, each with the
 /// pages of its copy before its own first ([`copies_aside`]).
-pub(crate) type Aside = BTreeMap<String, u32>;
+pub(crate) type Aside = BTreeMap<String, CopyStart>;
+
+#[derive(Debug)]
+pub(crate) struct CopyStart {
+    before: u32,
+    /// The shown chapter's digest and occurrence, so a reader's document can
+    /// find it even if the chapters before it differ from the store's.
+    chapter: Option<(String, u32)>,
+}
 
 /// The digests of the copies of edition `key` of work `work_id` that it does
 /// not show, each with the pages of its copy before it: its spares, and the
@@ -782,32 +790,53 @@ pub(crate) type Aside = BTreeMap<String, u32>;
 ///
 /// Returns an error if SQLite fails.
 pub(crate) fn copies_aside(conn: &Connection, work_id: i64, key: &str) -> Result<Aside, String> {
-    let rows: Vec<(String, i64)> = conn
+    let rows: Vec<(String, i64, Option<String>, Option<u32>)> = conn
         .prepare_cached(
-            "SELECT s.sha256, s.pages_before FROM spare s JOIN edition e ON e.id = s.edition_id
-              WHERE e.work_id = ?1 AND (e.key = ?2 OR e.copy_of = ?2)
-             UNION
-             SELECT m.sha256,
-                    COALESCE(SUM(m.pages) OVER (PARTITION BY m.edition_id ORDER BY m.ordinal
-                                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)
-               FROM member m JOIN edition e ON e.id = m.edition_id
-              WHERE e.work_id = ?1 AND e.copy_of = ?2",
+            "WITH aside (sha256, before, chapter) AS (
+                SELECT s.sha256, s.pages_before, s.copy_chapter
+                  FROM spare s JOIN edition e ON e.id = s.edition_id
+                 WHERE e.work_id = ?1 AND (e.key = ?2 OR e.copy_of = ?2)
+                UNION
+                SELECT m.sha256,
+                       COALESCE(SUM(m.pages) OVER (PARTITION BY m.edition_id ORDER BY m.ordinal
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0),
+                       m.copy_chapter
+                  FROM member m JOIN edition e ON e.id = m.edition_id
+                 WHERE e.work_id = ?1 AND e.copy_of = ?2
+             ), shown AS (
+                SELECT m.sha256, m.copy_chapter, m.pages,
+                       COALESCE(SUM(m.pages) OVER (ORDER BY m.ordinal
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS before,
+                       ROW_NUMBER() OVER (PARTITION BY m.sha256 ORDER BY m.ordinal) - 1 AS nth
+                  FROM member m JOIN edition e ON e.id = m.edition_id
+                 WHERE e.work_id = ?1 AND e.key = ?2
+                   AND EXISTS (SELECT 1 FROM aside WHERE chapter = 1)
+             )
+             SELECT aside.sha256, aside.before, shown.sha256, shown.nth
+               FROM aside LEFT JOIN shown ON aside.chapter = 1 AND shown.copy_chapter = 1
+                   AND shown.pages > 0 AND shown.before = aside.before",
         )
         .and_then(|mut statement| {
             statement
-                .query_map(params![work_id, key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map(params![work_id, key], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
                 .collect()
         })
         .map_err(|e| format!("reading the copies of edition `{key}` of work {work_id}: {e}"))?;
     let mut aside = Aside::new();
     // The same bytes at two places open at the first, so the answer does not
     // hang on the order the rows come in.
-    for (digest, before) in rows {
-        let before = u32::try_from(before).unwrap_or(u32::MAX);
-        aside
-            .entry(digest)
-            .and_modify(|held| *held = (*held).min(before))
-            .or_insert(before);
+    for (digest, before, chapter, nth) in rows {
+        let start = CopyStart {
+            before: u32::try_from(before).unwrap_or(u32::MAX),
+            chapter: chapter.zip(nth),
+        };
+        if aside.get(&digest).is_none_or(|held| {
+            (start.before, start.chapter.is_none()) < (held.before, held.chapter.is_none())
+        }) {
+            aside.insert(digest, start);
+        }
     }
     Ok(aside)
 }
@@ -819,9 +848,22 @@ pub(crate) fn onto_the_shown_copy(
     at: &MemberPage,
     spares: &Aside,
 ) -> Option<MemberPage> {
-    let before = spares.get(&at.sha256)?;
+    let start = spares.get(&at.sha256)?;
+    if let Some((sha256, nth)) = &start.chapter {
+        let member = edition
+            .members
+            .iter()
+            .filter(|m| &m.sha256 == sha256)
+            .nth(*nth as usize)?;
+        return Some(MemberPage {
+            sha256: sha256.clone(),
+            nth: *nth,
+            page: at.page.min(member.pages.checked_sub(1)?),
+            half: at.half,
+        });
+    }
     let last = edition.total_pages().checked_sub(1)?;
-    let (position, page) = edition.locate(before.saturating_add(at.page).min(last))?;
+    let (position, page) = edition.locate(start.before.saturating_add(at.page).min(last))?;
     let member = &edition.members[position];
     let nth = edition.members[..position]
         .iter()

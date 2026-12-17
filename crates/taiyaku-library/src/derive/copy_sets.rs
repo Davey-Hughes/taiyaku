@@ -234,7 +234,7 @@ pub(super) fn pick_edition(
     if copies.len() < 2 {
         return Ok(Vec::new());
     }
-    let waiting = if waits_on_height(candidates, &copies, known, frozen) {
+    let waiting = if waits_on_height(candidates, &copies, known, frozen, true) {
         candidates
             .iter()
             .map(|candidate| candidate.path.clone())
@@ -322,11 +322,13 @@ fn waits_on_height(
     copies: &[Vec<usize>],
     known: &Known,
     frozen: &HashSet<i64>,
+    picks_apply: bool,
 ) -> bool {
-    let picked = copies.iter().any(|copy| {
-        copy.iter()
-            .any(|&at| known.picks.contains_key(&candidates[at].sha256))
-    });
+    let picked = picks_apply
+        && copies.iter().any(|copy| {
+            copy.iter()
+                .any(|&at| known.picks.contains_key(&candidates[at].sha256))
+        });
     copies.len().saturating_sub(usize::from(picked)) >= 2
         && copies.iter().any(|copy| {
             measured_file(candidates, copy).is_some_and(|file| {
@@ -977,6 +979,91 @@ fn by_steps(facts: &[Facts<'_>], by_height: bool) -> Vec<usize> {
     order
 }
 
+/// What [`chapter_copy_order`] answers for one set in an edition.
+pub(super) struct ChapterOrder {
+    pub order: Vec<usize>,
+    /// Copies after the first that must stay members for a library.
+    pub shown_beside: Vec<usize>,
+    /// Whether measuring could change the order.
+    pub waits: bool,
+}
+
+/// Order chapter copies by the height, page count and name steps. A chapter
+/// copy cannot be picked by hand. While a paused copy's height is unknown,
+/// keep the copy the store shows (O320).
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(super) fn chapter_copy_order(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    key: &str,
+    candidates: &[Candidate],
+    copies: &[Vec<usize>],
+) -> Result<ChapterOrder, String> {
+    let facts: Vec<_> = copies
+        .iter()
+        .map(|copy| facts_of(candidates, copy, &reading.known, reading.frozen))
+        .collect();
+    let mut order = by_steps(&facts, true);
+    if waits_on_a_pause(&facts)
+        && let Some(shown) = shown_chapter_copy(conn, key, &facts)?
+    {
+        order.retain(|&copy| copy != shown);
+        order.insert(0, shown);
+    }
+    let mut shown_beside = Vec::new();
+    if let [shown, rest @ ..] = order.as_slice() {
+        shown_beside.extend(rest.iter().copied().filter(|&copy| {
+            !reading
+                .reach
+                .spare(candidates, &copies[*shown], &copies[copy])
+        }));
+    }
+    let waits = waits_on_height(candidates, copies, &reading.known, reading.frozen, false);
+    Ok(ChapterOrder {
+        order,
+        shown_beside,
+        waits,
+    })
+}
+
+/// The copy the store shows under this key, only when exactly one copy of
+/// the set is a member. Before the first pick, both may still be members;
+/// there is then no single copy to hold.
+fn shown_chapter_copy(
+    conn: &Connection,
+    key: &str,
+    facts: &[Facts<'_>],
+) -> Result<Option<usize>, String> {
+    let failed =
+        |e: rusqlite::Error| format!("reading which chapter copy edition `{key}` shows: {e}");
+    let mut member = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM member m JOIN edition e ON e.id = m.edition_id
+                  WHERE m.sha256 = ?1 AND e.key = ?2
+             )",
+        )
+        .map_err(failed)?;
+    let mut shown = None;
+    for (copy, facts) in facts.iter().enumerate() {
+        for digest in &facts.digests {
+            if member
+                .query_row(rusqlite::params![digest, key], |row| row.get(0))
+                .map_err(failed)?
+            {
+                if shown.replace(copy).is_some() {
+                    return Ok(None);
+                }
+                break;
+            }
+        }
+    }
+    Ok(shown)
+}
+
 /// Whether a copy of `facts` is paused before it was measured, so its height
 /// is not known and cannot be until its directory resumes (O320).
 fn waits_on_a_pause(facts: &[Facts<'_>]) -> bool {
@@ -1242,7 +1329,6 @@ fn show(
         let files = take(copy);
         let chapter = files.iter().any(Candidate::is_chapter);
         for mut candidate in files {
-            let held = std::mem::take(&mut candidate.spares);
             let pages = candidate.pages;
             // A copy a pair brought into the set is a spare by content, with
             // that pair, and so are its bytes again; it marks an edition only
@@ -1252,30 +1338,21 @@ fn show(
                 .or(brought)
                 .and_then(|pair| linked.scores.get(&pair).map(|&v| (pair, v)));
             let hosts = own.is_none() && pair.is_some();
-            spares.push(Spare {
-                candidate,
-                how: if pair.is_some() {
-                    How::Content
-                } else {
-                    How::Name
+            file_spare(
+                &mut spares,
+                Spare {
+                    candidate,
+                    how: if pair.is_some() {
+                        How::Content
+                    } else {
+                        How::Name
+                    },
+                    pair,
+                    unless_home: hosts.then_some(How::Name),
+                    pages_before: before,
+                    copy_chapter: Some(chapter),
                 },
-                pair,
-                unless_home: hosts.then_some(How::Name),
-                pages_before: before,
-                copy_chapter: Some(chapter),
-            });
-            spares.extend(held.into_iter().map(|mut spare| {
-                spare.pages_before = spare.pages_before.saturating_add(before);
-                spare.copy_chapter.get_or_insert(chapter);
-                if pair.is_some() {
-                    if hosts {
-                        spare.unless_home = Some(spare.how);
-                    }
-                    spare.how = How::Content;
-                    spare.pair = pair;
-                }
-                spare
-            }));
+            );
             before = before.saturating_add(pages);
         }
     }
@@ -1284,6 +1361,31 @@ fn show(
     }
     *candidates = kept;
     editions
+}
+
+/// File a copy and then the spares it held: the store writes only the spares
+/// of shown files, so nesting a held spare would lose its row.
+pub(super) fn file_spare(spares: &mut Vec<Spare>, mut spare: Spare) {
+    let held = std::mem::take(&mut spare.candidate.spares);
+    let (before, chapter, pair, unless_home) = (
+        spare.pages_before,
+        spare.copy_chapter,
+        spare.pair,
+        spare.unless_home,
+    );
+    spares.push(spare);
+    spares.extend(held.into_iter().map(|mut spare| {
+        spare.pages_before = spare.pages_before.saturating_add(before);
+        spare.copy_chapter = spare.copy_chapter.or(chapter);
+        if pair.is_some() {
+            if unless_home.is_some() {
+                spare.unless_home = Some(spare.how);
+            }
+            spare.how = How::Content;
+            spare.pair = pair;
+        }
+        spare
+    }));
 }
 
 #[cfg(test)]

@@ -19,10 +19,11 @@
 //!
 //! Loose chapters are listed beside the volumes and looked up after them
 //! ([`chapters`]); their pairs are stored apart. Where a listing stored a
-//! pair that places its chapter in a volume ([`chapter_matches::anchors`]),
-//! the pass derives once every chapter is looked up, after the volumes' own
-//! derive where one ran, so the placement waits on no scan. A pair scored
-//! again under its bar is read off at the next derive.
+//! pair that places its chapter in a volume ([`chapter_matches::anchors`]) or
+//! links two chapters as copies ([`chapter_matches::links_copies`]), the pass
+//! derives once every chapter is looked up, after the volumes' own derive
+//! where one ran, so what those pairs do waits on no scan. A pair scored again
+//! under its bar is read off at the next derive.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -354,8 +355,9 @@ pub(crate) fn after_a_route_derive(state: &Arc<ServeState>) {
 
 /// The coordinator: list what is due, look the volumes up, derive where a
 /// pair reached the bar, look the chapters up, derive where a chapter pair
-/// places its chapter, list again at a kick or after its own derive, and end
-/// the job once a listing that neither has outdated is done.
+/// places its chapter or links two as copies, list again at a kick or after
+/// its own derive, and end the job once a listing that neither has outdated is
+/// done.
 fn coordinate(state: &Arc<ServeState>) {
     let pass = &state.matches;
     let mut ending = Ending {
@@ -386,6 +388,7 @@ fn coordinate(state: &Arc<ServeState>) {
                     next_chapter: AtomicUsize::new(0),
                     at_bar: AtomicUsize::new(0),
                     anchoring: AtomicUsize::new(0),
+                    linking: AtomicUsize::new(0),
                     kept: Mutex::default(),
                     unmarked: Mutex::default(),
                 };
@@ -400,13 +403,14 @@ fn coordinate(state: &Arc<ServeState>) {
                     derived = derive_aside(state, &job, Stored::AtTheBar(at_bar));
                 }
                 looking.chapters();
-                // Once every chapter is looked up, so one derive places them
-                // all. Or'd into `derived`, never assigned over it: the volume
-                // derive's join can make files due, which only listing again
-                // looks up.
+                // Once every chapter is looked up, so one derive reads every
+                // pair they stored. Or'd into `derived`, never assigned over
+                // it: the volume derive's join can make files due, which only
+                // listing again looks up.
                 let anchoring = looking.anchoring.load(Ordering::SeqCst);
-                if anchoring > 0 {
-                    derived |= derive_aside(state, &job, Stored::Placing(anchoring));
+                let linking = looking.linking.load(Ordering::SeqCst);
+                if anchoring + linking > 0 {
+                    derived |= derive_aside(state, &job, Stored::Placing { anchoring, linking });
                 }
             }
         }
@@ -682,6 +686,9 @@ struct Looking<'a> {
     /// The chapter pairs this listing's lookups stored that place their
     /// chapter in a volume ([`chapter_matches::anchors`]).
     anchoring: AtomicUsize,
+    /// The chapter pairs this listing's lookups stored that link two chapters
+    /// as copies of each other ([`chapter_matches::links_copies`]).
+    linking: AtomicUsize,
     /// Each pair this listing's lookups stored, by entry, for the closing.
     kept: Mutex<Vec<(usize, usize)>>,
     /// The copies whose lookups stored their pairs and left their marks to
@@ -962,15 +969,18 @@ impl Looking<'_> {
 /// What a listing stored that starts one of the pass's derives. The derive
 /// after the volumes reads volume pairs from [`BAR`] up and the one after the
 /// chapters reads chapter pairs that place their chapter
-/// ([`chapter_matches::anchors`]), so each line the pass says names its own
-/// pairs and the count of the report that shows they took.
+/// ([`chapter_matches::anchors`]) or link two as copies
+/// ([`chapter_matches::links_copies`]), so each line the pass says names its
+/// own pairs and the count of the report that shows they took; the report has
+/// no separate count for copy-link pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stored {
     /// Volume pairs from [`BAR`] up, which join their files at the derive.
     AtTheBar(usize),
-    /// Chapter pairs that place their chapter in a volume, which the derive
-    /// places by its pages.
-    Placing(usize),
+    /// Chapter pairs, at least one: those that place their chapter in a
+    /// volume, which the derive places by its pages, and those that link two
+    /// chapters as copies of each other.
+    Placing { anchoring: usize, linking: usize },
 }
 
 impl Stored {
@@ -978,17 +988,26 @@ impl Stored {
     fn said(self) -> String {
         match self {
             Self::AtTheBar(count) => format!("stored {count} {} at the bar", pairs(count)),
-            Self::Placing(1) => {
-                "stored 1 chapter pair that places a chapter in a volume".to_owned()
-            }
-            Self::Placing(count) => {
-                format!("stored {count} chapter pairs that place a chapter in a volume")
+            Self::Placing { anchoring, linking } => {
+                let place = if anchoring == 1 { "places" } else { "place" };
+                let link = if linking == 1 { "links" } else { "link" };
+                let placing = format!("that {place} a chapter in a volume");
+                let copies = format!("that {link} copies of a chapter");
+                match (anchoring, linking) {
+                    (_, 0) => format!("stored {anchoring} chapter {} {placing}", pairs(anchoring)),
+                    (0, _) => format!("stored {linking} chapter {} {copies}", pairs(linking)),
+                    _ => format!(
+                        "stored {anchoring} chapter {} {placing} and {linking} {copies}",
+                        pairs(anchoring)
+                    ),
+                }
             }
         }
     }
 
     /// What `report` counts of the pairs taking: the files standing joined by
-    /// content, or the chapters standing placed by their pages.
+    /// content, or the chapters standing placed by their pages (which may be
+    /// `0` after copy-link pairs alone).
     fn took(self, report: &derive::DeriveReport) -> String {
         match self {
             Self::AtTheBar(_) => format!(
@@ -996,7 +1015,7 @@ impl Stored {
                 report.joined,
                 if report.joined == 1 { "file" } else { "files" }
             ),
-            Self::Placing(_) => match report.chapters_by_pages {
+            Self::Placing { .. } => match report.chapters_by_pages {
                 1 => "1 chapter placed by its pages".to_owned(),
                 count => format!("{count} chapters placed by their pages"),
             },
@@ -1007,7 +1026,7 @@ impl Stored {
     fn waiting(self) -> &'static str {
         match self {
             Self::AtTheBar(_) => "they join at the next derive",
-            Self::Placing(_) => "the placement waits for the next derive",
+            Self::Placing { .. } => "the placement waits for the next derive",
         }
     }
 }
@@ -1085,8 +1104,9 @@ fn derive_after(state: &ServeState, job: &Job, stored: Stored) {
 /// What the pass says once a derive after storing the pairs `stored` counts
 /// has ended: what it derived and the count an admin reads to see the pairs
 /// took, the files standing joined by content after volume pairs or the
-/// chapters standing placed by their pages after chapter pairs; or why it
-/// failed; or that it panicked, and what the panic said.
+/// chapters standing placed by their pages after chapter pairs (which may be
+/// `0` after copy pairs alone); or why it failed; or that it panicked, and
+/// what the panic said.
 fn derived_line(
     stored: Stored,
     derived: &std::thread::Result<Result<derive::DeriveReport, String>>,

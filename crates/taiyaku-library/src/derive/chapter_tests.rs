@@ -521,8 +521,8 @@ fn an_entry_address_yields_to_another_series_claim_on_its_bytes() {
     );
 }
 
-/// Copies of a chapter wait for 5e (O340): the entry's edition is one
-/// copy, so no file of it is set aside or measured.
+/// No pair links the copies, so the entry's edition is one copy and no file
+/// of it is set aside or measured.
 #[test]
 fn copies_of_one_number_and_a_range_stay_one_reading_sequence() {
     let tree = crate::tests::tempdir("chapters-copies");

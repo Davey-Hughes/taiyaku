@@ -1,6 +1,6 @@
 //! Placement by pages: a loose chapter in its series' entry anchors in the
 //! volume its pages pair with and moves into that volume's group, under its
-//! own edition key (§4 of
+//! own edition key, with any loose copies that can follow it (§4 of
 //! `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`).
 //! It reads only the pairs [`chapter_matches::readable`] gives, so no chapter
 //! is placed by its number, nor by a pair waiting on its chapter's lookup, and
@@ -11,17 +11,45 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
 
-use super::{Candidate, DeriveReport, Group, GroupKey, Setup, copy_sets};
+use super::{
+    Candidate, DeriveReport, Group, GroupKey, Mode, Setup, chapter_entry_key, copy_sets, joins,
+    measure_files, reaching_of,
+};
+use crate::chapter_entry::{self, Place};
 use crate::chapter_matches::{self, ChapterPair};
+use crate::copies::How;
+use crate::progress::Watch;
 
-/// A loose chapter anchored in a volume: what its move reads.
+/// Each anchor whose chapter went to its volume's group as a member of an
+/// edition of its own, keyed as `derive_in` writes the group.
+pub(super) struct Anchored {
+    pub chapter: String,
+    pub key: String,
+    pub into: GroupKey,
+    pub pair: ChapterPair,
+}
+
+/// What [`place_chapters`] answers.
+pub(super) struct Placement {
+    pub groups: BTreeMap<GroupKey, Group>,
+    /// The path of every file whose group an early pass leaves for a page
+    /// height the store lacks ([`super::fill::early_writes`]), beside those the
+    /// copy pick answers ([`copy_sets::Picked::unmeasured`]).
+    pub unmeasured: HashSet<String>,
+    pub anchored: Vec<Anchored>,
+}
+
+/// A loose chapter anchored in a volume and the pair that placed it.
 struct Anchor {
+    movement: ChapterMove,
+    pair: ChapterPair,
+}
+
+/// A move out of a chapter entry into a volume, by the chapter's own pages
+/// or through an anchored copy.
+struct ChapterMove {
     /// The chapter's digest.
     chapter: String,
-    /// The digest of the volume file its pair names.
-    volume: String,
-    /// The pair's C.
-    c: f64,
     /// The entry group the chapter sits in.
     entry: GroupKey,
     /// The volume's group, which the chapter goes to.
@@ -31,61 +59,438 @@ struct Anchor {
     key: String,
 }
 
-/// Move each loose chapter its readable pairs anchor out of its entry into
-/// its volume's group, under its own key and keeping its place, so the
-/// volume's edition of its chapters is in number order; then file each
-/// edition they joined ([`file_joined`]).
+/// Move anchors and the copies that follow them out of their entries into
+/// their volumes' groups, under their own keys and keeping their places, so
+/// each volume's edition of its chapters is in number order. Loose chapters
+/// follow their directory's placements into the leading series' entry before
+/// linked chapters in each edition are reduced to one shown copy per set where
+/// libraries allow it. Then file each edition the placed chapters joined
+/// ([`file_joined`]).
 ///
 /// # Errors
 ///
-/// If the store refuses a read.
+/// If the store refuses a read or a write.
 pub(super) fn place_chapters(
     conn: &Connection,
     mut groups: BTreeMap<GroupKey, Group>,
     setup: &Setup,
+    watch: &dyn Watch,
+    mode: Mode,
     report: &mut DeriveReport,
-) -> Result<BTreeMap<GroupKey, Group>, String> {
-    let anchors = anchors(
-        &groups,
-        &crate::matches::reach(conn)?,
-        &chapter_matches::readable(conn)?,
-        &Hands::read(conn)?,
-    );
-    // The pick counted each group's merges and spares as it stood; the groups
-    // a placement changes are counted again once it is done.
-    let touched: BTreeSet<GroupKey> = anchors
-        .iter()
-        .flat_map(|anchor| [anchor.entry.clone(), anchor.group.clone()])
-        .collect();
-    let before = counted_in(&groups, &touched);
+) -> Result<Placement, String> {
+    let reach = crate::matches::reach(conn)?;
+    let pairs = chapter_matches::readable(conn)?;
+    let hands = Hands::read(conn)?;
+    let volumes = volume_files(&groups);
+    let anchors = anchors(&groups, &volumes, &reach, &pairs, &hands);
+    let sets = chapter_copy_sets(&groups, &pairs, &reach);
+    let followers = followers(&groups, &sets, &anchors, &volumes, &reach, &hands);
+    // The pick counted each group as it stood, including entries whose
+    // copies can be set aside even when no anchor moves a chapter.
+    let before = counted_in(&groups);
     let mut joined: BTreeSet<(GroupKey, String)> = BTreeSet::new();
-    for anchor in &anchors {
-        if move_into(&mut groups, anchor) {
-            // The grouping counted the chapter in its entry, once per primary,
-            // and a primary is what moves, its byte copies with it: it leaves
-            // that count for this one. Every derive moves it anew from its
-            // pairs, so a standing placement is counted on each.
-            report.chapters_in_entries = report.chapters_in_entries.saturating_sub(1);
-            report.chapters_by_pages += 1;
-            joined.insert((anchor.group.clone(), anchor.key.clone()));
+    // Read where the volumes stand before moved chapters can bring in hands
+    // from the works that held them on the last derive.
+    let mut standing = BTreeMap::new();
+    for movement in anchors
+        .iter()
+        .map(|anchor| &anchor.movement)
+        .chain(&followers)
+    {
+        let at = &movement.group;
+        standing
+            .entry(at.clone())
+            .or_insert_with(|| stands_in(at, &groups[at], &hands).map(str::to_owned));
+    }
+    let mut tallies = joins::Tallies::new();
+    let mut moved_anchors = Vec::new();
+    let mut record_move = |movement: &ChapterMove| -> bool {
+        let ChapterMove {
+            chapter,
+            entry,
+            group,
+            key,
+        } = movement;
+        let Some(chapter) = move_into(&mut groups, chapter, entry, group, key) else {
+            return false;
+        };
+        if let Some(series) = &standing[group] {
+            let (root, parent, own) = joins::origin(chapter, entry.0.as_deref());
+            *tallies
+                .entry((root, parent.to_owned(), own.map(str::to_owned)))
+                .or_default()
+                .entry(Some(series.clone()))
+                .or_default() += 1;
+        }
+        // The grouping counted the chapter in its entry, once per primary,
+        // and a primary is what moves, its byte copies with it: it leaves
+        // that count for this one. Every derive moves it anew from its
+        // pairs, so a standing placement is counted on each.
+        report.chapters_in_entries = report.chapters_in_entries.saturating_sub(1);
+        report.chapters_by_pages += 1;
+        joined.insert((group.clone(), key.clone()));
+        true
+    };
+    for anchor in anchors {
+        if record_move(&anchor.movement) {
+            moved_anchors.push(anchor);
         }
     }
+    for movement in &followers {
+        record_move(movement);
+    }
+    follow_directories(conn, &mut groups, &tallies, setup, &hands)?;
+    let unmeasured = pick_chapter_copies(conn, &mut groups, &sets, setup, watch, mode, report)?;
     file_joined(conn, &mut groups, &joined, setup, report)?;
-    let after = counted_in(&groups, &touched);
+    place_spare_chapters(&mut groups, &moved_anchors);
+    let after = counted_in(&groups);
     report.merged = (report.merged + after.0).saturating_sub(before.0);
     report.spares = (report.spares + after.1).saturating_sub(before.1);
     groups.retain(|_, group| !group.editions.is_empty());
-    Ok(groups)
+    let anchored = moved_anchors
+        .into_iter()
+        .filter_map(|anchor| {
+            let group = groups.get(&anchor.movement.group)?;
+            let key = group
+                .editions
+                .iter()
+                .find(|(_, candidates)| {
+                    candidates.iter().all(Candidate::is_chapter)
+                        && candidates
+                            .iter()
+                            .any(|candidate| candidate.sha256 == anchor.movement.chapter)
+                })
+                .map(|(key, _)| key.clone())?;
+            Some(Anchored {
+                chapter: anchor.movement.chapter,
+                key,
+                into: anchor.movement.group,
+                pair: anchor.pair,
+            })
+        })
+        .collect();
+    Ok(Placement {
+        groups,
+        unmeasured,
+        anchored,
+    })
 }
 
-/// The merges and spares [`copy_sets::counted`] counts in the groups
-/// `touched` names.
-fn counted_in(groups: &BTreeMap<GroupKey, Group>, touched: &BTreeSet<GroupKey>) -> (usize, usize) {
-    touched
-        .iter()
-        .filter_map(|at| groups.get(at))
+/// Move loose chapters to the entry their origin leads to, keeping the
+/// chapter's own edition key and its primary directory's library reach.
+fn follow_directories(
+    conn: &Connection,
+    groups: &mut BTreeMap<GroupKey, Group>,
+    tallies: &joins::Tallies,
+    setup: &Setup,
+    hands: &Hands,
+) -> Result<(), String> {
+    let leads = joins::leads(tallies);
+    if leads.is_empty() {
+        return Ok(());
+    }
+    // Decide from the entries as they stand, so arrivals cannot follow twice
+    // or change whether another chapter's entry is held.
+    let mut following = Vec::new();
+    for (entry, group) in groups.iter() {
+        if !group.entry || kept_by_hand(group, hands) {
+            continue;
+        }
+        let own = entry.0.as_deref();
+        for (key, chapters) in &group.editions {
+            for chapter in chapters {
+                if chapter.held_by_rule || hands.series.contains_key(&chapter.sha256) {
+                    continue;
+                }
+                if let Some(series) = leads
+                    .get(&joins::origin(chapter, own))
+                    .and_then(|series| series.as_deref())
+                    && Some(series) != own
+                {
+                    following.push((
+                        entry.clone(),
+                        key.clone(),
+                        chapter.sha256.clone(),
+                        chapter.root_id,
+                        series,
+                    ));
+                }
+            }
+        }
+    }
+    if following.is_empty() {
+        return Ok(());
+    }
+    let held_addresses: HashSet<(String, Option<String>)> = conn
+        .prepare(
+            "SELECT s.sort_title, w.entry_libraries FROM work w
+               JOIN series s ON s.id = w.series_id
+              WHERE w.chapter_entry = 1 AND w.series_id_hand IS NOT NULL",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| format!("reading chapter entry addresses held by hand: {e}"))?;
+    for (entry, key, chapter, root, series) in following {
+        let libraries = reaching_of(&setup.reaching, root);
+        let at = chapter_entry_key(series, libraries.to_vec());
+        let address = (!libraries.is_empty()).then(|| chapter_entry::address(libraries));
+        // An admin-held entry can be found at this address or by its files.
+        // Adding a follower there would make its whole origin look held on
+        // the next derive and block the chapters that anchored.
+        if held_addresses.contains(&(series.to_owned(), address.clone()))
+            || groups
+                .get(&at)
+                .is_some_and(|group| kept_by_hand(group, hands))
+        {
+            continue;
+        }
+        groups.entry(at.clone()).or_insert_with(|| Group {
+            series: Some(series.to_owned()),
+            volume: None,
+            through: None,
+            entry: true,
+            entry_address: address,
+            editions: BTreeMap::new(),
+            shown_by: BTreeMap::new(),
+            copy_of: BTreeMap::new(),
+            automatic: BTreeMap::new(),
+            hub_hint: None,
+        });
+        move_into(groups, &chapter, &entry, &at, &key);
+    }
+    Ok(())
+}
+
+/// The merges and spares [`copy_sets::counted`] counts across all groups.
+fn counted_in(groups: &BTreeMap<GroupKey, Group>) -> (usize, usize) {
+    groups
+        .values()
         .map(copy_sets::counted)
         .fold((0, 0), |(merged, spares), (m, s)| (merged + m, spares + s))
+}
+
+/// The component of each linked loose chapter, keyed by digest. The pair's
+/// stored orientation has no bearing on which files are in the same set.
+/// A rename can leave a readable pair whose chapters no longer agree.
+/// A byte spare has no place of its own; its primary's reading applies.
+/// The store also keeps pairs after a library stops reaching both files.
+fn chapter_copy_sets<'p>(
+    groups: &BTreeMap<GroupKey, Group>,
+    pairs: &'p [ChapterPair],
+    reach: &HashMap<i64, BTreeSet<i64>>,
+) -> HashMap<&'p str, usize> {
+    let loose: HashMap<&str, &Candidate> = groups
+        .values()
+        .filter(|group| group.entry)
+        .flat_map(|group| group.editions.values().flatten())
+        .filter(|file| file.place.is_some())
+        .map(|file| (file.sha256.as_str(), file))
+        .collect();
+    let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for pair in pairs.iter().map(|pair| &pair.new) {
+        let (a, b) = (pair.chapter.as_str(), pair.other.as_str());
+        if chapter_matches::links_copies(pair)
+            && let (Some(a_file), Some(b_file)) = (loose.get(a), loose.get(b))
+            && a_file.place != Some(Place::Numberless)
+            && a_file.place == b_file.place
+            && shares_matching(a_file, b_file, reach)
+        {
+            links.entry(a).or_default().push(b);
+            links.entry(b).or_default().push(a);
+        }
+    }
+    let mut sets = HashMap::new();
+    for (set, &start) in links.keys().enumerate() {
+        if sets.contains_key(start) {
+            continue;
+        }
+        let mut pending = vec![start];
+        while let Some(digest) = pending.pop() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = sets.entry(digest) {
+                entry.insert(set);
+                pending.extend(&links[digest]);
+            }
+        }
+    }
+    sets
+}
+
+/// Each unanchored chapter can follow an anchored member of its copy set
+/// only if every anchor names the same group. The same anchor must satisfy
+/// both the library check and the chapter's series hold.
+fn followers(
+    groups: &BTreeMap<GroupKey, Group>,
+    sets: &HashMap<&str, usize>,
+    anchors: &[Anchor],
+    volumes: &VolumeFiles<'_>,
+    reach: &HashMap<i64, BTreeSet<i64>>,
+    hands: &Hands,
+) -> Vec<ChapterMove> {
+    let mut by_set: HashMap<usize, Vec<&Anchor>> = HashMap::new();
+    let mut anchored = HashSet::new();
+    for anchor in anchors {
+        let chapter = anchor.movement.chapter.as_str();
+        if let Some(&set) = sets.get(chapter) {
+            by_set.entry(set).or_default().push(anchor);
+            anchored.insert(chapter);
+        }
+    }
+    let destinations: HashMap<_, _> = by_set
+        .into_iter()
+        .filter_map(|(set, anchors)| {
+            let group = one_group(anchors.iter().map(|anchor| &anchor.movement.group))?;
+            let standing = stands_in(group, &groups[group], hands);
+            let volumes: Vec<_> = anchors
+                .iter()
+                .filter_map(|anchor| volumes.get(anchor.pair.new.other.as_str()))
+                .map(|volume| (volume.file, matching(volume.file, reach)))
+                .collect();
+            Some((set, (group, standing, volumes)))
+        })
+        .collect();
+    let mut followers = Vec::new();
+    if destinations.is_empty() {
+        return followers;
+    }
+    for (entry, group) in groups {
+        if !group.entry || kept_by_hand(group, hands) {
+            continue;
+        }
+        for (key, chapters) in &group.editions {
+            for chapter in chapters {
+                let digest = chapter.sha256.as_str();
+                if anchored.contains(digest) {
+                    continue;
+                }
+                let Some((group, standing, volumes)) =
+                    sets.get(digest).and_then(|set| destinations.get(set))
+                else {
+                    continue;
+                };
+                let chapter_reach = matching(chapter, reach);
+                if volumes.iter().any(|(volume, volume_reach)| {
+                    !chapter_reach.is_disjoint(volume_reach)
+                        && !held_outside(chapter, &volume.sha256, entry, hands, *standing)
+                }) {
+                    followers.push(ChapterMove {
+                        chapter: digest.to_owned(),
+                        entry: entry.clone(),
+                        group: (*group).clone(),
+                        key: key.clone(),
+                    });
+                }
+            }
+        }
+    }
+    followers
+}
+
+/// Measure the linked copies before reading their order. An early pass
+/// leaves the group of a set whose order could change after measuring.
+fn pick_chapter_copies(
+    conn: &Connection,
+    groups: &mut BTreeMap<GroupKey, Group>,
+    sets: &HashMap<&str, usize>,
+    setup: &Setup,
+    watch: &dyn Watch,
+    mode: Mode,
+    report: &mut DeriveReport,
+) -> Result<HashSet<String>, String> {
+    let mut unmeasured = HashSet::new();
+    if sets.is_empty() {
+        return Ok(unmeasured);
+    }
+    let editions: Vec<_> = groups
+        .values_mut()
+        .flat_map(|group| group.editions.iter_mut())
+        .filter_map(|(key, candidates)| {
+            let copies = chapter_copies(candidates, sets);
+            (!copies.is_empty()).then_some((key, candidates, copies))
+        })
+        .collect();
+    if editions.is_empty() {
+        return Ok(unmeasured);
+    }
+    if mode == Mode::Full {
+        let files = editions.iter().flat_map(|(_, candidates, sets)| {
+            sets.iter().flatten().flatten().map(|&at| &candidates[at])
+        });
+        measure_files(conn, files, &setup.frozen, watch, report)?;
+    }
+    let reading = copy_sets::Reading::unlinked(conn, &setup.frozen)?;
+    for (key, candidates, sets) in editions {
+        let mut orders = Vec::with_capacity(sets.len());
+        for copies in sets {
+            let order = copy_sets::chapter_copy_order(conn, &reading, key, candidates, &copies)?;
+            if mode == Mode::Early && order.waits {
+                unmeasured.extend(
+                    copies
+                        .iter()
+                        .flatten()
+                        .map(|&at| candidates[at].path.clone()),
+                );
+            }
+            orders.push((copies, order));
+        }
+        file_chapter_copies(candidates, orders);
+    }
+    Ok(unmeasured)
+}
+
+/// The indices of each copy's files in one chapter copy set.
+type ChapterCopies = Vec<Vec<usize>>;
+
+/// Each member of this edition in a set is its own copy.
+fn chapter_copies(candidates: &[Candidate], sets: &HashMap<&str, usize>) -> Vec<ChapterCopies> {
+    let mut by_set: BTreeMap<usize, ChapterCopies> = BTreeMap::new();
+    for (at, file) in candidates.iter().enumerate() {
+        if let Some(&set) = sets.get(file.sha256.as_str()).filter(|_| file.is_chapter()) {
+            by_set.entry(set).or_default().push(vec![at]);
+        }
+    }
+    by_set
+        .into_values()
+        .filter(|copies| copies.len() > 1)
+        .collect()
+}
+
+/// File the set's spares under its shown member, so their offsets start at
+/// that chapter.
+fn file_chapter_copies(
+    candidates: &mut Vec<Candidate>,
+    orders: Vec<(ChapterCopies, copy_sets::ChapterOrder)>,
+) {
+    let mut slots: Vec<_> = std::mem::take(candidates).into_iter().map(Some).collect();
+    for (copies, selection) in orders {
+        let [shown, rest @ ..] = selection.order.as_slice() else {
+            continue;
+        };
+        let shown = copies[*shown][0];
+        let Some(mut file) = slots[shown].take() else {
+            continue;
+        };
+        for candidate in rest
+            .iter()
+            .filter(|copy| !selection.shown_beside.contains(copy))
+            .filter_map(|&copy| slots[copies[copy][0]].take())
+        {
+            copy_sets::file_spare(
+                &mut file.spares,
+                copy_sets::Spare {
+                    candidate,
+                    how: How::Name,
+                    pair: None,
+                    unless_home: None,
+                    pages_before: 0,
+                    copy_chapter: Some(true),
+                },
+            );
+        }
+        slots[shown] = Some(file);
+    }
+    candidates.extend(slots.into_iter().flatten());
 }
 
 /// File each edition placed chapters joined that holds a copy of the volume
@@ -138,17 +543,87 @@ fn file_joined(
     Ok(())
 }
 
-/// The works an admin gave a series by hand, read by the digests of the
-/// members they hold. A hand title or volume is not read, as it titles or
-/// numbers its work and leaves the series of the chapters in it alone (§4
-/// "Hand wins").
+/// Set `Spare.pages_before` for each anchored chapter that [`file_joined`]
+/// filed as a spare of its volume's shown copy so its reader opens the volume
+/// page its pair found, keeping its copy's offset where the pair has no run or
+/// page counts that disagree with either file.
+fn place_spare_chapters(groups: &mut BTreeMap<GroupKey, Group>, anchors: &[Anchor]) {
+    for anchor in anchors {
+        let pair = &anchor.pair.new;
+        let Some(&(chap, vol)) = pair
+            .runs
+            .iter()
+            .min_by_key(|(chap, _)| (chap.start, chap.end))
+        else {
+            continue;
+        };
+        let Some(candidates) = groups
+            .get_mut(&anchor.movement.group)
+            .and_then(|group| group.editions.get_mut(&anchor.movement.key))
+        else {
+            continue;
+        };
+        // Only editions whose shown copy is the volume itself; a chapter
+        // edition's spares sit on another chapter, not on a volume file.
+        if candidates.iter().any(Candidate::is_chapter) {
+            continue;
+        }
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| super::page_order(&candidates[a], &candidates[b]));
+        let mut before = 0_u32;
+        let mut volume = None;
+        let mut holder_starts = vec![0_u32; candidates.len()];
+        for idx in order {
+            holder_starts[idx] = before;
+            let file = &candidates[idx];
+            if volume.is_none() && file.sha256 == pair.other {
+                volume = Some((before, file.pages));
+            }
+            before = before.saturating_add(file.pages);
+        }
+        let Some((volume_offset, volume_pages)) = volume else {
+            continue;
+        };
+        if pair.other_pages != volume_pages || vol.end >= volume_pages {
+            continue;
+        }
+        let target = volume_offset
+            .saturating_add(vol.start)
+            .saturating_sub(chap.start);
+        for (idx, member) in candidates.iter_mut().enumerate() {
+            let holder_start = holder_starts[idx];
+            for spare in &mut member.spares {
+                if spare.candidate.sha256 == anchor.movement.chapter
+                    && pair.chapter_pages == spare.candidate.pages
+                    && chap.end < spare.candidate.pages
+                {
+                    spare.pages_before = target.saturating_sub(holder_start);
+                }
+            }
+        }
+    }
+}
+
+/// Works an admin gave a series by hand, keyed by file digest. A hand title or
+/// volume is ignored (§4 "Hand wins"). A join guest is kept apart: the store
+/// holds the last derive's joins, so a guest reads its stored host's hand only
+/// while this derive joins it ([`stands_in`]; switching hosts in one derive
+/// reads the old host's hand until the next), and a chapter there through the
+/// guest is not held by it ([`held_in`]), to leave with the guest.
 #[derive(Default)]
 struct Hands {
-    /// Every such work's series, the one its `series_id` reads from the
-    /// hand's, by the digest of each member it holds.
-    series: HashMap<String, BTreeSet<String>>,
+    /// The series each such work stands in, the one its `series_id` reads from
+    /// the hand's, by work, under the digest of each member it holds that is
+    /// no guest.
+    series: HashMap<String, BTreeMap<i64, String>>,
     /// The digest of each member a chapter entry's such work holds.
     entries: HashSet<String>,
+    /// As `series`, of each such work a file is a guest on: every file of an
+    /// edition a join brought, the copies it sets aside included, as a
+    /// chapter's pair may name any copy. Where a guest shares its host's key
+    /// and is the copy shown, the host's own file is one of those set aside,
+    /// so it is listed as a guest too.
+    guests: HashMap<String, BTreeMap<i64, String>>,
 }
 
 impl Hands {
@@ -156,25 +631,39 @@ impl Hands {
     ///
     /// If the store refuses the read.
     fn read(conn: &Connection) -> Result<Self, String> {
-        let rows: Vec<(String, String, bool)> = conn
+        let rows: Vec<(String, i64, String, bool, bool)> = conn
             .prepare(
-                "SELECT m.sha256, s.sort_title, w.chapter_entry FROM member m
+                "SELECT m.sha256, w.id, s.sort_title, w.chapter_entry, e.joined_by IS NOT NULL
+                   FROM member m
                    JOIN edition e ON e.id = m.edition_id
                    JOIN work w ON w.id = e.work_id
                    JOIN series s ON s.id = w.series_id
-                  WHERE w.series_id_hand IS NOT NULL",
+                  WHERE w.series_id_hand IS NOT NULL
+                  UNION ALL
+                 SELECT c.sha256, w.id, s.sort_title, w.chapter_entry, 1
+                   FROM spare c
+                   JOIN edition e ON e.id = c.edition_id
+                   JOIN work w ON w.id = e.work_id
+                   JOIN series s ON s.id = w.series_id
+                  WHERE w.series_id_hand IS NOT NULL AND e.joined_by IS NOT NULL",
             )
             .and_then(|mut stmt| {
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect()
+                stmt.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect()
             })
             .map_err(|e| format!("reading which works an admin gave a series: {e}"))?;
         let mut hands = Self::default();
-        for (sha256, series, entry) in rows {
+        for (sha256, work, series, entry, guest) in rows {
+            if guest {
+                hands.guests.entry(sha256).or_default().insert(work, series);
+                continue;
+            }
             if entry {
                 hands.entries.insert(sha256.clone());
             }
-            hands.series.entry(sha256).or_default().insert(series);
+            hands.series.entry(sha256).or_default().insert(work, series);
         }
         Ok(hands)
     }
@@ -199,35 +688,61 @@ fn kept_by_hand(entry: &Group, hands: &Hands) -> bool {
     files(entry).any(|file| hands.entries.contains(&file.sha256))
 }
 
-/// The series a held chapter anchors in, `None` where nothing holds it (§4
-/// "Hand wins"): where its file sits in a volume's work an admin gave a
-/// series, the series that work stands in, as the work shows the hand's
-/// series whatever its rules read; else, where a rule's literal `set_series`
-/// named its series, its entry's, which is that series. A chapter whose file
-/// sits in an entry's work an admin gave a series never comes here: its
-/// entry keeps it ([`kept_by_hand`]).
+/// The series `chapter` is held in against an anchor in the volume file of
+/// digest `volume`, `None` where nothing holds it (§4 "Hand wins"): that of a
+/// volume's work its file sits in which an admin gave one, as the work shows
+/// the hand's series whatever its rules read, unless `volume` is a guest on
+/// that work, as the chapter goes where the guest it came with goes; else, by
+/// a rule's literal `set_series`, its entry's. A chapter in an entry's work an
+/// admin gave a series never comes here: its entry keeps it ([`kept_by_hand`]).
 fn held_in<'a>(
     chapter: &Candidate,
+    volume: &str,
     entry: &'a GroupKey,
     hands: &'a Hands,
 ) -> Option<BTreeSet<&'a str>> {
-    match hands.series.get(&chapter.sha256) {
-        Some(series) => Some(series.iter().map(String::as_str).collect()),
-        None => chapter
+    let guest_on = hands.guests.get(volume);
+    let by_hand: BTreeSet<&str> = hands
+        .series
+        .get(&chapter.sha256)
+        .into_iter()
+        .flatten()
+        .filter(|(work, _)| !guest_on.is_some_and(|works| works.contains_key(work)))
+        .map(|(_, series)| series.as_str())
+        .collect();
+    if by_hand.is_empty() {
+        chapter
             .held_by_rule
-            .then(|| entry.0.as_deref().into_iter().collect()),
+            .then(|| entry.0.as_deref().into_iter().collect())
+    } else {
+        Some(by_hand)
     }
 }
 
-/// The series a volume group's work stands in: an admin's hand series where
-/// its files sit in works that stand in one, as `joins::held` reads where a
-/// group stands, else the series its files' names read. `None` where they
-/// sit in works an admin gave two series, which no held chapter takes as its
-/// own.
+fn held_outside(
+    chapter: &Candidate,
+    volume: &str,
+    entry: &GroupKey,
+    hands: &Hands,
+    standing: Option<&str>,
+) -> bool {
+    held_in(chapter, volume, entry, hands)
+        .is_some_and(|series| !standing.is_some_and(|at| series.contains(at)))
+}
+
+/// The series a volume group stands in: its files' hand series (matching
+/// `joins::held`), else the series its files' names read. A guest reads its
+/// stored host's hand only while this derive joins it (`joined_by`), not by
+/// the store alone on a split (so switching hosts in one derive reads the old
+/// host's hand until the next). `None` when files sit in works an admin gave
+/// two series, which no held chapter takes as its own.
 fn stands_in<'a>(at: &'a GroupKey, group: &Group, hands: &'a Hands) -> Option<&'a str> {
     let standing: BTreeSet<&str> = files(group)
-        .filter_map(|file| hands.series.get(&file.sha256))
-        .flatten()
+        .flat_map(|file| {
+            let as_guest = file.joined_by.and_then(|_| hands.guests.get(&file.sha256));
+            hands.series.get(&file.sha256).into_iter().chain(as_guest)
+        })
+        .flat_map(BTreeMap::values)
         .map(String::as_str)
         .collect();
     match standing.len() {
@@ -235,6 +750,54 @@ fn stands_in<'a>(at: &'a GroupKey, group: &Group, hands: &'a Hands) -> Option<&'
         1 => standing.into_iter().next(),
         _ => None,
     }
+}
+
+struct VolumeFile<'a> {
+    group: &'a GroupKey,
+    file: &'a Candidate,
+    /// Whether an edition shows this file as a member rather than holding it
+    /// only as a spare.
+    shown: bool,
+}
+
+type VolumeFiles<'a> = HashMap<&'a str, VolumeFile<'a>>;
+
+/// The volume files a pair can name, including spares but excluding chapters
+/// already grouped beside a volume or in a range book.
+fn volume_files<'a>(groups: &'a BTreeMap<GroupKey, Group>) -> VolumeFiles<'a> {
+    let mut volumes: VolumeFiles<'_> = HashMap::new();
+    for (at, group) in groups {
+        if !group.entry && group.volume.is_some() && group.through.is_none() {
+            let mut record = |file: &'a Candidate, shown: bool| {
+                if file.is_chapter() {
+                    return;
+                }
+                volumes
+                    .entry(file.sha256.as_str())
+                    .and_modify(|existing| {
+                        if shown && !existing.shown {
+                            *existing = VolumeFile {
+                                group: at,
+                                file,
+                                shown,
+                            };
+                        }
+                    })
+                    .or_insert(VolumeFile {
+                        group: at,
+                        file,
+                        shown,
+                    });
+            };
+            for candidate in group.editions.values().flatten() {
+                record(candidate, true);
+                for spare in &candidate.spares {
+                    record(&spare.candidate, false);
+                }
+            }
+        }
+    }
+    volumes
 }
 
 /// Each loose chapter's anchor, by its digest: the best of its pairs that
@@ -247,81 +810,78 @@ fn stands_in<'a>(at: &'a GroupKey, group: &Group, hands: &'a Hands) -> Option<&'
 /// ([`kept_by_hand`]), nor one tied at the best C whose name reads neither volume.
 fn anchors(
     groups: &BTreeMap<GroupKey, Group>,
+    volumes: &VolumeFiles<'_>,
     reach: &HashMap<i64, BTreeSet<i64>>,
     pairs: &[ChapterPair],
     hands: &Hands,
 ) -> Vec<Anchor> {
     let mut loose: HashMap<&str, (&GroupKey, &str, &Candidate)> = HashMap::new();
-    let mut volumes: HashMap<&str, (&GroupKey, &Candidate)> = HashMap::new();
     let mut stands: BTreeMap<&GroupKey, Option<&str>> = BTreeMap::new();
     for (at, group) in groups {
-        if group.entry {
-            if kept_by_hand(group, hands) {
-                continue;
-            }
-        } else {
+        if !group.entry {
             stands.insert(at, stands_in(at, group, hands));
+            continue;
+        }
+        if kept_by_hand(group, hands) {
+            continue;
         }
         for (key, candidates) in &group.editions {
-            for candidate in candidates {
-                if group.entry {
-                    if candidate.place.is_some() {
-                        loose.entry(candidate.sha256.as_str()).or_insert((
-                            at,
-                            key.as_str(),
-                            candidate,
-                        ));
-                    }
-                } else if group.volume.is_some() && group.through.is_none() {
-                    let files = std::iter::once(candidate)
-                        .chain(candidate.spares.iter().map(|spare| &spare.candidate));
-                    for file in files.filter(|file| !file.is_chapter()) {
-                        volumes.entry(file.sha256.as_str()).or_insert((at, file));
-                    }
-                }
+            for candidate in candidates
+                .iter()
+                .filter(|candidate| candidate.place.is_some())
+            {
+                loose
+                    .entry(candidate.sha256.as_str())
+                    .or_insert((at, key.as_str(), candidate));
             }
         }
     }
     // Each chapter's anchors at the best C read so far.
     let mut best: BTreeMap<&str, Vec<Anchor>> = BTreeMap::new();
-    for pair in pairs.iter().map(|pair| &pair.new) {
+    for stored in pairs {
+        let pair = &stored.new;
         if !chapter_matches::anchors(pair) {
             continue;
         }
-        let (Some(&(entry, key, chapter)), Some(&(group, volume))) = (
+        let (Some(&(entry, key, chapter)), Some(volume)) = (
             loose.get(pair.chapter.as_str()),
             volumes.get(pair.other.as_str()),
         ) else {
             continue;
         };
+        let (group, volume) = (volume.group, volume.file);
         // A pair applies only where one library with matching on reaches
         // both its files, as a volume pair does (the chapters design's "One
         // library"). Read here, as the store keeps a pair past a library's
         // switch to matching off and past a directory's link or unlink.
-        if matching(chapter, reach).is_disjoint(&matching(volume, reach)) {
+        if !shares_matching(chapter, volume, reach) {
             continue;
         }
         // Before the best C is read, so a held chapter takes its best pair
         // inside its series however much better one outside it scores.
-        if held_in(chapter, entry, hands).is_some_and(|series| {
-            !stands
-                .get(group)
-                .copied()
-                .flatten()
-                .is_some_and(|at| series.contains(at))
-        }) {
+        if held_outside(
+            chapter,
+            &pair.other,
+            entry,
+            hands,
+            stands.get(group).copied().flatten(),
+        ) {
             continue;
         }
         let anchor = Anchor {
-            chapter: pair.chapter.clone(),
-            volume: pair.other.clone(),
-            c: pair.c,
-            entry: entry.clone(),
-            group: group.clone(),
-            key: key.to_owned(),
+            movement: ChapterMove {
+                chapter: pair.chapter.clone(),
+                entry: entry.clone(),
+                group: group.clone(),
+                key: key.to_owned(),
+            },
+            pair: stored.clone(),
         };
         let at_best = best.entry(pair.chapter.as_str()).or_default();
-        match at_best.first().map(|first| anchor.c.total_cmp(&first.c)) {
+        match at_best
+            .first()
+            .map(|first| anchor.pair.new.c.total_cmp(&first.pair.new.c))
+        {
             Some(Ordering::Less) => {}
             Some(Ordering::Equal) => at_best.push(anchor),
             None | Some(Ordering::Greater) => *at_best = vec![anchor],
@@ -335,7 +895,7 @@ fn anchors(
             // of one of them; no other number may (O765), so a name reading
             // neither leaves the chapter waiting in its entry. A name never
             // weighs against a higher C: only anchors at the best reach here.
-            let tied = if one_group(&tied) {
+            let tied = if one_group(tied.iter().map(|anchor| &anchor.movement.group)).is_some() {
                 tied
             } else {
                 let read = loose.get(chapter)?.2.volume_hint?.to_bits();
@@ -343,28 +903,36 @@ fn anchors(
                     .into_iter()
                     .filter(|anchor| {
                         groups
-                            .get(&anchor.group)
+                            .get(&anchor.movement.group)
                             .and_then(|group| group.volume)
                             .map(f64::to_bits)
                             == Some(read)
                     })
                     .collect();
-                if !one_group(&named) {
-                    return None;
-                }
+                one_group(named.iter().map(|anchor| &anchor.movement.group))?;
                 named
             };
-            // The smallest digest among copies of one volume, so every derive
-            // agrees.
-            tied.into_iter().min_by(|a, b| a.volume.cmp(&b.volume))
+            // Among copies of one volume, prefer a copy its edition shows,
+            // then the smallest digest, so every derive agrees and aligns from
+            // the shown copy.
+            let is_shown = |anchor: &Anchor| {
+                volumes
+                    .get(anchor.pair.new.other.as_str())
+                    .is_some_and(|volume| volume.shown)
+            };
+            tied.into_iter().min_by(|a, b| {
+                is_shown(b)
+                    .cmp(&is_shown(a))
+                    .then_with(|| a.pair.new.other.cmp(&b.pair.new.other))
+            })
         })
         .collect()
 }
 
-/// Whether `tied` names one group, and at least one anchor.
-fn one_group(tied: &[Anchor]) -> bool {
-    tied.first()
-        .is_some_and(|first| tied.iter().all(|anchor| anchor.group == first.group))
+/// The group named by every anchor, if they agree and there is at least one.
+fn one_group<'a>(mut groups: impl Iterator<Item = &'a GroupKey>) -> Option<&'a GroupKey> {
+    let first = groups.next()?;
+    groups.all(|group| group == first).then_some(first)
 }
 
 /// The libraries with matching on ([`crate::matches::reach`]) that reach
@@ -378,42 +946,46 @@ fn matching(file: &Candidate, reach: &HashMap<i64, BTreeSet<i64>>) -> BTreeSet<i
         .collect()
 }
 
-/// The anchored chapter out of its entry's edition, and that edition's pick
-/// with it once it holds nothing, into its volume's group under its key.
-/// Whether it moved.
-fn move_into(groups: &mut BTreeMap<GroupKey, Group>, anchor: &Anchor) -> bool {
-    if !groups.contains_key(&anchor.group) {
-        return false;
+fn shares_matching(a: &Candidate, b: &Candidate, reach: &HashMap<i64, BTreeSet<i64>>) -> bool {
+    !matching(a, reach).is_disjoint(&matching(b, reach))
+}
+
+/// The chapter out of its entry's edition, and that edition's pick
+/// with it once it holds nothing, into its destination group under its key.
+/// Return the moved chapter for the originating directory's tally.
+fn move_into<'a>(
+    groups: &'a mut BTreeMap<GroupKey, Group>,
+    chapter: &str,
+    entry: &GroupKey,
+    group: &GroupKey,
+    key: &str,
+) -> Option<&'a Candidate> {
+    if !groups.contains_key(group) {
+        return None;
     }
-    let Some(entry) = groups.get_mut(&anchor.entry) else {
-        return false;
-    };
-    let Some(candidates) = entry.editions.get_mut(&anchor.key) else {
-        return false;
-    };
-    let Some(at) = candidates
+    let entry = groups.get_mut(entry)?;
+    let candidates = entry.editions.get_mut(key)?;
+    let at = candidates
         .iter()
-        .position(|candidate| candidate.sha256 == anchor.chapter)
-    else {
-        return false;
-    };
+        .position(|candidate| candidate.sha256 == chapter)?;
     let chapter = candidates.remove(at);
     if candidates.is_empty() {
-        entry.editions.remove(&anchor.key);
-        entry.shown_by.remove(&anchor.key);
-        entry.copy_of.remove(&anchor.key);
-        entry.automatic.remove(&anchor.key);
+        entry.editions.remove(key);
+        entry.shown_by.remove(key);
+        entry.copy_of.remove(key);
+        entry.automatic.remove(key);
     }
-    let Some(volume) = groups.get_mut(&anchor.group) else {
-        return false;
-    };
-    volume
+    let candidates = groups
+        .get_mut(group)?
         .editions
-        .entry(anchor.key.clone())
-        .or_default()
-        .push(chapter);
-    true
+        .entry(key.to_owned())
+        .or_default();
+    candidates.push(chapter);
+    candidates.last()
 }
+
+mod alignments;
+pub(super) use alignments::write_chapter_alignments;
 
 #[cfg(test)]
 pub(in crate::derive) mod tests;
