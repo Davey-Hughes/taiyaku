@@ -753,37 +753,78 @@ it('keeps the fullscreen comic visible through the next volume’s fetch and dec
   )
 })
 
-it('hands off without finishing a comic while half of its last pair is held', async () => {
-  const last = deferred<number>()
-  const { answered } = await artwork('*/held-pair-*/*/pages/*', (url) =>
-    /held-pair-1\/raw\/pages\/3\b/.test(url) ? last.promise : 200,
+it.each(['held', 'half drawn'] as const)(
+  'hands off without finishing a comic while one half of its last pair has not come, the pair %s',
+  async (pair) => {
+    const stem = pair === 'held' ? 'held-pair' : 'half-pair'
+    if (pair === 'half drawn') {
+      // Pages paint as they arrive with the Prefetch module off.
+      localStorage.setItem(
+        'taiyaku.prefs.prefetch',
+        JSON.stringify({ enabled: false }),
+      )
+    }
+    const last = deferred<number>()
+    let otherAsked = false
+    const { answered } = await artwork(`*/${stem}-*/*/pages/*`, (url) => {
+      if (url.includes(`/${stem}-1/raw/pages/2?`)) otherAsked = true
+      return url.includes(`/${stem}-1/raw/pages/3?`) ? last.promise : 200
+    })
+    const view = await open({ kind: 'read', slot: 3, twoPages: true, stem })
+    const images = () => [...view.active()!.querySelectorAll('img')]
+    const drawn = () =>
+      images().map((image) => [image.alt, image.naturalWidth > 0])
+    if (pair === 'held') {
+      await settleUntil(
+        'the other page of the final pair was asked for',
+        () => otherAsked,
+        4000,
+      )
+      await frames()
+    } else {
+      await settleUntil(
+        'one page of the final pair has drawn',
+        () => images().some((image) => image.naturalWidth > 0),
+        4000,
+      )
+    }
+    expect(drawn()).toEqual([
+      ['page 3', pair === 'half drawn'],
+      ['page 4', false],
+    ])
+    await press('ArrowRight')
+    await click(view.armed()!)
+    await settleUntil(
+      'next comic promoted',
+      () => view.url() === view.address(2),
+      4000,
+    )
+    expect(view.writes.filter(({ slug }) => slug === `${stem}-1`)).toEqual([])
+    last.resolve(200)
+    await answered
+  },
+)
+
+it('reports a next volume whose opening pair has a page that cannot be loaded', async () => {
+  await artwork('*/broken-pair-*/*/pages/*', (url) =>
+    url.includes('/broken-pair-2/raw/pages/1?') ? 404 : 200,
   )
   const view = await open({
     kind: 'read',
     slot: 3,
     twoPages: true,
-    stem: 'held-pair',
+    stem: 'broken-pair',
   })
-  const images = () => [...view.active()!.querySelectorAll('img')]
-  await settleUntil(
-    'one page of the final pair has drawn',
-    () =>
-      images().some(
-        (image) => image.alt === 'page 3' && image.naturalWidth > 0,
-      ),
-    4000,
-  )
-  expect(images().find((image) => image.alt === 'page 4')?.complete).toBe(false)
   await press('ArrowRight')
   await click(view.armed()!)
+  const dialog = () => view.host.querySelector('[role="dialog"]')
   await settleUntil(
-    'next comic promoted',
-    () => view.url() === view.address(2),
+    'the failed opening was reported',
+    () => !!dialog()?.textContent?.includes('Could not open'),
     4000,
   )
-  expect(view.writes.filter(({ slug }) => slug === 'held-pair-1')).toEqual([])
-  last.resolve(200)
-  await answered
+  expect(dialog()?.textContent).toContain('The first page could not be loaded.')
+  expect(view.url()).toBe(view.address(1))
 })
 
 it('hands off without finishing an EPUB with a broken trailing illustration', async () => {

@@ -142,8 +142,8 @@ export function createDecodeQueue(max: number): DecodeQueue {
  * function has no say over whether a caller keeps the *same* `PageView`
  * mounted across a change, only over what that instance shows once its
  * `src` prop changes. A caller that remounts a fresh instance instead gets
- * none of the above — `useState(src)`'s initial value is the new, undecoded
- * source, with no decode gate in the way of the first paint. `App.tsx`'s
+ * none of the above unless it sets `PageView`'s `holdFirst`: without it the
+ * first source is painted undecoded, with no gate in the way. `App.tsx`'s
  * two-page layout keeps the same instances mounted across a turn that changes
  * a group's shape (a joined spread interrupting or resuming pairing); see
  * `pairing.ts`'s `cellsFor`.

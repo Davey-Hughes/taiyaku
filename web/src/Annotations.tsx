@@ -528,10 +528,10 @@ export function PageAnnotations({
   version?: unknown
   /**
    * Which edge of its own element this page's artwork is pulled to —
-   * `fit.ts`'s `ArtworkHug`, the same value `App.tsx` hands the `PageView`
-   * underneath. Part of *where the artwork is*, so it belongs to the
-   * measurement rather than to the drawing: `'centre'` by default, and only a
-   * real two-page pair's two cells pass anything else.
+   * `fit.ts`'s `ArtworkHug`, the value the `PageView` underneath draws this
+   * page with once the turn to it is drawn. Part of *where the artwork is*, so
+   * it belongs to the measurement rather than to the drawing: `'centre'` by
+   * default, and only a real two-page pair's two cells pass anything else.
    */
   hug?: ArtworkHug
   /**

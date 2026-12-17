@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { MemoryRouter } from 'react-router'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { GateContext, type Gated } from '../src/gate'
 import type { Position } from '../src/resolver'
@@ -654,6 +654,201 @@ describe('two-page spread sizing and RTL solo placement (O892, O893)', () => {
     })
   })
 
+  it('opened cold on a pair, draws neither page until both have decoded, then both in one frame, with the second cell’s note over its own page', async () => {
+    ports.pageArtwork = true
+    ports.getNotes.mockResolvedValue({
+      doc: {
+        work: WORK,
+        notes: [
+          {
+            id: 'note-first-page',
+            edition: 'raw',
+            slot: 0,
+            region: { x: 0.1, y: 0.2, w: 0.4, h: 0.3 },
+            body: 'first page note',
+            created: '2026-01-01T00:00:00.000Z',
+            updated: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+      etag: 'n1',
+    })
+    // Page 2, the left cell's, decodes only once the test lets it.
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const decoded: string[] = []
+    const decode = HTMLImageElement.prototype.decode
+    const spy = vi
+      .spyOn(HTMLImageElement.prototype, 'decode')
+      .mockImplementation(async function (this: HTMLImageElement) {
+        const title = decodeURIComponent(this.src).match(/page \d+/)?.[0] ?? ''
+        if (title === 'page 1') await held
+        await decode.call(this)
+        decoded.push(title)
+      })
+    onTestFinished(() => spy.mockRestore())
+
+    /** How many pages are painted: shown, with a source that has loaded. */
+    const painted = () =>
+      [
+        ...document.querySelectorAll<HTMLImageElement>(
+          '[data-reader-page] img',
+        ),
+      ].filter(
+        (img) =>
+          getComputedStyle(img).visibility === 'visible' &&
+          img.complete &&
+          img.naturalWidth > 0,
+      ).length
+    const noted = () =>
+      document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Note: first page note"]',
+      )
+    const frame = () => new Promise((r) => requestAnimationFrame(r))
+
+    await reader('rtl', 0)
+    await outsideAct(async () => {
+      await until(() => decoded.includes('page 0'))
+      // Frames enough for the decoded half to have been drawn on its own.
+      const waiting: number[] = []
+      for (let i = 0; i < 10; i++) {
+        await frame()
+        waiting.push(painted())
+      }
+      expect(new Set(waiting)).toEqual(new Set([0]))
+      expect(noted()).toBeNull()
+
+      const after: number[] = []
+      release()
+      const deadline = performance.now() + 2000
+      while (painted() < 2 && performance.now() < deadline) {
+        await frame()
+        after.push(painted())
+      }
+      expect(after.at(-1)).toBe(2)
+      expect(after).not.toContain(1)
+
+      await until(() => noted() !== null)
+      const tab = noted()!.getBoundingClientRect()
+      expect(tab.left).toBeGreaterThanOrEqual(700)
+      expect(tab.right).toBeLessThanOrEqual(1440)
+    })
+  })
+
+  // The pair comes back at the place it left, so the record of what is drawn
+  // already names both its pages when its cells mount and hold.
+  it.each(['One page', 'Scroll through the pages'])(
+    'keeps a note over its own page through %s and back to two pages',
+    async (away) => {
+      ports.pageArtwork = true
+      ports.getNotes.mockResolvedValue({
+        doc: {
+          work: WORK,
+          notes: [
+            {
+              id: 'note-first-page',
+              edition: 'raw',
+              slot: 0,
+              region: { x: 0.1, y: 0.2, w: 0.4, h: 0.3 },
+              body: 'first page note',
+              created: '2026-01-01T00:00:00.000Z',
+              updated: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        },
+        etag: 'n1',
+      })
+      const tabLeft = () =>
+        document
+          .querySelector('button[aria-label="Note: first page note"]')
+          ?.getBoundingClientRect().left
+      await reader('rtl', 0)
+      await outsideAct(async () => {
+        await until(() => (tabLeft() ?? 0) >= 700)
+        const at = tabLeft()
+        await userEvent.keyboard('{Tab}')
+        ;(await button(away)).click()
+        await until(() => tabLeft() !== at)
+        ;(await button('Two pages')).click()
+        await reads('page 2 | page 1', 'back in two pages')
+        await until(() => tabLeft() === at)
+      })
+    },
+  )
+
+  // Every state the page area is left in is read, commit by commit: a frame
+  // between two commits is drawn, however soon the second one follows.
+  it.each(['ltr', 'rtl'] as const)(
+    'turns from one group to the next in one step, whatever their shapes, %s',
+    async (reading) => {
+      ports.pageArtwork = true
+      useEdition(
+        [
+          { page: 0 },
+          { page: 1 },
+          { page: 2, half: 'L' },
+          { page: 2, half: 'R' },
+          { page: 3 },
+          { page: 4 },
+          { page: 5 },
+          { page: 6 },
+        ],
+        7,
+      )
+      /** What is on screen: each shown cell's page, box and the edge its page is pulled to. */
+      const state = () =>
+        [
+          ...document.querySelectorAll<HTMLImageElement>(
+            '[data-reader-page] img',
+          ),
+        ]
+          .map((img) => {
+            const box = img.parentElement!.getBoundingClientRect()
+            if (img.closest('[aria-hidden="true"]') || box.width === 0)
+              return ''
+            const title = decodeURIComponent(
+              img.getAttribute('src') ?? '',
+            ).match(/page \d+/)?.[0]
+            return `${title} ${Math.round(box.left)}+${Math.round(box.width)} ${img.style.objectPosition}`
+          })
+          .filter((cell) => cell !== '')
+          .join(' | ')
+
+      // A break before the last slot leaves each of the last two pages alone.
+      await reader(reading, 0, [7])
+      const on = reading === 'ltr' ? '{ArrowRight}' : '{ArrowLeft}'
+      const back = reading === 'ltr' ? '{ArrowLeft}' : '{ArrowRight}'
+      const area = document.querySelector('[data-reader-page]') as HTMLElement
+      await outsideAct(async () => {
+        await until(
+          () => state().includes('page 0') && state().includes('page 1'),
+        )
+        const turns: string[][] = []
+        for (const key of [on, on, on, on, back, back, back, back]) {
+          const before = state()
+          const seen = [before]
+          const observer = new MutationObserver(() => {
+            const now = state()
+            if (now !== seen.at(-1)) seen.push(now)
+          })
+          observer.observe(area, { subtree: true, attributes: true })
+          await userEvent.keyboard(key)
+          await until(() => state() !== before)
+          await new Promise((r) => setTimeout(r, 150))
+          observer.disconnect()
+          turns.push(seen)
+        }
+        expect(turns.map((seen) => seen.length)).toEqual(Array(8).fill(2))
+        // Pair, spread, pair, lone page, lone page, and the same way back.
+        expect(turns.map((seen) => seen[1].split(' | ').length)).toEqual([
+          1, 2, 1, 1, 1, 2, 1, 2,
+        ])
+      })
+    },
+  )
+
   it('fetches an ordinary pair at ?w=1024 and a joined spread at ?w=1536 spanning full width in two-page mode (O892)', async () => {
     useEdition(
       [
@@ -673,6 +868,8 @@ describe('two-page spread sizing and RTL solo placement (O892, O893)', () => {
         ),
       ]
       expect(pairImgs).toHaveLength(2)
+      // The words come at once; the pair's sources once both have decoded.
+      await until(() => pairImgs.every((img) => img.hasAttribute('src')))
       for (const img of pairImgs) {
         expect(img.getAttribute('src')).toContain('?w=1024')
       }
