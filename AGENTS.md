@@ -17,7 +17,11 @@ comes next. This file adds the conventions and traps they leave out.
 - `TAIYAKU_CORPUS` points the gate at a local directory of real archives for
   the standing corpus checks. Published pages are never committed; fixtures
   are generated or transcribed.
-- No CI job builds `clients/ios/`; its README gives the build and tests.
+- `.forgejo/workflows/ios.yml` runs the `TaiyakuKit` SwiftPM unit tests (with
+  `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping the loopback cookie test) and an
+  XcodeGen iOS Simulator app build on an optional macOS runner; it does not gate
+  merges or `ci.yml`. Simulator tests and the loopback cookie test stay local
+  (`clients/ios/README.md`).
 - In a second worktree, copy `web/node_modules` rather than symlinking it:
   the fonts and licence texts resolve inside it, and Vite will not serve
   them through a link.
