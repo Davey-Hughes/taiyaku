@@ -26,18 +26,27 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let protocolClasses: [AnyClass]?
     private var sessionsByFingerprint: [String: ManagedSession] = [:]
 
     /// Ephemeral session that disables cookie storage and transmission completely.
     public let cookieLessSession: URLSession
 
-    public init() {
+    public convenience init() {
+        self.init(protocolClasses: nil)
+    }
+
+    init(protocolClasses: [AnyClass]?) {
+        self.protocolClasses = protocolClasses
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
+        if let protocolClasses {
+            config.protocolClasses = protocolClasses
+        }
         self.cookieLessSession = URLSession(configuration: config)
     }
 
@@ -80,6 +89,9 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.httpShouldSetCookies = true
             config.httpCookieAcceptPolicy = .onlyFromMainDocumentDomain
+            if let protocolClasses {
+                config.protocolClasses = protocolClasses
+            }
             let created = ManagedSession(session: URLSession(configuration: config))
             sessionsByFingerprint[fingerprint] = created
             return created

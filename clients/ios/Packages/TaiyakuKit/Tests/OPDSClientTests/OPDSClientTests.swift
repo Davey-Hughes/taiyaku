@@ -1950,7 +1950,13 @@ struct OPDSClientTests {
         #expect(snapshot[7].cachePolicy == .reloadIgnoringLocalCacheData)
     }
 
-    @Test func testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession() async throws {
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["TAIYAKU_SKIP_LOOPBACK_TESTS"] != "1",
+            "Skipped when TAIYAKU_SKIP_LOOPBACK_TESTS=1 because the sandboxed macOS runner blocks 127.0.0.1; run locally when AuthenticatedSessionPool or cookie handling changes."
+        )
+    )
+    func testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession() async throws {
         let authA = "Basic \(Data("alice:secretA-\(UUID().uuidString)".utf8).base64EncodedString())"
         let authB = "Basic \(Data("bob:secretB-\(UUID().uuidString)".utf8).base64EncodedString())"
         let sessionCookieA = "KOMGA-SESSION=session-a-\(UUID().uuidString)"
@@ -2076,14 +2082,21 @@ struct OPDSClientTests {
     }
 
     @Test func testAuthenticatedSessionPoolConcurrentInvalidationDoesNotCrashInFlightRequests() async throws {
-        let server = try LoopbackHTTPServer { _, _ in
-            (200, ["Content-Type": "text/plain"], Data("ok".utf8))
+        let host = "opds-pool-\(UUID().uuidString.lowercased()).local"
+        OPDSMockURLProtocol.register(host: host) { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/plain"]
+            )!
+            return (response, Data("ok".utf8))
         }
-        defer { server.stop() }
+        defer { OPDSMockURLProtocol.unregister(host: host) }
 
-        let pool = AuthenticatedSessionPool()
+        let pool = AuthenticatedSessionPool(protocolClasses: [OPDSMockURLProtocol.self])
         let auth = "Basic \(Data("stress:secret-\(UUID().uuidString)".utf8).base64EncodedString())"
-        let url = URL(string: "http://127.0.0.1:\(server.port)/ping")!
+        let url = URL(string: "http://\(host)/ping")!
 
         try await withThrowingTaskGroup(of: Int.self) { group in
             for _ in 0..<24 {
