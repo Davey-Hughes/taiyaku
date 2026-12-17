@@ -278,6 +278,7 @@ public enum BookThemeCSSGenerator {
               margin: 0 !important;
               padding: 0 !important;
               overflow-y: hidden !important;
+              position: relative !important;
               -webkit-text-size-adjust: none !important;
             }
             body {
@@ -525,7 +526,18 @@ public enum BookThemeCSSGenerator {
           }
 
           function getDocScrollHeight() {
-            return document.documentElement ? (document.documentElement.scrollHeight || 0) : 0;
+            var rootSH = document.documentElement ? (document.documentElement.scrollHeight || 0) : 0;
+            var bodySH = document.body ? (document.body.scrollHeight || 0) : 0;
+            return Math.max(rootSH, bodySH);
+          }
+
+          function isDocumentRTL() {
+            if (state.isVertical) { return true; }
+            if (typeof window.getComputedStyle !== 'function') { return false; }
+            var bodyDir = document.body ? window.getComputedStyle(document.body).direction : '';
+            if (bodyDir) { return bodyDir === 'rtl'; }
+            var rootDir = document.documentElement ? window.getComputedStyle(document.documentElement).direction : '';
+            return rootDir === 'rtl';
           }
 
           function makeAxis() {
@@ -533,14 +545,21 @@ public enum BookThemeCSSGenerator {
             var h = getViewportHeight();
             var isPaged = !!state.isPaged;
             var isVertical = !!state.isVertical;
+            var isRTL = isVertical || isDocumentRTL();
+            // Horizontal RTL scrolls top-to-bottom in Scroll layout and right-to-left in Paged layout.
+            var isRTLAxis = isVertical || (isPaged && isRTL);
 
             return {
               isPaged: isPaged,
               isVertical: isVertical,
+              isRTL: isRTL,
+              isRTLAxis: isRTLAxis,
               w: w,
               h: h,
+              // How much of the chapter the screen shows, along the way it is read.
+              extent: (isPaged || isVertical) ? w : h,
               readingOffset: function() {
-                if (isVertical) { return Math.max(0, -getScrollX()); }
+                if (isRTLAxis) { return Math.max(0, -getScrollX()); }
                 return isPaged ? Math.max(0, getScrollX()) : Math.max(0, getScrollY());
               },
               maxScroll: function() {
@@ -555,7 +574,7 @@ public enum BookThemeCSSGenerator {
               },
               scrollToOffset: function(d) {
                 var val = Math.max(0, Number(d) || 0);
-                if (isVertical) {
+                if (isRTLAxis) {
                   if (!isPaged) {
                     var maxScrollX = Math.max(0, getDocScrollWidth(w) - w);
                     val = Math.min(maxScrollX, val);
@@ -568,27 +587,18 @@ public enum BookThemeCSSGenerator {
                 }
               },
               elementStart: function(rect) {
-                if (isVertical) { return w - rect.right - getScrollX(); }
+                if (isRTLAxis) { return w - rect.right - getScrollX(); }
                 return isPaged ? (rect.left + getScrollX()) : (rect.top + getScrollY());
               },
-              isRectVisible: function(rect) {
-                return (isPaged || isVertical)
-                  ? (rect.right > 4 && rect.left < w - 4)
-                  : (rect.bottom > 4 && rect.top < h);
+              elementEnd: function(rect) {
+                if (isRTLAxis) { return w - rect.left - getScrollX(); }
+                return isPaged ? (rect.right + getScrollX()) : (rect.bottom + getScrollY());
               },
-              anchorScore: function(rect) {
-                if (isVertical) {
-                  return Math.abs(w - rect.right) + (isPaged ? Math.max(0, rect.top) * 0.1 : 0);
-                }
-                return isPaged
-                  ? (Math.abs(rect.left) + Math.max(0, rect.top) * 0.1)
-                  : Math.abs(rect.top);
+              pageAt: function(start) {
+                return Math.max(0, Math.floor((start + 4) / w));
               },
               pagedTarget: function(start, pageCount) {
-                return Math.min(pageCount - 1, Math.max(0, Math.floor((start + 4) / w))) * w;
-              },
-              anchorScrollTarget: function(start, pageCount) {
-                return isPaged ? this.pagedTarget(start, pageCount) : Math.max(0, start - 48);
+                return Math.min(pageCount - 1, this.pageAt(start)) * w;
               },
               fragmentScrollTarget: function(start, pageCount) {
                 if (isPaged) { return this.pagedTarget(start, pageCount); }
@@ -620,7 +630,7 @@ public enum BookThemeCSSGenerator {
             }
             var sw = getDocScrollWidth(ax.w);
             var pages = Math.max(1, Math.ceil((sw - 2) / ax.w));
-            if (ax.isVertical) {
+            if (ax.isRTLAxis) {
               if (pages > 1) {
                 var sentinel = document.createElementNS
                   ? document.createElementNS('http://www.w3.org/1999/xhtml', 'div')
@@ -654,7 +664,7 @@ public enum BookThemeCSSGenerator {
               var cur = ax.readingOffset();
               var frac = maxScroll > 0 ? Math.min(1, Math.max(0, cur / maxScroll)) : 0;
               var reportedSW = ax.isVertical ? getDocScrollWidth(ax.w) : ax.w;
-              return { pageCount: 1, currentPage: 0, progress: frac, scrollWidth: reportedSW };
+              return { pageCount: 1, currentPage: 0, progress: frac, scrollWidth: reportedSW, maxScroll: maxScroll, isRTL: ax.isRTL };
             }
             var sw = getDocScrollWidth(ax.w);
             // Allow 2px tolerance so subpixel rounding never produces a phantom trailing page.
@@ -662,56 +672,183 @@ public enum BookThemeCSSGenerator {
             var curOffset = ax.readingOffset();
             var page = Math.min(pages - 1, Math.max(0, Math.round(curOffset / ax.w)));
             var progress = pages > 1 ? page / (pages - 1) : 0;
-            return { pageCount: pages, currentPage: page, progress: progress, scrollWidth: pages * ax.w };
+            return { pageCount: pages, currentPage: page, progress: progress, scrollWidth: pages * ax.w, isRTL: ax.isRTL };
           }
 
-          function captureAnchor() {
-            var ax = makeAxis();
-            var hits = document.body ? document.body.querySelectorAll('mark.\(searchHitClassName)') : [];
-            for (var hi = 0; hi < hits.length; hi++) {
-              var hit = hits[hi];
-              var hitRect = hit.getBoundingClientRect();
-              if ((hitRect.width > 0 || hitRect.height > 0) && ax.isRectVisible(hitRect)) {
-                return { searchHit: hit, index: -1, metrics: computeMetrics() };
-              }
+          // Visits the text of the chapter in order, each piece with the number of characters before it, until
+          // a visit returns something.
+          function visitText(visit) {
+            var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var before = 0;
+            var node;
+            while ((node = walker.nextNode())) {
+              var found = visit(node, before);
+              if (found) { return found; }
+              before += node.nodeValue.length;
             }
-            var nodes = document.body ? document.body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, div') : [];
-            var bestIdx = -1;
-            var bestScore = Infinity;
-            for (var i = 0; i < nodes.length; i++) {
-              if (isSentinelElement(nodes[i])) { continue; }
-              var rect = nodes[i].getBoundingClientRect();
-              if (rect.width === 0 && rect.height === 0) { continue; }
-              if (ax.isRectVisible(rect)) {
-                var score = ax.anchorScore(rect);
-                if (score < bestScore) {
-                  bestScore = score;
-                  bestIdx = i;
+            return null;
+          }
+
+          function firstRect(rects) {
+            for (var i = 0; i < rects.length; i++) {
+              if (rects[i].width > 0 || rects[i].height > 0) { return rects[i]; }
+            }
+            return null;
+          }
+
+          // The rectangle of the first character at or after `index` that is laid out. Most spaces between
+          // lines and paragraphs are not.
+          function characterRect(node, index) {
+            var range = new Range();
+            for (var i = index; i < node.nodeValue.length; i++) {
+              range.setStart(node, i);
+              range.setEnd(node, i + 1);
+              var rect = firstRect(range.getClientRects());
+              if (rect) { return rect; }
+            }
+            return null;
+          }
+
+          // The part of a piece of text, or of an element, that the screen can show.
+          function extentOf(rects, ax) {
+            var start = Infinity;
+            var end = -Infinity;
+            for (var i = 0; i < rects.length; i++) {
+              if (rects[i].width === 0 && rects[i].height === 0) { continue; }
+              start = Math.min(start, ax.elementStart(rects[i]));
+              end = Math.max(end, ax.elementEnd(rects[i]));
+            }
+            return start < end ? { start: start, end: end } : null;
+          }
+
+          // Whether something that starts at `start` is on the screen that starts at `from`.
+          function startsOnScreen(start, from, ax) {
+            return ax.isPaged
+              ? ax.pageAt(start) * ax.w === from
+              : (start >= from - 1 && start < from + ax.extent);
+          }
+
+          function firstTextOnScreen(from, ax) {
+            return visitText(function(node, before) {
+              var text = node.nodeValue;
+              if (!/\\S/.test(text) || searchNodeAncestorState(node).skip) { return null; }
+              var whole = new Range();
+              whole.setStart(node, 0);
+              whole.setEnd(node, text.length);
+              var extent = extentOf(whole.getClientRects(), ax);
+              if (!extent || extent.end <= from || extent.start >= from + ax.extent) { return null; }
+              var low = 0;
+              var high = text.length;
+              while (low < high) {
+                var middle = (low + high) >> 1;
+                var rect = characterRect(node, middle);
+                var start = rect ? ax.elementStart(rect) : Infinity;
+                if (ax.isPaged ? ax.pageAt(start) * ax.w >= from : start >= from - 1) {
+                  high = middle;
+                } else {
+                  low = middle + 1;
                 }
               }
+              var first = characterRect(node, low);
+              if (!first || !startsOnScreen(ax.elementStart(first), from, ax)) { return null; }
+              return { node: node, character: before + low, distance: ax.elementStart(first) - from };
+            });
+          }
+
+          function firstPictureOnScreen(from, ax) {
+            var pictures = document.body.querySelectorAll('img, svg, video');
+            for (var i = 0; i < pictures.length; i++) {
+              var extent = extentOf(pictures[i].getClientRects(), ax);
+              if (!extent) { continue; }
+              var isCut = !ax.isPaged && extent.start < from && extent.end > from + 4;
+              if (isCut || startsOnScreen(extent.start, from, ax)) {
+                return {
+                  picture: pictures[i],
+                  share: isCut ? (from - extent.start) / (extent.end - extent.start) : 0,
+                  distance: Math.max(0, extent.start - from)
+                };
+              }
             }
-            return { index: bestIdx, metrics: computeMetrics() };
+            return null;
+          }
+
+          function searchHitOnScreen(from, ax) {
+            var hits = document.body.querySelectorAll('mark.\(searchHitClassName)');
+            for (var i = 0; i < hits.length; i++) {
+              var rect = firstRect(hits[i].getClientRects());
+              if (rect && startsOnScreen(ax.elementStart(rect), from, ax)) {
+                return visitText(function(node, before) {
+                  return hits[i].contains(node)
+                    ? { character: before, distance: ax.elementStart(rect) - from }
+                    : null;
+                });
+              }
+            }
+            return null;
+          }
+
+          // What the reader is looking at: a search match, or the first thing on the screen. Text is known by
+          // the number of characters before it, which holds when the marks of a search and upright numbers
+          // split the text or join it, and which gives a paragraph longer than a page a place on each page.
+          function captureAnchor(position) {
+            var ax = makeAxis();
+            var metrics = computeMetrics();
+            var from = typeof position === 'number'
+              ? (ax.isPaged ? position * ax.w : position)
+              : (ax.isPaged ? metrics.currentPage * ax.w : ax.readingOffset());
+            var progress = metrics.progress;
+            if (typeof position === 'number' && !ax.isPaged) {
+              var maxScroll = ax.maxScroll();
+              progress = maxScroll > 0 ? Math.min(1, Math.max(0, from / maxScroll)) : 0;
+            }
+            var anchor = { progress: progress };
+            if (!document.body) { return anchor; }
+            var hit = searchHitOnScreen(from, ax);
+            if (hit) { return Object.assign(anchor, hit); }
+            // The start of a chapter stays the start, whatever the space above its first line becomes.
+            if (from < 1) { return Object.assign(anchor, { progress: 0 }); }
+            var text = firstTextOnScreen(from, ax);
+            var picture = firstPictureOnScreen(from, ax);
+            var isPictureFirst = picture && (!text
+              || !!(picture.picture.compareDocumentPosition(text.node) & 4 /* following */));
+            return Object.assign(anchor, isPictureFirst ? picture : text);
+          }
+
+          var place = null;
+
+          // Notes what is on the screen, for every `applyStyle` until the reader moves. The start of a page
+          // falls on other text in each layout, so taking the place from the last layout each time would
+          // carry it further from where the reader stopped.
+          function rememberPlace(position) {
+            place = captureAnchor(position);
+          }
+
+          function anchorExtent(anchor, ax) {
+            if (anchor.picture) { return extentOf(anchor.picture.getClientRects(), ax); }
+            if (typeof anchor.character !== 'number') { return null; }
+            return visitText(function(node, before) {
+              var index = Math.max(0, anchor.character - before);
+              if (index >= node.nodeValue.length || searchNodeAncestorState(node).skip) { return null; }
+              var rect = characterRect(node, index);
+              return rect ? { start: ax.elementStart(rect), end: ax.elementEnd(rect) } : null;
+            });
           }
 
           function restoreAnchor(anchor) {
-            if (!anchor) { return computeMetrics(); }
             var ax = makeAxis();
-            var m = computeMetrics();
-            if (anchor.searchHit && document.body && document.body.contains(anchor.searchHit)) {
-              var hitRects = anchor.searchHit.getClientRects ? anchor.searchHit.getClientRects() : [];
-              var hitRect = (hitRects && hitRects.length > 0) ? hitRects[0] : anchor.searchHit.getBoundingClientRect();
-              var hitStart = ax.elementStart(hitRect);
-              ax.scrollToOffset(ax.searchHitScrollTarget(hitStart, m.pageCount));
-              return computeMetrics();
+            var extent = document.body ? anchorExtent(anchor, ax) : null;
+            if (!extent) { return scrollToProgress(anchor.progress); }
+            var size = extent.end - extent.start;
+            if (ax.isPaged) {
+              ax.scrollToOffset(ax.pagedTarget(extent.start, computeMetrics().pageCount));
+            } else if (anchor.share > 0) {
+              ax.scrollToOffset(Math.round(extent.start + anchor.share * size));
+            } else {
+              // What was low on a tall screen can be below the end of a short one.
+              var fits = anchor.distance + size <= ax.extent;
+              ax.scrollToOffset(Math.round(extent.start - (fits ? anchor.distance : Math.min(anchor.distance, ax.extent / 2))));
             }
-            var nodes = document.body ? document.body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, div') : [];
-            if (anchor.index >= 0 && anchor.index < nodes.length) {
-              var rect = nodes[anchor.index].getBoundingClientRect();
-              var start = ax.elementStart(rect);
-              ax.scrollToOffset(ax.anchorScrollTarget(start, m.pageCount));
-              return computeMetrics();
-            }
-            return scrollToProgress(anchor.metrics ? anchor.metrics.progress : 0);
+            return computeMetrics();
           }
 
           function scrollToProgress(fraction) {
@@ -738,8 +875,8 @@ public enum BookThemeCSSGenerator {
             return computeMetrics();
           }
 
-          function applyStyle(cssText, viewportWidth, viewportHeightOrIsPaged, isPaged, isVertical) {
-            var anchor = captureAnchor();
+          function applyStyle(cssText, viewportWidth, viewportHeightOrIsPaged, isPaged, isVertical, keepsPlace) {
+            if (!keepsPlace || !place) { rememberPlace(); }
             if (typeof viewportHeightOrIsPaged === 'boolean') {
               state.viewportWidth = viewportWidth || state.viewportWidth;
               state.isPaged = viewportHeightOrIsPaged;
@@ -769,7 +906,7 @@ public enum BookThemeCSSGenerator {
             }
             // Force synchronous reflow and pad/anchor root width to an exact multiple of viewportWidth.
             syncPagedWidth();
-            return restoreAnchor(anchor);
+            return restoreAnchor(place);
           }
 
           var SEARCH_SKIP_TAGS = {
@@ -1375,6 +1512,8 @@ public enum BookThemeCSSGenerator {
 
           window.__taiyakuReader = {
             computeMetrics: computeMetrics,
+            prepare: prepare,
+            rememberPlace: rememberPlace,
             applyStyle: applyStyle,
             scrollToProgress: scrollToProgress,
             scrollToFragment: scrollToFragment,
@@ -1455,7 +1594,7 @@ public enum BookThemeCSSGenerator {
             function isShown(el, rects) {
               if (getComputedStyle(el).visibility !== 'visible' && !isAnimated(el)) { return false; }
               return Array.from(rects).some(function(rect) {
-                var isOnPage = ax.isVertical
+                var isOnPage = ax.isRTLAxis
                   ? rect.left + getScrollX() < ax.w
                   : rect.right + getScrollX() > 0;
                 return rect.width > 0 && rect.height > 0 && isOnPage && rect.bottom + getScrollY() > 0;
@@ -1531,23 +1670,33 @@ public enum BookThemeCSSGenerator {
             if (!hidden.every(makeSightCheck().showsText)) { removeChapterStyle(); }
           }
 
-          function notifyReady() {
-            if (state.isVertical) {
-              applyUprightNumbers();
+          var isPrepared = false;
+
+          // Lays the chapter out in whole pages, and measures it.
+          function prepare() {
+            if (!isPrepared) {
+              isPrepared = true;
+              if (state.isVertical) {
+                applyUprightNumbers();
+              }
+              syncPagedWidth();
             }
-            syncPagedWidth();
+            return computeMetrics();
+          }
+
+          function notifyReady() {
+            prepare();
             // Wait two animation frames so WebKit commits & paints the initial tiles
             // before Swift removes the transition snapshot (prevents blank-frame flash).
             requestAnimationFrame(function() {
               requestAnimationFrame(function() {
-                var m = computeMetrics();
-                post('ready', m);
+                post('ready', Object.assign({ address: String(window.location) }, prepare()));
               });
             });
           }
 
-          // The reader gives up on a chapter that is not ready soon after its load has ended, and forgets the
-          // place to open it at. What takes long in a long chapter is done before that.
+          // The reader asks for `prepare` by itself when a chapter is not ready soon after its load has ended.
+          // What takes long in a long chapter is done before that.
           function finishLoading() {
             attempt(showTextOfBlankChapter);
             requestAnimationFrame(notifyReady);
@@ -1564,26 +1713,18 @@ public enum BookThemeCSSGenerator {
 
     /// Injects viewport meta and reader `<style>` into raw XHTML/HTML bytes before the first WebKit
     /// paint so dark/sepia themes render with zero flash of unstyled content.
+    /// `isXHTML` says that the book calls the chapter XHTML; one that says so itself is always read as such.
     public static func injectReaderAssets(
         into html: String,
-        css: String
+        css: String,
+        isXHTML: Bool = false
     ) -> String {
         let headInjection = """
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
         <style id="\(styleElementID)">\(css)</style>
         """
 
-        var output = html
-
-        if let headClose = output.range(of: "</head>", options: .caseInsensitive) {
-            output.insert(contentsOf: "\n\(headInjection)\n", at: headClose.lowerBound)
-        } else if let bodyOpen = output.range(of: "<body", options: .caseInsensitive) {
-            output.insert(contentsOf: "<head>\(headInjection)</head>", at: bodyOpen.lowerBound)
-        } else {
-            output = "\(headInjection)\n\(output)"
-        }
-
-        return output
+        return ChapterMarkup.inserting(headInjection, inHeadOf: html, isXHTML: isXHTML)
     }
 
     /// Wraps a non-HTML spine entry (such as an SVG or raster cover image referenced directly in an

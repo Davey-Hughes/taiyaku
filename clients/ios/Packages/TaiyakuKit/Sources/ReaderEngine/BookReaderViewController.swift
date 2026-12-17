@@ -91,6 +91,11 @@ public final class BookReaderViewController: UIViewController {
         let metrics: BookViewportMetrics
         let preferences: BookReaderPreferences
         let isVertical: Bool
+        var isDocumentRTL: Bool
+
+        var isRTL: Bool {
+            isVertical || isDocumentRTL
+        }
 
         init(
             direction: BookBoundarySwipeDirection,
@@ -103,7 +108,8 @@ public final class BookReaderViewController: UIViewController {
             chapterProgress: Double = 0.0,
             metrics: BookViewportMetrics,
             preferences: BookReaderPreferences,
-            isVertical: Bool
+            isVertical: Bool,
+            isDocumentRTL: Bool = false
         ) {
             self.direction = direction
             self.chapterIndex = chapterIndex
@@ -116,6 +122,7 @@ public final class BookReaderViewController: UIViewController {
             self.metrics = metrics
             self.preferences = preferences
             self.isVertical = isVertical
+            self.isDocumentRTL = isDocumentRTL
         }
     }
 
@@ -149,7 +156,9 @@ public final class BookReaderViewController: UIViewController {
                 outgoingPages: Int,
                 outgoingProgress: Double,
                 outgoingHadSearchHighlight: Bool,
+                outgoingIsDocumentRTL: Bool,
                 direction: BookBoundarySwipeDirection,
+                transitionIsRTL: Bool,
                 viewportWidth: Double
             )
             case chapterBoundaryCancel(
@@ -172,7 +181,7 @@ public final class BookReaderViewController: UIViewController {
         }
 
         var pendingReuseDirection: BookBoundarySwipeDirection? {
-            guard case let .chapterBoundaryCommit(_, _, outgoingPage, outgoingPages, _, outgoingHadSearchHighlight, direction, _) = kind,
+            guard case let .chapterBoundaryCommit(_, _, outgoingPage, outgoingPages, _, outgoingHadSearchHighlight, _, direction, _, _) = kind,
                   !outgoingHadSearchHighlight
             else {
                 return nil
@@ -194,6 +203,7 @@ public final class BookReaderViewController: UIViewController {
         let outgoingPages: Int
         let outgoingProgress: Double
         let outgoingHadSearchHighlight: Bool
+        let outgoingIsDocumentRTL: Bool
         let direction: BookBoundarySwipeDirection
         let animator: UIViewPropertyAnimator
         var isCompleted = false
@@ -205,6 +215,7 @@ public final class BookReaderViewController: UIViewController {
             outgoingPages: Int,
             outgoingProgress: Double,
             outgoingHadSearchHighlight: Bool,
+            outgoingIsDocumentRTL: Bool,
             direction: BookBoundarySwipeDirection,
             animator: UIViewPropertyAnimator
         ) {
@@ -214,6 +225,7 @@ public final class BookReaderViewController: UIViewController {
             self.outgoingPages = outgoingPages
             self.outgoingProgress = outgoingProgress
             self.outgoingHadSearchHighlight = outgoingHadSearchHighlight
+            self.outgoingIsDocumentRTL = outgoingIsDocumentRTL
             self.direction = direction
             self.animator = animator
         }
@@ -316,6 +328,7 @@ public final class BookReaderViewController: UIViewController {
     private var currentPageInChapter: Int = 0
     private var currentPagesInChapter: Int = 1
     private var currentChapterProgress: Double
+    private var currentScrollMaxOffset: Double?
     private var pendingTargetProgress: Double?
     private var pendingTargetFragment: String?
     private var pendingSearchHighlight: PendingSearchHighlight?
@@ -332,14 +345,20 @@ public final class BookReaderViewController: UIViewController {
     private let touchDownRecorder = TouchDownRecorder()
     private var suppressProgressEmit = false
     private var chapterLoadGeneration: UInt64 = 0
+    private var chapterReadiness = ChapterReadiness()
     private var searchHighlightGeneration: UInt64 = 0
     private var liveStyleGeneration: UInt64 = 0
+    /// The `liveStyleGeneration` whose place on screen the bridge knows. What moves the reader raises the
+    /// generation or clears this, and a change of style takes it along, so a place is kept for as long as
+    /// the reader stays there.
+    private var rememberedPlaceGeneration: UInt64?
     private var scrollDragStartWasAtBottom = false
     private var scrollDragStartWasAtTop = false
     private var lastDragTouchPointInView: CGPoint?
     private var isJapaneseBook: Bool
     private var prefersVerticalLayout: Bool
-    private var needsPostDragVerticalSync = false
+    private var isDocumentRTL: Bool = false
+    private var pendingPostDragVerticalSyncFrom: Bool?
     private var layoutMetadataDetectionTask: Task<Void, Never>?
     private var scrubCoordinator = BookScrubCoordinator()
     private var tapGesturePolicy = BookTapGesturePolicy()
@@ -391,7 +410,7 @@ public final class BookReaderViewController: UIViewController {
             pagesInChapter: max(1, currentPagesInChapter),
             chapterProgress: currentChapterProgress,
             bookProgress: bookProgress,
-            isRTL: isVerticalMode,
+            isRTL: isRTL,
             canGoBack: !backStack.isEmpty,
             activeEditionKey: activeEditionKey,
             activeEditionLabel: activeEdition?.label ?? activeEditionKey,
@@ -406,6 +425,10 @@ public final class BookReaderViewController: UIViewController {
             isJapanese: isJapaneseBook,
             prefersVertical: prefersVerticalLayout
         )
+    }
+
+    private var isRTL: Bool {
+        isVerticalMode || isDocumentRTL
     }
 
     public override var prefersStatusBarHidden: Bool {
@@ -491,7 +514,6 @@ public final class BookReaderViewController: UIViewController {
         )
 
         let wv = BookWebView(frame: view.bounds, configuration: configuration)
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         wv.navigationDelegate = self
         wv.isOpaque = false
         wv.allowsBackForwardNavigationGestures = false
@@ -555,6 +577,7 @@ public final class BookReaderViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        fitWebViewsToView()
         guard view.window != nil, view.bounds.width > 10, view.bounds.height > 10 else { return }
 
         let metrics = currentViewportMetrics()
@@ -584,6 +607,16 @@ public final class BookReaderViewController: UIViewController {
             invalidatePreloadedChapters()
             applyLiveStyleUpdate(metrics: metrics)
             scheduleAdjacentChapterPreloads()
+        }
+    }
+
+    /// Gives the web views the size of the view. The place has to be noted before that: a web view of
+    /// another size lays the chapter out anew by itself, and its scroll offset then belongs to other text.
+    private func fitWebViewsToView() {
+        guard webView.bounds.size != view.bounds.size, view.bounds.width > 10, view.bounds.height > 10 else { return }
+        rememberPlace()
+        for webView in [webView, nextChapterSlot?.webView, previousChapterSlot?.webView] {
+            webView.map(alignViewToBounds)
         }
     }
 
@@ -630,7 +663,7 @@ public final class BookReaderViewController: UIViewController {
             } else if verticalChanged && !isChapterReady {
                 reloadCurrentChapterPreservingPendingTarget()
             } else {
-                applyLiveStyleUpdate(metrics: metrics, withSnapshotReveal: verticalChanged)
+                applyLiveStyleUpdate(metrics: metrics, wasVertical: wasVertical, withSnapshotReveal: verticalChanged)
                 scheduleAdjacentChapterPreloads()
             }
         }
@@ -662,6 +695,7 @@ public final class BookReaderViewController: UIViewController {
         self.layoutMetadataDetectionTask = nil
         self.isJapaneseBook = newArchive.metadataJapaneseHint ?? false
         self.prefersVerticalLayout = newArchive.metadataVerticalHint ?? false
+        self.isDocumentRTL = false
         self.configureScrollViewMode()
 
         let mapped = newArchive.location(forBookProgress: currentBookFraction)
@@ -732,10 +766,12 @@ public final class BookReaderViewController: UIViewController {
                 if self.hasLoadedInitialChapter {
                     if self.isChapterReady {
                         if self.isUserInteractingWithPages {
-                            self.needsPostDragVerticalSync = true
+                            if self.pendingPostDragVerticalSyncFrom == nil {
+                                self.pendingPostDragVerticalSyncFrom = wasVertical
+                            }
                         } else {
-                            self.needsPostDragVerticalSync = false
-                            self.applyLiveStyleUpdate(metrics: metrics, withSnapshotReveal: true)
+                            self.pendingPostDragVerticalSyncFrom = nil
+                            self.applyLiveStyleUpdate(metrics: metrics, wasVertical: wasVertical, withSnapshotReveal: true)
                             self.scheduleAdjacentChapterPreloads()
                         }
                     } else {
@@ -1090,7 +1126,7 @@ public final class BookReaderViewController: UIViewController {
         scrubCoordinator.reset()
         guard let previous = backStack.popLast() else { return }
         clearSearchHighlight()
-        if previous.chapterIndex == currentChapterIndex {
+        if previous.chapterIndex == currentChapterIndex, isChapterReady {
             jumpWithinCurrentChapter(toProgress: previous.chapterProgress, animated: false)
             emitSnapshot()
         } else {
@@ -1108,7 +1144,7 @@ public final class BookReaderViewController: UIViewController {
         chapterLoadGeneration &+= 1
         searchHighlightGeneration &+= 1
         liveStyleGeneration &+= 1
-        needsPostDragVerticalSync = false
+        pendingPostDragVerticalSyncFrom = nil
         inFlightReadyTarget = nil
         scrubCoordinator.reset()
         tapGesturePolicy.recordDragOrReset()
@@ -1125,10 +1161,10 @@ public final class BookReaderViewController: UIViewController {
 
     // MARK: - Keyboard Actions
 
-    // Arrow keys follow the active reading progression axis (RTL when vertical Japanese mode is active).
+    // Arrow keys follow the active reading progression axis (RTL for vertical Japanese and horizontal RTL books).
     @objc private func handleRightArrowKey() {
         pressKey()
-        if isVerticalMode {
+        if isRTL {
             turnToPreviousPage(interaction: .keyboard)
         } else {
             turnToNextPage(interaction: .keyboard)
@@ -1137,7 +1173,7 @@ public final class BookReaderViewController: UIViewController {
 
     @objc private func handleLeftArrowKey() {
         pressKey()
-        if isVerticalMode {
+        if isRTL {
             turnToNextPage(interaction: .keyboard)
         } else {
             turnToPreviousPage(interaction: .keyboard)
@@ -1268,6 +1304,7 @@ public final class BookReaderViewController: UIViewController {
         }
         currentChapterIndex = index
         currentChapterProgress = Self.finiteClamp(targetProgress, min: 0.0, max: 1.0, fallback: 0.0)
+        currentScrollMaxOffset = nil
         inFlightReadyTarget = nil
         pendingTargetProgress = currentChapterProgress
         pendingTargetFragment = fragment
@@ -1279,7 +1316,7 @@ public final class BookReaderViewController: UIViewController {
 
         let spineItem = archive.spine[index]
         let chapterURL = EPUBURLSchemeHandler.spineURL(for: spineItem, host: schemeHandler.archiveHost)
-        webView.load(URLRequest(url: chapterURL))
+        webView.load(URLRequest(url: ChapterLoad.address(of: chapterURL, load: chapterLoadGeneration)))
     }
 
     private func reloadCurrentChapterPreservingPendingTarget() {
@@ -1309,7 +1346,7 @@ public final class BookReaderViewController: UIViewController {
             forPage: page,
             on: webView,
             pagesInChapter: currentPagesInChapter,
-            isRTL: isVerticalMode
+            isRTL: isRTL
         )
     }
 
@@ -1505,7 +1542,7 @@ public final class BookReaderViewController: UIViewController {
         if direction == .forwardSwipe || direction == .backwardSwipe {
             let width = Double(view.bounds.width)
             let boundaryDir: BookBoundarySwipeDirection = (direction == .forwardSwipe) ? .next : .previous
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: boundaryDir, isRTL: isVerticalMode)
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: boundaryDir, isRTL: isRTL)
             let shift = CGFloat(sign * width)
             if abs(shift) < 1 {
                 snap.removeFromSuperview()
@@ -1547,11 +1584,11 @@ public final class BookReaderViewController: UIViewController {
             scheduleAdjacentChapterPreloads()
         case .slide:
             let width = view.bounds.width
-            // Slide direction follows the reading progression axis (RTL in vertical Japanese mode).
+            // Slide direction follows the reading progression axis (RTL for vertical Japanese and horizontal RTL books).
             let shift: CGFloat
             switch direction {
-            case .forward, .forwardSwipe: shift = isVerticalMode ? width : -width
-            case .backward, .backwardSwipe: shift = isVerticalMode ? -width : width
+            case .forward, .forwardSwipe: shift = isRTL ? width : -width
+            case .backward, .backwardSwipe: shift = isRTL ? -width : width
             case .fade:
                 let animator = UIViewPropertyAnimator(duration: 0.18, curve: .easeOut) {
                     snap.alpha = 0
@@ -1598,12 +1635,44 @@ public final class BookReaderViewController: UIViewController {
         webView?.transform = .identity
     }
 
-    private func applyLiveStyleUpdate(metrics: BookViewportMetrics, withSnapshotReveal: Bool = false) {
+    /// Has the bridge note what is on screen, unless it knows.
+    private func rememberPlace(wasVertical: Bool? = nil) {
+        guard rememberedPlaceGeneration != liveStyleGeneration else { return }
+        rememberedPlaceGeneration = liveStyleGeneration
+        // The web view may still be on its way to the page or scroll offset that the reader has moved to.
+        let position: String
+        if preferences.layoutMode == .paged {
+            position = "\(currentPageInChapter)"
+        } else if isChapterReady {
+            let verticalAxis = wasVertical ?? isVerticalMode
+            let scrollOffset: Double
+            if verticalAxis {
+                let maxX = max(0.0, Double(webView.scrollView.contentSize.width - webView.bounds.width))
+                scrollOffset = max(0.0, maxX - Double(webView.scrollView.contentOffset.x))
+            } else {
+                scrollOffset = max(0.0, Double(webView.scrollView.contentOffset.y))
+            }
+            position = scrollOffset.isFinite ? "\(scrollOffset)" : ""
+        } else {
+            position = ""
+        }
+        webView.evaluateJavaScript(
+            "window.__taiyakuReader && window.__taiyakuReader.rememberPlace(\(position))",
+            completionHandler: nil
+        )
+    }
+
+    private func applyLiveStyleUpdate(
+        metrics: BookViewportMetrics,
+        wasVertical: Bool? = nil,
+        withSnapshotReveal: Bool = false
+    ) {
+        rememberPlace(wasVertical: wasVertical)
         let vertical = isVerticalMode
         let css = BookThemeCSSGenerator.makeCSS(preferences: preferences, metrics: metrics, isVertical: vertical)
         let isPaged = preferences.layoutMode == .paged
         let escapedCSS = jsStringLiteral(css)
-        let js = "window.__taiyakuReader && window.__taiyakuReader.applyStyle(\(escapedCSS), \(metrics.width), \(metrics.height), \(isPaged ? "true" : "false"), \(vertical ? "true" : "false"))"
+        let js = "window.__taiyakuReader && window.__taiyakuReader.applyStyle(\(escapedCSS), \(metrics.width), \(metrics.height), \(isPaged ? "true" : "false"), \(vertical ? "true" : "false"), true)"
 
         if withSnapshotReveal {
             if webView.scrollView.isDecelerating {
@@ -1611,6 +1680,7 @@ public final class BookReaderViewController: UIViewController {
             }
         }
         liveStyleGeneration &+= 1
+        rememberedPlaceGeneration = liveStyleGeneration
         let expectedStyleGeneration = liveStyleGeneration
         let expectedLoadGeneration = chapterLoadGeneration
         let snap = withSnapshotReveal ? captureOrReusePageFlipSnapshot() : nil
@@ -1670,7 +1740,7 @@ public final class BookReaderViewController: UIViewController {
 
             let contentSizePending = allowContentSizeRetry
                 && canSyncOffset
-                && self.isVerticalMode
+                && (self.isVerticalMode || (self.preferences.layoutMode == .paged && self.isRTL))
                 && (reportedScrollWidth.map {
                     $0.isFinite && abs(Double(self.webView.scrollView.contentSize.width) - $0) > 4.0
                 } ?? false)
@@ -1803,11 +1873,18 @@ public final class BookReaderViewController: UIViewController {
 
     private func scrollToFragment(_ fragment: String) {
         scrubCoordinator.reset()
+        guard isChapterReady else {
+            pendingTargetFragment = fragment
+            pendingTargetProgress = nil
+            suppressProgressEmit = false
+            return
+        }
         liveStyleGeneration &+= 1
+        let expectedGeneration = chapterLoadGeneration
         let escaped = jsStringLiteral(fragment)
         let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToFragment(\(escaped))"
         webView.evaluateJavaScript(js) { [weak self] result, _ in
-            guard let self else { return }
+            guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
             self.applyMetricsDictionary(result as? [String: Any], emitProgress: true)
         }
     }
@@ -1870,6 +1947,8 @@ public final class BookReaderViewController: UIViewController {
 
         guard type == "ready" else { return }
         if message.webView === webView {
+            let load = ChapterLoad.number(in: body["address"] as? String)
+            guard chapterReadiness.takes(load, currentLoad: chapterLoadGeneration) else { return }
             handleChapterReady(metricsDict: body)
         } else if let slot = nextChapterSlot, message.webView === slot.webView {
             handlePreloadedChapterReady(slot, metricsDict: body)
@@ -1881,9 +1960,9 @@ public final class BookReaderViewController: UIViewController {
     private func handleChapterReady(metricsDict: [String: Any]) {
         liveStyleGeneration &+= 1
         let expectedGeneration = chapterLoadGeneration
+        applyPageCount(from: metricsDict)
 
         if let searchTarget = pendingSearchHighlight {
-            applyPageCount(from: metricsDict)
             inFlightReadyTarget = (progress: nil, fragment: nil, searchHighlight: searchTarget)
             pendingSearchHighlight = nil
             pendingTargetFragment = nil
@@ -1905,7 +1984,6 @@ public final class BookReaderViewController: UIViewController {
                 )
             }
         } else if let fragment = pendingTargetFragment {
-            applyPageCount(from: metricsDict)
             inFlightReadyTarget = (progress: nil, fragment: fragment, searchHighlight: nil)
             pendingTargetFragment = nil
             pendingTargetProgress = nil
@@ -1927,9 +2005,8 @@ public final class BookReaderViewController: UIViewController {
                     suppressProgressEmit = false
                 }
             }
-            if targetProgress <= 0.0001 && !isVerticalMode {
+            if targetProgress <= 0.0001 && !isRTL {
                 // Fast path for forward LTR chapter loads: avoid an extra JS IPC round-trip when landing at start.
-                applyPageCount(from: metricsDict)
                 inFlightReadyTarget = nil
                 let shouldEmit = !suppressProgressEmit
                 suppressProgressEmit = false
@@ -1950,7 +2027,6 @@ public final class BookReaderViewController: UIViewController {
                     scheduleAdjacentChapterPreloads()
                 }
             } else {
-                applyPageCount(from: metricsDict)
                 inFlightReadyTarget = (progress: targetProgress, fragment: nil, searchHighlight: nil)
                 let jsProgress = targetProgress <= 0.0001 ? 0.0 : targetProgress
                 let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToProgress(\(jsProgress))"
@@ -1999,6 +2075,12 @@ public final class BookReaderViewController: UIViewController {
             revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
             return
         }
+        if let deferredFragment = pendingTargetFragment {
+            pendingTargetFragment = nil
+            scrollToFragment(deferredFragment)
+            revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+            return
+        }
 
         let emitSnapshotNow = transitionSnapshotView == nil
         var shouldNotifyHighlightCleared = false
@@ -2028,13 +2110,21 @@ public final class BookReaderViewController: UIViewController {
                 shouldEmitSnapshot: emitSnapshotNow
             )
         }
-        if isVerticalMode && currentPageInChapter == 0 && currentChapterProgress <= 0.0001 {
-            // In RTL vertical mode, page 0 rests at maxOffsetX; ensure UIScrollView is synced
+        if (isVerticalMode || (preferences.layoutMode == .paged && isRTL))
+            && currentPageInChapter == 0
+            && currentChapterProgress <= 0.0001
+        {
+            // In RTL paged and vertical modes, page 0 rests at maxOffsetX; ensure UIScrollView is synced
             // if window.scrollTo(0, 0) was a no-op or settled at a pre-sentinel offset.
             let width = max(1.0, Double(webView.bounds.width))
             let maxOffsetX = max(0.0, Double(webView.scrollView.contentSize.width) - width)
             if maxOffsetX > 2.0 && abs(Double(webView.scrollView.contentOffset.x) - maxOffsetX) > 1.0 {
                 webView.scrollView.setContentOffset(CGPoint(x: CGFloat(maxOffsetX), y: 0), animated: false)
+            }
+        } else if preferences.layoutMode == .paged && isRTL && !isUserInteractingWithPages {
+            let targetOffset = pageContentOffset(forPage: currentPageInChapter)
+            if abs(Double(webView.scrollView.contentOffset.x - targetOffset.x)) > 1.0 {
+                webView.scrollView.setContentOffset(targetOffset, animated: false)
             }
         }
         if shouldNotifyHighlightCleared {
@@ -2052,6 +2142,12 @@ public final class BookReaderViewController: UIViewController {
         guard transitionSnapshotView != nil || !hasReportedFirstContentReady else { return }
         afterWebKitPaintCommit { [weak self] in
             guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
+            if self.preferences.layoutMode == .paged && self.isRTL && !self.isUserInteractingWithPages {
+                let targetOffset = self.pageContentOffset(forPage: self.currentPageInChapter)
+                if abs(Double(self.webView.scrollView.contentOffset.x - targetOffset.x)) > 1.0 {
+                    self.webView.scrollView.setContentOffset(targetOffset, animated: false)
+                }
+            }
             let hadSnapshot = self.transitionSnapshotView != nil
             self.completeChapterTransition()
             if !hadSnapshot {
@@ -2078,7 +2174,7 @@ public final class BookReaderViewController: UIViewController {
         let viewPoint = gesture.recognizedLocation(in: view)
         let anchor = normalizedAnchor(forPointInView: viewPoint)
         let xFraction = Double(min(max(viewPoint.x / viewWidth, 0), 1))
-        let action = BookTapZoneCalculator.action(forXFraction: xFraction, isRTL: isVerticalMode)
+        let action = BookTapZoneCalculator.action(forXFraction: xFraction, isRTL: isRTL)
         if action != .toggleHUD {
             tapGesturePolicy.recordPageTurnTap(at: gesture.lastTouchTimestamp)
         }
@@ -2207,6 +2303,14 @@ public final class BookReaderViewController: UIViewController {
             let clampedPages = min(max(pagesDouble, 1.0), 1_000_000.0)
             currentPagesInChapter = max(1, Int(clampedPages.rounded()))
         }
+        if let maxScroll = (dict["maxScroll"] as? Double) ?? (dict["maxScroll"] as? NSNumber)?.doubleValue,
+           maxScroll.isFinite
+        {
+            currentScrollMaxOffset = max(0.0, maxScroll)
+        }
+        if let rtl = dict["isRTL"] as? Bool {
+            isDocumentRTL = rtl && !isVerticalMode
+        }
     }
 
     private func applyMetricsDictionary(
@@ -2239,6 +2343,7 @@ public final class BookReaderViewController: UIViewController {
     }
 
     private func syncMetricsFromScrollOffset() {
+        rememberedPlaceGeneration = nil
         guard isChapterReady else { return }
         if preferences.layoutMode == .paged {
             let width = max(1.0, Double(webView.bounds.width))
@@ -2251,12 +2356,13 @@ public final class BookReaderViewController: UIViewController {
                 viewportWidth: width,
                 contentWidth: effectiveContentWidth,
                 pageCount: currentPagesInChapter,
-                isRTL: isVerticalMode
+                isRTL: isRTL
             )
             updateProgressFromCurrentPage()
         } else if isVerticalMode {
             let rawMaxX = Double(webView.scrollView.contentSize.width - webView.bounds.width)
             let maxX = rawMaxX.isFinite ? max(0.0, rawMaxX) : 0.0
+            currentScrollMaxOffset = maxX
             let rawCurX = Double(webView.scrollView.contentOffset.x)
             let curX = rawCurX.isFinite ? min(max(0.0, rawCurX), maxX) : maxX
             let ratio = maxX > 0 ? (maxX - curX) / maxX : 0.0
@@ -2266,6 +2372,7 @@ public final class BookReaderViewController: UIViewController {
         } else {
             let rawMaxY = Double(webView.scrollView.contentSize.height - webView.bounds.height)
             let maxY = rawMaxY.isFinite ? max(0.0, rawMaxY) : 0.0
+            currentScrollMaxOffset = maxY
             let rawCurY = Double(webView.scrollView.contentOffset.y)
             let curY = rawCurY.isFinite ? max(0.0, rawCurY) : 0.0
             let ratio = maxY > 0 ? curY / maxY : 0.0
@@ -2312,9 +2419,15 @@ public final class BookReaderViewController: UIViewController {
             chapterProgress: currentChapterProgress
         )
         let bookProgress = Self.finiteClamp(rawBookProgress, min: 0.0, max: 1.0, fallback: 0.0)
-        let isAtFinalPage = currentChapterIndex >= archive.spine.count - 1
-            && (currentPagesInChapter <= 1 || currentPageInChapter >= currentPagesInChapter - 1)
-            && (preferences.layoutMode == .paged || currentChapterProgress >= 0.96)
+        let isAtFinalPage = BookChapterBoundaryDetector.isAtBookEnd(
+            chapterIndex: currentChapterIndex,
+            chapterCount: archive.spine.count,
+            layoutMode: preferences.layoutMode,
+            pageInChapter: currentPageInChapter,
+            pagesInChapter: currentPagesInChapter,
+            chapterProgress: currentChapterProgress,
+            scrollMaxOffset: currentScrollMaxOffset
+        )
 
         let totalUnits = activeEditionTotalBlocks > 0 ? activeEditionTotalBlocks : 1000
         let mappedIndex: Int
@@ -2369,8 +2482,8 @@ public final class BookReaderViewController: UIViewController {
         value.isFinite ? min(max(value, lo), hi) : fallback
     }
 
-    private func handleNavigationFailure(_ error: Error) {
-        if isCancellationError(error) {
+    private func handleNavigationFailure(_ error: Error, of navigation: WKNavigation?) {
+        if isCancellationError(error) || (webView as? BookWebView)?.isLastLoad(navigation) != true {
             return
         }
         recoverFromFailedOrUnbridgedLoad(notice: "Unable to load chapter")
@@ -2565,9 +2678,12 @@ public final class BookReaderViewController: UIViewController {
         } else if let pagesDouble = metricsDict["pageCount"] as? Double, pagesDouble.isFinite {
             slot.pagesInChapter = max(1, Int(min(max(pagesDouble, 1.0), 1_000_000.0).rounded()))
         }
+        if let rtl = metricsDict["isRTL"] as? Bool {
+            slot.isDocumentRTL = rtl && !slot.isVertical
+        }
 
         let targetProgress = (slot.direction == .previous) ? 1.0 : 0.0
-        if targetProgress <= 0.0001 && !slot.isVertical {
+        if targetProgress <= 0.0001 && !slot.isRTL {
             slot.pageInChapter = 0
             slot.chapterProgress = 0.0
             slot.webView.scrollView.setContentOffset(.zero, animated: false)
@@ -2610,7 +2726,7 @@ public final class BookReaderViewController: UIViewController {
                 forPage: slot.pageInChapter,
                 on: slot.webView,
                 pagesInChapter: slot.pagesInChapter,
-                isRTL: slot.isVertical
+                isRTL: slot.isRTL
             )
             slot.webView.scrollView.setContentOffset(targetOffset, animated: false)
             self.finalizePreloadedSlotPaint(slot)
@@ -2630,7 +2746,7 @@ public final class BookReaderViewController: UIViewController {
                 forPage: slot.pageInChapter,
                 on: slot.webView,
                 pagesInChapter: slot.pagesInChapter,
-                isRTL: slot.isVertical
+                isRTL: slot.isRTL
             )
             if allowOffsetRetry,
                abs(slot.webView.scrollView.contentOffset.x - targetOffset.x) > 2.0
@@ -2755,12 +2871,12 @@ public final class BookReaderViewController: UIViewController {
             let offsetX = min(max(startOffsetX - shiftX, minOffsetX), maxOffsetX)
             webView.transform = .identity
             webView.scrollView.contentOffset = CGPoint(x: CGFloat(offsetX), y: 0)
-        case let .chapterBoundaryCommit(outgoingWebView, _, _, _, _, _, direction, width):
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+        case let .chapterBoundaryCommit(outgoingWebView, _, _, _, _, _, _, direction, transitionIsRTL, width):
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: transitionIsRTL)
             outgoingWebView.transform = CGAffineTransform(translationX: CGFloat(shiftX), y: 0)
             webView.transform = CGAffineTransform(translationX: CGFloat(shiftX - sign * width), y: 0)
         case let .chapterBoundaryCancel(slot, direction, width):
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isRTL)
             webView.transform = CGAffineTransform(translationX: CGFloat(shiftX), y: 0)
             slot.webView.transform = CGAffineTransform(translationX: CGFloat(shiftX - sign * width), y: 0)
         case .edgeBounceReset:
@@ -2822,7 +2938,9 @@ public final class BookReaderViewController: UIViewController {
             outgoingPages,
             outgoingProgress,
             outgoingHadSearchHighlight,
+            outgoingIsDocumentRTL,
             direction,
+            _,
             _
         ):
             webView?.transform = .identity
@@ -2837,6 +2955,7 @@ public final class BookReaderViewController: UIViewController {
                 pages: outgoingPages,
                 progress: outgoingProgress,
                 hadSearchHighlight: outgoingHadSearchHighlight,
+                outgoingIsDocumentRTL: outgoingIsDocumentRTL,
                 direction: direction,
                 allowReuse: allowReuseOutgoing
             )
@@ -2878,6 +2997,7 @@ public final class BookReaderViewController: UIViewController {
             pages: fade.outgoingPages,
             progress: fade.outgoingProgress,
             hadSearchHighlight: fade.outgoingHadSearchHighlight,
+            outgoingIsDocumentRTL: fade.outgoingIsDocumentRTL,
             direction: fade.direction,
             allowReuse: allowReuseOutgoing
         )
@@ -2912,7 +3032,9 @@ public final class BookReaderViewController: UIViewController {
             page: currentPageInChapter,
             pages: currentPagesInChapter,
             progress: currentChapterProgress,
-            hadSearchHighlight: hadSearchHighlight
+            hadSearchHighlight: hadSearchHighlight,
+            isDocumentRTL: isDocumentRTL,
+            isRTL: isRTL
         )
         oldWebView.scrollView.setContentOffset(oldWebView.scrollView.contentOffset, animated: false)
         oldWebView.scrollView.delegate = nil
@@ -2934,6 +3056,7 @@ public final class BookReaderViewController: UIViewController {
                 pages: oldState.pages,
                 progress: oldState.progress,
                 hadSearchHighlight: oldState.hadSearchHighlight,
+                outgoingIsDocumentRTL: oldState.isDocumentRTL,
                 direction: direction,
                 allowReuse: true
             )
@@ -2954,6 +3077,7 @@ public final class BookReaderViewController: UIViewController {
                 outgoingPages: oldState.pages,
                 outgoingProgress: oldState.progress,
                 outgoingHadSearchHighlight: oldState.hadSearchHighlight,
+                outgoingIsDocumentRTL: oldState.isDocumentRTL,
                 direction: direction,
                 animator: animator
             )
@@ -2967,7 +3091,7 @@ public final class BookReaderViewController: UIViewController {
             animator.startAnimation()
         case .slide:
             let width = max(1.0, Double(view.bounds.width))
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: oldState.isRTL)
             neighborWebView.transform = CGAffineTransform(translationX: CGFloat(-sign * width), y: 0)
             view.insertSubview(neighborWebView, aboveSubview: oldWebView)
             promoteSlotImmediately(slot, direction: direction)
@@ -2986,7 +3110,9 @@ public final class BookReaderViewController: UIViewController {
                     outgoingPages: oldState.pages,
                     outgoingProgress: oldState.progress,
                     outgoingHadSearchHighlight: oldState.hadSearchHighlight,
+                    outgoingIsDocumentRTL: oldState.isDocumentRTL,
                     direction: direction,
+                    transitionIsRTL: oldState.isRTL,
                     viewportWidth: width
                 ),
                 spring: spring
@@ -3021,7 +3147,7 @@ public final class BookReaderViewController: UIViewController {
                 viewportWidth: width,
                 contentWidth: actualWidth,
                 pageCount: currentPagesInChapter,
-                isRTL: isVerticalMode
+                isRTL: isRTL
             )
             currentPageInChapter = startPage
             let startOffset = pageContentOffset(forPage: startPage)
@@ -3074,7 +3200,7 @@ public final class BookReaderViewController: UIViewController {
     private func updateUnifiedSwipeDrag(translationX: Double) {
         guard var drag = activeSwipeDrag else { return }
         let safeTranslation = translationX.isFinite ? translationX : 0.0
-        let forwardScreenSign = isVerticalMode ? 1.0 : -1.0
+        let forwardScreenSign = isRTL ? 1.0 : -1.0
         let forwardDrag = forwardScreenSign * safeTranslation
         let direction: BookBoundarySwipeDirection = (forwardDrag >= 0.0) ? .next : .previous
 
@@ -3143,7 +3269,7 @@ public final class BookReaderViewController: UIViewController {
                 view.insertSubview(neighborWebView, aboveSubview: webView)
             }
 
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isRTL)
             let effectiveDrag = min(drag.viewportWidth, max(0.0, sign * safeTranslation))
             let shiftX = sign * effectiveDrag
             webView.scrollView.contentOffset = CGPoint(x: CGFloat(drag.startOffsetX), y: 0)
@@ -3157,7 +3283,7 @@ public final class BookReaderViewController: UIViewController {
 
         // Start/end of book or chapter not yet preloaded: gentle rubber-band bounce.
         hideBoundarySlotIfNeeded(drag.mode)
-        let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+        let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isRTL)
         let rawDrag = max(0.0, sign * safeTranslation)
         let shiftX = sign * BookBoundarySwipeMath.rubberBand(rawDrag, dimension: drag.viewportWidth)
         webView.scrollView.contentOffset = CGPoint(x: CGFloat(drag.startOffsetX), y: 0)
@@ -3189,7 +3315,7 @@ public final class BookReaderViewController: UIViewController {
                 fingerVelocityX: fingerVelocityX,
                 viewportWidth: distance,
                 direction: direction,
-                isRTL: isVerticalMode
+                isRTL: isRTL
             )
             let finalPage = shouldCommit ? targetPage : drag.startPage
             let targetShiftX = shouldCommit ? commitShiftX : 0.0
@@ -3213,7 +3339,7 @@ public final class BookReaderViewController: UIViewController {
             )
 
         case let .chapterBoundary(direction, slot):
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isRTL)
             let commitShiftX = sign * drag.viewportWidth
             let progress = min(max(abs(drag.currentShiftX) / max(1.0, drag.viewportWidth), 0.0), 1.0)
             let shouldCommit = endedCleanly && BookBoundarySwipeMath.shouldCommit(
@@ -3221,7 +3347,7 @@ public final class BookReaderViewController: UIViewController {
                 fingerVelocityX: fingerVelocityX,
                 viewportWidth: drag.viewportWidth,
                 direction: direction,
-                isRTL: isVerticalMode
+                isRTL: isRTL
             )
 
             if shouldCommit {
@@ -3231,7 +3357,9 @@ public final class BookReaderViewController: UIViewController {
                     page: currentPageInChapter,
                     pages: currentPagesInChapter,
                     progress: currentChapterProgress,
-                    hadSearchHighlight: activeSearchHighlight != nil
+                    hadSearchHighlight: activeSearchHighlight != nil,
+                    isDocumentRTL: isDocumentRTL,
+                    isRTL: isRTL
                 )
                 oldWebView.scrollView.delegate = nil
                 oldWebView.isUserInteractionEnabled = false
@@ -3259,7 +3387,9 @@ public final class BookReaderViewController: UIViewController {
                         outgoingPages: oldState.pages,
                         outgoingProgress: oldState.progress,
                         outgoingHadSearchHighlight: oldState.hadSearchHighlight,
+                        outgoingIsDocumentRTL: oldState.isDocumentRTL,
                         direction: direction,
+                        transitionIsRTL: oldState.isRTL,
                         viewportWidth: drag.viewportWidth
                     ),
                     spring: spring
@@ -3281,7 +3411,7 @@ public final class BookReaderViewController: UIViewController {
             }
 
         case let .edgeBounce(direction):
-            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isVerticalMode)
+            let sign = BookBoundarySwipeMath.screenMotionSign(direction: direction, isRTL: isRTL)
             let rawPull = max(0.0, sign * rawTranslationX)
             let rawProgress = min(rawPull / max(1.0, drag.viewportWidth), 1.0)
             let committed = endedCleanly && BookBoundarySwipeMath.shouldCommit(
@@ -3289,7 +3419,7 @@ public final class BookReaderViewController: UIViewController {
                 fingerVelocityX: fingerVelocityX,
                 viewportWidth: drag.viewportWidth,
                 direction: direction,
-                isRTL: isVerticalMode
+                isRTL: isRTL
             )
             let targetIndex = currentChapterIndex + (direction == .next ? 1 : -1)
             if committed && archive.spine.indices.contains(targetIndex) {
@@ -3312,7 +3442,7 @@ public final class BookReaderViewController: UIViewController {
                     fingerVelocityX: fingerVelocityX,
                     viewportWidth: drag.viewportWidth,
                     direction: direction,
-                    isRTL: isVerticalMode
+                    isRTL: isRTL
                 )
             let spring = BookSwipeSpringState(
                 startValue: drag.currentShiftX,
@@ -3361,6 +3491,8 @@ public final class BookReaderViewController: UIViewController {
         currentPageInChapter = slot.pageInChapter
         currentPagesInChapter = slot.pagesInChapter
         currentChapterProgress = slot.chapterProgress
+        currentScrollMaxOffset = nil
+        isDocumentRTL = slot.isDocumentRTL
 
         emitSnapshot()
         emitProgressUpdate()
@@ -3373,6 +3505,7 @@ public final class BookReaderViewController: UIViewController {
         pages oldPages: Int,
         progress oldProgress: Double,
         hadSearchHighlight oldHadSearchHighlight: Bool,
+        outgoingIsDocumentRTL: Bool,
         direction: BookBoundarySwipeDirection,
         allowReuse: Bool
     ) {
@@ -3401,7 +3534,7 @@ public final class BookReaderViewController: UIViewController {
                 forPage: reusePage,
                 on: oldWebView,
                 pagesInChapter: oldPages,
-                isRTL: isVerticalMode
+                isRTL: isVerticalMode || outgoingIsDocumentRTL
             )
             oldWebView.scrollView.setContentOffset(snapOffset, animated: false)
             view.insertSubview(oldWebView, belowSubview: backdropView)
@@ -3418,7 +3551,8 @@ public final class BookReaderViewController: UIViewController {
                 chapterProgress: oldProgress,
                 metrics: currentViewportMetrics(),
                 preferences: preferences,
-                isVertical: isVerticalMode
+                isVertical: isVerticalMode,
+                isDocumentRTL: outgoingIsDocumentRTL
             )
             if reuseDirection == .previous {
                 disposePreloadedSlot(&previousChapterSlot)
@@ -3480,7 +3614,7 @@ extension BookReaderViewController: WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard webView === self.webView else { return }
+        guard webView === self.webView, (webView as? BookWebView)?.isLastLoad(navigation) == true else { return }
         let expectedGeneration = chapterLoadGeneration
         guard !isChapterReady else { return }
 
@@ -3497,7 +3631,9 @@ extension BookReaderViewController: WKNavigationDelegate {
                 return
             }
             // Bridge is present and posts "ready" on the next animation frame; arm a short failsafe
-            // so a stalled rAF cannot permanently freeze interaction or strand a snapshot.
+            // so a stalled rAF cannot permanently freeze interaction or strand a snapshot. WebKit draws no
+            // frames while the app leaves the foreground. The chapter is then opened at its place without
+            // them: at its start, the next turn would be saved over that place.
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
                 guard let self,
@@ -3507,14 +3643,26 @@ extension BookReaderViewController: WKNavigationDelegate {
                 else {
                     return
                 }
-                self.recoverFromFailedOrUnbridgedLoad(notice: nil)
+                self.prepareChapterWithoutFrames(expectedGeneration: expectedGeneration)
             }
+        }
+    }
+
+    private func prepareChapterWithoutFrames(expectedGeneration: UInt64) {
+        webView.evaluateJavaScript("window.__taiyakuReader && window.__taiyakuReader.prepare()") { [weak self] result, _ in
+            guard let self, self.chapterLoadGeneration == expectedGeneration, !self.isChapterReady else { return }
+            guard let metricsDict = result as? [String: Any] else {
+                self.recoverFromFailedOrUnbridgedLoad(notice: nil)
+                return
+            }
+            guard self.chapterReadiness.takes(expectedGeneration, currentLoad: expectedGeneration) else { return }
+            self.handleChapterReady(metricsDict: metricsDict)
         }
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         if webView === self.webView {
-            handleNavigationFailure(error)
+            handleNavigationFailure(error, of: navigation)
         } else {
             handlePreloadedNavigationFailure(webView)
         }
@@ -3526,7 +3674,7 @@ extension BookReaderViewController: WKNavigationDelegate {
         withError error: Error
     ) {
         if webView === self.webView {
-            handleNavigationFailure(error)
+            handleNavigationFailure(error, of: navigation)
         } else {
             handlePreloadedNavigationFailure(webView)
         }
@@ -3690,6 +3838,10 @@ extension BookReaderViewController: UIScrollViewDelegate {
         flushPostDragVerticalSyncIfNeeded()
     }
 
+    public func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        rememberedPlaceGeneration = nil
+    }
+
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard isActiveScrollModeScrollView(scrollView) else { return }
         if scrollView.isTracking {
@@ -3713,10 +3865,10 @@ extension BookReaderViewController: UIScrollViewDelegate {
     }
 
     private func flushPostDragVerticalSyncIfNeeded() {
-        guard needsPostDragVerticalSync, isChapterReady else { return }
-        needsPostDragVerticalSync = false
+        guard let wasVertical = pendingPostDragVerticalSyncFrom, isChapterReady else { return }
+        pendingPostDragVerticalSyncFrom = nil
         let metrics = currentViewportMetrics()
-        applyLiveStyleUpdate(metrics: metrics, withSnapshotReveal: true)
+        applyLiveStyleUpdate(metrics: metrics, wasVertical: wasVertical, withSnapshotReveal: true)
     }
 }
 
