@@ -76,6 +76,22 @@ describe('whenViewSettled', () => {
     expect([turned, settle.mock.calls.length]).toEqual([0, 1])
   })
 
+  // As a held pair's are until both halves have decoded: `complete` is true of
+  // an image with no source, which has nothing on screen yet.
+  it('does not settle while an image has no source yet', () => {
+    const { area, images } = drawn('/p/2', '/p/3')
+    for (const image of images) image.removeAttribute('src')
+    const settle = vi.fn()
+    whenViewSettled(area, settle)
+    const held = settle.mock.calls.length
+    images[0].setAttribute('src', '/p/2')
+    images[1].setAttribute('src', '/p/3')
+    fire(images[0], 'load')
+    const one = settle.mock.calls.length
+    fire(images[1], 'load')
+    expect([held, one, settle.mock.calls.length]).toEqual([0, 0, 1])
+  })
+
   it('settles nothing after it is unsubscribed', () => {
     const { area, images } = drawn('/p/2')
     const settle = vi.fn()
@@ -142,6 +158,23 @@ describe('whenOpeningImagesReady', () => {
       expect(ready).not.toHaveBeenCalled()
     },
   )
+
+  // A held pair's images are `complete` with no width until both have decoded,
+  // which is also how a broken one reads.
+  it('waits for an image that has no source yet', async () => {
+    const { area, images } = drawn('/p/2')
+    const [image] = images
+    image.removeAttribute('src')
+    Object.defineProperty(image, 'complete', { value: true })
+    image.decode = () => Promise.resolve()
+    const { ready, failed } = watch(area, () => images)
+    expect([ready.mock.calls.length, failed.mock.calls.length]).toEqual([0, 0])
+    image.setAttribute('src', '/p/2')
+    Object.defineProperty(image, 'naturalWidth', { value: 600 })
+    fire(image, 'load')
+    await Promise.resolve()
+    expect([ready.mock.calls.length, failed.mock.calls.length]).toEqual([1, 0])
+  })
 
   it('accepts a successful load when the browser has no decode method', () => {
     const { area, images } = drawn('/p/2')

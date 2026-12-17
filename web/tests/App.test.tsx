@@ -3202,9 +3202,8 @@ describe('the preference keys', () => {
       JSON.stringify({ breaks: { [WORK]: { raw: [5] } } }),
     )
     const host = await open()
-    // Whether each cell is hidden. `secondCellAlone` hides the second one when
-    // both cells report drawing the same page, which is what they report after
-    // a solo page's decode.
+    // Whether each cell is hidden. The second one is once the solo page has
+    // been drawn, not from the turn.
     const hidden = () =>
       [...host.querySelectorAll('img')]
         .filter((img) => !(img.getAttribute('src') ?? '').includes('/thumb'))
@@ -5256,6 +5255,9 @@ describe('prefetch', () => {
       expect.stringContaining('/raw/pages/3?'),
       expect.stringContaining('/raw/pages/2?'),
     ])
+    // The pair's own decodes, and nothing around it.
+    const pair = pages(host)
+    expect(requested).toEqual(pair)
     const [first, second] = pageArea(host).querySelectorAll('img')
     act(() => {
       first.dispatchEvent(new Event('load'))
@@ -5266,8 +5268,8 @@ describe('prefetch', () => {
       second.dispatchEvent(new Event('load'))
     })
     await settle()
-    expect(one).toEqual([])
-    expect(requested).not.toEqual([])
+    expect(one).toEqual(pair)
+    expect(requested.length).toBeGreaterThan(pair.length)
   })
 
   it('opened in scroll mode, then two pages, warms around the page', async () => {
@@ -5290,6 +5292,9 @@ describe('prefetch', () => {
     expect(requests.toSorted(([a], [b]) => a.localeCompare(b))).toEqual([
       ['/api/works/vol-01/raw/pages/0?w=768', 'low'],
       ['/api/works/vol-01/raw/pages/1?w=768', 'low'],
+      // The pair itself, decoded before either page is drawn.
+      ['/api/works/vol-01/raw/pages/2?w=768', 'high'],
+      ['/api/works/vol-01/raw/pages/3?w=768', 'high'],
       ['/api/works/vol-01/raw/pages/4?w=768', 'low'],
       ['/api/works/vol-01/raw/pages/5?w=768', 'low'],
     ])

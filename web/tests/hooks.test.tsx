@@ -358,6 +358,13 @@ describe('useDrawnSrcs', () => {
     expect(p.last()[0]).toEqual({ first: '/a.png', second: '/b.png' })
   })
 
+  it('forgets what a cell drew once the cell reports drawing nothing', () => {
+    const p = probe(() => useDrawnSrcs(), undefined)
+    act(() => p.last()[1]('first', '/a.png'))
+    act(() => p.last()[1]('first', undefined))
+    expect(p.last()[0].first).toBeUndefined()
+  })
+
   it('returns the same record for a report that changes nothing', () => {
     // Every `PageView` reports on every present, including the ones that
     // present what they were already drawing. A fresh object for each would

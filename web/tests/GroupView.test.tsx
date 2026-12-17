@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { noCohort } from '../src/cohort'
+import { act, useLayoutEffect } from 'react'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { createCohort, noCohort } from '../src/cohort'
 import { unboundedDecodeQueue } from '../src/decode'
 import { GroupView, type GroupViewProps } from '../src/GroupView'
 import { fitModule } from '../src/modules/fit'
@@ -34,7 +35,8 @@ function props(over: Partial<GroupViewProps> = {}): GroupViewProps {
     group: paired,
     mode: 'two',
     reading: 'rtl',
-    src: (slot) => `/p/${slot}.png`,
+    // A joined spread's halves are one page, and so one address.
+    src: (slot) => `/p/${slot === 3 ? 2 : slot}.png`,
     alt: (slot) => `page ${slot}`,
     hug: () => 'centre',
     buffered: false,
@@ -43,7 +45,6 @@ function props(over: Partial<GroupViewProps> = {}): GroupViewProps {
     decodeQueue: unboundedDecodeQueue,
     cohort: noCohort,
     fit: fitModule.defaults,
-    drawn: {},
     onShown: () => undefined,
     ...over,
   }
@@ -97,7 +98,7 @@ describe('GroupView, reconciliation', () => {
     // `second`: neither is reordered by reading direction.
     expect(imagesIn(host).map((i) => i.getAttribute('src'))).toEqual([
       '/p/2.png',
-      '/p/3.png',
+      '/p/2.png',
     ])
     expect(imagesIn(host)[0]).toBe(firstImg)
   })
@@ -118,14 +119,14 @@ describe('GroupView, whether the mirrored cell shows', () => {
   // With nothing reported yet there is nothing on screen to read, so the
   // target's own answer stands — which is what a group's first frame is.
   it('follows the target while the cells have reported nothing', () => {
-    const pair = mount(<GroupView {...props({ group: paired, drawn: {} })} />)
+    const pair = mount(<GroupView {...props({ group: paired })} />)
     expect(firstCell(pair).style.visibility).toBe('')
     expect(firstCell(pair).getAttribute('aria-hidden')).toBeNull()
     expect(secondCell(pair).style.visibility).toBe('')
     expect(secondCell(pair).getAttribute('aria-hidden')).toBeNull()
 
     const oneRtl = mount(
-      <GroupView {...props({ group: solo, reading: 'rtl', drawn: {} })} />,
+      <GroupView {...props({ group: solo, reading: 'rtl' })} />,
     )
     expect(firstCell(oneRtl).style.visibility).toBe('hidden')
     expect(firstCell(oneRtl).getAttribute('aria-hidden')).toBe('true')
@@ -133,7 +134,7 @@ describe('GroupView, whether the mirrored cell shows', () => {
     expect(secondCell(oneRtl).getAttribute('aria-hidden')).toBeNull()
 
     const oneLtr = mount(
-      <GroupView {...props({ group: solo, reading: 'ltr', drawn: {} })} />,
+      <GroupView {...props({ group: solo, reading: 'ltr' })} />,
     )
     expect(firstCell(oneLtr).style.visibility).toBe('')
     expect(firstCell(oneLtr).getAttribute('aria-hidden')).toBeNull()
@@ -141,103 +142,11 @@ describe('GroupView, whether the mirrored cell shows', () => {
     expect(secondCell(oneLtr).getAttribute('aria-hidden')).toBe('true')
   })
 
-  // **Which cell hides follows what is drawn.** State moves on the keypress
-  // and the pictures wait for their decode, so the target says "a pair" while
-  // both cells are still drawing one page. Keeping the reading-order mirror
-  // cell hidden prevents an RTL solo page from jumping left for a frame.
-  it('hides the mirrored cell while both cells draw one page, whatever the target says', () => {
-    const rtl = mount(
-      <GroupView
-        {...props({
-          group: paired,
-          reading: 'rtl',
-          drawn: { first: 'a.png', second: 'a.png' },
-        })}
-      />,
-    )
-    expect(firstCell(rtl).style.visibility).toBe('hidden')
-    expect(firstCell(rtl).getAttribute('aria-hidden')).toBe('true')
-    expect(secondCell(rtl).style.visibility).toBe('')
-    expect(secondCell(rtl).getAttribute('aria-hidden')).toBeNull()
-
-    const ltr = mount(
-      <GroupView
-        {...props({
-          group: paired,
-          reading: 'ltr',
-          drawn: { first: 'a.png', second: 'a.png' },
-        })}
-      />,
-    )
-    expect(firstCell(ltr).style.visibility).toBe('')
-    expect(firstCell(ltr).getAttribute('aria-hidden')).toBeNull()
-    expect(secondCell(ltr).style.visibility).toBe('hidden')
-    expect(secondCell(ltr).getAttribute('aria-hidden')).toBe('true')
-  })
-
-  it('shows both cells while the cells draw two pages, whatever the target says', () => {
-    const rtl = mount(
-      <GroupView
-        {...props({
-          group: solo,
-          reading: 'rtl',
-          drawn: { first: 'a.png', second: 'b.png' },
-        })}
-      />,
-    )
-    expect(firstCell(rtl).style.visibility).toBe('')
-    expect(firstCell(rtl).getAttribute('aria-hidden')).toBeNull()
-    expect(secondCell(rtl).style.visibility).toBe('')
-    expect(secondCell(rtl).getAttribute('aria-hidden')).toBeNull()
-
-    const ltr = mount(
-      <GroupView
-        {...props({
-          group: solo,
-          reading: 'ltr',
-          drawn: { first: 'a.png', second: 'b.png' },
-        })}
-      />,
-    )
-    expect(firstCell(ltr).style.visibility).toBe('')
-    expect(firstCell(ltr).getAttribute('aria-hidden')).toBeNull()
-    expect(secondCell(ltr).style.visibility).toBe('')
-    expect(secondCell(ltr).getAttribute('aria-hidden')).toBeNull()
-  })
-
-  // **This is the test that pins `drawn` being a prop.** It is only passable
-  // if the answer comes from outside, so it fails the moment somebody moves
-  // that state inside this component, where a fresh mount has nothing — which
-  // is exactly the state a `two` → `scroll` → `two` excursion produces.
-  it('draws what a populated drawn says on the very first mount', () => {
-    const host = mount(
-      <GroupView
-        {...props({
-          group: solo,
-          reading: 'rtl',
-          drawn: { first: 'a.png', second: 'b.png' },
-        })}
-      />,
-    )
-    expect(firstCell(host).style.visibility).toBe('')
-    expect(secondCell(host).style.visibility).toBe('')
-  })
-
-  // `wide` is the one question that does *not* follow the pixels: a spread is
-  // one double-width image whichever generation is showing, so the cell is
-  // collapsed from the target and reading it off the drawn sources would let a
-  // mid-flick coincidence resize the artwork.
-  it('collapses the second cell for a spread, from the target and not the pixels', () => {
-    const host = mount(
-      <GroupView
-        {...props({
-          group: spread,
-          drawn: { first: 'a.png', second: 'b.png' },
-        })}
-      />,
-    )
+  // Collapsed, not merely hidden: an unpartnered page keeps its width and the
+  // other half goes empty.
+  it('collapses the second cell for a spread', () => {
+    const host = mount(<GroupView {...props({ group: spread })} />)
     expect(secondCell(host).style.width).toBe('0px')
-    // Not merely hidden: an unpartnered page keeps its width and goes empty.
     expect(secondCell(host).style.visibility).toBe('')
   })
 
@@ -343,7 +252,7 @@ describe('GroupView, what it asks of its caller', () => {
   })
 
   it('reports which cell painted what, so the caller can hold the record', () => {
-    const seen: [string, string][] = []
+    const seen: [string, string | undefined][] = []
     mount(
       <GroupView
         {...props({ onShown: (cell, src) => seen.push([cell, src]) })}
@@ -356,15 +265,262 @@ describe('GroupView, what it asks of its caller', () => {
   })
 
   it('reports again when a turn changes what a cell draws', () => {
-    const seen: [string, string][] = []
-    const onShown = (cell: 'first' | 'second', src: string) =>
+    const seen: [string, string | undefined][] = []
+    const onShown = (cell: 'first' | 'second', src: string | undefined) =>
       seen.push([cell, src])
     mount(<GroupView {...props({ onShown })} />)
     seen.length = 0
     rerender(<GroupView {...props({ group: spread, onShown })} />)
     expect(seen).toEqual([
       ['first', '/p/2.png'],
-      ['second', '/p/3.png'],
+      ['second', '/p/2.png'],
     ])
+  })
+})
+
+describe('GroupView, as it is first drawn', () => {
+  /** `group` mounted buffered, with decodes that never settle: each cell's source. */
+  const sourcesOf = (group: Group) => {
+    vi.stubGlobal(
+      'Image',
+      class {
+        src = ''
+        decode = () => new Promise<void>(() => {})
+      },
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const host = mount(<GroupView {...props({ group, buffered: true })} />)
+    return imagesIn(host).map((img) => img.getAttribute('src'))
+  }
+
+  it('holds both halves of a pair until they have decoded', () => {
+    expect(sourcesOf(paired)).toEqual([null, null])
+  })
+
+  // One page to draw has no partner to wait for, so it paints as it arrives.
+  it('holds neither a joined spread nor a page with no partner', () => {
+    expect(sourcesOf(spread)).toEqual(['/p/2.png', '/p/2.png'])
+    expect(sourcesOf({ slots: [4] })).toEqual(['/p/4.png', '/p/4.png'])
+  })
+})
+
+describe('GroupView, laid out by what it draws', () => {
+  const gap = { ...fitModule.defaults, gap: 40 }
+
+  /** A buffered group in the document, its decodes held until `decode` names their page. */
+  function turning(group: Group, opened: 'ltr' | 'rtl') {
+    let reading = opened
+    const waiting: { src: string; done: () => void }[] = []
+    vi.stubGlobal(
+      'Image',
+      class {
+        src = ''
+        decode() {
+          return new Promise<void>((done) => {
+            waiting.push({ src: this.src, done })
+          })
+        }
+      },
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const cohort = createCohort()
+    const view = (to: Group) => (
+      <GroupView
+        {...props({
+          group: to,
+          reading,
+          buffered: true,
+          cohort,
+          fit: gap,
+          hug: (of, slot) =>
+            of.slots.length < 2 || of.spread
+              ? 'centre'
+              : (slot === of.slots[0]) === (reading === 'ltr')
+                ? 'right-edge'
+                : 'left-edge',
+        })}
+      />
+    )
+    const flush = () =>
+      act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+    const host = mount(view(group))
+    return {
+      /** Each cell's page, and everything that places it. */
+      cells: () =>
+        imagesIn(host).map((img, i) => {
+          const { width, visibility, paddingLeft, paddingRight } = (
+            i === 0 ? firstCell(host) : secondCell(host)
+          ).style
+          const { objectPosition } = img.style
+          return [
+            img.getAttribute('src'),
+            { width, visibility, paddingLeft, paddingRight, objectPosition },
+          ]
+        }),
+      turn: async (to: Group, as = reading) => {
+        reading = as
+        rerender(view(to))
+        await flush()
+      },
+      decode: async (...slots: number[]) => {
+        for (const { src, done } of waiting) {
+          if (slots.some((slot) => src === `/p/${slot}.png`)) done()
+        }
+        await flush()
+      },
+      /** Only the decode asked for last. */
+      decodeNewest: async () => {
+        waiting.at(-1)?.done()
+        await flush()
+      },
+    }
+  }
+
+  const shapes = { pair: paired, spread, 'lone page': solo }
+  type Shape = keyof typeof shapes
+  const names = Object.keys(shapes) as Shape[]
+  const turns = (['ltr', 'rtl'] as const).flatMap((reading) =>
+    names.flatMap((from) =>
+      names
+        .filter((to) => to !== from)
+        .map((to) => [from, to, reading] as const),
+    ),
+  )
+
+  it.each(turns)(
+    'from a %s to a %s, %s, moves nothing until the new pages are drawn, then is as if opened there',
+    async (from, to, reading) => {
+      const opened = turning(shapes[to], reading)
+      await opened.decode(...shapes[to].slots)
+      const there = opened.cells()
+
+      const view = turning(shapes[from], reading)
+      await view.decode(...shapes[from].slots)
+      const before = view.cells()
+      await view.turn(shapes[to])
+      expect(view.cells()).toEqual(before)
+      await view.decode(...shapes[to].slots)
+      expect(view.cells()).toEqual(there)
+    },
+  )
+
+  it('lays a group drawn on the way out as itself, not as the one turned to since', async () => {
+    const opened = turning(paired, 'ltr')
+    await opened.decode(0, 1)
+    const asPair = opened.cells()
+
+    const view = turning(spread, 'ltr')
+    await view.decode(2, 3)
+    await view.turn(paired)
+    await view.turn(solo)
+    await view.decode(0, 1)
+    expect(view.cells()).toEqual(asPair)
+  })
+
+  // The page that stays draws nothing new, so it must not bring the new layout
+  // in ahead of the page beside it.
+  it('keeps a pair’s layout until the one page that changes is drawn', async () => {
+    const view = turning(paired, 'ltr')
+    await view.decode(0, 1)
+    const before = view.cells()
+    await view.turn({ slots: [0] })
+    expect(view.cells()).toEqual(before)
+    await view.decode(0)
+    expect(view.cells()[1]?.[1]).toMatchObject({ visibility: 'hidden' })
+  })
+
+  // `b` while a turn is still loading: one cell's page changes, and it may come
+  // before the other's. The cells then draw pages of two groups, and either
+  // group's layout could hide the one asked for.
+  it.each(
+    (['ltr', 'rtl'] as const).flatMap((reading) =>
+      names.map((from) => [from, reading] as const),
+    ),
+  )(
+    'hides neither page while only one of a turn’s two is drawn, leaving a %s, %s',
+    async (from, reading) => {
+      const opened = turning({ slots: [4] }, reading)
+      await opened.decode(4)
+      const there = opened.cells()
+
+      const view = turning(shapes[from], reading)
+      await view.decode(...shapes[from].slots)
+      const before = view.cells()
+      await view.turn({ slots: [4, 5] })
+      await view.turn({ slots: [4] })
+      await view.decodeNewest()
+      if (from === 'pair') {
+        // The page still being left has not moved either.
+        const left = view.cells().findIndex(([src]) => src !== '/p/4.png')
+        expect(view.cells()[left]).toEqual(before[left])
+      }
+      const boxes = view.cells().map(([, style]) => {
+        const { width, visibility } = style as {
+          width: string
+          visibility: string
+        }
+        return { width, visibility }
+      })
+      expect(boxes).toEqual(Array(2).fill({ width: '', visibility: '' }))
+      await view.decode(4, 5)
+      expect(view.cells()).toEqual(there)
+    },
+  )
+
+  // Unbuffered, a page is on screen in the commit that asks for it, so its
+  // layout has to be in that commit too. Read there, before any effect runs.
+  it('lays an unbuffered turn out in the commit that makes it', () => {
+    let host: HTMLElement | undefined
+    const commits: (string | undefined)[][] = []
+    function EachCommit() {
+      useLayoutEffect(() => {
+        if (host) {
+          commits.push([
+            imagesIn(host)[0]?.getAttribute('src') ?? undefined,
+            secondCell(host).style.width,
+          ])
+        }
+      })
+      return null
+    }
+    const view = (group: Group) => (
+      <>
+        <GroupView {...props({ group, reading: 'ltr' })} />
+        <EachCommit />
+      </>
+    )
+    host = mount(view(spread))
+    rerender(view(paired))
+    expect(commits[0]).toEqual(['/p/0.png', ''])
+  })
+
+  // The direction moves a lone page to the other half and changes no picture,
+  // so there is nothing to wait for, and the next turn leaves from there.
+  it('moves a lone page at once when the direction is flipped, and keeps it there through the next turn', async () => {
+    const view = turning(solo, 'ltr')
+    await view.decode(7)
+    const left = view.cells()
+    await view.turn(solo, 'rtl')
+    const right = view.cells()
+    expect(right).not.toEqual(left)
+    await view.turn(paired)
+    expect(view.cells()).toEqual(right)
+  })
+
+  it('takes the new layout back at once when the reader turns back before it is drawn', async () => {
+    const view = turning(paired, 'ltr')
+    await view.decode(0, 1)
+    const before = view.cells()
+    await view.turn(spread)
+    await view.turn(paired)
+    expect(view.cells()).toEqual(before)
+    await view.decode(2, 3)
+    expect(view.cells()).toEqual(before)
   })
 })

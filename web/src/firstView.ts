@@ -18,7 +18,10 @@ export function whenViewSettled(
   }
   const check = () => {
     for (const image of area.querySelectorAll('img')) {
-      if (!image.complete && heard.get(image) !== image.src) return
+      // `complete` is also true of an image with no `src`: a held page
+      // (`PageView`'s `holdFirst`), with nothing drawn yet.
+      const loaded = image.complete && image.hasAttribute('src')
+      if (!loaded && heard.get(image) !== image.src) return
     }
     stop()
     settle()
@@ -62,6 +65,9 @@ export function whenOpeningImagesReady(
       return
     }
     for (const image of opening) {
+      // A held page (`PageView`'s `holdFirst`) is `complete` with no width, as
+      // a broken one is, until it is given its source.
+      if (!image.hasAttribute('src')) continue
       const src = image.src
       if (
         (event?.target === image && event.type === 'error') ||

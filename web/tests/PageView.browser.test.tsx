@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { describe, expect, it } from 'vitest'
 import { createCohort } from '../src/cohort'
-import { createDecodeQueue } from '../src/decode'
+import { createDecodeQueue, type Decodable } from '../src/decode'
 import { PageView } from '../src/PageView'
 import { mount, rerender } from './support/mount'
 
@@ -67,7 +67,7 @@ describe('PageView, in a browser', () => {
   })
 
   it('reports the source it is drawing, which is what the two-page geometry reads', async () => {
-    const seen: string[] = []
+    const seen: (string | undefined)[] = []
     mount(
       <PageView
         src={TINY}
@@ -132,37 +132,55 @@ describe('PageView, in a browser', () => {
     expect(Math.round(cells[1]?.getBoundingClientRect().width ?? 0)).toBe(0)
   })
 
-  // Both halves of a turn become visible together, here with real decodes and
-  // one shared cohort.
-  it('presents both halves of a pair in the same frame', async () => {
+  // A pair's first pages become visible together, here with real decodes and
+  // one shared cohort, the right half's held until the test lets it go.
+  it('draws the first pages of a pair in one frame, the faster half waiting on the slower', async () => {
     const cohort = createCohort()
     const queue = createDecodeQueue(3)
     const stamps: number[] = []
-    const at = () => performance.now()
-
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const late = () => {
+      const image = new Image()
+      const decode = image.decode.bind(image)
+      image.decode = () => held.then(decode)
+      return image
+    }
+    const cell = (src: string, alt: string, makeImage?: () => Decodable) => (
+      <PageView
+        src={src}
+        alt={alt}
+        buffered={true}
+        holdFirst={true}
+        cohort={cohort}
+        decodeQueue={queue}
+        makeImage={makeImage}
+        onShown={(shown) => {
+          if (shown !== undefined) stamps.push(performance.now())
+        }}
+      />
+    )
     const host = mount(
       <div style={{ display: 'flex', width: '600px', height: '200px' }}>
-        <PageView
-          src={TINY}
-          alt="left"
-          buffered={true}
-          cohort={cohort}
-          decodeQueue={queue}
-          onShown={() => stamps.push(at())}
-        />
-        <PageView
-          src={OTHER}
-          alt="right"
-          buffered={true}
-          cohort={cohort}
-          decodeQueue={queue}
-          onShown={() => stamps.push(at())}
-        />
+        {cell(TINY, 'left')}
+        {cell(OTHER, 'right', late)}
       </div>,
     )
-    await until(
-      () => host.querySelectorAll('img').length === 2 && stamps.length >= 2,
-    )
+    const sources = () =>
+      [...host.querySelectorAll('img')].map((img) => img.getAttribute('src'))
+
+    // Long past the left half's own decode.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 120))
+    })
+    expect(sources()).toEqual([null, null])
+    expect(stamps).toEqual([])
+
+    release()
+    await until(() => stamps.length >= 2)
+    expect(sources()).toEqual([TINY, OTHER])
     const gap = Math.abs((stamps[1] as number) - (stamps[0] as number))
     // Generous: the assertion is "one frame", not a specific number.
     expect(gap).toBeLessThan(16)

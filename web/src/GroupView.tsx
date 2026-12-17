@@ -1,9 +1,9 @@
-import type { CSSProperties, ReactElement } from 'react'
+import { type CSSProperties, type ReactElement, useState } from 'react'
 import type { Cohort } from './cohort'
 import type { DecodeQueue } from './decode'
 import type { Direction } from './modules/direction'
 import { seamStyle, type ArtworkHug, type FitPrefs } from './modules/fit'
-import { cellsFor, hiddenCell, type Group, type Mode } from './pairing'
+import { type Cells, cellsFor, type Group, type Mode } from './pairing'
 import { PageView } from './PageView'
 
 /**
@@ -20,13 +20,11 @@ import { PageView } from './PageView'
  * changing. `GroupView.test.tsx`'s first test is the detector for that,
  * asserting on `<img>` node identity across a wide → paired change.
  *
- * `drawn` and `onShown` are props rather than state held here, and that is
- * load-bearing rather than a style choice: `App` renders this from two
- * different arms of the same ternary, so a `two` → `scroll` → `two` excursion
- * unmounts it. Component-local state would come back empty, `hiddenCell`
- * would fall to the target's own answer, and the layout would be keyed on the
- * prediction for exactly the frame that keying is what makes it flap. Held
- * above, the record survives the excursion.
+ * **The two cells are laid out by what they draw, not by the group turned to.**
+ * State moves on the keypress and the pictures wait for their decode, so a
+ * layout taken from the target would squeeze the outgoing page, or leave half
+ * the area empty, until the incoming one came. `TwoCells` keeps the layout each
+ * picture was asked for with, and both change in the commit that draws it.
  */
 export interface GroupViewProps {
   group: Group
@@ -46,29 +44,51 @@ export interface GroupViewProps {
   decodeQueue: DecodeQueue
   cohort: Cohort
   fit: FitPrefs
-  /** What the two cells have actually painted. `App` state — see above. */
-  drawn: { first?: string; second?: string }
-  /** `PageView.onShown`, routed back to whatever holds `drawn`. */
-  onShown: (cell: 'first' | 'second', src: string) => void
+  /** `PageView.onShown`, by cell, for whatever follows what is on screen. */
+  onShown: (cell: 'first' | 'second', src: string | undefined) => void
 }
 
-export function GroupView({
-  group,
-  mode,
-  reading,
-  src,
-  alt,
-  observeEnd,
-  eager,
-  hug,
-  buffered,
-  decodeQueue,
-  cohort,
-  fit,
-  drawn,
-  onShown,
-}: GroupViewProps): ReactElement {
+/** How a group's two cells stand: which is wide or hidden, and the edge each page is pulled to. */
+interface Layout {
+  cells: Cells
+  hug: { first: ArtworkHug; second: ArtworkHug }
+}
+
+/** Whether both cells draw the pages `asked` for. */
+function draws(drawn: Drawn, asked: { first: string; second: string }) {
+  return drawn.first === asked.first && drawn.second === asked.second
+}
+
+function sameLayout(a: Layout | undefined, b: Layout): boolean {
+  return (
+    a?.cells.wide === b.cells.wide &&
+    a.cells.hidden === b.cells.hidden &&
+    a.hug.first === b.hug.first &&
+    a.hug.second === b.hug.second
+  )
+}
+
+/** What each cell draws, and the layout of the last group both of them drew. */
+interface Drawn {
+  first?: string
+  second?: string
+  layout?: Layout
+}
+
+export function GroupView({ mode, ...props }: GroupViewProps): ReactElement {
   if (mode !== 'two') {
+    const {
+      group,
+      src,
+      alt,
+      observeEnd,
+      eager,
+      hug,
+      buffered,
+      decodeQueue,
+      cohort,
+      fit,
+    } = props
     // Single and scroll mode put one slot per group, or — for a joined
     // spread — both halves in one group drawn as a single wide page; see
     // `pairing.ts`'s `groups` doc. Always a bare `PageView` here, in every
@@ -89,6 +109,28 @@ export function GroupView({
       />
     )
   }
+  return <TwoCells {...props} />
+}
+
+/**
+ * A component of its own so its record starts empty wherever two-page mode is
+ * entered: a cell just mounted draws its target or nothing, and either way the
+ * target's layout is the right one.
+ */
+function TwoCells({
+  group,
+  reading,
+  src,
+  alt,
+  observeEnd,
+  eager,
+  hug,
+  buffered,
+  decodeQueue,
+  cohort,
+  fit,
+  onShown,
+}: Omit<GroupViewProps, 'mode'>): ReactElement {
   // Two fixed cells, always both present, whether `group` is an ordinary
   // pair, a joined spread, or a solo slot with no partner — see
   // `pairing.ts`'s `cellsFor` doc for the full mechanism. Branching the same
@@ -102,11 +144,37 @@ export function GroupView({
   // their `src`/layout props, lets React reconcile by position instead — see
   // `docs/notes.md`'s two-page flicker measurement.
   const cells = cellsFor(group, reading)
-  const { wide, first, second } = cells
-  // Which cell holds a mirror rather than a real page, read off what is drawn
-  // rather than off the target — `hiddenCell` and `secondCellAlone` carry the
-  // argument for why visibility follows the pixels and `wide` above does not.
-  const hidden = hiddenCell(cells, drawn, reading)
+  const { first, second } = cells
+  const asked = { first: src(first), second: src(second) }
+  const target: Layout = {
+    cells,
+    hug: { first: hug(group, first), second: hug(group, second) },
+  }
+  const [drawn, setDrawn] = useState<Drawn>({})
+  // The target's layout, once both cells draw its pages: where its last page
+  // was asked for with another group, and where the layout changed under the
+  // same pages, as a lone page's does when the reading direction is flipped.
+  if (draws(drawn, asked) && !sameLayout(drawn.layout, target)) {
+    setDrawn({ ...drawn, layout: target })
+  }
+  const layout = (buffered && drawn.layout) || target
+  // Pages of two groups, as `b` pressed mid-turn can leave for a while: a
+  // layout for one page would hide or cover one of them.
+  const mixed =
+    buffered && drawn.layout?.cells.alone && drawn.first !== drawn.second
+  const { wide, hidden } = mixed
+    ? { wide: false, hidden: undefined }
+    : layout.cells
+  const report = (cell: 'first' | 'second') => (shown: string | undefined) => {
+    setDrawn((was) => {
+      if (was[cell] === shown) return was
+      const now = { ...was, [cell]: shown }
+      // A layout is for both its pages. Taken with one of them, it could hide
+      // the cell that has the page asked for beside one still being left.
+      return draws(now, asked) ? { ...now, layout: target } : now
+    })
+    onShown(cell, shown)
+  }
   const alone = hidden !== undefined
   const firstHidden = !wide && hidden === 'first'
   const secondHidden = !wide && hidden === 'second'
@@ -132,16 +200,17 @@ export function GroupView({
         aria-hidden={firstHidden || undefined}
       >
         <PageView
-          src={src(first)}
+          src={asked.first}
           alt={alt(first)}
           endCell={observeEnd && cells.hidden !== 'first'}
           eager={eager}
           buffered={buffered}
           decodeQueue={decodeQueue}
           cohort={cohort}
-          onShown={(shown) => onShown('first', shown)}
+          holdFirst={!cells.alone}
+          onShown={report('first')}
           fit={fit}
-          hug={hug(group, first)}
+          hug={layout.hug.first}
         />
       </div>
       {/*
@@ -184,16 +253,17 @@ export function GroupView({
         aria-hidden={(wide ? alone : secondHidden) || undefined}
       >
         <PageView
-          src={src(second)}
+          src={asked.second}
           alt={alt(second)}
           endCell={observeEnd && cells.hidden !== 'second'}
           eager={eager}
           buffered={buffered}
           decodeQueue={decodeQueue}
           cohort={cohort}
-          onShown={(shown) => onShown('second', shown)}
+          holdFirst={!cells.alone}
+          onShown={report('second')}
           fit={fit}
-          hug={hug(group, second)}
+          hug={layout.hug.second}
         />
       </div>
     </div>

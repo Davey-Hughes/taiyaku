@@ -186,12 +186,10 @@ export interface DrawnSrcs {
 
 /**
  * What the two cells of `two` mode are actually drawing, reported by each
- * `PageView` as it presents.
+ * `PageView` as it presents, and emptied by a pair held back as it mounts.
  *
- * Held here rather than inside `GroupView` because a two → scroll → two
- * excursion unmounts and remounts everything at that position: as component
- * state the record would come back empty and the layout would key on the
- * turn's target for as long as it took both cells to report, which flickers.
+ * Read by what stands outside `GroupView` and follows the picture: the note
+ * overlay (`PageAnnotations`' `drawn`).
  *
  * **A report that changes nothing returns the same object.** Every
  * `PageView` reports on every present, including the ones that present what
@@ -205,10 +203,10 @@ export interface DrawnSrcs {
  */
 export function useDrawnSrcs(): [
   DrawnSrcs,
-  (cell: 'first' | 'second', src: string) => void,
+  (cell: 'first' | 'second', src: string | undefined) => void,
 ] {
   const [drawn, setDrawn] = useState<DrawnSrcs>({})
-  const show = (cell: 'first' | 'second', src: string) =>
+  const show = (cell: 'first' | 'second', src: string | undefined) =>
     setDrawn((was) => (was[cell] === src ? was : { ...was, [cell]: src }))
   return [drawn, show]
 }

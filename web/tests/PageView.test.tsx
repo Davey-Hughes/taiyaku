@@ -1,7 +1,8 @@
 import { act } from 'react'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { noCohort } from '../src/cohort'
+import { createCohort, noCohort } from '../src/cohort'
 import {
+  createDecodeQueue,
   type Decodable,
   type ImageFactory,
   unboundedDecodeQueue,
@@ -40,6 +41,7 @@ import { mount, rerender } from './support/mount'
 interface ControlledImage {
   image: Decodable
   resolve: () => void
+  reject: () => void
 }
 
 /** A `makeImage` factory whose decodes settle only when the test says so —
@@ -52,11 +54,13 @@ function controlledImages(): {
   const images: ControlledImage[] = []
   const makeImage: ImageFactory = () => {
     let resolveFn!: () => void
-    const promise = new Promise<void>((resolve) => {
+    let rejectFn!: () => void
+    const promise = new Promise<void>((resolve, reject) => {
       resolveFn = resolve
+      rejectFn = () => reject(new Error('undecodable'))
     })
     const image: Decodable = { src: '', decode: () => promise }
-    images.push({ image, resolve: resolveFn })
+    images.push({ image, resolve: resolveFn, reject: rejectFn })
     return image
   }
   return { makeImage, images }
@@ -139,8 +143,8 @@ describe('PageView', () => {
 
   it('buffered: holds the outgoing src until the fake decode resolves, then swaps and reports it', async () => {
     const { makeImage, images } = controlledImages()
-    const seen: string[] = []
-    const onShown = (s: string) => seen.push(s)
+    const seen: (string | undefined)[] = []
+    const onShown = (s: string | undefined) => seen.push(s)
     const host = mount(
       <PageView
         src="a.png"
@@ -305,5 +309,201 @@ describe('PageView', () => {
     images[0]?.resolve()
     await flush()
     expect(imgOf(host).getAttribute('src')).toBe('b.png')
+  })
+})
+
+describe('PageView, the first page of a pair', () => {
+  /** Two held cells sharing one cohort, as `GroupView` draws a pair, and what each reported drawing. */
+  function pairOf() {
+    const { makeImage, images } = controlledImages()
+    const cohort = createCohort()
+    const seen: (string | undefined)[] = []
+    const pair = (left: string, right: string) => (
+      <div>
+        {[left, right].map((src, cell) => (
+          <PageView
+            key={cell}
+            src={src}
+            alt={src}
+            buffered
+            holdFirst
+            makeImage={makeImage}
+            cohort={cohort}
+            onShown={(shown) => seen.push(shown)}
+          />
+        ))}
+      </div>
+    )
+    const host = mount(pair('a.png', 'b.png'))
+    const drawn = () =>
+      [...host.querySelectorAll('img')].map((img) => img.getAttribute('src'))
+    const hidden = () =>
+      [...host.querySelectorAll('img')].map(
+        (img) => img.style.visibility === 'hidden',
+      )
+    return { images, seen, pair, drawn, hidden }
+  }
+
+  it.each([
+    [0, 1],
+    [1, 0],
+  ])(
+    'draws neither half until both have decoded, half %i first',
+    async (fast, slow) => {
+      const { images, seen, drawn, hidden } = pairOf()
+      expect(images.map(({ image }) => image.src)).toEqual(['a.png', 'b.png'])
+      expect(drawn()).toEqual([null, null])
+
+      images[fast]?.resolve()
+      await flush()
+      expect(drawn()).toEqual([null, null])
+      // Hidden, or the browser draws the alt text of an image with no source.
+      expect(hidden()).toEqual([true, true])
+      // Told of as drawing nothing, so a record kept from before this mounted
+      // does not go on naming the pages drawn then.
+      expect(seen).toEqual([undefined, undefined])
+
+      images[slow]?.resolve()
+      await flush()
+      expect(drawn()).toEqual(['a.png', 'b.png'])
+      expect(hidden()).toEqual([false, false])
+      expect(seen).toEqual([undefined, undefined, 'a.png', 'b.png'])
+    },
+  )
+
+  it('draws both once one half has failed, so a broken page holds nothing back', async () => {
+    const { images, drawn, hidden } = pairOf()
+    images[0]?.reject()
+    await flush()
+    expect(drawn()).toEqual([null, null])
+    images[1]?.resolve()
+    await flush()
+    expect(drawn()).toEqual(['a.png', 'b.png'])
+    expect(hidden()).toEqual([false, false])
+  })
+
+  it('draws the pair turned to when that decodes before the first one, and never goes back', async () => {
+    const { images, pair, drawn } = pairOf()
+    // A turn comes in a later task than the mount, so it is a cohort of its own.
+    await flush()
+    rerender(pair('c.png', 'd.png'))
+    images[2]?.resolve()
+    images[3]?.resolve()
+    await flush()
+    expect(drawn()).toEqual(['c.png', 'd.png'])
+    images[0]?.resolve()
+    images[1]?.resolve()
+    await flush()
+    expect(drawn()).toEqual(['c.png', 'd.png'])
+  })
+
+  // One decision is made for both cells, so skipping the cell that changed
+  // would skip the only decode its unchanged partner will ever ask for.
+  it('still draws a cell whose source stayed when its partner’s changed while both waited for the queue', async () => {
+    const { makeImage, images } = controlledImages()
+    const queue = createDecodeQueue(1)
+    const cohort = createCohort()
+    let free!: () => void
+    void queue.run(
+      () =>
+        new Promise<void>((resolve) => {
+          free = resolve
+        }),
+    )
+    const cells = (left: string, right: string) => (
+      <div>
+        {[left, right].map((src, cell) => (
+          <PageView
+            key={cell}
+            src={src}
+            alt={src}
+            buffered
+            holdFirst
+            makeImage={makeImage}
+            decodeQueue={queue}
+            cohort={cohort}
+          />
+        ))}
+      </div>
+    )
+    const host = mount(cells('b.png', 'a.png'))
+    await flush()
+    rerender(cells('a.png', 'a.png'))
+    await flush()
+    free()
+    for (let i = 0; i < 4; i++) {
+      await flush()
+      for (const image of images) image.resolve()
+    }
+    await flush()
+    expect(
+      [...host.querySelectorAll('img')].map((img) => img.getAttribute('src')),
+    ).toEqual(['a.png', 'a.png'])
+  })
+
+  it('skips a pair turned past in the queue, once the first has been drawn', async () => {
+    const { makeImage, images } = controlledImages()
+    const queue = createDecodeQueue(1)
+    const cohort = createCohort()
+    const pair = (left: string, right: string) => (
+      <div>
+        {[left, right].map((src, cell) => (
+          <PageView
+            key={cell}
+            src={src}
+            alt={src}
+            buffered
+            holdFirst
+            makeImage={makeImage}
+            decodeQueue={queue}
+            cohort={cohort}
+          />
+        ))}
+      </div>
+    )
+    const settleAll = async () => {
+      for (let i = 0; i < 4; i++) {
+        await flush()
+        for (const image of images) image.resolve()
+      }
+      await flush()
+    }
+    mount(pair('a.png', 'b.png'))
+    await settleAll()
+
+    let free!: () => void
+    void queue.run(
+      () =>
+        new Promise<void>((resolve) => {
+          free = resolve
+        }),
+    )
+    rerender(pair('c.png', 'd.png'))
+    await flush()
+    rerender(pair('e.png', 'f.png'))
+    await flush()
+    free()
+    await settleAll()
+    expect(images.map(({ image }) => image.src)).toEqual([
+      'a.png',
+      'b.png',
+      'e.png',
+      'f.png',
+    ])
+  })
+
+  it('holds nothing while unbuffered', () => {
+    const { makeImage, images } = controlledImages()
+    const host = mount(
+      <PageView
+        src="a.png"
+        alt="p"
+        buffered={false}
+        holdFirst
+        makeImage={makeImage}
+      />,
+    )
+    expect(imgOf(host).getAttribute('src')).toBe('a.png')
+    expect(images).toHaveLength(0)
   })
 })

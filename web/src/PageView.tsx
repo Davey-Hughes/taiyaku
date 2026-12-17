@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type CSSProperties, useEffect, useRef, useState } from 'react'
 import { noCohort, type Cohort } from './cohort'
 import { createOrdering, type Ordering } from './ordering'
 import {
@@ -93,17 +93,26 @@ export interface PageViewProps {
    */
   cohort?: Cohort
   /**
-   * Called with the source this cell is actually drawing, whenever that
-   * changes — including the first render, and including the unbuffered path
-   * where it is simply `src`.
+   * Draw nothing until the first source has decoded with the rest of its
+   * cohort, as every later source waits. Read when this mounts; ignored when
+   * `buffered` is false.
    *
-   * Exists so `App.tsx` can derive the *geometry* of a two-page group from what
-   * is on screen rather than from where the reader has moved to. Those two
-   * diverge under a fast flick — state moves per keypress, a cell's picture
-   * waits for its decode — so the cell widths would oscillate between one wide
-   * page and two half-width ones while the artwork stays still.
+   * `GroupView` sets it on the two cells of a pair. A mounted cell otherwise
+   * starts on its first source undecoded, so a pair opened cold would show its
+   * faster page beside an empty half until the slower one came. Off by default:
+   * a page with no partner has nothing to wait for and paints as it arrives.
    */
-  onShown?: (src: string) => void
+  holdFirst?: boolean
+  /**
+   * Called with the source this cell draws, as it draws it, by the `onShown`
+   * of the render that asked for it. Called for the first source too, and
+   * unbuffered; `undefined` while `holdFirst` keeps the cell empty.
+   *
+   * Exists so `GroupView.tsx` can lay a two-page group out by what is on screen
+   * rather than by where the reader has moved to: state moves per keypress, and
+   * a cell's picture waits for its decode.
+   */
+  onShown?: (src: string | undefined) => void
   /**
    * Page geometry. Defaults to `fitModule.defaults` so this component still
    * works standalone — the same reason `decodeQueue` defaults to an uncapped
@@ -155,12 +164,28 @@ export function PageView({
   decodeQueue,
   makeImage,
   cohort,
+  holdFirst,
   onShown,
   fit,
   hug,
   eager,
 }: PageViewProps) {
-  const [shown, setShown] = useState(src)
+  // `undefined` is a held first page: nothing drawn yet.
+  const [shown, setShown] = useState<string | undefined>(
+    holdFirst ? undefined : src,
+  )
+  // Whether anything has been drawn, read when the queue reaches a decode.
+  const drewRef = useRef(!holdFirst)
+  // `onShown` is told in `setShown`'s own batch, so a layout the caller keeps
+  // for this picture changes in the commit that draws it; told after the render
+  // instead, the picture is on screen in the old layout first. The closure is
+  // the one from the render that asked for `next`, which is how the caller
+  // knows what it asked for.
+  const show = (next: string) => {
+    drewRef.current = true
+    setShown(next)
+    onShown?.(next)
+  }
   // Read inside `presentWhenDecoded`'s `stale` callback at decode-settle
   // time, not at call time — see that function's own doc for why a captured
   // value would be the wrong check.
@@ -171,6 +196,13 @@ export function PageView({
   const orderRef = useRef<Ordering>(undefined)
   if (orderRef.current === undefined) orderRef.current = createOrdering()
   const order = orderRef.current
+
+  // A held cell says it draws nothing: the caller's record outlives this
+  // component, and would go on naming what was drawn before it mounted.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: said once, as this mounts.
+  useEffect(() => {
+    if (buffered && shown === undefined) onShown?.(undefined)
+  }, [])
 
   // `shown` deliberately does not join this array: it changes as a *result*
   // of this effect (via `setShown` below, once a decode settles), and
@@ -205,7 +237,7 @@ export function PageView({
     // last held before it went unbuffered. That includes a buffered decode
     // that settled in the meantime, which the number is what drops.
     if (!buffered || src === shown) {
-      order.inOrder(attempt, src, setShown)
+      order.inOrder(attempt, src, show)
       return
     }
     // Joining the cohort happens here, inside the effect body, which is what
@@ -220,24 +252,20 @@ export function PageView({
       makeImage ?? newImage,
       decodeQueue ?? unboundedDecodeQueue,
       src,
-      () => latestRef.current !== src,
+      // Never superseded while nothing is drawn: the skip is decided for both
+      // cells at once, and would drop the one decode of a partner whose page
+      // did not change, leaving it empty until the next turn.
+      () => drewRef.current && latestRef.current !== src,
       // Monotonic: a decode that finished after a newer one was already drawn
       // is dropped. Everything else is shown, superseded or not, which is what
       // makes a fast flick flip through pages rather than hold one spread and
       // jump.
-      (ready) => order.inOrder(attempt, ready, setShown),
+      (ready) => order.inOrder(attempt, ready, show),
       cohort ?? noCohort,
     )
   }, [src, buffered])
 
   const displayed = buffered ? shown : src
-  // Reported after render rather than during it, so a parent setting state in
-  // response cannot re-enter this component's render. `displayed` is what the
-  // `<img>` below is given, so this is exactly what is on screen.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `onShown` is a fresh closure on every parent render; depending on it would fire this effect every render rather than only when the drawn source changes.
-  useEffect(() => {
-    onShown?.(displayed)
-  }, [displayed])
   // Cheap and derived from a prop plus a constant, so computed on every
   // render rather than memoised — the same call `App.tsx` makes for every
   // `sliceFor` read, per that file's own doc on why.
@@ -245,6 +273,12 @@ export function PageView({
   // default is `'centre'`, and undefined reaches it as "not given", so there
   // is one place the centred case is written down.
   const style = pageStyle(fit ?? fitModule.defaults, hug)
+  // A held first page has no `src`, rather than a hidden one, so nothing that
+  // reads the `<img>` takes it for a page on screen: the end of the volume, the
+  // note overlay, the route waiting on the first `load`. Hidden as well, since
+  // the browser draws the alt text of an image with no source.
+  const drawn: CSSProperties =
+    displayed === undefined ? { ...style, visibility: 'hidden' } : style
 
   return (
     <div
@@ -273,7 +307,7 @@ export function PageView({
         data-comic-end-cell={endCell || undefined}
         loading={eager ? 'eager' : buffered ? undefined : 'lazy'}
         fetchPriority={buffered || eager ? 'high' : undefined}
-        style={style}
+        style={drawn}
         draggable={false}
       />
     </div>

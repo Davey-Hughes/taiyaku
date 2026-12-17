@@ -1159,19 +1159,9 @@ function App({
   // decided by when its members join, not by any number a reader can tune.
   const [pageCohort] = useState<Cohort>(() => createCohort())
 
-  // What the two cells of `two` mode are actually drawing, reported by each
-  // `PageView` as it presents. The *geometry* below is derived from this rather
-  // than from `current`: a keypress moves state at once while a cell's picture
-  // waits for its decode, so a layout keyed on state would flap between one
-  // wide page and two half-width ones during a flick, with the artwork never
-  // changing at all. `cellsFor` gives both cells the same URL exactly when a
-  // group is `wide` (a joined spread's two slots share one page, a solo slot
-  // is mirrored into the second cell), so "both cells are drawing the same
-  // source" *is* wide, read off the screen instead of predicted.
-  //
-  // The record itself is `hooks.ts`'s `useDrawnSrcs` — including why a report
-  // that changes nothing hands back the same object. It stays `App` state
-  // rather than `GroupView`'s for the reason `drawGroup`'s doc gives below.
+  // What the two cells of `two` mode are drawing, for the note overlay, which
+  // looks for its page again when this changes. `GroupView` lays the cells out
+  // by a record of its own.
   const [drawnSrcs, showDrawn] = useDrawnSrcs()
 
   // The keydown effect below subscribes once, after load (see its own comment),
@@ -3699,15 +3689,6 @@ function App({
    * One group, drawn — `GroupView.tsx`, which is where the reconciliation
    * invariant that keeps `PageView`'s decode gate alive across a turn lives,
    * with a test over it.
-   *
-   * `drawnSrcs` stays here rather than moving inside that component. It is
-   * written by the two `PageView` callbacks this passes and read by nothing
-   * else, which reads like component state — but the two call sites below are
-   * in different arms of the same ternary, so a reader going two -> scroll ->
-   * two unmounts and remounts everything at that position. As `App` state this
-   * record survives that; as component state it would come back empty and the
-   * layout would key on the target for as long as it took both cells to report,
-   * which is the flicker the record exists to stop.
    */
   const drawGroup = (group: Group) => (
     <GroupView
@@ -3723,7 +3704,6 @@ function App({
       decodeQueue={swapQueue}
       cohort={pageCohort}
       fit={fitPrefs}
-      drawn={drawnSrcs}
       onShown={showDrawn}
     />
   )
@@ -4002,8 +3982,8 @@ function App({
             prefs={overlayPrefs}
             // Where the artwork sits inside the `<img>` this measures, which
             // is not the middle of it for either half of a pair — the same
-            // value the `PageView` underneath is drawing with, from the same
-            // `hugFor`.
+            // value the `PageView` underneath draws this page with, from the
+            // same `hugFor`.
             hug={shownHug}
             // The tab goes in the margin the hug leaves. `right-edge` is the
             // left cell of a real pair and only that: its artwork is against
