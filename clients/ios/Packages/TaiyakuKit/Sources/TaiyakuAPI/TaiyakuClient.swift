@@ -32,6 +32,7 @@ public enum TaiyakuAPIError: Error, LocalizedError, Sendable, Equatable {
     case unauthorized
     case httpStatus(Int, String)
     case pageOutOfBounds(index: Int, pageCount: Int)
+    case unmappedPosition(edition: String)
 
     public var errorDescription: String? {
         switch self {
@@ -50,6 +51,8 @@ public enum TaiyakuAPIError: Error, LocalizedError, Sendable, Equatable {
             return "Taiyaku server returned HTTP \(code): \(snippet)"
         case .pageOutOfBounds(let index, let pageCount):
             return "Page index \(index) is out of bounds for \(pageCount) pages."
+        case .unmappedPosition(let edition):
+            return "The position in “\(edition)” could not be matched to the server’s pages."
         }
     }
 }
@@ -319,6 +322,10 @@ public struct TaiyakuClient: Sendable {
         }
 
         let decoded = try JSONDecoder().decode(TaiyakuProgressResponseDTO.self, from: data)
+        // A position without a readable time could be the newest, so its age must not be guessed.
+        guard decoded.positions.allSatisfy({ Self.parseServerDate($0.updated) != nil }) else {
+            throw TaiyakuAPIError.invalidResponse
+        }
         return decoded.positions
     }
 
@@ -384,6 +391,9 @@ public struct TaiyakuClient: Sendable {
     }
 
     /// Saves a reading position (`PUT /api/works/{work}/progress`).
+    ///
+    /// Only `204 No Content` counts as saved. A sign-in proxy can redirect the PUT to a login page
+    /// that answers 200, and treating that as success would drop the position.
     public func putProgress(
         work: String,
         edition: String,
@@ -398,11 +408,17 @@ public struct TaiyakuClient: Sendable {
         request.httpBody = try JSONEncoder().encode(
             TaiyakuPutProgressRequestDTO(edition: edition, slot: slot, at: at, end: end)
         )
-        _ = try await performDataRequest(request)
+        let (_, response) = try await performDataRequest(request)
+        guard response.statusCode == 204 else {
+            throw TaiyakuAPIError.invalidResponse
+        }
     }
 
     /// Converts a 0-based `pageIndex` (and completion status) into a server slot payload using
-    /// `detail` when available, then sends `PUT /api/works/{work}/progress`.
+    /// `detail`, then sends `PUT /api/works/{work}/progress`.
+    ///
+    /// Throws `TaiyakuAPIError.unmappedPosition` without sending when `detail` is missing or does not
+    /// cover `edition`: a bare page number loses the completion and is too low after a joined spread.
     public func putProgress(
         work: String,
         edition: String,
@@ -411,22 +427,21 @@ public struct TaiyakuClient: Sendable {
         detail: TaiyakuWorkDetail?,
         bookProgress: Double? = nil
     ) async throws {
-        if let payload = detail?.progressPayload(
+        guard let payload = detail?.progressPayload(
             editionKey: edition,
             pageIndex: pageIndex,
             isCompleted: isCompleted,
             bookProgress: bookProgress
-        ) {
-            try await putProgress(
-                work: work,
-                edition: payload.edition,
-                slot: payload.slot,
-                at: payload.at,
-                end: payload.end
-            )
-            return
+        ) else {
+            throw TaiyakuAPIError.unmappedPosition(edition: edition)
         }
-        try await putProgress(work: work, edition: edition, slot: max(0, pageIndex))
+        try await putProgress(
+            work: work,
+            edition: payload.edition,
+            slot: payload.slot,
+            at: payload.at,
+            end: payload.end
+        )
     }
 
     /// Saves a `ReadingProgress` value (including `bookLocator?.bookProgress` for book editions)

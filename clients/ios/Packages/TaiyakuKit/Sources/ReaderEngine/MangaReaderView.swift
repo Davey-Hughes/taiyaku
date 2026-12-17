@@ -144,12 +144,21 @@ public struct ReconciledReaderTarget: Equatable, Sendable {
     public let editionKey: String
     public let pageIndex: Int
     public let landAtEnd: Bool
+    /// Where to go in a book, which has no fixed pages.
+    public let bookProgress: Double?
 
-    public init(token: UUID = UUID(), editionKey: String, pageIndex: Int, landAtEnd: Bool = false) {
+    public init(
+        token: UUID = UUID(),
+        editionKey: String,
+        pageIndex: Int,
+        landAtEnd: Bool = false,
+        bookProgress: Double? = nil
+    ) {
         self.token = token
         self.editionKey = editionKey
         self.pageIndex = pageIndex
         self.landAtEnd = landAtEnd
+        self.bookProgress = bookProgress
     }
 }
 
@@ -170,10 +179,11 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     let workDetail: TaiyakuWorkDetail?
     let reconciledTarget: ReconciledReaderTarget?
+    let positionProbe: ReaderPositionProbe?
     let providerFactory: @MainActor (Edition) -> (any PageProvider)?
     let editionMapper: EditionPageMapper?
     let bridge: ReaderControllerBridge
-    let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
     let onInitialPageLoadFailure: (@MainActor (String) -> Void)?
@@ -203,6 +213,12 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
         context.coordinator.bridge = bridge
         bridge.controller = controller
         bridge.update(from: controller.currentSnapshot)
+        positionProbe?.check = { [weak controller] position in
+            controller?.isShowing(editionKey: position.editionKey, pageIndex: position.pageIndex) ?? false
+        }
+        positionProbe?.checkScrolled = { [weak controller] in
+            controller?.hasBeenScrolled ?? false
+        }
 
         controller.onStateChange = { [weak bridge] snapshot in
             bridge?.update(from: snapshot)
@@ -276,12 +292,14 @@ public struct MangaReaderView: View {
     private let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     private let workDetail: TaiyakuWorkDetail?
     private let reconciledTarget: ReconciledReaderTarget?
+    private let serverPositionOffer: ServerPositionOffer?
+    private let positionProbe: ReaderPositionProbe?
     private let currentVolumeShortLabel: String
     private let nextVolumeHint: NextVolumeHint?
     private let previousVolumeHint: NextVolumeHint?
     private let providerFactory: @MainActor (Edition) -> (any PageProvider)?
     private let editionMapper: EditionPageMapper?
-    private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     private let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     private let onDirectionChange: (@MainActor (ReadingDirection?) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
@@ -299,6 +317,7 @@ public struct MangaReaderView: View {
     @State private var endOfVolume = EndOfVolumeCoordinator()
     @State private var topHUDHeight: CGFloat = 56
     @State private var bottomHUDHeight: CGFloat = 176
+    @State private var offerRoom = ServerPositionOfferRoom()
 
     public init(
         volume: Volume,
@@ -315,12 +334,14 @@ public struct MangaReaderView: View {
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
         reconciledTarget: ReconciledReaderTarget? = nil,
+        serverPositionOffer: ServerPositionOffer? = nil,
+        positionProbe: ReaderPositionProbe? = nil,
         currentVolumeShortLabel: String = "",
         nextVolumeHint: NextVolumeHint? = nil,
         previousVolumeHint: NextVolumeHint? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
-        onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
+        onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)? = nil,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
         onDirectionChange: (@MainActor (ReadingDirection?) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
@@ -355,6 +376,8 @@ public struct MangaReaderView: View {
         self.initialRegroupBreakpointsByEdition = sanitizedBreakpointsByEdition
         self.workDetail = workDetail
         self.reconciledTarget = reconciledTarget
+        self.serverPositionOffer = serverPositionOffer
+        self.positionProbe = positionProbe
         self.currentVolumeShortLabel = currentVolumeShortLabel
         self.nextVolumeHint = nextVolumeHint
         self.previousVolumeHint = previousVolumeHint
@@ -458,6 +481,7 @@ public struct MangaReaderView: View {
                 initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
                 workDetail: workDetail,
                 reconciledTarget: reconciledTarget,
+                positionProbe: positionProbe,
                 providerFactory: providerFactory,
                 editionMapper: editionMapper,
                 bridge: bridge,
@@ -509,6 +533,9 @@ public struct MangaReaderView: View {
                             }
                         }
                 }
+                // At the largest text sizes the bars need more width than the screen has. They must not
+                // give it to the layers above them, which would then run off its sides.
+                .frame(minWidth: 0, maxWidth: .infinity)
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
             }
@@ -519,7 +546,8 @@ public struct MangaReaderView: View {
                 showHUD: bridge.showHUD,
                 topHUDHeight: topHUDHeight,
                 bottomHUDHeight: bottomHUDHeight,
-                bottomFloatMargin: bottomFloat
+                bottomFloatMargin: bottomFloat,
+                offerHeight: serverPositionOffer == nil || offerIsInTopBar ? 0 : offerRoom.offerHeight
             ) {
                 endOfVolume.confirmArmedTransition { confirmedDirection, _ in
                     switch confirmedDirection {
@@ -531,13 +559,17 @@ public struct MangaReaderView: View {
                 }
             }
 
-            if let notice = bridge.noticeMessage {
-                VStack {
+            ServerPositionOfferOverlay(
+                offer: serverPositionOffer,
+                topInset: bridge.showHUD ? topHUDHeight + ServerPositionOfferRoom.gap : 16,
+                isOverMedia: true,
+                isInTopBar: offerIsInTopBar,
+                room: $offerRoom
+            ) {
+                if let notice = bridge.noticeMessage {
                     noticeBanner(message: notice)
-                        .padding(.top, bridge.showHUD ? 72 : 16)
-                    Spacer()
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .modifier(ConditionalStatusBarHidden(enabled: managesStatusBar, isHidden: !bridge.showHUD))
@@ -590,6 +622,10 @@ public struct MangaReaderView: View {
 
     // MARK: - Top HUD
 
+    private var offerIsInTopBar: Bool {
+        bridge.showHUD && !offerRoom.fitsBetweenBars(top: topHUDHeight, bottom: bottomHUDHeight)
+    }
+
     private var topHUD: some View {
         TaiyakuGlassGroup(spacing: 10) {
             HStack(spacing: 10) {
@@ -610,25 +646,14 @@ public struct MangaReaderView: View {
                 .taiyakuGlassSurface(in: Circle(), role: .mediaOverlay(), interactive: true)
                 .accessibilityLabel("Close Reader")
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(volume.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(pageCounterText)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.78))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
+                if let serverPositionOffer, offerIsInTopBar {
+                    titleCapsule
+                        .replaced(by: serverPositionOffer, isOverMedia: true)
+                } else {
+                    titleCapsule
 
-                Spacer(minLength: 8)
+                    Spacer(minLength: 8)
+                }
 
                 if editions.count > 1 {
                     editionPickerPill
@@ -647,6 +672,26 @@ public struct MangaReaderView: View {
         }
         .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
         .padding(.top, 8)
+    }
+
+    private var titleCapsule: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(volume.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Text(pageCounterText)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.78))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
     }
 
     private var editionPickerPill: some View {
@@ -724,9 +769,10 @@ public struct MangaReaderView: View {
                     layoutMode: bridge.snapshot.layoutMode,
                     pageProvider: bridge.controller?.activePageProvider,
                     thumbnailCache: bridge.thumbnailCache,
-                    onSelectSlot: { slot in
+                    onSelectSlot: { slot, began in
                         bridge.isScrubbing = false
-                        bridge.controller?.jumpToPage(slot.primaryPageIndex, animated: false)
+                        bridge.controller?.beginTurn(at: began)
+                        bridge.controller?.jumpToSlot(slot, animated: false)
                     },
                     onRegroupAction: { action in
                         handleRegroupAction(action)
@@ -751,9 +797,10 @@ public struct MangaReaderView: View {
                         breakpointPages: bridge.snapshot.layoutMode == .doubleSpread
                             ? bridge.snapshot.regroupBreakpoints
                             : [],
-                        onEditingChanged: { editing in
+                        onEditingChanged: { editing, began in
                             bridge.isScrubbing = editing
                             if !editing {
+                                bridge.controller?.beginTurn(at: began)
                                 bridge.controller?.jumpToPage(
                                     Int(bridge.scrubPageValue),
                                     animated: false
@@ -1078,11 +1125,13 @@ private struct TaiyakuProgressScrubber: View {
     let totalPages: Int
     let isRTL: Bool
     let breakpointPages: Set<Int>
-    let onEditingChanged: (Bool) -> Void
+    /// `began` is the system uptime at which the finger went down.
+    let onEditingChanged: (_ editing: Bool, _ began: TimeInterval) -> Void
     let onCancelScrubbing: () -> Void
 
     @GestureState private var isGestureActive = false
     @State private var didEndNormally = false
+    @State private var touchDown: TimeInterval?
 
     private var maxIndex: Double {
         Double(max(totalPages - 1, 1))
@@ -1156,6 +1205,9 @@ private struct TaiyakuProgressScrubber: View {
                         state = true
                     }
                     .onChanged { gesture in
+                        if touchDown == nil {
+                            touchDown = ProcessInfo.processInfo.systemUptime
+                        }
                         let rawFrac = min(max(gesture.location.x / width, 0), 1)
                         let directedFrac = isRTL ? (1 - rawFrac) : rawFrac
                         value = (Double(directedFrac) * maxIndex).rounded()
@@ -1165,7 +1217,8 @@ private struct TaiyakuProgressScrubber: View {
                         let directedFrac = isRTL ? (1 - rawFrac) : rawFrac
                         value = (Double(directedFrac) * maxIndex).rounded()
                         didEndNormally = true
-                        onEditingChanged(false)
+                        onEditingChanged(false, touchDown ?? ProcessInfo.processInfo.systemUptime)
+                        touchDown = nil
                     }
             )
         }
@@ -1174,8 +1227,9 @@ private struct TaiyakuProgressScrubber: View {
         .onChange(of: isGestureActive) { wasActive, nowActive in
             if !wasActive && nowActive {
                 didEndNormally = false
-                onEditingChanged(true)
+                onEditingChanged(true, touchDown ?? ProcessInfo.processInfo.systemUptime)
             } else if wasActive && !nowActive {
+                touchDown = nil
                 if !didEndNormally {
                     onCancelScrubbing()
                 }
@@ -1196,11 +1250,11 @@ private struct TaiyakuProgressScrubber: View {
             case .increment:
                 let next = min(value + 1, maxIndex)
                 value = next
-                onEditingChanged(false)
+                onEditingChanged(false, ProcessInfo.processInfo.systemUptime)
             case .decrement:
                 let prev = max(value - 1, 0)
                 value = prev
-                onEditingChanged(false)
+                onEditingChanged(false, ProcessInfo.processInfo.systemUptime)
             @unknown default:
                 break
             }

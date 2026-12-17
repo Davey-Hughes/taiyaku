@@ -393,6 +393,41 @@ struct VerticalStripCalculatorTests {
         #expect(strip.step(.backward, from: 1, at: start) == .move(to: .end(item: 0), item: 0))
     }
 
+    /// The fourth page shows 30 pt at the bottom, and then the first 135 pt at the top.
+    @Test func everyShortPageOnScreenIsInView() {
+        let strip = Strip(Array(repeating: 270, count: 10))
+        func inView(at offsetY: Double) -> [Int] {
+            strip.spans.indices.filter {
+                VerticalStripCalculator.isInView(strip.spans[$0], viewport: strip.viewport(at: offsetY))
+            }
+        }
+        #expect(inView(at: 0) == [0, 1, 2])
+        #expect(inView(at: 135) == [0, 1, 2, 3])
+        #expect(inView(at: 136) == [1, 2, 3])
+    }
+
+    @Test func aTallPageIsInViewOverHalfOfTheScreen() {
+        let strip = Strip([2000, 2000])
+        #expect(VerticalStripCalculator.isInView(strip.spans[0], viewport: strip.viewport(at: 800)))
+        #expect(!VerticalStripCalculator.isInView(strip.spans[1], viewport: strip.viewport(at: 1500)))
+        #expect(!VerticalStripCalculator.isInView(strip.spans[0], viewport: strip.viewport(at: 1600)))
+        #expect(VerticalStripCalculator.isInView(strip.spans[1], viewport: strip.viewport(at: 1600)))
+    }
+
+    /// Only the far page's own height does not matter: the edge it turns to the reader is in place without it.
+    @Test func theDistanceToAPageIsKnownOnceThePagesUpToItHaveLoaded() {
+        func known(from item: Int, guessed: Set<Int> = [], failed: Set<Int> = []) -> [Int] {
+            let strip = Strip(Array(repeating: 270, count: 7), guessed: guessed, failed: failed)
+            return strip.spans.indices.filter {
+                VerticalStripCalculator.isDistanceKnown(from: item, to: $0, span: strip.span)
+            }
+        }
+        #expect(known(from: 3) == [0, 1, 2, 3, 4, 5, 6])
+        #expect(known(from: 3, guessed: [1, 5]) == [1, 2, 3, 4, 5])
+        #expect(known(from: 3, failed: [1, 5]) == [1, 2, 3, 4, 5])
+        #expect(known(from: 3, guessed: [3]) == [3])
+    }
+
     @Test func thereIsNoStepWithoutALayout() {
         let strip = Strip([590, 590], screen: 0)
         #expect(strip.step(.forward, from: 0, at: 0) == nil)

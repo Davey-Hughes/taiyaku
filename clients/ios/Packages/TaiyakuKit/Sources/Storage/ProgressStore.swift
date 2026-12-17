@@ -90,9 +90,29 @@ public struct ProgressStore: Sendable {
         }
     }
 
+    /// Returns the entry for `volumeID` and `editionKey` while it is still queued for server sync.
+    public func fetchUnsyncedProgress(volumeID: String, editionKey: String) throws -> ReadingProgress? {
+        try database.dbQueue.read { db in
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
+                FROM reading_progress
+                WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
+                """,
+                arguments: [volumeID, editionKey]
+            )
+            return row.map(Self.decodeProgress(from:))
+        }
+    }
+
     /// Clears the `needsSync` flag after a successful server sync.
     ///
     /// When `ifUpdatedAtAtMost` is provided, rows written more recently stay marked `needsSync = 1`.
+    ///
+    /// A row waiting to be sent can carry a time ahead of this device's clock, to keep it later than the
+    /// position it was read on from. A sent row does not need that, and left in place the time would hide
+    /// what other devices read until the clock caught up with it.
     public func markSynced(
         volumeID: String,
         editionKey: String,
@@ -104,10 +124,15 @@ public struct ProgressStore: Sendable {
                 try db.execute(
                     sql: """
                     UPDATE reading_progress
-                    SET needsSync = 0
+                    SET needsSync = 0, updatedAt = MIN(updatedAt, ?)
                     WHERE volumeID = ? AND editionKey = ? AND updatedAt <= ?
                     """,
-                    arguments: [volumeID, editionKey, expectedUpdatedAt.timeIntervalSince1970 + 1e-6]
+                    arguments: [
+                        Date().timeIntervalSince1970,
+                        volumeID,
+                        editionKey,
+                        expectedUpdatedAt.timeIntervalSince1970 + 1e-6,
+                    ]
                 )
             } else {
                 try db.execute(

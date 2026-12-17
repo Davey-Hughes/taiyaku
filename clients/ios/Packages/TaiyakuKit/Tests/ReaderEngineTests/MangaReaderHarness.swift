@@ -102,6 +102,8 @@ final class Reader {
     private let window: UIWindow
     private let sizes: [String: [CGSize]]
     private(set) var saved: [ReadingProgress] = []
+    /// When the gesture behind each of them began.
+    private(set) var savedBegan: [TimeInterval] = []
     private(set) var boundaries: [VolumeBoundaryDirection] = []
 
     init(
@@ -150,7 +152,10 @@ final class Reader {
         window.makeKeyAndVisible()
         controller.view.layoutIfNeeded()
         collectionView = try #require(controller.view.subviews.first { $0 is UICollectionView } as? UICollectionView)
-        controller.onProgressChange = { [weak self] in self?.saved.append($0) }
+        controller.onProgressChange = { [weak self] progress, began in
+            self?.saved.append(progress)
+            self?.savedBegan.append(began)
+        }
         controller.onReachVolumeBoundary = { [weak self] direction, _, _ in self?.boundaries.append(direction) }
     }
 

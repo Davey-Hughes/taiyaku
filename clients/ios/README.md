@@ -39,6 +39,8 @@ xcodebuild test -scheme TaiyakuKit-Package \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+`ReaderOnScreenTests` lays out the comic and book readers, and `swift test` skips it on macOS. Run it the same way with `-only-testing:ReaderOnScreenTests`.
+
 ## Xcode Project Generation
 
 `clients/ios/Taiyaku.xcodeproj` is generated from `clients/ios/project.yml` and gitignored:

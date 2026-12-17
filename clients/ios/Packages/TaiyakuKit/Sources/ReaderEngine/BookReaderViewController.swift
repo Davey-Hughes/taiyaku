@@ -264,7 +264,8 @@ public final class BookReaderViewController: UIViewController {
 
     public var onStateChange: (@MainActor (BookReaderSnapshot) -> Void)?
     public var onToggleHUD: (@MainActor () -> Void)?
-    public var onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    /// Reports the place on screen, with the system uptime at which the gesture that led to it began.
+    public var onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     public var onNotice: (@MainActor (String) -> Void)?
     public var onSearchHighlightCleared: (@MainActor () -> Void)?
     public var onReachEndOfBook: (@MainActor () -> Void)?
@@ -327,6 +328,8 @@ public final class BookReaderViewController: UIViewController {
     private var lastAppliedMetrics: BookViewportMetrics?
     private var backStack: [BookLocator] = []
     private var lastReportedProgress: ReadingProgress?
+    private var turnClock = ReaderTurnClock()
+    private let touchDownRecorder = TouchDownRecorder()
     private var suppressProgressEmit = false
     private var chapterLoadGeneration: UInt64 = 0
     private var searchHighlightGeneration: UInt64 = 0
@@ -469,6 +472,7 @@ public final class BookReaderViewController: UIViewController {
         pan.isEnabled = (preferences.layoutMode == .paged)
         view.addGestureRecognizer(pan)
         pagedSwipePanGesture = pan
+        view.addGestureRecognizer(touchDownRecorder)
 
         webView = makeConfiguredWebView(interactive: true)
         applyThemeChrome()
@@ -749,6 +753,12 @@ public final class BookReaderViewController: UIViewController {
         }
     }
 
+    /// Takes the next page change as the work of a control outside the page, such as the scrubber, used
+    /// from the system uptime `began`.
+    public func beginTurn(at began: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        turnClock.begin(at: began, now: ProcessInfo.processInfo.systemUptime)
+    }
+
     /// Jumps to a Table of Contents item (pushing current position onto the back stack).
     public func navigateToTOCItem(_ item: EPUBTOCItem) {
         guard let targetSpine = item.spineIndex ?? archive.spineIndex(forPath: item.href) else {
@@ -883,6 +893,34 @@ public final class BookReaderViewController: UIViewController {
             isChapterReady: isChapterReady
         )
         applyScrubAction(action)
+    }
+
+    /// Goes to a position the server already holds, without reporting it back as a new turn.
+    public func applyReconciledPosition(bookProgress: Double) {
+        // Going back to the place left behind is a turn like any other, so it has to be reported again.
+        lastReportedProgress = nil
+        previewScrubToBookProgress(bookProgress)
+    }
+
+    /// Whether `bookProgress` is already on screen, so that going there would show nothing new.
+    public func isShowing(editionKey: String, bookProgress: Double) -> Bool {
+        guard editionKey == activeEditionKey, isChapterReady else { return false }
+        let target = archive.location(forBookProgress: bookProgress)
+        guard target.chapterIndex == currentChapterIndex else { return false }
+        if preferences.layoutMode == .paged {
+            return BookScrubCoordinator.pageIndex(
+                forProgress: target.chapterProgress,
+                pagesInChapter: currentPagesInChapter
+            ) == currentPageInChapter
+        }
+        let content = webView.scrollView.contentSize
+        let viewport = webView.bounds.size
+        return BookScrubCoordinator.isInView(
+            progress: target.chapterProgress,
+            currentProgress: currentChapterProgress,
+            scrollableLength: Double(isVerticalMode ? content.width - viewport.width : content.height - viewport.height),
+            viewportLength: Double(isVerticalMode ? viewport.width : viewport.height)
+        )
     }
 
     private func applyScrubAction(_ action: BookScrubAction) {
@@ -1093,6 +1131,7 @@ public final class BookReaderViewController: UIViewController {
 
     // Arrow keys follow the active reading progression axis (RTL when vertical Japanese mode is active).
     @objc private func handleRightArrowKey() {
+        pressKey()
         if isVerticalMode {
             turnToPreviousPage(interaction: .keyboard)
         } else {
@@ -1101,6 +1140,7 @@ public final class BookReaderViewController: UIViewController {
     }
 
     @objc private func handleLeftArrowKey() {
+        pressKey()
         if isVerticalMode {
             turnToNextPage(interaction: .keyboard)
         } else {
@@ -1109,11 +1149,17 @@ public final class BookReaderViewController: UIViewController {
     }
 
     @objc private func handleNextPageKey() {
+        pressKey()
         turnToNextPage(interaction: .keyboard)
     }
 
     @objc private func handlePreviousPageKey() {
+        pressKey()
         turnToPreviousPage(interaction: .keyboard)
+    }
+
+    private func pressKey() {
+        turnClock.pressKey(now: ProcessInfo.processInfo.systemUptime)
     }
 
     // MARK: - Internal Rendering & Transitions
@@ -1717,9 +1763,10 @@ public final class BookReaderViewController: UIViewController {
         }
         let clamped = Self.finiteClamp(fraction, min: 0.0, max: 1.0, fallback: 0.0)
         if preferences.layoutMode == .paged {
-            let targetPage = currentPagesInChapter > 1
-                ? Int((clamped * Double(currentPagesInChapter - 1)).rounded())
-                : 0
+            let targetPage = BookScrubCoordinator.pageIndex(
+                forProgress: clamped,
+                pagesInChapter: currentPagesInChapter
+            )
             let offset = pageContentOffset(forPage: targetPage)
             let offsetNeedsSync = abs(webView.scrollView.contentOffset.x - offset.x) > 1.0
                 || abs(webView.scrollView.contentOffset.y - offset.y) > 1.0
@@ -2040,6 +2087,7 @@ public final class BookReaderViewController: UIViewController {
 
         settleActiveBoundaryAnimationImmediately()
         let webPoint = view.convert(viewPoint, to: webView)
+        let began = touchDownRecorder.tapBegan
 
         let expectedLoadGeneration = chapterLoadGeneration
         let clientX = Double(webPoint.x)
@@ -2056,11 +2104,15 @@ public final class BookReaderViewController: UIViewController {
                 if let href = payload?["href"] as? String,
                    let url = URL(string: href, relativeTo: self.webView.url)?.absoluteURL
                 {
+                    self.beginTurn(at: began)
                     _ = self.activateLinkURL(url)
                 }
                 return
             default:
                 guard self.activeSwipeDrag == nil && !self.webView.scrollView.isDragging else { return }
+                if action != .toggleHUD {
+                    self.beginTurn(at: began)
+                }
                 self.performTapAction(action, anchor: anchor)
             }
         }
@@ -2301,7 +2353,7 @@ public final class BookReaderViewController: UIViewController {
             return
         }
         lastReportedProgress = progress
-        onProgressChange?(progress)
+        onProgressChange?(progress, turnClock.began)
     }
 
     private func jsStringLiteral(_ raw: String) -> String {
@@ -2956,6 +3008,7 @@ public final class BookReaderViewController: UIViewController {
         case .began:
             settleActiveBoundaryAnimationImmediately()
             cancelActiveBoundarySwipeImmediately()
+            beginTurn(at: touchDownRecorder.dragBegan(pan))
             scrubCoordinator.reset()
             tapGesturePolicy.recordDragOrReset()
             liveStyleGeneration &+= 1
@@ -3400,6 +3453,7 @@ extension BookReaderViewController: WKNavigationDelegate {
         }
 
         if navigationAction.navigationType == .linkActivated {
+            beginTurn()
             if activateLinkURL(url) {
                 decisionHandler(.cancel)
                 return
@@ -3494,7 +3548,9 @@ extension BookReaderViewController: UIScrollViewDelegate {
         scrollDragStartWasAtTop = false
         lastDragTouchPointInView = nil
         recordDragTouchLocation(from: scrollView)
+        // A chapter still loading is reported once it is ready, and belongs to the turn that asked for it.
         if isChapterReady {
+            beginTurn(at: touchDownRecorder.dragBegan(scrollView.panGestureRecognizer))
             if isVerticalMode {
                 let width = Double(webView.bounds.width)
                 let contentWidth = Double(scrollView.contentSize.width)
@@ -3622,6 +3678,12 @@ extension BookReaderViewController: UIScrollViewDelegate {
         guard isActiveScrollModeScrollView(scrollView) else { return }
         if scrollView.isTracking {
             recordDragTouchLocation(from: scrollView)
+        }
+        if isChapterReady {
+            turnClock.scroll(
+                now: ProcessInfo.processInfo.systemUptime,
+                isDriven: scrollView.isDragging || scrollView.isDecelerating
+            )
         }
     }
 

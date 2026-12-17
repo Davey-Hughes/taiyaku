@@ -16,6 +16,8 @@ private final class BookReaderBridge {
     var isScrubbing = false
     var scrubProgress: Double
     var pendingScrubCommitProgress: Double?
+    /// The system uptime at which the latest scrub began.
+    @ObservationIgnored private(set) var scrubBegan: TimeInterval = 0
 
     private var noticeDismissTask: Task<Void, Never>?
 
@@ -41,6 +43,7 @@ private final class BookReaderBridge {
     func beginScrubbing() {
         pendingScrubCommitProgress = nil
         isScrubbing = true
+        scrubBegan = ProcessInfo.processInfo.systemUptime
     }
 
     func commitScrubbing(to progress: Double) {
@@ -75,6 +78,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
     final class Coordinator {
         var lastArchiveFileURL: URL?
         var lastEditionKey: String?
+        var lastAppliedReconciledToken: UUID?
     }
 
     let volume: Volume
@@ -85,8 +89,10 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
     let isActiveSession: Bool
     let preferences: BookReaderPreferences
     let isSystemChromeVisible: Bool
+    let reconciledTarget: ReconciledReaderTarget?
+    let positionProbe: ReaderPositionProbe?
     let bridge: BookReaderBridge
-    let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     let onSearchHighlightCleared: (@MainActor () -> Void)?
     let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
     let onFirstContentReady: (@MainActor () -> Void)?
@@ -110,6 +116,10 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
 
         bridge.controller = controller
         bridge.update(from: controller.currentSnapshot)
+        positionProbe?.check = { [weak controller] position in
+            guard let bookProgress = position.bookLocator?.bookProgress else { return false }
+            return controller?.isShowing(editionKey: position.editionKey, bookProgress: bookProgress) ?? false
+        }
 
         controller.onStateChange = { [weak bridge] snapshot in
             bridge?.update(from: snapshot)
@@ -149,6 +159,15 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
                 editions: editions
             )
         }
+
+        if let reconciledTarget,
+           context.coordinator.lastAppliedReconciledToken != reconciledTarget.token
+        {
+            context.coordinator.lastAppliedReconciledToken = reconciledTarget.token
+            if let bookProgress = reconciledTarget.bookProgress, reconciledTarget.editionKey == activeEditionKey {
+                uiViewController.applyReconciledPosition(bookProgress: bookProgress)
+            }
+        }
     }
 
     static func dismantleUIViewController(_ uiViewController: BookReaderViewController, coordinator: Coordinator) {
@@ -167,10 +186,13 @@ public struct BookReaderView: View {
     private let initialLocator: BookLocator?
     private let isActiveSession: Bool
     private let managesStatusBar: Bool
+    private let reconciledTarget: ReconciledReaderTarget?
+    private let serverPositionOffer: ServerPositionOffer?
+    private let positionProbe: ReaderPositionProbe?
     private let currentVolumeShortLabel: String
     private let nextVolumeHint: NextVolumeHint?
     private let previousVolumeHint: NextVolumeHint?
-    private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     private let onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)?
     private let onSelectEdition: (@MainActor (Edition) -> Void)?
     private let onAdvanceToNextVolume: (@MainActor () -> Void)?
@@ -189,6 +211,7 @@ public struct BookReaderView: View {
     @State private var endOfVolume = EndOfVolumeCoordinator()
     @State private var topHUDHeight: CGFloat = 56
     @State private var bottomHUDHeight: CGFloat = 108
+    @State private var offerRoom = ServerPositionOfferRoom()
     @State private var showAppearanceSheet = false
     @State private var showTOCSheet = false
     @State private var showEditionSheet = false
@@ -252,10 +275,13 @@ public struct BookReaderView: View {
         isActiveSession: Bool = true,
         managesStatusBar: Bool = true,
         initialPreferences: BookReaderPreferences = .default,
+        reconciledTarget: ReconciledReaderTarget? = nil,
+        serverPositionOffer: ServerPositionOffer? = nil,
+        positionProbe: ReaderPositionProbe? = nil,
         currentVolumeShortLabel: String = "",
         nextVolumeHint: NextVolumeHint? = nil,
         previousVolumeHint: NextVolumeHint? = nil,
-        onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
+        onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)? = nil,
         onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)? = nil,
         onSelectEdition: (@MainActor (Edition) -> Void)? = nil,
         onAdvanceToNextVolume: (@MainActor () -> Void)? = nil,
@@ -271,6 +297,9 @@ public struct BookReaderView: View {
         self.initialLocator = initialLocator
         self.isActiveSession = isActiveSession
         self.managesStatusBar = managesStatusBar
+        self.reconciledTarget = reconciledTarget
+        self.serverPositionOffer = serverPositionOffer
+        self.positionProbe = positionProbe
         self.currentVolumeShortLabel = currentVolumeShortLabel
         self.nextVolumeHint = nextVolumeHint
         self.previousVolumeHint = previousVolumeHint
@@ -476,6 +505,7 @@ public struct BookReaderView: View {
                 onSelect: { item in
                     showTOCSheet = false
                     searchController.clearActiveMatch()
+                    bridge.controller?.beginTurn()
                     bridge.controller?.navigateToTOCItem(item)
                 }
             )
@@ -511,6 +541,8 @@ public struct BookReaderView: View {
                 isActiveSession: isActiveSession,
                 preferences: preferences,
                 isSystemChromeVisible: showSystemChrome,
+                reconciledTarget: reconciledTarget,
+                positionProbe: positionProbe,
                 bridge: bridge,
                 onProgressChange: onProgressChange,
                 onSearchHighlightCleared: { [weak activeSearchController] in
@@ -577,6 +609,9 @@ public struct BookReaderView: View {
                             }
                         }
                 }
+                // At the largest text sizes the bars need more width than the screen has. They must not
+                // give it to the layers above them, which would then run off its sides.
+                .frame(minWidth: 0, maxWidth: .infinity)
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
             }
@@ -590,6 +625,7 @@ public struct BookReaderView: View {
                         canGoBack: bridge.snapshot.canGoBack,
                         totalMatches: searchController.results?.allLocators.count ?? 0,
                         onBack: {
+                            bridge.controller?.beginTurn()
                             bridge.controller?.navigateBack()
                             searchController.clearActiveMatch()
                         },
@@ -622,7 +658,8 @@ public struct BookReaderView: View {
                 showHUD: bridge.showHUD,
                 topHUDHeight: topHUDHeight,
                 bottomHUDHeight: bottomHUDHeight,
-                bottomFloatMargin: bottomFloat
+                bottomFloatMargin: bottomFloat,
+                offerHeight: serverPositionOffer == nil || offerIsInTopBar ? 0 : offerRoom.offerHeight
             ) {
                 endOfVolume.confirmArmedTransition { confirmedDirection, _ in
                     switch confirmedDirection {
@@ -634,20 +671,24 @@ public struct BookReaderView: View {
                 }
             }
 
-            // Ephemeral toast notice (start/end of book, etc.).
-            if let notice = bridge.noticeMessage {
-                VStack {
+            ServerPositionOfferOverlay(
+                offer: serverPositionOffer,
+                topInset: bridge.showHUD ? topHUDHeight + ServerPositionOfferRoom.gap : 16,
+                isOverMedia: false,
+                isInTopBar: offerIsInTopBar,
+                room: $offerRoom
+            ) {
+                // Ephemeral toast notice (start/end of book, etc.).
+                if let notice = bridge.noticeMessage {
                     Text(notice)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
-                        .padding(.top, bridge.showHUD ? 72 : 16)
-                    Spacer()
+                        .allowsHitTesting(false)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .allowsHitTesting(false)
-                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             // Undimmed floating side panel on iPad / regular-width screens so text stays visible live.
@@ -779,10 +820,12 @@ public struct BookReaderView: View {
 
     private func applySearchJump(
         _ jump: (locator: EPUBSearchLocator, query: String, shouldRecordBackStack: Bool)?,
-        dismissCompactSheet: Bool
+        dismissCompactSheet: Bool,
+        began: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         guard let jump else { return }
         endOfVolume.disarm()
+        bridge.controller?.beginTurn(at: began)
         bridge.controller?.navigateToSearchLocator(
             jump.locator,
             query: jump.query,
@@ -816,6 +859,7 @@ public struct BookReaderView: View {
 
     private func submitSearch() {
         let submittedQuery = searchController.query
+        let began = ProcessInfo.processInfo.systemUptime
         Task { @MainActor in
             let normalized = EPUBSearchQueryRules.normalizeQueryWhitespace(submittedQuery)
             if searchController.isSearching || searchController.results?.query != normalized {
@@ -833,7 +877,8 @@ public struct BookReaderView: View {
                     currentChapter: bridge.snapshot.chapterIndex,
                     currentProgress: bridge.snapshot.chapterProgress
                 ),
-                dismissCompactSheet: true
+                dismissCompactSheet: true,
+                began: began
             )
         }
     }
@@ -872,6 +917,10 @@ public struct BookReaderView: View {
 
     // MARK: - Top HUD Bar
 
+    private var offerIsInTopBar: Bool {
+        bridge.showHUD && !offerRoom.fitsBetweenBars(top: topHUDHeight, bottom: bottomHUDHeight)
+    }
+
     private var topHUD: some View {
         let isCompact = horizontalSizeClass == .compact
         let controlSpacing: CGFloat = isCompact ? 6 : 10
@@ -897,26 +946,18 @@ public struct BookReaderView: View {
                 .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
                 .accessibilityLabel("Close Reader")
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(bridge.snapshot.bookTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if let chapterTitle = bridge.snapshot.chapterTitle, !chapterTitle.isEmpty {
-                        Text(chapterTitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, isCompact ? 12 : 14)
-                .padding(.vertical, 7)
-                .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
+                if let serverPositionOffer, offerIsInTopBar {
+                    titleCapsule
+                        .replaced(by: serverPositionOffer, isOverMedia: false)
+                } else {
+                    titleCapsule
 
-                Spacer(minLength: isCompact ? 4 : 8)
+                    Spacer(minLength: isCompact ? 4 : 8)
+                }
 
                 if bridge.snapshot.canGoBack {
                     Button {
+                        bridge.controller?.beginTurn()
                         bridge.controller?.navigateBack()
                         searchController.clearActiveMatch()
                     } label: {
@@ -1015,6 +1056,24 @@ public struct BookReaderView: View {
         .padding(.top, 8)
     }
 
+    private var titleCapsule: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(bridge.snapshot.bookTitle)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if let chapterTitle = bridge.snapshot.chapterTitle, !chapterTitle.isEmpty {
+                Text(chapterTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, horizontalSizeClass == .compact ? 12 : 14)
+        .padding(.vertical, 7)
+        .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
+    }
+
     // MARK: - Bottom HUD Bar
 
     private var bottomHUD: some View {
@@ -1024,6 +1083,7 @@ public struct BookReaderView: View {
             HStack(spacing: 10) {
                 Button {
                     searchController.clearActiveMatch()
+                    bridge.controller?.beginTurn()
                     bridge.controller?.turnToPreviousChapter(landAtEnd: false)
                 } label: {
                     Image(systemName: "chevron.backward.to.line")
@@ -1044,6 +1104,7 @@ public struct BookReaderView: View {
                             } else {
                                 endOfVolume.disarm()
                                 searchController.clearActiveMatch()
+                                bridge.controller?.beginTurn()
                                 bridge.controller?.scrubToBookProgress(newValue)
                             }
                         }
@@ -1059,6 +1120,7 @@ public struct BookReaderView: View {
                             endOfVolume.disarm()
                             bridge.commitScrubbing(to: committed)
                             searchController.clearActiveMatch()
+                            bridge.controller?.beginTurn(at: bridge.scrubBegan)
                             bridge.controller?.scrubToBookProgress(committed)
                         }
                     }
@@ -1067,6 +1129,7 @@ public struct BookReaderView: View {
 
                 Button {
                     searchController.clearActiveMatch()
+                    bridge.controller?.beginTurn()
                     bridge.controller?.turnToNextChapter()
                 } label: {
                     Image(systemName: "chevron.forward.to.line")

@@ -194,7 +194,8 @@ public struct ReaderSnapshot: Sendable, Equatable {
 /// What makes a page the reader's in vertical mode, besides being at the middle of the screen.
 private enum VerticalHold {
     case none
-    /// A jump or a step put the reader here, and they have not scrolled since.
+    /// A jump or a step put the reader here, and they have not scrolled since, or not away from the bottom of the
+    /// strip.
     case landing(VerticalStripPlace)
     /// The reader has begun to scroll, and the page they were on still has its claim.
     case page
@@ -273,6 +274,11 @@ public final class MangaReaderViewController: UIViewController {
     private var isEndOfVolumeOpen = false
     /// Set when loading, not the reader, changed which page is theirs. Their next movement saves it.
     private var isCurrentPageUnsaved = false
+    private var turnClock = ReaderTurnClock()
+    /// When the gesture that led to the current page began, which the page is reported with. The report can
+    /// wait for loading, or for a later gesture that turns no page.
+    private var currentPageBegan: TimeInterval = 0
+    private let touchDownRecorder = TouchDownRecorder()
     private var dragStartWasAtEnd = false
     private var dragStartWasAtStart = false
     private var lastDragTouchPointInView: CGPoint?
@@ -295,7 +301,8 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     public var onStateChange: ((ReaderSnapshot) -> Void)?
-    public var onProgressChange: ((ReadingProgress) -> Void)?
+    /// Reports the page on screen, with the system uptime at which the gesture that turned to it began.
+    public var onProgressChange: ((_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     public var onRegroupBreakpointsChange: ((_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     public var onToggleHUD: (() -> Void)?
     public var onNotice: ((String) -> Void)?
@@ -428,6 +435,7 @@ public final class MangaReaderViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
 
+        view.addGestureRecognizer(touchDownRecorder)
         configureFlowLayout(for: layoutMode)
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collectionView)
@@ -592,7 +600,7 @@ public final class MangaReaderViewController: UIViewController {
         workDetail: TaiyakuWorkDetail?,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper?,
-        onProgressChange: (@MainActor (ReadingProgress) -> Void)?,
+        onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil
     ) {
         self.editions = editions
@@ -648,8 +656,8 @@ public final class MangaReaderViewController: UIViewController {
         }
     }
 
-    /// Applies a remote-reconciled edition and page index before user interaction without
-    /// emitting a progress write back to the server.
+    /// Applies a remote-reconciled edition and page index, before user interaction or once the reader
+    /// accepts it, without emitting a progress write back to the server.
     public func applyReconciledPosition(editionKey: String, pageIndex: Int, landAtEnd: Bool = false) {
         if editionKey != currentEdition.key,
            let targetEdition = editions.first(where: { $0.key == editionKey })
@@ -668,11 +676,33 @@ public final class MangaReaderViewController: UIViewController {
             currentPageIndex = clamped
             pendingLandAtEnd = landAtEnd
         }
+        isCurrentPageUnsaved = false
         rebuildSlots()
         updateEmptyStateVisibility()
         reloadKeepingCurrentPage()
         prefetchAroundCurrentPage()
         emitState()
+    }
+
+    /// Whether `pageIndex` is already on screen, alone, beside the current page in a spread, or near it in the
+    /// vertical strip.
+    public func isShowing(editionKey: String, pageIndex: Int) -> Bool {
+        guard editionKey == currentEdition.key,
+              let slot = SpreadLayoutCalculator.slotIndex(forPage: pageIndex, in: slots)
+        else {
+            return false
+        }
+        let readerSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots)
+        if slot == readerSlot { return true }
+        guard layoutMode == .vertical, let readerSlot, let span = verticalSpan(of: slot) else { return false }
+        return VerticalStripCalculator.isInView(span, viewport: verticalDestination)
+            && VerticalStripCalculator.isDistanceKnown(from: readerSlot, to: slot, span: verticalSpan)
+    }
+
+    /// Whether a gesture has moved the page since the reader appeared. One that stays inside a page is not
+    /// reported as progress.
+    public var hasBeenScrolled: Bool {
+        turnClock.began > 0
     }
 
     /// Cancels all in-flight edition swaps, cell loads, and cached decode/prefetch tasks, for a reader that has
@@ -684,16 +714,41 @@ public final class MangaReaderViewController: UIViewController {
         prefetchCache.close()
     }
 
+    /// Takes the next page change as the work of a control outside the page, such as the filmstrip, used
+    /// from the system uptime `began`.
+    public func beginTurn(at began: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        turnClock.begin(at: began, now: ProcessInfo.processInfo.systemUptime)
+    }
+
     public func jumpToPage(_ pageIndex: Int, animated: Bool = false) {
         pendingLandAtEnd = false
         let total = activePageCount
         guard total > 0 else { return }
         let clamped = min(max(pageIndex, 0), total - 1)
+        saveUnsavedPage(beforeGoingTo: clamped)
+        let isTurn = clamped != currentPageIndex
+        let needsSaving = isTurn || isCurrentPageUnsaved
+        let wasEndOfVolumeOpen = isEndOfVolumeOpen
+        if isTurn {
+            currentPageBegan = turnClock.began
+        }
         currentPageIndex = clamped
         scrollToSlotContaining(pageIndex: clamped, animated: animated)
+        if !isTurn {
+            // The finish that a step left open is still to be saved.
+            isEndOfVolumeOpen = wasEndOfVolumeOpen
+        }
         prefetchAroundCurrentPage()
         emitState()
-        emitProgress()
+        if needsSaving {
+            emitProgress()
+        }
+    }
+
+    /// Goes to a slot picked as a whole, such as a card of the filmstrip. The reader's own slot leaves them on
+    /// their page, which can be the second of a pair.
+    public func jumpToSlot(_ slot: PageSlot, animated: Bool = false) {
+        jumpToPage(slot.settledPage(from: currentPageIndex), animated: animated)
     }
 
     public func stepForward() {
@@ -757,7 +812,11 @@ public final class MangaReaderViewController: UIViewController {
     public func setReadingDirection(_ direction: ReadingDirection) {
         guard readingDirection != direction else { return }
         readingDirection = direction
-        reloadKeepingCurrentPage()
+        // A strip runs downwards in either direction. Laid out again, it would go back to the top of the
+        // page, and would forget that the end of the volume has still to be settled.
+        if layoutMode != .vertical {
+            reloadKeepingCurrentPage()
+        }
         emitState()
     }
 
@@ -766,9 +825,16 @@ public final class MangaReaderViewController: UIViewController {
         layoutMode = mode
         configureFlowLayout(for: mode)
         rebuildSlots()
+        // A step that reaches the last pages before their heights are known leaves the finish for the end of the
+        // strip. Outside the strip, all of the last slot is on screen. A reader who closes the volume, or taps on
+        // at the end of the last one, makes no movement that would save the finish later.
+        let hasReachedEnd = isEndOfVolumeOpen && slots.last?.contains(page: currentPageIndex) == true
         reloadKeepingCurrentPage()
         prefetchAroundCurrentPage()
         emitState()
+        if hasReachedEnd {
+            emitProgress()
+        }
     }
 
     public func setRegroupBreakpoints(_ breakpoints: Set<Int>) {
@@ -1070,7 +1136,10 @@ public final class MangaReaderViewController: UIViewController {
 
     private func navigateToSlot(_ slotIndex: Int, animated: Bool) {
         guard slots.indices.contains(slotIndex) else { return }
-        currentPageIndex = slots[slotIndex].primaryPageIndex
+        let page = slots[slotIndex].primaryPageIndex
+        saveUnsavedPage(beforeGoingTo: page)
+        currentPageIndex = page
+        currentPageBegan = turnClock.began
         let displayIdx = SpreadLayoutCalculator.displayIndex(
             forSlot: slotIndex,
             slotCount: slots.count,
@@ -1139,7 +1208,11 @@ public final class MangaReaderViewController: UIViewController {
             notifyBoundary(direction == .forward ? .next : .previous, anchor: anchor, interaction: interaction)
         case let .move(place, item):
             let page = slots[item].primaryPageIndex
+            saveUnsavedPage(beforeGoingTo: page)
             let needsSaving = page != currentPageIndex || isCurrentPageUnsaved
+            if page != currentPageIndex {
+                currentPageBegan = turnClock.began
+            }
             currentPageIndex = page
             scrollVertically(to: place, animated: animated)
             if needsSaving {
@@ -1252,6 +1325,7 @@ public final class MangaReaderViewController: UIViewController {
             if let offsetY = verticalOffset(for: place), abs(collectionView.contentOffset.y - offsetY) < 0.5 {
                 return
             }
+            if isStillAtBottom { return }
             // The strip was too short for the place before. Now that it is not, a page being read stays.
             verticalHold = .page
         }
@@ -1302,6 +1376,15 @@ public final class MangaReaderViewController: UIViewController {
             viewport.offsetY = Double(offsetY)
         }
         return viewport
+    }
+
+    /// Whether the reader is at the bottom of the strip because a jump or a step put them there. The strip can end
+    /// before their page gets to the top, with the last page on screen as well, and a touch that leaves them at
+    /// the bottom is no turn to that one. Pulling on as far as leads to the next volume is, as a step on is.
+    private var isStillAtBottom: Bool {
+        guard case .landing = verticalHold else { return false }
+        let viewport = verticalViewport
+        return verticalDestination.isAtBottom && viewport.isAtBottom && !viewport.isPulledPastEnd
     }
 
     /// The pages on screen by more than the sliver that counts as read to its edge.
@@ -1355,13 +1438,15 @@ public final class MangaReaderViewController: UIViewController {
 
     /// Resolves the reader's page after a scroll, or `nil` when the scroll was not the reader's.
     private func settledVerticalItem() -> Int? {
-        // After a size change the strip is still laid out for the old one, and its offsets mean nothing.
-        guard !isAnimatingToVerticalPlace, collectionView.bounds.size == lastLayoutSize else { return nil }
+        guard !isAnimatingToVerticalPlace else { return nil }
         if case let .landing(place) = verticalHold,
            let offsetY = verticalOffset(for: place),
            abs(collectionView.contentOffset.y - offsetY) < 0.5
         {
             return nil
+        }
+        if isStillAtBottom {
+            return SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots)
         }
         if let onScreen = verticalItemsOnScreen {
             firstVerticalItemFromAbove = VerticalStripCalculator.firstItemFromAbove(
@@ -1390,6 +1475,9 @@ public final class MangaReaderViewController: UIViewController {
     private func handleTap(normalizedX: CGFloat, anchor: VolumeBoundaryAnchor? = nil) {
         let animated = PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns)
         let x = Double(normalizedX)
+        if x < ReaderTapZone.leadingEdgeThreshold || x > ReaderTapZone.trailingEdgeThreshold {
+            beginTurn(at: touchDownRecorder.tapBegan)
+        }
         if x < ReaderTapZone.leadingEdgeThreshold {
             switch layoutMode {
             case .vertical:
@@ -1510,6 +1598,7 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func performKeyboardNavigation(_ key: MangaNavigationKey) {
+        turnClock.pressKey(now: ProcessInfo.processInfo.systemUptime)
         switch MangaKeyboardNavigationPolicy.step(
             for: key,
             readingDirection: readingDirection,
@@ -1640,8 +1729,14 @@ public final class MangaReaderViewController: UIViewController {
         return image.size.width / image.size.height
     }
 
+    /// Whether the pages can be moving because the reader moves them. After a size change they are still laid
+    /// out for the old one, and their offsets mean nothing.
+    private var canReaderBeScrolling: Bool {
+        !isProgrammaticScroll && collectionView.bounds.size == lastLayoutSize
+    }
+
     private func updateSettledPageFromScroll() {
-        guard !isProgrammaticScroll, !slots.isEmpty else { return }
+        guard canReaderBeScrolling, !slots.isEmpty else { return }
 
         let resolvedSlotIndex: Int?
         switch layoutMode {
@@ -1662,10 +1757,14 @@ public final class MangaReaderViewController: UIViewController {
         }
 
         guard let slotIdx = resolvedSlotIndex, slots.indices.contains(slotIdx) else { return }
-        let newPage = slots[slotIdx].primaryPageIndex
+        let newPage = slots[slotIdx].settledPage(from: currentPageIndex)
         guard newPage != currentPageIndex || isCurrentPageUnsaved else {
             settleEndOfVolume()
             return
+        }
+        saveUnsavedPage(beforeGoingTo: newPage)
+        if newPage != currentPageIndex {
+            currentPageBegan = turnClock.began
         }
         currentPageIndex = newPage
         isEndOfVolumeOpen = false
@@ -1694,6 +1793,13 @@ public final class MangaReaderViewController: UIViewController {
         onStateChange?(currentSnapshot)
     }
 
+    /// Saves the page that loading put on screen, when the reader goes on to another. That can be the page saved
+    /// last, and a turn back to it would look like no turn at all without the one in between.
+    private func saveUnsavedPage(beforeGoingTo page: Int) {
+        guard isCurrentPageUnsaved, page != currentPageIndex else { return }
+        emitProgress()
+    }
+
     private func emitProgress() {
         isCurrentPageUnsaved = false
         let total = activePageCount
@@ -1711,7 +1817,7 @@ public final class MangaReaderViewController: UIViewController {
             isCompleted: completed,
             updatedAt: Date()
         )
-        onProgressChange?(progress)
+        onProgressChange?(progress, currentPageBegan)
     }
 }
 
@@ -2013,6 +2119,7 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         isAnimatingToVerticalPlace = false
         lastDragTouchPointInView = nil
         recordDragTouchLocation(from: scrollView)
+        beginTurn(at: touchDownRecorder.dragBegan(scrollView.panGestureRecognizer))
         guard scrollView === collectionView,
               currentProvider != nil,
               !slots.isEmpty
@@ -2127,6 +2234,12 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {
         if scrollView.isTracking {
             recordDragTouchLocation(from: scrollView)
+        }
+        if canReaderBeScrolling {
+            turnClock.scroll(
+                now: ProcessInfo.processInfo.systemUptime,
+                isDriven: isAnimatingToVerticalPlace || scrollView.isDragging || scrollView.isDecelerating
+            )
         }
         if layoutMode == .vertical {
             updateSettledPageFromScroll()

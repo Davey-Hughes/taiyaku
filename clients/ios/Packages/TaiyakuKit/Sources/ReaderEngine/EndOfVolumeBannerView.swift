@@ -118,6 +118,8 @@ struct VolumeBoundaryBannerOverlay: View {
     let topHUDHeight: CGFloat
     let bottomHUDHeight: CGFloat
     let bottomFloatMargin: CGFloat
+    /// Height of a `ServerPositionOffer` under the top bar, or at the top of a page without bars.
+    var offerHeight: CGFloat = 0
     let onConfirmTransition: () -> Void
 
     var body: some View {
@@ -134,9 +136,10 @@ struct VolumeBoundaryBannerOverlay: View {
             let horizontalMargin = Double(TaiyakuChromeMetrics.horizontalFloatMargin)
             let maxPillWidth = max(120.0, Double(proxy.size.width) - (horizontalMargin * 2.0))
 
+            let offerClearance = offerHeight > 0 ? offerHeight + 2 * ServerPositionOfferRoom.gap : 0
             let topClearance: Double = showHUD
-                ? Double(safeTop + max(topHUDHeight, 56) + 10)
-                : Double(max(safeTop + 12, 20))
+                ? Double(safeTop + max(topHUDHeight, 56) + 10 + offerClearance)
+                : Double(max(safeTop + 12, 20) + offerClearance)
             let bottomClearance: Double = showHUD
                 ? Double(max(bottomHUDHeight, 108) + 10)
                 : Double(max(bottomFloatMargin, safeBottom + 12))

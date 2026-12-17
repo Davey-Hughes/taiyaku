@@ -450,6 +450,16 @@ struct SpreadLayoutTests {
         #expect(SpreadLayoutCalculator.displayIndex(forSlot: 0, slotCount: 5, direction: .rtl, mode: .vertical) == 0)
     }
 
+    @Test func testPagesAtRestOnTheSlotTheReaderIsInLeaveThemOnTheirPage() {
+        let pair = PageSlot.pair(leading: 25, trailing: 26)
+        #expect(pair.settledPage(from: 25) == 25)
+        #expect(pair.settledPage(from: 26) == 26)
+        #expect(pair.settledPage(from: 24) == 25)
+        #expect(pair.settledPage(from: 27) == 25)
+        #expect(PageSlot.single(26).settledPage(from: 26) == 26)
+        #expect(PageSlot.single(26).settledPage(from: 25) == 26)
+    }
+
     @Test func testPrefetchPlanAndEditionMapping() {
         let plan = PagePrefetchPlan.compute(
             around: 5,
@@ -1095,7 +1105,7 @@ struct SpreadLayoutTests {
         )
 
         var emitted: [ReadingProgress] = []
-        controller.onProgressChange = { progress in
+        controller.onProgressChange = { progress, _ in
             emitted.append(progress)
         }
 
@@ -1109,6 +1119,16 @@ struct SpreadLayoutTests {
         controller.applyReconciledPosition(editionKey: "en", pageIndex: 7)
         #expect(controller.currentSnapshot.editionKey == "en")
         #expect(controller.currentSnapshot.currentPageIndex == 7)
+        #expect(emitted.isEmpty)
+
+        // A spread shows both its pages, so neither is somewhere else to go.
+        controller.setLayoutMode(.doubleSpread)
+        #expect(controller.isShowing(editionKey: "en", pageIndex: 7))
+        #expect([6, 8].filter { controller.isShowing(editionKey: "en", pageIndex: $0) }.count == 1)
+        #expect(!controller.isShowing(editionKey: "en", pageIndex: 10))
+        #expect(!controller.isShowing(editionKey: "raw", pageIndex: 7))
+        controller.setLayoutMode(.single)
+        #expect(!controller.isShowing(editionKey: "en", pageIndex: 6))
         #expect(emitted.isEmpty)
 
         // Explicit user navigation DOES emit progress.
