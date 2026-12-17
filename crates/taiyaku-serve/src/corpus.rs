@@ -117,6 +117,7 @@ fn every_page_the_server_serves_is_the_page_the_aligner_sequenced() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     };
     let held = state.works.snapshot();
     let work = &held[0];
@@ -415,6 +416,7 @@ fn a_corpus_edition_with_members(
                 fingerprints: Default::default(),
                 matches: Default::default(),
                 dirs: Vec::new(),
+                custom_covers_dir: None,
             });
             let router = crate::test_support::authenticating(
                 crate::build_router(state.clone()),
@@ -472,6 +474,7 @@ fn a_corpus_edition_of_one_file(root: &Path) -> (axum::Router, String, String, P
                 fingerprints: Default::default(),
                 matches: Default::default(),
                 dirs: Vec::new(),
+                custom_covers_dir: None,
             });
             let router = crate::test_support::authenticating(
                 crate::build_router(state.clone()),

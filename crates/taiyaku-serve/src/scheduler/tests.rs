@@ -458,6 +458,7 @@ async fn a_scan_cut_while_queued_reads_interrupted_until_the_next_startup_scan()
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     super::interrupt_cut_derives(&next.library);
     let at_start = stored(&next, &b);

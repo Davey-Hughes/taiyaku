@@ -485,6 +485,7 @@ fn a_router_browsing(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs,
+        custom_covers_dir: None,
     });
     let router = test_support::authenticating(crate::build_router(state.clone()), &state.library);
     (router, state)

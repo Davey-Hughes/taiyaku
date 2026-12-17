@@ -19,14 +19,17 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use taiyaku_library::account::Access;
 
-use crate::ServeState;
+use crate::{
+    ServeState,
+    cover::{CoverImage, CoverPermit},
+};
 
 /// The OPDS version this feed claims, and the one `/api/about` reports.
 ///
@@ -573,8 +576,8 @@ pub(crate) async fn work_feed(
     } else {
         HashMap::new()
     };
-    let book_keys = match crate::book::read_book_keys(&state, &work).await {
-        Ok(keys) => keys,
+    let edition_metadata = match crate::book::read_edition_metadata(&state, &work).await {
+        Ok(metadata) => metadata,
         Err(refusal) => return refusal,
     };
 
@@ -588,7 +591,7 @@ pub(crate) async fn work_feed(
         // whatever a key actually contains, including a space or a `/`.
         // A book has no pages to stream, so its one link is the download, and
         // without that it has no acquisition link at all, which OPDS forbids.
-        let book = crate::book::is_book(key, edition, &book_keys.books);
+        let book = crate::book::is_book(key, edition, &edition_metadata.books);
         if book && !may_download {
             continue;
         }
@@ -641,13 +644,21 @@ pub(crate) async fn work_feed(
                 ),
             )
         };
-        let thumbnail = if book_keys.coverless.contains(key) {
+        let thumbnail = if edition_metadata.coverless.contains(key) {
             String::new()
         } else {
+            let version =
+                edition_metadata
+                    .custom_covers
+                    .get(key)
+                    .map_or_else(String::new, |digest| {
+                        let version = crate::cover::custom_cover_version(digest);
+                        format!("?v={}", percent_encode(&version))
+                    });
             format!(
                 r#"
     <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg"
-          href="/opds/v1.2/works/{work_href}/{key_href}/cover"/>"#
+          href="/opds/v1.2/works/{work_href}/{key_href}/cover{version}"/>"#
             )
         };
         let _ = writeln!(
@@ -837,18 +848,64 @@ pub(crate) async fn stream_page(
 pub(crate) async fn cover(
     State(state): State<Arc<ServeState>>,
     AxPath((id, edition)): AxPath<(String, String)>,
+    Query(mut query): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
     extensions: axum::http::Extensions,
 ) -> Response {
     state.fingerprints.reader_seen();
+    // OPDS thumbnails have one size, regardless of the client's query.
+    query.retain(|(name, _)| name == "v");
     // Same grant `stream_page` refuses on, and deliberately no capability
     // check beside it: `refuse_if_cannot_stream`'s own doc says covers and
     // thumbnails follow browse, not `can_stream` — an account that may not
     // read pages here must still be able to see what it could download.
-    let view = match crate::view::of_edition(&state, &extensions, &id, &edition).await {
-        Ok(view) => view,
-        Err(refusal) => return refusal,
-    };
-    let what = format!("the cover of `{}` of `{}`", view.key(), view.work().id);
+    let mut permit = CoverPermit::Queue(crate::limit::Priority::Background);
+    loop {
+        let view = match crate::view::of_edition(&state, &extensions, &id, &edition).await {
+            Ok(view) => view,
+            Err(refusal) => return refusal,
+        };
+        let what = format!("the cover of `{}` of `{}`", view.key(), view.work().id);
+        let reading = Arc::clone(&state);
+        let access = granted(&extensions);
+        let slug = view.work().id.clone();
+        let edition_key = view.key().to_string();
+        let custom = tokio::task::spawn_blocking(move || {
+            taiyaku_library::browse::edition_custom_cover(
+                &reading.library.read(),
+                &access,
+                &slug,
+                &edition_key,
+            )
+        })
+        .await;
+        let retrying = matches!(permit, CoverPermit::Held(_));
+        match custom {
+            Ok(Ok(Some(Some(sha256)))) => {
+                let result = crate::custom_covers::serve_custom_cover(
+                    &state, sha256, &what, &query, &headers, permit,
+                )
+                .await;
+                match result {
+                    Ok(response) => return response,
+                    Err(held) if !retrying => permit = CoverPermit::Held(held),
+                    Err(_) => return no_cover(&what),
+                }
+            }
+            Ok(Ok(None)) if retrying => return no_cover(&what),
+            Ok(Ok(_)) => return builtin_cover(state, view, &what, permit).await,
+            Ok(Err(e)) => return crate::library_api::failed("the cover", &e),
+            Err(e) => return crate::routes::panicked("reading custom cover", &e),
+        }
+    }
+}
+
+async fn builtin_cover(
+    state: Arc<ServeState>,
+    view: crate::view::EditionView,
+    what: &str,
+    permit: CoverPermit,
+) -> Response {
     // Located before the read, so a refusal keeps its own words and only a
     // failed read is answered without them (O267).
     let first = match view.page_to_full(0) {
@@ -871,18 +928,19 @@ pub(crate) async fn cover(
         Err(message) => return missing(message),
     };
     let reading = Arc::clone(&state);
-    let fetched = crate::cover::cached_or_generated(
+    let fetched = crate::cover::cover_at(
         &state.cache_dir,
         &sha256,
-        within,
+        Some(within),
+        crate::cover::LONG_EDGE,
         render_tag.as_deref(),
-        crate::limit::Priority::Background,
+        permit,
         move || reading.cover(&view).map(|opt| opt.map(|p| p.bytes)),
     )
     .await;
 
     match fetched {
-        Ok(Ok(Some(bytes))) => (
+        Ok(Ok(CoverImage::Ready(bytes))) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::CACHE_CONTROL, crate::routes::PAGE_CACHE_CONTROL),
@@ -890,13 +948,17 @@ pub(crate) async fn cover(
             bytes,
         )
             .into_response(),
-        Ok(Ok(None)) => missing(format!(
-            "{} has no cover",
-            what.strip_prefix("the cover of ").unwrap_or(&what)
-        )),
-        Ok(Err(e)) => crate::routes::unreadable(&what, &e),
+        Ok(Ok(CoverImage::Missing(_))) => no_cover(what),
+        Ok(Err(e)) => crate::routes::unreadable(what, &e),
         Err(e) => crate::routes::panicked("cover generation", &e),
     }
+}
+
+fn no_cover(what: &str) -> Response {
+    missing(format!(
+        "{} has no cover",
+        what.strip_prefix("the cover of ").unwrap_or(what)
+    ))
 }
 
 /// Every OPDS route, ready to be merged into the main router.

@@ -1641,6 +1641,51 @@ fn an_entrys_hand_title_never_clashes_with_the_volume_its_last_chapter_joins() {
     );
 }
 
+#[test]
+fn custom_covers_stay_off_the_volume_an_entrys_last_chapter_joins() {
+    let (_tree, library) = shelf(
+        "placement-custom-covers",
+        &["raw/T/T v01.cbz", "fan/S/S - c001.cbz"],
+    );
+    let conn = library.conn();
+    let entry = entry_id(&conn, "S");
+    let volume = work_of(&conn, 1.0);
+    conn.execute(
+        "UPDATE work SET custom_cover_sha256 = 'entry-work' WHERE id = ?1",
+        [entry],
+    )
+    .expect("sets entry work cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'entry-fan' WHERE work_id = ?1 AND key = 'fan'",
+        [entry],
+    )
+    .expect("sets entry edition cover");
+    paired(&conn, "S - c001.cbz", "T v01.cbz", 0.95);
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!((report.emptied_works, report.unfolded_works), (1, 0));
+    let covers = conn
+        .query_row(
+            "SELECT work.custom_cover_sha256, edition.custom_cover_sha256
+               FROM work JOIN edition ON edition.work_id = work.id
+              WHERE work.id = ?1 AND edition.key = 'fan'",
+            [volume],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .expect("reads the volume work and its joined edition");
+    assert_eq!(
+        covers,
+        (None, None),
+        "the volume work and its joined edition keep neither entry override"
+    );
+}
+
 /// What the works hold ([`members_by_work`]) and their hand values
 /// ([`hands`]) after each of `derives` derives in turn.
 fn hands_across_derives(conn: &Connection, derives: usize) -> Vec<(Vec<OnWork>, Vec<Hands>)> {

@@ -73,7 +73,7 @@ use crate::EndObservation;
 use crate::state::{AtColumns, at_from_columns, resolve_note, resolve_position};
 
 /// What one absorption moved.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Moved {
     /// Rows this fold wrote onto `into_work`'s `progress`.
     ///
@@ -181,6 +181,8 @@ pub struct Moved {
     /// the target lacks has one place to go. Where both hold one and they
     /// differ, [`absorb`] refuses: choosing one person's answer is not its to do.
     pub hand_carried: usize,
+    /// Custom cover digests superseded because the surviving target kept its own cover.
+    pub superseded_custom_covers: Vec<String>,
 }
 
 /// What [`absorb`] did.
@@ -2262,6 +2264,26 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         crate::migrate::record_absorbed(&tx, into_work, crate::migrate::LIBRARY, true)?;
     }
 
+    // Artwork at either scope describes the entry, not the volume it joins.
+    if !entry_into_volume {
+        carry_work_custom_cover(
+            &tx,
+            from_work,
+            into_work,
+            &mut moved.superseded_custom_covers,
+        )?;
+        for (from_key, into_key) in &map {
+            carry_edition_custom_cover(
+                &tx,
+                from_work,
+                into_work,
+                from_key,
+                into_key,
+                &mut moved.superseded_custom_covers,
+            )?;
+        }
+    }
+
     // **Last, and only after every move above.** `progress`, `note`,
     // `truth_page`, `truth_box` and `truth_member` all reference `work(id)
     // ON DELETE CASCADE`; a delete before the moves takes every one of them,
@@ -2409,6 +2431,14 @@ pub(crate) fn move_edition(
     moved.uncarried_alignments = naming.saturating_sub(deleted);
     // What the edition's delete takes that nothing moved, counted while it stands.
     moved.discarded = discarded(&tx, from_work, Some(key))?;
+    carry_edition_custom_cover(
+        &tx,
+        from_work,
+        into_work,
+        key,
+        key,
+        &mut moved.superseded_custom_covers,
+    )?;
 
     tx.execute(
         "DELETE FROM edition WHERE work_id = ?1 AND key = ?2",
@@ -2794,6 +2824,98 @@ pub(crate) fn discarded(
             .map_err(|e| format!("counting what the fold discards from `{table}`: {e}"))?;
     }
     usize::try_from(total).map_err(|e| format!("counting what the fold discards: {e}"))
+}
+
+fn push_superseded(superseded: &mut Vec<String>, digest: String) {
+    if !superseded.contains(&digest) {
+        superseded.push(digest);
+    }
+}
+
+fn carry_work_custom_cover(
+    conn: &Connection,
+    from_work: i64,
+    into_work: i64,
+    superseded: &mut Vec<String>,
+) -> Result<(), String> {
+    let from_cover: Option<String> = conn
+        .query_row(
+            "SELECT custom_cover_sha256 FROM work WHERE id = ?1",
+            [from_work],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("reading work {from_work}'s custom cover: {e}"))?;
+    let Some(from_sha) = from_cover else {
+        return Ok(());
+    };
+    let into_cover: Option<String> = conn
+        .query_row(
+            "SELECT custom_cover_sha256 FROM work WHERE id = ?1",
+            [into_work],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("reading work {into_work}'s custom cover: {e}"))?;
+    match into_cover {
+        None => {
+            conn.execute(
+                "UPDATE work SET custom_cover_sha256 = ?1 WHERE id = ?2",
+                rusqlite::params![from_sha, into_work],
+            )
+            .map_err(|e| format!("carrying custom cover onto work {into_work}: {e}"))?;
+        }
+        Some(into_sha) if into_sha != from_sha => push_superseded(superseded, from_sha),
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+fn carry_edition_custom_cover(
+    conn: &Connection,
+    from_work: i64,
+    into_work: i64,
+    from_key: &str,
+    into_key: &str,
+    superseded: &mut Vec<String>,
+) -> Result<(), String> {
+    use rusqlite::OptionalExtension as _;
+
+    let from_cover: Option<String> = conn
+        .query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = ?2",
+            rusqlite::params![from_work, from_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("reading edition `{from_key}` custom cover on work {from_work}: {e}"))?
+        .flatten();
+    let Some(from_sha) = from_cover else {
+        return Ok(());
+    };
+    let into_cover: Option<Option<String>> = conn
+        .query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = ?2",
+            rusqlite::params![into_work, into_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            format!("reading edition `{into_key}` custom cover on work {into_work}: {e}")
+        })?;
+    match into_cover {
+        Some(None) => {
+            conn.execute(
+                "UPDATE edition SET custom_cover_sha256 = ?1 WHERE work_id = ?2 AND key = ?3",
+                rusqlite::params![from_sha, into_work, into_key],
+            )
+            .map_err(|e| {
+                format!("carrying custom cover onto edition `{into_key}` of work {into_work}: {e}")
+            })?;
+        }
+        Some(Some(into_sha)) if into_sha != from_sha => push_superseded(superseded, from_sha),
+        Some(Some(_)) => {}
+        None => push_superseded(superseded, from_sha),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

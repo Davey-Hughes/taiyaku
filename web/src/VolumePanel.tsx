@@ -3,9 +3,23 @@
  * Title form and its stamp section, the alignment detail, and an
  * administrator's content match marks and copies.
  */
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import {
+  type ChangeEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react'
 import { copyThumb } from './copies'
 import { count } from './count'
+import {
+  CUSTOM_COVER_ACCEPT,
+  deleteEditionCover,
+  deleteWorkCover,
+  uploadEditionCover,
+  uploadWorkCover,
+} from './customCovers'
 import { useGate } from './gate'
 import { HeldButton } from './HeldButton'
 import type {
@@ -19,6 +33,7 @@ import type {
   WorkCard,
 } from './library'
 import { splitMatch, undoSplit } from './matches'
+import { messageOf } from './message'
 import { MetadataEditor } from './MetadataEditor'
 import { type PatchResult, patchWork, type WorkEdit } from './metadata'
 import { invalidateLibraryViews } from './pageReads'
@@ -27,7 +42,10 @@ import { Refusal } from './Refusal'
 import {
   AUTOMATIC,
   copyGroupOf,
+  type CoverFlags,
+  type CoverWrites,
   holdsSpare,
+  type Detail,
   type Landing,
   type PanelState,
 } from './volumePanel'
@@ -762,14 +780,169 @@ function MatchMarks({
   )
 }
 
+const WORK_COVER_TARGET = 'work'
+const editionCoverTarget = (key: string) => `edition:${key}`
+
+/** Work and per-edition custom cover controls, an administrator's only. */
+function CoverEditor({
+  work: w,
+  known,
+  flags,
+  writes,
+  onUpdated,
+}: {
+  work: WorkCard
+  known: Detail | undefined
+  flags: CoverFlags | undefined
+  writes: CoverWrites
+  onUpdated: (edition: string | undefined, customCover: boolean) => void
+}) {
+  const [target, setTarget] = useState(WORK_COVER_TARGET)
+  const [failure, setFailure] = useState<string>()
+  const fileInput = useRef<HTMLInputElement>(null)
+  const busy = writes.busy.get(w.slug)
+
+  const detail = known !== undefined && !('error' in known) ? known : undefined
+  // A derive can move an edition to another work. After a failed detail read,
+  // only the tile's current editions can be offered as targets.
+  const editions = detail?.editions ?? w.editions
+  const editionHasCustomCover = (edition: EditionCard) =>
+    flags?.editions.get(edition.key) ?? edition.custom_cover ?? false
+  const showTarget = editions.length > 1 || editions.some(editionHasCustomCover)
+
+  const selectedEdition =
+    !showTarget || target === WORK_COVER_TARGET
+      ? undefined
+      : editions.find((e) => editionCoverTarget(e.key) === target)
+  const selectedTarget =
+    selectedEdition === undefined ? WORK_COVER_TARGET : target
+  if (selectedTarget !== target) {
+    setTarget(selectedTarget)
+  }
+
+  const workCustomCover =
+    flags?.work ?? detail?.custom_cover ?? w.custom_cover ?? false
+  const selectedEditionCustomCover =
+    selectedEdition !== undefined && editionHasCustomCover(selectedEdition)
+  const hasCustomCover =
+    selectedEdition === undefined ? workCustomCover : selectedEditionCustomCover
+  const inheritsWorkCover =
+    selectedEdition !== undefined &&
+    !selectedEditionCustomCover &&
+    workCustomCover
+
+  const runCoverAction = async (
+    kind: 'upload' | 'reset',
+    editionKey: string | undefined,
+    action: () => Promise<{ custom_cover: boolean }>,
+  ) => {
+    const release = writes.begin(w.slug, kind)
+    if (release === undefined) return
+    setFailure(undefined)
+    try {
+      const result = await action()
+      void invalidateLibraryViews()
+      onUpdated(editionKey, result.custom_cover)
+    } catch (err: unknown) {
+      setFailure(messageOf(err))
+    } finally {
+      release()
+    }
+  }
+
+  const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (file === undefined) return
+    const editionKey = selectedEdition?.key
+    void runCoverAction('upload', editionKey, () =>
+      editionKey === undefined
+        ? uploadWorkCover(w.slug, file)
+        : uploadEditionCover(w.slug, editionKey, file),
+    )
+  }
+
+  const onReset = () => {
+    const editionKey = selectedEdition?.key
+    void runCoverAction('reset', editionKey, () =>
+      editionKey === undefined
+        ? deleteWorkCover(w.slug)
+        : deleteEditionCover(w.slug, editionKey),
+    )
+  }
+
+  return (
+    <section className="cover-editor" aria-label="Cover">
+      <h3>Cover</h3>
+      {showTarget && (
+        <label className="cover-target">
+          <span>Target</span>
+          <select
+            value={selectedTarget}
+            disabled={busy !== undefined}
+            onChange={(event) => {
+              setTarget(event.target.value)
+              setFailure(undefined)
+            }}
+          >
+            <option value={WORK_COVER_TARGET}>Whole work (all editions)</option>
+            {editions.map((e) => (
+              <option key={e.key} value={editionCoverTarget(e.key)}>
+                {e.label && e.label !== e.key ? `${e.label} (${e.key})` : e.key}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {inheritsWorkCover && (
+        <p className="cover-note">Inheriting the whole work’s custom cover.</p>
+      )}
+      <div className="cover-actions">
+        <button
+          type="button"
+          disabled={busy !== undefined}
+          onClick={() => {
+            fileInput.current?.click()
+          }}
+        >
+          {busy === 'upload'
+            ? 'Uploading…'
+            : hasCustomCover
+              ? 'Replace cover'
+              : 'Upload cover'}
+        </button>
+        {(hasCustomCover || busy === 'reset') && (
+          <button type="button" disabled={busy !== undefined} onClick={onReset}>
+            {busy === 'reset' ? 'Resetting…' : 'Reset to built-in'}
+          </button>
+        )}
+      </div>
+      <input
+        ref={fileInput}
+        type="file"
+        accept={CUSTOM_COVER_ACCEPT}
+        disabled={busy !== undefined}
+        hidden
+        onChange={onFileChange}
+      />
+      {failure !== undefined && (
+        <p className="cover-failure" role="alert">
+          {failure}
+        </p>
+      )}
+    </section>
+  )
+}
+
 /**
  * The open volume's panel, `state.box`: the Title form and its stamp
- * section where the account may edit, the alignment detail and the content
- * match marks, then the screen's `foot`. One block, so that a pointer's
- * reveal can ask whether focus is in it. `id` is for a screen that draws
- * the panel away from its `i`, which then names it in `aria-controls`;
- * `onFocusCapture` and `onMouseEnter` for one that draws it outside its
- * tile, which then hears there what a tile hears of its nested panel.
+ * section and cover controls where the account may edit, the alignment detail
+ * and the content match marks, then the screen's `foot`. One block, so that
+ * a pointer's reveal can ask whether focus is in it. `id` is for a screen
+ * that draws the panel away from its `i`, which then names it in
+ * `aria-controls`; `onFocusCapture` and `onMouseEnter` for one that draws it
+ * outside its tile, which then hears there what a tile hears of its nested
+ * panel.
  */
 export function VolumePanel({
   state,
@@ -826,6 +999,18 @@ export function VolumePanel({
           title={w.title}
           onPatch={saveWork}
           canStamp={mayStamp}
+        />
+      )}
+      {mayEdit && (
+        <CoverEditor
+          key={`cover:${w.slug}`}
+          work={w}
+          known={known}
+          flags={state.coverFlags[w.slug]}
+          writes={state.coverWrites}
+          onUpdated={(edition, customCover) =>
+            state.coverChanged(w.slug, edition, customCover)
+          }
         />
       )}
       {mayEdit ? (

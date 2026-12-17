@@ -20,6 +20,10 @@ import {
 } from 'vitest'
 import type { Me } from '../src/api'
 import {
+  CUSTOM_COVER_ACCEPT,
+  MAX_CUSTOM_COVER_BYTES,
+} from '../src/customCovers'
+import {
   BrowseControlsContext,
   BrowsePrefsContext,
   browseModule,
@@ -6313,5 +6317,595 @@ describe('Series, closing a volume’s panel (O283)', () => {
     await land()
     expect(tilesOf(host)).toHaveLength(1)
     expect(document.activeElement).toBe(host.querySelector('.library > main'))
+  })
+})
+
+describe('Series, header cover popover', () => {
+  const views = (): Read<unknown>[] => [
+    gridRead(undefined),
+    homeRead(undefined),
+    searchRead('gotoubun', undefined),
+  ]
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: [],
+      added: [],
+      read: [],
+    })
+    vi.mocked(library.search).mockResolvedValue({
+      series: [],
+      unfiled: [],
+      query: 'gotoubun',
+    })
+    vi.mocked(library.oneSeries).mockReset()
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [work()],
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  async function mountHeader(
+    me?: Me,
+    entry = '/series/7',
+  ): Promise<HTMLElement> {
+    let host: HTMLElement | undefined
+    await act(async () => {
+      host = mount(
+        <BrowsePrefsContext.Provider
+          value={{ ...browseModule.defaults, layout: 'table' }}
+        >
+          <BrowseControlsContext.Provider
+            value={{ change: () => {}, reset: () => {} }}
+          >
+            <GateContext.Provider
+              value={me ? { who: me, signOut: () => {} } : undefined}
+            >
+              <MemoryRouter initialEntries={[entry]}>
+                <Routes>
+                  <Route path="/series/:id" element={<Series />} />
+                </Routes>
+              </MemoryRouter>
+            </GateContext.Provider>
+          </BrowseControlsContext.Provider>
+        </BrowsePrefsContext.Provider>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    if (!host) throw new Error('nothing mounted')
+    return host
+  }
+
+  it('omits the Cover button in .page-head for non-admins and unauthenticated viewers', async () => {
+    const readerHost = await mountHeader(who({ admin: false }))
+    expect(readerHost.querySelector('.page-head .view-button')).not.toBeNull()
+    expect(
+      readerHost.querySelector('.page-head .series-cover-button'),
+    ).toBeNull()
+    expect(
+      [...readerHost.querySelectorAll('.page-head button[aria-expanded]')].map(
+        (b) => b.textContent,
+      ),
+    ).toEqual(['View'])
+
+    const anonHost = await mountHeader(undefined)
+    expect(anonHost.querySelector('.page-head .series-cover-button')).toBeNull()
+  })
+
+  it.each([
+    ['draws the library-scoped volume cover after a reset', false],
+    [
+      'draws a concurrently restored cover after an identical scoped refresh',
+      true,
+    ],
+  ])('%s', async (_name, restored) => {
+    const customCover = '/api/library/series/7/cover?v=custom'
+    const globalCover = '/api/works/other-library/raw/pages/0/thumb?v=global'
+    const scopedCover = '/api/works/this-library/raw/pages/0/thumb?v=scoped'
+    const refreshed = deferred<SeriesPage>()
+    const initial = {
+      series: card({ cover: customCover, custom_cover: true }),
+      works: [work()],
+    }
+    vi.mocked(library.oneSeries)
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(refreshed.promise)
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ cover: globalCover, custom_cover: false }),
+        ),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const host = await mountHeader(who({ admin: true }), '/series/7?library=3')
+    const coverButton = host.querySelector<HTMLButtonElement>(
+      '.series-cover-button',
+    )!
+    await press(coverButton)
+    const panel = document.getElementById(
+      coverButton.getAttribute('aria-controls')!,
+    )!
+    const preview = () =>
+      panel.querySelector('.series-cover-preview img')?.getAttribute('src')
+    const actions = () =>
+      Array.from(
+        panel.querySelectorAll('button'),
+        (button) => button.textContent,
+      )
+    expect(preview()).toContain(customCover)
+
+    const reset = [...panel.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Reset to volume cover',
+    )!
+    await press(reset)
+    await land()
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/library/series/7/cover',
+      expect.objectContaining({ method: 'DELETE' }),
+    )
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([
+      [7, 3],
+      [7, 3],
+    ])
+    expect(preview()).toBeUndefined()
+    expect(actions()).toEqual(['Upload cover'])
+
+    await flush(() => {
+      refreshed.resolve({
+        series: restored
+          ? { ...initial.series }
+          : card({ cover: scopedCover, custom_cover: false }),
+        works: [work()],
+      })
+    })
+    await land()
+    expect(preview()).toEqual(
+      expect.stringContaining(restored ? customCover : scopedCover),
+    )
+    expect(actions()).toEqual(
+      restored ? ['Replace cover', 'Reset to volume cover'] : ['Upload cover'],
+    )
+  })
+
+  it('renders Cover beside ViewMenu for admins, uploads and resets with invalidateLibraryViews, shows alerts, and closes on Escape / outside click', async () => {
+    await readSet(views())
+    vi.mocked(library.oneSeries).mockClear()
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            cover: '/api/library/series/7/cover?v=custom1',
+            custom_cover: true,
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'unsupported media' }), {
+          status: 415,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            cover: '/api/works/gotoubun-v01/raw/pages/0/thumb?v=c0ffee-0-1',
+            custom_cover: false,
+          }),
+          { status: 200 },
+        ),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const host = await mountHeader(who({ admin: true }))
+    vi.mocked(library.oneSeries).mockClear()
+    const headButtons = [
+      ...host.querySelectorAll('.page-head button[aria-expanded]'),
+    ]
+    expect(headButtons.map((b) => b.textContent)).toEqual(['Cover', 'View'])
+
+    const coverBtn = host.querySelector<HTMLButtonElement>(
+      '.page-head .series-cover-button',
+    )!
+    const panel = document.getElementById(
+      coverBtn.getAttribute('aria-controls') ?? '',
+    )!
+    expect(panel.hidden).toBe(true)
+
+    await press(coverBtn)
+    expect(panel.hidden).toBe(false)
+    expect(
+      panel.querySelector('.series-cover-preview img')?.getAttribute('src'),
+    ).toContain('/api/works/gotoubun-v01/raw/pages/0/thumb?v=c0ffee-0-1')
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => b.textContent),
+    ).toEqual(['Upload cover'])
+
+    const input = panel.querySelector<HTMLInputElement>('input[type="file"]')!
+    expect(input.accept).toBe(CUSTOM_COVER_ACCEPT)
+
+    // > 16 MiB rejected client-side with role="alert" before fetch.
+    const oversized = new File(['x'], 'big.png', { type: 'image/png' })
+    Object.defineProperty(oversized, 'size', {
+      value: MAX_CUSTOM_COVER_BYTES + 1,
+      configurable: true,
+    })
+    Object.defineProperty(input, 'files', {
+      value: [oversized],
+      configurable: true,
+    })
+    await flush(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(panel.querySelector('[role="alert"]')?.textContent).toMatch(/16 MiB/)
+
+    // Valid upload sends PUT, invalidates library views, and triggers Series reload.
+    vi.mocked(library.oneSeries).mockResolvedValueOnce({
+      series: card({
+        cover: '/api/library/series/7/cover?v=custom1',
+        custom_cover: true,
+      }),
+      works: [work()],
+    })
+    const file = new File(['png'], 'cover.png', { type: 'image/png' })
+    Object.defineProperty(input, 'files', { value: [file], configurable: true })
+    await flush(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await land()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [putUrl, putInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(putUrl).toBe('/api/library/series/7/cover')
+    expect(putInit.method).toBe('PUT')
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([[7, undefined]])
+    expect(views().map((r) => entryOf(r)?.stale)).toEqual([true, true, true])
+    expect(
+      panel.querySelector('.series-cover-preview img')?.getAttribute('src'),
+    ).toContain('/api/library/series/7/cover?v=custom1')
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => b.textContent),
+    ).toEqual(['Replace cover', 'Reset to volume cover'])
+
+    // Server upload error shows role="alert".
+    Object.defineProperty(input, 'files', {
+      value: [
+        new File(['bad'], 'bad.bin', { type: 'application/octet-stream' }),
+      ],
+      configurable: true,
+    })
+    await flush(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(panel.querySelector('[role="alert"]')?.textContent).toBe(
+      'unsupported media',
+    )
+
+    // Reset sends DELETE, reloads series, and removes Reset button.
+    vi.mocked(library.oneSeries).mockResolvedValueOnce({
+      series: card({
+        cover: '/api/works/gotoubun-v01/raw/pages/0/thumb?v=c0ffee-0-1',
+        custom_cover: false,
+      }),
+      works: [work()],
+    })
+    const resetBtn = [...panel.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Reset to volume cover',
+    )!
+    await press(resetBtn)
+    await land()
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const [delUrl, delInit] = fetchMock.mock.calls[2] as [string, RequestInit]
+    expect(delUrl).toBe('/api/library/series/7/cover')
+    expect(delInit.method).toBe('DELETE')
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([
+      [7, undefined],
+      [7, undefined],
+    ])
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => b.textContent),
+    ).toEqual(['Upload cover'])
+
+    // Escape closes popover and returns focus to Cover button.
+    await flush(() => {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+      )
+    })
+    expect(panel.hidden).toBe(true)
+    expect(document.activeElement).toBe(coverBtn)
+
+    // Reopen and close on outside click.
+    await press(coverBtn)
+    expect(panel.hidden).toBe(false)
+    await flush(() => {
+      host
+        .querySelector('.page-head h1')
+        ?.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    })
+    expect(panel.hidden).toBe(true)
+  })
+
+  it('keeps in-flight series cover writes, scoped resets, and failures across Select and layout switches', async () => {
+    const customCover = '/api/library/series/7/cover?v=custom'
+    const globalCover = '/api/works/other-library/raw/pages/0/thumb?v=global'
+    const scopedCover = '/api/works/this-library/raw/pages/0/thumb?v=scoped'
+    const deleteResponse = deferred<Response>()
+    const failedUpload = deferred<Response>()
+    const secondUpload = deferred<Response>()
+    const refreshed = deferred<SeriesPage>()
+
+    vi.mocked(library.oneSeries)
+      .mockResolvedValueOnce({
+        series: card({ cover: customCover, custom_cover: true }),
+        works: [work()],
+      })
+      .mockReturnValueOnce(refreshed.promise)
+    const fetchMock = vi
+      .fn()
+      .mockReturnValueOnce(deleteResponse.promise)
+      .mockReturnValueOnce(failedUpload.promise)
+      .mockReturnValueOnce(secondUpload.promise)
+    vi.stubGlobal('fetch', fetchMock)
+
+    const renderWithLayout = (layout: 'grid' | 'table') => (
+      <BrowsePrefsContext.Provider value={{ ...browseModule.defaults, layout }}>
+        <BrowseControlsContext.Provider
+          value={{ change: () => {}, reset: () => {} }}
+        >
+          <GateContext.Provider
+            value={{ who: who({ admin: true }), signOut: () => {} }}
+          >
+            <MemoryRouter initialEntries={['/series/7?library=3']}>
+              <Routes>
+                <Route path="/series/:id" element={<Series />} />
+              </Routes>
+            </MemoryRouter>
+          </GateContext.Provider>
+        </BrowseControlsContext.Provider>
+      </BrowsePrefsContext.Provider>
+    )
+
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(renderWithLayout('grid'))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const openPopover = async () => {
+      const btn = host.querySelector<HTMLButtonElement>('.series-cover-button')!
+      await press(btn)
+      return document.getElementById(btn.getAttribute('aria-controls')!)!
+    }
+    const selectButton = () =>
+      host.querySelector<HTMLButtonElement>('.select-entry')!
+
+    // Start reset in grid layout, enter and cancel Select while still in flight.
+    let panel = await openPopover()
+    const resetBtn = [...panel.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Reset to volume cover',
+    )!
+    await press(resetBtn)
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => [
+        b.textContent,
+        b.disabled,
+      ]),
+    ).toEqual([
+      ['Replace cover', true],
+      ['Resetting…', true],
+    ])
+
+    await press(selectButton())
+    expect(host.querySelector('.series-cover-button')).toBeNull()
+    await press(selectButton())
+
+    panel = await openPopover()
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => [
+        b.textContent,
+        b.disabled,
+      ]),
+    ).toEqual([
+      ['Replace cover', true],
+      ['Resetting…', true],
+    ])
+
+    // A file change while still busy must not launch a concurrent write.
+    const busyInput =
+      panel.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(busyInput, 'files', {
+      value: [new File(['png'], 'dup.png', { type: 'image/png' })],
+      configurable: true,
+    })
+    await flush(() => {
+      busyInput.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Settle the scoped reset while Select is active; scoped waiting must survive remount.
+    await press(selectButton())
+    await flush(() => {
+      deleteResponse.resolve(
+        new Response(
+          JSON.stringify({ cover: globalCover, custom_cover: false }),
+        ),
+      )
+    })
+    await press(selectButton())
+
+    panel = await openPopover()
+    expect(
+      panel.querySelector('.series-cover-preview img')?.getAttribute('src'),
+    ).toBeUndefined()
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => b.textContent),
+    ).toEqual(['Upload cover'])
+
+    await flush(() => {
+      refreshed.resolve({
+        series: card({ cover: scopedCover, custom_cover: false }),
+        works: [work()],
+      })
+    })
+    expect(
+      panel.querySelector('.series-cover-preview img')?.getAttribute('src'),
+    ).toContain(scopedCover)
+
+    // A failure arriving while Select is active is visible when Cover reopens.
+    const uploadInput =
+      panel.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(uploadInput, 'files', {
+      value: [new File(['bad'], 'bad.png', { type: 'image/png' })],
+      configurable: true,
+    })
+    await flush(() => {
+      uploadInput.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await press(selectButton())
+    await flush(() => {
+      failedUpload.resolve(
+        new Response(JSON.stringify({ error: 'unsupported media' }), {
+          status: 415,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+    })
+    await press(selectButton())
+    panel = await openPopover()
+    expect(panel.querySelector('[role="alert"]')?.textContent).toBe(
+      'unsupported media',
+    )
+
+    // Switching grid -> table keeps an in-flight upload locked.
+    const nextInput =
+      panel.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(nextInput, 'files', {
+      value: [new File(['png'], 'next.png', { type: 'image/png' })],
+      configurable: true,
+    })
+    await flush(() => {
+      nextInput.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => {
+      rerender(renderWithLayout('table'))
+    })
+    panel = await openPopover()
+    expect(
+      [...panel.querySelectorAll('button')].map((b) => [
+        b.textContent,
+        b.disabled,
+      ]),
+    ).toEqual([['Uploading…', true]])
+
+    await flush(() => {
+      secondUpload.resolve(
+        new Response(
+          JSON.stringify({ cover: customCover, custom_cover: true }),
+        ),
+      )
+    })
+  })
+
+  it('clears a series cover failure after navigating to another series and back', async () => {
+    vi.mocked(library.oneSeries)
+      .mockResolvedValueOnce({
+        series: card({ id: 7, custom_cover: true }),
+        works: [work()],
+      })
+      .mockResolvedValueOnce({
+        series: card({ id: 8, title: 'Other Series', custom_cover: false }),
+        works: [work({ id: 2, slug: 'other-v01' })],
+      })
+      .mockResolvedValueOnce({
+        series: card({ id: 7, custom_cover: true }),
+        works: [work()],
+      })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ error: 'reset failed' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      ),
+    )
+
+    let nav!: ReturnType<typeof useNavigate>
+    function Nav() {
+      nav = useNavigate()
+      return null
+    }
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(
+        <BrowsePrefsContext.Provider
+          value={{ ...browseModule.defaults, layout: 'grid' }}
+        >
+          <BrowseControlsContext.Provider
+            value={{ change: () => {}, reset: () => {} }}
+          >
+            <GateContext.Provider
+              value={{ who: who({ admin: true }), signOut: () => {} }}
+            >
+              <MemoryRouter initialEntries={['/series/7']}>
+                <Nav />
+                <Routes>
+                  <Route path="/series/:id" element={<Series />} />
+                </Routes>
+              </MemoryRouter>
+            </GateContext.Provider>
+          </BrowseControlsContext.Provider>
+        </BrowsePrefsContext.Provider>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const openPopover = async () => {
+      const btn = host.querySelector<HTMLButtonElement>('.series-cover-button')!
+      await press(btn)
+      return document.getElementById(btn.getAttribute('aria-controls')!)!
+    }
+
+    let panel = await openPopover()
+    const resetBtn = [...panel.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Reset to volume cover',
+    )!
+    await press(resetBtn)
+    expect(panel.querySelector('[role="alert"]')?.textContent).toBe(
+      'reset failed',
+    )
+
+    await act(async () => {
+      void nav('/series/8')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      void nav('/series/7')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    panel = await openPopover()
+    expect(panel.querySelector('[role="alert"]')).toBeNull()
   })
 })

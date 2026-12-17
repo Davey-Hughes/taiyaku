@@ -1088,6 +1088,7 @@ describe('the headings of /account, About and the licence page, in Chromium’s 
         ['hayro', 2],
         ['Foxit fonts', 2],
         ['Adobe CMaps', 2],
+        ['dav1d', 2],
         ['libarchive', 2],
       ],
     ],

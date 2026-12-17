@@ -1,8 +1,8 @@
 /**
  * `/about/licence`: taiyaku's licence, then each font's, then hayro's and
- * the two works it carries, then libarchive's, every one above its full text,
- * as `licenceTexts.ts` bundles them from their files, under a list of
- * contents that links to each.
+ * the two works it carries, then dav1d's and libarchive's, every one above
+ * its full text, as `licenceTexts.ts` bundles them from their files, under
+ * a list of contents that links to each.
  *
  * **The texts arrive by `import()`**, so they are a chunk this page loads
  * and the entry chunk every page loads does not carry them. Until the chunk
@@ -71,13 +71,13 @@ let loaded: Texts | undefined
 
 const OFL = `the SIL Open Font License, version 1.1 (${FONT_LICENCE})`
 
-/** libarchive's licence. Not in `spdx.ts`, since About does not name it. */
-const LIBARCHIVE_LICENCE = 'BSD-2-Clause'
+/** The licence of dav1d and libarchive. */
+const BSD_2 = 'BSD-2-Clause'
 
 /**
  * hayro's licence, an expression rather than one licence: its crates are
  * offered under either, and the page draws the MIT text, the one taiyaku
- * takes them under. Not in `spdx.ts`, for the reason libarchive's is not.
+ * takes them under. Not in `spdx.ts`, since About does not name it.
  */
 const HAYRO_LICENCE = 'MIT OR Apache-2.0'
 
@@ -211,10 +211,17 @@ const WORKS: readonly {
     text: 'adobeCmaps',
   },
   {
+    id: 'dav1d',
+    name: 'dav1d',
+    licence: BSD_2,
+    terms: `The library used to decode AVIF custom covers in a build with AVIF support (the container image is one), licensed under the BSD 2-Clause License (${BSD_2}).`,
+    text: 'dav1d',
+  },
+  {
     id: 'libarchive',
     name: 'libarchive',
-    licence: LIBARCHIVE_LICENCE,
-    terms: `The library that reads RAR archives in a build with RAR support (the container image is one), licensed under the BSD 2-Clause License (${LIBARCHIVE_LICENCE}), with the exceptions its notice lists.`,
+    licence: BSD_2,
+    terms: `The library that reads RAR archives in a build with RAR support (the container image is one), licensed under the BSD 2-Clause License (${BSD_2}), with the exceptions its notice lists.`,
     text: 'libarchive',
   },
 ]

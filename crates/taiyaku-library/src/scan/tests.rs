@@ -14438,7 +14438,10 @@ fn a_pdf_earlier_builds_left_uncounted_is_counted_after_the_upgrade() {
     let conn = library.conn();
     let root = add_root(&conn, tree.path()).expect("add");
     conn.execute_batch(
-        "ALTER TABLE scan_entry DROP COLUMN held_author;
+        "ALTER TABLE edition DROP COLUMN custom_cover_sha256;
+         ALTER TABLE work DROP COLUMN custom_cover_sha256;
+         ALTER TABLE series DROP COLUMN custom_cover_sha256;
+         ALTER TABLE scan_entry DROP COLUMN held_author;
          ALTER TABLE scan_entry DROP COLUMN author;
          ALTER TABLE scan_entry DROP COLUMN held_cover_entry;
          ALTER TABLE scan_entry DROP COLUMN cover_entry;

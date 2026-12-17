@@ -355,6 +355,7 @@ async fn the_import_route_reports_the_proposals_it_reopens() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
 
     // The rule set exactly as it stood before the accept above — importing
@@ -1336,6 +1337,7 @@ fn state_with_many_scan_entries(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     (state, fixture)
 }
@@ -1426,6 +1428,7 @@ async fn the_preview_route_does_not_wait_on_the_shared_connections_mutex() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
 
     // `preview_rules` must never wait on this hold: on its own connection it
@@ -2480,6 +2483,7 @@ fn state_with_a_root_that_cannot_write_its_document(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     (state, fixture)
 }
@@ -2569,6 +2573,7 @@ fn state_with_a_root_that_folds_a_hand_documented_work(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     (state, fixture)
 }
@@ -3232,6 +3237,7 @@ fn state_with_a_root_scanned_once_then_given_real_exclusions(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     (state, fixture)
 }

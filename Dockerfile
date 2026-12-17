@@ -59,12 +59,12 @@ FROM rust:1-trixie AS server
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install
-# The `rar-libarchive` build below compiles `compress-tools`, which finds
-# libarchive's headers through `pkg-config`: this image has `pkg-config` but
-# not the headers. A layer of its own above the sources, so a source change
-# does not reinstall it.
+# The `rar-libarchive` and `avif-dav1d` builds below find libarchive's and
+# dav1d's headers through `pkg-config`: this image has `pkg-config` but not
+# the headers. A layer of its own above the sources, so a source change does not
+# reinstall them.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libarchive-dev
+ && apt-get install -y --no-install-recommends libarchive-dev libdav1d-dev
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 # The commit `/api/about` reports, which `taiyaku-serve` reads at compile time
@@ -76,9 +76,9 @@ COPY crates/ crates/
 # commit.
 ARG TAIYAKU_COMMIT
 # `rusqlite` compiles SQLite into the binary (its `bundled` feature). The
-# binary still links this image's glibc and, through `rar-libarchive`, the
-# system libarchive (installed above), so this stage and the runtime one below
-# must be the same distribution.
+# binary still links this image's glibc and, through `rar-libarchive` and
+# `avif-dav1d`, the system libarchive and libdav1d (installed above), so this
+# stage and the runtime one below must be the same distribution.
 #
 # SQLite's default allows 32766 bound parameters and this image allows 250000:
 # `editions_by_work`, `opens_by_work`, `missing_by_edition` and `books_among` in
@@ -87,12 +87,12 @@ ARG TAIYAKU_COMMIT
 ENV LIBSQLITE3_FLAGS=-DSQLITE_MAX_VARIABLE_NUMBER=250000
 RUN --mount=type=cache,id=taiyaku-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=taiyaku-server-target,target=/src/target \
-    cargo build --release --locked -p taiyaku-cli --features rar-libarchive,pdf-hayro \
+    cargo build --release --locked -p taiyaku-cli --features rar-libarchive,pdf-hayro,avif-dav1d \
  && install -m 0755 target/release/taiyaku /usr/local/bin/taiyaku
 
 ########################  4. Runtime  ###########################################
 FROM debian:trixie-slim AS runtime
-# The server links `libarchive13t64` for RAR; Node also needs `libatomic1`.
+# The server links `libarchive13t64` for RAR and `libdav1d7` for AVIF; Node also needs `libatomic1`.
 # SQLite is compiled into the binary, so its security fixes arrive through
 # `libsqlite3-sys` in `Cargo.lock` and never through `apt`, and `ureq`'s TLS
 # roots are compiled in, so no `ca-certificates`. `apt-get upgrade` runs so that
@@ -100,7 +100,7 @@ FROM debian:trixie-slim AS runtime
 # republished with them.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
- && apt-get install -y --no-install-recommends libarchive13t64 libatomic1 \
+ && apt-get install -y --no-install-recommends libarchive13t64 libdav1d7 libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /config /cache \
  && chown 99:100 /config /cache

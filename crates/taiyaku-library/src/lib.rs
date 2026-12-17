@@ -18,6 +18,7 @@ pub mod characters;
 pub mod comicinfo;
 pub mod copies;
 pub mod credential;
+pub mod custom_cover;
 pub mod derive;
 pub mod dictionary;
 mod end_observation;
