@@ -144,7 +144,11 @@ import {
   type HelpPrefs,
 } from './modules/help'
 import { isAnimating, motionModule } from './modules/motion'
-import { prefetchModule, prefetchTargets, superseded } from './modules/prefetch'
+import {
+  comparePrefetchTargets,
+  prefetchModule,
+  superseded,
+} from './modules/prefetch'
 import { readoutLines, readoutsModule } from './modules/readouts'
 import { layoutModule } from './modules/layout'
 import { registry } from './modules/registry'
@@ -2227,6 +2231,19 @@ function App({
   // beside `toldDrawn`'s. Declared here because fetch-ahead depends on it.
   const [viewSettled, setViewSettled] = useState(false)
 
+  // Compared, the edition after the one viewed stands beside it as a spread's
+  // other page does: the page read in the cell its reading order puts first.
+  // Declared above the `!session` guard so the prefetch effect below warms the
+  // companion's neighbours and re-runs when entering or leaving compare mode.
+  const companion =
+    layout === 'compare' && session
+      ? session.editions[
+          (session.editions.indexOf(session.state.viewing) + 1) %
+            session.editions.length
+        ]
+      : undefined
+  const companionRef = useLatest(companion)
+
   // Warms the browser's own cache for the slots `modules/prefetch.ts`'s
   // `window` names either side of wherever the reader is looking, so an
   // arrow key that lands there finds `PageView`'s own decode (`decodeTo`,
@@ -2258,58 +2275,98 @@ function App({
     // is waiting for, and the window only guesses what comes next.
     if (staged || !current || !viewSettled) return
     const shownNow = display(current.state, current.resolver)
-    // Which pages are worth warming — groups rather than slots, and empty in
-    // scroll mode, while disabled and in a gap — is `prefetchTargets`. What is
-    // left here is the queue, the URL and the session ref the window is read
-    // through. `groupedRef` is the grouping already on screen, assigned during
-    // render for exactly this reason: an effect reading a stale one would warm
-    // the pages of a layout the reader has left.
-    const targets = prefetchTargets(
+    // Which pages are worth warming — groups rather than slots, companion
+    // counterparts in compare mode, and empty in scroll mode, while disabled
+    // and in a gap — is `comparePrefetchTargets`. What is left here is the
+    // queue, the URL and the session ref the window is read through.
+    // `groupedRef` is the grouping already on screen, assigned during render
+    // for exactly this reason: an effect reading a stale one would warm the
+    // pages of a layout the reader has left.
+    const targets = comparePrefetchTargets(
       groupedRef.current,
       shownNow,
       prefetchPrefs,
       mode,
       (edition, index) => current.resolver.slotAt(edition, index),
+      companion === undefined
+        ? undefined
+        : {
+            edition: companion,
+            resolve: (slot) => {
+              if (shownNow.kind !== 'at') return undefined
+              const there = display(
+                swap(
+                  {
+                    authority: shownNow.edition,
+                    slot,
+                    viewing: shownNow.edition,
+                  },
+                  companion,
+                ),
+                current.resolver,
+              )
+              if (there.kind !== 'at') return undefined
+              const at = current.resolver.slotAt(companion, there.slot)
+              return at ? { slot: there.slot, page: at.page } : undefined
+            },
+          },
     )
-    // Nothing to warm. The `kind` test is `prefetchTargets`' own gap rule
-    // restated for the narrowing below rather than a second decision — a gap
-    // has no targets, so the first half of this is what actually returns.
+    // Nothing to warm. The `kind` test is `comparePrefetchTargets`' own gap
+    // rule restated for the narrowing below rather than a second decision — a
+    // gap has no targets, so the first half of this is what actually returns.
     if (targets.length === 0 || shownNow.kind !== 'at') return
-    // The position this window is *for*, captured so each job can ask whether
-    // it still matters when the queue reaches it — `superseded`'s own doc has
-    // what that costs when nobody asks.
+    // The position and companion this window is *for*, captured so each job
+    // can ask whether it still matters when the cohort settles and when the
+    // queue reaches it — `superseded`'s own doc has what that costs when
+    // nobody asks.
     const queuedFor = { edition: shownNow.edition, slot: shownNow.slot }
+    const queuedCompanion = companion
     const stale = () => {
       const now = sessionRef.current
-      return superseded(queuedFor, now && display(now.state, now.resolver))
-    }
-    for (const target of targets) {
-      // Built as `pageAt` builds the drawn cell's, version and all: the
-      // browser keeps a decoded image by its address (O110).
-      const url = pageUrl(
-        current.work,
-        queuedFor.edition,
-        target.page,
-        target.spread ? spreadLongEdge : pageLongEdge,
-        assetVersion(
-          current.resolver,
-          queuedFor.edition,
-          target.slot,
-          pageSuffix,
-          renderTags,
-        ),
+      return (
+        companionRef.current !== queuedCompanion ||
+        superseded(queuedFor, now && display(now.state, now.resolver))
       )
-      void prefetchQueue.run(() => {
-        if (stale()) return Promise.resolve()
-        // Behind the page on screen and whatever a turn decodes, which
-        // `PageView` asks for `high`, on the same connections.
-        const image = new Image()
-        image.fetchPriority = 'low'
-        return decodeTo(image, url)
-      })
+    }
+    let cancelled = false
+    // Wait until visible decodes settle so fetch-ahead does not compete with
+    // them on server resize slots or HTTP/1.1 connections, and fast flicks
+    // cancel before starting intermediate prefetches.
+    void pageCohort.settled().then(() => {
+      if (cancelled || stale()) return
+      for (const target of targets) {
+        // Built as `pageAt` and `companionPage` build the drawn cells',
+        // version and all: the browser keeps a decoded image by its address
+        // (O110).
+        const url = pageUrl(
+          current.work,
+          target.edition,
+          target.page,
+          target.spread ? spreadLongEdge : pageLongEdge,
+          assetVersion(
+            current.resolver,
+            target.edition,
+            target.slot,
+            pageSuffix,
+            renderTags,
+          ),
+        )
+        void prefetchQueue.run(() => {
+          if (cancelled || stale()) return Promise.resolve()
+          // Behind the page on screen and whatever a turn decodes, which
+          // `PageView` asks for `high`, on the same connections.
+          const image = new Image()
+          image.fetchPriority = 'low'
+          return decodeTo(image, url)
+        })
+      }
+    })
+    return () => {
+      cancelled = true
     }
   }, [
     mode,
+    companion,
     pageLongEdge,
     spreadLongEdge,
     pageSuffix,
@@ -2321,6 +2378,7 @@ function App({
     prefetchPrefs.ahead,
     prefetchPrefs.behind,
     prefetchQueue,
+    pageCohort,
     staged,
     viewSettled,
   ])
@@ -2884,12 +2942,6 @@ function App({
     reading,
     directionPrefs.override[shown.edition],
   )
-  // Compared, the edition after the one viewed stands beside it as a spread's
-  // other page does: the page read in the cell its reading order puts first.
-  const companion =
-    layout === 'compare'
-      ? editions[(editions.indexOf(shown.edition) + 1) % editions.length]
-      : undefined
   const readCell = effectiveReading === 'rtl' ? 'second' : 'first'
   // Same `shown.edition` reasoning as `effectiveReading` above: breaks are
   // stored per volume and edition, under the edition whose slots `groups` is
@@ -3781,6 +3833,7 @@ function App({
         buffered={buffered}
         decodeQueue={swapQueue}
         cohort={pageCohort}
+        holdFirst
         fit={fitPrefs}
         eager={staged}
       />
