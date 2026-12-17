@@ -1631,6 +1631,32 @@ struct TaiyakuAPITests {
         }
     }
 
+    /// The server fits a page inside `w` on its long edge, which leaves 147 of a strip's 800 pixels across.
+    @Test(.timeLimit(.minutes(1)))
+    func theOriginalOfAPageIsAskedForWithoutASize() async throws {
+        let requests = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requests.withLock { $0.append(url.lastPathComponent + (url.query.map { "?\($0)" } ?? "")) }
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data((url.query == nil ? "original" : "fitted").utf8))
+        }
+        defer { cleanup() }
+        let provider = TaiyakuRemotePageProvider(
+            client: TaiyakuClient(baseURL: URL(string: "https://\(host)/")!, credentials: nil, session: session),
+            work: "tower",
+            edition: "raw",
+            pageCount: 3,
+            longEdge: 2200
+        )
+
+        #expect(provider.fittedLongEdge == 2200)
+        #expect(try await provider.pageData(at: 1) == Data("fitted".utf8))
+        #expect(try await provider.originalPageData(at: 1) == Data("original".utf8))
+        #expect(requests.get() == ["1?w=2200", "1"])
+        await #expect(throws: TaiyakuAPIError.self) { try await provider.originalPageData(at: 3) }
+    }
+
     @Test func testFetchWorkDetailWithSpreadsAndUnauthorizedError() async throws {
         let sidecarJSON = """
         {

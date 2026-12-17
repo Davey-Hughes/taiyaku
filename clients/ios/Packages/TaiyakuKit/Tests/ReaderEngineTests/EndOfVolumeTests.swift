@@ -360,24 +360,23 @@ struct EndOfVolumeTests {
     @Test func initialPageLoadFailureTrackerReportsOnceBeforeFirstRender() {
         var tracker = InitialPageLoadFailureTracker()
 
-        // Failure on a non-current page or cancelled load does not fire or lock out the initial page.
-        #expect(tracker.failureMessageIfInitialLoad(failedPage: 1, currentPageIndex: 0, isCancellation: false) == nil)
-        #expect(tracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0, isCancellation: true) == nil)
+        // Failure on a non-current page does not fire or lock out the initial page.
+        #expect(tracker.failureMessageIfInitialLoad(failedPage: 1, currentPageIndex: 0) == nil)
         #expect(tracker.didReportInitialLoadFailure == false)
 
-        // First non-cancellation failure on the active initial page reports once.
-        let message = tracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0, isCancellation: false)
+        // First failure on the active initial page reports once.
+        let message = tracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0)
         #expect(message == "Unable to load page 1. Check your connection or download this volume for offline reading.")
         #expect(tracker.didReportInitialLoadFailure == true)
 
         // Subsequent failures do not re-fire.
-        #expect(tracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0, isCancellation: false) == nil)
+        #expect(tracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0) == nil)
 
         // Once any page has rendered, initial-load failure never reports again.
         var renderedTracker = InitialPageLoadFailureTracker()
         renderedTracker.markPageRendered()
         #expect(renderedTracker.hasRenderedAnyPage == true)
-        #expect(renderedTracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0, isCancellation: false) == nil)
+        #expect(renderedTracker.failureMessageIfInitialLoad(failedPage: 0, currentPageIndex: 0) == nil)
     }
 
     @Test func stateMachineSupportsBackwardBoundaryAndOppositeDirectionSwitching() {
@@ -1380,6 +1379,10 @@ struct EndOfVolumeTests {
         #expect(singleEndCount == 1)
     }
 
+    /// How often to look, every 20 ms, for the first chapter. WebKit is slow to start on a simulator that is
+    /// itself still starting for the first time.
+    private static let looksForFirstChapter = 3000
+
     @Test @MainActor func bookControllerTriggersEndOfBookOnFinalChapterAndScrollOverscroll() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-eov-epub-\(UUID().uuidString)", isDirectory: true)
@@ -1483,7 +1486,7 @@ struct EndOfVolumeTests {
         }
 
         // Wait for initial chapter 0 to finish loading (viewDidLoad + handleChapterReady >= 2).
-        for _ in 0..<150 {
+        for _ in 0..<Self.looksForFirstChapter {
             if chapterReadyEmissions[0, default: 0] >= 2 && firstContentReadyCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -1849,6 +1852,10 @@ struct EndOfVolumeTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(readyCount == 1)
+        // Page 1 is in the next spread, which the first does not wait for.
+        for _ in 0..<60 where !provider.requestedPages.contains(1) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         let requested = Set(provider.requestedPages)
         #expect(requested.contains(0))
         #expect(requested.contains(1))
@@ -2003,7 +2010,7 @@ struct EndOfVolumeTests {
             window = nil
         }
 
-        for _ in 0..<150 {
+        for _ in 0..<Self.looksForFirstChapter {
             if emissions >= 2 && firstContentReadyCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -2021,7 +2028,7 @@ struct EndOfVolumeTests {
         }
         let anchor = VolumeBoundaryAnchor(normalizedX: 0.1, normalizedY: 0.55)
         controller.turnToPreviousPage(anchor: anchor, interaction: .tap)
-        #expect(events.count == 1)
+        try #require(events.count == 1)
         #expect(events[0].0 == .previous)
         #expect(events[0].1 == anchor)
         #expect(events[0].2 == .tap)
@@ -2029,7 +2036,7 @@ struct EndOfVolumeTests {
         // Keyboard navigation reports .keyboard with nil anchor.
         let pageUp = try #require(controller.keyCommands?.first { $0.input == UIKeyCommand.inputPageUp })
         _ = controller.perform(pageUp.action, with: pageUp)
-        #expect(events.count == 2)
+        try #require(events.count == 2)
         #expect(events[1].0 == .previous)
         #expect(events[1].1 == nil)
         #expect(events[1].2 == .keyboard)
@@ -2048,7 +2055,7 @@ struct EndOfVolumeTests {
             if events.count >= 3 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(events.count == 3)
+        try #require(events.count == 3)
         #expect(events[2].0 == .previous)
         #expect(events[2].2 == .swipe)
     }
@@ -2256,7 +2263,7 @@ struct EndOfVolumeTests {
             window = nil
         }
 
-        for _ in 0..<150 {
+        for _ in 0..<Self.looksForFirstChapter {
             if firstContentReadyCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -2285,7 +2292,7 @@ struct EndOfVolumeTests {
             if !events.isEmpty { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(events.count == 1)
+        try #require(events.count == 1)
         #expect(events[0].0 == .previous)
         #expect(events[0].2 == .swipe)
         let anchor = try #require(events[0].1)
