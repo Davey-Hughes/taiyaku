@@ -1,0 +1,107 @@
+name: ios
+
+# Runs TaiyakuKit SwiftPM unit tests and an XcodeGen iOS Simulator app build on
+# the optional macOS host runner. Kept outside `ci.yml` and off `main`'s
+# required checks so an offline Mac never blocks pull requests or `docker`.
+# Simulator tests and the loopback cookie test stay local because the runner's
+# sandbox blocks CoreSimulatorService and 127.0.0.1 TCP (docs/ci.md).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/ios/**"
+      - "docs/contracts/**"
+      - "LICENSE"
+      - ".forgejo/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "clients/ios/**"
+      - "docs/contracts/**"
+      - "LICENSE"
+      - ".forgejo/workflows/ios.yml"
+  workflow_dispatch:
+
+# Cancel superseded runs on the same pull request or branch so pushes made
+# while the macOS runner is offline do not pile up a backlog when it reconnects.
+concurrency:
+  group: ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Single sequential job so SwiftPM and xcodebuild do not contend for host
+    # resources or caches on the same macOS runner.
+    runs-on: macos
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          set -euo pipefail
+          server="${FORGEJO_SERVER_URL%/}"
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          # Clear stale locks from an interrupted host-runner checkout before
+          # fetching, and disable macOS's system osxkeychain credential helper.
+          rm -f .git/index.lock .git/shallow.lock
+          git init -q .
+          # Pass auth via git config env instead of a remote URL so the token
+          # stays out of `.git/config` and process arguments on the host runner.
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=2 \
+          GIT_CONFIG_KEY_0=http.extraheader \
+          GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}" \
+          GIT_CONFIG_KEY_1=credential.helper \
+          GIT_CONFIG_VALUE_1="" \
+            git fetch -q --depth 1 "${server}/${FORGEJO_REPOSITORY}.git" "$FORGEJO_REF"
+          git checkout -q --force FETCH_HEAD
+          # Wipe untracked and generated files (such as rendered icon PNGs or
+          # Xcode projects) in case the host runner reuses the workspace.
+          git clean -ffdx
+      - name: SwiftPM unit tests
+        env:
+          # The macOS runner's sandbox blocks 127.0.0.1 connections, so skip
+          # only the loopback cookie test; run it locally when cookie handling changes.
+          TAIYAKU_SKIP_LOOPBACK_TESTS: "1"
+        run: |
+          set -euo pipefail
+          swift --version
+          # Disable SwiftPM's nested manifest sandbox (macOS rejects nested
+          # sandbox_apply when the runner itself is sandboxed) and keep SwiftPM
+          # state inside a writable temp directory.
+          SPM_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/taiyaku-spm.XXXXXX")"
+          trap 'rm -rf "${SPM_DIR:?}"' EXIT
+          swift test \
+            --package-path clients/ios/Packages/TaiyakuKit \
+            --disable-sandbox \
+            --cache-path "${SPM_DIR}/cache" \
+            --config-path "${SPM_DIR}/config" \
+            --security-path "${SPM_DIR}/security"
+      - name: XcodeGen and iOS Simulator app build
+        env:
+          TAIYAKU_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Non-interactive host runner shells may omit Homebrew's bin directories,
+          # where `xcodegen` and `rsvg-convert` (used by render-app-icon.sh) live.
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          xcodebuild -version
+          xcodegen generate --spec clients/ios/project.yml
+          # Keep DerivedData in a per-run temp directory so unique host runner
+          # workspace paths do not accumulate stale Xcode build trees on disk.
+          DERIVED_DATA="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/taiyaku-app-dd.XXXXXX")"
+          trap 'rm -rf "${DERIVED_DATA:?}"' EXIT
+          # Disable nested sandboxes for package manifests, plugins, and Swift
+          # macros (such as @Observable) since the host runner is already sandboxed.
+          xcodebuild \
+            -project clients/ios/Taiyaku.xcodeproj \
+            -scheme Taiyaku \
+            -derivedDataPath "${DERIVED_DATA}" \
+            -packageCachePath "${DERIVED_DATA}/package-cache" \
+            -destination 'generic/platform=iOS Simulator' \
+            -IDEPackageSupportDisableManifestSandbox=YES \
+            -IDEPackageSupportDisablePluginExecutionSandbox=YES \
+            'OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
