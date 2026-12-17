@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Display } from '../../src/reading'
 import {
+  comparePrefetchTargets,
   groupWindow,
   prefetchModule,
   prefetchTargets,
@@ -297,5 +298,173 @@ describe('superseded', () => {
   // before a swap resolved onto the same slot is still the right window.
   it('does not read anything but the edition and the slot', () => {
     expect(superseded(queuedFor, { ...atSame, via: 'direct' })).toBe(false)
+  })
+})
+
+describe('comparePrefetchTargets', () => {
+  const single = [0, 1, 2, 3, 4, 5].map((slot) => ({ slots: [slot] }))
+  const prefs = { ...prefetchModule.defaults }
+  const at: Display = { kind: 'at', edition: 'raw', slot: 2, via: 'identity' }
+  const slotAt = (_edition: string, index: number) => ({ page: index + 10 })
+  const companion = {
+    edition: 'en',
+    resolve: (slot: number) => ({ slot: slot + 100, page: slot + 20 }),
+  }
+
+  it('matches prefetchTargets with the active edition when no companion is given', () => {
+    const paired = [{ slots: [0, 1] }, { slots: [2, 3] }, { slots: [4, 5] }]
+    expect(comparePrefetchTargets(paired, at, prefs, 'two', slotAt)).toEqual([
+      { edition: 'raw', slot: 0, page: 10 },
+      { edition: 'raw', slot: 1, page: 11 },
+      { edition: 'raw', slot: 4, page: 14 },
+      { edition: 'raw', slot: 5, page: 15 },
+    ])
+  })
+
+  it('interleaves active and companion pages with ahead before behind at each distance', () => {
+    expect(
+      comparePrefetchTargets(
+        single,
+        at,
+        { ...prefs, ahead: 2, behind: 2 },
+        'single',
+        slotAt,
+        companion,
+      ),
+    ).toEqual([
+      { edition: 'raw', slot: 3, page: 13 },
+      { edition: 'en', slot: 103, page: 23 },
+      { edition: 'raw', slot: 1, page: 11 },
+      { edition: 'en', slot: 101, page: 21 },
+      { edition: 'raw', slot: 4, page: 14 },
+      { edition: 'en', slot: 104, page: 24 },
+      { edition: 'raw', slot: 0, page: 10 },
+      { edition: 'en', slot: 100, page: 20 },
+    ])
+  })
+
+  it('skips a companion gap while still warming the active page and later paired companions', () => {
+    const patchyCompanion = {
+      edition: 'en',
+      resolve: (slot: number) =>
+        slot === 3 ? undefined : { slot: slot + 100, page: slot + 20 },
+    }
+    expect(
+      comparePrefetchTargets(
+        single,
+        at,
+        prefs,
+        'single',
+        slotAt,
+        patchyCompanion,
+      ),
+    ).toEqual([
+      { edition: 'raw', slot: 3, page: 13 },
+      { edition: 'raw', slot: 1, page: 11 },
+      { edition: 'en', slot: 101, page: 21 },
+    ])
+  })
+
+  it('deduplicates repeated edition/page targets across joined spread slots', () => {
+    const withSpread = [
+      { slots: [0] },
+      { slots: [1] },
+      { slots: [2, 3], spread: true as const },
+    ]
+    const spreadSlotAt = (_edition: string, index: number) => ({
+      page: index >= 2 ? 2 : index,
+    })
+    const spreadCompanion = {
+      edition: 'en',
+      resolve: (slot: number) => ({
+        slot,
+        page: slot >= 2 ? 50 : slot + 40,
+      }),
+    }
+    expect(
+      comparePrefetchTargets(
+        withSpread,
+        { kind: 'at', edition: 'raw', slot: 1, via: 'identity' },
+        prefs,
+        'single',
+        spreadSlotAt,
+        spreadCompanion,
+      ),
+    ).toEqual([
+      { edition: 'raw', slot: 2, page: 2, spread: true },
+      { edition: 'en', slot: 2, page: 50 },
+      { edition: 'raw', slot: 0, page: 0 },
+      { edition: 'en', slot: 0, page: 40 },
+    ])
+  })
+
+  it('warms nothing in scroll mode, while disabled, in a gap, or without a grouping', () => {
+    expect(
+      comparePrefetchTargets(single, at, prefs, 'scroll', slotAt, companion),
+    ).toEqual([])
+    expect(
+      comparePrefetchTargets(
+        single,
+        at,
+        { ...prefs, enabled: false },
+        'single',
+        slotAt,
+        companion,
+      ),
+    ).toEqual([])
+    expect(
+      comparePrefetchTargets(
+        single,
+        { kind: 'gap', edition: 'raw', from: { edition: 'en', slot: 2 } },
+        prefs,
+        'single',
+        slotAt,
+        companion,
+      ),
+    ).toEqual([])
+    expect(
+      comparePrefetchTargets(undefined, at, prefs, 'single', slotAt, companion),
+    ).toEqual([])
+    expect(
+      comparePrefetchTargets(
+        single,
+        { kind: 'at', edition: 'raw', slot: 99, via: 'identity' },
+        prefs,
+        'single',
+        slotAt,
+        companion,
+      ),
+    ).toEqual([])
+  })
+
+  it('clamps at the start and end of a volume with asymmetric ahead and behind', () => {
+    expect(
+      comparePrefetchTargets(
+        single,
+        { kind: 'at', edition: 'raw', slot: 0, via: 'identity' },
+        { ...prefs, ahead: 2, behind: 2 },
+        'single',
+        slotAt,
+        companion,
+      ),
+    ).toEqual([
+      { edition: 'raw', slot: 1, page: 11 },
+      { edition: 'en', slot: 101, page: 21 },
+      { edition: 'raw', slot: 2, page: 12 },
+      { edition: 'en', slot: 102, page: 22 },
+    ])
+    expect(
+      comparePrefetchTargets(
+        single,
+        { kind: 'at', edition: 'raw', slot: 5, via: 'identity' },
+        { ...prefs, ahead: 2, behind: 1 },
+        'single',
+        slotAt,
+        companion,
+      ),
+    ).toEqual([
+      { edition: 'raw', slot: 4, page: 14 },
+      { edition: 'en', slot: 104, page: 24 },
+    ])
   })
 })

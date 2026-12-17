@@ -162,6 +162,17 @@ export interface PrefetchTarget {
   spread?: true
 }
 
+/** One edition's page to warm, carrying the edition key alongside slot and page. */
+export interface EditionPrefetchTarget extends PrefetchTarget {
+  edition: string
+}
+
+/** Companion edition counterpart lookup for compare-mode prefetch. */
+export interface CompanionPrefetch {
+  edition: string
+  resolve: (slot: number) => { slot: number; page: number } | undefined
+}
+
 /**
  * The pages either side of `at` worth warming, in `groupWindow`'s
  * nearest-group-first order.
@@ -216,6 +227,81 @@ export function prefetchTargets(
         ? { slot, page: position.page, spread: true }
         : { slot, page: position.page },
     )
+  }
+  return targets
+}
+
+/**
+ * The pages either side of `at` worth warming, including the companion edition
+ * when compare mode is active.
+ *
+ * Without `companion`, delegates to `prefetchTargets` and tags each entry with
+ * `at.edition`. With `companion`, emits `ahead` before `behind` at each
+ * distance and interleaves `[active, companion]` so a forward turn's both
+ * halves claim the first concurrency slots on the prefetch queue rather than
+ * waiting behind the previous page's two halves. Repeated `(edition, page)`
+ * pairs — such as a joined spread's two slots — are emitted once.
+ */
+export function comparePrefetchTargets(
+  grouping: SlotGroup[] | undefined,
+  at: Display,
+  prefs: PrefetchPrefs,
+  mode: Mode,
+  slotAt: (edition: string, index: number) => Position | undefined,
+  companion?: CompanionPrefetch,
+): EditionPrefetchTarget[] {
+  if (mode === 'scroll' || !prefs.enabled || !grouping) return []
+  if (at.kind !== 'at') return []
+  if (!companion) {
+    return prefetchTargets(grouping, at, prefs, mode, slotAt).map((target) => ({
+      ...target,
+      edition: at.edition,
+    }))
+  }
+
+  const here = grouping.findIndex((group) => group.slots.includes(at.slot))
+  if (here === -1) return []
+
+  const targets: EditionPrefetchTarget[] = []
+  const seen = new Set<string>()
+  const push = (target: EditionPrefetchTarget) => {
+    const key = `${target.edition}\0${target.page}`
+    if (seen.has(key)) return
+    seen.add(key)
+    targets.push(target)
+  }
+
+  const emitGroup = (group: SlotGroup | undefined) => {
+    if (!group) return
+    for (const slot of group.slots) {
+      const position = slotAt(at.edition, slot)
+      if (position) {
+        push(
+          group.spread
+            ? {
+                edition: at.edition,
+                slot,
+                page: position.page,
+                spread: true,
+              }
+            : { edition: at.edition, slot, page: position.page },
+        )
+      }
+      const counterpart = companion.resolve(slot)
+      if (counterpart) {
+        push({
+          edition: companion.edition,
+          slot: counterpart.slot,
+          page: counterpart.page,
+        })
+      }
+    }
+  }
+
+  const depth = Math.max(prefs.ahead, prefs.behind)
+  for (let distance = 1; distance <= depth; distance += 1) {
+    if (distance <= prefs.ahead) emitGroup(grouping[here + distance])
+    if (distance <= prefs.behind) emitGroup(grouping[here - distance])
   }
   return targets
 }

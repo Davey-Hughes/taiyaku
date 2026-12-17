@@ -62,6 +62,15 @@ export interface Cohort {
    * decodes while the barrier governs only when their results are presented.
    */
   run<T>(job: (member: CohortMember) => Promise<T>): Promise<T>
+  /**
+   * Resolves once every cohort currently open or in flight has settled, or
+   * immediately when none is active.
+   *
+   * Lets speculative work (fetch-ahead) wait for the visible turn's decodes
+   * instead of competing with them on server generation slots or per-origin
+   * connections.
+   */
+  settled(): Promise<void>
 }
 
 /** How a cohort's membership is closed — `queueMicrotask` in the reader, a manual trigger in tests. */
@@ -86,6 +95,7 @@ interface Group {
  */
 export function createCohort(defer: Defer = queueMicrotask): Cohort {
   let open: Group | undefined
+  const active = new Set<Promise<void>>()
 
   return {
     run<T>(job: (member: CohortMember) => Promise<T>): Promise<T> {
@@ -96,6 +106,16 @@ export function createCohort(defer: Defer = queueMicrotask): Cohort {
         })
         const group: Group = { jobs: [], closed, close }
         open = group
+        // Tracked until every member has settled so `settled()` waits on both
+        // an open cohort (whose members are still joining this tick) and any
+        // closed cohort whose decodes are still in flight.
+        const done = closed
+          .then(() => Promise.allSettled(group.jobs))
+          .then(() => {})
+          .finally(() => {
+            active.delete(done)
+          })
+        active.add(done)
         // Closing to newcomers and releasing the members are two different
         // moments: this only stops the *next* `run` joining this group. The
         // release waits on the jobs, below.
@@ -139,6 +159,11 @@ export function createCohort(defer: Defer = queueMicrotask): Cohort {
           .then(() => result)
       )
     },
+    async settled(): Promise<void> {
+      while (active.size > 0) {
+        await Promise.all([...active])
+      }
+    },
   }
 }
 
@@ -148,5 +173,8 @@ export const noCohort: Cohort = {
     // A cohort of one: nothing else shares the decision, so "once" is just
     // "now".
     return job({ decideOnce: (decide) => decide() })
+  },
+  settled(): Promise<void> {
+    return Promise.resolve()
   },
 }

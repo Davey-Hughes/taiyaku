@@ -2645,3 +2645,117 @@ describe('O216: a drag of the strip, then a key', () => {
     })
   }
 })
+
+describe('compare-mode prefetch and cohort deferral', () => {
+  async function interceptPages(
+    gate?: (edition: string, index: number) => Promise<void> | undefined,
+  ) {
+    const requested: string[] = []
+    const session = cdp()
+    const answer = async ({
+      requestId,
+      request,
+    }: {
+      requestId: string
+      request: { url: string }
+    }) => {
+      const match = /\/works\/[^/]+\/([^/]+)\/pages\/(\d+)/.exec(request.url)
+      const edition = match?.[1] ?? 'unknown'
+      const index = Number(match?.[2] ?? 0)
+      requested.push(`${edition}/${index}`)
+      const hold = gate?.(edition, index)
+      if (hold) await hold
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="hsl(${index * 47},80%,35%)"/></svg>`
+      await session
+        .send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [
+            { name: 'Content-Type', value: 'image/svg+xml' },
+            {
+              name: 'Cache-Control',
+              value: 'private, max-age=31536000, immutable',
+            },
+          ],
+          body: btoa(svg),
+        })
+        .catch(() => {})
+    }
+    await session.send('Network.clearBrowserCache')
+    await session.send('Fetch.disable')
+    session.on('Fetch.requestPaused', answer)
+    await session.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*/api/works/*/pages/*' }],
+    })
+    onTestFinished(async () => {
+      session.off('Fetch.requestPaused', answer)
+      await session.send('Fetch.disable')
+      await session.send('Network.clearBrowserCache')
+    })
+    return requested
+  }
+
+  it('warms both active and companion pages so a forward turn hits browser cache on both halves', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const requested = await interceptPages()
+    // Distinct viewport keeps this test's URLs isolated from other tests' cache entries.
+    await reader(1120, 760)
+    await until(() => requested.includes('raw/3') && requested.includes('en/3'))
+    const en3Before = requested.filter((r) => r === 'en/3').length
+    expect(en3Before).toBe(1)
+
+    press('ArrowRight')
+    await until(() => {
+      const srcs = [
+        ...document.querySelectorAll<HTMLImageElement>('.compared img'),
+      ].map((img) => img.getAttribute('src') ?? '')
+      return (
+        srcs.some((s) => s.includes('/raw/pages/3?')) &&
+        srcs.some((s) => s.includes('/en/pages/3?'))
+      )
+    })
+    // Both halves hit the browser cache populated by prefetch.
+    expect(requested.filter((r) => r === 'en/3').length).toBe(1)
+    expect(requested.filter((r) => r === 'raw/3').length).toBe(1)
+  })
+
+  it('defers prefetch until a pending compare turn’s companion decodes and presents', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    localStorage.setItem(
+      'taiyaku.prefs.prefetch',
+      JSON.stringify({ enabled: true, ahead: 1, behind: 0, maxConcurrent: 3 }),
+    )
+    const holdEn4 = deferred<void>()
+    onTestFinished(() => holdEn4.resolve())
+    const requested = await interceptPages((edition, index) =>
+      edition === 'en' && index === 4 ? holdEn4.promise : undefined,
+    )
+    await reader(1180, 790)
+    await until(() => requested.includes('raw/3') && requested.includes('en/3'))
+
+    // Press twice rapidly: slot 2 -> 3 -> 4. Slot 4's companion (`en/4`) is
+    // held at the network layer, so slot 5 must NOT be prefetched yet.
+    press('ArrowRight')
+    press('ArrowRight')
+    await until(() => requested.includes('en/4'))
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80))
+    })
+    expect(requested).not.toContain('raw/5')
+    expect(requested).not.toContain('en/5')
+
+    holdEn4.resolve()
+    await until(() => requested.includes('raw/5') && requested.includes('en/5'))
+    const srcs = [
+      ...document.querySelectorAll<HTMLImageElement>('.compared img'),
+    ].map((img) => img.getAttribute('src') ?? '')
+    expect(srcs.some((s) => s.includes('/raw/pages/4?'))).toBe(true)
+    expect(srcs.some((s) => s.includes('/en/pages/4?'))).toBe(true)
+  })
+})
