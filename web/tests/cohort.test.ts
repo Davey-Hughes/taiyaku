@@ -155,6 +155,95 @@ describe('createCohort', () => {
     flush()
     await expect(p).resolves.toBe('page.jpg')
   })
+
+  it('settled resolves immediately when no cohort is active', async () => {
+    const { defer } = manualDefer()
+    const cohort = createCohort(defer)
+    await expect(cohort.settled()).resolves.toBeUndefined()
+  })
+
+  it('settled waits until an open cohort closes and every member settles', async () => {
+    const { defer, flush } = manualDefer()
+    const cohort = createCohort(defer)
+    const a = deferred<void>()
+    const b = deferred<void>()
+    let done = false
+
+    void cohort.run(() => a.promise)
+    void cohort.run(() => b.promise)
+    const waiting = cohort.settled().then(() => {
+      done = true
+    })
+
+    // Still open: resolving a alone cannot settle it.
+    a.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(done).toBe(false)
+
+    flush()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(done).toBe(false)
+
+    b.resolve()
+    await waiting
+    expect(done).toBe(true)
+  })
+
+  it('settled resolves when a member rejects and waits for overlapping cohorts', async () => {
+    const { defer, flush } = manualDefer()
+    const cohort = createCohort(defer)
+    const first = deferred<void>()
+    const second = deferred<void>()
+    let done = false
+
+    const failing = cohort.run(() => first.promise)
+    flush()
+    const waiting = cohort.settled().then(() => {
+      done = true
+    })
+
+    const next = cohort.run(() => second.promise)
+    flush()
+
+    first.reject(new Error('broken'))
+    await expect(failing).rejects.toThrow('broken')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(done).toBe(false)
+
+    second.resolve()
+    await next
+    await waiting
+    expect(done).toBe(true)
+  })
+
+  it('settled waits for an open cohort to close even when its first member already resolved', async () => {
+    const { defer, flush } = manualDefer()
+    const cohort = createCohort(defer)
+    const late = deferred<void>()
+    let done = false
+
+    void cohort.run(() => Promise.resolve())
+    const waiting = cohort.settled().then(() => {
+      done = true
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(done).toBe(false)
+
+    void cohort.run(() => late.promise)
+    flush()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(done).toBe(false)
+
+    late.resolve()
+    await waiting
+    expect(done).toBe(true)
+  })
 })
 
 describe('noCohort', () => {
@@ -172,5 +261,9 @@ describe('noCohort', () => {
       }),
     ).resolves.toBe('done')
     expect(started).toEqual(['slow', 'fast'])
+  })
+
+  it('settled resolves immediately', async () => {
+    await expect(noCohort.settled()).resolves.toBeUndefined()
   })
 })

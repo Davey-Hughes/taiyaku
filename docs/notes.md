@@ -41934,3 +41934,82 @@ committed).
   ends at `047_custom_covers.sql` on `main`), §6's extras
   and ranges as items between volumes, and copies linking two series with no
   anchor.
+
+## Compare-mode page-flip prefetch and cohort deferral (2026-12-17)
+
+Page turns in compare mode lagged behind single mode even on a warm server resize
+cache, and stalled for the full cold resize latency on uncached pages.
+
+### Root causes
+
+1. **Companion edition never prefetched while `pageCohort` gates both halves.**
+   `App.tsx`'s prefetch effect called `prefetchTargets` for the viewed edition
+   alone. In compare mode both `<PageView>`s join `pageCohort`, so every forward
+   turn decoded the active page from cache in a few milliseconds and then held
+   both halves until the companion's uncached request, resize and decode
+   finished.
+2. **Prefetch fired in the same commit as the turn.** `viewSettled` latched once
+   at mount, so every later turn enqueued `prefetchQueue` immediately alongside
+   `swapQueue`. In the baseline `sousou-no-frieren-v01` compare cold log,
+   prefetch requests for the next active page arrived within 74 µs of the
+   visible companion request (29–74 µs after on 19 of 20 paced turns, and 44 µs
+   before on turn 20) and competed for the server's `GENERATION_LIMIT = 2`
+   semaphore and browser per-origin HTTP/1.1 connections.
+3. **Leaving a companion gap bypassed `pageCohort`.** Switching from
+   `<p className="compared-none">` back to `<PageView>` remounted the companion
+   without `holdFirst`, initialising `shown` to `src` and painting undecoded
+   instead of joining the active cell's cohort.
+
+### Changes
+
+- `web/src/modules/prefetch.ts`: added `comparePrefetchTargets`, interleaving
+  `[active, companion]` with `ahead` before `behind` at each distance so a
+  forward turn's two halves claim the first concurrency slots, skipping
+  companion gaps and deduplicating repeated `(edition, page)` pairs.
+- `web/src/cohort.ts`: added `Cohort.settled()` so speculative work waits until
+  all open and in-flight visible cohorts settle.
+- `web/src/App.tsx`: wired `comparePrefetchTargets`, `companion` in the prefetch
+  dependency array, `pageCohort.settled()` deferral with effect-cleanup
+  cancellation so skipped flick turns enqueue no prefetch, and `holdFirst` on
+  the companion `<PageView>`.
+
+### What was measured
+
+20 paced forward turns (500 ms dwell) plus 5 fast-flick turns (80 ms apart) in
+headless Chromium at 1440 × 900 (`deviceScaleFactor` 1) against a local release
+`taiyaku serve` over a copy of the test library, with a fresh browser context
+per run and an empty (`cold`) or pre-populated (`warm`) server resize cache.
+`sousou-no-frieren-v01` compared `volumes` (1 CBZ) against `chapters` (5 CBZs),
+opening at slot 95 with one warm-up turn, then 20 paced turns across slots
+96 → 116 (crossing member 1 → 2 at slot 109) and 5 fast-flick turns to slot 121;
+`ruridragon-v02` compared `volumes` (1 CBZ) against `raw` (1 CBZ), opening at
+slot 10 with one warm-up turn, then 20 paced turns across slots 11 → 31 and 5
+fast-flick turns to slot 36. `mut` is `keydown` to
+`<img src>` mutation (max of both cells); `rAF` is `keydown` to the next
+animation frame; `tear` between the two cells was 0.0 ms in every run, and
+server `re-requested pages` was 0 in every run.
+
+| Scenario | Before `mut` p50 / p90 / max (ms) | After `mut` p50 / p90 / max (ms) | Before `rAF` p50 / p90 (ms) | After `rAF` p50 / p90 (ms) |
+| --- | --- | --- | --- | --- |
+| `sousou-no-frieren-v01` single cold | 2.4 / 3.7 / 5.7 | 2.1 / 4.5 / 16.6 | 15.7 / 16.4 | 15.5 / 15.9 |
+| `sousou-no-frieren-v01` single warm | 2.4 / 2.6 / 2.8 | 2.4 / 16.1 / 16.8 | 15.3 / 15.8 | 15.5 / 31.9 |
+| `sousou-no-frieren-v01` compare cold | 85.5 / 881.8 / 887.1 | 2.3 / 3.2 / 4.0 | 98.5 / 894.4 | 15.0 / 15.6 |
+| `sousou-no-frieren-v01` compare warm | 11.9 / 40.7 / 52.8 | 2.4 / 2.9 / 3.0 | 15.5 / 48.8 | 15.3 / 15.7 |
+| `ruridragon-v02` compare cold | 74.8 / 174.4 / 646.2 | 2.3 / 3.1 / 3.6 | 82.3 / 182.8 | 15.7 / 16.0 |
+| `ruridragon-v02` compare warm | 9.6 / 23.6 / 24.5 | 2.4 / 3.1 / 15.6 | 15.6 / 31.3 | 15.0 / 15.8 |
+
+Server page `micros` on `sousou-no-frieren-v01` compare cold moved from p50
+86.1 ms / p90 791.7 ms / max 877.8 ms (`n=56`) to p50 72.2 ms / p90 76.6 ms /
+max 98.9 ms (`n=58`), and on `ruridragon-v02` compare cold from p50 69.8 ms /
+p90 125.9 ms / max 637.8 ms (`n=56`) to p50 69.8 ms / p90 77.4 ms / max
+115.9 ms (`n=58`). Warm server page `micros` p50 stayed under 0.5 ms after the
+change (0.3 ms on Frieren compare warm, 0.2 ms on RuriDragon compare warm).
+
+### Hand-mutation checks
+
+Each defect was applied by hand and verified red before reverting: omitting
+companion prefetch in `App.tsx` failed the three targeted compare-prefetch
+tests in `App.test.tsx` and the cache-hit test in `App.browser.test.tsx`;
+bypassing `pageCohort.settled()` failed the deferral test in `App.test.tsx` and
+the deferred-network test in `App.browser.test.tsx`; removing `holdFirst` from
+the companion `<PageView>` failed the gap-leave cohort test in `App.test.tsx`.

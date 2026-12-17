@@ -5452,6 +5452,253 @@ describe('prefetch', () => {
     ])
     expect(warmed).toContain(pages(host)[1])
   })
+
+  it('warms both active and companion pages in compare mode, ahead before behind, with each edition’s version', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const { requests } = recordImages()
+    const host = await openVersioned()
+    const beforePrefetch = requests.length
+    await drawFirstView(host)
+    const low = requests
+      .slice(beforePrefetch)
+      .filter(([, priority]) => priority === 'low')
+      .map(([url]) => url)
+    expect(low).toEqual([
+      '/api/works/vol-01/raw/pages/3?w=768&v=raw-3-2-j1',
+      '/api/works/vol-01/en/pages/3?w=768&v=en-3-2-j1',
+      '/api/works/vol-01/raw/pages/1?w=768&v=raw-1-2-j1',
+      '/api/works/vol-01/en/pages/1?w=768&v=en-1-2-j1',
+    ])
+
+    press('ArrowLeft')
+    await settle()
+    const drawn = pages(host)
+    expect(drawn).toEqual([
+      '/api/works/vol-01/en/pages/3?w=768&v=en-3-2-j1',
+      '/api/works/vol-01/raw/pages/3?w=768&v=raw-3-2-j1',
+    ])
+    for (const url of drawn) expect(low).toContain(url)
+  })
+
+  it('warms companion pages immediately on entering compare mode even when pageLongEdge is unchanged', async () => {
+    // At 768×600 dpr 1 both single (768) and two/compare (600) quantise to
+    // the same rung (`768`), so entering compare must trigger prefetch on
+    // `companion` alone rather than relying on a rung change.
+    vi.stubGlobal('innerWidth', 768)
+    vi.stubGlobal('innerHeight', 600)
+    vi.stubGlobal('devicePixelRatio', 1)
+    const { requests } = recordImages()
+    const host = await open()
+    await drawFirstView(host)
+    const singleWarmed = requests
+      .filter(([, priority]) => priority === 'low')
+      .map(([url]) => url)
+    expect(singleWarmed.some((u) => u.includes('/en/pages/'))).toBe(false)
+
+    const beforeCompare = requests.length
+    press('Tab')
+    click(button(host, 'Compare editions'))
+    await settle()
+    const compareLow = requests
+      .slice(beforeCompare)
+      .filter(([, priority]) => priority === 'low')
+      .map(([url]) => url)
+    expect(compareLow).toEqual([
+      '/api/works/vol-01/raw/pages/3?w=768',
+      '/api/works/vol-01/en/pages/3?w=768',
+      '/api/works/vol-01/raw/pages/1?w=768',
+      '/api/works/vol-01/en/pages/1?w=768',
+    ])
+  })
+
+  it('defers prefetch until the current turn’s cohort settles and skips intermediate flick turns', async () => {
+    const pending: { url: string; priority?: string; resolve: () => void }[] =
+      []
+    class DeferredImage {
+      fetchPriority?: string
+      private url = ''
+      get src() {
+        return this.url
+      }
+      set src(value: string) {
+        this.url = value
+      }
+      decode() {
+        return new Promise<void>((resolve) => {
+          pending.push({
+            url: this.url,
+            priority: this.fetchPriority,
+            resolve,
+          })
+        })
+      }
+    }
+    vi.stubGlobal('Image', DeferredImage)
+
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const host = await open()
+    // Resolve the initial companion holdFirst decode if any, then mark first view drawn.
+    for (const job of pending.splice(0)) job.resolve()
+    await settle()
+    await drawFirstView(host)
+    // Drain all initial prefetch jobs (4 targets across maxConcurrent = 3).
+    while (pending.length > 0) {
+      for (const job of pending.splice(0)) job.resolve()
+      await settle()
+    }
+
+    // Turn 1: slot 2 -> slot 3. While its visible decodes are in flight, zero
+    // low-priority prefetch requests may start.
+    press('ArrowLeft')
+    await settle()
+    expect(pending.filter((j) => j.priority === 'low')).toEqual([])
+    const turn1High = pending.filter((j) => j.priority === 'high')
+    expect(turn1High.map((j) => j.url).sort()).toEqual([
+      '/api/works/vol-01/en/pages/3?w=768',
+      '/api/works/vol-01/raw/pages/3?w=768',
+    ])
+
+    // Turn 2 arrives before Turn 1 settles (fast flick to slot 4). Still zero
+    // low-priority prefetch jobs for the skipped slot 3.
+    press('ArrowLeft')
+    await settle()
+    expect(pending.filter((j) => j.priority === 'low')).toEqual([])
+
+    // Resolve only pending visible ('high') decodes across swapQueue (4 jobs,
+    // maxConcurrent = 3); assert no 'low' prefetch starts while any visible
+    // decode is still in flight.
+    while (pending.some((j) => j.priority === 'high')) {
+      expect(pending.filter((j) => j.priority === 'low')).toEqual([])
+      const high = pending.filter((j) => j.priority === 'high')
+      for (const job of high) {
+        const idx = pending.indexOf(job)
+        if (idx !== -1) pending.splice(idx, 1)
+        job.resolve()
+      }
+      await settle()
+    }
+
+    // Now prefetch runs — and ONLY for slot 4 (slots 5 and 3), never slot 2.
+    const lowAfter = pending
+      .filter((j) => j.priority === 'low')
+      .map((j) => j.url)
+    expect(lowAfter).toContain('/api/works/vol-01/raw/pages/5?w=768')
+    expect(lowAfter).toContain('/api/works/vol-01/raw/pages/3?w=768')
+    expect(lowAfter).toContain('/api/works/vol-01/en/pages/3?w=768')
+    expect(lowAfter).not.toContain('/api/works/vol-01/raw/pages/2?w=768')
+    expect(lowAfter).not.toContain('/api/works/vol-01/en/pages/2?w=768')
+    // Drain any remaining queued prefetch jobs cleanly.
+    while (pending.length > 0) {
+      for (const job of pending.splice(0)) job.resolve()
+      await settle()
+    }
+  })
+
+  it('appends the render tag to a PDF compared companion’s prefetch URL and leaves a cbz active untagged', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    resolver = disposable({ raw: 'raw.cbz', en: 'en.PDF' })
+    const { requests } = recordImages()
+    const host = await openVersioned()
+    const beforePrefetch = requests.length
+    await drawFirstView(host)
+    const low = requests
+      .slice(beforePrefetch)
+      .filter(([, priority]) => priority === 'low')
+      .map(([url]) => url)
+    expect(low).toEqual([
+      expect.stringMatching(/\/raw\/pages\/3\?w=\d+&v=raw-3-2-j1$/),
+      expect.stringMatching(/\/en\/pages\/3\?w=\d+&v=en-3-2-j1-xdeadbeef$/),
+      expect.stringMatching(/\/raw\/pages\/1\?w=\d+&v=raw-1-2-j1$/),
+      expect.stringMatching(/\/en\/pages\/1\?w=\d+&v=en-1-2-j1-xdeadbeef$/),
+    ])
+  })
+
+  it('holds the companion page on leaving a gap so both halves present together through the cohort', async () => {
+    const pending: { url: string; priority?: string; resolve: () => void }[] =
+      []
+    class DeferredImage {
+      fetchPriority?: string
+      private url = ''
+      get src() {
+        return this.url
+      }
+      set src(value: string) {
+        this.url = value
+      }
+      decode() {
+        return new Promise<void>((resolve) => {
+          pending.push({
+            url: this.url,
+            priority: this.fetchPriority,
+            resolve,
+          })
+        })
+      }
+    }
+    vi.stubGlobal('Image', DeferredImage)
+
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    // Slot 5 has no counterpart in `en` (`compared-none`); stepping back to
+    // slot 4 remounts the companion `<PageView>`.
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    const host = await open()
+    expect(host.querySelector('.compared-none')).not.toBeNull()
+
+    // Step from gap slot 5 back to paired slot 4 (`ArrowRight` steps -1 in rtl).
+    press('ArrowRight')
+    await settle()
+
+    const high = pending.filter((j) => j.priority === 'high')
+    expect(high.map((j) => j.url).sort()).toEqual([
+      '/api/works/vol-01/en/pages/4?w=768',
+      '/api/works/vol-01/raw/pages/4?w=768',
+    ])
+    // Neither cell has presented slot 4 yet: companion is held without a `src`
+    // and active still shows slot 5.
+    const imgs = [...host.querySelectorAll('.compared img')]
+    expect(imgs.map((i) => i.getAttribute('src'))).toEqual([
+      null,
+      '/api/works/vol-01/raw/pages/5?w=768',
+    ])
+
+    // Resolving active alone must still hold both cells on the cohort barrier.
+    high.find((j) => j.url.includes('/raw/pages/4'))!.resolve()
+    await settle()
+    expect(
+      [...host.querySelectorAll('.compared img')].map((i) =>
+        i.getAttribute('src'),
+      ),
+    ).toEqual([null, '/api/works/vol-01/raw/pages/5?w=768'])
+
+    // Resolving companion releases both in one commit.
+    high.find((j) => j.url.includes('/en/pages/4'))!.resolve()
+    await settle()
+    expect(
+      [...host.querySelectorAll('.compared img')].map((i) =>
+        i.getAttribute('src'),
+      ),
+    ).toEqual([
+      '/api/works/vol-01/en/pages/4?w=768',
+      '/api/works/vol-01/raw/pages/4?w=768',
+    ])
+    // Drain any remaining queued prefetch jobs cleanly.
+    while (pending.length > 0) {
+      for (const job of pending.splice(0)) job.resolve()
+      await settle()
+    }
+  })
 })
 
 // ---- a page's address, kept for good ----------------------------------------
