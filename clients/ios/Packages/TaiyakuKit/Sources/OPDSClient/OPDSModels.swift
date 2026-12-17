@@ -107,26 +107,31 @@ public struct OPDSLink: Sendable, Hashable, Codable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// The relations one by one and in lower case. A feed can write a registered one as an address too, and
+    /// all of them in one string.
+    var relations: [String] {
+        rels.flatMap { $0.split(whereSeparator: \.isWhitespace) }.map { written in
+            let relation = written.lowercased()
+            let registry = ["http://", "https://"].map { "\($0)www.iana.org/assignments/relation/" }
+                .first(where: relation.hasPrefix)
+            return String(relation.dropFirst(registry?.count ?? 0))
+        }
+    }
+
     public func hasRel(_ relation: String) -> Bool {
-        let needle = relation.lowercased()
-        return rels.contains { $0.lowercased() == needle }
+        relations.contains(relation.lowercased())
     }
 
     /// `true` when this link represents an OPDS acquisition (download) link.
     public var isAcquisition: Bool {
-        rels.contains { rel in
-            let lower = rel.lowercased()
-            return lower == "http://opds-spec.org/acquisition"
-                || lower.hasPrefix("http://opds-spec.org/acquisition/")
+        relations.contains { relation in
+            relation == "http://opds-spec.org/acquisition" || relation.hasPrefix("http://opds-spec.org/acquisition/")
         }
     }
 
     /// `true` when this link is an OPDS Page Streaming Extension (`pse:stream`) template.
     public var isPSEStream: Bool {
-        rels.contains { rel in
-            let lower = rel.lowercased()
-            return lower == "http://vaemendis.net/opds-pse/stream" || lower == "pse:stream"
-        }
+        hasRel("http://vaemendis.net/opds-pse/stream") || hasRel("pse:stream")
     }
 
     /// `true` when this link points to a Readium WebPub / Divina publication manifest.
@@ -140,15 +145,17 @@ public struct OPDSLink: Sendable, Hashable, Codable {
 
     /// `true` when this link points to an image or cover thumbnail.
     public var isImage: Bool {
-        if rels.contains(where: { rel in
-            let lower = rel.lowercased()
-            return lower == "http://opds-spec.org/image"
-                || lower == "http://opds-spec.org/image/thumbnail"
-                || lower == "cover"
-        }) {
+        if relations.contains(where: Self.isCoverRelation) {
             return true
         }
         return normalizedMediaType?.hasPrefix("image/") == true
+    }
+
+    static func isCoverRelation(_ rel: String) -> Bool {
+        let lower = rel.lowercased()
+        return lower == "http://opds-spec.org/image"
+            || lower == "http://opds-spec.org/image/thumbnail"
+            || lower == "cover"
     }
 
     /// `true` when this link likely points to another OPDS feed.
@@ -157,6 +164,7 @@ public struct OPDSLink: Sendable, Hashable, Codable {
             if mediaType.contains("opds+json")
                 || mediaType.contains("atom+xml")
                 || mediaType.contains("opds-catalog")
+                || mediaType == "application/json"
             {
                 return true
             }
@@ -392,6 +400,8 @@ public struct OPDSFeed: Sendable, Hashable, Codable {
     public let navigation: [OPDSLink]
     public let groups: [OPDSGroup]
     public let publications: [OPDSPublication]
+    /// Entries that are malformed, and so missing above in whole or in part.
+    public let unreadableItemCount: Int
 
     public init(
         id: String? = nil,
@@ -401,7 +411,8 @@ public struct OPDSFeed: Sendable, Hashable, Codable {
         links: [OPDSLink] = [],
         navigation: [OPDSLink] = [],
         groups: [OPDSGroup] = [],
-        publications: [OPDSPublication] = []
+        publications: [OPDSPublication] = [],
+        unreadableItemCount: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -411,6 +422,7 @@ public struct OPDSFeed: Sendable, Hashable, Codable {
         self.navigation = navigation
         self.groups = groups
         self.publications = publications
+        self.unreadableItemCount = unreadableItemCount
     }
 
     /// Resolved URL of the next page in a paginated feed (`rel="next"`), if present.

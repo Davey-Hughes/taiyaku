@@ -827,16 +827,19 @@ struct AppUITests {
         #expect(env.series[0].volumeCount == 2)
         #expect(env.series[0].unreadCount == 1)
 
-        // Second refresh where b2 was deleted on server prunes b2 locally.
+        // The second refresh in a row where b2 was deleted on server prunes b2 locally.
         feedBody.set(opdsFeedV2)
+        try await env.refreshSource(opdsSource)
+        #expect(env.series[0].volumeCount == 2)
         try await env.refreshSource(opdsSource)
         let remainingVols = try env.catalogStore.fetchVolumes(seriesID: env.series[0].id, includeEPUB: false)
         #expect(remainingVols.map(\.id) == ["opds-1:vol:b1"])
 
-        // Offline initial sync failure surfaces on lastErrorMessage via refreshSourceReportingError.
+        // Offline sync failure of an OPDS source surfaces as a notice, not as an alert.
         shouldFail.set(true)
         await env.refreshSourceReportingError(opdsSource)
-        #expect(env.lastErrorMessage?.contains("Komga") == true)
+        #expect(env.refreshNotices(for: .all).map(\.title) == ["“Komga” could not be refreshed"])
+        #expect(env.lastErrorMessage == nil)
 
         // Offline prepareTaiyakuReader with pageCount == 0 throws instead of silently returning empty.
         let offlineTaiyaku = Source(id: "tyk-off", kind: .taiyaku, name: "Offline", baseURL: URL(string: "https://\(host)")!)

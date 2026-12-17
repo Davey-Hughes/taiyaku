@@ -296,13 +296,35 @@ struct DirectionStoreTests {
         }
     }
 
-    @Test func directionRegroupRetiresOldPin() throws {
+    @Test func directionRegroupRetiresOldPin() async throws {
         let db = try DatabaseManager.inMemory()
         let store = DirectionStore(database: db)
+        let catalog = CatalogStore(database: db)
 
         let sourceID = "opds-regroup"
         let scope = DirectionScope.local(sourceID: sourceID)
         let otherScope = DirectionScope.local(sourceID: "opds-other")
+        try catalog.upsertSources([Source(id: sourceID, kind: .opds, name: "Catalog")])
+        func crawl(soloIsIn seriesKey: String?) async throws {
+            let solo = seriesKey.map { "series:\($0)" } ?? "standalone:pub-solo-a"
+            let books = [("pub-solo-a", solo), ("pub-keep", "standalone:pub-keep")]
+            try await catalog.addCrawled(
+                series: books.map { id, key in
+                    let isTitle = key.hasPrefix("standalone:")
+                    return Series(
+                        id: "\(sourceID):\(key)", sourceID: sourceID, title: id, volumeCount: 1,
+                        itemKind: isTitle ? .book : .series, standaloneVolumeID: isTitle ? "\(sourceID):vol:\(id)" : nil
+                    )
+                },
+                volumes: books.map { id, key in
+                    Volume(id: "\(sourceID):vol:\(id)", sourceID: sourceID, seriesID: "\(sourceID):\(key)", title: id)
+                },
+                sourceID: sourceID,
+                isComplete: true
+            )
+            try catalog.finishCompleteCrawl(sourceID: sourceID, goneVolumeIDs: [], openVolumeIDs: [])
+        }
+        try await crawl(soloIsIn: nil)
 
         // 1. Pin a standalone OPDS title before it acquires a series grouping.
         try store.edit(.localTitle("pub-solo-a"), direction: .ltr, scope: scope)
@@ -314,29 +336,7 @@ struct DirectionStoreTests {
         #expect(standaloneContext.resolve(global: .rtl, choices: try store.choices(in: scope)).effective == .ltr)
 
         // 2. Authoritative OPDS refresh moves pub-solo-a into a grouped series while pub-keep stays standalone.
-        let regroupedVolume = Volume(
-            id: "\(sourceID):vol:pub-solo-a",
-            sourceID: sourceID,
-            seriesID: "\(sourceID):series:saga",
-            title: "Saga Vol 1"
-        )
-        let stillStandaloneVolume = Volume(
-            id: "\(sourceID):vol:pub-keep",
-            sourceID: sourceID,
-            seriesID: "\(sourceID):standalone:pub-keep",
-            title: "Keep Solo"
-        )
-        let malformedSeriesKeyVolume = Volume(
-            id: "\(sourceID):vol:pub-keep",
-            sourceID: sourceID,
-            seriesID: "\(sourceID):series:   ",
-            title: "Malformed Series Key"
-        )
-        let retired = try store.retireOPDSStandaloneChoices(
-            sourceID: sourceID,
-            refreshedVolumes: [regroupedVolume, stillStandaloneVolume, malformedSeriesKeyVolume]
-        )
-        #expect(retired == Set([.localTitle("pub-solo-a")]))
+        try await crawl(soloIsIn: "saga")
 
         // Regrouped series uses the series rule (inherits global RTL); unrelated pins and other sources stay intact.
         let choicesAfterRegroup = try store.choices(in: scope)
@@ -350,6 +350,7 @@ struct DirectionStoreTests {
         #expect(groupedContext.resolve(global: .rtl, choices: choicesAfterRegroup).effective == .rtl)
 
         // 3. Later ungrouping back to standalone must NOT resurrect the retired title pin.
+        try await crawl(soloIsIn: nil)
         let resolvedAfterUngroup = standaloneContext.resolve(global: .rtl, choices: try store.choices(in: scope))
         #expect(resolvedAfterUngroup.override == nil)
         #expect(resolvedAfterUngroup.effective == .rtl)

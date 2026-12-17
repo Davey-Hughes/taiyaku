@@ -1,0 +1,85 @@
+import Foundation
+
+/// What a list in a catalog holds.
+enum CatalogList {
+    case allSeries
+    case allBooks
+    /// Books by author, tag, language or the like, or some of them, such as the newest or the unread. The
+    /// lists in it are no series, and it has no book that a list of all books lacks.
+    case selection
+    /// Works that the list of all series leads to as well.
+    case shelf
+
+    private static let selections: Set<String> = [
+        "author", "authors", "category", "categories", "format", "formats", "genre", "genres", "language", "languages",
+        "publisher", "publishers", "rating", "ratings", "shelf", "shelves", "tag", "tags",
+        // Of Calibre-Web.
+        "discover", "hot", "new", "rated", "readbooks", "shelfindex", "unreadbooks",
+        // Of BookLore.
+        "magic-shelves",
+        // Of COPS.
+        "identifiers",
+    ]
+
+    /// Below one of these the last part of an address can be the name of a series or work.
+    private static let listsOfSeries: Set<String> = ["series", "works"]
+
+    /// Reads the address, because servers translate the titles.
+    init?(at address: URL) {
+        let parts = Self.parts(of: address)
+        // At /series/12/hot is the series "Hot".
+        guard let name = parts.last?.lowercased(),
+              !parts.dropLast().contains(where: { Self.listsOfSeries.contains($0.lowercased()) })
+        else {
+            return nil
+        }
+        let parent = parts.dropLast().last
+        if parent == "navcatalog" {
+            self.init(inCalibre: name)
+        } else if parent == "custom" {
+            // COPS has the columns that a person added to calibre at custom/{id}.
+            self = .selection
+        } else if name == "books" || name == "works" {
+            self = .allBooks
+        } else if Self.selections.contains(name) {
+            self = .selection
+        } else {
+            return nil
+        }
+    }
+
+    /// Whether each list in the one at this address is a series or a work, whatever its title and address say.
+    static func holdsSeries(at address: URL) -> Bool {
+        var parts = parts(of: address).map { $0.lowercased() }
+        // Calibre-Web and COPS split a long list at series/letter/{letter}.
+        if parts.dropLast().last == "letter" { parts.removeLast(2) }
+        return listsOfSeries.contains(parts.last ?? "") || CatalogList(at: address) == .allSeries
+    }
+
+    /// Whether this is the list of the books of one library, as Stump has it at libraries/{id}/books.
+    static func holdsBooksOfALibrary(at address: URL) -> Bool {
+        let parts = parts(of: address).suffix(3).map { $0.lowercased() }
+        return parts.count == 3 && parts[0] == "libraries" && parts[2] == "books"
+    }
+
+    /// The parts of the path. A catalog of files has its lists at addresses like /authors.xml.
+    private static func parts(of address: URL) -> [String] {
+        address.deletingPathExtension().pathComponents.filter { $0 != "/" }
+    }
+
+    /// Calibre writes in hexadecimal what a list holds: "O" with an order for all books, or "N" with the
+    /// field that the books are listed by.
+    private init?(inCalibre hexadecimal: String) {
+        let digits = Array(hexadecimal)
+        let bytes = stride(from: 0, to: digits.count - 1, by: 2).compactMap { index in
+            UInt8(String(digits[index...index + 1]), radix: 16)
+        }
+        let name = String(decoding: bytes, as: UTF8.self)
+        switch name {
+        case "Nseries": self = .allSeries
+        case "Otitle": self = .allBooks
+        case _ where name.hasPrefix("N") || name.hasPrefix("O"): self = .selection
+        default: return nil
+        }
+    }
+}

@@ -123,26 +123,206 @@ struct SourceEditTests {
         #expect(library.manager.downloads[id]?.state.isCompleted == true)
     }
 
-    @Test("A paused download that a redirect led on goes on where it stopped")
+    /// How a file is reached that stays at its address.
+    enum Route: CaseIterable, Sendable { case direct, redirected, redirectedTwice, redirectedToAnotherServer }
+
+    @Test("A paused download goes on where it stopped while its address stays the same, also where a redirect led it", arguments: Route.allCases, [
+        false, true,
+    ])
     @MainActor
-    func pausedAfterRedirect() async throws {
-        let library = try await Library()
+    func addressStays(route: Route, isRelaunched: Bool) async throws {
+        var library = try await Library()
         defer { library.close() }
-        library.server.redirects = ["/a.cbz": "/files/a.cbz"]
-        let id = try library.download("a")
+        library.otherServer.needsPassword = false
+        library.server.list(["a"])
+        library.server.redirects = switch route {
+        case .direct: [:]
+        case .redirected: ["/a.cbz": "/files/a.cbz"]
+        case .redirectedTwice: ["/a.cbz": "/b.cbz", "/b.cbz": "/files/a.cbz"]
+        case .redirectedToAnotherServer: ["/a.cbz": library.otherServer.url("/files/a.cbz").absoluteString]
+        }
+        let host = route == .redirectedToAnotherServer ? library.otherServer : library.server
+        let path = route == .direct ? "/a.cbz" : "/files/a.cbz"
+        let user = route == .redirectedToAnotherServer ? nil : "reader:old"
+        try await library.refresh()
+        let id = try library.downloadListed("a")
+        #expect(await library.hasHalf(id))
+
+        try await library.refresh()
+        if isRelaunched {
+            try library.relaunch()
+            #expect(await library.wait { library.manager.activeIDs == [id] })
+        }
+        let before = library.server.files.count + library.otherServer.files.count
+        // The second time, the data comes from a transfer that went on from such data itself.
+        for round in 1...2 {
+            try library.manager.pause(id: id)
+            try await library.resumeDataToArrive()
+            let start = host.files.last?.start ?? 0
+            if round == 2 { host.sendWholeFiles() }
+            try library.resume(id)
+            #expect(await library.wait { library.server.files.count + library.otherServer.files.count == before + round })
+            let asked = try #require(host.files.last)
+            #expect(asked == .init(path: path, user: user, start: asked.start))
+            #expect(asked.start > start)
+            if round == 1 { #expect(await library.hasMore(id, than: asked.start)) }
+        }
+        #expect(await library.hasEnded(id))
+        #expect(library.manager.downloads[id]?.state.isCompleted == true)
+        #expect(library.server.files.count + library.otherServer.files.count == before + 2)
+    }
+
+    /// How the address of a file changes while its server stays the same.
+    enum PathChange: CaseIterable, Sendable {
+        case listing, sourcePath, listingWhenRedirected
+        /// The catalog now gives the address that the one before redirects to.
+        case listingOfTheRedirect
+    }
+
+    enum Stop: CaseIterable, Sendable {
+        case pause, pauseAfterRelaunch
+        /// What was paused before its file moved, and gets its resume data only afterwards.
+        case earlierPause
+    }
+
+    @Test("A download whose path changes while it runs starts over at the new one once it is paused and resumed", arguments: PathChange.allCases, Stop.allCases)
+    @MainActor
+    func pathChangesWhileItRuns(change: PathChange, stop: Stop) async throws {
+        var library = try await Library()
+        defer { library.close() }
+        let server = library.server
+        server.list(["a"], hasIdentifiers: true)
+        if change == .listingWhenRedirected || change == .listingOfTheRedirect {
+            server.redirects = ["/a.cbz": "/files/a.cbz"]
+        }
+        try await library.refresh()
+        let id = try library.downloadListed("a")
+        #expect(await library.hasHalf(id))
+        if stop == .earlierPause {
+            library.transport.holdNextStop()
+            try library.manager.pause(id: id)
+            #expect(await library.wait { library.transport.isHoldingAStop })
+        }
+
+        let before = server.files.count
+        let directory = change == .listingOfTheRedirect ? "/files" : "/moved"
+        server.list(["a"], in: directory, hasIdentifiers: true)
+        if change == .sourcePath { try await library.apply(.path) }
+        try await library.refresh()
+        let newAddress = server.url("\(directory)/a.cbz")
+        #expect(library.manager.downloads[id]?.remoteURL == newAddress)
+        switch stop {
+        case .earlierPause:
+            library.transport.endHeldStop()
+        case .pause, .pauseAfterRelaunch:
+            if stop == .pauseAfterRelaunch { try library.relaunch() }
+            #expect(await library.wait { library.manager.activeIDs == [id] })
+            #expect(server.unfinished.count == 1)
+            try library.manager.pause(id: id)
+        }
+        try await library.resumeDataToArrive()
+        #expect(server.files.count == before)
+        try library.resume(id)
+        #expect(await library.wait { server.files.count > before })
+        try #require(server.files.dropFirst(before) == [.init(path: newAddress.path, user: "reader:old", start: 0)])
+
+        // From here on it is an ordinary download again.
         #expect(await library.hasHalf(id))
         try library.manager.pause(id: id)
         try await library.resumeDataToArrive()
-        library.server.sendWholeFiles()
+        server.sendWholeFiles()
         try library.resume(id)
         #expect(await library.hasEnded(id))
-
-        #expect(library.server.requests.last?.path == "/files/a.cbz")
-        #expect(library.server.requests.last.map { $0.start > 0 } == true)
+        let last = try #require(server.files.last)
+        #expect(server.files.count == before + 2)
+        #expect(last == .init(path: newAddress.path, user: "reader:old", start: last.start))
+        #expect(last.start > 0)
         #expect(library.manager.downloads[id]?.state.isCompleted == true)
     }
 
-    enum Fault: CaseIterable, Sendable { case password, source }
+    @Test("A download whose path changes while it runs is finished at the old one when nothing interrupts it")
+    @MainActor
+    func pathChangesWithoutAPause() async throws {
+        let library = try await Library()
+        defer { library.close() }
+        library.server.list(["a"], hasIdentifiers: true)
+        try await library.refresh()
+        let id = try library.downloadListed("a")
+        #expect(await library.hasHalf(id))
+        library.server.list(["a"], in: "/moved", hasIdentifiers: true)
+        try await library.refresh()
+        library.server.sendWholeFiles()
+        #expect(await library.hasEnded(id))
+
+        #expect(library.server.files == [.init(path: "/a.cbz", user: "reader:old", start: 0)])
+        #expect(library.manager.downloads[id]?.state.isCompleted == true)
+    }
+
+    enum Moment: CaseIterable, Sendable { case running, waiting, paused }
+
+    @Test("After a change of server and a refresh, Resume asks the new server with the sign-in", arguments: Moment.allCases, [
+        Edit.address, .addressAndPassword,
+    ])
+    @MainActor
+    func movedWithItsBook(moment: Moment, edit: Edit) async throws {
+        let library = try await Library(maxConcurrentDownloads: 1)
+        defer { library.close() }
+        library.server.list(["a", "b"])
+        library.otherServer.list(["a", "b"])
+        try await library.refresh()
+        let first = try library.downloadListed("a")
+        #expect(await library.hasHalf(first))
+        let id = moment == .waiting ? try library.downloadListed("b") : first
+        if moment == .paused {
+            try library.manager.pause(id: id)
+            try await library.resumeDataToArrive()
+        }
+
+        let before = library.server.requests.count
+        try await library.apply(edit)
+        try await library.refresh()
+        #expect(library.manager.downloads[id]?.state == .paused)
+        #expect(library.otherServer.files.isEmpty)
+        library.otherServer.sendWholeFiles()
+        try library.resume(id)
+        #expect(await library.hasEnded(id))
+
+        let path = moment == .waiting ? "/b.cbz" : "/a.cbz"
+        let user = edit == .address ? "reader:old" : "reader:new"
+        #expect(library.otherServer.files == [.init(path: path, user: user, start: 0)])
+        #expect(library.manager.downloads[id]?.state.isCompleted == true)
+        #expect(library.server.requests.count == before)
+    }
+
+    @Test("A running download whose file moves to another server without an edit does not go on at the old one once it is paused", arguments: [
+        false, true,
+    ])
+    @MainActor
+    func fileMovesWhileItRuns(toTheSource: Bool) async throws {
+        let library = try await Library()
+        defer { library.close() }
+        library.otherServer.needsPassword = false
+        let (old, new) = toTheSource ? (library.otherServer, library.server) : (library.server, library.otherServer)
+        library.server.list(["a"], on: old)
+        try await library.refresh()
+        let id = try library.downloadListed("a")
+        #expect(await library.hasHalf(id))
+
+        library.server.list(["a"], on: new)
+        try await library.refresh()
+        #expect(library.manager.activeIDs == [id])
+        try library.manager.pause(id: id)
+        try await library.resumeDataToArrive()
+        new.sendWholeFiles()
+        try library.resume(id)
+        #expect(await library.hasEnded(id))
+
+        #expect(old.files == [.init(path: "/a.cbz", user: toTheSource ? nil : "reader:old", start: 0)])
+        #expect(new.files == [.init(path: "/a.cbz", user: toTheSource ? "reader:old" : nil, start: 0)])
+        #expect(library.manager.downloads[id]?.state.isCompleted == true)
+    }
+
+    enum Fault: CaseIterable, Sendable { case password, library, source }
 
     @Test("When an edit cannot be saved, the source and its running download stay as they were", arguments: Fault.allCases, [
         Edit.password, .addressAndPassword, .passwordRemoved,
@@ -151,6 +331,8 @@ struct SourceEditTests {
     func editNotSaved(fault: Fault, edit: Edit) async throws {
         // Nothing has to be stored to remove a password.
         guard fault == .source || edit != .passwordRemoved else { return }
+        // Only an edit of the address looks at the books the source has.
+        guard fault != .library || edit == .addressAndPassword else { return }
         let library = try await Library()
         defer { library.close() }
         let id = try library.download("a")
@@ -160,6 +342,10 @@ struct SourceEditTests {
         switch fault {
         case .password:
             library.credentials.refusesToSave = true
+        case .library:
+            try await library.database.dbQueue.write { db in
+                try db.execute(sql: "ALTER TABLE series RENAME TO unreadable")
+            }
         case .source:
             try await library.database.dbQueue.write { db in
                 try db.execute(sql: "CREATE TRIGGER refuse BEFORE UPDATE ON sources BEGIN SELECT RAISE(ABORT, 'full'); END")
@@ -241,10 +427,12 @@ private struct Library {
     let database: DatabaseManager
     let credentials = RefusableCredentials()
     let transport: HoldableTransport
-    let manager: DownloadManager
-    let environment: AppEnvironment
+    private(set) var environment: AppEnvironment
     let source: Source
     private let directory: URL
+    private let defaults: UserDefaults
+
+    var manager: DownloadManager { environment.downloadManager }
 
     init(maxConcurrentDownloads: Int = 2) async throws {
         let archive = try Self.makeArchive()
@@ -253,13 +441,50 @@ private struct Library {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-source-edit-\(UUID().uuidString)", isDirectory: true)
         database = try DatabaseManager.inMemory()
-        let (store, credentials) = (CatalogStore(database: database), credentials)
         transport = HoldableTransport(BackgroundURLSessionTransport(
             sessionIdentifier: "unused",
             stagingDirectory: directory,
             configurationOverride: .ephemeral
         ))
-        manager = DownloadManager(
+        defaults = try #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"))
+        environment = Self.launch(
+            database: database,
+            credentials: credentials,
+            transport: transport,
+            directory: directory,
+            defaults: defaults,
+            maxConcurrentDownloads: maxConcurrentDownloads
+        )
+        source = try await environment.saveSource(
+            kind: .opds,
+            name: "Source",
+            baseURL: server.url("/opds"),
+            sourceCredentials: .basic(username: "reader", password: "old")
+        )
+    }
+
+    /// Opens the app again on what it has stored. The transfers go on meanwhile, as the system has them do.
+    mutating func relaunch() throws {
+        environment = Self.launch(
+            database: database,
+            credentials: credentials,
+            transport: transport,
+            directory: directory,
+            defaults: defaults,
+            maxConcurrentDownloads: manager.maxConcurrentDownloads
+        )
+    }
+
+    private static func launch(
+        database: DatabaseManager,
+        credentials: RefusableCredentials,
+        transport: HoldableTransport,
+        directory: URL,
+        defaults: UserDefaults,
+        maxConcurrentDownloads: Int
+    ) -> AppEnvironment {
+        let store = CatalogStore(database: database)
+        let manager = DownloadManager(
             downloadStore: DownloadStore(database: database),
             transport: transport,
             downloadsDirectory: directory.appendingPathComponent("Downloads", isDirectory: true),
@@ -274,19 +499,13 @@ private struct Library {
                 return SourceAuthorization(headerValue: stored.authorizationHeaderValue, sourceURL: source.baseURL)
             }
         )
-        environment = AppEnvironment(
+        return AppEnvironment(
             database: database,
             downloadManager: manager,
             credentials: credentials,
             localStorageDirectory: directory.appendingPathComponent("Local", isDirectory: true),
             epubCacheDirectory: directory.appendingPathComponent("EPUB", isDirectory: true),
-            userDefaults: try #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"))
-        )
-        source = try await environment.saveSource(
-            kind: .opds,
-            name: "Source",
-            baseURL: server.url("/opds"),
-            sourceCredentials: .basic(username: "reader", password: "old")
+            userDefaults: defaults
         )
     }
 
@@ -340,15 +559,32 @@ private struct Library {
         return DownloadManager.downloadID(sourceID: source.id, volumeID: name, editionKey: "default")
     }
 
+    func refresh() async throws {
+        try await environment.refreshSource(source)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Starts the download of a book that a refresh has found.
+    func downloadListed(_ name: String) throws -> String {
+        let volumes = try environment.series.flatMap { try environment.catalogStore.fetchVolumes(seriesID: $0.id) }
+        let volume = try #require(volumes.first { $0.title == name })
+        try environment.enqueueDownload(volume: volume, editions: volume.editions)
+        return DownloadManager.downloadID(sourceID: source.id, volumeID: volume.id, editionKey: "default")
+    }
+
     func resume(_ id: String) throws {
         try environment.resumeDownload(record: #require(manager.downloads[id]))
     }
 
     /// URLSession may hold back the last bytes of the half that the server has sent.
     func hasHalf(_ id: String) async -> Bool {
+        await hasMore(id, than: server.half / 2)
+    }
+
+    func hasMore(_ id: String, than count: Int) async -> Bool {
         await wait {
             guard case .downloading(let received, _) = manager.downloads[id]?.state else { return false }
-            return received > server.half / 2
+            return received > count
         }
     }
 
@@ -453,8 +689,8 @@ private final class RefusableCredentials: CredentialProvider, @unchecked Sendabl
     }
 }
 
-/// An HTTP server on 127.0.0.1 with one archive under every path. It sends half of it and waits, until it
-/// is told to send whole files. A request for the rest of the archive gets that.
+/// An HTTP server on 127.0.0.1 with one archive under every path. It sends half of what is asked for and
+/// waits, until it is told to send whole files.
 private final class ArchiveServer: @unchecked Sendable {
     struct Request: Equatable {
         let path: String
@@ -475,8 +711,26 @@ private final class ArchiveServer: @unchecked Sendable {
     private var waiting: [Request] = []
     private var wantsPassword = true
     private var redirectTargets: [String: String] = [:]
+    private var catalog: Data?
 
     var requests: [Request] { lock.withLock { recorded } }
+
+    /// The requests for archives.
+    var files: [Request] { requests.filter { $0.path.hasSuffix(".cbz") } }
+
+    /// Lists archives of this server, or of another, in the catalog that is at "/opds" and below. It names its
+    /// books by their addresses only, unless they have identifiers.
+    func list(_ names: [String], on server: ArchiveServer? = nil, in directory: String = "", hasIdentifiers: Bool = false) {
+        let books = names.map { name in
+            """
+            {"metadata":{"title":"\(name)","numberOfPages":1\(hasIdentifiers ? #","identifier":"urn:book:\#(name)""# : "")},
+             "links":[{"rel":"http://opds-spec.org/acquisition",
+             "href":"\((server ?? self).url("\(directory)/\(name).cbz"))","type":"application/x-cbz"}]}
+            """
+        }
+        let feed = #"{"metadata":{"title":"Catalog"},"publications":[\#(books.joined(separator: ","))]}"#
+        lock.withLock { catalog = Data(feed.utf8) }
+    }
 
     var needsPassword: Bool {
         get { lock.withLock { wantsPassword } }
@@ -559,15 +813,23 @@ private final class ArchiveServer: @unchecked Sendable {
             .map { String(decoding: $0, as: UTF8.self) }
         let start = field("range").flatMap { Int($0.dropFirst("bytes=".count).prefix { $0.isNumber }) } ?? 0
         let request = Request(path: path, user: user, start: start)
-        let (isRefused, target) = lock.withLock {
+        let (isRefused, target, feed) = lock.withLock {
             recorded.append(request)
-            return (wantsPassword && user == nil, redirectTargets[path])
+            return (wantsPassword && user == nil, redirectTargets[path], path.hasPrefix("/opds") ? catalog : nil)
         }
         guard !isRefused else {
             return send("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", to: client)
         }
         if let target {
             return send("HTTP/1.1 302 Found\r\nLocation: \(target)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", to: client)
+        }
+        if let feed {
+            send(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/opds+json\r\nContent-Length: \(feed.count)\r\n"
+                    + "Connection: close\r\n\r\n",
+                to: client
+            )
+            return send(feed, to: client)
         }
         let status = start > 0
             ? "206 Partial Content\r\nContent-Range: bytes \(start)-\(archive.count - 1)/\(archive.count)"
@@ -577,11 +839,10 @@ private final class ArchiveServer: @unchecked Sendable {
                 + "ETag: \"one\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
             to: client
         )
-        if start < half {
-            send(archive[start..<half], to: client)
-            guard waitToSendTheRest(of: request, to: client) else { return }
-        }
-        send(archive[max(start, half)...], to: client)
+        let middle = (start + archive.count) / 2
+        send(archive[start..<middle], to: client)
+        guard waitToSendTheRest(of: request, to: client) else { return }
+        send(archive[middle...], to: client)
     }
 
     /// Returns `false` when the connection or the server closes first.

@@ -279,7 +279,7 @@ struct CredentialScopeTests {
 
     enum WayToLinkedCatalog: CaseIterable, Sendable { case navigation, group, nextPage, nextPageOfAList, redirect }
 
-    @Test("Books of a linked catalog stay when its server refuses, and the message names that server",
+    @Test("Books of a linked catalog stay when its server refuses, the rest is read, and the notice names that server",
           arguments: WayToLinkedCatalog.allCases, [401, 403])
     @MainActor
     func refusedLinkedCatalog(way: WayToLinkedCatalog, status: Int) async throws {
@@ -292,16 +292,25 @@ struct CredentialScopeTests {
             if way == .redirect, request.path == "/list" {
                 return (302, ["Location": partner], Data())
             }
-            let link = { (address: String, rel: String) in
-                #"{"rel":"\#(rel)","href":"\#(address)","title":"Partner","type":"application/opds+json"}"#
+            if request.path == "/gamma" {
+                return (200, Self.feedType, Data(String(decoding: Self.bookFeed, as: UTF8.self)
+                    .replacingOccurrences(of: #""identifier":"book""#, with: #""identifier":"new""#).utf8))
             }
-            let content = switch (way, request.path) {
-            case (.navigation, _): #""navigation":[\#(link(partner, "subsection"))]"#
-            case (.group, _): #""groups":[{"metadata":{"title":"Group"},"navigation":[\#(link(partner, "subsection"))]}]"#
-            case (.nextPage, _), (.nextPageOfAList, "/list"): #""links":[\#(link(partner, "next"))]"#
-            case (.nextPageOfAList, _), (.redirect, _): #""navigation":[\#(link("/list", "subsection"))]"#
+            let link = { (address: String, rel: String, title: String) in
+                #"{"rel":"\#(rel)","href":"\#(address)","title":"\#(title)","type":"application/opds+json"}"#
             }
-            return (200, Self.feedType, Data(#"{"metadata":{"title":"Catalog"},\#(content)}"#.utf8))
+            let linked = link(partner, "subsection", "Partner")
+            // The source gains a list at the time the linked server begins to refuse.
+            let new = request.path == "/opds" && isRefusing.get() ? [link("/gamma", "subsection", "Gamma")] : []
+            let (navigation, others) = switch (way, request.path) {
+            case (.navigation, _): ([linked], "")
+            case (.group, _): ([], #","groups":[{"metadata":{"title":"Group"},"navigation":[\#(linked)]}]"#)
+            case (.nextPage, _), (.nextPageOfAList, "/list"): ([], #","links":[\#(link(partner, "next", "Next"))]"#)
+            case (.nextPageOfAList, _), (.redirect, _): ([link("/list", "subsection", "Partner")], "")
+            }
+            return (200, Self.feedType, Data("""
+            {"metadata":{"title":"Catalog"},"navigation":[\((navigation + new).joined(separator: ","))]\(others)}
+            """.utf8))
         }
         let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -310,14 +319,69 @@ struct CredentialScopeTests {
         await environment.refreshSourceReportingError(saved)
         let stored = environment.series
         #expect(stored.count == 1)
-        #expect(environment.lastErrorMessage == nil)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
 
         isRefusing.set(true)
-        await environment.refreshSourceReportingError(saved)
-        #expect(environment.series == stored)
-        #expect(environment.lastErrorMessage?.contains("127.0.0.1:\(other.port)") == true)
-        #expect(other.requests.count == 2)
+        for isAutomatic in [true, false] {
+            if isAutomatic {
+                await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(3600))
+            } else {
+                await environment.refreshSourceReportingError(saved)
+            }
+            #expect(environment.series.count == 2)
+            #expect(stored.allSatisfy { old in environment.series.contains { $0.id == old.id } })
+            #expect(environment.series.map(\.title).contains("Gamma"))
+            let notice = try #require(environment.refreshNotices(for: .all).first)
+            #expect(notice.message.contains("One list could not be read."))
+            #expect(notice.message.contains("127.0.0.1:\(other.port)"))
+            #expect(notice.message.hasSuffix(
+                way == .redirect ? "Check the source's address." : "use that name in the source's address."
+            ))
+            #expect(environment.lastErrorMessage == nil)
+            environment.closeRefreshNotice(sourceID: saved.id)
+        }
+        #expect(other.requests.count == 3)
         #expect(other.requests.allSatisfy { $0.headers["authorization"] == nil })
+    }
+
+    /// Another port of the source's host gets a second try like the source itself, but no sign-in.
+    @Test("Every request of a refresh carries the sign-in to the source's server, a second try too, and none does elsewhere",
+          arguments: ["127.0.0.1", "localhost"])
+    @MainActor
+    func signInDuringARefresh(linkedHost: String) async throws {
+        let other = try RecordingHTTPServer { request in
+            request.path == "/partner"
+                ? (200, Self.feedType, Data(#"{"metadata":{"title":"P"},"links":[{"rel":"next","href":"/partner/2"}]}"#.utf8))
+                : (503, ["Retry-After": "0"], Data())
+        }
+        let partner = other.url("/partner", host: linkedHost).absoluteString
+        let tries = AppUITestBox(0)
+        let source = try makeSourceServer { request in
+            switch request.path {
+            case "/busy" where tries.get() < 2:
+                tries.set(tries.get() + 1)
+                return (503, ["Retry-After": "1"], Data())
+            case "/busy", "/opds/2":
+                return (200, Self.feedType, Self.bookFeed)
+            default:
+                return (200, Self.feedType, Data("""
+                {"metadata":{"title":"Root"},"links":[{"rel":"next","href":"/opds/2"}],"navigation":[
+                  {"href":"/busy","title":"Busy","type":"application/opds+json"},
+                  {"href":"\(partner)","title":"Partner","type":"application/opds+json"}]}
+                """.utf8))
+            }
+        }
+        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { AuthenticatedSessionPool.shared.invalidate(authHeader: authorization(for: source.url("/opds"))) }
+
+        await environment.refreshSourceReportingError(saved)
+        #expect(source.requests.map(\.path) == ["/opds", "/opds/2", "/busy", "/busy", "/busy"])
+        #expect(source.requests.allSatisfy { $0.headers["authorization"] == Self.header })
+        #expect(source.requests.dropFirst().allSatisfy { $0.headers["cookie"] == "SESSION=source" })
+        let secondTry = linkedHost == "127.0.0.1" ? ["/partner/2"] : []
+        #expect(other.requests.map(\.path) == ["/partner", "/partner/2"] + secondTry)
+        #expect(other.requests.allSatisfy { $0.headers["authorization"] == nil && $0.headers["cookie"] == nil })
     }
 
     @Test("A list that the source's own server forbids is left out, and the others are read")
@@ -357,13 +421,15 @@ struct CredentialScopeTests {
         }
         let auth = authorization(for: source.url("/opds"))
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: auth) }
-        do {
-            _ = try await OPDSAdapter().buildLibraryIndex(rootURL: source.url("/opds"), sourceID: "s", authHeader: auth)
-            Issue.record("The catalog was read")
-        } catch {
-            #expect(error.localizedDescription.contains("leads to another server, localhost:\(source.port)"))
-            #expect(error.localizedDescription.contains("use that name in the source's address"))
-        }
+        let index = try await OPDSAdapter().buildLibraryIndex(
+            rootURL: source.url("/opds"),
+            sourceID: "s",
+            authHeader: auth
+        )
+        #expect(index.gaps.failedFeeds == 1)
+        let reason = try #require(index.gaps.failureReason)
+        #expect(reason.contains("leads to another server, localhost:\(source.port)"))
+        #expect(reason.contains("use that name in the source's address"))
         #expect(source.requests.last?.headers["authorization"] == nil)
     }
 
@@ -559,7 +625,10 @@ struct CredentialScopeTests {
         var changesPassword: Bool { self == .password || self == .addressAndPassword }
     }
 
-    @Test("A refresh that began before its source moved asks the old address for nothing more", arguments: EditDuringRefresh.allCases)
+    /// Waiting positions go on to the same address with the password that is stored now. The catalog is for the
+    /// refresh after the edit.
+    @Test("A refresh that began before an edit does not read the catalog, and after a move asks the old address for nothing more",
+          arguments: EditDuringRefresh.allCases)
     @MainActor
     func refreshDuringAnEdit(edit: EditDuringRefresh) async throws {
         let allowAnswer = DispatchSemaphore(value: 0)
@@ -600,19 +669,71 @@ struct CredentialScopeTests {
         let askedAfter = oldServer.requests.dropFirst()
         if edit.movesSource {
             #expect(askedAfter.isEmpty)
-            #expect(environment.lastErrorMessage == nil)
         } else {
             let password = edit.changesPassword ? "new" : "hunter2"
             let header = TaiyakuCredentials.basic(username: "reader", password: password).authorizationHeaderValue
-            #expect(askedAfter.count > 1)
+            #expect(askedAfter.count == 1)
+            #expect(askedAfter.allSatisfy { $0.path.hasPrefix("/api/works/") })
             #expect(askedAfter.allSatisfy { $0.headers["authorization"] == header })
         }
+        #expect(environment.lastErrorMessage == nil)
         #expect(newServer.requests.isEmpty)
         #expect(try environment.progressStore.fetchUnsyncedProgress().count == 2)
     }
 
+    @Test("A refresh that is reading a catalog when its source is edited asks for nothing more, stores nothing and says nothing",
+          arguments: EditDuringRefresh.allCases)
+    @MainActor
+    func crawlDuringAnEdit(edit: EditDuringRefresh) async throws {
+        let allowAnswers = DispatchSemaphore(value: 0)
+        // More lists than a refresh asks for at once. The first has a book, the others wait.
+        let lists = (0..<12).map { #"{"href":"/list/\#($0)","title":"List \#($0)","type":"application/opds+json"}"# }
+        let oldServer = try RecordingHTTPServer { request in
+            if request.path == "/opds" {
+                return (200, Self.feedType, Data(#"{"metadata":{"title":"Root"},"navigation":[\#(lists.joined(separator: ","))]}"#.utf8))
+            }
+            if request.path != "/list/0" {
+                _ = allowAnswers.wait(timeout: .now() + 30)
+                allowAnswers.signal()
+            }
+            return (200, Self.feedType, Self.bookFeed)
+        }
+        let newServer = try makeOpenServer()
+        let (environment, source, directory) = try await makeEnvironment(source: oldServer.url("/opds"))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let refresh = Task { await environment.refreshSourceReportingError(source) }
+        // The root, the first list, and as many others as it asks for at once.
+        for _ in 0..<500 where oldServer.requests.count < 8 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(oldServer.requests.count == 8)
+        let newAddress = switch edit {
+        case .address, .addressAndPassword: newServer.url("/opds")
+        case .path: oldServer.url("/new")
+        case .password, .name: oldServer.url("/opds")
+        }
+        _ = try await environment.saveSource(
+            existingID: source.id,
+            kind: .opds,
+            name: edit == .name ? "Renamed" : "Source",
+            baseURL: newAddress,
+            sourceCredentials: .basic(username: "reader", password: "new"),
+            replaceCredentials: edit.changesPassword
+        )
+        allowAnswers.signal()
+        await refresh.value
+        // Long enough for a request that the answers would lead to.
+        try await Task.sleep(for: .milliseconds(200))
+
+        #expect(oldServer.requests.count == 8)
+        #expect(newServer.requests.isEmpty)
+        #expect(try environment.catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true).isEmpty)
+        #expect(environment.series.isEmpty)
+        #expect(environment.lastErrorMessage == nil)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
     @Test(
-        "A refresh that is given a source as it was before a move does not ask the old address",
+        "A refresh that is given a source as it was before a move asks the new address alone, with the new password",
         arguments: [SourceKind.taiyaku, .opds], ["http://127.0.0.1:9/opds", "/opds/v2", "/opds/"]
     )
     @MainActor
@@ -629,7 +750,13 @@ struct CredentialScopeTests {
         )
         await environment.refreshSourceReportingError(source)
 
-        #expect(oldServer.requests.isEmpty)
+        // The server is the same one when only the path is new.
+        let newPassword = TaiyakuCredentials.basic(username: "reader", password: "new").authorizationHeaderValue
+        #expect(oldServer.requests.isEmpty == newAddress.hasPrefix("http"))
+        #expect(oldServer.requests.allSatisfy { $0.headers["authorization"] == newPassword })
+        if !newAddress.hasPrefix("http") {
+            #expect(oldServer.requests.allSatisfy { $0.path.hasPrefix(newAddress) })
+        }
     }
 
     // MARK: - Reading directions
@@ -771,7 +898,7 @@ struct CredentialScopeTests {
         }
     }
 
-    @Test("A refresh that ends after its source moved asks only the new address for directions", arguments: [200, 500])
+    @Test("A refresh that ends after its source moved asks no one for directions, and the next only the new address", arguments: [200, 500])
     @MainActor
     func directionsAfterALateRefresh(catalogStatus: Int) async throws {
         let (old, new) = (DirectionServer(catalogStatus: catalogStatus), DirectionServer())
@@ -795,9 +922,13 @@ struct CredentialScopeTests {
         await refresh.value
 
         #expect(oldServer.requests.allSatisfy { $0.headers["authorization"] == Self.header && !$0.path.hasPrefix("/api/me") })
+        #expect(newServer.requests.isEmpty)
+        // The caller still has the source as it was.
+        await environment.directionCoordinator.sync(source: source)
         let header = TaiyakuCredentials.basic(username: "reader", password: "new").authorizationHeaderValue
         #expect(newServer.requests.first?.route == "GET /api/me")
         #expect(newServer.requests.allSatisfy { $0.headers["authorization"] == header })
+        #expect(oldServer.requests.allSatisfy { !$0.path.hasPrefix("/api/me") })
     }
 
     @Test("An edit that cannot be saved leaves a choice on its way to the server", arguments: [EditDuringSync.address, .addressAndPassword, .password])
@@ -1351,11 +1482,14 @@ private final class RecordingHTTPServer: @unchecked Sendable {
                 guard client >= 0 else { return }
                 var enabled: Int32 = 1
                 setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
-                if let request = Self.readRequest(from: client) {
-                    self?.lock.withLock { self?.recorded.append(request) }
-                    Self.send(handler(request), to: client)
+                // An answer that a test holds back keeps no other request waiting.
+                Thread.detachNewThread { [weak self] in
+                    if let request = Self.readRequest(from: client) {
+                        self?.lock.withLock { self?.recorded.append(request) }
+                        Self.send(handler(request), to: client)
+                    }
+                    close(client)
                 }
-                close(client)
             }
         }
     }

@@ -234,11 +234,12 @@ public struct SeriesDetailView: View {
         state: SeriesDirectionMenuState
     ) {
         guard state.choice.override != direction else { return }
-        do {
-            try environment.directionCoordinator.set(direction, for: state.target, source: state.source)
-        } catch {
-            environment.lastErrorMessage = error.localizedDescription
-        }
+        environment.applySeriesDirection(
+            direction,
+            target: state.target,
+            source: state.source,
+            knownVolumes: volumes
+        )
     }
 
     // MARK: - Header
@@ -881,8 +882,9 @@ public struct SeriesDetailView: View {
 
     private func loadVolumes() {
         do {
+            let resolvedSeriesID = environment.currentSeriesID(for: liveSeries, knownVolumes: volumes)
             let loadedVolumes = try environment.catalogStore.fetchVolumes(
-                seriesID: series.id,
+                seriesID: resolvedSeriesID,
                 taiyakuLibraryID: taiyakuLibraryID,
                 includeEPUB: true
             )
@@ -892,10 +894,10 @@ public struct SeriesDetailView: View {
                    sourceID: series.sourceID,
                    taiyakuLibraryID: taiyakuLibraryID,
                    includeEPUBOnly: true
-               ).first(where: { $0.id == series.id })
+               ).first(where: { $0.id == resolvedSeriesID })
             {
                 hydratedSeries = scoped
-            } else if let global = environment.series.first(where: { $0.id == series.id }) {
+            } else if let global = environment.series.first(where: { $0.id == resolvedSeriesID }) {
                 hydratedSeries = global
             }
             let volumesWithEditions = loadedVolumes.map { volume -> Volume in
@@ -904,7 +906,7 @@ public struct SeriesDetailView: View {
                 return copy
             }
             cachedSeriesMediaKinds = DirectionPresentation.singleSeriesMediaKinds(
-                seriesID: series.id,
+                seriesID: resolvedSeriesID,
                 loadedVolumes: volumesWithEditions,
                 taiyakuLibraryID: taiyakuLibraryID,
                 catalogStore: environment.catalogStore

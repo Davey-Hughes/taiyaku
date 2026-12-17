@@ -69,6 +69,17 @@ public struct DirectionIdentity: Sendable {
         )
     }
 
+    /// The target that `target` has become since a reader opened `volume`, because an OPDS refresh can give a series
+    /// another ID meanwhile. A single book that came into a series keeps its own: what is chosen for it is not for its
+    /// siblings.
+    func currentTarget(_ target: DirectionTarget, of volume: Volume, source: Source) -> DirectionTarget {
+        guard source.kind == .opds, let current = catalogContext(for: volume, source: source)?.target else { return target }
+        switch (target, current) {
+        case (.localSeries, .localSeries), (.localTitle, .localTitle): return current
+        default: return target
+        }
+    }
+
     /// Computes an authoritative `DirectionContext` solely from `CatalogStore` for `download`,
     /// returning `nil` when the catalog has no record for the item so callers retain any
     /// previously saved context.
@@ -203,7 +214,7 @@ public struct DirectionIdentity: Sendable {
             return DirectionContext(target: target, libraries: libraries)
 
         case .opds:
-            let target = Self.opdsTarget(seriesID: seriesID, sourceID: source.id)
+            let target = DirectionTarget(opdsSeriesID: seriesID, sourceID: source.id)
             return DirectionContext(target: target, libraries: [.localSource])
 
         case .local:
@@ -248,25 +259,6 @@ public struct DirectionIdentity: Sendable {
             if !slug.isEmpty {
                 return .work(slug: slug)
             }
-        }
-        return nil
-    }
-
-    private static func opdsTarget(seriesID: String, sourceID: String) -> DirectionTarget? {
-        guard !isPlaceholderSeriesID(seriesID, sourceID: sourceID) else {
-            return nil
-        }
-        let seriesPrefix = "\(sourceID):series:"
-        if seriesID.hasPrefix(seriesPrefix) {
-            let key = String(seriesID.dropFirst(seriesPrefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return key.isEmpty ? nil : .localSeries(key)
-        }
-        let standalonePrefix = "\(sourceID):standalone:"
-        if seriesID.hasPrefix(standalonePrefix) {
-            let key = String(seriesID.dropFirst(standalonePrefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return key.isEmpty ? nil : .localTitle(key)
         }
         return nil
     }

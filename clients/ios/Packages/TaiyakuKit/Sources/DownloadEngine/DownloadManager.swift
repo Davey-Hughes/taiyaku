@@ -227,9 +227,9 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
 
     /// A task that goes on from the request's resume data, or `nil` when the download has to start afresh.
     ///
-    /// Resume data repeats the request it was made from, password and all, and the source may have another
-    /// address or password by now. The address differs without an edit when the server redirected the
-    /// download and the new place was asked for with the credential.
+    /// Resume data repeats the request it was made from, password and all. By now the source may have another
+    /// address or password, and the file another path on the same server. Only the request in the data tells
+    /// where it is from when an earlier launch started the transfer.
     private static func continuedTask(
         for request: DownloadRequest,
         sending urlRequest: URLRequest,
@@ -237,17 +237,22 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     ) -> URLSessionDownloadTask? {
         guard let resumeData = request.resumeData else { return nil }
         let task = session.downloadTask(withResumeData: resumeData)
-        if let repeated = task.originalRequest, let address = repeated.url {
-            let credential = repeated.value(forHTTPHeaderField: "Authorization")
-            let isOnTheSourcesServer = credential != nil && request.authHeader?.covers(address) == true
-            if credential == urlRequest.value(forHTTPHeaderField: "Authorization"),
-               address == urlRequest.url || isOnTheSourcesServer
-            {
-                return task
-            }
+        if let repeated = task.originalRequest,
+           addressAskedFor(by: repeated) == urlRequest.url,
+           repeated.value(forHTTPHeaderField: "Authorization") == urlRequest.value(forHTTPHeaderField: "Authorization")
+        {
+            return task
         }
         task.cancel()
         return nil
+    }
+
+    /// The address that a download was started with, also when `request` is for the target of a redirect.
+    ///
+    /// Such a request has the address as its `mainDocumentURL`. The system keeps that with the task, across
+    /// launches too, and in its resume data, and does not send it to the server.
+    private static func addressAskedFor(by request: URLRequest) -> URL? {
+        request.mainDocumentURL ?? request.url
     }
 
     public func startDownload(_ request: DownloadRequest) {
@@ -518,6 +523,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             {
                 var request = original
                 request.url = target
+                request.mainDocumentURL = Self.addressAskedFor(by: original)
                 let next = ensureSessionLocked().downloadTask(with: request)
                 next.taskDescription = id
                 tasksByID[id] = next
@@ -1129,6 +1135,28 @@ public final class DownloadManager {
             settle(.paused, for: record)
         }
         startNextQueuedIfPossible()
+    }
+
+    /// Fetches a download from `remoteURL` when it starts or starts again. One that is running goes on.
+    ///
+    /// Resume data is for the file at the address before, so it is dropped. What a running transfer leaves when it
+    /// is paused later is refused by the transport.
+    public func move(id: String, to remoteURL: URL) throws {
+        guard var record = downloads[id] else { return }
+        try downloadStore.updateRemoteURL(
+            remoteURL,
+            sourceID: record.sourceID,
+            volumeID: record.volumeID,
+            editionKey: record.editionKey
+        )
+        record.remoteURL = remoteURL
+        downloads[id] = record
+        metadataByID[id]?.remoteURL = remoteURL
+        resumeDataByID.removeValue(forKey: id)
+        if record.state == .paused {
+            // The resume data may still be on its way.
+            bumpGeneration(for: id)
+        }
     }
 
     /// Cancels an active, queued, or paused download and resets its state to `.remote`.

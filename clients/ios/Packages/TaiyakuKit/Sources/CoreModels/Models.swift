@@ -316,6 +316,9 @@ public struct ReadingProgress: Sendable, Hashable, Codable {
 
 /// Normalized volume/work within a series.
 public struct Volume: Identifiable, Sendable, Hashable, Codable {
+    /// What a feed's book is called when the feed gives it no title.
+    public static let untitled = "Untitled"
+
     public let id: String
     public var sourceID: String
     public var seriesID: String

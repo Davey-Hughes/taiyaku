@@ -14,6 +14,7 @@ public struct ProgressStore: Sendable {
     public func saveProgress(_ progress: ReadingProgress, needsSync: Bool = false) throws {
         let locatorData = try progress.bookLocator.map { try JSONEncoder().encode($0) }
         try database.dbQueue.write { db in
+            let volumeID = try db.volumeID(openedAs: progress.volumeID, editionKey: progress.editionKey)
             try db.execute(
                 sql: """
                 INSERT INTO reading_progress (
@@ -28,7 +29,7 @@ public struct ProgressStore: Sendable {
                     bookLocator = excluded.bookLocator
                 """,
                 arguments: [
-                    progress.volumeID,
+                    volumeID,
                     progress.editionKey,
                     progress.pageIndex,
                     progress.totalPages,
