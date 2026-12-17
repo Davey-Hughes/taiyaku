@@ -49,6 +49,7 @@ pub mod notes;
 mod opds;
 mod progress;
 mod proposal_apply;
+mod reading_direction;
 mod registry;
 mod reqlog;
 mod routes;

@@ -208,6 +208,40 @@ no-store`. Unblock the entry script and reload to resume using the app. If an
 eligible reload consistently serves the static entry, check the matching
 files, proxy settings and SSR switch. Share only the boolean result.
 
+## Account reading direction
+
+`GET /api/me/reading-direction` returns the signed-in user's `user_id` and
+`entries`. Each entry has a `target`, `direction` and per-target `revision`.
+The targets are `{"kind":"global"}`, `{"kind":"library","id":3}`,
+`{"kind":"series","id":42}` and `{"kind":"work","slug":"one-shot"}`. A library
+must exist and be granted; a series needs at least one visible, nonmissing
+work; a work target must itself be visible, nonmissing and outside any series.
+A visible entry with `"direction":null` records a reset to the inherited
+direction. An absent entry was never set or is no longer visible.
+
+`PUT /api/me/reading-direction` takes one `target`, `direction`, `seed`,
+`writer` and `sequence`; all five fields are required. Use `"rtl"` or `"ltr"`,
+or send explicit `null` to reset a library, series or standalone override. The
+global default belongs to this account and requires `"rtl"` or `"ltr"`. A
+seed also requires a direction and fills only a target the account has
+never set. An existing value or reset wins over a seed.
+
+The last accepted edit wins for each target, including resets. Give each
+durable client queue a writer UUID, send one outstanding request at a time
+per writer, and assign a positive signed 64-bit sequence at dispatch. Persist
+the exact request before sending and retry it unchanged after uncertain
+delivery. The server ignores sequences it has already seen or passed for that
+writer; start with a new UUID if its counter is lost. PUT answers `204` for an
+accepted edit, ignored seed or duplicate, and `404` for a missing or
+inaccessible target. Fetch GET after the queue drains to learn the canonical
+values and revisions.
+
+On older servers without this GET route, direction preferences stay on the
+device. A network or authentication failure does not establish that the API
+is unsupported. These preferences leave the catalog's reading direction and
+reading progress untouched. See the [shared JSON examples](../contracts/reading-direction.json)
+for the snapshot, writes and rejected inputs.
+
 ## Behind a reverse proxy
 
 ```sh

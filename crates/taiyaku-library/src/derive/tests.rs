@@ -14766,8 +14766,9 @@ fn a_paused_copy_at_the_same_path_keeps_its_held_reading_when_the_others_goes() 
 fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     let tree = crate::tests::tempdir("frozen-backfilled");
     two_file_volume(tree.path());
-    let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
+    let mut conn = Connection::open_in_memory().expect("open");
+    Library::configure(&mut conn).expect("configure library connection");
+    crate::schema::migrate_to_before_reading_direction(&conn).expect("start at schema 48");
     let r = scanned_root(&conn, tree.path(), None);
     derive::derive(&conn).expect("derives");
     let a2 = digest_at(&conn, r.id, PART2);
