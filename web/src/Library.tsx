@@ -98,7 +98,7 @@ import { boxStateOf, SEARCH_BOX_ID, useSearchHits } from './searchHits'
 import { inRowView, layUnderRow } from './tilePanel'
 import { afterClosingPanels, useCoverSelection } from './useCoverSelection'
 import { usePage } from './usePage'
-import { useVolumePanel } from './volumePanel'
+import { useCoverWrites, useVolumePanel } from './volumePanel'
 import { useGridPanel } from './volumeTile'
 import { VolumePanel } from './VolumePanel.tsx'
 
@@ -605,6 +605,7 @@ export function Library() {
       window.removeEventListener('pointerdown', press, true)
     }
   }, [canPreload])
+  const coverWrites = useCoverWrites()
   const rowPanel = useVolumePanel({
     mode: panel,
     works: panelCards,
@@ -617,10 +618,10 @@ export function Library() {
     backTo,
     page: library,
     // A book drawn in the row and in the grid has a detail read by each
-    // panel's hook: a press in one has the other's read anew, as its derive
-    // can have moved the book's copies and marks.
-    onDerived: (slug) => {
-      gridPanel.forget(slug)
+    // panel's hook: an edit in one has the other's read anew.
+    coverWrites,
+    onDetailChanged: (slug, cover) => {
+      gridPanel.forget(slug, cover)
     },
   })
   // The card whose panel is drawn: drawn itself, and readable, since an
@@ -762,8 +763,9 @@ export function Library() {
     tiles: searching ? hitTiles : visible,
     library: narrowed,
     drawn: gridDrawn,
+    coverWrites,
     onLateRefusal: rowPanel.sayLate,
-    onDerived: rowPanel.forget,
+    onDetailChanged: rowPanel.forget,
   })
   // A typed search can still be drawing the previous query's covers.
   const currentHits = hitsDrawn && hits?.query === q

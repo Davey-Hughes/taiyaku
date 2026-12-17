@@ -142,4 +142,7 @@ is BSD-2-Clause, with the exceptions its notice lists. A build with the
 `pdf-hayro` feature (the container image is one too) compiles in hayro, which
 is MIT or Apache-2.0 and which taiyaku takes under MIT, and two works hayro
 carries, both BSD-3-Clause: the Foxit fonts, from PDFium, and Adobe's CMaps.
+A build with the `avif-dav1d` feature (also in the container image) links
+the BSD-2-Clause dav1d library to decode AVIF custom covers. JPEG covers and
+resized reader pages honor AVIF rotation and mirroring.
 The app's `/about/licence` shows each licence with its full text.

@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_six() {
-    assert_eq!(SCHEMA_VERSION, 46);
+fn the_schema_version_is_forty_seven() {
+    assert_eq!(SCHEMA_VERSION, 47);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3863,7 +3863,7 @@ fn migration_46_adds_epub_cover_and_author_columns() {
     ))
     .expect("seeds two schema-45 entries");
 
-    migrate(&conn).expect("migrates to 46");
+    migrate_with(&conn, &MIGRATIONS[..46]).expect("migrates to 46");
 
     assert_eq!(version(&conn).expect("reads the version"), 46);
     assert_eq!(
@@ -6240,5 +6240,51 @@ fn a_store_from_before_copies_stops_short_of_them_and_migrates_to_them() {
             vec![(7, None)]
         ),
         "no mark, a derive owed, the switch off, and no range's end"
+    );
+}
+
+#[test]
+fn migration_47_adds_custom_cover_columns_and_preserves_existing_rows() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..46]).expect("migrates to 46");
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (7, 'Alpha');
+         INSERT INTO work (id, content_key, slug, series_id, title, reading, hub)
+         VALUES (11, 'k11', 'alpha-1', 7, 'Alpha 1', 'rtl', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (21, 11, 'raw', 'Raw');",
+    )
+    .expect("seeds schema-46 rows");
+
+    migrate(&conn).expect("migrates to 47");
+
+    assert_eq!(version(&conn).expect("reads the version"), 47);
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, sort_title, custom_cover_sha256 FROM series ORDER BY id"
+        ),
+        [["Integer(7)", r#"Text("Alpha")"#, "Null"]]
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, slug, title, custom_cover_sha256 FROM work ORDER BY id"
+        ),
+        [[
+            "Integer(11)",
+            r#"Text("alpha-1")"#,
+            r#"Text("Alpha 1")"#,
+            "Null"
+        ]]
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, work_id, key, custom_cover_sha256 FROM edition ORDER BY id"
+        ),
+        [["Integer(21)", "Integer(11)", r#"Text("raw")"#, "Null"]]
     );
 }

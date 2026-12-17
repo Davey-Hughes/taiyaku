@@ -589,6 +589,7 @@ async fn a_percent_encoded_edition_key_in_the_feed_routes_back_to_the_same_editi
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let app = feed_router().with_state(state);
 
@@ -1272,6 +1273,7 @@ async fn the_cover_cache_key_follows_locate_past_a_pageless_first_member() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let app = feed_router().with_state(state);
 
@@ -1476,6 +1478,7 @@ fn router_with_a_real_page_under_a_withheld_root(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = crate::test_support::key_authenticating(crate::build_router(state.clone()));
     (router, state)
@@ -1589,6 +1592,7 @@ fn router_with_two_editions_split_across_roots(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = crate::test_support::key_authenticating(crate::build_router(state.clone()));
     (router, state)
@@ -1675,6 +1679,7 @@ fn router_with_two_works_one_withheld(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = crate::test_support::key_authenticating(crate::build_router(state.clone()));
     (router, state)
@@ -3299,7 +3304,9 @@ async fn opds_work_feed_omits_thumbnail_for_coverless_epub_and_serves_opf_cover(
     assert_eq!(feed_covered.status(), StatusCode::OK);
     let xml_covered = body_of(feed_covered).await;
     assert!(
-        xml_covered.contains("http://opds-spec.org/image/thumbnail"),
+        xml_covered.contains(&format!(
+            r#"href="/opds/v1.2/works/{covered_slug}/{covered_key}/cover""#
+        )),
         "{xml_covered}"
     );
 
@@ -3339,4 +3346,257 @@ async fn opds_work_feed_omits_thumbnail_for_coverless_epub_and_serves_opf_cover(
         crate::cover::cache_path(&state.cache_dir, &covered_sha256, Some(&tag)).is_file(),
         "OPDS cover must be cached under the .epub render tag"
     );
+}
+
+#[tokio::test]
+async fn opds_custom_cover_serves_coverless_epub_and_overrides_builtin() {
+    use crate::test_support;
+    use std::io::Write as _;
+
+    async fn version_of(upload: Response) -> String {
+        assert_eq!(upload.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body_of(upload).await).unwrap();
+        json["cover"]
+            .as_str()
+            .unwrap()
+            .split_once("?v=")
+            .unwrap()
+            .1
+            .to_string()
+    }
+
+    let fixture = test_support::Fixture::new("opds-custom-cover");
+    let tree = fixture.path().join("tree");
+    let red = test_support::solid_image([220, 40, 40], 200, 300, image::ImageFormat::Png);
+    let cbz_path = tree.join("Comic/Comic v01.cbz");
+    std::fs::create_dir_all(cbz_path.parent().unwrap()).unwrap();
+    {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&cbz_path).unwrap());
+        zip.start_file("001.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&red).unwrap();
+        zip.finish().unwrap();
+    }
+    test_support::write_test_epub(
+        &tree.join("Novel/Novel v01.epub"),
+        "Novel",
+        Some("Author Novel"),
+        None,
+        None,
+        &["Novel text."],
+    );
+    let (authed, state) = test_support::router_over_scanned_tree(&fixture, &tree);
+
+    let info = |prefix: &str| -> (String, String) {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.slug, e.key
+               FROM work w JOIN edition e ON e.work_id = w.id
+              WHERE w.title LIKE ?1
+              LIMIT 1",
+            [format!("{prefix}%")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds scanned work")
+    };
+    let (epub_slug, epub_key) = info("Novel");
+    let (cbz_slug, cbz_key) = info("Comic");
+
+    // 1. Before custom cover: coverless EPUB has no thumbnail link and /cover returns 404.
+    let feed_before = authed
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{epub_slug}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_before.status(), StatusCode::OK);
+    let xml_before = body_of(feed_before).await;
+    assert!(!xml_before.contains("http://opds-spec.org/image/thumbnail"));
+    let cover_before = authed
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{epub_slug}/{epub_key}/cover"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cover_before.status(), StatusCode::NOT_FOUND);
+
+    // 2. Upload blue custom cover onto coverless EPUB work -> gains thumbnail link and serves blue JPEG.
+    let blue = test_support::solid_image([40, 40, 220], 200, 300, image::ImageFormat::Png);
+    let put_epub = authed
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/library/works/{epub_slug}/cover"))
+                .header(axum::http::header::CONTENT_TYPE, "image/png")
+                .body(Body::from(blue))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let inherited_version = version_of(put_epub).await;
+
+    let feed_after = authed
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{epub_slug}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_after.status(), StatusCode::OK);
+    let xml_after = body_of(feed_after).await;
+    assert!(
+        xml_after.contains(&format!(
+            r#"href="/opds/v1.2/works/{epub_slug}/{epub_key}/cover?v={inherited_version}""#
+        )),
+        "{xml_after}"
+    );
+
+    let epub_cover = authed
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/opds/v1.2/works/{epub_slug}/{epub_key}/cover?v={inherited_version}"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(epub_cover.status(), StatusCode::OK);
+    assert_eq!(
+        epub_cover.headers()[header::CACHE_CONTROL],
+        crate::routes::image_cache_control(true)
+    );
+    let epub_cover_bytes = axum::body::to_bytes(epub_cover.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(test_support::colour_of(&epub_cover_bytes), "blue");
+
+    let feed_url = format!("/opds/v1.2/works/{epub_slug}");
+    let epub_cover_url = format!("{feed_url}/{epub_key}/cover");
+    let epub_edition_url = format!("/api/library/works/{epub_slug}/{epub_key}/cover");
+    let mut previous_version = inherited_version.clone();
+    for (channels, colour) in [([40, 220, 40], "green"), ([220, 40, 40], "red")] {
+        let png = test_support::solid_image(channels, 80, 96, image::ImageFormat::Png);
+        let put = authed
+            .clone()
+            .oneshot(
+                Request::put(&epub_edition_url)
+                    .body(Body::from(png))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let version = version_of(put).await;
+        assert_ne!(version, previous_version);
+        let (status, xml) = fetch(&authed, &feed_url).await;
+        assert_eq!(status, StatusCode::OK);
+        let url = format!("{epub_cover_url}?v={version}");
+        assert!(xml.contains(&format!(r#"href="{url}""#)), "{xml}");
+        assert!(!xml.contains(&format!("?v={previous_version}")), "{xml}");
+
+        let cover = authed
+            .clone()
+            .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cover.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(cover.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(test_support::colour_of(&bytes), colour);
+        previous_version = version;
+    }
+
+    let reset = authed
+        .clone()
+        .oneshot(
+            Request::delete(&epub_edition_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::OK);
+    let (status, xml) = fetch(&authed, &feed_url).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        xml.contains(&format!(r#"href="{epub_cover_url}?v={inherited_version}""#)),
+        "{xml}"
+    );
+
+    // Upload green custom cover onto the CBZ edition to override the built-in red cover.
+    let green = test_support::solid_image([40, 220, 40], 200, 300, image::ImageFormat::Png);
+    let put_cbz = authed
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/library/works/{cbz_slug}/{cbz_key}/cover"))
+                .header(axum::http::header::CONTENT_TYPE, "image/png")
+                .body(Body::from(green))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_cbz.status(), StatusCode::OK);
+
+    let cbz_cover = authed
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{cbz_slug}/{cbz_key}/cover"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cbz_cover.status(), StatusCode::OK);
+    let cbz_cover_bytes = axum::body::to_bytes(cbz_cover.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(test_support::colour_of(&cbz_cover_bytes), "green");
+
+    // Reset the work cover: the EPUB loses its thumbnail link and /cover returns 404 again.
+    let del_epub = authed
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/library/works/{epub_slug}/cover"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_epub.status(), StatusCode::OK);
+
+    let feed_deleted = authed
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{epub_slug}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let xml_deleted = body_of(feed_deleted).await;
+    assert!(!xml_deleted.contains("http://opds-spec.org/image/thumbnail"));
+    let cover_deleted = authed
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{epub_slug}/{epub_key}/cover"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cover_deleted.status(), StatusCode::NOT_FOUND);
 }

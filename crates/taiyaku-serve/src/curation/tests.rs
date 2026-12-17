@@ -1543,6 +1543,7 @@ async fn the_expanded_row_does_not_wait_on_the_shared_connections_mutex() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let id = the_one_open_proposal(&state);
 

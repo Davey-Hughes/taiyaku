@@ -75,6 +75,8 @@ taiyaku-wasm = { path = "../taiyaku-wasm" }
 rar-libarchive = ["taiyaku-serve/rar-libarchive"]
 # PDF reading in the `taiyaku` binary, through `taiyaku-read`'s hayro backend; off by default.
 pdf-hayro = ["taiyaku-serve/pdf-hayro"]
+# AVIF custom cover decoding in the `taiyaku` binary, through `taiyaku-serve`'s `avif-dav1d` (`libdav1d`); off by default.
+avif-dav1d = ["taiyaku-serve/avif-dav1d"]
 
 [lints]
 workspace = true

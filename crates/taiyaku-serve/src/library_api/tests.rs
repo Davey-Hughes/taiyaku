@@ -2558,6 +2558,7 @@ async fn no_browse_route_stalls_the_runtime() {
                 Box::pin(crate::library_api::one_series(
                     State(Arc::clone(&state)),
                     who(),
+                    axum::http::Extensions::new(),
                     AxPath(1),
                     Query(SeriesQuery { library: None }),
                 )),
@@ -2587,11 +2588,12 @@ async fn no_browse_route_stalls_the_runtime() {
             (
                 "cover",
                 found(StatusCode::TEMPORARY_REDIRECT),
-                Box::pin(crate::library_api::cover(
+                Box::pin(crate::custom_covers::get_series_cover(
                     State(Arc::clone(&state)),
                     who(),
                     AxPath(1),
                     Query(Vec::new()),
+                    axum::http::HeaderMap::new(),
                 )),
             ),
             (
@@ -2861,6 +2863,7 @@ fn a_work_card_carries_the_end_of_its_range() {
         opens: "en".into(),
         unread: true,
         author: None,
+        custom_cover_sha256: None,
     };
     assert_eq!(
         (
@@ -2885,6 +2888,8 @@ fn a_cover_with_no_page_zero_is_null() {
         edition: "en".into(),
         page_zero_sha256: page.map(str::to_string),
         page_zero_path: page.map(|_| "w/en/W v01.cbz".to_string()),
+        work_custom_cover_sha256: None,
+        edition_custom_cover_sha256: None,
     };
     let row = |cover: Option<CoverTarget>| SeriesCard {
         id: 1,
@@ -2897,6 +2902,7 @@ fn a_cover_with_no_page_zero_is_null() {
         unread: 1,
         cover,
         author: None,
+        custom_cover_sha256: None,
     };
     assert_eq!(
         super::series_json(&row(None))["cover"],
@@ -2921,6 +2927,7 @@ fn a_cover_with_no_page_zero_is_null() {
         page_zero_path: page.map(|_| format!("w/{key}/W v01.cbz")),
         book: false,
         author: None,
+        custom_cover_sha256: None,
     };
     let work = WorkCard {
         id: 7,
@@ -2938,6 +2945,7 @@ fn a_cover_with_no_page_zero_is_null() {
         opens: "en".into(),
         unread: true,
         author: None,
+        custom_cover_sha256: None,
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);
@@ -4972,4 +4980,248 @@ async fn library_api_emits_author_and_null_cover_for_coverless_epub() {
     )
     .await;
     assert_eq!(cover_resp.status(), axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn custom_cover_cascade_and_admin_visibility() {
+    use std::io::Write as _;
+
+    let fixture = test_support::Fixture::new("library-api-custom-cover-cascade");
+    let tree = fixture.path().join("tree");
+    let red = test_support::solid_image([220, 40, 40], 200, 300, image::ImageFormat::Png);
+    let red_alt = test_support::solid_image([200, 50, 50], 200, 300, image::ImageFormat::Png);
+    let write_cbz = |rel: &str, bytes: &[u8]| {
+        let p = tree.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(p).unwrap());
+        zip.start_file("001.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+        zip.finish().unwrap();
+    };
+    write_cbz("Manga/Manga - v01 [RAW].cbz", &red);
+    write_cbz("Manga/Manga - v01 [EN].cbz", &red_alt);
+    test_support::write_test_epub(
+        &tree.join("Novel/Novel - v01.epub"),
+        "Novel",
+        Some("Author N"),
+        None,
+        None,
+        &["Chapter one."],
+    );
+
+    let db_dir = fixture.path().join("db");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let library = taiyaku_library::Library::open(&db_dir.join("library.db")).unwrap();
+    {
+        let conn = library.conn();
+        conn.execute(
+            "UPDATE user SET password_hash = ?1 WHERE id = 1",
+            [test_support::FIXTURE_PHC],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_key (user_id, name, secret_sha256) VALUES (1, 'the suite', ?1)",
+            [taiyaku_library::credential::token_sha256(
+                test_support::FIXTURE_KEY,
+            )],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+             VALUES (99, 'regex', '\\[EN\\]', 'path', 'en')",
+            [],
+        )
+        .unwrap();
+        let root = taiyaku_library::scan::add_root(&conn, &tree).unwrap();
+        taiyaku_library::scan::scan_root(&conn, &root).unwrap();
+        taiyaku_library::derive::derive(&conn).unwrap();
+    }
+    let library = std::sync::Arc::new(library);
+    let works = crate::Works::library(&library).unwrap();
+    let (router, state) = test_support::router_over(library, works, &fixture);
+    let (manga_series, manga_slug): (i64, String) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT s.id, w.slug
+               FROM series s JOIN work w ON w.series_id = s.id
+              WHERE w.title LIKE 'Manga%' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds manga work");
+    let (novel_series, novel_slug): (i64, String) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT s.id, w.slug
+               FROM series s JOIN work w ON w.series_id = s.id
+              WHERE w.title LIKE 'Novel%' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds novel work");
+
+    let put_cover = async |uri: &str, bytes: Vec<u8>| -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(uri)
+                    .header(axum::http::header::CONTENT_TYPE, "image/png")
+                    .body(axum::body::Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = test_support::body_string(response).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "PUT {uri}: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+
+    // Coverless novel initially has null cover and 404 series cover.
+    assert_eq!(
+        get(
+            &router,
+            &format!("/api/library/series/{novel_series}/cover")
+        )
+        .await
+        .status(),
+        axum::http::StatusCode::NOT_FOUND
+    );
+
+    // 1. Upload work custom cover on coverless EPUB -> cascade across all library endpoints.
+    let img1 = test_support::solid_image([40, 200, 40], 120, 160, image::ImageFormat::Png);
+    let novel_put = put_cover(
+        &format!("/api/library/works/{novel_slug}/cover"),
+        img1.clone(),
+    )
+    .await;
+    let novel_url = novel_put["cover"].as_str().unwrap().to_string();
+    assert!(novel_url.starts_with(&format!("/api/library/works/{novel_slug}/cover?v=")));
+
+    let home = get_json(&router, "/api/library/home").await;
+    let novel_home = home["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["slug"] == novel_slug)
+        .unwrap();
+    assert_eq!(novel_home["editions"][0]["cover"], novel_url);
+    assert!(
+        novel_home.get("custom_cover").is_none(),
+        "list endpoints omit custom_cover"
+    );
+    assert!(novel_home["editions"][0].get("custom_cover").is_none());
+
+    let grid = get_json(&router, "/api/library/series").await;
+    let novel_card = grid["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == novel_series)
+        .unwrap();
+    assert_eq!(novel_card["cover"], novel_url);
+    assert!(
+        novel_card.get("custom_cover").is_none(),
+        "/series omits custom_cover"
+    );
+
+    let search = get_json(&router, "/api/library/search?q=Novel").await;
+    assert_eq!(search["series"][0]["cover"], novel_url);
+    assert!(
+        search["series"][0].get("custom_cover").is_none(),
+        "/search omits custom_cover"
+    );
+
+    let redirect = get(
+        &router,
+        &format!("/api/library/series/{novel_series}/cover?w=256"),
+    )
+    .await;
+    assert_eq!(
+        redirect.status(),
+        axum::http::StatusCode::TEMPORARY_REDIRECT
+    );
+    assert_eq!(
+        redirect.headers()[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap(),
+        format!("/api/library/works/{novel_slug}/cover?w=256")
+    );
+
+    // 2. Upload work custom cover on multi-edition Manga, then edition custom cover on `en`.
+    let img2 = test_support::solid_image([40, 40, 220], 120, 160, image::ImageFormat::Png);
+    let manga_work_put = put_cover(&format!("/api/library/works/{manga_slug}/cover"), img1).await;
+    let manga_work_url = manga_work_put["cover"].as_str().unwrap().to_string();
+    let manga_ed_put = put_cover(
+        &format!("/api/library/works/{manga_slug}/en/cover"),
+        img2.clone(),
+    )
+    .await;
+    let manga_ed_url = manga_ed_put["cover"].as_str().unwrap().to_string();
+    assert!(manga_ed_url.starts_with(&format!("/api/library/works/{manga_slug}/en/cover?v=")));
+
+    let work_detail = get_json(&router, &format!("/api/library/works/{manga_slug}")).await;
+    assert_eq!(work_detail["custom_cover"], true);
+    let editions = work_detail["editions"].as_array().unwrap();
+    let en = editions.iter().find(|e| e["key"] == "en").unwrap();
+    let raw = editions.iter().find(|e| e["key"] == "raw").unwrap();
+    assert_eq!(en["cover"], manga_ed_url);
+    assert_eq!(en["custom_cover"], true);
+    assert_eq!(raw["cover"], manga_work_url);
+    assert_eq!(raw["custom_cover"], false);
+
+    // 3. Upload series custom cover -> overrides series tile, series detail, and search.
+    let series_put = put_cover(&format!("/api/library/series/{manga_series}/cover"), img2).await;
+    let series_url = series_put["cover"].as_str().unwrap().to_string();
+    assert!(series_url.starts_with(&format!("/api/library/series/{manga_series}/cover?v=")));
+
+    let one = get_json(&router, &format!("/api/library/series/{manga_series}")).await;
+    assert_eq!(one["series"]["cover"], series_url);
+    assert_eq!(one["series"]["custom_cover"], true);
+    assert!(
+        one["works"][0].get("custom_cover").is_none(),
+        "nested works in series detail omit custom_cover"
+    );
+    assert!(one["works"][0]["editions"][0].get("custom_cover").is_none());
+
+    let search_manga = get_json(&router, "/api/library/search?q=Manga").await;
+    assert_eq!(search_manga["series"][0]["cover"], series_url);
+    assert!(search_manga["series"][0].get("custom_cover").is_none());
+
+    // 4. Non-admin browser user AND admin API key must NEVER receive custom_cover booleans.
+    let key_router =
+        test_support::key_authenticating(crate::build_router(std::sync::Arc::clone(&state)));
+    for path in [
+        format!("/api/library/series/{manga_series}"),
+        format!("/api/library/works/{manga_slug}"),
+    ] {
+        let json = get_json(&key_router, &path).await;
+        assert!(
+            !json.to_string().contains("\"custom_cover\""),
+            "admin API key on {path} must omit custom_cover: {json}"
+        );
+    }
+
+    let uid = taiyaku_library::account::add(&state.library.conn(), "viewer", "viewer-pass", "user")
+        .unwrap();
+    let user_router = test_support::authenticating_as(
+        crate::build_router(std::sync::Arc::clone(&state)),
+        &state.library,
+        uid,
+    );
+    for path in [
+        format!("/api/library/series/{manga_series}"),
+        format!("/api/library/works/{manga_slug}"),
+    ] {
+        let json = get_json(&user_router, &path).await;
+        assert!(
+            !json.to_string().contains("\"custom_cover\""),
+            "non-admin on {path} must omit custom_cover: {json}"
+        );
+    }
 }

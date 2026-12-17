@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { userEvent } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 // **Required**, the same reason `Config.browser.test.tsx` gives.
 import '../src/index.css'
 import type { Me } from '../src/api'
@@ -52,7 +52,7 @@ const work = (id: number): library.WorkCard => ({
 })
 
 /** The series `oneSeries` answers with `count` volumes. */
-function serve(count: number) {
+function serve(count: number, customCover = false) {
   const works = Array.from({ length: count }, (_, n) => work(n + 1))
   vi.mocked(library.oneSeries).mockResolvedValue({
     series: {
@@ -64,6 +64,7 @@ function serve(count: number) {
       added: 1,
       unread: works.length,
       cover: null,
+      custom_cover: customCover,
       titles: [],
     },
     works,
@@ -191,6 +192,122 @@ async function open(tile: HTMLElement) {
   return tile.querySelector('.tile-panel') as HTMLElement
 }
 
+it('keeps the Series title, Cover and View on one row in a wide, short window', async () => {
+  serve(1)
+  const { main } = await drawn({ width: 1280, height: 480 })
+  const title = rect(main.querySelector('.page-head h1'))
+  const cover = rect(main.querySelector('button.series-cover-button'))
+  const view = rect(main.querySelector('button.view-button'))
+  const titleMiddle = title.top + title.height / 2
+
+  expect(
+    cover.top + cover.height / 2,
+    'Cover centred on the title',
+  ).toBeCloseTo(titleMiddle)
+  expect(view.top + view.height / 2, 'View centred on the title').toBeCloseTo(
+    titleMiddle,
+  )
+  expect(title.right).toBeLessThanOrEqual(cover.left)
+  expect(cover.right).toBeLessThanOrEqual(view.left)
+})
+
+it('gives the admin’s long Series title the full row above Cover and View at 390 px', async () => {
+  serve(1)
+  const { main } = await drawn({ width: 390, height: 500 })
+  const header = main.querySelector('.page-head')
+  const title = main.querySelector('.page-head h1')
+  const cover = main.querySelector('button.series-cover-button')
+  const view = main.querySelector('button.view-button')
+  if (!title || !cover || !view) throw new Error('missing title or actions')
+
+  expect(title.textContent).toBe('Kagami no Kuni no Harisugawa')
+  const words = document.createRange()
+  words.selectNodeContents(title)
+  const lines = new Set([...words.getClientRects()].map((line) => line.top))
+  expect(lines.size, 'title lines').toBe(2)
+  expect(rect(title).left).toBe(rect(header).left)
+  expect(rect(title).right).toBe(rect(header).right)
+
+  expect(rect(cover).top).toBeGreaterThanOrEqual(rect(title).bottom)
+  expect(rect(view).top).toBeGreaterThanOrEqual(rect(title).bottom)
+  expect(rect(cover).top).toBe(rect(view).top)
+  expect(rect(cover).right).toBeLessThanOrEqual(rect(view).left)
+  expect(rect(cover).left).toBeGreaterThanOrEqual(rect(header).left)
+  expect(rect(view).right).toBeLessThanOrEqual(rect(header).right)
+
+  for (const [button, selector] of [
+    [cover, '.series-cover-panel'],
+    [view, '.view-panel'],
+  ] as const) {
+    await real(() => userEvent.click(button))
+    const panel = main.querySelector(selector)
+    expect(button.getAttribute('aria-expanded')).toBe('true')
+    expect(rect(panel).left).toBeGreaterThanOrEqual(0)
+    expect(rect(panel).right).toBeLessThanOrEqual(
+      document.documentElement.clientWidth,
+    )
+    expect(rect(panel).top).toBeGreaterThanOrEqual(rect(button).bottom)
+    await real(() => userEvent.click(button))
+    expect(button.getAttribute('aria-expanded')).toBe('false')
+  }
+})
+
+it.each([
+  { width: 320, layout: 'grid' },
+  { width: 390, layout: 'grid' },
+  { width: 320, layout: 'table' },
+  { width: 390, layout: 'table' },
+] as const)(
+  'keeps the admin Series cover popover inside the viewport at $width px in $layout layout with Reset and an alert',
+  async ({ width, layout }) => {
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: 'Could not reset the series cover right now.',
+            }),
+            { status: 500, headers: { 'content-type': 'application/json' } },
+          ),
+        ),
+      ),
+    )
+    serve(1, true)
+    const { main } = await drawn({ width, height: 500, layout })
+    const cover = main.querySelector<HTMLButtonElement>(
+      'button.series-cover-button',
+    )
+    if (!cover) throw new Error('missing Cover button')
+
+    await real(() => userEvent.click(cover))
+    const panel = main.querySelector('.series-cover-panel')
+    expect(rect(panel).left, 'left before alert').toBeGreaterThanOrEqual(0)
+    expect(rect(panel).right, 'right before alert').toBeLessThanOrEqual(
+      document.documentElement.clientWidth,
+    )
+    expect(rect(panel).top).toBeGreaterThanOrEqual(rect(cover).bottom)
+
+    await real(() =>
+      userEvent.click(
+        page.getByRole('button', { name: 'Reset to volume cover' }),
+      ),
+    )
+    await settleUntil(
+      'cover reset alert',
+      () => panel?.querySelector('[role="alert"]') !== null,
+      1000,
+    )
+    expect(rect(panel).left, 'left with alert').toBeGreaterThanOrEqual(0)
+    expect(rect(panel).right, 'right with alert').toBeLessThanOrEqual(
+      document.documentElement.clientWidth,
+    )
+  },
+)
+
 describe('a volume’s panel run past the end of the page (O283)', () => {
   // Each page, the rows its grid draws, and a window's height that holds
   // the page but not the panel opened on the first tile of its last row:
@@ -226,22 +343,28 @@ describe('a volume’s panel run past the end of the page (O283)', () => {
   )
 
   it.each([
-    ['one volume', 1, 1, 575],
-    ['the last row’s first tile of three', 6, 3, 1200],
+    ['one volume', 1, 1],
+    ['the last row’s first tile of three', 6, 3],
   ] as const)(
     'keeps every tile in place as a panel runs past the end of a document that did not scroll, at 390 px (%s)',
-    async (_, count, rows, height) => {
+    async (_, count, rows) => {
       onTestFinished(pointerRulesAs('mouse'))
       serve(count)
-      const { tiles } = await drawn({ width: 390, height })
-      const opened = lastRowFirst(tiles)
+      const { main, tiles } = await drawn({ width: 390, height: 1600 })
       const root = document.documentElement
+      // Leave room for the closed document, including the admin header,
+      // but keep the last row close enough to the end for its panel to scroll.
+      // Measure while nothing scrolls so a scrollbar cannot narrow the grid.
+      expect(root.scrollHeight).toBeLessThanOrEqual(window.innerHeight)
+      await page.viewport(390, Math.ceil(rect(main).bottom) + 16)
+      const opened = lastRowFirst(tiles)
       // The fixture tells: the grid draws its rows, a scrollbar here takes
       // width, and the document does not scroll.
       expect(opened.rows).toBe(rows)
       expect(rect(opened.tile).left).toBe(rect(tiles[0]).left)
       expect(scrollbarWidth()).toBeGreaterThan(0)
       expect(root.scrollHeight).toBeLessThanOrEqual(window.innerHeight)
+      expect(root.clientWidth).toBe(window.innerWidth)
 
       const before = placesOf(tiles)
       await open(opened.tile)
@@ -249,6 +372,7 @@ describe('a volume’s panel run past the end of the page (O283)', () => {
         root.scrollHeight,
         'the document’s height with the panel open',
       ).toBeGreaterThan(window.innerHeight)
+      expect(root.clientWidth).toBeLessThan(window.innerWidth)
       expect(placesOf(tiles), 'every tile’s left and width').toEqual(before)
     },
   )

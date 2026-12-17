@@ -40,6 +40,8 @@ futures-core = "0.3.33"
 # unifies one copy rather than two.
 http-body = "1.1.0"
 image = "0.25.9"
+# Keep the decoder fixes and strict parsing scoped to AVIF (see docs/ci.md).
+image-avif = { package = "image", git = "https://github.com/Davey-Hughes/image", rev = "30f4d2778308beb64732a62e8e39730a30adb61a", default-features = false, features = ["avif-native"], optional = true }
 # Already in the dependency tree via jxl-oxide — named directly here only so
 # `jxl.rs` can read a `jbrd` box's header and find the compressed stream after
 # it, which jxl-oxide inflates with no limit, and so `icc_fits` can read the
@@ -125,6 +127,8 @@ tokio = { version = "1", features = ["test-util"] }
 rar-libarchive = ["taiyaku-library/rar-libarchive"]
 # Passes `taiyaku-read`'s PDF backend through as `rar-libarchive` is passed; off by default.
 pdf-hayro = ["taiyaku-library/pdf-hayro"]
+# Off by default so a plain build needs no libdav1d.
+avif-dav1d = ["dep:image-avif"]
 
 [lints]
 workspace = true

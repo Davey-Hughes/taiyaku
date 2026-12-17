@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use taiyaku_core::{BlockLink, Sidecar};
+use taiyaku_library::browse::{self, WorkEditionMetadata};
 use taiyaku_library::{EndObservation, account::Access, book_pins, marks::BookInput};
 use taiyaku_read::FileStamp;
 
@@ -28,13 +29,6 @@ pub(crate) fn is_book(key: &str, edition: &taiyaku_core::Edition, books: &HashSe
     edition.members.len() == 1 && books.contains(key)
 }
 
-/// Book and coverless-book edition keys of one work from SQLite.
-#[derive(Default)]
-pub(crate) struct WorkBookKeys {
-    pub(crate) books: HashSet<String>,
-    pub(crate) coverless: HashSet<String>,
-}
-
 /// The keys of `work`'s editions the library's scan read as books
 /// (`browse::book_keys`), none for a work the library holds no row for.
 pub(crate) fn books_of(
@@ -47,13 +41,13 @@ pub(crate) fn books_of(
     }
 }
 
-fn book_keys_of(conn: &rusqlite::Connection, work: &crate::Work) -> Result<WorkBookKeys, String> {
+fn edition_metadata_of(
+    conn: &rusqlite::Connection,
+    work: &crate::Work,
+) -> Result<WorkEditionMetadata, String> {
     match crate::works::find_row(conn, work)? {
-        Some(work_id) => Ok(WorkBookKeys {
-            books: taiyaku_library::browse::book_keys(conn, work_id)?,
-            coverless: taiyaku_library::browse::coverless_book_keys(conn, work_id)?,
-        }),
-        None => Ok(WorkBookKeys::default()),
+        Some(work_id) => browse::work_edition_metadata(conn, work_id),
+        None => Ok(WorkEditionMetadata::default()),
     }
 }
 
@@ -99,18 +93,17 @@ pub(crate) async fn read_books(
     run_book_query(state, work, books_of).await
 }
 
-/// [`books_of`] and [`taiyaku_library::browse::coverless_book_keys`] in one
-/// blocking-pool trip.
+/// Book classification and effective artwork for one work in a batch.
 #[expect(
     clippy::result_large_err,
     reason = "the `Err` carries a `Response`, for `routes::on_the_grant`'s reason: a \
               routing handler's refusal path, called once per request"
 )]
-pub(crate) async fn read_book_keys(
+pub(crate) async fn read_edition_metadata(
     state: &Arc<ServeState>,
     work: &Arc<crate::Work>,
-) -> Result<WorkBookKeys, Response> {
-    run_book_query(state, work, book_keys_of).await
+) -> Result<WorkEditionMetadata, Response> {
+    run_book_query(state, work, edition_metadata_of).await
 }
 
 /// `GET /api/works/{work}/book`: each book edition the caller sees, as text

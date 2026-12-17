@@ -975,6 +975,7 @@ fn folding_a_work_that_carries_nothing_by_hand_discards_nothing() {
             discarded: 0,
             uncarried_alignments: 0,
             hand_carried: 0,
+            superseded_custom_covers: Vec::new(),
         },
         "the edition and member rows the fold removes are the duplication, \
          not a cost"
@@ -5764,4 +5765,251 @@ fn a_row_past_the_end_of_an_entry_refuses_its_fold_onto_a_superset() {
         [("note".to_string(), 2, 5), ("progress".to_string(), 2, 5)],
         "both stand where they were"
     );
+}
+
+#[test]
+fn absorb_carries_work_and_edition_custom_covers_when_target_is_null() {
+    let (conn, from, into) = folded_pair();
+    conn.execute(
+        "UPDATE work SET custom_cover_sha256 = 'work-from' WHERE id = ?1",
+        [from],
+    )
+    .expect("sets source work cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'ed-from' WHERE work_id = ?1 AND key = 'raw'",
+        [from],
+    )
+    .expect("sets source edition cover");
+
+    let moved = folded(&conn, from, into);
+
+    assert!(moved.superseded_custom_covers.is_empty());
+    assert_eq!(moved.hand_carried, 0);
+    assert_eq!(moved.discarded, 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM work WHERE id = ?1",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("work-from".to_string()))
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = 'full-color'",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("ed-from".to_string()))
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = 'raw'",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(None)
+    );
+}
+
+#[test]
+fn absorb_keeps_target_custom_covers_on_conflict_without_refusing() {
+    let (conn, from, into) = folded_pair();
+    conn.execute(
+        "UPDATE work SET custom_cover_sha256 = 'work-from' WHERE id = ?1",
+        [from],
+    )
+    .expect("sets source work cover");
+    conn.execute(
+        "UPDATE work SET custom_cover_sha256 = 'work-into' WHERE id = ?1",
+        [into],
+    )
+    .expect("sets target work cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'ed-from' WHERE work_id = ?1 AND key = 'raw'",
+        [from],
+    )
+    .expect("sets source edition cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'ed-into'
+          WHERE work_id = ?1 AND key = 'full-color'",
+        [into],
+    )
+    .expect("sets target edition cover");
+
+    let outcome = absorb(&conn, from, into).expect("absorbing");
+    let Outcome::Folded(moved) = outcome else {
+        panic!("expected Outcome::Folded, got {outcome:?}");
+    };
+
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM work WHERE id = ?1",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("work-into".to_string()))
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = 'full-color'",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("ed-into".to_string()))
+    );
+    let mut superseded = moved.superseded_custom_covers;
+    superseded.sort();
+    assert_eq!(
+        superseded,
+        vec!["ed-from".to_string(), "work-from".to_string()]
+    );
+}
+
+#[test]
+fn absorb_same_digest_on_both_sides_records_nothing_superseded() {
+    let (conn, from, into) = folded_pair();
+    conn.execute(
+        "UPDATE work SET custom_cover_sha256 = 'shared-work' WHERE id IN (?1, ?2)",
+        [from, into],
+    )
+    .expect("sets shared work cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'shared-ed'
+          WHERE (work_id = ?1 AND key = 'raw') OR (work_id = ?2 AND key = 'full-color')",
+        [from, into],
+    )
+    .expect("sets shared edition cover");
+
+    let moved = folded(&conn, from, into);
+    assert!(moved.superseded_custom_covers.is_empty());
+}
+
+#[test]
+fn absorb_non_injective_map_carries_first_and_supersedes_second_edition_cover() {
+    let conn = open();
+    seed_work(
+        &conn,
+        1,
+        "target",
+        &[("raw", &["aaa"]), ("full-color", &["bbb"])],
+    );
+    seed_work(
+        &conn,
+        2,
+        "superseded",
+        &[("c1", &["bbb"]), ("c2", &["bbb"])],
+    );
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'ed-1' WHERE work_id = 2 AND key = 'c1'",
+        [],
+    )
+    .expect("sets c1 cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'ed-2' WHERE work_id = 2 AND key = 'c2'",
+        [],
+    )
+    .expect("sets c2 cover");
+
+    let moved = folded(&conn, 2, 1);
+
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = 1 AND key = 'full-color'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("ed-1".to_string()))
+    );
+    assert_eq!(moved.superseded_custom_covers, vec!["ed-2".to_string()]);
+}
+
+#[test]
+fn move_edition_carries_edition_custom_cover_when_target_is_null() {
+    let (conn, from, into) = joined_pair();
+    conn.execute(
+        "UPDATE work SET custom_cover_sha256 = 'guest-work' WHERE id = ?1",
+        [from],
+    )
+    .expect("sets guest work cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'guest-raw' WHERE work_id = ?1 AND key = 'raw'",
+        [from],
+    )
+    .expect("sets guest raw cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'guest-en' WHERE work_id = ?1 AND key = 'en'",
+        [from],
+    )
+    .expect("sets guest en cover");
+
+    let moved = moved_edition(&conn, from, into);
+
+    assert!(moved.superseded_custom_covers.is_empty());
+    assert_eq!(moved.discarded, 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = 'en'",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("guest-en".to_string())),
+        "the moved edition keeps its own cover"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM work WHERE id = ?1",
+            [from],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("guest-work".to_string())),
+        "the source work keeps its own cover"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM work WHERE id = ?1",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(None),
+        "the destination work does not take the source work's cover"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = 'raw'",
+            [from],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("guest-raw".to_string()))
+    );
+}
+
+#[test]
+fn move_edition_keeps_target_custom_cover_on_conflict_without_refusing() {
+    let (conn, from, into) = joined_pair();
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'guest-en' WHERE work_id = ?1 AND key = 'en'",
+        [from],
+    )
+    .expect("sets guest en cover");
+    conn.execute(
+        "UPDATE edition SET custom_cover_sha256 = 'host-en' WHERE work_id = ?1 AND key = 'en'",
+        [into],
+    )
+    .expect("sets host en cover");
+
+    let outcome = move_edition(&conn, from, into, "en").expect("moving edition");
+    let Outcome::Folded(moved) = outcome else {
+        panic!("expected Outcome::Folded, got {outcome:?}");
+    };
+
+    assert_eq!(
+        conn.query_row(
+            "SELECT custom_cover_sha256 FROM edition WHERE work_id = ?1 AND key = 'en'",
+            [into],
+            |r| r.get::<_, Option<String>>(0),
+        ),
+        Ok(Some("host-en".to_string()))
+    );
+    assert_eq!(moved.superseded_custom_covers, vec!["guest-en".to_string()]);
 }

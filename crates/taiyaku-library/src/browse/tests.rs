@@ -6538,3 +6538,517 @@ fn leading_zero_page_member_is_skipped_when_resolving_coverless() {
         HashSet::new()
     );
 }
+
+fn sha(fill: char) -> String {
+    std::iter::repeat_n(fill, 64).collect()
+}
+
+fn count_statements<T>(f: impl FnOnce() -> T) -> (usize, T) {
+    STATEMENTS.with(|c| c.set(0));
+    let out = f();
+    (STATEMENTS.with(std::cell::Cell::get), out)
+}
+
+#[test]
+fn custom_cover_fields_populate_across_browse_queries_without_extra_statements() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Alpha Shelf');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'Alpha Shelf', 'romaji', 1);
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+         VALUES (1, 1, 'ck-1', 'alpha-v1', 'Alpha Vol 1', 'ltr', 'en'),
+                (2, NULL, 'ck-2', 'solo-alpha', 'Alpha Solo', 'ltr', 'raw'),
+                (3, NULL, 'ck-3', 'done-alpha', 'Alpha Done', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'en', 'English'),
+                (2, 1, 'raw', 'Raw'),
+                (3, 2, 'raw', 'Raw'),
+                (4, 3, 'raw', 'Raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/a1-en.cbz', 'msha-1', 10, 1),
+                (2, 2, 0, '/library/a1-raw.cbz', 'msha-2', 10, 1),
+                (3, 3, 0, '/library/solo.cbz', 'msha-3', 10, 1),
+                (4, 4, 0, '/library/done.cbz', 'msha-4', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+         VALUES (1, 'done.cbz', 'file', 'zip', 100, 0);
+         INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, 2, 'raw', 3, '2026-12-14 10:00:00');",
+    )
+    .expect("seeding");
+    comic_position(&conn, 3, "raw", 9, "2026-12-14 09:00:00");
+
+    let baseline = (
+        count_statements(|| series(&conn, &Access::Every, 1, None).expect("series")).0,
+        count_statements(|| one_series(&conn, &Access::Every, 1, 1, None).expect("one_series")).0,
+        count_statements(|| cover_work(&conn, &Access::Every, 1).expect("cover_work")).0,
+        count_statements(|| unfiled(&conn, &Access::Every, 1, None).expect("unfiled")).0,
+        count_statements(|| work(&conn, &Access::Every, 1, "alpha-v1").expect("work")).0,
+        count_statements(|| search(&conn, &Access::Every, 1, "Alpha", None).expect("search")).0,
+        count_statements(|| home(&conn, &Access::Every, 1, None).expect("home")).0,
+    );
+
+    let s_sha = sha('a');
+    let w1_sha = sha('b');
+    let e1_en_sha = sha('c');
+    let w2_sha = sha('d');
+    let e2_sha = sha('e');
+    let w3_sha = sha('f');
+    crate::custom_cover::set_series_cover(&conn, 1, Some(&s_sha)).expect("sets series cover");
+    crate::custom_cover::set_work_cover(&conn, "alpha-v1", Some(&w1_sha)).expect("sets w1 cover");
+    crate::custom_cover::set_edition_cover(&conn, "alpha-v1", "en", Some(&e1_en_sha))
+        .expect("sets e1 cover");
+    crate::custom_cover::set_work_cover(&conn, "solo-alpha", Some(&w2_sha)).expect("sets w2 cover");
+    crate::custom_cover::set_edition_cover(&conn, "solo-alpha", "raw", Some(&e2_sha))
+        .expect("sets e2 cover");
+    crate::custom_cover::set_work_cover(&conn, "done-alpha", Some(&w3_sha)).expect("sets w3 cover");
+
+    let (c_series, series_list) =
+        count_statements(|| series(&conn, &Access::Every, 1, None).expect("series"));
+    let (c_one, one) =
+        count_statements(|| one_series(&conn, &Access::Every, 1, 1, None).expect("one_series"));
+    let (c_cover, target) =
+        count_statements(|| cover_work(&conn, &Access::Every, 1).expect("cover_work"));
+    let (c_unfiled, unfiled_list) =
+        count_statements(|| unfiled(&conn, &Access::Every, 1, None).expect("unfiled"));
+    let (c_work, detail) =
+        count_statements(|| work(&conn, &Access::Every, 1, "alpha-v1").expect("work"));
+    let (c_search, found) =
+        count_statements(|| search(&conn, &Access::Every, 1, "Alpha", None).expect("search"));
+    let (c_home, home_lists) =
+        count_statements(|| home(&conn, &Access::Every, 1, None).expect("home"));
+
+    assert_eq!(
+        (
+            c_series, c_one, c_cover, c_unfiled, c_work, c_search, c_home
+        ),
+        baseline,
+        "custom cover columns must not increase browse statement counts"
+    );
+
+    let sc = &series_list[0];
+    assert_eq!(sc.custom_cover_sha256.as_deref(), Some(s_sha.as_str()));
+    let ct = sc.cover.as_ref().expect("series has cover target");
+    assert_eq!(ct.edition, "en");
+    assert_eq!(
+        ct.work_custom_cover_sha256.as_deref(),
+        Some(w1_sha.as_str())
+    );
+    assert_eq!(
+        ct.edition_custom_cover_sha256.as_deref(),
+        Some(e1_en_sha.as_str())
+    );
+    assert_eq!(target.as_ref(), Some(ct));
+
+    let (one_card, one_works) = one.expect("series exists");
+    assert_eq!(one_card, *sc);
+    assert_eq!(
+        one_works[0].custom_cover_sha256.as_deref(),
+        Some(w1_sha.as_str())
+    );
+    assert_eq!(
+        one_works[0].editions[0].custom_cover_sha256.as_deref(),
+        Some(e1_en_sha.as_str())
+    );
+    assert_eq!(one_works[0].editions[1].custom_cover_sha256, None);
+
+    let solo = unfiled_list
+        .iter()
+        .find(|w| w.slug == "solo-alpha")
+        .expect("solo in unfiled");
+    assert_eq!(solo.custom_cover_sha256.as_deref(), Some(w2_sha.as_str()));
+    assert_eq!(
+        solo.editions[0].custom_cover_sha256.as_deref(),
+        Some(e2_sha.as_str())
+    );
+
+    let detail = detail.expect("work exists");
+    assert_eq!(
+        detail.card.custom_cover_sha256.as_deref(),
+        Some(w1_sha.as_str())
+    );
+    assert_eq!(
+        detail.card.editions[0].custom_cover_sha256.as_deref(),
+        Some(e1_en_sha.as_str())
+    );
+    assert_eq!(detail.card.editions[1].custom_cover_sha256, None);
+
+    assert_eq!(found.series, series_list);
+    assert_eq!(found.unfiled, unfiled_list);
+
+    let home_cont = home_lists
+        .continuing
+        .iter()
+        .find(|w| w.slug == "solo-alpha")
+        .expect("solo in continuing");
+    assert_eq!(home_cont, solo);
+    let home_read = home_lists
+        .read
+        .iter()
+        .find(|w| w.slug == "done-alpha")
+        .expect("done in read");
+    assert_eq!(
+        home_read.custom_cover_sha256.as_deref(),
+        Some(w3_sha.as_str())
+    );
+    let home_added = home_lists
+        .added
+        .iter()
+        .find(|w| w.slug == "alpha-v1")
+        .expect("v1 in added");
+    assert_eq!(home_added, &one_works[0]);
+}
+
+#[test]
+fn cover_edition_prefers_custom_covered_coverless_epub_and_honors_cover_work_id() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Novel Series');
+         INSERT INTO work (id, series_id, volume, content_key, slug, title, reading, hub)
+         VALUES (1, 1, 1.0, 'ck-1', 'novel-v1', 'Novel v01', 'ltr', 'raw'),
+                (2, 1, 2.0, 'ck-2', 'novel-v2', 'Novel v02', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'raw', 'raw'),
+                (2, 2, 'raw', 'raw'),
+                (3, 2, 'alt', 'alt');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/v1.epub', 'sha-v1', 10, 1),
+                (2, 2, 0, '/library/v2.epub', 'sha-v2', 10, 1),
+                (3, 3, 0, '/library/v2-alt.epub', 'sha-v2-alt', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry)
+         VALUES (1, 'v1.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'v2.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'v2-alt.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL);",
+    )
+    .expect("seeding");
+
+    // Both coverless initially -> lowest volume (Vol 1) wins.
+    let initial = cover_work(&conn, &Access::Every, 1)
+        .expect("cover_work")
+        .expect("exists");
+    assert_eq!(initial.work_id, 1);
+    assert_eq!(initial.page_zero_sha256, None);
+
+    // Work custom cover on Vol 2 beats coverless Vol 1, without fabricating page_zero_sha256.
+    let w2_sha = sha('1');
+    crate::custom_cover::set_work_cover(&conn, "novel-v2", Some(&w2_sha)).expect("sets w2");
+    let by_work = cover_work(&conn, &Access::Every, 1)
+        .expect("cover_work")
+        .expect("exists");
+    assert_eq!(by_work.work_id, 2);
+    assert_eq!(by_work.edition, "alt");
+    assert_eq!(by_work.page_zero_sha256, None);
+    assert_eq!(
+        by_work.work_custom_cover_sha256.as_deref(),
+        Some(w2_sha.as_str())
+    );
+    assert_eq!(by_work.edition_custom_cover_sha256, None);
+
+    // Edition custom cover on Vol 2 `raw` beats coverless `alt` and coverless Vol 1.
+    crate::custom_cover::set_work_cover(&conn, "novel-v2", None).expect("clears w2");
+    let e2_sha = sha('2');
+    crate::custom_cover::set_edition_cover(&conn, "novel-v2", "raw", Some(&e2_sha))
+        .expect("sets e2");
+    let by_edition = cover_work(&conn, &Access::Every, 1)
+        .expect("cover_work")
+        .expect("exists");
+    assert_eq!(by_edition.work_id, 2);
+    assert_eq!(by_edition.edition, "raw");
+    assert_eq!(by_edition.page_zero_sha256, None);
+    assert_eq!(by_edition.work_custom_cover_sha256, None);
+    assert_eq!(
+        by_edition.edition_custom_cover_sha256.as_deref(),
+        Some(e2_sha.as_str())
+    );
+    assert_eq!(
+        series(&conn, &Access::Every, 1, None).expect("series")[0].cover,
+        Some(by_edition)
+    );
+
+    // Explicit `series.cover_work_id` on Vol 1 overrides covered/custom-covered Vol 2 and Vol 3.
+    conn.execute_batch(
+        "INSERT INTO work (id, series_id, volume, content_key, slug, title, reading, hub)
+         VALUES (3, 1, 3.0, 'ck-3', 'novel-v3', 'Novel v03', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label) VALUES (4, 3, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (4, 4, 0, '/library/v3.epub', 'sha-v3', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry)
+         VALUES (1, 'v3.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', 'OEBPS/cover.jpg');",
+    )
+    .expect("adds built-in covered vol 3");
+    hand_set_cover(&conn, 1, 1);
+    let pinned = cover_work(&conn, &Access::Every, 1)
+        .expect("cover_work")
+        .expect("exists");
+    assert_eq!(pinned.work_id, 1);
+    assert_eq!(pinned.page_zero_sha256, None);
+
+    // Without `cover_work_id`, custom-covered Vol 1 ranks alongside built-in covered Vol 3,
+    // so SERIES_ORDER picks Vol 1.
+    conn.execute("UPDATE series SET cover_work_id = NULL WHERE id = 1", [])
+        .expect("clears cover_work_id");
+    crate::custom_cover::set_edition_cover(&conn, "novel-v2", "raw", None).expect("clears e2");
+    let v1_sha = sha('3');
+    crate::custom_cover::set_edition_cover(&conn, "novel-v1", "raw", Some(&v1_sha))
+        .expect("sets v1");
+    let tied_with_builtin = cover_work(&conn, &Access::Every, 1)
+        .expect("cover_work")
+        .expect("exists");
+    assert_eq!(tied_with_builtin.work_id, 1);
+    assert_eq!(
+        tied_with_builtin.edition_custom_cover_sha256.as_deref(),
+        Some(v1_sha.as_str())
+    );
+
+    // A hidden custom-covered edition cannot be chosen under a restricted grant.
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (2, '/secret');
+         UPDATE member SET root_id = 2, path = '/secret/v1.epub' WHERE id = 1;
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry)
+         VALUES (2, 'v1.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL);",
+    )
+    .expect("moves v1 to secret root");
+    let root1_only = Access::roots(vec![1]);
+    let visible = cover_work(&conn, &root1_only, 1)
+        .expect("restricted cover_work")
+        .expect("series still visible via vol 2/3");
+    assert_eq!(visible.work_id, 3);
+}
+
+#[test]
+fn coverless_book_keys_excludes_custom_covered_editions_until_cleared() {
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    crate::schema::migrate(&conn).expect("migrating");
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (1, 'ck-1', 'book-1', 'Book One', 'ltr', 'ed-a');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'ed-a', 'Edition A'),
+                (2, 1, 'ed-b', 'Edition B'),
+                (3, 1, 'ed-cov', 'Covered');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/a.epub', 'sha-a', 10, 1),
+                (2, 2, 0, '/library/b.epub', 'sha-b', 10, 1),
+                (3, 3, 0, '/library/cov.epub', 'sha-cov', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry)
+         VALUES (1, 'a.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'b.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'cov.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', 'OEBPS/c.jpg');",
+    )
+    .expect("seeding");
+
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("initial coverless"),
+        HashSet::from(["ed-a".to_string(), "ed-b".to_string()])
+    );
+    assert_eq!(
+        book_keys(&conn, 1).expect("books"),
+        HashSet::from(["ed-a".to_string(), "ed-b".to_string(), "ed-cov".to_string()])
+    );
+
+    let ed_sha = sha('4');
+    crate::custom_cover::set_edition_cover(&conn, "book-1", "ed-a", Some(&ed_sha))
+        .expect("sets ed-a cover");
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("ed-a excluded"),
+        HashSet::from(["ed-b".to_string()])
+    );
+
+    // Built-in page_zero stays None on coverless EPUB even when custom cover is set.
+    let detail = work(&conn, &Access::Every, 1, "book-1")
+        .expect("reads work")
+        .expect("exists");
+    assert_eq!(detail.card.editions[0].page_zero_sha256, None);
+    assert_eq!(detail.card.editions[0].page_zero_path, None);
+    assert_eq!(
+        detail.card.editions[0].custom_cover_sha256.as_deref(),
+        Some(ed_sha.as_str())
+    );
+
+    let work_sha = sha('5');
+    crate::custom_cover::set_work_cover(&conn, "book-1", Some(&work_sha)).expect("sets work cover");
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("work cover excludes all editions"),
+        HashSet::new()
+    );
+    assert_eq!(
+        book_keys(&conn, 1).expect("books remain books"),
+        HashSet::from(["ed-a".to_string(), "ed-b".to_string(), "ed-cov".to_string()])
+    );
+
+    crate::custom_cover::set_work_cover(&conn, "book-1", None).expect("clears work cover");
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("ed-b returns"),
+        HashSet::from(["ed-b".to_string()])
+    );
+
+    crate::custom_cover::set_edition_cover(&conn, "book-1", "ed-a", None)
+        .expect("clears ed-a cover");
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("both return"),
+        HashSet::from(["ed-a".to_string(), "ed-b".to_string()])
+    );
+}
+
+#[test]
+fn custom_cover_lookups_enforce_access_grants_and_edition_cascade() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/public'), (2, '/secret');
+         INSERT INTO series (id, sort_title)
+         VALUES (1, 'Shared Series'),
+                (2, 'Secret Series'),
+                (3, 'Missing Series');
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub, missing_since)
+         VALUES (1, 1, 'ck-1', 'w-shared', 'Shared Work', 'ltr', 'pub', NULL),
+                (2, 2, 'ck-2', 'w-secret', 'Secret Work', 'ltr', 'sec', NULL),
+                (3, 3, 'ck-3', 'w-missing', 'Missing Work', 'ltr', 'pub', '2026-12-01 00:00:00');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'pub', 'Public'),
+                (2, 1, 'sec', 'Secret'),
+                (3, 2, 'sec', 'Secret'),
+                (4, 3, 'pub', 'Public');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/public/w1.cbz', 'm1', 5, 1),
+                (2, 2, 0, '/secret/w1.cbz', 'm2', 5, 2),
+                (3, 3, 0, '/secret/w2.cbz', 'm3', 5, 2),
+                (4, 4, 0, '/public/w3.cbz', 'm4', 5, 1);",
+    )
+    .expect("seeding");
+
+    let s1_sha = sha('a');
+    let s2_sha = sha('b');
+    let s3_sha = sha('c');
+    let w1_sha = sha('d');
+    let w2_sha = sha('e');
+    let w3_sha = sha('f');
+    let e1_pub_sha = sha('1');
+    let e1_sec_sha = sha('2');
+
+    crate::custom_cover::set_series_cover(&conn, 1, Some(&s1_sha)).expect("s1");
+    crate::custom_cover::set_series_cover(&conn, 2, Some(&s2_sha)).expect("s2");
+    crate::custom_cover::set_series_cover(&conn, 3, Some(&s3_sha)).expect("s3");
+    crate::custom_cover::set_work_cover(&conn, "w-shared", Some(&w1_sha)).expect("w1");
+    crate::custom_cover::set_work_cover(&conn, "w-secret", Some(&w2_sha)).expect("w2");
+    crate::custom_cover::set_work_cover(&conn, "w-missing", Some(&w3_sha)).expect("w3");
+    crate::custom_cover::set_edition_cover(&conn, "w-shared", "pub", Some(&e1_pub_sha))
+        .expect("e1 pub");
+    crate::custom_cover::set_edition_cover(&conn, "w-shared", "sec", Some(&e1_sec_sha))
+        .expect("e1 sec");
+
+    let pub_only = Access::roots(vec![1]);
+    let empty_grant = Access::Only {
+        roots: Vec::new(),
+        libraries: Vec::new(),
+    };
+
+    // Series lookup: Every sees present series, omits all-missing and nonexistent; grant hides Series 2.
+    assert_eq!(
+        series_custom_cover(&conn, &Access::Every, 1).expect("every s1"),
+        Some(Some(s1_sha.clone()))
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &Access::Every, 2).expect("every s2"),
+        Some(Some(s2_sha))
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &Access::Every, 3).expect("every s3"),
+        None
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &Access::Every, 9999).expect("every missing id"),
+        None
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &pub_only, 1).expect("pub s1"),
+        Some(Some(s1_sha))
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &pub_only, 2).expect("pub hides s2"),
+        None
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &empty_grant, 1).expect("empty hides s1"),
+        None
+    );
+
+    // Work lookup: visible works return their digest (including O91 missing work); hidden/unknown -> None.
+    assert_eq!(
+        work_custom_cover(&conn, &Access::Every, "w-shared").expect("every w1"),
+        Some(Some(w1_sha.clone()))
+    );
+    assert_eq!(
+        work_custom_cover(&conn, &Access::Every, "w-missing").expect("every w3"),
+        Some(Some(w3_sha))
+    );
+    assert_eq!(
+        work_custom_cover(&conn, &pub_only, "w-shared").expect("pub w1"),
+        Some(Some(w1_sha.clone()))
+    );
+    assert_eq!(
+        work_custom_cover(&conn, &pub_only, "w-secret").expect("pub hides w2"),
+        None
+    );
+    assert_eq!(
+        work_custom_cover(&conn, &empty_grant, "w-shared").expect("empty hides w1"),
+        None
+    );
+    assert_eq!(
+        work_custom_cover(&conn, &Access::Every, "no-such-work").expect("unknown work"),
+        None
+    );
+
+    // Edition lookup: edition digest overrides work digest, hidden edition returns None,
+    // clearing edition digest cascades to work digest, clearing work digest yields Some(None).
+    assert_eq!(
+        edition_custom_cover(&conn, &pub_only, "w-shared", "pub").expect("pub e1 pub"),
+        Some(Some(e1_pub_sha))
+    );
+    assert_eq!(
+        edition_custom_cover(&conn, &pub_only, "w-shared", "sec").expect("pub hides e1 sec"),
+        None
+    );
+    assert_eq!(
+        edition_custom_cover(&conn, &Access::Every, "w-shared", "sec").expect("every e1 sec"),
+        Some(Some(e1_sec_sha))
+    );
+    assert_eq!(
+        edition_custom_cover(&conn, &empty_grant, "w-shared", "pub").expect("empty hides e1 pub"),
+        None
+    );
+    assert_eq!(
+        edition_custom_cover(&conn, &Access::Every, "w-shared", "no-such-ed").expect("unknown ed"),
+        None
+    );
+
+    crate::custom_cover::set_edition_cover(&conn, "w-shared", "pub", None).expect("clears e1 pub");
+    assert_eq!(
+        edition_custom_cover(&conn, &pub_only, "w-shared", "pub").expect("cascades to work"),
+        Some(Some(w1_sha))
+    );
+
+    crate::custom_cover::set_work_cover(&conn, "w-shared", None).expect("clears w1");
+    assert_eq!(
+        work_custom_cover(&conn, &pub_only, "w-shared").expect("cleared w1"),
+        Some(None)
+    );
+    assert_eq!(
+        edition_custom_cover(&conn, &pub_only, "w-shared", "pub").expect("cleared cascade"),
+        Some(None)
+    );
+    assert_eq!(
+        series_custom_cover(&conn, &pub_only, 1).expect("series cover untouched"),
+        Some(Some(sha('a')))
+    );
+    crate::custom_cover::set_series_cover(&conn, 1, None).expect("clears s1");
+    assert_eq!(
+        series_custom_cover(&conn, &pub_only, 1).expect("cleared s1"),
+        Some(None)
+    );
+}

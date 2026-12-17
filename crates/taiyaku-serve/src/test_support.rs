@@ -169,6 +169,9 @@ pub(crate) fn router_over(
     works: crate::Works,
     fixture: &Fixture,
 ) -> (axum::Router, std::sync::Arc<ServeState>) {
+    let custom_covers_dir = library
+        .path()
+        .map(taiyaku_library::custom_cover::directory_for);
     let state = std::sync::Arc::new(ServeState {
         library,
         works,
@@ -183,6 +186,7 @@ pub(crate) fn router_over(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state)
@@ -491,6 +495,7 @@ pub(crate) fn state(root: &std::path::Path) -> ServeState {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     }
 }
 
@@ -1084,6 +1089,7 @@ fn state_over(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     })
 }
 
@@ -1637,6 +1643,7 @@ pub(crate) async fn router_over_a_library() -> (axum::Router, std::sync::Arc<Ser
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture)
@@ -1726,6 +1733,7 @@ fn two_editions_in_a_library(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: Some(fixture.path().join("custom-covers")),
     });
     (state, work_id)
 }
@@ -1920,6 +1928,7 @@ pub(crate) fn router_over_a_scanned_work() -> (axum::Router, std::sync::Arc<Serv
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     // `authenticating`, because `library()` seeds a claimed account and every
     // route is behind the guard since spec A2 — the same wrapper
@@ -2110,6 +2119,7 @@ fn router_over_a_written_tree_with(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture)
@@ -2324,6 +2334,7 @@ pub(crate) fn router_over_a_scanned_cbz_holding(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture)
@@ -2548,6 +2559,7 @@ fn two_scanned_roots_over(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture)
@@ -2673,6 +2685,7 @@ pub(crate) fn router_over_two_scanned_volumes_of_one_series()
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture)
@@ -2855,6 +2868,7 @@ pub(crate) fn router_over_two_scanned_volumes_of_one_series_across_two_roots() -
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture, root_a)
@@ -2963,6 +2977,7 @@ pub(crate) fn router_over_two_scanned_volumes_of_one_series_across_two_roots_and
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture, root_a)
@@ -3053,6 +3068,7 @@ pub(crate) fn router_over_a_series_in_two_libraries() -> (
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     let ids = SeriesInTwoLibraries {
@@ -3180,6 +3196,7 @@ fn nested_libraries(inner_first: bool) -> NestedLibraries {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = crate::build_router(state.clone());
     NestedLibraries {
@@ -3895,6 +3912,7 @@ pub(crate) fn router_over_a_granted_two_dir_library(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state)
@@ -4028,6 +4046,7 @@ fn work_whose_editions_sit_in_two_libraries(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture, slug)
@@ -4329,6 +4348,7 @@ fn an_edition_merged_from_two_libraries(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = crate::build_router(state.clone());
     let readers = accounts
@@ -4612,6 +4632,7 @@ pub(crate) fn router_over_an_edition_with_a_spare() -> EditionWithASpare {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating_as(crate::build_router(state.clone()), &state.library, reader);
     let admin = authenticating_as(crate::build_router(state.clone()), &state.library, admin);
@@ -4715,6 +4736,7 @@ pub(crate) fn router_over_a_copy_granted_through_its_second_directory()
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = authenticating(crate::build_router(state.clone()), &state.library);
     (router, state, fixture, slug)

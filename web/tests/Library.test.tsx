@@ -28,6 +28,7 @@ import {
 } from '../src/browseModule'
 import { GateContext } from '../src/gate'
 import * as copies from '../src/copies'
+import * as customCovers from '../src/customCovers'
 import * as library from '../src/library'
 import type { LibraryStatus } from '../src/library'
 import { Library } from '../src/Library.tsx'
@@ -79,6 +80,12 @@ vi.mock('../src/copies', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/copies')>()),
   // A pick of a copy in a book's panel.
   pickCopy: vi.fn(),
+}))
+
+vi.mock('../src/customCovers', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/customCovers')>()),
+  uploadWorkCover: vi.fn(),
+  deleteWorkCover: vi.fn(),
 }))
 
 vi.mock('../src/metadata', async (importOriginal) => ({
@@ -5414,6 +5421,109 @@ describe('the Continue row’s panel — O417', () => {
         ],
       ])
     })
+
+    it('shows the current cover Reset in both panels after upload and reset', async () => {
+      let custom = false
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [lamp],
+        added: [],
+        read: [],
+      })
+      vi.mocked(library.work).mockImplementation(async () => ({
+        ...lampRead(),
+        custom_cover: custom,
+      }))
+      vi.mocked(customCovers.uploadWorkCover).mockImplementation(async () => {
+        custom = true
+        return { cover: '/custom-cover', custom_cover: true }
+      })
+      vi.mocked(customCovers.deleteWorkCover).mockImplementation(async () => {
+        custom = false
+        return { cover: null, custom_cover: false }
+      })
+
+      const host = await row('button', who({ admin: true }))
+      const resetIn = (panel: HTMLElement | null) =>
+        [
+          ...(panel?.querySelectorAll<HTMLButtonElement>(
+            '.cover-editor button',
+          ) ?? []),
+        ].find((button) => button.textContent === 'Reset to built-in')
+      await pressLampI(host)
+      expect(resetIn(lampPanel(host))).toBeUndefined()
+      await pressLampI(host)
+      await pressI(host, 0)
+      const input = need(
+        panelOf(host)?.querySelector<HTMLInputElement>('.cover-editor input'),
+        'Continue cover input',
+      )
+      const files = [new File(['cover'], 'cover.png', { type: 'image/png' })]
+      Object.defineProperty(input, 'files', { value: files })
+      await flush(() => {
+        input.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await land()
+      expect(resetIn(panelOf(host))).toBeDefined()
+      await pressI(host, 0)
+      await pressLampI(host)
+      await press(need(resetIn(lampPanel(host)), 'grid cover Reset'))
+      await land()
+      expect(resetIn(lampPanel(host))).toBeUndefined()
+      await pressLampI(host)
+      await pressI(host, 0)
+      expect(resetIn(panelOf(host))).toBeUndefined()
+    })
+
+    it.each(['Continue', 'grid'] as const)(
+      'shares a reset from %s with the sibling when detail refreshes fail',
+      async (source) => {
+        const reset = deferred<customCovers.CustomCoverResult>()
+        let resetAnswered = false
+        vi.mocked(library.home).mockResolvedValue({
+          continuing: [lamp],
+          added: [],
+          read: [],
+        })
+        vi.mocked(library.work).mockImplementation(async () => {
+          if (resetAnswered) throw new Error('Cover detail unavailable')
+          return { ...lampRead(), custom_cover: true }
+        })
+        vi.mocked(customCovers.deleteWorkCover).mockReturnValueOnce(
+          reset.promise,
+        )
+        const host = await row('button', who({ admin: true }))
+        const fromRow = source === 'Continue'
+        const pressSource = () => (fromRow ? pressI(host, 0) : pressLampI(host))
+        const pressSibling = () =>
+          fromRow ? pressLampI(host) : pressI(host, 0)
+        const sourcePanel = () => (fromRow ? panelOf(host) : lampPanel(host))
+        const siblingPanel = () => (fromRow ? lampPanel(host) : panelOf(host))
+        const resetIn = (panel: HTMLElement | null) =>
+          panel?.querySelector<HTMLButtonElement>(
+            '.cover-actions button:last-child',
+          )
+
+        await pressSibling()
+        expect(resetIn(siblingPanel())?.textContent).toBe('Reset to built-in')
+        await pressSibling()
+        await pressSource()
+        await press(need(resetIn(sourcePanel()), 'source Reset'))
+        await pressSource()
+        await pressSibling()
+        const pending = resetIn(siblingPanel())?.disabled
+        await pressSibling()
+
+        resetAnswered = true
+        await flush(() => reset.resolve({ cover: null, custom_cover: false }))
+        await pressSibling()
+        expect(siblingPanel()?.textContent).toContain(
+          'Cover detail unavailable',
+        )
+        expect(resetIn(siblingPanel())?.textContent).toBe('Upload cover')
+        expect(resetIn(siblingPanel())?.disabled).toBe(false)
+        expect(pending).toBe(true)
+      },
+    )
 
     it('reads a book’s detail anew in its grid panel after a pick in its Continue card’s panel, so the grid’s panel shows the copy picked', async () => {
       let picked: string | undefined

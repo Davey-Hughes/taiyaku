@@ -1098,17 +1098,16 @@ async fn serve_page(
     // cache hit, a whole file read: `cover::cached_or_generated_page` probes
     // its cache on the blocking pool too.
     //
-    // A miss reads the member once, whether the page is then resized or
-    // already fits; a reading page that fits waits for no permit (O111), and
-    // a library cover takes one before it fetches.
+    // A miss reads the member once. A reading page with a remembered or
+    // cheap fit bypasses the permit (O111); a cold AVIF probe needs one.
+    // A library cover takes its permit before it fetches.
     //
     // `PageSource` stays synchronous deliberately. The boundary belongs here,
     // where there is exactly one of it, rather than in each implementation.
     let fetched = match long_edge {
-        // A page whose size is not yet known to fit: the cache, or the page
-        // resized, or the page itself once its header says it fits. A library
-        // cover always comes this way, so it takes its permit before it reads
-        // page 0, remembered size or not (`cached_or_generated_page`).
+        // A reading page without a remembered fit: the cached resize, a new
+        // resize, or the original once the probe finds it fits. A library
+        // cover always comes this way and takes a permit on a cache miss.
         Some(edge)
             if priority == crate::limit::Priority::Background
                 || !crate::cover::cached_fits_within(&sha256, offset, edge) =>
@@ -2786,9 +2785,17 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         ),
         (
             "/api/library/series/{id}/cover",
-            get(crate::library_api::cover),
+            get(crate::custom_covers::get_series_cover),
         ),
         ("/api/library/works/{slug}", get(crate::library_api::work)),
+        (
+            "/api/library/works/{slug}/cover",
+            get(crate::custom_covers::get_work_cover),
+        ),
+        (
+            "/api/library/works/{slug}/{edition}/cover",
+            get(crate::custom_covers::get_edition_cover),
+        ),
         ("/api/library/search", get(crate::library_api::search)),
         ("/api/library/status", get(crate::library_api::status)),
         (
@@ -2868,6 +2875,30 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         (
             "/api/library/members/{id}",
             axum::routing::patch(crate::metadata::patch_member),
+        ),
+        (
+            "/api/library/series/{id}/cover",
+            axum::routing::put(crate::custom_covers::put_series_cover)
+                .delete(crate::custom_covers::delete_series_cover)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::cover::MAX_CUSTOM_COVER_BYTES,
+                )),
+        ),
+        (
+            "/api/library/works/{slug}/cover",
+            axum::routing::put(crate::custom_covers::put_work_cover)
+                .delete(crate::custom_covers::delete_work_cover)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::cover::MAX_CUSTOM_COVER_BYTES,
+                )),
+        ),
+        (
+            "/api/library/works/{slug}/{edition}/cover",
+            axum::routing::put(crate::custom_covers::put_edition_cover)
+                .delete(crate::custom_covers::delete_edition_cover)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::cover::MAX_CUSTOM_COVER_BYTES,
+                )),
         ),
         // **Spec C3 §6's write-back, and the only route in this product that
         // modifies a file the user owns.** Guarded four ways —
@@ -3194,6 +3225,8 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
         ("/api/library/series/{id}", Filters),
         ("/api/library/series/{id}/cover", Filters),
         ("/api/library/works/{slug}", Filters),
+        ("/api/library/works/{slug}/cover", Filters),
+        ("/api/library/works/{slug}/{edition}/cover", Refuses),
         ("/api/library/search", Filters),
         ("/api/library/status", Filters),
         ("/api/library/marks", RefusesAndFilters),
@@ -3323,6 +3356,27 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
         ),
         (
             "/api/library/members/{id}",
+            GrantIndependent {
+                reason: "admin-only, and O86 drops an admin's root grant, so \
+                         no caller of this route holds one to refuse against",
+            },
+        ),
+        (
+            "/api/library/series/{id}/cover",
+            GrantIndependent {
+                reason: "admin-only, and O86 drops an admin's root grant, so \
+                         no caller of this route holds one to refuse against",
+            },
+        ),
+        (
+            "/api/library/works/{slug}/cover",
+            GrantIndependent {
+                reason: "admin-only, and O86 drops an admin's root grant, so \
+                         no caller of this route holds one to refuse against",
+            },
+        ),
+        (
+            "/api/library/works/{slug}/{edition}/cover",
             GrantIndependent {
                 reason: "admin-only, and O86 drops an admin's root grant, so \
                          no caller of this route holds one to refuse against",
@@ -3683,6 +3737,18 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/series/{id}", Narrows),
         ("/api/library/series/{id}/cover", Narrows),
         ("/api/library/works/{slug}", Narrows),
+        (
+            "/api/library/works/{slug}/cover",
+            NoPages {
+                reason: "serves an uploaded work custom cover rather than any edition's pages",
+            },
+        ),
+        (
+            "/api/library/works/{slug}/{edition}/cover",
+            NoPages {
+                reason: "serves an uploaded custom cover rather than the edition's pages",
+            },
+        ),
         ("/api/library/search", Narrows),
         ("/api/library/status", Narrows),
         ("/api/library/marks", Narrows),
@@ -3705,6 +3771,9 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/series/{id}", ADMIN),
         ("/api/library/editions/{id}", ADMIN),
         ("/api/library/members/{id}", ADMIN),
+        ("/api/library/series/{id}/cover", ADMIN),
+        ("/api/library/works/{slug}/cover", ADMIN),
+        ("/api/library/works/{slug}/{edition}/cover", ADMIN),
         ("/api/library/works/{slug}/stamp-comicinfo", ADMIN),
         ("/api/library/rules", ADMIN),
         ("/api/library/rules/{id}", ADMIN),

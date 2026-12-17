@@ -278,6 +278,7 @@ fn a_resolved_root_keeps_covers_and_thumbs_as_siblings() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     };
     let covers = state.cache_dir.clone();
     let thumbs = state.thumb_cache_dir();

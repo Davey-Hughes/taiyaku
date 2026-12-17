@@ -39,8 +39,11 @@ import {
 } from './library'
 import { messageOf } from './message'
 import { seriesPageRead } from './pageReads'
+import { entryOf } from './reads'
 import { useReseat } from './reseat'
 import { useKeptScroll } from './scrollKeeper'
+import { SeriesCoverPopover } from './SeriesCoverPopover'
+import { useSeriesCoverState } from './seriesCover'
 import { PageLoading } from './settingsLayout'
 import { useDocumentPaint } from './shell'
 import { useDocumentTitle } from './title'
@@ -270,6 +273,7 @@ export function Series() {
   // reader to find out why, and there is nothing on this screen that can tell
   // them.
   const mayDownload = useGate()?.who.can_download === true
+  const mayEdit = useGate()?.who.admin === true
   const { id } = useParams()
   const [params, setParams] = useSearchParams()
   const body = seriesPageRead(id, params)
@@ -370,6 +374,12 @@ export function Series() {
   const chosen = showEditionSelector
     ? editionIn(params, loaded?.works ?? [])
     : 'all'
+  const seriesCover = useSeriesCoverState({
+    scopeKey: body?.address,
+    series: loaded?.series,
+    libraryFiltered: params.has('library'),
+    scopedEntry: body && entryOf(body),
+  })
 
   return (
     <>
@@ -398,13 +408,37 @@ export function Series() {
           <div
             className="page-head"
             data-series-grid={layout !== 'table' ? '' : undefined}
+            data-series-cover-edit={mayEdit ? '' : undefined}
           >
             <h1>{loaded.series.title}</h1>
             {layout === 'table' ? (
-              <ViewMenu keys={SERIES_VIEW} />
+              mayEdit ? (
+                <div className="series-table-actions">
+                  <SeriesCoverPopover
+                    key={body?.address}
+                    series={loaded.series}
+                    state={seriesCover}
+                  />
+                  <ViewMenu keys={SERIES_VIEW} />
+                </div>
+              ) : (
+                <ViewMenu keys={SERIES_VIEW} />
+              )
             ) : (
               <div className="series-head-actions">
-                <SelectRow scope={selectionScope} selection={selection}>
+                <SelectRow
+                  scope={selectionScope}
+                  selection={selection}
+                  before={
+                    mayEdit ? (
+                      <SeriesCoverPopover
+                        key={body?.address}
+                        series={loaded.series}
+                        state={seriesCover}
+                      />
+                    ) : undefined
+                  }
+                >
                   <ViewMenu keys={SERIES_VIEW} />
                 </SelectRow>
               </div>

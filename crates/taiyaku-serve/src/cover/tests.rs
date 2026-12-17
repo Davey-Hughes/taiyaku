@@ -1556,7 +1556,7 @@ fn the_jpeg_of_a_jpeg_xl_page_is_encoded_above_the_cover_quality() {
         None,
         "the fixture: lossless.jxl has no JPEG to rebuild, so its JPEG is encoded"
     );
-    let decoded = decode_limited(page, "test").expect("lossless.jxl decodes");
+    let (decoded, _) = decode_limited(page, "test").expect("lossless.jxl decodes");
     assert!(
         !decoded.color().has_alpha(),
         "the fixture: lossless.jxl has no alpha, so both encode the same pixels"
@@ -2728,4 +2728,1302 @@ fn missing_cover_skips_cache_write_across_all_generators() {
         0,
         "missing cover must write no cache files"
     );
+}
+
+fn avif_of(width: u32, height: u32) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let page = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([channel(x % 256), channel(y % 256), 128])
+    });
+    let mut encoded = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut encoded, 10, 80)
+        .write_image(page.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    encoded
+}
+
+#[cfg(feature = "avif-dav1d")]
+async fn cold_avif_waits_for_a_generation_permit(priority: Priority) {
+    use crate::test_support::HeldPermits;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let dir = tempdir_for_test();
+    let original = avif_of(16, 16);
+    let fetched = original.clone();
+    let bound = Duration::from_secs(5);
+    let held = HeldPermits::every();
+    // The queue is process-wide; nextest isolates each priority case.
+    let before = GENERATION_LIMIT.waiting();
+    let request = super::cached_or_generated_page(dir.path(), "abc", 3, 16, None, priority, || {
+        Ok(Some(fetched))
+    });
+    tokio::pin!(request);
+    let observed = timeout(bound, async {
+        tokio::select! {
+            biased;
+            result = &mut request => Some(result),
+            () = async {
+                while GENERATION_LIMIT.waiting() <= before {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            } => None,
+        }
+    })
+    .await;
+    drop(held);
+
+    let early = observed.expect("AVIF request should queue or complete within the deadline");
+    let finished_early = early.is_some();
+    let result = match early {
+        Some(result) => result,
+        None => timeout(bound, &mut request)
+            .await
+            .expect("AVIF request should finish after permits are released"),
+    };
+    assert_eq!(ran(result), Ok(Some(Fitted::Original(original.clone()))));
+    assert!(
+        !finished_early,
+        "AVIF probe completed before a generation permit was released"
+    );
+    let fitted = super::cached_or_generated_page(dir.path(), "abc", 3, 8, None, priority, || {
+        Ok(Some(original))
+    })
+    .await;
+    let Some(Fitted::Resized(jpeg)) = ran(fitted).unwrap() else {
+        panic!("AVIF larger than the requested edge must be resized");
+    };
+    assert_eq!(image_dimensions(&jpeg), Ok((8, 8)));
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[tokio::test]
+async fn a_cold_active_avif_waits_for_a_generation_permit() {
+    cold_avif_waits_for_a_generation_permit(Priority::Active).await;
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[tokio::test]
+async fn a_cold_prefetch_avif_waits_for_a_generation_permit() {
+    cold_avif_waits_for_a_generation_permit(Priority::Prefetch).await;
+}
+
+#[test]
+fn validate_custom_cover_accepts_supported_formats() {
+    assert_eq!(MAX_CUSTOM_COVER_BYTES, 16 * 1024 * 1024);
+
+    let jpeg = page_of(16, 16, image::ImageFormat::Jpeg);
+    let png = page_of(16, 16, image::ImageFormat::Png);
+    let webp = page_of(16, 16, image::ImageFormat::WebP);
+    let gif = page_of(16, 16, image::ImageFormat::Gif);
+    let jxl_container = jxl_fixture("lossless.jxl");
+    let jxl_codestream = jxl_fixture("lossy.jxl");
+
+    for (label, bytes) in [
+        ("jpeg", jpeg.as_slice()),
+        ("png", png.as_slice()),
+        ("webp", webp.as_slice()),
+        ("gif", gif.as_slice()),
+        ("jxl container", jxl_container),
+        ("jxl codestream", jxl_codestream),
+    ] {
+        assert_eq!(
+            validate_custom_cover(bytes),
+            Ok(()),
+            "{label} must validate cleanly"
+        );
+    }
+
+    let avif = avif_of(16, 16);
+    let mut avis = avif.clone();
+    avis[8..12].copy_from_slice(b"avis");
+    let mut mif1_avif = avif.clone();
+    mif1_avif[8..12].copy_from_slice(b"mif1");
+    let box_end = u32::from_be_bytes(mif1_avif[0..4].try_into().unwrap()) as usize;
+    if !mif1_avif[16..box_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|b| b == b"avif")
+    {
+        mif1_avif[16..20].copy_from_slice(b"avif");
+    }
+
+    #[cfg(feature = "avif-dav1d")]
+    {
+        for (label, bytes) in [
+            ("avif", avif.as_slice()),
+            ("mif1+avif", mif1_avif.as_slice()),
+        ] {
+            assert_eq!(
+                validate_custom_cover(bytes),
+                Ok(()),
+                "{label} must validate under avif-dav1d"
+            );
+        }
+        // `avis` names an AVIF image sequence (`moov`), so a single-frame `meta` payload is sniffed
+        // as AVIF (not UnsupportedMediaType) and rejected as InvalidImage.
+        assert!(
+            matches!(
+                validate_custom_cover(&avis),
+                Err(CustomCoverReject::InvalidImage(_))
+            ),
+            "avis without moov must be sniffed as AVIF and rejected as InvalidImage"
+        );
+    }
+
+    #[cfg(not(feature = "avif-dav1d"))]
+    for (label, bytes) in [
+        ("avif", avif.as_slice()),
+        ("avis", avis.as_slice()),
+        ("mif1+avif", mif1_avif.as_slice()),
+    ] {
+        match validate_custom_cover(bytes) {
+            Err(CustomCoverReject::UnsupportedMediaType(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("avif"),
+                    "{label}: message must mention AVIF: {msg}"
+                );
+            }
+            other => panic!("{label}: expected UnsupportedMediaType, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn validate_custom_cover_rejects_empty_unsupported_and_corrupt_inputs() {
+    assert_eq!(validate_custom_cover(b""), Err(CustomCoverReject::Empty));
+
+    let bmp = page_of(16, 16, image::ImageFormat::Bmp);
+    let tiff = page_of(16, 16, image::ImageFormat::Tiff);
+    let heic_ftyp = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic";
+    for (label, bytes) in [
+        (
+            "svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".as_slice(),
+        ),
+        ("html", b"<!DOCTYPE html><html></html>".as_slice()),
+        ("pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".as_slice()),
+        ("plain text", b"not an image at all".as_slice()),
+        ("bmp", bmp.as_slice()),
+        ("tiff", tiff.as_slice()),
+        ("mif1 heic", heic_ftyp.as_slice()),
+    ] {
+        assert!(
+            matches!(
+                validate_custom_cover(bytes),
+                Err(CustomCoverReject::UnsupportedMediaType(_))
+            ),
+            "{label} must be rejected as UnsupportedMediaType"
+        );
+    }
+
+    for (label, bytes) in [
+        (
+            "corrupt jpeg",
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00".as_slice(),
+        ),
+        (
+            "corrupt png",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00".as_slice(),
+        ),
+        ("corrupt webp", b"RIFF\x10\x00\x00\x00WEBPVP8 ".as_slice()),
+        ("corrupt gif", b"GIF89a\x01\x00".as_slice()),
+        ("corrupt jxl", b"\xff\x0a\x00\x00".as_slice()),
+        ("jxl bomb", jxl_fixture("bomb.jxl")),
+    ] {
+        assert!(
+            matches!(
+                validate_custom_cover(bytes),
+                Err(CustomCoverReject::InvalidImage(_))
+            ),
+            "{label} must be rejected as InvalidImage"
+        );
+    }
+
+    #[cfg(feature = "avif-dav1d")]
+    assert!(
+        matches!(
+            validate_custom_cover(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avif"),
+            Err(CustomCoverReject::InvalidImage(_))
+        ),
+        "corrupt avif must be rejected as InvalidImage under avif-dav1d"
+    );
+}
+
+fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32fast::hash(&crc_input).to_be_bytes());
+    out
+}
+
+fn png_dimension_bomb(width: u32, height: u32) -> Vec<u8> {
+    let mut png = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x9c]));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    png
+}
+
+fn with_avif_ispe_dimensions(avif: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = avif.to_vec();
+    let offset = out
+        .windows(12)
+        .position(|w| w[0..4] == 20u32.to_be_bytes() && &w[4..8] == b"ispe")
+        .expect("avif fixture contains 20-byte ispe box");
+    out[offset + 12..offset + 16].copy_from_slice(&width.to_be_bytes());
+    out[offset + 16..offset + 20].copy_from_slice(&height.to_be_bytes());
+    out
+}
+
+struct TestBitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+impl TestBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bits(&mut self, value: u64, count: u8) {
+        for shift in (0..count).rev() {
+            let bit = ((value >> shift) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.bits_in_cur += 1;
+            if self.bits_in_cur == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits_in_cur = 0;
+            }
+        }
+    }
+
+    fn finish_with_trailing_bits(mut self) -> Vec<u8> {
+        self.write_bits(1, 1);
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+fn write_uleb128(mut value: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn encode_av1_seq_hdr_obu(
+    profile: u8,
+    width: u32,
+    height: u32,
+    high_bitdepth: bool,
+    twelve_bit: bool,
+    mono_chrome: bool,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    full_header: bool,
+) -> Vec<u8> {
+    let mut bw = TestBitWriter::new();
+    bw.write_bits(u64::from(profile), 3);
+    bw.write_bits(1, 1); // still_picture
+    bw.write_bits(u64::from(!full_header), 1); // reduced_still_picture_header
+    if full_header {
+        bw.write_bits(1, 1); // timing_info_present_flag
+        bw.write_bits(1, 32); // num_units_in_display_tick
+        bw.write_bits(1, 32); // time_scale
+        bw.write_bits(1, 1); // equal_picture_interval
+        bw.write_bits(0b010, 3); // uvlc(1): 1 zero, stop bit 1, 0 => value 1
+        bw.write_bits(1, 1); // decoder_model_info_present_flag
+        bw.write_bits(4, 5); // buffer_delay_length_minus_1 = 4 (5 bits)
+        bw.write_bits(1, 32); // num_units_in_decoding_tick
+        bw.write_bits(0, 5); // buffer_removal_time_length_minus_1
+        bw.write_bits(0, 5); // frame_presentation_time_length_minus_1
+        bw.write_bits(1, 1); // initial_display_delay_present_flag
+        bw.write_bits(1, 5); // operating_points_cnt_minus_1 = 1 (2 ops)
+        for _ in 0..2 {
+            bw.write_bits(0, 12); // operating_point_idc
+            bw.write_bits(8, 5); // seq_level_idx > 7
+            bw.write_bits(0, 1); // seq_tier
+            bw.write_bits(1, 1); // decoder_model_present_for_this_op
+            bw.write_bits(0, 5); // decoder_buffer_delay
+            bw.write_bits(0, 5); // encoder_buffer_delay
+            bw.write_bits(0, 1); // low_delay_mode_flag
+            bw.write_bits(1, 1); // initial_display_delay_present_for_this_op
+            bw.write_bits(0, 4); // initial_display_delay_minus_1
+        }
+    } else {
+        bw.write_bits(0, 5); // seq_level_idx[0]
+    }
+    bw.write_bits(15, 4); // frame_width_bits_minus_1 (16 bits)
+    bw.write_bits(15, 4); // frame_height_bits_minus_1 (16 bits)
+    bw.write_bits(u64::from(width - 1), 16);
+    bw.write_bits(u64::from(height - 1), 16);
+    if full_header {
+        bw.write_bits(0, 1); // frame_id_numbers_present_flag
+    }
+    bw.write_bits(0, 3); // superblock, filter_intra, intra_edge_filter
+    if full_header {
+        bw.write_bits(0, 4); // interintra..dual_filter
+        bw.write_bits(1, 1); // enable_order_hint
+        bw.write_bits(0, 2); // jnt_comp, ref_frame_mvs
+        bw.write_bits(1, 1); // seq_choose_screen_content_tools
+        bw.write_bits(1, 1); // seq_choose_integer_mv
+        bw.write_bits(7, 3); // order_hint_bits_minus_1
+    }
+    bw.write_bits(0, 3); // enable_superres, cdef, restoration
+    bw.write_bits(u64::from(high_bitdepth), 1);
+    if profile == 2 && high_bitdepth {
+        bw.write_bits(u64::from(twelve_bit), 1);
+    }
+    if profile != 1 {
+        bw.write_bits(u64::from(mono_chrome), 1);
+    }
+    bw.write_bits(0, 1); // color_description_present_flag
+    bw.write_bits(1, 1); // color_range
+    if !mono_chrome {
+        if profile == 2 && high_bitdepth && twelve_bit {
+            bw.write_bits(u64::from(subsampling_x), 1);
+            if subsampling_x {
+                bw.write_bits(u64::from(subsampling_y), 1);
+            }
+        }
+        let sub_x = if profile == 0 {
+            true
+        } else if profile == 1 {
+            false
+        } else if high_bitdepth && twelve_bit {
+            subsampling_x
+        } else {
+            true
+        };
+        let sub_y = if profile == 0 {
+            true
+        } else if profile == 1 {
+            false
+        } else if high_bitdepth && twelve_bit {
+            subsampling_x && subsampling_y
+        } else {
+            false
+        };
+        if sub_x && sub_y {
+            bw.write_bits(0, 2); // chroma_sample_position
+        }
+    }
+    bw.write_bits(0, 1); // separate_uv_delta_q
+    bw.write_bits(0, 1); // film_grain_params_present
+    let payload = bw.finish_with_trailing_bits();
+
+    let mut obu = vec![0x0a]; // OBU_SEQUENCE_HEADER (type 1), has_size = 1
+    write_uleb128(payload.len(), &mut obu);
+    obu.extend_from_slice(&payload);
+    obu
+}
+
+fn bmff_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&(8 + payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn full_box(kind: &[u8; 4], version: u8, payload: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(4 + payload.len());
+    inner.extend_from_slice(&[version, 0, 0, 0]);
+    inner.extend_from_slice(payload);
+    bmff_box(kind, &inner)
+}
+
+fn build_test_avif(ispe_dims: (u32, u32), primary: &[u8], alpha: Option<&[u8]>) -> Vec<u8> {
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"avif");
+    ftyp.extend_from_slice(&0u32.to_be_bytes());
+    ftyp.extend_from_slice(b"avif");
+    ftyp.extend_from_slice(b"mif1");
+    let ftyp = bmff_box(b"ftyp", &ftyp);
+    build_test_avif_with_ftyp(&ftyp, ispe_dims, primary, alpha, None, &[])
+}
+
+fn build_test_avif_with_ftyp(
+    ftyp: &[u8],
+    ispe_dims: (u32, u32),
+    primary: &[u8],
+    alpha: Option<&[u8]>,
+    av1c_and_pixi: Option<(&[u8], &[u8])>,
+    essential_primary_properties: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut hdlr_payload = vec![0u8; 4];
+    hdlr_payload.extend_from_slice(b"pict");
+    hdlr_payload.extend_from_slice(&[0u8; 13]);
+    let hdlr = full_box(b"hdlr", 0, &hdlr_payload);
+    let pitm = full_box(b"pitm", 0, &1u16.to_be_bytes());
+
+    let infe = |id: u16| {
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(b"av01");
+        p.push(0);
+        full_box(b"infe", 2, &p)
+    };
+    let mut iinf_payload = Vec::new();
+    iinf_payload.extend_from_slice(&(if alpha.is_some() { 2u16 } else { 1u16 }).to_be_bytes());
+    iinf_payload.extend_from_slice(&infe(1));
+    if alpha.is_some() {
+        iinf_payload.extend_from_slice(&infe(2));
+    }
+    let iinf = full_box(b"iinf", 0, &iinf_payload);
+
+    let iref = if alpha.is_some() {
+        let mut auxl = Vec::new();
+        auxl.extend_from_slice(&2u16.to_be_bytes());
+        auxl.extend_from_slice(&1u16.to_be_bytes());
+        auxl.extend_from_slice(&1u16.to_be_bytes());
+        full_box(b"iref", 0, &bmff_box(b"auxl", &auxl))
+    } else {
+        Vec::new()
+    };
+
+    let (av1c, pixi) =
+        av1c_and_pixi.unwrap_or((&[0x81, 0x00, 0x0c, 0x00], &[0, 0, 0, 0, 3, 8, 8, 8]));
+    let av1c = bmff_box(b"av1C", av1c);
+    let mut ispe_payload = Vec::new();
+    ispe_payload.extend_from_slice(&ispe_dims.0.to_be_bytes());
+    ispe_payload.extend_from_slice(&ispe_dims.1.to_be_bytes());
+    let ispe = full_box(b"ispe", 0, &ispe_payload);
+    let pixi = bmff_box(b"pixi", pixi);
+    let mut ipco_payload = [av1c, ispe, pixi].concat();
+    if alpha.is_some() {
+        ipco_payload.extend_from_slice(&full_box(
+            b"auxC",
+            0,
+            b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0",
+        ));
+    }
+    for property in essential_primary_properties {
+        ipco_payload.extend_from_slice(property);
+    }
+    let ipco = bmff_box(b"ipco", &ipco_payload);
+
+    let mut ipma_payload = Vec::new();
+    ipma_payload.extend_from_slice(&(if alpha.is_some() { 2u32 } else { 1u32 }).to_be_bytes());
+    ipma_payload.extend_from_slice(&1u16.to_be_bytes());
+    let extra_count = u8::try_from(essential_primary_properties.len()).unwrap();
+    let primary_count = 3 + extra_count;
+    ipma_payload.extend_from_slice(&[primary_count, 1, 2, 3]);
+    for i in 0..extra_count {
+        let property_index = 4 + u8::from(alpha.is_some()) + i;
+        ipma_payload.push(0x80 | property_index);
+    }
+    if alpha.is_some() {
+        ipma_payload.extend_from_slice(&2u16.to_be_bytes());
+        ipma_payload.extend_from_slice(&[4, 1, 2, 3, 4]);
+    }
+    let ipma = full_box(b"ipma", 0, &ipma_payload);
+    let iprp = bmff_box(b"iprp", &[ipco, ipma].concat());
+
+    // Build placeholder iloc first to measure `meta` length cleanly, then fill offsets.
+    let make_iloc = |primary_off: u32, alpha_off: u32| {
+        let mut p = Vec::new();
+        p.push(0x44); // offset_size=4, length_size=4
+        p.push(0x00); // base_offset_size=0
+        p.extend_from_slice(&(if alpha.is_some() { 2u16 } else { 1u16 }).to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes()); // data_ref_idx
+        p.extend_from_slice(&1u16.to_be_bytes()); // extent_count
+        p.extend_from_slice(&primary_off.to_be_bytes());
+        p.extend_from_slice(&(primary.len() as u32).to_be_bytes());
+        if let Some(a) = alpha {
+            p.extend_from_slice(&2u16.to_be_bytes());
+            p.extend_from_slice(&0u16.to_be_bytes());
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&alpha_off.to_be_bytes());
+            p.extend_from_slice(&(a.len() as u32).to_be_bytes());
+        }
+        full_box(b"iloc", 0, &p)
+    };
+
+    let meta_fixed = [&hdlr[..], &pitm, &iinf, &iref, &iprp].concat();
+    let placeholder_iloc = make_iloc(0, 0);
+    let meta_len = 12 + meta_fixed.len() + placeholder_iloc.len();
+    let mdat_payload_offset = (ftyp.len() + meta_len + 8) as u32;
+    let iloc = make_iloc(
+        mdat_payload_offset,
+        mdat_payload_offset + primary.len() as u32,
+    );
+    let meta = full_box(b"meta", 0, &[meta_fixed, iloc].concat());
+
+    let mut mdat_payload = primary.to_vec();
+    if let Some(a) = alpha {
+        mdat_payload.extend_from_slice(a);
+    }
+    let mdat = bmff_box(b"mdat", &mdat_payload);
+
+    [ftyp.to_vec(), meta, mdat].concat()
+}
+
+#[cfg(feature = "avif-dav1d")]
+fn avif_with_shared_item_extents(items: u16, extents: u16, implicit: bool) -> Vec<u8> {
+    let coded = encode_av1_seq_hdr_obu(0, 16, 16, false, false, false, true, true, false);
+    let data = if implicit {
+        Vec::new()
+    } else {
+        [coded, [0x7a, 0, 0x7a, 0].repeat(256)].concat()
+    };
+    let idat = bmff_box(b"idat", &data);
+    let mut iinf = items.to_be_bytes().to_vec();
+    let mut iloc = vec![if implicit { 0 } else { 0x44 }, 0];
+    iloc.extend(items.to_be_bytes());
+    for id in 1..=items {
+        let mut infe = id.to_be_bytes().to_vec();
+        infe.extend(b"\0\0av01\0");
+        iinf.extend(full_box(b"infe", 2, &infe));
+        iloc.extend(id.to_be_bytes());
+        iloc.extend([0, 1, 0, 0]); // idat construction, local data reference
+        iloc.extend(extents.to_be_bytes());
+        if !implicit {
+            for _ in 0..extents {
+                iloc.extend(0u32.to_be_bytes());
+                iloc.extend(u32::try_from(idat.len() - 8).unwrap().to_be_bytes());
+            }
+        }
+    }
+    let meta = [
+        full_box(b"pitm", 0, &1u16.to_be_bytes()),
+        full_box(b"iinf", 0, &iinf),
+        full_box(b"iloc", 1, &iloc),
+        idat,
+    ];
+    [
+        bmff_box(b"ftyp", b"avif\0\0\0\0avifmif1"),
+        full_box(b"meta", 0, &meta.concat()),
+    ]
+    .concat()
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[test]
+fn avif_work_budget_counts_aliases_across_items() {
+    assert_eq!(
+        avif::check_decode_bounds(&avif_with_shared_item_extents(2, 2, false)),
+        Ok(())
+    );
+    // Four split items fit the budget if only inspection is charged.
+    for (items, extents) in [(4, 2), (24, 1)] {
+        assert_eq!(
+            avif::check_decode_bounds(&avif_with_shared_item_extents(items, extents, false)),
+            Err("AVIF: item data exceeds container work budget".to_string()),
+            "{items} items × {extents} extents"
+        );
+    }
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[test]
+fn avif_work_budget_counts_zero_width_extent_entries() {
+    // Implicit lengths may resolve to empty slices, with no on-disk entry per extent.
+    assert_eq!(
+        avif::check_decode_bounds(&avif_with_shared_item_extents(1, 2048, true)),
+        Err("AVIF: item data exceeds container work budget".to_string())
+    );
+}
+
+#[cfg(feature = "avif-dav1d")]
+fn avif_with_primary_properties(
+    encoded: &[u8],
+    dims: (u32, u32),
+    properties: &[Vec<u8>],
+) -> Vec<u8> {
+    fn payload<'a>(mut boxes: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
+        while !boxes.is_empty() {
+            let size = u32::from_be_bytes(boxes[..4].try_into().unwrap()) as usize;
+            let (container, rest) = boxes.split_at(size);
+            if &container[4..8] == kind {
+                return &container[8..];
+            }
+            boxes = rest;
+        }
+        panic!("missing AVIF fixture box {}", String::from_utf8_lossy(kind));
+    }
+
+    let primary = payload(encoded, b"mdat");
+    let meta = payload(encoded, b"meta");
+    let iprp = payload(&meta[4..], b"iprp");
+    let ipco = payload(iprp, b"ipco");
+    let av1c_and_pixi = Some((payload(ipco, b"av1C"), payload(ipco, b"pixi")));
+    let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+    build_test_avif_with_ftyp(&ftyp, dims, primary, None, av1c_and_pixi, properties)
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[tokio::test]
+async fn avif_orientation_is_applied_once_to_covers_and_resized_reader_pages() {
+    use image::ImageEncoder as _;
+
+    fn check_art(jpeg: &[u8], dims: (u32, u32), expected: [u8; 4], label: &str) {
+        let image = image::load_from_memory(jpeg).unwrap().into_luma8();
+        assert_eq!(image.dimensions(), dims, "{label}");
+        let (w, h) = dims;
+        let actual = [
+            (w / 4, h / 4),
+            (3 * w / 4, h / 4),
+            (w / 4, 3 * h / 4),
+            (3 * w / 4, 3 * h / 4),
+        ]
+        .map(|(x, y)| image.get_pixel(x, y)[0]);
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, e)| a.abs_diff(e) <= 12),
+            "{label}: expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    let dims = (96, 64);
+    let [tl, tr, bl, br] = [32, 96, 160, 224];
+    let input = image::RgbImage::from_fn(dims.0, dims.1, |x, y| {
+        let index = usize::from(x >= dims.0 / 2) + 2 * usize::from(y >= dims.1 / 2);
+        image::Rgb([[tl, tr, bl, br][index]; 3])
+    });
+    let mut encoded = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut encoded, 10, 90)
+        .write_image(
+            input.as_raw(),
+            dims.0,
+            dims.1,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    let dir = tempdir_for_test();
+
+    for (label, properties, upright, quadrants) in [
+        (
+            "rotate",
+            vec![bmff_box(b"irot", &[1])],
+            (64, 96),
+            [tr, br, tl, bl],
+        ),
+        (
+            "mirror",
+            vec![bmff_box(b"imir", &[1])],
+            (96, 64),
+            [tr, tl, br, bl],
+        ),
+        (
+            "rotate then mirror",
+            vec![bmff_box(b"irot", &[1]), bmff_box(b"imir", &[1])],
+            (64, 96),
+            [br, tr, bl, tl],
+        ),
+    ] {
+        let avif = avif_with_primary_properties(&encoded, dims, &properties);
+        let shrunk = (upright.0 / 2, upright.1 / 2);
+        check_art(&thumbnail_at(&avif, 96).unwrap(), upright, quadrants, label);
+        check_art(&thumbnail_at(&avif, 48).unwrap(), shrunk, quadrants, label);
+
+        let original =
+            super::cached_or_generated_page(dir.path(), label, 0, 96, None, Priority::Active, {
+                let avif = avif.clone();
+                move || Ok(Some(avif))
+            })
+            .await;
+        assert_eq!(ran(original), Ok(Some(Fitted::Original(avif.clone()))));
+        let resized = super::cached_or_generated_page(
+            dir.path(),
+            label,
+            0,
+            48,
+            None,
+            Priority::Active,
+            || Ok(Some(avif)),
+        )
+        .await;
+        let Some(Fitted::Resized(jpeg)) = ran(resized).unwrap() else {
+            panic!("{label} should be resized");
+        };
+        check_art(&jpeg, shrunk, quadrants, label);
+    }
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[test]
+fn avif_with_an_essential_crop_is_rejected() {
+    let encoded = avif_of(16, 16);
+    // The displayed image is the centered 8×8 region of the 16×16 coded frame.
+    let aperture: Vec<_> = [8u32, 1, 8, 1, 0, 1, 0, 1]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let crop = bmff_box(b"clap", &aperture);
+    let control = avif_with_primary_properties(&encoded, (16, 16), &[]);
+    let cropped = avif_with_primary_properties(&encoded, (16, 16), &[crop]);
+
+    assert_eq!(validate_custom_cover(&control), Ok(()));
+    let result = validate_custom_cover(&cropped);
+    assert!(
+        matches!(result, Err(CustomCoverReject::InvalidImage(_))),
+        "an unsupported essential crop must not validate as an uncropped cover: {result:?}"
+    );
+}
+
+#[cfg(feature = "avif-dav1d")]
+#[test]
+fn avif_without_a_picture_errors_and_releases_generation_permits() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let dir = tempdir_for_test();
+    let frameless = build_test_avif(
+        (16, 16),
+        &encode_av1_seq_hdr_obu(0, 16, 16, false, false, false, true, true, false),
+        None,
+    );
+    let upload_bytes = frameless.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        timeout(Duration::from_secs(5), async {
+            let permit = GENERATION_LIMIT.acquire(Priority::Background).await;
+            let upload = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                validate_custom_cover(&upload_bytes)
+            })
+            .await;
+            let page = super::cached_or_generated_page(
+                dir.path(),
+                "frameless",
+                0,
+                16,
+                None,
+                Priority::Active,
+                || Ok(Some(frameless)),
+            )
+            .await;
+            // Every permit must still be available after both error paths.
+            let mut all = Vec::new();
+            for _ in 0..super::MAX_CONCURRENT_GENERATIONS {
+                all.push(GENERATION_LIMIT.acquire(Priority::Active).await);
+            }
+            (upload, page)
+        })
+        .await
+    });
+    // Do not wait indefinitely on a stuck blocking decoder if this regresses.
+    runtime.shutdown_background();
+    let (upload, page) = result.expect("decode and permit reuse must finish");
+    let reason = "Avif decoder requested more data than the image contains";
+    let upload = upload.unwrap();
+    assert!(
+        matches!(&upload, Err(CustomCoverReject::InvalidImage(message)) if message.contains(reason)),
+        "{upload:?}"
+    );
+    assert!(ran(page).unwrap_err().contains(reason));
+}
+
+#[test]
+fn validate_custom_cover_and_decode_reject_over_max_decode_alloc_dimension_bombs() {
+    let dir = tempdir_for_test();
+
+    // PNG dimension bombs (16 GiB RGBA8 and 4 GiB RGBA8, both > 3 GiB MAX_DECODE_ALLOC).
+    for (label, dims) in [
+        ("png 65536x65536", (65536, 65536)),
+        ("png 32768x32768", (32768, 32768)),
+    ] {
+        let png_bomb = png_dimension_bomb(dims.0, dims.1);
+        match validate_custom_cover(&png_bomb) {
+            Err(CustomCoverReject::InvalidImage(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("memory"),
+                    "{label}: expected memory limit message, got: {msg}"
+                );
+            }
+            other => panic!("{label}: expected InvalidImage, got {other:?}"),
+        }
+        let generated = ran(run(super::cached_or_generated_at(
+            dir.path(),
+            label,
+            LONG_EDGE,
+            Priority::Active,
+            move || Ok(Some(png_bomb)),
+        )));
+        assert!(generated.is_err(), "{label}: resize must also reject bomb");
+    }
+
+    let valid_avif = avif_of(16, 16);
+    let ispe_bomb = with_avif_ispe_dimensions(&valid_avif, 65536, 65536);
+    let seq_8bit_bomb = build_test_avif(
+        (16, 16),
+        &encode_av1_seq_hdr_obu(0, 65536, 65536, false, false, false, true, true, false),
+        None,
+    );
+    let seq_full_hdr_bomb = build_test_avif(
+        (16, 16),
+        &encode_av1_seq_hdr_obu(0, 32768, 32768, false, false, false, true, true, true),
+        None,
+    );
+    // 16000x16000 12-bit 4:4:4 + alpha: output alone is ~2.05 GB (< 3 GiB), while decoded planar
+    // YUV + alpha + Rgba16 output reaches ~4.10 GB (> 3 GiB MAX_DECODE_ALLOC).
+    let seq_12bit_i444_alpha_bomb = build_test_avif(
+        (16, 16),
+        &encode_av1_seq_hdr_obu(2, 16000, 16000, true, true, false, false, false, false),
+        Some(&encode_av1_seq_hdr_obu(
+            0, 16000, 16000, true, false, true, true, true, false,
+        )),
+    );
+    let alpha_only_bomb = build_test_avif(
+        (16, 16),
+        &encode_av1_seq_hdr_obu(0, 16, 16, false, false, false, true, true, false),
+        Some(&encode_av1_seq_hdr_obu(
+            0, 65536, 65536, false, false, true, true, true, false,
+        )),
+    );
+
+    #[cfg(feature = "avif-dav1d")]
+    {
+        for (label, bomb) in [
+            ("avif ispe bomb", ispe_bomb),
+            ("avif seq hdr 8bit bomb", seq_8bit_bomb),
+            ("avif seq hdr full-header bomb", seq_full_hdr_bomb),
+            ("avif 12bit 444 + alpha bomb", seq_12bit_i444_alpha_bomb),
+            ("avif alpha-only bomb", alpha_only_bomb),
+        ] {
+            match validate_custom_cover(&bomb) {
+                Err(CustomCoverReject::InvalidImage(msg)) => {
+                    assert!(
+                        msg.to_ascii_lowercase().contains("memory limit"),
+                        "{label}: expected pre-decode memory limit error, got: {msg}"
+                    );
+                }
+                other => panic!("{label}: expected InvalidImage, got {other:?}"),
+            }
+
+            let dims_err = image_dimensions(&bomb)
+                .expect_err(&format!("{label}: image_dimensions must reject bomb"));
+            assert!(
+                dims_err.to_ascii_lowercase().contains("memory limit"),
+                "{label}: image_dimensions expected memory limit error, got: {dims_err}"
+            );
+
+            let resize_err = ran(run(super::cached_or_generated_at(
+                dir.path(),
+                label,
+                LONG_EDGE,
+                Priority::Active,
+                move || Ok(Some(bomb)),
+            )))
+            .expect_err(&format!("{label}: cached_or_generated_at must reject bomb"));
+            assert!(
+                resize_err.to_ascii_lowercase().contains("memory limit"),
+                "{label}: cached_or_generated_at expected memory limit error, got: {resize_err}"
+            );
+        }
+
+        // Large valid corpus dimensions (10200x14039 8-bit 4:2:0) fit within MAX_DECODE_ALLOC.
+        let under_cap_coded =
+            encode_av1_seq_hdr_obu(0, 10200, 14039, false, false, false, true, true, false);
+        let under_cap = build_test_avif((10200, 14039), &under_cap_coded, None);
+        assert_eq!(
+            super::avif::check_decode_bounds(&under_cap),
+            Ok(()),
+            "10200x14039 8-bit 4:2:0 must fit within MAX_DECODE_ALLOC"
+        );
+
+        // Combined primary + alpha bound: each individual plane fits under 3 GiB, while
+        // primary (14500x14500 12-bit 4:4:4) + alpha together exceed MAX_DECODE_ALLOC.
+        let combined_alpha_bomb = build_test_avif(
+            (16, 16),
+            &encode_av1_seq_hdr_obu(2, 14500, 14500, true, true, false, false, false, false),
+            Some(&encode_av1_seq_hdr_obu(
+                0, 14500, 14500, true, false, true, true, true, false,
+            )),
+        );
+        assert!(
+            matches!(
+                validate_custom_cover(&combined_alpha_bomb),
+                Err(CustomCoverReject::InvalidImage(ref msg))
+                    if msg.to_ascii_lowercase().contains("memory limit")
+            ),
+            "combined primary + alpha exceeding MAX_DECODE_ALLOC must be rejected pre-decode"
+        );
+
+        // `obu_extension_flag = 1` + `obu_has_size_field = 0` bomb.
+        let seq_with_size =
+            encode_av1_seq_hdr_obu(0, 65536, 65536, false, false, false, true, true, false);
+        let mut ext_unsized_obu = vec![0x0c, 0x00]; // type 1, has_ext=1, has_size=0
+        ext_unsized_obu.extend_from_slice(&seq_with_size[2..]);
+        let ext_unsized_bomb = build_test_avif((16, 16), &ext_unsized_obu, None);
+        assert!(
+            matches!(
+                validate_custom_cover(&ext_unsized_bomb),
+                Err(CustomCoverReject::InvalidImage(ref msg))
+                    if msg.to_ascii_lowercase().contains("memory limit")
+            ),
+            "extended unsized OBU sequence header bomb must be rejected pre-decode"
+        );
+
+        // Multi-extent `iloc` splitting the `OBU_SEQUENCE_HEADER` across two extents.
+        let split_at = seq_with_size.len() / 2;
+        let split_avif = {
+            let mut ftyp = Vec::new();
+            ftyp.extend_from_slice(b"avif");
+            ftyp.extend_from_slice(&0u32.to_be_bytes());
+            ftyp.extend_from_slice(b"avif");
+            ftyp.extend_from_slice(b"mif1");
+            let ftyp = bmff_box(b"ftyp", &ftyp);
+            let hdlr = full_box(b"hdlr", 0, &[&[0u8; 4][..], b"pict", &[0u8; 13]].concat());
+            let pitm = full_box(b"pitm", 0, &1u16.to_be_bytes());
+            let mut infe = Vec::new();
+            infe.extend_from_slice(&1u16.to_be_bytes());
+            infe.extend_from_slice(&0u16.to_be_bytes());
+            infe.extend_from_slice(b"av01\0");
+            let iinf = full_box(
+                b"iinf",
+                0,
+                &[&1u16.to_be_bytes()[..], &full_box(b"infe", 2, &infe)].concat(),
+            );
+            let make_split_iloc = |off1: u32, off2: u32| {
+                let mut p = vec![0x44, 0x00];
+                p.extend_from_slice(&1u16.to_be_bytes());
+                p.extend_from_slice(&1u16.to_be_bytes());
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&2u16.to_be_bytes());
+                p.extend_from_slice(&off1.to_be_bytes());
+                p.extend_from_slice(&(split_at as u32).to_be_bytes());
+                p.extend_from_slice(&off2.to_be_bytes());
+                p.extend_from_slice(&((seq_with_size.len() - split_at) as u32).to_be_bytes());
+                full_box(b"iloc", 0, &p)
+            };
+            let meta_fixed = [&hdlr[..], &pitm, &iinf].concat();
+            let iloc_len = make_split_iloc(0, 0).len();
+            let mdat_off = (ftyp.len() + 12 + meta_fixed.len() + iloc_len + 8) as u32;
+            let iloc = make_split_iloc(mdat_off, mdat_off + split_at as u32);
+            let meta = full_box(b"meta", 0, &[meta_fixed, iloc].concat());
+            let mdat = bmff_box(b"mdat", &seq_with_size);
+            [ftyp.to_vec(), meta, mdat].concat()
+        };
+        assert!(
+            matches!(
+                validate_custom_cover(&split_avif),
+                Err(CustomCoverReject::InvalidImage(ref msg))
+                    if msg.to_ascii_lowercase().contains("memory limit")
+            ),
+            "multi-extent iloc split sequence header bomb must be rejected pre-decode"
+        );
+    }
+
+    #[cfg(not(feature = "avif-dav1d"))]
+    for (label, bomb) in [
+        ("avif ispe bomb", ispe_bomb),
+        ("avif seq hdr 8bit bomb", seq_8bit_bomb),
+        ("avif seq hdr full-header bomb", seq_full_hdr_bomb),
+        ("avif 12bit 444 + alpha bomb", seq_12bit_i444_alpha_bomb),
+        ("avif alpha-only bomb", alpha_only_bomb),
+    ] {
+        assert!(
+            matches!(
+                validate_custom_cover(&bomb),
+                Err(CustomCoverReject::UnsupportedMediaType(_))
+            ),
+            "{label}: default build must still report UnsupportedMediaType"
+        );
+    }
+}
+
+#[test]
+fn cached_or_generated_at_resizes_and_orients_custom_covers_across_cover_edges() {
+    use image::metadata::Orientation;
+
+    let dir = tempdir_for_test();
+    assert_eq!(
+        cache_path_at(dir.path(), "same-key", LONG_EDGE, None),
+        cache_path(dir.path(), "same-key", None)
+    );
+
+    let oriented_jpeg = with_exif_orientation(&marked_jpeg(800, 1200), 6);
+    let png = page_of(800, 1200, image::ImageFormat::Png);
+    let webp = page_of(800, 1200, image::ImageFormat::WebP);
+
+    let inputs = [
+        ("exif-jpeg", oriented_jpeg, true),
+        ("png", png, false),
+        ("webp", webp, false),
+        #[cfg(feature = "avif-dav1d")]
+        ("avif", avif_of(780, 16), false),
+    ];
+
+    for (kind, bytes, check_exif) in inputs {
+        let sha = format!("custom-{kind}");
+        for edge in COVER_LONG_EDGES {
+            let generated = ran(run(super::cached_or_generated_at(
+                dir.path(),
+                &sha,
+                edge,
+                Priority::Active,
+                {
+                    let bytes = bytes.clone();
+                    move || Ok(Some(bytes))
+                },
+            )))
+            .unwrap_or_else(|e| panic!("{kind} at {edge}: {e}"))
+            .expect("custom cover bytes");
+
+            assert!(whole_jpeg(&generated), "{kind} at {edge}: whole JPEG");
+            let decoded = image::load_from_memory(&generated).unwrap();
+            assert_eq!(
+                decoded.width().max(decoded.height()),
+                edge,
+                "{kind} at {edge}: long edge"
+            );
+            if check_exif {
+                assert_eq!(marks_of(&generated), drawn_marks(6), "{kind} at {edge}");
+                assert_eq!(
+                    exif_of(&generated),
+                    (Orientation::NoTransforms, false),
+                    "{kind} at {edge}: no EXIF"
+                );
+                assert!(
+                    decoded.width() > decoded.height(),
+                    "{kind} at {edge}: orientation 6 turns 800x1200 to landscape"
+                );
+            }
+
+            let expected_path = cache_path_at(dir.path(), &sha, edge, None);
+            assert_eq!(
+                std::fs::read(&expected_path).unwrap(),
+                generated,
+                "{kind} at {edge}: written to cache_path_at"
+            );
+
+            let hit = ran(run(super::cached_or_generated_at(
+                dir.path(),
+                &sha,
+                edge,
+                Priority::Active,
+                move || panic!("{kind} at {edge}: cache hit must not invoke fetch"),
+            )))
+            .unwrap()
+            .expect("cached cover");
+            assert_eq!(hit, generated, "{kind} at {edge}: cache hit matches");
+        }
+    }
+
+    // JXL covers (`lossy.jxl`, `alpha.jxl`) flow cleanly across all cover edges.
+    for (kind, bytes, expected_edge) in [
+        ("jxl-lossy", jxl_fixture("lossy.jxl"), 128),
+        ("jxl-alpha", jxl_fixture("alpha.jxl"), 128),
+    ] {
+        for edge in COVER_LONG_EDGES {
+            let generated = ran(run(super::cached_or_generated_at(
+                dir.path(),
+                kind,
+                edge,
+                Priority::Active,
+                move || Ok(Some(bytes.to_vec())),
+            )))
+            .unwrap_or_else(|e| panic!("{kind} at {edge}: {e}"))
+            .expect("custom jxl cover bytes");
+            assert!(whole_jpeg(&generated), "{kind} at {edge}: whole JPEG");
+            let decoded = image::load_from_memory(&generated).unwrap();
+            assert_eq!(
+                decoded.width().max(decoded.height()),
+                expected_edge,
+                "{kind} at {edge}: long edge"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_ftypavif_headers_never_bypass_avif_gate_or_bounds() {
+    let cases = [
+        (
+            "box_size=1 ftypavif trailing avif",
+            b"\x00\x00\x00\x01ftypavif\x00\x00\x00\x00avif".as_slice(),
+        ),
+        (
+            "box_size=1 ftypavif truncated",
+            b"\x00\x00\x00\x01ftypavif\x00\x00\x00\x00".as_slice(),
+        ),
+        (
+            "box_size=1 ftypavif non-avif payload",
+            b"\x00\x00\x00\x01ftypavif\x00\x00\x00\x00xxxx".as_slice(),
+        ),
+        (
+            "box_size=8 ftypavif",
+            b"\x00\x00\x00\x08ftypavif\x00\x00\x00\x00avif".as_slice(),
+        ),
+        (
+            "box_size=4 ftypavif",
+            b"\x00\x00\x00\x04ftypavif\x00\x00\x00\x00avif".as_slice(),
+        ),
+    ];
+
+    #[cfg(feature = "avif-dav1d")]
+    for (label, bytes) in cases {
+        match validate_custom_cover(bytes) {
+            Err(CustomCoverReject::InvalidImage(msg)) => {
+                assert!(
+                    msg.contains("AVIF:"),
+                    "{label}: expected pre-decode AVIF bounds error, got: {msg}"
+                );
+            }
+            other => panic!("{label}: expected InvalidImage, got {other:?}"),
+        }
+        let dims_err = image_dimensions(bytes).expect_err(&format!(
+            "{label}: image_dimensions must reject malformed AVIF"
+        ));
+        assert!(
+            dims_err.contains("AVIF:"),
+            "{label}: image_dimensions expected AVIF bounds error, got: {dims_err}"
+        );
+    }
+
+    #[cfg(not(feature = "avif-dav1d"))]
+    for (label, bytes) in cases {
+        match validate_custom_cover(bytes) {
+            Err(CustomCoverReject::UnsupportedMediaType(msg)) => {
+                assert!(
+                    msg.contains("avif-dav1d"),
+                    "{label}: expected avif-dav1d refusal, got: {msg}"
+                );
+            }
+            other => panic!("{label}: expected UnsupportedMediaType, got {other:?}"),
+        }
+    }
+}
+
+fn rewrite_ftyp_as_64bit(avif: &[u8], major: &[u8; 4]) -> Vec<u8> {
+    let ftyp_len = u32::from_be_bytes(avif[0..4].try_into().unwrap()) as usize;
+    assert_eq!(&avif[4..8], b"ftyp");
+    assert!(
+        ftyp_len >= 24,
+        "fixture ftyp box ({ftyp_len} bytes) too small for 64-bit rewrite"
+    );
+    let mut out = avif.to_vec();
+    out[0..4].copy_from_slice(&1u32.to_be_bytes());
+    out[4..8].copy_from_slice(b"ftyp");
+    out[8..16].copy_from_slice(&(ftyp_len as u64).to_be_bytes());
+    out[16..20].copy_from_slice(major);
+    out[20..24].copy_from_slice(&0u32.to_be_bytes());
+    out
+}
+
+fn extended_64bit_ftyp_box(major: &[u8; 4], compat: &[u8]) -> Vec<u8> {
+    let total_len = (24 + compat.len()) as u64;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(b"ftyp");
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(major);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(compat);
+    out
+}
+
+#[test]
+fn extended_64bit_ftyp_avif_and_bombs_follow_avif_bounds_check() {
+    let valid = avif_of(16, 16);
+    let valid_64_avif = rewrite_ftyp_as_64bit(&valid, b"avif");
+    let seq_bomb = encode_av1_seq_hdr_obu(0, 65536, 65536, false, false, false, true, true, false);
+    let bomb_64_avif = build_test_avif_with_ftyp(
+        &extended_64bit_ftyp_box(b"avif", b""),
+        (65536, 65536),
+        &seq_bomb,
+        None,
+        None,
+        &[],
+    );
+    let bomb_64_mif1 = build_test_avif_with_ftyp(
+        &extended_64bit_ftyp_box(b"mif1", b"avif"),
+        (65536, 65536),
+        &seq_bomb,
+        None,
+        None,
+        &[],
+    );
+    let heic_64 = extended_64bit_ftyp_box(b"mif1", b"heic");
+    assert!(super::is_avif(&valid_64_avif));
+    assert!(super::is_avif(&bomb_64_mif1));
+    assert!(!super::is_avif(&heic_64));
+    assert!(matches!(
+        validate_custom_cover(&heic_64),
+        Err(CustomCoverReject::UnsupportedMediaType(_))
+    ));
+
+    #[cfg(feature = "avif-dav1d")]
+    {
+        assert_eq!(
+            validate_custom_cover(&valid_64_avif),
+            Ok(()),
+            "64-bit ftyp avif must validate under avif-dav1d"
+        );
+
+        for (label, bomb) in [
+            ("64-bit ftyp avif bomb", bomb_64_avif.as_slice()),
+            ("64-bit ftyp mif1+avif bomb", bomb_64_mif1.as_slice()),
+        ] {
+            match validate_custom_cover(bomb) {
+                Err(CustomCoverReject::InvalidImage(msg)) => {
+                    assert!(
+                        msg.to_ascii_lowercase().contains("memory limit"),
+                        "{label}: expected memory limit error, got: {msg}"
+                    );
+                }
+                other => panic!("{label}: expected InvalidImage, got {other:?}"),
+            }
+            let dims_err = image_dimensions(bomb)
+                .expect_err(&format!("{label}: image_dimensions must reject bomb"));
+            assert!(
+                dims_err.to_ascii_lowercase().contains("memory limit"),
+                "{label}: image_dimensions expected memory limit error, got: {dims_err}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "avif-dav1d"))]
+    for (label, bytes) in [
+        ("64-bit ftyp avif", valid_64_avif.as_slice()),
+        ("64-bit ftyp avif bomb", bomb_64_avif.as_slice()),
+        ("64-bit ftyp mif1+avif bomb", bomb_64_mif1.as_slice()),
+    ] {
+        match validate_custom_cover(bytes) {
+            Err(CustomCoverReject::UnsupportedMediaType(msg)) => {
+                assert!(
+                    msg.contains("avif-dav1d"),
+                    "{label}: expected avif-dav1d refusal, got: {msg}"
+                );
+            }
+            other => panic!("{label}: expected UnsupportedMediaType, got {other:?}"),
+        }
+    }
 }

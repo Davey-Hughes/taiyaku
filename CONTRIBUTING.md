@@ -20,11 +20,12 @@ five jobs on the PR. It is the same gate several minutes earlier, and it is
 the reason a red PR is unusual rather than routine. It prints what it did
 **not** measure as its last line rather than a bare `all green`, so a skipped
 corpus, a missing `wasm-pack` or an absent `web/node_modules` is stated rather
-than assumed away. The gate needs libarchive's development files
-(`libarchive-dev` and `pkg-config` on Debian and Ubuntu, `libarchive` and
-`pkgconf` on Arch), because it builds with every feature on, RAR support among
-them, and it stops first, saying so, when they are missing; a plain `cargo
-build` does not need them.
+than assumed away. The gate needs development files for libarchive and dav1d 1.3.0 or newer
+(`libarchive-dev`, `libdav1d-dev`, and `pkg-config` on Debian and Ubuntu;
+`libarchive`, `dav1d`, and `pkgconf` on Arch; `dav1d` on Homebrew), because it
+builds with every feature on, RAR and AVIF custom cover support among them, and
+it stops first if either prerequisite is unmet; a plain `cargo build` does
+not need them.
 
 The lockfile check is mirrored too: `pnpm -C web install --frozen-lockfile
 --lockfile-only` verifies `package.json` and the lockfile agree without

@@ -63,6 +63,7 @@ describe('Licence’s texts', () => {
       ['hayro', 0],
       ['Foxit fonts', 0],
       ['Adobe CMaps', 0],
+      ['dav1d', 0],
       ['libarchive', 0],
     ])
     expect(overflow(host.querySelector('main'))).toBe(0)
@@ -114,6 +115,7 @@ describe('Licence’s texts', () => {
       ['hayro', width, 0],
       ['Foxit fonts', width, 0],
       ['Adobe CMaps', width, 0],
+      ['dav1d', width, 0],
       ['libarchive', width, 0],
     ])
     expect(overflow(host.querySelector('main'))).toBe(0)
@@ -139,6 +141,7 @@ const CONTENTS = [
   ['#hayro', 'hayro'],
   ['#foxit-fonts', 'Foxit fonts'],
   ['#adobe-cmaps', 'Adobe CMaps'],
+  ['#dav1d', 'dav1d'],
   ['#libarchive', 'libarchive'],
 ] as const
 
@@ -319,6 +322,7 @@ describe('Licence’s contents', () => {
         ['hayro (MIT OR Apache-2.0)', true],
         ['Foxit fonts (BSD-3-Clause)', true],
         ['Adobe CMaps (BSD-3-Clause)', true],
+        ['dav1d (BSD-2-Clause)', true],
         ['libarchive (BSD-2-Clause)', true],
       ])
       expect(overflow(host.querySelector('nav[aria-label="Contents"]'))).toBe(0)
@@ -684,6 +688,7 @@ describe('Licence’s links', () => {
       'hayro (MIT OR Apache-2.0)',
       'Foxit fonts (BSD-3-Clause)',
       'Adobe CMaps (BSD-3-Clause)',
+      'dav1d (BSD-2-Clause)',
       'libarchive (BSD-2-Clause)',
     ])
     if (pointer === 'fine') {

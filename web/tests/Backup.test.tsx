@@ -390,6 +390,9 @@ describe('Backup', () => {
     expect(told).toContain('Stop the server')
     expect(told).toContain('and any library.db-wal and library.db-shm, aside')
     expect(told).toContain('owned by the account the server runs as')
+    expect(told).toContain('does not include uploaded custom covers')
+    expect(told).toContain('copy its matching <db>.custom-covers/ directory')
+    expect(told).toContain('restore the matching snapshot and cover directory')
     expect(told).toContain(
       'One taken before a migration needs an image from before it as well',
     )

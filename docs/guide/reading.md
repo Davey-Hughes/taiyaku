@@ -101,8 +101,8 @@ for every account to `/about`. That page shows the commit (linked into the
 repository when the build has one), the source link, the OPDS catalog's
 address and each format taiyaku writes, with its version and a line saying
 what it is, and links on to `/about/licence`, which gives taiyaku's licence,
-the fonts', hayro's and the two works it carries, and libarchive's, each above
-its full text, under a list of contents linking to each.
+the fonts', hayro's and the two works it carries, dav1d's, and libarchive's,
+each above its full text, under a list of contents linking to each.
 
 If a Library switch stalls, press **Escape** to stay on the current Library.
 Select the destination again to retry without waiting for the abandoned
@@ -153,6 +153,21 @@ panel. That shift, including any reflow as the lookup font loads, leaves your
 bookmark where you were reading. If you scroll the text, turn a page, or go
 to a different place with the panel open, the reader keeps and saves your
 new position even if the font is still loading.
+
+In the series header, an administrator can open **Cover** and choose
+**Upload cover** or **Replace cover** to set artwork for the series.
+Choose **Reset to volume cover** to return to automatic series artwork.
+When the series is filtered to one library, the fallback comes from that
+library's volumes.
+
+In a volume's details, an administrator can use **Cover** to edit the whole
+work's cover or choose an edition when the volume has multiple editions.
+If the only edition has its own override, choose that edition and select
+**Reset to built-in** to remove the override and return to whole-work controls.
+If the same book appears in both Continue and the grid, its cover controls
+reflect your edits in either panel.
+For automatic series artwork, volumes with no cover are skipped when another
+volume has artwork. An explicitly selected cover volume keeps precedence.
 
 ### Moving between volumes
 

@@ -71,6 +71,7 @@ pub(crate) async fn on_the_library(
 
 /// One work as the browse screens render it.
 fn work_json(w: &browse::WorkCard) -> serde_json::Value {
+    let work_custom = w.custom_cover_sha256.as_deref();
     let editions: Vec<serde_json::Value> = w
         .editions
         .iter()
@@ -82,10 +83,7 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
                 "pages": e.pages,
                 "missing": e.missing,
                 "book": e.book,
-                "cover": e.page_zero_sha256.as_deref().map(|sha256| {
-                    let tag = e.page_zero_path.as_deref().and_then(crate::cover::render_tag);
-                    cover_address(&w.slug, &e.key, sha256, tag.as_deref())
-                }),
+                "cover": edition_cover_address(&w.slug, work_custom, e),
             });
             if let Some(author) = &e.author {
                 obj["author"] = serde_json::json!(author);
@@ -114,6 +112,92 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
     obj
 }
 
+fn custom_cover_version_param(sha256: &str) -> String {
+    uri_component(&crate::cover::custom_cover_version(sha256))
+}
+
+pub(crate) fn series_custom_cover_address(id: i64, sha256: &str) -> String {
+    format!(
+        "/api/library/series/{id}/cover?v={}",
+        custom_cover_version_param(sha256),
+    )
+}
+
+pub(crate) fn work_custom_cover_address(slug: &str, sha256: &str) -> String {
+    format!(
+        "/api/library/works/{}/cover?v={}",
+        uri_component(slug),
+        custom_cover_version_param(sha256),
+    )
+}
+
+pub(crate) fn edition_custom_cover_address(slug: &str, edition: &str, sha256: &str) -> String {
+    format!(
+        "/api/library/works/{}/{}/cover?v={}",
+        uri_component(slug),
+        uri_component(edition),
+        custom_cover_version_param(sha256),
+    )
+}
+
+fn resolve_edition_cover_address(
+    slug: &str,
+    edition: &str,
+    edition_custom: Option<&str>,
+    work_custom: Option<&str>,
+    page_zero_sha256: Option<&str>,
+    page_zero_path: Option<&str>,
+) -> Option<String> {
+    if let Some(sha256) = edition_custom {
+        return Some(edition_custom_cover_address(slug, edition, sha256));
+    }
+    if let Some(sha256) = work_custom {
+        return Some(work_custom_cover_address(slug, sha256));
+    }
+    page_zero_sha256.map(|sha256| {
+        let tag = page_zero_path.and_then(crate::cover::render_tag);
+        cover_address(slug, edition, sha256, tag.as_deref())
+    })
+}
+
+pub(crate) fn edition_cover_address(
+    work_slug: &str,
+    work_custom: Option<&str>,
+    edition: &browse::EditionCard,
+) -> Option<String> {
+    resolve_edition_cover_address(
+        work_slug,
+        &edition.key,
+        edition.custom_cover_sha256.as_deref(),
+        work_custom,
+        edition.page_zero_sha256.as_deref(),
+        edition.page_zero_path.as_deref(),
+    )
+}
+
+pub(crate) fn cover_target_address(target: &CoverTarget) -> Option<String> {
+    resolve_edition_cover_address(
+        &target.slug,
+        &target.edition,
+        target.edition_custom_cover_sha256.as_deref(),
+        target.work_custom_cover_sha256.as_deref(),
+        target.page_zero_sha256.as_deref(),
+        target.page_zero_path.as_deref(),
+    )
+}
+
+pub(crate) fn work_fallback_cover_address(w: &browse::WorkCard) -> Option<String> {
+    w.editions
+        .iter()
+        .find(|e| e.key == w.opens)
+        .and_then(|e| edition_cover_address(&w.slug, None, e))
+        .or_else(|| {
+            w.editions
+                .iter()
+                .find_map(|e| edition_cover_address(&w.slug, None, e))
+        })
+}
+
 /// `/api/works/{work}/{edition}/pages/0/thumb?v=…`, each segment and the
 /// version encoded by [`uri_component`].
 ///
@@ -137,7 +221,7 @@ fn cover_address(work: &str, edition: &str, sha256: &str, tag: Option<&str>) -> 
 /// `encodeURIComponent`'s set because the web client builds a work's page
 /// addresses with it, so the server's and the client's addresses for one
 /// work spell its segments alike. `opds::percent_encode` escapes `!*'()` too.
-fn uri_component(text: &str) -> String {
+pub(crate) fn uri_component(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -164,13 +248,11 @@ fn series_json(s: &browse::SeriesCard) -> serde_json::Value {
         "unread": s.unread,
         // `null` draws the missing-cover box, with no request: no edition of
         // the series is visible, or the one its cover is drawn from has no page.
-        "cover": s.cover.as_ref().and_then(|cover| {
-            let tag = cover.page_zero_path.as_deref().and_then(crate::cover::render_tag);
-            cover
-                .page_zero_sha256
-                .as_deref()
-                .map(|sha256| cover_address(&cover.slug, &cover.edition, sha256, tag.as_deref()))
-        }),
+        "cover": s
+            .custom_cover_sha256
+            .as_deref()
+            .map(|sha256| series_custom_cover_address(s.id, sha256))
+            .or_else(|| s.cover.as_ref().and_then(cover_target_address)),
     });
     if let Some(author) = &s.author {
         obj["author"] = serde_json::json!(author);
@@ -291,9 +373,11 @@ pub(crate) struct SeriesQuery {
 pub(crate) async fn one_series(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
     AxPath(id): AxPath<i64>,
     Query(query): Query<SeriesQuery>,
 ) -> Response {
+    let administers = crate::session::administers(&extensions);
     on_the_library(state, "the series", move |conn| {
         match browse::one_series(
             conn,
@@ -308,6 +392,9 @@ pub(crate) async fn one_series(
                     Err(why) => return failed("the series titles", &why),
                 };
                 let mut series = series_json(&card);
+                if administers {
+                    series["custom_cover"] = serde_json::json!(card.custom_cover_sha256.is_some());
+                }
                 series["titles"] = serde_json::json!(
                     titles
                         .iter()
@@ -375,6 +462,7 @@ pub(crate) async fn work(
                     })
                 }));
                 if administers {
+                    with_custom_covers(&mut body, &detail.card);
                     match matches::marks(conn, detail.card.id) {
                         Ok(marks) => with_marks(&mut body, &marks),
                         Err(why) => return failed("the work's content matches", &why),
@@ -399,6 +487,15 @@ pub(crate) async fn work(
         }
     })
     .await
+}
+
+fn with_custom_covers(body: &mut serde_json::Value, card: &browse::WorkCard) {
+    body["custom_cover"] = serde_json::json!(card.custom_cover_sha256.is_some());
+    if let Some(editions) = body["editions"].as_array_mut() {
+        for (edition, source) in editions.iter_mut().zip(&card.editions) {
+            edition["custom_cover"] = serde_json::json!(source.custom_cover_sha256.is_some());
+        }
+    }
 }
 
 /// `marks` written into `body`, a work as [`work_json`] renders it: on each
@@ -558,79 +655,6 @@ pub(crate) async fn search(
             .into_response(),
             Err(why) => failed("the search", &why),
         }
-    })
-    .await
-}
-
-/// `GET /api/library/series/{id}/cover`.
-///
-/// **A redirect, not a second cover pipeline.** `cover.rs` already generates
-/// and content-addresses an edition's first page, and the thumb route already
-/// caches it, guards it and sets its `Cache-Control`. Building a parallel path
-/// here would be a second implementation of all four, and spec C1 §5's own
-/// words are that a series cover *is* an edition cover — so this resolves
-/// which work stands for the series and hands the caller that work's existing
-/// thumbnail.
-///
-/// 307 rather than 301: which work stands for a series changes when C3 sets a
-/// cover, when a volume is added, or when a grant changes, and a permanent
-/// redirect would be cached past all three.
-///
-/// **`?w=` asks for the cover at that long edge instead of the 160 px tile** —
-/// O133. A phone's grid draws a cover at about 256 CSS px, 768 device pixels
-/// at 3×. The redirect carries a `w` that is one of `cover::COVER_LONG_EDGES`
-/// on to the tile route, which serves page 0 at that size; any other `w` gets
-/// the tile. Not the page route: it refuses an account without
-/// `can_stream`, and a download-only account must still see its
-/// shelf (`routes.rs::refuse_if_cannot_stream`).
-pub(crate) async fn cover(
-    State(state): State<Arc<ServeState>>,
-    Extension(principal): Extension<Principal>,
-    AxPath(id): AxPath<i64>,
-    Query(query): Query<Vec<(String, String)>>,
-) -> Response {
-    on_the_library(state, "the series cover", move |conn| {
-        let target = match browse::cover_work(conn, &principal.access, id) {
-            Ok(Some(target)) => target,
-            Ok(None) => {
-                return (StatusCode::NOT_FOUND, format!("series {id} has no cover"))
-                    .into_response();
-            }
-            Err(why) => return failed("the series cover", &why),
-        };
-
-        // **`target.edition`, not `work.hub`.** A grant can hide the hub:
-        // grant `Manga` (key `en`) and not `Manga (RAW)` (key `raw`, the
-        // hub). `target.edition` is one this caller may see (see
-        // `browse::cover_work` and `CoverTarget::edition`).
-        let CoverTarget {
-            slug,
-            edition,
-            page_zero_sha256,
-            ..
-        } = target;
-        if page_zero_sha256.is_none() {
-            return (StatusCode::NOT_FOUND, format!("series {id} has no cover")).into_response();
-        }
-        // Each segment encoded as `cover_address` encodes it: a slug or a key
-        // can hold a letter outside ASCII (O262), which a header cannot carry.
-        let tile = format!(
-            "/api/works/{}/{}/pages/0/thumb",
-            uri_component(&slug),
-            uri_component(&edition),
-        );
-        let location = match crate::routes::first_query_value(&query, "w")
-            .and_then(|w| w.parse::<u32>().ok())
-            .filter(|edge| crate::cover::COVER_LONG_EDGES.contains(edge))
-        {
-            Some(edge) => format!("{tile}?w={edge}"),
-            None => tile,
-        };
-        (
-            StatusCode::TEMPORARY_REDIRECT,
-            [(axum::http::header::LOCATION, location)],
-        )
-            .into_response()
     })
     .await
 }

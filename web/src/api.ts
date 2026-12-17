@@ -66,7 +66,7 @@ export function whenSignedOut(handler: () => void): void {
  * here — which is why `Gate.tsx` asks `me()` on load instead of waiting to be
  * told by a page that failed to draw.
  */
-const request = async (
+export const request = async (
   input: string,
   init?: RequestInit,
   isResponseCurrent?: () => boolean,

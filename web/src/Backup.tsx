@@ -178,17 +178,25 @@ export function Backup() {
               administrator-only.
             </p>
             <p>
-              <strong>Restore is out of band.</strong> Stop the server; move{' '}
-              <code>library.db</code>, and any <code>library.db-wal</code> and{' '}
-              <code>library.db-shm</code>, aside, since a <code>-wal</code> left
-              beside a restored file can be applied over it; move the backup in
-              as <code>library.db</code>, owned by the account the server runs
-              as; start it again. There is no restore button: a restore through
-              a running server would have to quiesce every writer in the
-              process, and that is not worth the failure modes it brings. One
-              taken before a migration needs an image from before it as well;
-              “Rolling back across a migration” in the repository’s
+              <strong>Restore is out of band.</strong> Stop the server and any
+              other writers; move <code>library.db</code>, and any{' '}
+              <code>library.db-wal</code> and <code>library.db-shm</code>,
+              aside, since a <code>-wal</code> left beside a restored file can
+              be applied over it; move the backup in as <code>library.db</code>,
+              owned by the account the server runs as. There is no restore
+              button. One taken before a migration needs an image from before it
+              as well; “Rolling back across a migration” in the repository’s
               docs/guide/server.md gives the steps.
+            </p>
+            <p>
+              The SQLite snapshot does not include uploaded custom covers. For a
+              full backup, stop the server and any other writers, take the
+              snapshot, and separately copy its matching{' '}
+              <code>&lt;db&gt;.custom-covers/</code> directory if present. When
+              restoring, move the existing cover directory aside with the
+              database files. If you saved the cover directory, restore the
+              matching snapshot and cover directory together before restarting.
+              If you rename the database, rename the cover directory to match.
             </p>
             <p>
               <strong>A sidecar export is not a backup.</strong> It writes five

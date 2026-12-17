@@ -1093,13 +1093,15 @@ fn replace_editions(
                 // and would otherwise overwrite a hand choice on the next pass.
                 "UPDATE edition
                     SET language = ?1, kind = ?2,
-                        language_hand = ?3, kind_hand = ?4
-                  WHERE id = ?5",
+                        language_hand = ?3, kind_hand = ?4,
+                        custom_cover_sha256 = ?5
+                  WHERE id = ?6",
                 rusqlite::params![
                     held.language,
                     held.kind,
                     held.language_hand,
                     held.kind_hand,
+                    held.custom_cover_sha256,
                     edition_id
                 ],
             )
@@ -1290,6 +1292,7 @@ struct HeldEdition {
     /// nothing standing in its way.
     language_hand: Option<String>,
     kind_hand: Option<String>,
+    custom_cover_sha256: Option<String>,
     /// `(person_id, role)` pairs — enough to reinsert each `credit` row
     /// verbatim without re-resolving the person by name.
     credits: Vec<(i64, String)>,
@@ -1312,7 +1315,7 @@ fn held_edition_meta(
     let mut stmt = conn
         .prepare(
             "SELECT id, key, label_hand, label_derived, language, kind,
-                    language_hand, kind_hand
+                    language_hand, kind_hand, custom_cover_sha256
              FROM edition WHERE work_id = ?1",
         )
         .map_err(|e| format!("preparing held edition metadata: {e}"))?;
@@ -1321,12 +1324,16 @@ fn held_edition_meta(
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
+                HeldEdition {
+                    label_hand: row.get(2)?,
+                    label_derived: row.get(3)?,
+                    language: row.get(4)?,
+                    kind: row.get(5)?,
+                    language_hand: row.get(6)?,
+                    kind_hand: row.get(7)?,
+                    custom_cover_sha256: row.get(8)?,
+                    credits: Vec::new(),
+                },
             ))
         })
         .map_err(|e| format!("querying held edition metadata: {e}"))?
@@ -1334,22 +1341,9 @@ fn held_edition_meta(
         .map_err(|e| format!("reading held edition metadata: {e}"))?;
 
     let mut out = HashMap::new();
-    for (edition_id, key, label_hand, label_derived, language, kind, language_hand, kind_hand) in
-        rows
-    {
-        let credits = held_credits(conn, edition_id)?;
-        out.insert(
-            key,
-            HeldEdition {
-                label_hand,
-                label_derived,
-                language,
-                kind,
-                language_hand,
-                kind_hand,
-                credits,
-            },
-        );
+    for (edition_id, key, mut held) in rows {
+        held.credits = held_credits(conn, edition_id)?;
+        out.insert(key, held);
     }
     Ok(out)
 }

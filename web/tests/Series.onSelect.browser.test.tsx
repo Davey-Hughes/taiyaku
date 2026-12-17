@@ -195,7 +195,7 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     })
   })
 
-  it('saves the typed title, then moves the panel, on Tab from the Title field to the next tile’s link', async () => {
+  it('saves the typed title, then moves the panel, on Tab past the panel’s controls to the next tile’s link', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const save = deferred<metadata.PatchResult>()
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
@@ -205,7 +205,9 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     // Off every tile, so that only focus chooses the panel.
     await real(() => mouse.moveTo(0, 0))
 
-    await real(() => userEvent.keyboard('{Tab}'))
+    // One Tab leaves the Title field (starting the save) onto Upload cover;
+    // the next leaves the panel onto the next tile's link.
+    await real(() => userEvent.keyboard('{Tab}{Tab}'))
     const next = tiles()[1].querySelector(':scope > .tile-body > a')
     expect({
       focused: document.activeElement === next,

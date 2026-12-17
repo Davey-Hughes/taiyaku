@@ -417,6 +417,7 @@ async fn a_single_member_edition_is_served_byte_for_byte() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router =
         crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
@@ -725,6 +726,7 @@ async fn a_directory_member_is_refused_not_streamed() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router =
         crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
@@ -1005,6 +1007,7 @@ async fn download_lying_edition(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router =
         crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
@@ -1232,6 +1235,7 @@ async fn a_single_member_directory_edition_is_generated_not_passed_through() {
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router =
         crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
@@ -2313,6 +2317,7 @@ mod member_formats {
             fingerprints: std::sync::Arc::default(),
             matches: std::sync::Arc::default(),
             dirs: Vec::new(),
+            custom_covers_dir: None,
         });
         let router =
             test_support::authenticating(crate::build_router(state.clone()), &state.library);

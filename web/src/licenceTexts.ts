@@ -2,9 +2,9 @@
  * The licence texts `/about/licence` draws (`Licence.tsx`), each bundled at
  * build from the file it is, so the page cannot drift from the files that
  * ship: the repository's own `LICENSE`, each `@fontsource` package's, the
- * one vendored beside the marks subset in `styles/fonts/`, libarchive's
- * `COPYING` in `licences/`, which must be the one from the libarchive
- * release the container image links, and beside it the three a build with
+ * one vendored beside the marks subset in `styles/fonts/`, libarchive's and
+ * dav1d's `COPYING` files in `licences/` from the releases the container
+ * image links, and beside them the three a build with
  * PDF support carries, each copied byte for byte from the crate
  * `Cargo.lock` pins: hayro's `LICENSE-MIT` (every hayro crate's is the
  * same), `hayro-font`'s `assets/LICENSE_FOXIT` and `hayro-cmap`'s
@@ -31,6 +31,7 @@ import sourceSerif4 from '@fontsource/source-serif-4/LICENSE?raw'
 import zenKakuGothicNew from '@fontsource/zen-kaku-gothic-new/LICENSE?raw'
 import taiyaku from '../../LICENSE?raw'
 import adobeCmaps from './licences/adobe-cmaps-LICENSE.txt?raw'
+import dav1d from './licences/dav1d-COPYING.txt?raw'
 import foxitFonts from './licences/foxit-fonts-LICENSE.txt?raw'
 import hayro from './licences/hayro-LICENSE-MIT.txt?raw'
 import libarchive from './licences/libarchive-COPYING.txt?raw'
@@ -39,6 +40,7 @@ import marks from './styles/fonts/OFL.txt?raw'
 export {
   adobeCmaps,
   atkinsonHyperlegible,
+  dav1d,
   dmSans,
   ebGaramond,
   foxitFonts,

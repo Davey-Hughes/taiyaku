@@ -37,16 +37,20 @@ library scan writes the cause to standard error.
 
 ## Building with RAR and PDF
 
-A plain `cargo build` reads no RAR and no PDF. The container image is built
-with both features on, as this command builds the binary:
+A plain `cargo build` reads no RAR and no PDF. Build the binary with the
+same optional format features as the container image:
 
 ```sh
-cargo build --release -p taiyaku-cli --features rar-libarchive,pdf-hayro
+cargo build --release --locked -p taiyaku-cli --features rar-libarchive,pdf-hayro,avif-dav1d
 ```
 
 `rar-libarchive` needs libarchive's development files (`libarchive-dev` and
-`pkg-config` on Debian and Ubuntu, `libarchive` and `pkgconf` on Arch); a
-plain `cargo build` does not.
+`pkg-config` on Debian and Ubuntu, `libarchive` and `pkgconf` on Arch).
+`avif-dav1d` needs dav1d 1.3.0 or newer, its development headers, and
+`pkg-config` (`libdav1d-dev` on Debian and Ubuntu, `dav1d` on Arch).
+It enables AVIF decoding for covers and for reader pages that need
+resizing or conversion. Full-size AVIF pages can still be served in
+their original format without the feature.
 
 ## PDF
 

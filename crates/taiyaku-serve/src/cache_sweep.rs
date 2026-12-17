@@ -462,13 +462,21 @@ fn list(dirs: &[PathBuf]) -> Result<Vec<Listed>, String> {
     Ok(listed)
 }
 
-/// The digests the store's members hold, the connection held for this one
-/// statement.
+/// The digests the store's members and custom covers hold, the connection held
+/// for this one statement.
 fn held(library: &taiyaku_library::Library) -> Result<HashSet<String>, String> {
     let failed = |error: rusqlite::Error| format!("could not read the held digests: {error}");
     let conn = library.conn();
     let mut statement = conn
-        .prepare("SELECT DISTINCT sha256 FROM member")
+        .prepare(
+            "SELECT sha256 FROM member
+             UNION
+             SELECT custom_cover_sha256 FROM series WHERE custom_cover_sha256 IS NOT NULL
+             UNION
+             SELECT custom_cover_sha256 FROM work WHERE custom_cover_sha256 IS NOT NULL
+             UNION
+             SELECT custom_cover_sha256 FROM edition WHERE custom_cover_sha256 IS NOT NULL",
+        )
         .map_err(failed)?;
     statement
         .query_map([], |row| row.get(0))

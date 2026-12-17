@@ -677,7 +677,7 @@ describe('a volume’s panel over the rows below (O283)', () => {
     expect(look(panel)).toEqual(look(view))
   })
 
-  it('holds the Title field, the stamp section, the alignment detail and ↓ Download, top to bottom, 12 px apart, the alignment detail bare', async () => {
+  it('holds the Title field, the stamp section, the cover section, the alignment detail and ↓ Download, top to bottom, 12 px apart, the alignment detail bare', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const { tiles } = await drawn({ width: 1280, who: STAMPER })
     const panel = await open(tiles[0])
@@ -685,6 +685,7 @@ describe('a volume’s panel over the rows below (O283)', () => {
     expect(parts.map((el) => el.className)).toEqual([
       'metadata-editor',
       'stamp-comicinfo',
+      'cover-editor',
       'edition-group',
       'get',
     ])
@@ -695,13 +696,14 @@ describe('a volume’s panel over the rows below (O283)', () => {
       expect.closeTo(12, 0),
       expect.closeTo(12, 0),
       expect.closeTo(12, 0),
+      expect.closeTo(12, 0),
     ])
 
     // The alignment detail drawn bare: it spans the panel's line, and its
     // text starts at its top-left corner, no border, padding or margin
     // between them.
-    const detail = rect(parts[2])
-    const text = rect(parts[2].firstElementChild)
+    const detail = rect(parts[3])
+    const text = rect(parts[3].firstElementChild)
     // From the panel's own box, not `clientWidth`, which is rounded.
     const outer = rect(panel)
     const style = getComputedStyle(panel)

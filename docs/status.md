@@ -192,12 +192,16 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 6718 tests, plus 7,599 in `web/`'s TypeScript — 2,612 in the `node`
-project and 4,987 in the `jsdom` one — and 3,852 cases run across 87 files
+Six crates, 6770 tests, plus 7,636 in `web/`'s TypeScript — 2,623 in the `node`
+project and 5,013 in the `jsdom` one — and 3,862 cases run across 87 files
 (99 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 56 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,
-`tower`, `tower-http` (feature `fs`, for `--web`, and since the reader hot-path PR `compression-gzip` and `compression-br`, for compressed JSON and text), `zstd` (since the same PR, for the books kept on disk, at the version `zip` already brings in), `brotli` and `flate2` (since the same PR, for the book document, compressed once and kept), `ureq`, `jxl-oxide` and `brotli-decompressor` (since O130, for JPEG XL pages) in the server, `tikv-jemallocator` in `taiyaku-cli` (since O349, the `taiyaku` binary's allocator, with its `background_threads` feature on Linux; jemalloc's C is built by `tikv-jemalloc-sys` with jemalloc's own `configure` and `make`), `rusqlite` (features `["backup", "bundled", "functions"]`,
+`tower`, `tower-http` (feature `fs`, for `--web`, and since the reader hot-path PR `compression-gzip` and `compression-br`, for compressed JSON and text), `zstd` (since the same PR, for the books kept on disk, at the version `zip` already brings in), `brotli` and `flate2` (since the same PR, for the book document, compressed once and kept), `ureq`, `jxl-oxide` and `brotli-decompressor` (since O130, for JPEG XL pages) in the server,
+`image-avif` in `taiyaku-serve` behind its optional `avif-dav1d` feature
+(a [pinned fork of `image`](ci.md) that links the system `libdav1d` 1.3.0
+or newer to decode AVIF covers and reader pages),
+`tikv-jemallocator` in `taiyaku-cli` (since O349, the `taiyaku` binary's allocator, with its `background_threads` feature on Linux; jemalloc's C is built by `tikv-jemalloc-sys` with jemalloc's own `configure` and `make`), `rusqlite` (features `["backup", "bundled", "functions"]`,
 compiling SQLite into the binary since O265, because no stable Debian release
 ships the SQLite that fixes RUSTSEC-2026-0459; the system libsqlite3 had been
 chosen on build time, measured at 1 m 43 s to build bundled against 3.06 s on a
@@ -279,7 +283,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Twenty-six of the 6718 are standing checks in
+`rayon` exactly as `align` already did. Twenty-six of the 6770 are standing checks in
 the corpus run (`corpus::`) — seventeen in `crates/taiyaku-cli` (ten in `src/corpus.rs`,
 three in `src/corpus/tests.rs` and four in `src/score_corpus.rs`; the three in
 `corpus/tests.rs` and two of `score_corpus.rs`'s, which run on fixtures, need

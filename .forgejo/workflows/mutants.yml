@@ -232,18 +232,18 @@ jobs:
           tar -xJf /tmp/node.tar.xz -C /opt
           ln -s /opt/node-v26.7.0-linux-x64/bin/node /usr/local/bin/node
           node --version
-      - name: Install strace and libarchive's headers
+      - name: Install strace, libarchive, and dav1d headers
         # strace for the same three O104 tests `ci.yml`'s test job installs it
         # for, and for a sharper reason here: they fail without it, so a sweep of
         # `taiyaku-read` or `taiyaku-library` would fail its baseline run and
         # report no verdict at all. See that step's comment for why apt.
-        # libarchive because `.cargo/mutants.toml` turns every feature on and
-        # `rar-libarchive` links it: without it no crate's baseline builds.
+        # libarchive and libdav1d because `.cargo/mutants.toml` turns every feature on:
+        # without them no crate's baseline builds.
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends strace libarchive-dev
+          apt-get install -y -qq --no-install-recommends strace libarchive-dev libdav1d-dev
           strace -V
-          pkg-config --modversion libarchive
+          pkg-config --modversion libarchive dav1d
       # One crate. `--gitignore=true` is inside the script; its header says why
       # it is not optional.
       - name: Sweep

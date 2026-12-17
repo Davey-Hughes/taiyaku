@@ -58,3 +58,26 @@ Restore is out of band on purpose: stop the server; move `library.db`, and any
 `library.db`, owned by the account the server runs as; start it. [Rolling back
 across a migration](server.md#rolling-back-across-a-migration) gives the
 container's steps, and why the `-wal` goes too.
+
+## Custom covers
+
+Uploaded custom covers live in `<db>.custom-covers/`, outside `--cache`. The
+directory name includes the database extension: `/data/library.db` uses
+`/data/library.db.custom-covers/`.
+The server syncs the cover file and its directory before committing the
+database reference.
+
+`taiyaku library backup` creates a SQLite snapshot without the cover files.
+For a full backup, stop the server and any other writers, then take the
+database snapshot and copy its matching cover directory before resuming
+writes. Keep the two copies together.
+
+On restore, move the existing cover directory aside along with the database
+files, then restore the matching snapshot and cover directory. If you rename
+the database on restore, rename its cover directory to match: `reading.db`
+uses `reading.db.custom-covers/`.
+
+If you tested the unpublished shared `custom-covers/` layout, copy its
+originals into each corresponding `<db>.custom-covers/` directory before
+starting the server. Taiyaku does not move or delete files from the old
+directory automatically.

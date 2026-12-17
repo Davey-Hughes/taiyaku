@@ -39,6 +39,11 @@ export interface EditionCard {
    */
   cover: string | null
   /**
+   * Whether this edition holds a custom cover of its own. Sent to an
+   * administrator by `work()` alone, and absent everywhere else.
+   */
+  custom_cover?: boolean
+  /**
    * The pair that joined this edition by content, and its V; `null` where
    * no join brought it in by its own file. Sent to an administrator by
    * `work()` alone, and absent everywhere else.
@@ -188,6 +193,11 @@ export interface WorkCard {
    * a series.
    */
   unread: boolean
+  /**
+   * Whether this work holds a custom cover of its own. Sent to an
+   * administrator by `work()` alone, and absent everywhere else.
+   */
+  custom_cover?: boolean
 }
 
 export interface WorkDetail extends WorkCard {
@@ -221,6 +231,11 @@ export interface SeriesCard {
    * the missing-cover box and asks for nothing.
    */
   cover: string | null
+  /**
+   * Whether this series holds a custom cover of its own. Sent to an
+   * administrator by `oneSeries()` alone, and absent everywhere else.
+   */
+  custom_cover?: boolean
 }
 
 /**

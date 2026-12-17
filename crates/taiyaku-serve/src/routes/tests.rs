@@ -1065,7 +1065,13 @@ async fn no_grant_check_stalls_the_runtime() {
 
     let (stalled, response) = the_runtime_stalls_on(
         &library,
-        crate::opds::cover(State(Arc::clone(&state)), edition(), granted()),
+        crate::opds::cover(
+            State(Arc::clone(&state)),
+            edition(),
+            Query(Vec::new()),
+            HeaderMap::new(),
+            granted(),
+        ),
     )
     .await;
     if stalled {
@@ -1255,6 +1261,8 @@ async fn no_grant_check_stalls_the_runtime() {
             Box::pin(crate::opds::cover(
                 State(Arc::clone(&state)),
                 edition(),
+                Query(Vec::new()),
+                HeaderMap::new(),
                 nothing(),
             )),
         ),
@@ -5318,6 +5326,7 @@ fn router_with_two_works_one_withheld(dir: &std::path::Path) -> (axum::Router, A
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = build_router(state.clone());
     (router, state)
@@ -5466,6 +5475,16 @@ async fn an_account_granted_only_a_library_with_no_dir_sees_nothing() {
         )
         .expect("puts the work in a series, beside a library with no directory");
         crate::test_support::grant_root(&conn, 1);
+        let png = crate::test_support::solid_image([40, 200, 40], 16, 16, image::ImageFormat::Png);
+        let sha = taiyaku_library::custom_cover::write_bytes(
+            state.custom_covers_dir.as_ref().unwrap(),
+            &png,
+        )
+        .expect("writes custom cover for grant check");
+        taiyaku_library::custom_cover::set_work_cover(&conn, "w", Some(&sha))
+            .expect("sets work custom cover");
+        taiyaku_library::custom_cover::set_edition_cover(&conn, "w", "raw", Some(&sha))
+            .expect("sets edition custom cover");
         crate::test_support::library_of_root(&conn, 1)
     };
     a_job_on_every_directory(&state);
@@ -6088,6 +6107,7 @@ fn router_over_a_scanned_work_under_a_withheld_root(
         fingerprints: Default::default(),
         matches: Default::default(),
         dirs: Vec::new(),
+        custom_covers_dir: None,
     });
     let router = build_router(state.clone());
     (router, state)

@@ -1636,16 +1636,55 @@
 .alignment-panel,
 .match-marks,
 .metadata-editor,
-.stamp-comicinfo {
+.stamp-comicinfo,
+.cover-editor {
   overflow-wrap: anywhere;
 }
 
-/* The alignment detail's text and the stamp section's heading keep no
+/* An open volume's cover upload and reset section, an administrator's only. */
+.cover-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cover-editor .cover-target {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-ui);
+}
+
+.cover-editor .cover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cover-editor .cover-note {
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.cover-editor .cover-failure {
+  color: var(--danger);
+  font-size: var(--text-meta);
+}
+
+.cover-editor .cover-target select {
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+}
+
+/* The alignment detail's text and the stamp and cover headings keep no
  * margin in the panel, which would add to the gap the panel sets between
  * its parts. `:where()` holds the first arm at the specificity of the `p`
  * rules after it. */
 .tile-panel :where(.alignment-panel, .match-marks) p,
-.tile-panel .stamp-comicinfo > h3 {
+.tile-panel .stamp-comicinfo > h3,
+.tile-panel .cover-editor > h3,
+.tile-panel .cover-editor p {
   margin: 0;
 }
 
@@ -1749,6 +1788,117 @@
   block-size: calc(1.5em + 2 * var(--space-2) + 2px);
 }
 
+/* Keep table-layout Cover and View together so the title can use a whole row if they do not fit. */
+.page-head:has(> .series-table-actions) {
+  flex-wrap: wrap;
+  container: cover-head / inline-size;
+}
+
+.series-table-actions {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  flex: none;
+  margin-left: auto;
+}
+
+/* Anchor the cover popover to its own button. */
+.series-cover-menu {
+  position: relative;
+  flex: none;
+}
+
+.select-tools > .series-cover-menu {
+  grid-area: 1 / 2;
+  justify-self: end;
+}
+
+/* Anchor the cover popover to the header's right edge on narrow viewports so it stays on screen. */
+@container cover-head (inline-size < 30rem) {
+  :is(.select-tools, .series-table-actions) > .series-cover-menu {
+    position: static;
+  }
+}
+
+.series-cover-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-ui);
+}
+
+.series-cover-button svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.series-cover-button[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.series-cover-panel {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 12rem;
+  max-width: min(18rem, calc(100vw - 2 * var(--space-4)));
+  padding: var(--space-3);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: 0 4px 16px var(--scrim);
+  overflow-wrap: anywhere;
+}
+
+.series-cover-panel[hidden] {
+  display: none;
+}
+
+.series-cover-preview {
+  --cover-n: 96;
+  width: 6rem;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.series-cover-preview img,
+.series-cover-preview .cover-missing {
+  width: 100%;
+  height: 100%;
+}
+
+.series-cover-preview img {
+  display: block;
+  object-fit: cover;
+}
+
+.series-cover-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.series-cover-failure {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-meta);
+}
+
 /* The series page's way back, above its heading row: the reader's top bar's
  * chevron and word (`reader.css`'s `.reader-back`), in the page's ink. */
 .page-back {
@@ -1788,6 +1938,10 @@
 /* A series title breaks rather than widening the page. */
 .library > main h1 {
   overflow-wrap: anywhere;
+}
+
+.page-head:has(> .series-table-actions) > h1 {
+  flex-grow: 1;
 }
 
 /* The empty states (`EmptyState.tsx`): the heading is `base.css`'s, the prose
@@ -1842,6 +1996,11 @@
   .continue h2 {
     --side-half: calc(max(1.25 * var(--text-ui), 44px) / 2);
     --row-block: max(var(--head-row), 44px);
+  }
+
+  .series-cover-button,
+  .series-cover-panel button {
+    min-height: 44px;
   }
 }
 
