@@ -292,7 +292,7 @@ struct BookThemeCSSGeneratorTests {
             exceptionMessage = exception?.toString()
         }
 
-        context.evaluateScript(makeDOMShimScript(
+        context.evaluateScript(Self.makeDOMShimScript(
             innerWidth: 1024,
             innerHeight: 768,
             scrollWidth: 2048,
@@ -884,17 +884,17 @@ struct BookThemeCSSGeneratorTests {
 
     @Test func testBridgeScriptAnchorsOnActiveSearchHitDuringReflow() {
         let script = BookThemeCSSGenerator.makeBridgeScript(viewportWidth: 1024, isPaged: true)
-        guard let captureRange = script.range(of: "function captureAnchor()"),
+        guard let captureRange = script.range(of: "function searchHitOnScreen("),
               let restoreRange = script.range(of: "function restoreAnchor(")
         else {
-            Issue.record("Missing captureAnchor or restoreAnchor in bridge script")
+            Issue.record("Missing searchHitOnScreen or restoreAnchor in bridge script")
             return
         }
         let captureBody = String(script[captureRange.lowerBound..<restoreRange.lowerBound])
         #expect(captureBody.contains("mark.taiyaku-search-hit"))
     }
 
-    private func makeDOMShimScript(
+    static func makeDOMShimScript(
         innerWidth: Double = 400,
         innerHeight: Double = 800,
         scrollWidth: Double = 1200,
@@ -1032,6 +1032,14 @@ struct BookThemeCSSGeneratorTests {
             this.parentNode.insertBefore(right, this.nextSibling);
           }
           return right;
+        };
+
+        // A character has the rectangle of the element around it. A test that lays out text replaces this.
+        function Range() {}
+        Range.prototype.setStart = function(node, offset) { this.node = node; this.start = offset; };
+        Range.prototype.setEnd = function(node, offset) { this.end = offset; };
+        Range.prototype.getClientRects = function() {
+          return this.start < this.end ? this.node.parentNode.getClientRects() : [];
         };
 
         function ElementNode(tag) {
@@ -1196,7 +1204,7 @@ struct BookThemeCSSGeneratorTests {
             exceptionMessage = exception?.toString()
         }
 
-        context.evaluateScript(makeDOMShimScript())
+        context.evaluateScript(Self.makeDOMShimScript())
         #expect(exceptionMessage == nil)
         context.evaluateScript(script)
         #expect(exceptionMessage == nil)
@@ -1311,7 +1319,8 @@ struct BookThemeCSSGeneratorTests {
         #expect(ligatureHit1.objectForKeyedSubscript("found").toBool() == true)
         #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit')[0].firstChild.nodeValue")!.toString() == "ﬃﬃ")
 
-        // 6. Reflow via applyStyle anchors on active on-screen <mark> and keeps it on screen (paged & scroll).
+        // 6. Reflow via applyStyle anchors on active on-screen <mark> and keeps it on screen (paged & scroll),
+        // where it is when there is room for it, and in view when there is not.
         context.evaluateScript("""
         window.__taiyakuReader.highlightSearchMatch('quick brown', 0, 0);
         var mark = document.querySelectorAll('mark.taiyaku-search-hit')[0];
@@ -1330,7 +1339,10 @@ struct BookThemeCSSGeneratorTests {
         """)
         let scrollReflow = context.evaluateScript("window.__taiyakuReader.applyStyle('body {}', 400, false)")!
         #expect(scrollReflow.objectForKeyedSubscript("pageCount").toInt32() == 1)
-        #expect(context.evaluateScript("window.scrollY")!.toDouble() == 260)
+        #expect(context.evaluateScript("window.scrollY")!.toDouble() == 0)
+        context.evaluateScript("window.__taiyakuReader.applyStyle('body {}', 400, 400, false, false)")
+        #expect(context.evaluateScript("window.scrollY")!.toDouble() == 300)
+        context.evaluateScript("window.__taiyakuReader.applyStyle('body {}', 400, 800, false, false)")
 
         // Multi-mark hit spanning a column/viewport edge picks the first visible <mark> during captureAnchor.
         // Place multiMarks[1] on page 1 (distinct from p1._rect on page 2) so the test proves the mark anchored it.
@@ -1366,7 +1378,7 @@ struct BookThemeCSSGeneratorTests {
             exceptionMessage = exception?.toString()
         }
 
-        context.evaluateScript(makeDOMShimScript(
+        context.evaluateScript(Self.makeDOMShimScript(
             innerWidth: 1024,
             innerHeight: 768,
             scrollWidth: 6120,
@@ -1479,7 +1491,7 @@ struct BookThemeCSSGeneratorTests {
             exceptionMessage = exception?.toString()
         }
 
-        context.evaluateScript(makeDOMShimScript(
+        context.evaluateScript(Self.makeDOMShimScript(
             innerWidth: 1024,
             innerHeight: 768,
             scrollWidth: 5148,
@@ -1542,7 +1554,7 @@ struct BookThemeCSSGeneratorTests {
             exceptionMessage = exception?.toString()
         }
 
-        context.evaluateScript(makeDOMShimScript(
+        context.evaluateScript(Self.makeDOMShimScript(
             innerWidth: 1024,
             innerHeight: 768,
             scrollWidth: 2048,
@@ -1826,7 +1838,7 @@ struct BookThemeCSSGeneratorTests {
         context.exceptionHandler = { _, exception in
             exceptionMessage = exception?.toString()
         }
-        context.evaluateScript(makeDOMShimScript(
+        context.evaluateScript(Self.makeDOMShimScript(
             innerWidth: 800,
             innerHeight: 1000,
             scrollWidth: 800,

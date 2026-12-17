@@ -100,6 +100,11 @@ final class BookWebView: WKWebView {
         chapterNavigation.documentArrived(fromLastLoad: navigation != nil && navigation === lastLoad)
     }
 
+    /// Whether WebKit speaks of the chapter that the reader asked for last, and not of one it has replaced.
+    func isLastLoad(_ navigation: WKNavigation?) -> Bool {
+        navigation == nil || navigation === lastLoad
+    }
+
     /// Whether `url` is the chapter that the reader asked for and that has not arrived.
     func isWaiting(for url: URL) -> Bool {
         !chapterNavigation.isShut && Self.isSameFile(url, chapterNavigation.chapterURL)

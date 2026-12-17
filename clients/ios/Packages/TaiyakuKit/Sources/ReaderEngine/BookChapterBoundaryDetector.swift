@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 
 /// Decision produced when a user ends a horizontal page drag inside a paged EPUB chapter.
@@ -27,6 +28,43 @@ public enum BookChapterBoundaryDetector {
             self.width = viewportWidth.isFinite ? max(1.0, viewportWidth) : 1.0
             self.contentWidth = contentWidth.isFinite ? max(self.width, contentWidth) : self.width
             self.maxOffsetX = max(0.0, self.contentWidth - self.width)
+        }
+    }
+
+    /// Maximum scroll range (in CSS px / points) treated as fitting within one screen in Scroll
+    /// layout, matching the 8 pt step margin in `stepScrollOffset`.
+    public static let unscrollableScrollTolerance: Double = 8.0
+
+    /// Returns whether the current reading position has reached the end of the book.
+    ///
+    /// In Scroll layout a last section that fits the viewport has nothing to scroll, so reaching it
+    /// finishes the book even though its scroll progress is 0.
+    public static func isAtBookEnd(
+        chapterIndex: Int,
+        chapterCount: Int,
+        layoutMode: BookLayoutMode,
+        pageInChapter: Int,
+        pagesInChapter: Int,
+        chapterProgress: Double,
+        scrollMaxOffset: Double? = nil
+    ) -> Bool {
+        guard chapterCount > 0, chapterIndex >= chapterCount - 1 else {
+            return false
+        }
+        switch layoutMode {
+        case .paged:
+            return pagesInChapter <= 1 || pageInChapter >= pagesInChapter - 1
+        case .scroll:
+            if chapterProgress.isFinite && chapterProgress >= 0.96 {
+                return true
+            }
+            if let maxOffset = scrollMaxOffset,
+               maxOffset.isFinite,
+               maxOffset <= unscrollableScrollTolerance
+            {
+                return true
+            }
+            return false
         }
     }
 
