@@ -79,6 +79,20 @@ The app intentionally uses no paid-account entitlements (no iCloud Keychain sync
 
 Note: Apps signed with a free Personal Team expire after 7 days; reconnect and press **⌘R** in Xcode to re-sign without losing your local database, Keychain credentials, or downloaded volumes.
 
+## Reading Direction
+
+Comic reading direction resolves in three levels without waiting on the network:
+
+1. **Series or standalone title override** (set from the Series Detail toolbar or the comic reader HUD; choosing *Automatic* removes the override, while an explicit choice stays pinned across volumes and editions even when equal to the current default).
+2. **Library agreement** across all visible libraries containing the series, regardless of where the volume was opened (libraries set to *Use global* are ignored; if two libraries disagree, resolution falls back to the global default).
+3. **Account or device global default** (new installations default to right-to-left).
+
+Reading direction controls apply to comics only (navigation, spreads, and the filmstrip); EPUB books hide the control, and Taiyaku sidecar edition alignment and server progress slots continue to use `work.reading`. Changing layout mode or instant page turns inside the reader never overwrites reading direction defaults.
+
+- **Taiyaku account sync:** Settings → Reading Direction lists each Taiyaku server by source name with its global default and per-library choices. Edits persist locally first and sync per verified server account via `/api/me/reading-direction`. Background refreshes take effect on the next reader open or volume handoff and never flip pages mid-session.
+- **Offline and older servers:** Edits made offline queue durably and reconcile on reconnect or source refresh. Downloads store their direction identity and library memberships for offline resolution; legacy downloads without recoverable identity remain *This session only* until the catalog identifies them. Older Taiyaku servers without `/api/me/reading-direction` stay usable in local-only mode (indicated in Settings → Reading Direction) and are rechecked on source refresh.
+- **OPDS and local imports:** Non-Taiyaku sources live under *On This Device* in Settings → Reading Direction, share the device default, count each source as one library, and never send reading-direction network requests.
+
 ## UI & Liquid Glass Design Conventions
 
 All new iOS/iPadOS screens (including the upcoming EPUB reader) must carry forward Taiyaku's iOS 26 Liquid Glass design system via the shared `TaiyakuDesign` module:

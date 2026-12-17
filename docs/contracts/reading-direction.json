@@ -1,0 +1,30 @@
+{
+  "snapshot": {
+    "user_id": 7,
+    "entries": [
+      {"target":{"kind":"series","id":42},"direction":"rtl","revision":1}
+    ]
+  },
+  "writes": [
+    {"target":{"kind":"series","id":42},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":1},
+    {"target":{"kind":"series","id":42},"direction":null,"seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":2},
+    {"target":{"kind":"global"},"direction":"ltr","seed":true,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":3},
+    {"target":{"kind":"library","id":3},"direction":"rtl","seed":false,"writer":"8b78db4a-e014-4bcd-a216-f7ecf745b72b","sequence":1},
+    {"target":{"kind":"work","slug":"one-shot"},"direction":"ltr","seed":false,"writer":"8b78db4a-e014-4bcd-a216-f7ecf745b72b","sequence":2}
+  ],
+  "invalid": [
+    {"target":{"kind":"series","id":42},"seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":42},"direction":"auto","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":42},"direction":null,"seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9,"user_id":1},
+    {"target":{"kind":"global","user_id":1},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":42,"slug":"one-shot"},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"local","id":"offline-downloads"},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"work","slug":"one-shot","source_id":"local"},"direction":"ltr","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":"42"},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":0},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":42},"direction":"rtl","seed":false,"writer":"local","sequence":9},
+    {"target":{"kind":"series","id":42},"direction":"rtl","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":0},
+    {"target":{"kind":"global"},"direction":null,"seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
+    {"target":{"kind":"series","id":42},"direction":null,"seed":true,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9}
+  ]
+}

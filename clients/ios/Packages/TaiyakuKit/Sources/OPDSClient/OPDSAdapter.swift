@@ -637,6 +637,41 @@ public struct OPDSAdapter: Sendable {
         return components.url?.absoluteString ?? url.absoluteString
     }
 
+    /// Builds a deterministic, source-scoped `Series.id` for an OPDS publication using the same
+    /// precedence as catalog normalization: explicit publication series metadata, then crawl
+    /// navigation context, then a per-publication standalone identifier.
+    public static func seriesID(
+        sourceID: String,
+        publication: OPDSPublication,
+        contextID: String? = nil,
+        contextTitle: String? = nil
+    ) -> String {
+        if let seriesInfo = publication.series {
+            let trimmedName = seriesInfo.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty {
+                let trimmedIdentifier = seriesInfo.identifier?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawKey = (trimmedIdentifier?.isEmpty == false)
+                    ? trimmedIdentifier!
+                    : trimmedName.lowercased()
+                return "\(sourceID):series:\(rawKey)"
+            }
+        }
+        if let contextID {
+            let trimmedID = contextID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedID.isEmpty {
+                return "\(sourceID):series:\(trimmedID)"
+            }
+        }
+        if let contextTitle {
+            let trimmedTitle = contextTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty {
+                return "\(sourceID):series:\(trimmedTitle.lowercased())"
+            }
+        }
+        return "\(sourceID):standalone:\(publication.id)"
+    }
+
     // MARK: - Library Normalization
 
     private func normalize(
@@ -655,15 +690,24 @@ public struct OPDSAdapter: Sendable {
             let volumeNumber = pub.series?.position ?? Self.extractVolumeNumber(from: pub.title)
             let volumeID = "\(sourceID):vol:\(pub.id)"
             let primaryAuthor = pub.primaryAuthor
+            let resolvedSeriesID = Self.seriesID(
+                sourceID: sourceID,
+                publication: pub,
+                contextID: item.seriesContext?.id,
+                contextTitle: item.seriesContext?.title
+            )
+            let trimmedSeriesName = pub.series?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedContextID = item.seriesContext?.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedContextTitle = item.seriesContext?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasContextSeries = !(trimmedContextID ?? "").isEmpty || !(trimmedContextTitle ?? "").isEmpty
             let seriesID: String
 
-            if let seriesInfo = pub.series, !seriesInfo.name.isEmpty {
-                let rawKey = (seriesInfo.identifier?.isEmpty == false ? seriesInfo.identifier! : seriesInfo.name.lowercased())
+            if let seriesTitle = trimmedSeriesName, !seriesTitle.isEmpty {
                 seriesID = ensureSeries(
-                    key: rawKey,
-                    seriesID: "\(sourceID):series:\(rawKey)",
+                    key: resolvedSeriesID,
+                    seriesID: resolvedSeriesID,
                     sourceID: sourceID,
-                    title: seriesInfo.name,
+                    title: seriesTitle,
                     explicitCoverURL: item.seriesContext?.coverURL,
                     fallbackCoverURL: pub.coverURL,
                     author: primaryAuthor,
@@ -677,13 +721,15 @@ public struct OPDSAdapter: Sendable {
                     hasExplicitSeriesCover: &hasExplicitSeriesCover,
                     bestCoverVolumeNumber: &bestCoverVolumeNumber
                 )
-            } else if let context = item.seriesContext {
-                let rawKey = (context.id?.isEmpty == false ? context.id! : context.title.lowercased())
+            } else if let context = item.seriesContext, hasContextSeries {
+                let displayTitle = (trimmedContextTitle?.isEmpty == false)
+                    ? trimmedContextTitle!
+                    : (trimmedContextID ?? pub.title)
                 seriesID = ensureSeries(
-                    key: rawKey,
-                    seriesID: "\(sourceID):series:\(rawKey)",
+                    key: resolvedSeriesID,
+                    seriesID: resolvedSeriesID,
                     sourceID: sourceID,
-                    title: context.title,
+                    title: displayTitle,
                     explicitCoverURL: context.coverURL,
                     fallbackCoverURL: pub.coverURL,
                     author: primaryAuthor,
@@ -698,10 +744,9 @@ public struct OPDSAdapter: Sendable {
                     bestCoverVolumeNumber: &bestCoverVolumeNumber
                 )
             } else {
-                let standaloneKey = "standalone:\(pub.id)"
                 seriesID = ensureSeries(
-                    key: standaloneKey,
-                    seriesID: "\(sourceID):\(standaloneKey)",
+                    key: resolvedSeriesID,
+                    seriesID: resolvedSeriesID,
                     sourceID: sourceID,
                     title: pub.title,
                     explicitCoverURL: nil,

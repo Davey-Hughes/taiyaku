@@ -1,6 +1,61 @@
+import CoreModels
+import Foundation
+
+/// Tracks a comic reader session's snapshotted inherited reading direction and live override
+/// so explicit menu selections take effect immediately without altering the inherited fallback.
+public struct MangaReaderDirectionState: Equatable, Sendable {
+    public struct SelectionResult: Equatable, Sendable {
+        public let choice: DirectionChoice
+        public let didChangeOverride: Bool
+
+        public init(choice: DirectionChoice, didChangeOverride: Bool) {
+            self.choice = choice
+            self.didChangeOverride = didChangeOverride
+        }
+    }
+
+    public private(set) var choice: DirectionChoice
+
+    public init(choice: DirectionChoice) {
+        self.choice = choice
+    }
+
+    public var effectiveDirection: ReadingDirection {
+        choice.effective
+    }
+
+    public var isPinned: Bool {
+        choice.override != nil
+    }
+
+    public var automaticTitle: String {
+        "Automatic (\(choice.inherited == .rtl ? "RTL" : "LTR"))"
+    }
+
+    @discardableResult
+    public mutating func select(_ override: ReadingDirection?) -> SelectionResult {
+        let didChange = choice.override != override
+        choice = DirectionChoice(override: override, inherited: choice.inherited)
+        return SelectionResult(choice: choice, didChangeOverride: didChange)
+    }
+}
+
+/// Applies only layout and instant-turn edits onto a preferences copy, never writing reading direction.
+public enum MangaReaderPreferencesIsolation: Sendable {
+    public static func applying(
+        to base: ReaderPreferences,
+        layoutMode: PageLayoutMode,
+        instantPageTurns: Bool
+    ) -> ReaderPreferences {
+        var updated = base
+        updated.layoutMode = layoutMode
+        updated.instantPageTurns = instantPageTurns
+        return updated
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
-import CoreModels
 import Observation
 import SwiftUI
 import TaiyakuAPI
@@ -216,6 +271,8 @@ public struct MangaReaderView: View {
     private let isActiveSession: Bool
     private let managesStatusBar: Bool
     private let initialPreferences: ReaderPreferences
+    private let seededPreferences: ReaderPreferences
+    private let directionScopeLabel: String
     private let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     private let workDetail: TaiyakuWorkDetail?
     private let reconciledTarget: ReconciledReaderTarget?
@@ -226,6 +283,7 @@ public struct MangaReaderView: View {
     private let editionMapper: EditionPageMapper?
     private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     private let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
+    private let onDirectionChange: (@MainActor (ReadingDirection?) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
     private let onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)?
     private let onAdvanceToNextVolume: (@MainActor () -> Void)?
@@ -236,6 +294,7 @@ public struct MangaReaderView: View {
     private let onDismiss: (@MainActor () -> Void)?
 
     @State private var bridge: ReaderControllerBridge
+    @State private var directionState: MangaReaderDirectionState
     @State private var instantPageTurns: Bool
     @State private var endOfVolume = EndOfVolumeCoordinator()
     @State private var topHUDHeight: CGFloat = 56
@@ -250,6 +309,8 @@ public struct MangaReaderView: View {
         isActiveSession: Bool = true,
         managesStatusBar: Bool = true,
         initialPreferences: ReaderPreferences = .default,
+        directionChoice: DirectionChoice? = nil,
+        directionScopeLabel: String = "This session only",
         initialInstantPageTurns: Bool? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
@@ -261,6 +322,7 @@ public struct MangaReaderView: View {
         editionMapper: EditionPageMapper? = nil,
         onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
+        onDirectionChange: (@MainActor (ReadingDirection?) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
         onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)? = nil,
         onAdvanceToNextVolume: (@MainActor () -> Void)? = nil,
@@ -270,6 +332,13 @@ public struct MangaReaderView: View {
         onHUDVisibilityChange: (@MainActor (Bool) -> Void)? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
     ) {
+        let resolvedChoice = directionChoice ?? DirectionChoice(
+            override: nil,
+            inherited: initialPreferences.readingDirection
+        )
+        var seededPreferences = initialPreferences
+        seededPreferences.readingDirection = resolvedChoice.effective
+
         self.volume = volume
         self.editions = editions
         self.initialEditionKey = initialEditionKey
@@ -278,6 +347,8 @@ public struct MangaReaderView: View {
         self.isActiveSession = isActiveSession
         self.managesStatusBar = managesStatusBar
         self.initialPreferences = initialPreferences
+        self.seededPreferences = seededPreferences
+        self.directionScopeLabel = directionScopeLabel
         let sanitizedBreakpointsByEdition = initialRegroupBreakpointsByEdition.mapValues {
             Set($0.filter { $0 >= 0 })
         }
@@ -291,6 +362,7 @@ public struct MangaReaderView: View {
         self.editionMapper = editionMapper
         self.onProgressChange = onProgressChange
         self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
+        self.onDirectionChange = onDirectionChange
         self.onPreferencesChange = onPreferencesChange
         self.onInstantPageTurnsChanged = onInstantPageTurnsChanged
         self.onAdvanceToNextVolume = onAdvanceToNextVolume
@@ -305,13 +377,13 @@ public struct MangaReaderView: View {
             ?? editions.first
         let resolvedEditionKey = resolvedEdition?.key ?? "default"
         let resolvedBreakpoints = sanitizedBreakpointsByEdition[resolvedEditionKey]
-            ?? (initialPreferences.regroupPagesDefault ? [0] : [])
+            ?? (seededPreferences.regroupPagesDefault ? [0] : [])
         let resolvedPageCount = resolvedEdition?.pageCount ?? 0
         let initialLandscape = Set(workDetail?.editions[resolvedEditionKey]?.spreads ?? [])
         let initialSlots = SpreadLayoutCalculator.buildSlots(
             pageCount: resolvedPageCount,
             landscapePages: initialLandscape,
-            mode: initialPreferences.layoutMode,
+            mode: seededPreferences.layoutMode,
             regroupBreakpoints: resolvedBreakpoints
         )
 
@@ -324,15 +396,16 @@ public struct MangaReaderView: View {
             currentPageIndex: resolvedInitialPage,
             totalPages: resolvedPageCount,
             isSwappingEdition: false,
-            readingDirection: initialPreferences.readingDirection,
-            layoutMode: initialPreferences.layoutMode,
+            readingDirection: seededPreferences.readingDirection,
+            layoutMode: seededPreferences.layoutMode,
             regroupBreakpoints: resolvedBreakpoints,
             slots: initialSlots,
             landscapePages: initialLandscape
         )
         _bridge = State(initialValue: ReaderControllerBridge(initialSnapshot: initialSnapshot))
+        _directionState = State(initialValue: MangaReaderDirectionState(choice: resolvedChoice))
         _instantPageTurns = State(
-            initialValue: initialInstantPageTurns ?? initialPreferences.instantPageTurns
+            initialValue: initialInstantPageTurns ?? seededPreferences.instantPageTurns
         )
     }
 
@@ -380,7 +453,7 @@ public struct MangaReaderView: View {
                 initialPage: initialPage,
                 landAtEnd: landAtEnd,
                 isActiveSession: isActiveSession,
-                initialPreferences: initialPreferences,
+                initialPreferences: seededPreferences,
                 instantPageTurns: instantPageTurns,
                 initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
                 workDetail: workDetail,
@@ -742,20 +815,67 @@ public struct MangaReaderView: View {
     }
 
     private var directionButton: some View {
-        let isRTL = bridge.snapshot.readingDirection == .rtl
-        return Button {
-            let next: ReadingDirection = isRTL ? .ltr : .rtl
-            bridge.controller?.setReadingDirection(next)
-            notifyPreferencesChange(direction: next)
+        let effective = directionState.effectiveDirection
+        let isRTL = effective == .rtl
+        let isPinned = directionState.isPinned
+        return Menu {
+            Section(directionScopeLabel) {
+                Button {
+                    applyDirectionSelection(nil)
+                } label: {
+                    directionMenuOptionLabel(
+                        directionState.automaticTitle,
+                        isSelected: directionState.choice.override == nil
+                    )
+                }
+                Button {
+                    applyDirectionSelection(.rtl)
+                } label: {
+                    directionMenuOptionLabel(
+                        "Right-to-left",
+                        isSelected: directionState.choice.override == .rtl
+                    )
+                }
+                Button {
+                    applyDirectionSelection(.ltr)
+                } label: {
+                    directionMenuOptionLabel(
+                        "Left-to-right",
+                        isSelected: directionState.choice.override == .ltr
+                    )
+                }
+            }
         } label: {
             Label(isRTL ? "RTL" : "LTR", systemImage: isRTL ? "arrow.left" : "arrow.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(TaiyakuPalette.text)
+                .foregroundStyle(isPinned ? .white : TaiyakuPalette.text)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .taiyakuEmbeddedControlPill(active: false)
+                .taiyakuEmbeddedControlPill(active: isPinned)
         }
         .accessibilityLabel("Reading Direction")
+        .accessibilityValue(
+            directionState.choice.override == nil
+                ? directionState.automaticTitle
+                : (isRTL ? "Right-to-left" : "Left-to-right")
+        )
+    }
+
+    @ViewBuilder
+    private func directionMenuOptionLabel(_ title: String, isSelected: Bool) -> some View {
+        if isSelected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    private func applyDirectionSelection(_ override: ReadingDirection?) {
+        let result = directionState.select(override)
+        bridge.controller?.setReadingDirection(result.choice.effective)
+        if result.didChangeOverride {
+            onDirectionChange?(override)
+        }
     }
 
     private var layoutModeMenu: some View {
@@ -909,16 +1029,24 @@ public struct MangaReaderView: View {
         return "\(displayedPageIndex + 1) / \(bridge.snapshot.totalPages)"
     }
 
-    private func notifyPreferencesChange(
-        direction: ReadingDirection? = nil,
+    internal var callerInitialPreferences: ReaderPreferences {
+        initialPreferences
+    }
+
+    internal var sessionSeededPreferences: ReaderPreferences {
+        seededPreferences
+    }
+
+    internal func notifyPreferencesChange(
         layoutMode: PageLayoutMode? = nil,
         instantPageTurns: Bool? = nil
     ) {
         guard let onPreferencesChange else { return }
-        var updated = initialPreferences
-        updated.readingDirection = direction ?? bridge.snapshot.readingDirection
-        updated.layoutMode = layoutMode ?? bridge.snapshot.layoutMode
-        updated.instantPageTurns = instantPageTurns ?? self.instantPageTurns
+        let updated = MangaReaderPreferencesIsolation.applying(
+            to: initialPreferences,
+            layoutMode: layoutMode ?? bridge.snapshot.layoutMode,
+            instantPageTurns: instantPageTurns ?? self.instantPageTurns
+        )
         onPreferencesChange(updated)
     }
 

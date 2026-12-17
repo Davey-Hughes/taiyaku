@@ -32,9 +32,13 @@ public struct SettingsView: View {
 
         Form {
             Section {
-                Picker("Reading Direction", selection: $env.preferences.readingDirection) {
-                    Text("Right-to-Left (Manga)").tag(ReadingDirection.rtl)
-                    Text("Left-to-Right").tag(ReadingDirection.ltr)
+                NavigationLink {
+                    DirectionSettingsView()
+                } label: {
+                    LabeledContent(
+                        "Reading Direction",
+                        value: DirectionSettingsSnapshot.settingsSummary(environment: environment)
+                    )
                 }
 
                 Picker("Page Layout", selection: $env.preferences.layoutMode) {

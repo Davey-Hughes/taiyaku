@@ -403,6 +403,8 @@ public struct ReaderSession: Identifiable, Sendable {
     public let explicitBookLocator: BookLocator?
     public let preferredMediaKind: MediaKind?
     public let landAtEnd: Bool
+    public let directionContext: DirectionContext
+    public let directionChoice: DirectionChoice
 
     public init(
         id: UUID = UUID(),
@@ -419,7 +421,9 @@ public struct ReaderSession: Identifiable, Sendable {
         initialBookLocator: BookLocator? = nil,
         explicitBookLocator: BookLocator? = nil,
         preferredMediaKind: MediaKind? = nil,
-        landAtEnd: Bool = false
+        landAtEnd: Bool = false,
+        directionContext: DirectionContext = DirectionContext(),
+        directionChoice: DirectionChoice = DirectionChoice(inherited: .rtl)
     ) {
         self.id = id
         self.volume = volume
@@ -436,6 +440,8 @@ public struct ReaderSession: Identifiable, Sendable {
         self.explicitBookLocator = explicitBookLocator
         self.preferredMediaKind = preferredMediaKind
         self.landAtEnd = landAtEnd
+        self.directionContext = directionContext
+        self.directionChoice = directionChoice
     }
 }
 
@@ -635,6 +641,8 @@ public final class AppEnvironment {
     public let catalogStore: CatalogStore
     public let progressStore: ProgressStore
     public let readerLayoutStore: ReaderLayoutStore
+    public let directionStore: DirectionStore
+    public let directionCoordinator: DirectionCoordinator
     public let downloadStore: DownloadStore
     public let downloadManager: DownloadManager
     public let credentials: any CredentialProvider
@@ -685,6 +693,9 @@ public final class AppEnvironment {
         didSet {
             persistPreferences()
             coverCache.updateLimit(megabytes: preferences.imageCacheLimitMB)
+            if preferences.readingDirection != oldValue.readingDirection {
+                directionCoordinator.notifyDeviceDefaultChanged()
+            }
         }
     }
 
@@ -741,6 +752,7 @@ public final class AppEnvironment {
     public private(set) var isAwaitingConnectSheetDismiss: Bool = false
     public private(set) var isAwaitingRootAlertDismiss: Bool = false
     public var rootAlertDismissDelay: Duration = .milliseconds(350)
+    @ObservationIgnored internal var directionDownloadLookupCount: Int = 0
 
     public func sourceEditorDraft(for kind: SourceKind) -> SourceEditorDraft {
         sourceEditorDrafts[kind] ?? .empty(for: kind)
@@ -1050,6 +1062,16 @@ public final class AppEnvironment {
         self.catalogStore = catStore
         self.progressStore = ProgressStore(database: database)
         self.readerLayoutStore = ReaderLayoutStore(database: database)
+        let dirStore = DirectionStore(database: database)
+        self.directionStore = dirStore
+        let loadedPreferences = Self.loadPreferences(from: userDefaults)
+        let coordinator = DirectionCoordinator(
+            store: dirStore,
+            userDefaults: userDefaults,
+            urlSession: urlSession ?? .shared,
+            deviceDefault: { loadedPreferences.readingDirection }
+        )
+        self.directionCoordinator = coordinator
         let dlStore = DownloadStore(database: database, files: files)
         self.downloadStore = dlStore
         self.downloadManager = downloadManager ?? DownloadManager(
@@ -1073,9 +1095,20 @@ public final class AppEnvironment {
         self.customURLSession = urlSession
         self.progressSyncDebounceInterval = progressSyncDebounceInterval
 
-        let loadedPreferences = Self.loadPreferences(from: userDefaults)
         self.preferences = loadedPreferences
         self.coverCache.updateLimit(megabytes: loadedPreferences.imageCacheLimitMB)
+
+        coordinator.configureProviders(
+            deviceDefault: { [weak self] in
+                self?.preferences.readingDirection ?? .rtl
+            },
+            credentialsProvider: { [weak self] source in
+                self?.credentials(for: source)
+            },
+            sourceLookup: { [weak self] sourceID in
+                self?.source(id: sourceID)
+            }
+        )
 
         reloadFromStore()
         // Reading resolves both forms, so nothing has to wait for this.
@@ -1142,6 +1175,7 @@ public final class AppEnvironment {
             series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)
             continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: true)
             reconcileSelectedLibraryScope()
+            directionCoordinator.reloadCache()
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -1525,6 +1559,9 @@ public final class AppEnvironment {
         replaceCredentials: Bool = true
     ) throws -> Source {
         let sourceID = existingID ?? "\(kind.rawValue)-\(UUID().uuidString.lowercased())"
+        let previousSource: Source? = existingID.flatMap { id in
+            source(id: id) ?? (try? catalogStore.fetchSources().first(where: { $0.id == id }))
+        }
         let authRef: String?
         if replaceCredentials {
             let previousAuthHeader: String? = existingID
@@ -1566,6 +1603,17 @@ public final class AppEnvironment {
             authRef: authRef
         )
         try catalogStore.upsertSources([source])
+        if let previousSource {
+            let previousURL = previousSource.baseURL.map(DirectionScope.normalizeServerURL)
+            let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
+            let urlOrKindChanged = previousSource.kind != kind || previousURL != updatedURL
+            if urlOrKindChanged || replaceCredentials {
+                directionCoordinator.invalidateSource(
+                    sourceID: source.id,
+                    removeStoredScopes: urlOrKindChanged
+                )
+            }
+        }
         reloadFromStore()
         return source
     }
@@ -1596,6 +1644,7 @@ public final class AppEnvironment {
             AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         }
         clearWorkDetailCache(for: source.id)
+        directionCoordinator.removeSource(sourceID: source.id)
         try catalogStore.deleteSource(id: source.id)
         reloadFromStore()
     }
@@ -1654,11 +1703,23 @@ public final class AppEnvironment {
         await refresh(scope: displayedLibraryScope)
     }
 
+    /// Syncs reading-direction preferences for configured Taiyaku sources without touching OPDS or local sources.
+    public func syncReadingDirections(for sourceID: String? = nil) async {
+        let allSources = (try? catalogStore.fetchSources()) ?? sources
+        let taiyakuSources = allSources.filter {
+            $0.kind == .taiyaku && (sourceID == nil || $0.id == sourceID)
+        }
+        for source in taiyakuSources {
+            await directionCoordinator.sync(source: source)
+        }
+    }
+
     public func refreshOnForegroundIfNeeded(now: Date = Date()) async {
         guard sources.contains(where: { $0.kind != .local }) else { return }
         if let lastAutoRefreshDate,
            now.timeIntervalSince(lastAutoRefreshDate) < autoRefreshCooldown
         {
+            await syncReadingDirections()
             return
         }
         await refreshAllSources(reportErrors: false, timestamp: now)
@@ -1836,27 +1897,38 @@ public final class AppEnvironment {
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
             clearWorkDetailCache(for: source.id)
             await syncPendingProgress(for: source.id)
-            let client = TaiyakuClient(
-                baseURL: baseURL,
-                credentials: credentials(for: source)?.taiyakuCredentials,
-                session: taiyakuURLSession
-            )
-            let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
-            try catalogStore.upsertCatalog(
-                sourceID: source.id,
-                series: snapshot.series,
-                volumes: snapshot.volumes,
-                editions: snapshot.editions,
-                pruneMissing: true,
-                pruneVolumesOnlyForSeriesIDs: snapshot.prunableVolumeSeriesIDs
-            )
-            try catalogStore.upsertTaiyakuLibraries(
-                sourceID: source.id,
-                libraries: snapshot.libraries,
-                seriesMemberships: snapshot.librarySeries,
-                volumeMemberships: snapshot.libraryVolumes,
-                pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs
-            )
+            var didSyncDirections = false
+            do {
+                let client = TaiyakuClient(
+                    baseURL: baseURL,
+                    credentials: credentials(for: source)?.taiyakuCredentials,
+                    session: taiyakuURLSession
+                )
+                let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
+                try catalogStore.upsertCatalog(
+                    sourceID: source.id,
+                    series: snapshot.series,
+                    volumes: snapshot.volumes,
+                    editions: snapshot.editions,
+                    pruneMissing: true,
+                    pruneVolumesOnlyForSeriesIDs: snapshot.prunableVolumeSeriesIDs
+                )
+                try catalogStore.upsertTaiyakuLibraries(
+                    sourceID: source.id,
+                    libraries: snapshot.libraries,
+                    seriesMemberships: snapshot.librarySeries,
+                    volumeMemberships: snapshot.libraryVolumes,
+                    pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs
+                )
+                try refreshSavedDownloadDirectionContexts(for: source)
+                await directionCoordinator.sync(source: source)
+                didSyncDirections = true
+            } catch {
+                if !didSyncDirections && !Self.isCancellationError(error) {
+                    await directionCoordinator.sync(source: source)
+                }
+                throw error
+            }
 
         case .opds:
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
@@ -1874,10 +1946,41 @@ public final class AppEnvironment {
                 pruneMissing: true
             )
             try catalogStore.recalculateUnreadCounts(sourceID: source.id)
+            let retiredTargets = try directionStore.retireOPDSStandaloneChoices(
+                sourceID: source.id,
+                refreshedVolumes: catalog.volumes
+            )
+            if !retiredTargets.isEmpty {
+                directionCoordinator.reloadCache(forSourceID: source.id)
+            }
+            try refreshSavedDownloadDirectionContexts(for: source)
 
         case .local:
             break
         }
+    }
+
+    private func refreshSavedDownloadDirectionContexts(for source: Source) throws {
+        let identity = DirectionIdentity(catalogStore: catalogStore)
+        let persisted = try downloadStore.fetchAll().filter { $0.sourceID == source.id }
+        guard !persisted.isEmpty else { return }
+
+        var updates: [(sourceID: String, volumeID: String, editionKey: String, directionContext: DirectionContext)] = []
+        for record in persisted {
+            guard let resolved = identity.authoritativeCatalogContext(for: record, source: source),
+                  resolved != record.directionContext
+            else {
+                continue
+            }
+            updates.append((
+                sourceID: record.sourceID,
+                volumeID: record.volumeID,
+                editionKey: record.editionKey,
+                directionContext: resolved
+            ))
+        }
+        guard !updates.isEmpty else { return }
+        try downloadManager.updateDirectionContexts(updates)
     }
 
     // MARK: - Local Archive Import (CBZ & EPUB)
@@ -1984,6 +2087,7 @@ public final class AppEnvironment {
             let mediaKind: MediaKind
             let archiveURL: URL
             let title: String
+            let seriesStem: String
             let author: String?
             let pageCount: Int
             let hasCover: Bool
@@ -2022,6 +2126,7 @@ public final class AppEnvironment {
                 let mediaKind: MediaKind
                 let archiveURL: URL
                 let title: String
+                let seriesStem: String
                 let author: String?
                 let pageCount: Int
                 let coverData: Data?
@@ -2047,12 +2152,16 @@ public final class AppEnvironment {
                     try fm.moveItem(at: probeURL, to: archiveURL)
 
                     let opfTitle = epub.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedFilename = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !opfTitle.isEmpty && opfTitle != uniqueToken {
                         title = opfTitle
-                    } else if !rawFilename.isEmpty {
+                        seriesStem = opfTitle
+                    } else if !trimmedFilename.isEmpty {
                         title = rawFilename
+                        seriesStem = rawFilename
                     } else {
                         title = "Imported Book"
+                        seriesStem = ""
                     }
                     mediaKind = .epub
                     author = epub.metadata.primaryAuthor
@@ -2078,7 +2187,14 @@ public final class AppEnvironment {
                     }
 
                     mediaKind = .comic
-                    title = rawFilename.isEmpty ? "Imported Comic" : rawFilename
+                    let trimmedFilename = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedFilename.isEmpty {
+                        title = rawFilename
+                        seriesStem = rawFilename
+                    } else {
+                        title = "Imported Comic"
+                        seriesStem = ""
+                    }
                     author = nil
                     pageCount = reader.pageCount
                     coverData = try? await reader.pageData(at: 0)
@@ -2095,6 +2211,7 @@ public final class AppEnvironment {
                     mediaKind: mediaKind,
                     archiveURL: archiveURL,
                     title: title,
+                    seriesStem: seriesStem,
                     author: author,
                     pageCount: pageCount,
                     hasCover: wroteCover
@@ -2105,7 +2222,10 @@ public final class AppEnvironment {
             }
         }.value
 
-        let seriesID = Self.localSeriesID(sourceID: localSource.id, filenameStem: imported.title)
+        // Give untitled archives a stable per-item standalone ID so unrelated imports do not share a series.
+        let seriesID = imported.seriesStem.isEmpty
+            ? "\(localSource.id):standalone:\(uniqueToken)"
+            : Self.localSeriesID(sourceID: localSource.id, filenameStem: imported.seriesStem)
         let resolvedCoverURL = imported.hasCover ? coverURL : nil
         let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         let existingSeries = batchSeriesByID[seriesID]
@@ -2205,6 +2325,9 @@ public final class AppEnvironment {
     public func enqueueDownload(volume: Volume, editions: [Edition]) throws {
         let resolvedSource = resolvedSource(id: volume.sourceID)
         let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
+        let directionContext = resolvedSource.map {
+            DirectionIdentity(catalogStore: catalogStore).context(for: volume, source: $0)
+        }
 
         for edition in editions where edition.mediaKind == .comic || edition.mediaKind == .epub {
             guard !isEditionAvailableOffline(volume: volume, edition: edition) else {
@@ -2219,7 +2342,8 @@ public final class AppEnvironment {
                 editionKey: edition.key,
                 remoteURL: remoteURL,
                 authHeader: auth,
-                mediaKind: edition.mediaKind
+                mediaKind: edition.mediaKind,
+                directionContext: directionContext
             )
         }
         dataVersion &+= 1
@@ -2259,7 +2383,8 @@ public final class AppEnvironment {
                     volumeID: record.volumeID,
                     editionKey: record.editionKey,
                     remoteURL: remoteURL,
-                    authHeader: auth
+                    authHeader: auth,
+                    directionContext: record.directionContext
                 )
                 return
             }
@@ -2269,7 +2394,8 @@ public final class AppEnvironment {
                 volumeID: record.volumeID,
                 editionKey: record.editionKey,
                 remoteURL: remoteURL,
-                authHeader: auth
+                authHeader: auth,
+                directionContext: record.directionContext
             )
         } else {
             try downloadManager.retry(id: record.id)
@@ -2340,10 +2466,19 @@ public final class AppEnvironment {
         let coverURL = preferredCoverURL(for: record, fallback: nil)
         let fallbackTitle = archiveURL.deletingPathExtension().lastPathComponent
         let title = record.volumeID.isEmpty ? fallbackTitle : record.volumeID
+        let recoveredSeriesID: String
+        if let indexedVolume = try? catalogStore.fetchVolume(id: record.volumeID, includeEPUB: true),
+           indexedVolume.sourceID == record.sourceID,
+           !DirectionIdentity.isPlaceholderSeriesID(indexedVolume.seriesID, sourceID: record.sourceID)
+        {
+            recoveredSeriesID = indexedVolume.seriesID
+        } else {
+            recoveredSeriesID = "\(record.sourceID):offline-downloads"
+        }
         let syntheticVolume = Volume(
             id: record.volumeID,
             sourceID: record.sourceID,
-            seriesID: "\(record.sourceID):offline-downloads",
+            seriesID: recoveredSeriesID,
             title: title,
             coverURL: coverURL,
             mediaKind: mediaKind,
@@ -2354,6 +2489,13 @@ public final class AppEnvironment {
         let initialLocator = isEPUB
             ? Self.resolvedBookLocator(from: saved, fallbackTotalPages: pageCount)
             : nil
+        let resolvedSrc = resolvedSource(id: record.sourceID)
+        let (directionContext, directionChoice) = resolveDirection(
+            for: syntheticVolume,
+            source: resolvedSrc,
+            editionKey: record.editionKey,
+            download: record
+        )
         activeReaderSession = ReaderSession(
             volume: syntheticVolume,
             editions: [edition],
@@ -2361,9 +2503,11 @@ public final class AppEnvironment {
             initialPage: initialPage,
             explicitEditionKey: record.editionKey,
             explicitPage: nil,
-            source: source(id: record.sourceID),
+            source: resolvedSrc,
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: record.volumeID),
-            initialBookLocator: initialLocator
+            initialBookLocator: initialLocator,
+            directionContext: directionContext,
+            directionChoice: directionChoice
         )
     }
 
@@ -2764,6 +2908,116 @@ public final class AppEnvironment {
         return nil
     }
 
+    /// Builds a reader-session copy of `ReaderPreferences` seeded with the session's resolved
+    /// opening reading direction so reader-local changes cannot mutate shared defaults.
+    public static func makeSessionReaderPreferences(
+        base: ReaderPreferences,
+        directionChoice: DirectionChoice
+    ) -> ReaderPreferences {
+        var seeded = base
+        seeded.readingDirection = directionChoice.effective
+        return seeded
+    }
+
+    /// Persists only changed layout and instant-turn fields from a manga reader session,
+    /// keeping `preferences.readingDirection` and all unrelated settings untouched.
+    public func applyMangaReaderPreferencesUpdate(_ updated: ReaderPreferences) {
+        var next = preferences
+        var changed = false
+        if next.layoutMode != updated.layoutMode {
+            next.layoutMode = updated.layoutMode
+            changed = true
+        }
+        if next.instantPageTurns != updated.instantPageTurns {
+            next.instantPageTurns = updated.instantPageTurns
+            changed = true
+        }
+        if changed {
+            preferences = next
+        }
+    }
+
+    /// Persists an explicit reading-direction override (or clears it with `nil`) for a reader
+    /// session whose item target is known. Session-only and non-item targets never write.
+    @discardableResult
+    public func applyReaderSessionDirection(
+        _ direction: ReadingDirection?,
+        for session: ReaderSession
+    ) -> Bool {
+        guard let target = session.directionContext.target,
+              target.isItemTarget,
+              let resolvedSrc = session.source ?? resolvedSource(id: session.volume.sourceID)
+        else {
+            return false
+        }
+        do {
+            try directionCoordinator.set(direction, for: target, source: resolvedSrc)
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Resolves `DirectionContext` and opening `DirectionChoice` synchronously from local state.
+    public func resolveDirection(
+        for volume: Volume,
+        source explicitSource: Source? = nil,
+        editionKey: String? = nil,
+        download: DownloadRecord? = nil
+    ) -> (context: DirectionContext, choice: DirectionChoice) {
+        let src = resolvedSource(id: volume.sourceID, override: explicitSource)
+        guard let src else {
+            return (
+                DirectionContext(),
+                DirectionChoice(override: nil, inherited: preferences.readingDirection)
+            )
+        }
+        let context = DirectionIdentity(catalogStore: catalogStore).context(
+            for: volume,
+            source: src,
+            downloadProvider: {
+                download ?? matchingDownloadRecord(
+                    sourceID: volume.sourceID,
+                    volumeID: volume.id,
+                    editionKey: editionKey
+                )
+            }
+        )
+        let choice = directionCoordinator.choice(for: context, source: src)
+        return (context, choice)
+    }
+
+    private func matchingDownloadRecord(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String?
+    ) -> DownloadRecord? {
+        directionDownloadLookupCount += 1
+        if let editionKey {
+            let recordID = "\(sourceID):\(volumeID):\(editionKey)"
+            if let live = downloadManager.downloads[recordID] {
+                return live
+            }
+            if let stored = try? downloadStore.fetchDownload(
+                sourceID: sourceID,
+                volumeID: volumeID,
+                editionKey: editionKey
+            ) {
+                return stored
+            }
+        }
+        if let liveFallback = downloadManager.downloads.values.first(where: {
+            $0.sourceID == sourceID && $0.volumeID == volumeID && $0.directionContext != nil
+        }) {
+            return liveFallback
+        }
+        return try? downloadStore.fetchDownloadWithDirectionContext(
+            sourceID: sourceID,
+            volumeID: volumeID
+        )
+    }
+
     /// Builds a `ReaderSession` for `volume` without mutating `activeReaderSession`.
     public func makeReaderSession(
         volume: Volume,
@@ -2881,6 +3135,13 @@ public final class AppEnvironment {
             initialBookLocator = nil
         }
 
+        let resolvedSrc = resolvedSource(id: volume.sourceID)
+        let (directionContext, directionChoice) = resolveDirection(
+            for: volume,
+            source: resolvedSrc,
+            editionKey: resolvedEditionKey
+        )
+
         return ReaderSession(
             volume: volume,
             editions: hydratedEditions,
@@ -2888,10 +3149,27 @@ public final class AppEnvironment {
             initialPage: initialPage,
             explicitEditionKey: editionKey,
             explicitPage: resolvedExplicitPage,
-            source: source(id: volume.sourceID),
+            source: resolvedSrc,
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id),
             initialBookLocator: initialBookLocator,
             explicitBookLocator: bookLocator,
+            preferredMediaKind: preferredMediaKind,
+            landAtEnd: landAtEnd,
+            directionContext: directionContext,
+            directionChoice: directionChoice
+        )
+    }
+
+    /// Builds the next or previous volume handoff `ReaderSession` with fresh reading direction.
+    public func makeHandoffReaderSession(
+        for resolution: NextVolumeResolution,
+        preferredMediaKind: MediaKind,
+        landAtEnd: Bool = false
+    ) -> ReaderSession {
+        makeReaderSession(
+            volume: resolution.nextVolume,
+            editionKey: resolution.carriedEditionKey,
+            page: nil,
             preferredMediaKind: preferredMediaKind,
             landAtEnd: landAtEnd
         )
@@ -2903,6 +3181,52 @@ public final class AppEnvironment {
             editionKey: editionKey,
             page: page,
             bookLocator: nil
+        )
+    }
+
+    /// Resolves a source-scoped OPDS `Series.id`, preferring an existing catalog series grouping
+    /// over partial direct feed metadata so browsing flat or search feeds never drops crawled grouping.
+    private func resolvedOPDSSeriesID(
+        for publication: OPDSPublication,
+        fallbackPublication: OPDSPublication? = nil,
+        source: Source
+    ) -> String {
+        let primaryVolumeID = "\(source.id):vol:\(publication.id)"
+        let catalogVolume: Volume? =
+            (try? catalogStore.fetchVolume(id: primaryVolumeID, includeEPUB: true))
+            ?? fallbackPublication.flatMap { fallback in
+                guard fallback.id != publication.id else { return nil }
+                return try? catalogStore.fetchVolume(
+                    id: "\(source.id):vol:\(fallback.id)",
+                    includeEPUB: true
+                )
+            }
+
+        let seriesPrefix = "\(source.id):series:"
+        if let catalogVolume,
+           catalogVolume.sourceID == source.id,
+           catalogVolume.seriesID.hasPrefix(seriesPrefix)
+        {
+            return catalogVolume.seriesID
+        }
+
+        let metadataPublication: OPDSPublication
+        if let series = publication.series, !series.name.isEmpty {
+            metadataPublication = publication
+        } else if let fallback = fallbackPublication,
+                  let series = fallback.series,
+                  !series.name.isEmpty
+        {
+            metadataPublication = fallback
+        } else {
+            metadataPublication = publication
+        }
+
+        return OPDSAdapter.seriesID(
+            sourceID: source.id,
+            publication: metadataPublication,
+            contextID: nil,
+            contextTitle: nil
         )
     }
 
@@ -2923,6 +3247,7 @@ public final class AppEnvironment {
             }
 
             let volumeID = "\(source.id):vol:\(publication.id)"
+            let seriesID = resolvedOPDSSeriesID(for: publication, source: source)
             let edition = Edition(
                 id: "\(volumeID):default",
                 key: "default",
@@ -2938,7 +3263,7 @@ public final class AppEnvironment {
             let volume = Volume(
                 id: volumeID,
                 sourceID: source.id,
-                seriesID: "\(source.id):opds-browse",
+                seriesID: seriesID,
                 title: publication.title,
                 volumeNumber: publication.series?.position,
                 coverURL: publication.coverURL,
@@ -2953,6 +3278,11 @@ public final class AppEnvironment {
                 from: saved,
                 fallbackTotalPages: edition.pageCount
             )
+            let (directionContext, directionChoice) = resolveDirection(
+                for: volume,
+                source: source,
+                editionKey: "default"
+            )
             activeReaderSession = ReaderSession(
                 volume: volume,
                 editions: [edition],
@@ -2962,7 +3292,9 @@ public final class AppEnvironment {
                 explicitPage: nil,
                 source: source,
                 directPageProvider: nil,
-                initialBookLocator: initialLocator
+                initialBookLocator: initialLocator,
+                directionContext: directionContext,
+                directionChoice: directionChoice
             )
             return
         }
@@ -2988,6 +3320,11 @@ public final class AppEnvironment {
         }
 
         let volumeID = "\(source.id):vol:\(resolvedPublication.id)"
+        let seriesID = resolvedOPDSSeriesID(
+            for: resolvedPublication,
+            fallbackPublication: publication,
+            source: source
+        )
         let edition = Edition(
             id: "\(volumeID):default",
             key: "default",
@@ -3003,7 +3340,7 @@ public final class AppEnvironment {
         let volume = Volume(
             id: volumeID,
             sourceID: source.id,
-            seriesID: "\(source.id):opds-browse",
+            seriesID: seriesID,
             title: resolvedPublication.title,
             volumeNumber: resolvedPublication.series?.position,
             coverURL: resolvedPublication.coverURL,
@@ -3014,6 +3351,11 @@ public final class AppEnvironment {
 
         let saved = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: "default")
         let initialPage = saved.map { $0.isCompleted ? 0 : max(0, $0.pageIndex) } ?? 0
+        let (directionContext, directionChoice) = resolveDirection(
+            for: volume,
+            source: source,
+            editionKey: "default"
+        )
         activeReaderSession = ReaderSession(
             volume: volume,
             editions: [edition],
@@ -3023,7 +3365,9 @@ public final class AppEnvironment {
             explicitPage: nil,
             source: source,
             directPageProvider: provider,
-            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volumeID)
+            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volumeID),
+            directionContext: directionContext,
+            directionChoice: directionChoice
         )
     }
 
@@ -3039,16 +3383,13 @@ public final class AppEnvironment {
         let acquisitionURL = primaryAcquisition.href
 
         let volumeID = "\(source.id):vol:\(publication.id)"
-        let hasSeriesMetadata = publication.series.map { !$0.name.isEmpty } ?? false
+        let seriesID = resolvedOPDSSeriesID(for: publication, source: source)
+        let isGroupedSeries = seriesID.hasPrefix("\(source.id):series:")
         let seriesTitle: String
-        let seriesID: String
         if let seriesInfo = publication.series, !seriesInfo.name.isEmpty {
             seriesTitle = seriesInfo.name
-            let seriesKey = (seriesInfo.identifier?.isEmpty == false ? seriesInfo.identifier! : seriesInfo.name.lowercased())
-            seriesID = "\(source.id):series:\(seriesKey)"
         } else {
             seriesTitle = publication.title
-            seriesID = "\(source.id):standalone:\(publication.id)"
         }
 
         let existingSeries = series.first { $0.id == seriesID }
@@ -3057,7 +3398,7 @@ public final class AppEnvironment {
         let alreadyIndexed = existingVolumes.contains { $0.id == volumeID }
         let volumeCount = max(existingSeries?.volumeCount ?? 0, existingVolumes.count + (alreadyIndexed ? 0 : 1))
         let unreadCount = max(existingSeries?.unreadCount ?? 0, existingVolumes.filter { $0.progress?.isCompleted != true }.count + (alreadyIndexed ? 0 : 1))
-        let isStandaloneBook = !hasSeriesMetadata && volumeCount == 1
+        let isStandaloneBook = !isGroupedSeries && volumeCount == 1
         let primaryAuthor = publication.primaryAuthor
         let seriesAuthor = if isStandaloneBook {
             primaryAuthor ?? existingSeries?.author
@@ -4928,6 +5269,8 @@ private struct ReaderPresentationView: View {
             isActiveSession: isActiveSession,
             managesStatusBar: false,
             initialPreferences: environment.preferences,
+            directionChoice: session.directionChoice,
+            directionScopeLabel: DirectionPresentation.scopeLabel(for: session.directionContext),
             initialInstantPageTurns: environment.preferences.instantPageTurns,
             initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
             workDetail: workDetail,
@@ -4952,11 +5295,16 @@ private struct ReaderPresentationView: View {
                     editionKey: editionKey
                 )
             },
+            onDirectionChange: { direction in
+                _ = environment.applyReaderSessionDirection(direction, for: session)
+            },
             onPreferencesChange: { updated in
-                environment.preferences = updated
+                environment.applyMangaReaderPreferencesUpdate(updated)
             },
             onInstantPageTurnsChanged: { updated in
-                environment.preferences.instantPageTurns = updated
+                if environment.preferences.instantPageTurns != updated {
+                    environment.preferences.instantPageTurns = updated
+                }
             },
             onAdvanceToNextVolume: {
                 advanceToNextVolume()
@@ -5052,13 +5400,13 @@ private struct ReaderPresentationView: View {
             initialRegroupBreakpointsByEdition: basePrevious.initialRegroupBreakpointsByEdition,
             initialBookLocator: basePrevious.initialBookLocator,
             explicitBookLocator: basePrevious.explicitBookLocator,
-            preferredMediaKind: basePrevious.preferredMediaKind
+            preferredMediaKind: basePrevious.preferredMediaKind,
+            directionContext: basePrevious.directionContext,
+            directionChoice: basePrevious.directionChoice
         )
 
-        let nextSession = environment.makeReaderSession(
-            volume: resolution.nextVolume,
-            editionKey: resolution.carriedEditionKey,
-            page: nil,
+        let nextSession = environment.makeHandoffReaderSession(
+            for: resolution,
             preferredMediaKind: mediaKind
         )
 
@@ -5108,13 +5456,13 @@ private struct ReaderPresentationView: View {
             initialRegroupBreakpointsByEdition: baseCurrent.initialRegroupBreakpointsByEdition,
             initialBookLocator: baseCurrent.initialBookLocator,
             explicitBookLocator: baseCurrent.explicitBookLocator,
-            preferredMediaKind: baseCurrent.preferredMediaKind
+            preferredMediaKind: baseCurrent.preferredMediaKind,
+            directionContext: baseCurrent.directionContext,
+            directionChoice: baseCurrent.directionChoice
         )
 
-        let previousSession = environment.makeReaderSession(
-            volume: resolution.nextVolume,
-            editionKey: resolution.carriedEditionKey,
-            page: nil,
+        let previousSession = environment.makeHandoffReaderSession(
+            for: resolution,
             preferredMediaKind: mediaKind,
             landAtEnd: true
         )
