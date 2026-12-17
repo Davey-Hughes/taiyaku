@@ -2271,6 +2271,12 @@ fn the_derive_line_counts_the_files_joined_by_content() {
     );
 }
 
+/// [`Stored::Placing`] with `anchoring` pairs that place a chapter and
+/// `linking` that link copies of one.
+fn placing(anchoring: usize, linking: usize) -> Stored {
+    Stored::Placing { anchoring, linking }
+}
+
 /// The line after a chapter derive names the chapter pairs that started it
 /// and the chapters standing placed by their pages, the report's own count,
 /// each count distinct so one read in another's place shows; a derive that
@@ -2293,10 +2299,10 @@ fn the_chapter_derive_line_counts_the_chapters_placed_by_their_pages() {
 
     assert_eq!(
         [
-            derived_line(Stored::Placing(1), &Ok(Ok(report))),
-            derived_line(Stored::Placing(7), &Ok(Ok(more))),
-            derived_line(Stored::Placing(1), &Ok(Err("the store refused".to_owned()))),
-            derived_line(Stored::Placing(2), &Err(Box::new("a derive bug"))),
+            derived_line(placing(1, 0), &Ok(Ok(report))),
+            derived_line(placing(7, 0), &Ok(Ok(more))),
+            derived_line(placing(1, 0), &Ok(Err("the store refused".to_owned()))),
+            derived_line(placing(2, 0), &Err(Box::new("a derive bug"))),
         ],
         [
             "stored 1 chapter pair that places a chapter in a volume, then derived 2 series, 3 \
@@ -2311,13 +2317,43 @@ fn the_chapter_derive_line_counts_the_chapters_placed_by_their_pages() {
     );
 }
 
+/// What a chapter derive's line begins with names the pairs that place a
+/// chapter and the pairs that link copies of one apart, and a kind the listing
+/// stored none of not at all; each count agrees with its own verb.
+#[test]
+fn the_chapter_derive_line_names_the_copy_pairs_apart() {
+    assert_eq!(
+        [
+            placing(0, 1),
+            placing(0, 5),
+            placing(1, 1),
+            placing(1, 4),
+            placing(3, 1),
+            placing(3, 2),
+        ]
+        .map(Stored::said),
+        [
+            "stored 1 chapter pair that links copies of a chapter",
+            "stored 5 chapter pairs that link copies of a chapter",
+            "stored 1 chapter pair that places a chapter in a volume and 1 that links copies of a \
+             chapter",
+            "stored 1 chapter pair that places a chapter in a volume and 4 that link copies of a \
+             chapter",
+            "stored 3 chapter pairs that place a chapter in a volume and 1 that links copies of a \
+             chapter",
+            "stored 3 chapter pairs that place a chapter in a volume and 2 that link copies of a \
+             chapter",
+        ]
+    );
+}
+
 /// Where no thread runs the pass's derive, the line it says ends with when
 /// its pairs take, each kind its own words: [`derive_aside`] writes it to
 /// stderr, which no test reads.
 #[test]
 fn the_no_deriver_line_ends_with_when_each_kind_of_pair_takes() {
     assert_eq!(
-        [Stored::AtTheBar(1).waiting(), Stored::Placing(1).waiting()],
+        [Stored::AtTheBar(1).waiting(), placing(1, 0).waiting()],
         [
             "they join at the next derive",
             "the placement waits for the next derive",

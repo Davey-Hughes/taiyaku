@@ -940,12 +940,17 @@ fn derive_in(
     let copy_sets::Picked {
         groups,
         moved,
-        unmeasured,
+        mut unmeasured,
     } = copy_sets::pick(conn, groups, frozen, watch, mode, &mut report)?;
     let (groups, joined) = joins::apply(conn, groups, &moved, &mut report)?;
     // After the joins: a volume can join another spelling's work, and a
     // chapter anchored in it goes where its file ends up.
-    let mut groups = placement::place_chapters(conn, groups, setup, &mut report)?;
+    let placement::Placement {
+        mut groups,
+        unmeasured: chapters_unmeasured,
+        anchored,
+    } = placement::place_chapters(conn, groups, setup, watch, mode, &mut report)?;
+    unmeasured.extend(chapters_unmeasured);
     // Of every group placed, written by this pass or not: `held_work` leaves a
     // row whose content another group claims, or that holds another group's
     // file, and a group an early pass leaves still claims its content and
@@ -961,6 +966,10 @@ fn derive_in(
             .values()
             .filter_map(|group| group.series.clone())
             .collect();
+    } else {
+        // `joins::apply` and `placement::place_chapters` can place a group in
+        // an admin's hand series that no file on disk names.
+        named_series.extend(groups.values().filter_map(|group| group.series.clone()));
     }
 
     // A series with only loose chapters still needs a row to hold its entry.
@@ -1232,9 +1241,20 @@ fn derive_in(
         reading::read_through_volumes(conn, chapters_read, &wrote, &mut report)?;
     }
 
+    let owned: BTreeSet<(i64, String)> = anchored
+        .iter()
+        .map(|anchor| {
+            let work_id = work_ids
+                .get(&anchor.into)
+                .copied()
+                .ok_or_else(|| format!("no work was written for group {:?}", anchor.into))?;
+            Ok((work_id, anchor.key.clone()))
+        })
+        .collect::<Result<_, String>>()?;
     // After the folds, so the host already holds whatever alignment a fold
     // carried onto it, and a person's among them keeps the solver's out.
-    joins::write_alignments(conn, &joined, &changed, &work_ids, &mut report)?;
+    joins::write_alignments(conn, &joined, &changed, &owned, &work_ids, &mut report)?;
+    placement::write_chapter_alignments(conn, &anchored, &work_ids, &mut report)?;
 
     // After the folds, so a work folded away this pass is gone rather than
     // marked or counted found again. Under both `Documents` modes: a
@@ -1591,14 +1611,9 @@ fn read_input<'r>(
 /// sized.
 type Input<'r> = Vec<(&'r Root, Vec<(Seen, Option<u64>)>)>;
 
-/// Store the page height of each copy in an edition of two or more whose
-/// digest has none, from the file [`copy_sets::measured_file`] names, so the
-/// pick reads every height there can be (copies spec §3). Never in a frozen
-/// directory (O320). A file gone or unreadable now is left unmeasured and
-/// named in `report`, as hashing names one gone, for the next derive to try
-/// again; one `report` names already is not opened again, so a set a pair
-/// grows after grouping measured it names it once. A cancel is read before
-/// each file. Never in an early pass, which opens no file.
+/// Store the page height of each copy in an edition of two or more, from the
+/// file [`copy_sets::measured_file`] names, as [`measure_files`] stores one, so
+/// the pick reads every height there can be (copies spec §3).
 ///
 /// # Errors
 ///
@@ -1610,40 +1625,60 @@ fn measure_heights<'c>(
     watch: &dyn Watch,
     report: &mut DeriveReport,
 ) -> Result<(), String> {
+    let files = editions
+        .map(|candidates| (candidates, copy_sets::copies_of(candidates)))
+        .filter(|(_, copies)| copies.len() > 1)
+        .flat_map(|(candidates, copies)| {
+            copies
+                .into_iter()
+                .filter_map(|copy| copy_sets::measured_file(candidates, &copy))
+        });
+    measure_files(conn, files, frozen, watch, report)
+}
+
+/// Store the page height of each of `files` whose digest has none. Never in a
+/// frozen directory (O320). A file gone or unreadable now is left unmeasured
+/// and named in `report`, as hashing names one gone, for the next derive to
+/// try again; one `report` names already is not opened again, so a file
+/// measured for two sets, as where a pair grows a set after grouping measured
+/// it, is named once. A cancel is read before each file. Never in an early
+/// pass, which opens no file.
+///
+/// # Errors
+///
+/// If the store refuses a read or a write.
+fn measure_files<'c>(
+    conn: &Connection,
+    files: impl Iterator<Item = &'c Candidate>,
+    frozen: &HashSet<i64>,
+    watch: &dyn Watch,
+    report: &mut DeriveReport,
+) -> Result<(), String> {
     let measured = crate::copies::heights(conn)?;
-    'sets: for candidates in editions {
-        let copies = copy_sets::copies_of(candidates);
-        if copies.len() < 2 {
+    for file in files {
+        if frozen.contains(&file.root_id)
+            || measured.contains_key(&file.sha256)
+            || report.unreadable.unmeasured.contains(&file.path)
+            || report.unreadable.vanished.contains(&file.path)
+        {
             continue;
         }
-        for file in copies
-            .iter()
-            .filter_map(|copy| copy_sets::measured_file(candidates, copy))
-        {
-            if frozen.contains(&file.root_id)
-                || measured.contains_key(&file.sha256)
-                || report.unreadable.unmeasured.contains(&file.path)
-                || report.unreadable.vanished.contains(&file.path)
-            {
-                continue;
-            }
-            if watch.cancelled() {
-                break 'sets;
-            }
-            // Under its directory's mark, as a digest is, so a copy whose read
-            // kills the process at every start pauses that directory (O456).
-            watch.reading(conn, Some(file.root_id));
-            let path = std::path::Path::new(&file.path);
-            match taiyaku_read::median_page_height(path, file.format) {
-                Ok(height) => crate::copies::put_height(conn, &file.sha256, height)?,
-                Err(_) if matches!(path.try_exists(), Ok(false)) => {
-                    let gone = &mut report.unreadable.vanished;
-                    if !gone.contains(&file.path) {
-                        gone.push(file.path.clone());
-                    }
+        if watch.cancelled() {
+            break;
+        }
+        // Under its directory's mark, as a digest is, so a copy whose read
+        // kills the process at every start pauses that directory (O456).
+        watch.reading(conn, Some(file.root_id));
+        let path = std::path::Path::new(&file.path);
+        match taiyaku_read::median_page_height(path, file.format) {
+            Ok(height) => crate::copies::put_height(conn, &file.sha256, height)?,
+            Err(_) if matches!(path.try_exists(), Ok(false)) => {
+                let gone = &mut report.unreadable.vanished;
+                if !gone.contains(&file.path) {
+                    gone.push(file.path.clone());
                 }
-                Err(_) => report.unreadable.unmeasured.push(file.path.clone()),
             }
+            Err(_) => report.unreadable.unmeasured.push(file.path.clone()),
         }
     }
     watch.reading(conn, None);
@@ -1864,7 +1899,7 @@ struct Candidate {
     root_id: i64,
     sha256: String,
     pages: u32,
-    /// What the walk read the entry as, which [`measure_heights`] reads its
+    /// What the walk read the entry as, which [`measure_files`] reads its
     /// pages by.
     format: taiyaku_read::Format,
     /// The chapter number its member records: the rules' for a chapter of a
@@ -6699,7 +6734,9 @@ mod chapter_tests;
 #[cfg(test)]
 pub(crate) use chapter_tests::{matching_off, shelved_in};
 #[cfg(test)]
-pub(crate) use placement::tests::{beside_its_volume, volume_pair};
+pub(crate) use placement::tests::{
+    beside_its_volume, copies_in_entry, copy_anchored, copy_pair, two_copies_of_v01, volume_pair,
+};
 #[cfg(test)]
 mod tachidesk_tests;
 #[cfg(test)]

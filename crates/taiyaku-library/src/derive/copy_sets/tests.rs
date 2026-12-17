@@ -422,7 +422,7 @@ fn chapters_do_not_become_original_pages_of_a_multipart_volume() {
 }
 
 /// A chapter's bytes twice in one directory are one member of its series'
-/// entry and a spare, so no page shows twice: every copy of a chapter shows,
+/// entry and a spare, so no page shows twice: copies no pair links all show,
 /// and bytes twice are one copy. The file first in walk order is the member.
 #[test]
 fn byte_identical_chapters_are_a_member_and_a_spare() {

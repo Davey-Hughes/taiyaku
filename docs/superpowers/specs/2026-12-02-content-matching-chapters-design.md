@@ -459,9 +459,18 @@ In order:
    the one whose number the chapter's name reads wins; where the name reads
    neither, the chapter stays in its entry, since no number may break the tie
    (O765). Two copies of one volume at an equal best C are one work, so no tie
-   (content matching PR 5e-1, 2026-12-13).
-2. **Copy.** A chapter with no anchor whose copy (§5) in another directory has
-   one goes into the same volume (new here).
+   (content matching PR 5e-1, 2026-12-13); among them placement prefers a copy
+   its edition shows, then the smaller digest (content matching PR 5e-2).
+2. **Copy.** A loose chapter with no anchor of its own whose copy set (§5)
+   holds anchored chapters, all of them in one volume group, goes into that
+   volume under its own edition key, where every rule but the pair permits it:
+   not from an entry an admin gave a series, held only where that volume group
+   stands in its series (with a host work's hand not holding a chapter against
+   an anchor whose volume file is a guest on that same work, and a guest
+   reading its host's hand only while this derive still joins it), and one
+   library with matching on reaching both the follower and that anchor's volume
+   file. A set anchored in two volume groups leaves the unanchored copy in its
+   entry, as a tie its name cannot break does (content matching PR 5e-2).
 3. **Number, inside a volume: not shipped.** No chapter is placed by number
    (owner, 2026-12-13, O765). A chapter its pages do not place goes where steps
    5 and 6 send it: the chapter entry, or §6's place for an extra, range or
@@ -501,27 +510,67 @@ What a placement does:
   form an edition of that volume's work, in number order, with their alignment
   stored so ⇄ lights (controller's call 1; parent `:176-180`). The Tachidesk
   directory is one key, so its chapters in a volume are one edition, whichever
-  source folder they came from (owner, 2026-12-02; §2). A volume's own file is
-  always the copy shown for that volume, and its hub stays its hub (owner,
+  source directory they came from (owner, 2026-12-02; §2). A volume's own file
+  is always the copy shown for that volume, and its hub stays its hub (owner,
   2026-12-02: "volumes will be had where volumes are available"). Chapters never
   compete with it for PR 4's pick, whatever their key or page height. Under a
   key of their own they are an edition a reader can switch to. Where their key
   already holds a whole copy of the volume (a fan directory holding both volumes
   and chapters), they are spares of that copy, where PR 4 would have ranked them
-  against it by page height (copies design `:84-88`, `:122-130`; Conflicts 2).
-  *Content matching PR 5e-1 writes no alignment between a volume and the
-  chapters placed in it: that alignment, and so ⇄, is 5e-2's (owner,
-  2026-12-13; Delivery 5).*
+  against it by page height (copies design `:84-88`, `:122-130`; Conflicts 2);
+  for each anchored chapter filed as its volume's spare, 5e-2 sets its spare
+  offset to the pages before its volume file plus its anchor's first run's
+  volume start less that run's chapter start (the first run by chapter page,
+  clamped at 0) when both files' page counts match the pair and the run is in
+  bounds, so a reader on it opens the volume page its pair found, otherwise
+  keeping its copy's offset. *Content matching PR 5e-2 aligns each
+  chapter edition of a volume's work holding anchored members (every member a
+  chapter) with each other edition showing, as a member, a volume file an anchor
+  pairs with: one solver alignment per volume edition from those anchors' runs,
+  each side offset by the pages of the members before its file, directed hub
+  first then better kind then smaller key, runs taken in from-side order with
+  gaps filled on the from side, the lowest anchor floor kept, a person's
+  alignment kept intact, unchanged alignments not rewritten, and any other
+  solver alignment touching that chapter edition dropped and counted in
+  `dropped_alignments`. An anchor gives no run and counts in
+  `unwritten_alignments` ("Alignments not written for volumes joined by
+  content", O400; owner, 2026-12-15) where its pair's page counts disagree with
+  either file's, where a run is out of bounds or overlaps within the anchor or
+  with an earlier taken anchor on either side, or where no edition shows its
+  volume file (it is a spare); an anchor whose pair has no runs gives nothing
+  without counting. A chapter filed as a spare (of its volume's copy or of
+  another copy of its chapter) gives nothing and counts nothing. A copy follower
+  placed through its anchored copy has no volume pair of its own, so where it is
+  the copy shown in the chapter edition ⇄ leaves its pages unpaired (`O910`).*
 - **Series.** A placed chapter takes its volume's series, and a directory
   follows its placed chapters as PR 3's directories follow their joined volumes
   (parent `:197-204`; PR 3 design `:194-207`): its other chapters move to that
-  series, where the steps above place them. That is how Tachidesk's
-  `Spy X Family` becomes `Spy × Family`; the series keeps the volumes' name
-  (PR 3 design `:98-100`).
+  series' chapter entry. That is how Tachidesk's `Spy X Family` becomes
+  `Spy × Family`; the series keeps the volumes' name (PR 3 design `:98-100`).
+  *Built in content matching PR 5e-2, running after anchor and copy-follower
+  moves and before the chapter copy pick. Each moved chapter (anchor or copy
+  follower) tallies its origin — primary directory, parent path under it, and
+  the series of the entry it left (`joins::origin`, following by primary where a
+  file sits in two directories, O402; a Tachidesk title's origin is its own
+  `mangas/<source>/<title>` directory, so two sources follow independently) —
+  against the series the destination volume group stands in (`stands_in`,
+  snapshotted before moves: an admin's hand series on works holding its files,
+  reading a guest's host's hand only while this derive still joins it, else the
+  group key's series; a group standing in no single series tallies nothing). The
+  shared unique-lead rule (`joins::leads`) moves nothing on a tie. Every unheld
+  loose chapter remaining in an unheld entry whose origin leads to another
+  series moves, under its own edition key, to that series' entry for the
+  libraries reaching its primary directory (created where none stands), staying
+  counted in `chapters_in_entries`. Directory follow refuses to move a chapter
+  into a destination entry held by hand (by its address or its files), leaving
+  it in its own entry so repeated derives do not oscillate. When an entry's
+  members scatter across volumes and another series' entry, `derive::retire`
+  retires its editions and keeps the empty work row (0 editions, listed nowhere)
+  to preserve its address for reader state (§6).*
 - **Copies link series.** Two directories holding copies of one another's
   chapters (§5) are one series, even where neither has an anchor (owner,
-  2026-12-02: one series per title inside a library, whatever folder or source
-  the files came from). 5a's copy rule sets how much evidence that takes
+  2026-12-02: one series per title inside a library, whatever directory or
+  source the files came from). 5a's copy rule sets how much evidence that takes
   (line 3).
 - **Hand wins.** A chapter whose series a rule's literal `set_series` or an
   admin set stays in that series, and is placed inside it like any other (new
@@ -530,7 +579,13 @@ What a placement does:
   chapters in it, and placement anchors none of them; once the entry's hand
   series is cleared, a rule's literal `set_series` is how to place them within
   a series ("Linking by hand"). For that case this departs from "placed inside
-  it like any other" (controller's ruling, 2026-12-13, the owner's to confirm).*
+  it like any other" (controller's ruling, 2026-12-13, the owner's to confirm).
+  In 5e-2, that entry hold also keeps its chapters from following a copy or a
+  directory (and a hand-held destination entry accepts no directory followers),
+  though its own copies still reduce to one shown per edition (§5); a host
+  work's hand series does not hold a chapter against an anchor whose volume file
+  is a guest on that same work (`held_in`), and a volume group reads a guest's
+  host's hand only while this derive still joins it (`stands_in`).*
 - **Linking by hand.** Where no chapter of a title lies inside a held volume,
   in its own directory or in one its copies link it to, content has nothing to
   tie the title to its volumes (Tachidesk's Kobayashi chapters 142–195 against
@@ -546,14 +601,48 @@ What a placement does:
 - Chapters with one number whose pages match at 5a's copy bar are copies. PR 4's
   pick shows one (an admin's pick, then taller pages, more pages, name order:
   copies design `:122-130`) and keeps the others as spares beside it, seen only
-  by an admin.
+  by an admin. *Built in content matching PR 5e-2: a link is a readable
+  `same_number` pair at or above the copy bar with at least 8 slots on each side
+  (`chapter_matches::links_copies`), between two loose chapters whose current
+  places are equal and not numberless (O779), with one library with matching on
+  reaching both; copy sets are connected components of links, read across keys
+  and entries (for §4 step 2, and inside an admin-series entry as in any other)
+  and picked per edition. Within each edition (in a chapter entry or a volume's
+  chapter edition), each set shows one copy by taller pages (a copy within 3% of
+  the tallest tying), then more pages, then natural name order and digest — with
+  no admin pick, since the pick route refuses chapter copies since 5c-1. In a
+  full derive, a set's files are measured before ordering; an early pass
+  measures nothing and leaves any group whose chapter copy order waits on an
+  unmeasured height to the full derive. While any copy of a set sits under a
+  paused directory and is not yet measured, the set holds whichever single copy
+  of it the store currently shows as a member under that key (O320); where the
+  store holds none or more than one, the steps decide. Set-aside copies are
+  filed as spares under the shown copy (carrying any byte-identical spares they
+  held), with no `shown_by`, `copy_of` or `automatic` on the edition. A reader's
+  position on a set-aside chapter copy opens the shown copy's page through
+  `past_spares`, clamping to that shown chapter's last page rather than the
+  whole edition's when the shown copy is shorter; a note's stored slot is
+  refreshed onto that page on derive and stays marked `stale` (`resolve_note`)
+  until its own copy shows again.*
 - Inside a volume, copies are found within one edition key, as PR 4 finds them;
   copies under another key are another edition. The Tachidesk directory is one
   key (§2), so RuriDragon's copies of one chapter, from MangaPlus, VIZ Media and
   others, compete for one pick. None is ever shown in place of the volume's own
   file (§4).
-- In the chapter entry a number is read once, whichever directory holds it (new
-  here): Frieren's 138–140, held in three folders, show one copy.
+- In the chapter entry a number is read once per edition — copies sharing one
+  edition key in one entry show one copy whichever directory holds them, while
+  copies under two edition keys or in two entries with different reaching
+  library sets stay apart: Frieren's 138–140, held in three directories under
+  one key in one entry, show one copy.
+- **Departure from copies spec §5** (owner, 2026-12-15, `O912`): where
+  `Reach::spare` refuses to file a chapter copy as a spare beside the shown copy
+  — either because some library reaching that copy does not reach the shown
+  copy, or because a library reaching it has `each_copy_an_edition` ("Show each
+  copy as an edition of its own") on — 5e-2 leaves that copy shown as a member
+  beside the best copy rather than making an edition `<key>-N` of one chapter,
+  which would cut the chapter edition's reading sequence. Both halves of
+  `Reach::spare` are honoured in chapter entries and volume chapter editions
+  alike.
 - Two chapters with one number whose pages do not match are both shown
   (controller's call 3). Chapters with different numbers are never copies,
   however well their pages match.
@@ -679,14 +768,27 @@ What a placement does:
   by number (owner, 2026-12-13, O765). Until 5e-3 builds these lines, Split
   and Undo, a chapter's card on the panel reads "Placed by its pages · 0.95",
   its pair's C to two decimals, where its pages placed it, read from its pair
-  when the panel is served (owner, 2026-12-13); a chapter joined by its name
-  where no library with matching on reaches both files reads "Found by its
-  name", even beside a stored pair at the bar (controller's ruling,
+  when the panel is served (owner, 2026-12-13); since 5e-2 the same label
+  stands on a chapter copy too (owner, 2026-12-15): on any chapter card other
+  than a shown member of a chapter entry, where no qualifying volume anchor
+  pair exists, it reads the best readable `same_number` copy pair
+  (`links_copies`) to another file of the same work when one library with
+  matching on reaches both (within each kind, an equal best C prefers a file
+  an edition shows as a member, then the smaller other digest, matching
+  placement). `VolumePanel.tsx` gates `"Placed by its pages · C"` on
+  `how === 'name'`, so carried byte-identical spares (`how === 'bytes'`) keep
+  `"Same bytes as the shown copy"`. A shown member of a chapter entry, or a
+  chapter joined by its
+  name where no library with matching on reaches both files, reads "Found by
+  its name", even beside a stored pair at the bar (controller's ruling,
   2026-12-13). The card is drawn on the edition holding the chapter: in that
   edition's copies where it holds a spare, and otherwise in a plain list of
-  its files with no copy choice (controller's ruling, 2026-12-14); a set's
-  copy edition keeps its set's row, where a placed chapter reads "Found by
-  its name" (by reading).*
+  its files with no copy choice (controller's ruling, 2026-12-14); because
+  `copies_of` lists every edition holding a spare, a chapter entry edition
+  holding a copy set aside lists every chapter of that edition on the panel
+  until 5e-3 reworks it (owner, 2026-12-15, `O911`); a set's copy edition
+  keeps its set's row, where a placed chapter reads "Found by its name" (by
+  reading).*
 - **Put in a volume** (5e-3, admin only; controller's call, builder check). An
   admin puts a chapter into a volume they choose: the fix for a chapter whose
   number is wrong, and for an extra with a whole number that the extra-marking
@@ -814,10 +916,12 @@ owner's ruling of 2026-12-13, both wait for 5e-3.*
      the panel's label): anchors, the entry losing what volumes hold,
      readers' places following through 5d's follow, and volumes counting as
      read.
-   - **5e-2**: directories following their placed chapters (§4 "Series"),
-     copies of one chapter by their pages (§5, §4 step 2), and ⇄ between a
-     volume's editions and the chapters placed in it (§4 "Into a volume"'s
-     alignment, §7).
+   - **5e-2 (shipped)**: directories following their placed chapters (§4
+     "Series"), copies of one chapter by their pages (§5, §4 step 2), the match
+     pass deriving once after chapters when a copy pair reaches its bar, the
+     panel's label on copies (§9), ⇄ between a volume's editions and the
+     chapters placed in it (§4 "Into a volume"'s alignment, §7), and a volume's
+     spare chapter opening on the volume page its pair found.
    - **5e-3**: §9's chapter lines, Split, Put in a volume and Undo; §6's
      extras and ranges the pages put in no volume listed after the volume they
      follow; and copies linking two series with no anchor (§4 "Copies link
@@ -1000,6 +1104,13 @@ For the owner to check:
    series" into one per series per set of reaching libraries; on 2026-12-10
    the owner replaced 2026-12-09's answer, the lowest-id library linked to the
    directory, with the set.
+4. **Copies design §5** (`2026-11-22-content-matching-copies-design.md`): for a
+   volume's copies, a copy that some library reaching it would lose as a spare,
+   or that a library with `each_copy_an_edition` on reaches, becomes an edition
+   of its own (`<key>-N`). For a chapter's copies, an edition of one chapter
+   would cut the chapter edition's reading sequence, so 5e-2 leaves any such
+   copy shown as a member beside the chosen copy in chapter entries and volume
+   chapter editions alike (owner, 2026-12-15; §5, `O912`).
 
 Checked, with no conflict: scanner spec §7
 (`2026-08-14-library-scanner-design.md:282-291`) was already reversed by the

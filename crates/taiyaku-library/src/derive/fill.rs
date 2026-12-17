@@ -319,13 +319,9 @@ pub(super) fn early_writes(
         }
         // The copies' fourth rule: a pass measures nothing, so a set whose
         // order waits on a height the store lacks waits for the full derive,
-        // whose height step could show another copy of it.
-        if group
-            .editions
-            .values()
-            .flatten()
-            .any(|candidate| unmeasured.contains(&candidate.path))
-        {
+        // whose height step could show another copy of it. A waiting chapter
+        // set can be filed entirely as spares under the volume's file.
+        if held_files(group).any(|candidate| unmeasured.contains(&candidate.path)) {
             continue;
         }
         let at_address = match group.series.as_deref() {

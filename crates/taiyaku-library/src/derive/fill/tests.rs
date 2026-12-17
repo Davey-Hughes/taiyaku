@@ -13,6 +13,7 @@ use crate::derive::joins::tests::{
     RAW, Shelf, VOLUMES, digest, editions, groups, holder, labelled, oshi, oshinoko, pair, raw_at,
     read, shelved, work,
 };
+use crate::derive::placement::tests::{copy_pair, volume_pair};
 use crate::derive::tests::{
     commits_during, member_paths, pause, scalar, scanned_root, standing, translations,
     write_heights,
@@ -165,6 +166,108 @@ fn an_early_pass_holds_back_an_entry_until_its_new_chapter_is_hashed() {
         (1, vec![path(c001), path(c002)]),
         "S's entry, holding both"
     );
+}
+
+#[test]
+fn an_early_pass_waits_for_a_chapter_copys_height() {
+    let (a, b) = ("S - c005 [GroupA].cbz", "S - c005 [GroupB].cbz");
+    let (a_path, b_path) = (format!("S/{a}"), format!("S/{b}"));
+    let tree = crate::tests::tempdir("fill-chapter-copy-height");
+    write_archive_labelled(&tree.path().join(&a_path), 3, "jpg", "copy C");
+    write_archive_labelled(&tree.path().join(&b_path), 3, "jpg", "copy B");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    hash_now(&conn, &root, &a_path);
+    hash_now(&conn, &root, &b_path);
+    copy_pair(&conn, a, b, 0.8, 8, 8);
+    let a_digest = digest(&conn, &root, &a_path);
+    let b_digest = digest(&conn, &root, &b_path);
+    crate::copies::put_height(&conn, &a_digest, Some(1600)).expect("stores GroupA's height");
+
+    assert_eq!(
+        (pass(&conn), member_paths(&conn)),
+        (Outcome::Done(0), Vec::<String>::new()),
+        "GroupB's height is unknown"
+    );
+    assert_eq!(
+        crate::copies::heights(&conn).expect("reads the heights"),
+        [(a_digest, Some(1600))].into_iter().collect(),
+        "the early pass measures nothing"
+    );
+
+    crate::copies::put_height(&conn, &b_digest, Some(1600)).expect("stores GroupB's height");
+    assert_eq!(pass(&conn), Outcome::Done(1), "both heights are known");
+    assert_eq!(
+        member_paths(&conn),
+        [tree.path().join(a_path).to_string_lossy().into_owned()],
+        "GroupA wins on name"
+    );
+}
+
+#[test]
+fn an_early_pass_waits_for_a_chapter_copy_set_filed_as_volume_spares() {
+    let (volume, a, b) = (
+        "S v01.cbz",
+        "S - c005 [GroupA].cbz",
+        "S - c005 [GroupB].cbz",
+    );
+    for measured in [true, false] {
+        let tree = crate::tests::tempdir("fill-chapter-copy-spares");
+        let directory = tree.path().join("raw");
+        let relative = |name: &str| format!("S/{name}");
+        for (name, pages, label) in [(volume, 12, "volume"), (a, 3, "copy C"), (b, 3, "copy B")] {
+            write_archive_labelled(&directory.join(relative(name)), pages, "jpg", label);
+        }
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root =
+            derive::chapter_tests::shelved_in(&conn, tree.path(), "raw", &["Manga"], Some("raw"));
+        for name in [volume, a, b] {
+            hash_now(&conn, &root, &relative(name));
+        }
+        volume_pair(&conn, a, volume, 0.95, 10, 30);
+        volume_pair(&conn, b, volume, 0.95, 10, 30);
+        copy_pair(&conn, a, b, 0.8, 8, 8);
+        crate::copies::put_height(&conn, &digest(&conn, &root, &relative(a)), Some(1600))
+            .expect("stores GroupA's height");
+        if measured {
+            crate::copies::put_height(&conn, &digest(&conn, &root, &relative(b)), Some(1800))
+                .expect("stores GroupB's height");
+        }
+
+        let written = (
+            pass(&conn),
+            edition_keys(&conn),
+            member_paths(&conn),
+            spare_paths(&conn),
+        );
+
+        if measured {
+            let path = |name| {
+                directory
+                    .join(relative(name))
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            assert_eq!(
+                written,
+                (
+                    Outcome::Done(1),
+                    vec!["raw".to_owned()],
+                    vec![path(volume)],
+                    vec![path(a), path(b)]
+                ),
+                "the measured set is filed as spares under the volume's only edition"
+            );
+        } else {
+            assert_eq!(
+                written,
+                (Outcome::Done(0), Vec::new(), Vec::new(), Vec::new()),
+                "GroupB's unknown height holds even the volume"
+            );
+        }
+    }
 }
 
 /// An entry already written is left to the full derive: while a chapter it

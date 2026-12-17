@@ -560,6 +560,21 @@ pub fn anchors(pair: &NewChapterPair) -> bool {
         && pair.chapter_slots <= pair.other_slots
 }
 
+/// Whether `pair` links its two chapters as copies of each other: a
+/// [`Kind::SameNumber`] pair at or above [`COPY_BAR`] both of whose chapters
+/// have [`MIN_SLOTS`] or more. Both, as a short side always finds somewhere to
+/// align, and either may be the short one: the pair names the smaller digest
+/// first, whatever its length. The one definition of the pair's half of a
+/// link; what the two chapters read as now, where they stand and which
+/// libraries reach them are the caller's to check.
+#[must_use]
+pub fn links_copies(pair: &NewChapterPair) -> bool {
+    pair.kind == Kind::SameNumber
+        && pair.c >= COPY_BAR
+        && pair.chapter_slots >= MIN_SLOTS
+        && pair.other_slots >= MIN_SLOTS
+}
+
 /// The pairs `sql`, a statement selecting [`PAIR_COLUMNS`], reads under
 /// `params`, in its order.
 fn read_pairs(

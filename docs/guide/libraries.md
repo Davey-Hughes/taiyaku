@@ -71,6 +71,31 @@ by content on, a copy whose series name differs only in case, spaces or
 punctuation joins its volume's copies too where its pages match. A ranged name
 (`v01-03`) is a book of its own, "Volumes 1–3", listed after volume 1.
 
+With matching by content on, copies of one chapter number whose pages match
+(both at least 8 slots, linked within a library with matching on) show one
+copy per edition — in a series' chapter entry or in a volume's chapter
+edition — chosen by taller pages (within 3% tying), then more pages, then
+name order, with no hand pick; while a copy in the set sits under a paused
+directory and has not been measured yet, the edition keeps showing whichever
+single copy it already shows. The other copies are kept as spares beside the
+shown chapter, and a volume's own file always stays shown where chapters
+share its key. Unlike a volume's spare, a chapter copy that a library
+reaching it would lose as a spare, or that a library with "Show each copy as
+an edition of its own" on reaches, stays shown beside the chosen copy in that
+edition rather than becoming an edition of its own (`raw-2`, …). Where every
+anchored copy of a chapter's copy set lands in one volume, an unanchored copy
+follows them into that volume under its own edition key where a library with
+matching on reaches both it and that volume file, unless a rule or an
+administrator's series holds it back. When chapters from a directory are
+placed into one series' volumes more often than any other, that directory's
+other unheld loose chapters follow into that series' chapter entry for the
+libraries reaching their directory, unless an administrator set a series by
+hand on the source or destination entry — leaving them in their own entry
+rather than following into an entry held by hand. A reader's place on a
+chapter copy set aside opens the shown copy's page (clamped to that chapter's
+last page when the shown copy is shorter), and a chapter filed as a spare of
+its volume's shown copy opens the volume page its pair found.
+
 ## How a scan finds a series
 
 **A scan finds a series by its directory.** A directory holding several books,
@@ -241,16 +266,27 @@ volume itself when the match pass scored their files at or above the bar
 (0.87), whether the editions joined by content or by name. Each file must be
 the only file of its edition and read whole, the two editions' keys must
 differ, a library with matching on must reach both, and an administrator must
-not have split them. A scan writes no alignment where a person has corrected
-the pair by hand, and replaces one `taiyaku align --write` stored for the same
-pair. Where an edition's page count is no longer the one the pass compared,
-the scan writes no alignment and counts the pair under "Alignments not written
-for volumes joined by content", a row that counts pairs joined by name too.
-Any other pair, such as one scored below the bar, a volume split across
-chapter files, or one in a library where matching is off, is aligned with
-`taiyaku align`. A scan's alignment is in whole pages: where one edition holds
-a spread as one image and the other as two pages, that stretch is left
-unpaired, so a raw made of spreads is aligned only in fragments.
+not have split them. A scan also aligns a volume edition with an edition of
+chapters placed in that volume by their pages under a key of their own, from
+each anchored chapter's paired runs offset into both editions, whenever the
+volume edition shows the volume file an anchor paired with (including a
+multi-file volume edition). A scan writes no alignment where a person has
+corrected the pair by hand, and replaces one `taiyaku align --write` stored
+for the same pair. Where an edition's page count is no longer the one the pass
+compared — or, for a placed chapter, where its pair's page counts disagree
+with either file's, its runs fall out of bounds or overlap an earlier chapter's
+runs on either side, or no edition shows its volume file — the scan writes no
+alignment (or skips that chapter's runs) and counts it under "Alignments not
+written for volumes joined by content", a row that counts volume pairs joined
+by name and placed chapters too. A chapter that followed an anchored copy into
+the chapter edition has no volume pair of its own, so where it is the shown
+copy its pages are left unpaired. Any other pair — such as two volume editions
+scored below the bar, chapter files joined to a volume by name rather than
+placed by their pages, two volume editions where either holds several files,
+or a pair in a library where matching is off — is aligned with `taiyaku align`.
+A scan's alignment is in whole pages: where one edition holds a spread as one
+image and the other as two pages, that stretch is left unpaired, so a raw made
+of spreads is aligned only in fragments.
 
 ## Rules
 
