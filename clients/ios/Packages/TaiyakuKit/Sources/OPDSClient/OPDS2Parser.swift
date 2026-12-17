@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 
 /// Pure-Swift parser for OPDS 2.0 (Readium Web Publication Manifest JSON) feeds.
@@ -8,9 +9,13 @@ public struct OPDS2Parser: Sendable {
     public func parse(data: Data, baseURL: URL) throws -> OPDSFeed {
         let decoded: RawOPDS2Feed
         do {
-            decoded = try JSONDecoder().decode(RawOPDS2Feed.self, from: data)
+            decoded = try JSONDecoder().decode(RawOPDS2Feed.self, from: OPDSFeedNumber.shorteningNumbers(in: data))
         } catch {
             throw OPDSError.invalidFeed("Failed to decode OPDS 2.0 JSON: \(error.localizedDescription)")
+        }
+        // A sign-in document also has a title and links.
+        guard decoded.authentication == nil else {
+            throw OPDSError.unauthorized
         }
 
         let hasAnyFeedField = decoded.metadata != nil
@@ -23,22 +28,19 @@ public struct OPDS2Parser: Sendable {
         }
 
         let title = decoded.metadata?.title?.preferredValue ?? ""
-        let feedLinks = (decoded.links ?? []).compactMap { Self.mapLink($0, baseURL: baseURL) }
-        let navigation = (decoded.navigation ?? []).compactMap { Self.mapLink($0, baseURL: baseURL) }
-        let groups = (decoded.groups ?? []).map { group in
+        var mapper = Mapper(baseURL: baseURL)
+        let feedLinks = mapper.links(decoded.links)
+        let navigation = mapper.links(decoded.navigation)
+        let groups = mapper.readable(decoded.groups).map { _, group in
             OPDSGroup(
                 title: group.metadata?.title?.preferredValue ?? "",
-                links: (group.links ?? []).compactMap { Self.mapLink($0, baseURL: baseURL) },
-                navigation: (group.navigation ?? []).compactMap { Self.mapLink($0, baseURL: baseURL) },
-                publications: (group.publications ?? []).enumerated().map { idx, pub in
-                    Self.mapPublication(pub, baseURL: baseURL, fallbackIndex: idx)
-                },
+                links: mapper.links(group.links),
+                navigation: mapper.links(group.navigation),
+                publications: mapper.publications(group.publications),
                 numberOfItems: group.metadata?.numberOfItems
             )
         }
-        let publications = (decoded.publications ?? []).enumerated().map { idx, pub in
-            Self.mapPublication(pub, baseURL: baseURL, fallbackIndex: idx)
-        }
+        let publications = mapper.publications(decoded.publications)
 
         return OPDSFeed(
             id: decoded.metadata?.identifier,
@@ -48,7 +50,8 @@ public struct OPDS2Parser: Sendable {
             links: feedLinks,
             navigation: navigation,
             groups: groups,
-            publications: publications
+            publications: publications,
+            unreadableItemCount: mapper.unreadableItemCount
         )
     }
 
@@ -56,31 +59,73 @@ public struct OPDS2Parser: Sendable {
     public func parsePublication(data: Data, baseURL: URL) throws -> OPDSPublication {
         let decoded: RawOPDS2Publication
         do {
-            decoded = try JSONDecoder().decode(RawOPDS2Publication.self, from: data)
+            decoded = try JSONDecoder().decode(RawOPDS2Publication.self, from: OPDSFeedNumber.shorteningNumbers(in: data))
         } catch {
             throw OPDSError.invalidFeed("Failed to decode OPDS 2.0 publication manifest: \(error.localizedDescription)")
         }
-        return Self.mapPublication(decoded, baseURL: baseURL, fallbackIndex: 0)
+        var mapper = Mapper(baseURL: baseURL)
+        return mapper.publication(decoded, fallbackIndex: 0)
+    }
+}
+
+// MARK: - Mapping
+
+/// Resolves what one document holds, and counts the entries that cannot be read.
+private struct Mapper {
+    let baseURL: URL
+    private(set) var unreadableItemCount = 0
+
+    init(baseURL: URL) {
+        self.baseURL = baseURL
     }
 
-    // MARK: - Mapping
+    /// The readable elements with their places in the document, which some identifiers are made from.
+    mutating func readable<Element>(_ elements: [Attempt<Element>]?) -> [(index: Int, value: Element)] {
+        (elements ?? []).enumerated().compactMap { index, element in
+            guard let value = element.value else {
+                unreadableItemCount += 1
+                return nil
+            }
+            return (index, value)
+        }
+    }
 
-    private static func mapPublication(
-        _ raw: RawOPDS2Publication,
-        baseURL: URL,
-        fallbackIndex: Int
-    ) -> OPDSPublication {
-        let links = (raw.links ?? []).compactMap { mapLink($0, baseURL: baseURL) }
-        let images = (raw.images ?? []).compactMap { mapLink($0, baseURL: baseURL) }
-        let readingOrder = (raw.readingOrder ?? []).compactMap { mapLink($0, baseURL: baseURL) }
+    mutating func links(_ raw: [Attempt<RawOPDS2Link>]?) -> [OPDSLink] {
+        readable(raw).compactMap { _, link in
+            let mapped = Self.mapLink(link, baseURL: baseURL)
+            // Without its cover an entry is still whole.
+            if mapped == nil, link.rel?.values.contains(where: OPDSLink.isCoverRelation) != true {
+                unreadableItemCount += 1
+            }
+            return mapped
+        }
+    }
 
-        let title = raw.metadata?.title?.preferredValue ?? "Untitled"
+    mutating func publications(_ raw: [Attempt<RawOPDS2Publication>]?) -> [OPDSPublication] {
+        readable(raw).map { index, raw in publication(raw, fallbackIndex: index) }
+    }
+
+    mutating func publication(_ raw: RawOPDS2Publication, fallbackIndex: Int) -> OPDSPublication {
+        let links = links(raw.links)
+        let images = (raw.images ?? []).compactMap(\.value).compactMap { Self.mapLink($0, baseURL: baseURL) }
+        var readingOrder = (raw.readingOrder ?? []).compactMap(\.value).compactMap { Self.mapLink($0, baseURL: baseURL) }
+        if readingOrder.count != raw.readingOrder?.count ?? 0 {
+            // The pages after a missing one would have the wrong numbers.
+            readingOrder = []
+            unreadableItemCount += 1
+        }
+        if raw.metadata?.belongsTo?.isUnreadable == true {
+            unreadableItemCount += 1
+        }
+
+        let title = raw.metadata?.title?.preferredValue ?? Volume.untitled
+        // Not `hasRel`: the ID of every volume whose feed writes the relation in another way would change.
         let identifier = raw.metadata?.identifier
-            ?? links.first(where: { $0.hasRel("self") })?.href.absoluteString
+            ?? links.first(where: { $0.rels.contains { $0.lowercased() == "self" } })?.href.absoluteString
             ?? links.first(where: \.isAcquisition)?.href.absoluteString
             ?? "\(baseURL.absoluteString)#pub-\(fallbackIndex)"
 
-        let seriesInfo = mapSeriesInfo(raw.metadata?.belongsTo, baseURL: baseURL)
+        let seriesInfo = Self.mapSeriesInfo(raw.metadata?.belongsTo, baseURL: baseURL)
         let authors = raw.metadata?.author?.names ?? []
         let updatedAt = OPDSURLResolver.parseISO8601Date(raw.metadata?.modified ?? raw.metadata?.published)
 
@@ -107,6 +152,7 @@ public struct OPDS2Parser: Sendable {
         }
         guard !rawSeries.name.isEmpty else { return nil }
         let href = rawSeries.links?
+            .compactMap(\.value)
             .compactMap { mapLink($0, baseURL: baseURL) }
             .first?
             .href
@@ -119,8 +165,8 @@ public struct OPDS2Parser: Sendable {
     }
 
     private static func mapLink(_ raw: RawOPDS2Link, baseURL: URL) -> OPDSLink? {
-        guard let resolved = OPDSURLResolver.resolve(
-            rawHref: raw.href,
+        guard let href = raw.href, let resolved = OPDSURLResolver.resolve(
+            rawHref: href,
             relativeTo: baseURL,
             isTemplatedHint: raw.templated == true
         ) else {
@@ -147,26 +193,37 @@ public struct OPDS2Parser: Sendable {
 
 // MARK: - Raw RWPM / OPDS 2.0 JSON DTOs
 
+/// An element that can fail to decode without taking the array it is in along.
+private struct Attempt<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) throws {
+        value = try? Value(from: decoder)
+    }
+}
+
 private struct RawOPDS2Feed: Decodable {
+    /// Only in an OPDS authentication document, which a server can send in place of a feed.
+    let authentication: Attempt<String>?
     let metadata: RawOPDS2Metadata?
-    let links: [RawOPDS2Link]?
-    let navigation: [RawOPDS2Link]?
-    let groups: [RawOPDS2Group]?
-    let publications: [RawOPDS2Publication]?
+    let links: [Attempt<RawOPDS2Link>]?
+    let navigation: [Attempt<RawOPDS2Link>]?
+    let groups: [Attempt<RawOPDS2Group>]?
+    let publications: [Attempt<RawOPDS2Publication>]?
 }
 
 private struct RawOPDS2Group: Decodable {
     let metadata: RawOPDS2Metadata?
-    let links: [RawOPDS2Link]?
-    let navigation: [RawOPDS2Link]?
-    let publications: [RawOPDS2Publication]?
+    let links: [Attempt<RawOPDS2Link>]?
+    let navigation: [Attempt<RawOPDS2Link>]?
+    let publications: [Attempt<RawOPDS2Publication>]?
 }
 
 private struct RawOPDS2Publication: Decodable {
     let metadata: RawOPDS2Metadata?
-    let links: [RawOPDS2Link]?
-    let images: [RawOPDS2Link]?
-    let readingOrder: [RawOPDS2Link]?
+    let links: [Attempt<RawOPDS2Link>]?
+    let images: [Attempt<RawOPDS2Link>]?
+    let readingOrder: [Attempt<RawOPDS2Link>]?
 }
 
 private struct RawOPDS2Metadata: Decodable {
@@ -182,7 +239,7 @@ private struct RawOPDS2Metadata: Decodable {
 }
 
 private struct RawOPDS2Link: Decodable {
-    let href: String
+    let href: String?
     let title: String?
     let type: String?
     let rel: RawStringOrArray?
@@ -205,13 +262,18 @@ private struct RawLinkProperties: Decodable {
 private struct RawBelongsTo: Decodable {
     let series: RawSeriesList?
     let collection: RawSeriesList?
+
+    /// Whether the publication names a series that cannot be read.
+    var isUnreadable: Bool {
+        series?.isUnreadable == true || collection?.isUnreadable == true
+    }
 }
 
 private struct RawSeriesEntry: Decodable {
     let name: String
     let identifier: String?
     let position: Double?
-    let links: [RawOPDS2Link]?
+    let links: [Attempt<RawOPDS2Link>]?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -220,7 +282,12 @@ private struct RawSeriesEntry: Decodable {
         case links
     }
 
-    init(name: String, identifier: String? = nil, position: Double? = nil, links: [RawOPDS2Link]? = nil) {
+    init(
+        name: String,
+        identifier: String? = nil,
+        position: Double? = nil,
+        links: [Attempt<RawOPDS2Link>]? = nil
+    ) {
         self.name = name
         self.identifier = identifier
         self.position = position
@@ -239,22 +306,27 @@ private struct RawSeriesEntry: Decodable {
         self.init(
             name: localizedName?.preferredValue ?? "",
             identifier: try container.decodeIfPresent(String.self, forKey: .identifier),
-            position: try container.decodeIfPresent(RawFlexibleDouble.self, forKey: .position)?.value,
-            links: try container.decodeIfPresent([RawOPDS2Link].self, forKey: .links)
+            // The position only sorts, so a strange one does not cost the volume its series.
+            position: (try? container.decodeIfPresent(RawFlexibleDouble.self, forKey: .position))?.value,
+            links: try container.decodeIfPresent([Attempt<RawOPDS2Link>].self, forKey: .links)
         )
     }
 }
 
 private struct RawSeriesList: Decodable {
     let entries: [RawSeriesEntry]
+    let isUnreadable: Bool
 
     init(from decoder: Decoder) throws {
         if let array = try? decoder.singleValueContainer().decode([RawSeriesEntry].self) {
             self.entries = array
+            self.isUnreadable = false
         } else if let single = try? decoder.singleValueContainer().decode(RawSeriesEntry.self) {
             self.entries = [single]
+            self.isUnreadable = false
         } else {
             self.entries = []
+            self.isUnreadable = true
         }
     }
 }
@@ -344,7 +416,7 @@ private struct RawFlexibleDouble: Decodable {
             self.value = dbl
         } else if let intVal = try? container.decode(Int.self) {
             self.value = Double(intVal)
-        } else if let str = try? container.decode(String.self), let parsed = Double(str) {
+        } else if let str = try? container.decode(String.self), let parsed = OPDSFeedNumber.value(of: str) {
             self.value = parsed
         } else {
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid numeric value")

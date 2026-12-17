@@ -300,6 +300,12 @@ public struct SourcesView: View {
                     .foregroundStyle(.secondary)
             }
 
+            if let problem = environment.refreshProblem(of: source), refreshingSourceID != source.id {
+                Text("\(problem.title). \(problem.message)")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
             if source.kind == .opds, source.baseURL != nil {
                 NavigationLink(value: source) {
                     HStack(spacing: 6) {
@@ -369,10 +375,13 @@ public struct SourcesView: View {
 
         do {
             try await environment.refreshSource(source)
-            connectionResultByID[source.id] = "Synced just now"
+            connectionResultByID[source.id] = environment.refreshProblem(of: source) == nil ? "Synced just now" : nil
         } catch {
             guard !AppEnvironment.isCancellationError(error) else { return }
-            connectionResultByID[source.id] = "Sync failed: \(error.localizedDescription)"
+            // The row already says what went wrong with an OPDS source.
+            connectionResultByID[source.id] = source.kind == .opds
+                ? nil
+                : "Sync failed: \(error.localizedDescription)"
         }
     }
 

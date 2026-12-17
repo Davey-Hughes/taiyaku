@@ -61,6 +61,7 @@ public struct ReaderLayoutStore: Sendable {
     ) throws {
         let json = try Self.encodeBreakpoints(breakpoints)
         try database.dbQueue.write { db in
+            let volumeID = try db.volumeID(openedAs: volumeID, editionKey: editionKey)
             try db.execute(
                 sql: """
                 INSERT INTO regroup_breakpoints (
@@ -83,6 +84,7 @@ public struct ReaderLayoutStore: Sendable {
     /// Deletes the saved regroup breakpoint record for `(volumeID, editionKey)`.
     public func clearBreakpoints(volumeID: String, editionKey: String) throws {
         try database.dbQueue.write { db in
+            let volumeID = try db.volumeID(openedAs: volumeID, editionKey: editionKey)
             try db.execute(
                 sql: """
                 DELETE FROM regroup_breakpoints

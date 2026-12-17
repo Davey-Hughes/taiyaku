@@ -27,8 +27,13 @@ struct TaiyakuApp: App {
                 dependencies.handleIncomingURL(url)
             }
             .onChange(of: scenePhase, initial: true) { _, newPhase in
-                if newPhase == .active {
+                switch newPhase {
+                case .active:
                     dependencies.handleSceneDidBecomeActive()
+                case .background:
+                    dependencies.environment?.didEnterBackground()
+                default:
+                    break
                 }
             }
         }

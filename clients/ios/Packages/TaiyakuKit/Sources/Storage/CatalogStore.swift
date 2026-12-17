@@ -189,6 +189,481 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// The servers that the volumes of a source are on, from their files and catalog listings.
+    /// Returns `nil` when the source has no volumes with a server origin in the library yet.
+    public func volumeServers(sourceID: String) throws -> Set<WebOrigin>? {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT v.id, e.id AS editionID, e.remoteURL
+                FROM volumes v
+                LEFT JOIN editions e ON e.volumeID = v.id AND e.editionKey = 'default'
+                WHERE v.sourceID = ?
+                """,
+                arguments: [sourceID]
+            )
+            var origins: Set<WebOrigin> = []
+            for row in rows {
+                let id: String = row["id"]
+                let editionID: String? = row["editionID"]
+                let listing = editionID.map { String($0.dropLast(":default".count)) } ?? id
+                if let remoteURL = (row["remoteURL"] as String?).flatMap(URL.init(string:)),
+                   let origin = WebOrigin(remoteURL)
+                {
+                    origins.insert(origin)
+                }
+                if let origin = Self.listingOrigin(listing, sourceID: sourceID) {
+                    origins.insert(origin)
+                }
+            }
+            return origins.isEmpty ? nil : origins
+        }
+    }
+
+    /// Adds and updates what a crawl of a source found.
+    ///
+    /// Runs off the caller's thread, in steps that let the rest of the app use the database in between.
+    /// Once the task is cancelled it writes nothing more and throws `CancellationError`. Call
+    /// `finishCompleteCrawl` after a complete crawl.
+    ///
+    /// An incomplete crawl can come across a volume without the list that says which series it is in, or in
+    /// another list only. The volume then stays in the series it has.
+    ///
+    /// An ID that holds an address changes with that of the server. A book that is in the library under another
+    /// ID keeps that. `formerAddresses` are those the source had before, which tell the path its server was
+    /// under. `servers` are those that the catalog has lists on. Volumes that turned out to be one book are left for
+    /// `join`. A series gets a new ID, and takes its volumes and the direction chosen for it along. All of them do so in
+    /// one step, before anything else is stored, and `seriesDidMove` is called after it.
+    @discardableResult
+    public func addCrawled(
+        series: [Series],
+        volumes: [Volume],
+        sourceID: String,
+        isComplete: Bool,
+        servers: Set<WebOrigin> = [],
+        formerAddresses: [URL] = [],
+        serversBeforeMove: Set<WebOrigin>? = nil,
+        serverMoveIsConfirmed: Bool = false,
+        seriesDidMove: @MainActor () -> Void = {}
+    ) async throws -> StoredCrawl {
+        let moved = try await movedVolumes(
+            among: volumes, series: series, sourceID: sourceID, isComplete: isComplete, servers: servers,
+            formerAddresses: formerAddresses, serversBeforeMove: serversBeforeMove,
+            serverMoveIsConfirmed: serverMoveIsConfirmed
+        )
+        if !moved.seriesToDropDirections.isEmpty || !moved.seriesIDs.isEmpty {
+            try await database.dbQueue.write { db in
+                for id in moved.seriesToDropDirections.sorted() {
+                    try db.deleteDirection(ofSeries: id, sourceID: sourceID)
+                }
+                if !moved.seriesIDs.isEmpty {
+                    let protectedTargets = try db.directionTargetsOfDownloadsWithoutVolume(sourceID: sourceID)
+                    for (oldID, newID) in moved.seriesIDs.sorted(by: { $0.key < $1.key }) {
+                        try db.moveSeries(
+                            from: oldID, to: newID, sourceID: sourceID, protectedTargets: protectedTargets
+                        )
+                    }
+                }
+            }
+            await seriesDidMove()
+        }
+        var stored = StoredCrawl(
+            duplicates: moved.duplicates,
+            recognisedExistingBook: moved.recognisedExistingBook
+        )
+        let volumesBySeriesID = Dictionary(grouping: volumes, by: \.seriesID)
+        var remaining = series[...]
+        while !remaining.isEmpty {
+            var step: [(series: Series, volumes: [Volume])] = []
+            var volumeCount = 0
+            while volumeCount < 200, let item = remaining.popFirst() {
+                let itemVolumes = volumesBySeriesID[item.id] ?? []
+                step.append((item, itemVolumes))
+                volumeCount += max(1, itemVolumes.count)
+            }
+            let ids = try await database.dbQueue.write { [step] db in
+                var ids: [String] = []
+                for (item, volumes) in step {
+                    var (item, volumes) = (item, volumes)
+                    for index in volumes.indices {
+                        let id = try Self.storedID(listing: volumes[index].id, moved: moved, db: db)
+                        volumes[index] = volumes[index].named(id)
+                        if item.itemKind == .book {
+                            item = item.standalone(
+                                id: try db.standaloneSeriesID(volumeID: id, sourceID: sourceID), volumeID: id
+                            )
+                            volumes[index].seriesID = item.id
+                        }
+                    }
+                    try addCrawled(item, volumes: volumes, sourceID: sourceID, isComplete: isComplete, db: db)
+                    ids += volumes.map(\.id)
+                }
+                return ids
+            }
+            stored.volumeIDs.formUnion(ids)
+        }
+        return stored
+    }
+
+    private struct StoredVolumeRow: Sendable {
+        let id: String
+        let seriesID: String
+        let title: String
+        let mediaKind: String
+        let author: String?
+        let volumeNumber: Double?
+        let editionID: String?
+        let remoteURL: String?
+        let pageCount: Int?
+        let seriesTitle: String?
+    }
+
+    private static func listingOrigin(_ listing: String, sourceID: String) -> WebOrigin? {
+        let prefix = "\(sourceID):vol:"
+        guard listing.hasPrefix(prefix) else { return nil }
+        return URL(string: String(listing.dropFirst(prefix.count))).flatMap(WebOrigin.init)
+    }
+
+    /// Finds the volumes of a crawl that the library has under another address, and the series whose addresses changed
+    /// with them. Reads the database first and runs the comparison after releasing it.
+    private func movedVolumes(
+        among volumes: [Volume],
+        series: [Series],
+        sourceID: String,
+        isComplete: Bool,
+        servers: Set<WebOrigin>,
+        formerAddresses: [URL],
+        serversBeforeMove: Set<WebOrigin>?,
+        serverMoveIsConfirmed: Bool
+    ) async throws -> MovedVolumes {
+        let (address, storedRows): (String?, [StoredVolumeRow]) = try await database.dbQueue.read { db in
+            let address = try String.fetchOne(db, sql: "SELECT baseURL FROM sources WHERE id = ?", arguments: [sourceID])
+            var storedRows: [StoredVolumeRow] = []
+            let rows = try Row.fetchCursor(
+                db,
+                sql: """
+                SELECT v.id, v.seriesID, v.title, v.mediaKind, v.author, v.volumeNumber, e.id AS editionID, e.remoteURL,
+                    NULLIF(e.pageCount, 0) AS pageCount,
+                    CASE s.itemKind WHEN 'series' THEN s.title END AS seriesTitle
+                FROM volumes v
+                INNER JOIN series s ON s.id = v.seriesID
+                LEFT JOIN editions e ON e.volumeID = v.id AND e.editionKey = 'default'
+                WHERE v.sourceID = ?
+                ORDER BY v.id
+                """,
+                arguments: [sourceID]
+            )
+            while let row = try rows.next() {
+                storedRows.append(StoredVolumeRow(
+                    id: row["id"],
+                    seriesID: row["seriesID"],
+                    title: row["title"],
+                    mediaKind: row["mediaKind"],
+                    author: row["author"],
+                    volumeNumber: row["volumeNumber"],
+                    editionID: row["editionID"],
+                    remoteURL: row["remoteURL"],
+                    pageCount: row["pageCount"],
+                    seriesTitle: row["seriesTitle"]
+                ))
+            }
+            return (address, storedRows)
+        }
+        guard !storedRows.isEmpty else { return MovedVolumes() }
+
+        let crawledIDs = Set(volumes.map(\.id))
+        let catalog = address.flatMap(URL.init(string:))
+        var listedIDs: [String: String] = [:]
+        var unlisted: [MovedVolumes.Book] = []
+        var known: [String: (listing: String, seriesID: String)] = [:]
+        var seriesBeforeMove: Set<String> = []
+        var volumesBeforeMove: Set<String> = []
+        var recognisedListedBook = false
+        for row in storedRows {
+            let listing = row.editionID.map { String($0.dropLast(":default".count)) } ?? row.id
+            let file = row.remoteURL.flatMap(URL.init(string:))
+            known[row.id] = (listing, row.seriesID)
+            let isBeforeMove: Bool
+            if let serversBeforeMove {
+                let origins = [
+                    file.flatMap(WebOrigin.init),
+                    Self.listingOrigin(listing, sourceID: sourceID),
+                ].compactMap { $0 }
+                isBeforeMove = !origins.isEmpty && origins.allSatisfy { serversBeforeMove.contains($0) }
+            } else {
+                isBeforeMove = false
+            }
+            if isBeforeMove {
+                seriesBeforeMove.insert(row.seriesID)
+                volumesBeforeMove.insert(row.id)
+            }
+            if crawledIDs.contains(listing) {
+                listedIDs[listing] = row.id
+                if isBeforeMove {
+                    recognisedListedBook = true
+                }
+            } else if let mediaKind = MediaKind(rawValue: row.mediaKind) {
+                unlisted.append(MovedVolumes.Book(
+                    listing: listing, id: row.id, title: row.title, mediaKind: mediaKind, author: row.author,
+                    seriesTitle: row.seriesTitle, number: row.volumeNumber, pageCount: row.pageCount,
+                    file: file
+                ))
+            }
+        }
+        let seriesTitles = Dictionary(
+            series.filter { $0.itemKind == .series }.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first }
+        )
+        let crawled = volumes.map { volume in
+            MovedVolumes.Book(
+                listing: volume.id, id: volume.id, title: volume.title, mediaKind: volume.mediaKind,
+                author: volume.author, seriesTitle: seriesTitles[volume.seriesID], number: volume.volumeNumber,
+                pageCount: volume.editions.first.flatMap { $0.pageCount == 0 ? nil : $0.pageCount },
+                file: volume.editions.first?.remoteURL
+            )
+        }
+        var moved = MovedVolumes(
+            crawled: crawled, listedIDs: listedIDs, unlisted: unlisted, sourceID: sourceID, catalog: catalog,
+            formerCatalogs: formerAddresses, servers: servers, isComplete: isComplete,
+            serversBeforeMove: serversBeforeMove
+        )
+        if serversBeforeMove != nil {
+            let recognisedMoved = moved.storedIDs.values.contains { volumesBeforeMove.contains($0) }
+                || moved.duplicates.contains {
+                    volumesBeforeMove.contains($0.otherID) || volumesBeforeMove.contains($0.listedID)
+                }
+            moved.recognisedExistingBook = recognisedListedBook || recognisedMoved
+            if isComplete && !serverMoveIsConfirmed && !moved.recognisedExistingBook {
+                // Two servers can have different series of one title, or count theirs from 1.
+                // Drop choices only for series that the library already had before the move.
+                moved.seriesToDropDirections = Set(
+                    series.filter { $0.itemKind == .series && seriesBeforeMove.contains($0.id) }.map(\.id)
+                )
+            }
+        }
+        if let catalog {
+            moved.findSeries(
+                of: volumes, listedIDs: listedIDs, known: known, sourceID: sourceID, catalog: catalog,
+                formerCatalogs: formerAddresses
+            )
+        }
+        return moved
+    }
+
+    /// The ID in the library of a volume that a crawl found.
+    private static func storedID(listing: String, moved: MovedVolumes, db: Database) throws -> String {
+        if let id = try db.listedVolumeID(listing) {
+            return id
+        }
+        guard let id = moved.storedIDs[listing] else {
+            return try db.freeVolumeID(for: listing)
+        }
+        // The catalog browser may have opened the book before the library had it under this address.
+        if try db.freeVolumeID(for: listing) == listing {
+            try db.moveReadingState(from: listing, to: id)
+        }
+        return id
+    }
+
+    /// Makes one volume of each two that are the same book, with the later place of the two and the entry of
+    /// the one the catalog lists. A volume that is dropped must have no download any more.
+    public func join(_ joins: [VolumeJoin]) throws {
+        try database.dbQueue.write { db in
+            for join in joins {
+                let ids: StatementArguments = ["kept": join.keptID, "dropped": join.droppedID]
+                let otherID = join.listedID == join.keptID ? join.droppedID : join.keptID
+                guard let listedSeriesID = try db.seriesID(ofVolume: join.listedID),
+                      let otherSeriesID = try db.seriesID(ofVolume: otherID),
+                      let sourceID = try String.fetchOne(
+                          db, sql: "SELECT sourceID FROM volumes WHERE id = ?", arguments: [join.listedID]
+                      )
+                else {
+                    continue
+                }
+                if join.listedID == join.droppedID {
+                    try db.execute(
+                        sql: """
+                        UPDATE volumes SET (seriesID, title, volumeNumber, coverURL, mediaKind, author) = (
+                            SELECT seriesID, title, volumeNumber, coverURL, mediaKind, author
+                            FROM volumes WHERE id = :dropped
+                        ) WHERE id = :kept;
+                        DELETE FROM editions WHERE volumeID = :kept;
+                        UPDATE editions SET volumeID = :kept WHERE volumeID = :dropped;
+                        UPDATE series SET standaloneVolumeID = :kept WHERE standaloneVolumeID = :dropped;
+                        """,
+                        arguments: ids
+                    )
+                }
+                try db.moveReadingState(from: join.droppedID, to: join.keptID)
+                try db.execute(sql: "DELETE FROM downloads WHERE volumeID = ?", arguments: [join.droppedID])
+                try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [join.droppedID])
+                try joinDirections(ofSeries: otherSeriesID, with: listedSeriesID, sourceID: sourceID, db: db)
+                for seriesID in [listedSeriesID, otherSeriesID] {
+                    try db.execute(
+                        sql: """
+                        DELETE FROM series
+                        WHERE id = ? AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.seriesID = series.id)
+                        """,
+                        arguments: [seriesID]
+                    )
+                    try Self.recalculateSeriesCounts(seriesID: seriesID, db: db)
+                }
+            }
+        }
+    }
+
+    /// Gives a book that was there twice and is in no series the direction chosen for either entry, first that of the
+    /// one the catalog lists.
+    private func joinDirections(ofSeries otherID: String, with listedID: String, sourceID: String, db: Database) throws {
+        guard otherID != listedID else { return }
+        let others = DirectionTarget(opdsSeriesID: otherID, sourceID: sourceID)
+        let listed = DirectionTarget(opdsSeriesID: listedID, sourceID: sourceID)
+        switch (others, listed) {
+        case (.localTitle, .localTitle):
+            try db.copyDirection(ofSeries: otherID, to: listedID, sourceID: sourceID)
+            try db.deleteDirection(ofSeries: otherID, sourceID: sourceID)
+        case (.localTitle, _):
+            try db.deleteDirection(ofSeries: otherID, sourceID: sourceID)
+        default:
+            // A series goes on under the ID it has.
+            break
+        }
+    }
+
+    /// The IDs that a book has in the library, or would get there, which a feed lists as `listing`: that of its
+    /// volume, and that of its series when it is the only one in it.
+    public func ids(
+        listedAs listing: String,
+        title: String,
+        sourceID: String
+    ) throws -> (volume: String, standaloneSeries: String) {
+        try database.dbQueue.read { db in
+            let id = try db.listedVolumeID(listing) ?? db.freeVolumeID(for: listing, orVolumeTitled: title)
+            return (id, try db.standaloneSeriesID(volumeID: id, sourceID: sourceID))
+        }
+    }
+
+    /// Stores how an edition is streamed. Does nothing when the library has the book at another address by now.
+    public func updateStream(of edition: Edition) throws {
+        let streamData = try edition.streamMetadata.map { try JSONEncoder().encode($0) }
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "UPDATE editions SET pageCount = ?, streamMetadata = ? WHERE id = ?",
+                arguments: [edition.pageCount, streamData, edition.id]
+            )
+        }
+    }
+
+    private func addCrawled(
+        _ item: Series,
+        volumes: [Volume],
+        sourceID: String,
+        isComplete: Bool,
+        db: Database
+    ) throws {
+        var volumes = volumes
+        if !isComplete {
+            for index in volumes.indices {
+                volumes[index].seriesID = try db.seriesID(ofVolume: volumes[index].id) ?? item.id
+            }
+        }
+        if item.itemKind == .series {
+            // A direction chosen for a single book is not one for the series it turns out to be in.
+            for volume in volumes where volume.seriesID == item.id {
+                let titleID = try db.standaloneSeriesID(volumeID: volume.id, sourceID: sourceID)
+                try db.deleteDirection(ofSeries: titleID, sourceID: sourceID)
+            }
+        }
+        if volumes.contains(where: { $0.seriesID == item.id }) {
+            try upsertSeriesRow(item, sourceID: sourceID, db: db)
+        }
+        try upsertVolumes(volumes, sourceID: sourceID, db: db)
+        let editions = Self.collectEditions(from: volumes, explicitEditions: [])
+        try upsertEditions(editions, encoder: JSONEncoder(), db: db)
+        // The crawl counts only the volumes it found itself.
+        try Self.recalculateSeriesCounts(seriesID: item.id, db: db)
+    }
+
+    /// The stored volumes of a source that a crawl did not find. Runs off the caller's thread.
+    public func missingVolumeIDs(sourceID: String, foundVolumeIDs: Set<String>) async throws -> [String] {
+        try await database.dbQueue.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM volumes WHERE sourceID = ?", arguments: [sourceID])
+                .filter { !foundVolumeIDs.contains($0) }
+        }
+    }
+
+    /// Removes what complete crawls have shown to be gone from a source.
+    ///
+    /// Of `goneVolumeIDs` those stay that the person has downloaded, is downloading, has read in or has
+    /// open. Marking a volume as unread puts its progress back to the start, which then no longer counts. The
+    /// direction chosen for a series goes with its last volume.
+    /// Call it on the main actor, where nothing can start a download or open a volume between reading
+    /// `openVolumeIDs` and the deletion.
+    public func finishCompleteCrawl(
+        sourceID: String,
+        goneVolumeIDs: [String],
+        openVolumeIDs: Set<String>
+    ) throws {
+        let encoder = JSONEncoder()
+        let gone = String(decoding: try encoder.encode(goneVolumeIDs.filter { !openVolumeIDs.contains($0) }), as: UTF8.self)
+        try database.dbQueue.write { db in
+            let seriesIDsOfGone = try Set(String.fetchAll(
+                db,
+                sql: """
+                DELETE FROM volumes
+                WHERE sourceID = ? AND id IN (SELECT value FROM json_each(?))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM downloads WHERE downloads.volumeID = volumes.id AND stateKind != 'remote'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM (SELECT *, CAST(bookLocator AS TEXT) AS locator FROM reading_progress) progress
+                        WHERE progress.volumeID = volumes.id AND (
+                            isCompleted OR pageIndex > 0 OR CASE WHEN json_valid(locator) THEN
+                                json_extract(locator, '$.chapterIndex') > 0
+                                OR json_extract(locator, '$.chapterProgress') > 0
+                                OR json_extract(locator, '$.bookProgress') > 0
+                            END
+                        )
+                    )
+                RETURNING seriesID
+                """,
+                arguments: [sourceID, gone]
+            ))
+
+            // A series also empties when its volumes move to another one. It can come back then, and has its direction.
+            let emptySeriesIDs = try String.fetchAll(
+                db,
+                sql: """
+                DELETE FROM series
+                WHERE sourceID = ? AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.seriesID = series.id)
+                RETURNING id
+                """,
+                arguments: [sourceID]
+            )
+            let emptySeriesOfGone = emptySeriesIDs.filter { seriesIDsOfGone.contains($0) }
+            if !emptySeriesOfGone.isEmpty {
+                let protectedTargets = try db.directionTargetsOfDownloadsWithoutVolume(sourceID: sourceID)
+                for id in emptySeriesOfGone {
+                    if DirectionTarget(opdsSeriesID: id, sourceID: sourceID).map({ !protectedTargets.contains($0) }) ?? true {
+                        try db.deleteDirection(ofSeries: id, sourceID: sourceID)
+                    }
+                }
+            }
+            let changedSeriesIDs = try String.fetchAll(
+                db,
+                sql: """
+                SELECT id FROM series
+                WHERE sourceID = ? AND volumeCount != (SELECT COUNT(*) FROM volumes WHERE volumes.seriesID = series.id)
+                """,
+                arguments: [sourceID]
+            )
+            for id in changedSeriesIDs {
+                try Self.recalculateSeriesCounts(seriesID: id, db: db)
+            }
+        }
+    }
+
     /// Upserts Taiyaku server libraries and their series/volume membership tables for `sourceID`.
     ///
     /// Surviving `taiyaku_libraries` rows are updated in place via `ON CONFLICT(id) DO UPDATE`

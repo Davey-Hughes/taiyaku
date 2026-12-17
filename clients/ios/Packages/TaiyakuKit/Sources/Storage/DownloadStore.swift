@@ -308,6 +308,48 @@ public struct DownloadStore: Sendable {
         }
     }
 
+    /// Changes where a download is fetched from.
+    public func updateRemoteURL(_ remoteURL: URL, sourceID: String, volumeID: String, editionKey: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                UPDATE downloads SET remoteURL = ?
+                WHERE sourceID = ? AND volumeID = ? AND editionKey = ?
+                """,
+                arguments: [remoteURL.absoluteString, sourceID, volumeID, editionKey]
+            )
+        }
+    }
+
+    /// The addresses at which the catalog has the files of these volumes' downloads now, by the ID of the
+    /// download, where they are not those the downloads have. Runs off the caller's thread.
+    public func movedRemoteURLs(sourceID: String, volumeIDs: Set<String>) async throws -> [String: URL] {
+        try await database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT d.volumeID, d.editionKey, d.remoteURL AS oldURL, e.remoteURL AS newURL
+                FROM downloads d
+                INNER JOIN editions e ON e.volumeID = d.volumeID AND e.editionKey = d.editionKey
+                WHERE d.sourceID = ? AND d.remoteURL != e.remoteURL
+                """,
+                arguments: [sourceID]
+            )
+            var moved: [String: URL] = [:]
+            for row in rows {
+                let (volumeID, editionKey): (String, String) = (row["volumeID"], row["editionKey"])
+                let (oldURL, newURL): (String, String) = (row["oldURL"], row["newURL"])
+                // A server can sign its addresses anew in every answer.
+                guard volumeIDs.contains(volumeID), oldURL.prefix(while: { $0 != "?" }) != newURL.prefix(while: { $0 != "?" })
+                else {
+                    continue
+                }
+                moved["\(sourceID):\(volumeID):\(editionKey)"] = URL(string: newURL)
+            }
+            return moved
+        }
+    }
+
     /// Removes the download file record without touching `reading_progress`.
     public func deleteDownloadFileRecord(
         sourceID: String,

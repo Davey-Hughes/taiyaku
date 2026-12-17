@@ -659,6 +659,9 @@ public struct PendingConnectRequest: Identifiable, Sendable, Equatable {
 public final class AppEnvironment {
     private static let preferencesDefaultsKey = "dev.taiyaku.readerPreferences.v1"
     static let unshownPositionsDefaultsKey = "dev.taiyaku.unshownServerPositions.v1"
+    private static let opdsRefreshDefaultsKey = "dev.taiyaku.opdsRefreshes.v1"
+    private static let formerAddressesDefaultsKey = "dev.taiyaku.opdsFormerAddresses.v1"
+    private static let pendingServerMoveDefaultsKey = "dev.taiyaku.opdsPendingServerMove.v1"
 
     public let database: DatabaseManager
     public let catalogStore: CatalogStore
@@ -729,6 +732,12 @@ public final class AppEnvironment {
     public private(set) var isRefreshing: Bool = false
     public var autoRefreshCooldown: TimeInterval = 60
     public private(set) var lastAutoRefreshDate: Date?
+    /// What came of the last refresh of each OPDS source, by source ID.
+    private(set) var opdsRefreshRecords: [String: OPDSRefreshRecord] = [:] {
+        didSet {
+            userDefaults.set(try? JSONEncoder().encode(opdsRefreshRecords), forKey: Self.opdsRefreshDefaultsKey)
+        }
+    }
     public private(set) var dataVersion: Int = 0
     private var libraryMembershipVersion = 0
     private var librarySearchSourceVersion = 0
@@ -765,6 +774,8 @@ public final class AppEnvironment {
     /// would be taken for that of the files chosen last.
     public private(set) var isImportingLocalArchives = false
     public var activeReaderSession: ReaderSession?
+    /// The volume that the reader has moved on to from the one in `activeReaderSession`.
+    @ObservationIgnored var volumeIDReachedInReader: String?
     public var progressSyncDebounceInterval: Duration
     public private(set) var sourceEditorDrafts: [SourceKind: SourceEditorDraft] = [:]
     public var pendingConnectRequest: PendingConnectRequest?
@@ -1084,6 +1095,15 @@ public final class AppEnvironment {
     @ObservationIgnored private var activeRefreshCount: Int = 0
     @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
     @ObservationIgnored private var shouldReportActiveRefreshAllErrors: Bool = false
+    @ObservationIgnored private var activeOPDSRefreshes: [String: Task<Void, any Error>] = [:]
+    /// The OPDS sources whose refresh a person is waiting for.
+    @ObservationIgnored private var opdsRefreshesAskedFor: Set<String> = []
+    /// The OPDS sources whose refresh failed because the app was suspended during it.
+    @ObservationIgnored private var interruptedOPDSRefreshes: Set<String> = []
+    /// Counts the edits of each source. A new password leaves the stored source as it was.
+    @ObservationIgnored private var sourceRevisions: [String: Int] = [:]
+    @ObservationIgnored private var isInForeground = true
+    @ObservationIgnored private var backgroundEntryCount = 0
     @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
     /// Makes the paths that earlier versions stored relative to the app's directories.
     @ObservationIgnored private(set) var storedPathRewrite: Task<Void, Never>?
@@ -1148,6 +1168,11 @@ public final class AppEnvironment {
 
         self.preferences = loadedPreferences
         self.coverCache.updateLimit(megabytes: loadedPreferences.imageCacheLimitMB)
+        if let data = userDefaults.data(forKey: Self.opdsRefreshDefaultsKey),
+           let records = try? JSONDecoder().decode([String: OPDSRefreshRecord].self, from: data)
+        {
+            self.opdsRefreshRecords = records
+        }
 
         coordinator.configureProviders(
             deviceDefault: { [weak self] in
@@ -1729,8 +1754,36 @@ public final class AppEnvironment {
             baseURL: baseURL,
             authRef: authRef
         )
+        // Only now, because when the password cannot be saved the source stays as it was, and its refresh goes on.
+        // Nothing can come between: this does not wait.
+        endWorkOnSource(id: sourceID)
+        let opdsServerChanged = previous?.kind == .opds && kind == .opds
+            && previous?.baseURL.flatMap(WebOrigin.init) != baseURL.flatMap(WebOrigin.init)
         do {
+            // A refresh notes the address at which it finds books. Books without a noted address are from a version
+            // of the app that notes none, which most likely found them at the one that is replaced now.
+            if kind == .opds, formerAddresses[sourceID] == nil, let formerAddress = previous?.baseURL,
+               formerAddress != baseURL,
+               try !catalogStore.fetchSeries(sourceID: sourceID, includeEPUBOnly: true).isEmpty
+            {
+                noteAddress(formerAddress, ofSourceID: sourceID)
+            }
+            let serversToMark: Set<WebOrigin>? = if opdsServerChanged,
+                pendingServerMove(ofSourceID: sourceID)?.isConfirmed != false
+            {
+                try catalogStore.volumeServers(sourceID: sourceID)
+            } else {
+                nil
+            }
             try catalogStore.upsertSources([source])
+            if kind != .opds {
+                clearServerMove(ofSourceID: sourceID)
+            } else if let serversToMark {
+                setPendingServerMove(
+                    PendingServerMove(servers: serversToMark, isConfirmed: false),
+                    ofSourceID: sourceID
+                )
+            }
         } catch {
             if replaceCredentials {
                 // The source still has the address from before, which must not get the new password.
@@ -1750,9 +1803,11 @@ public final class AppEnvironment {
             let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
             let urlOrKindChanged = previous.kind != kind || previousURL != updatedURL
             if urlOrKindChanged || replaceCredentials {
+                // The choices for an OPDS library are never sent, and the next refresh tells whose they are.
+                let isSameOPDSLibrary = previous.kind == .opds && kind == .opds
                 directionCoordinator.invalidateSource(
                     sourceID: source.id,
-                    removeStoredScopes: urlOrKindChanged
+                    removeStoredScopes: urlOrKindChanged && !isSameOPDSLibrary
                 )
             }
         }
@@ -1778,6 +1833,11 @@ public final class AppEnvironment {
             }
         }
         let previousAuthHeader = authHeader(for: source)
+        // Until this succeeds the source stays, and needs its refresh and its password.
+        try catalogStore.deleteSource(id: source.id)
+        endWorkOnSource(id: source.id)
+        formerAddresses[source.id] = nil
+        clearServerMove(ofSourceID: source.id)
         if let authRef = source.authRef {
             try? credentials.deleteCredentials(for: authRef)
             credentialsCache.removeValue(forKey: authRef)
@@ -1787,9 +1847,85 @@ public final class AppEnvironment {
         }
         clearWorkDetailCache(for: source.id)
         directionCoordinator.removeSource(sourceID: source.id)
-        try catalogStore.deleteSource(id: source.id)
         unshownPositions = unshownPositions.filter { !$0.hasPrefix("\(source.id):work:") }
         reloadFromStore()
+    }
+
+    /// Keeps a refresh that began before a source is edited or deleted from writing to it afterwards.
+    private func endWorkOnSource(id: String) {
+        sourceRevisions[id, default: 0] += 1
+        activeOPDSRefreshes.removeValue(forKey: id)?.cancel()
+        interruptedOPDSRefreshes.remove(id)
+        if opdsRefreshRecords[id] != nil {
+            opdsRefreshRecords[id] = nil
+        }
+    }
+
+    /// The addresses at which refreshes found the books of OPDS sources, by source ID, those of the present ones
+    /// included. After a server has moved, they tell which path it was under. An address that a person mistyped
+    /// is not among them, because it would tell a wrong one.
+    private var formerAddresses: [String: [String]] {
+        get { userDefaults.dictionary(forKey: Self.formerAddressesDefaultsKey) as? [String: [String]] ?? [:] }
+        set { userDefaults.set(newValue, forKey: Self.formerAddressesDefaultsKey) }
+    }
+
+    private func noteAddress(_ address: URL, ofSourceID id: String) {
+        guard let address = Self.serverAndPath(of: address), formerAddresses[id]?.contains(address) != true else {
+            return
+        }
+        formerAddresses[id, default: []].append(address)
+    }
+
+    private struct PendingServerMove {
+        let servers: Set<WebOrigin>
+        let isConfirmed: Bool
+    }
+
+    /// For each OPDS source whose server was changed by an edit and has not yet completed a refresh,
+    /// the servers that its library held volumes on before the edit and whether a partial refresh has
+    /// already recognised a pre-move book.
+    private var pendingServerMoves: [String: Any] {
+        get { userDefaults.dictionary(forKey: Self.pendingServerMoveDefaultsKey) ?? [:] }
+        set { userDefaults.set(newValue, forKey: Self.pendingServerMoveDefaultsKey) }
+    }
+
+    private func pendingServerMove(ofSourceID id: String) -> PendingServerMove? {
+        guard let stored = pendingServerMoves[id] else { return nil }
+        if let entry = stored as? [String: Any], let rawServers = entry["servers"] as? [String] {
+            let servers = Set(rawServers.compactMap(URL.init(string:)).compactMap(WebOrigin.init))
+            let isConfirmed = entry["confirmed"] as? Bool ?? false
+            return PendingServerMove(servers: servers, isConfirmed: isConfirmed)
+        }
+        if let rawServers = stored as? [String] {
+            let servers = Set(rawServers.compactMap(URL.init(string:)).compactMap(WebOrigin.init))
+            return PendingServerMove(servers: servers, isConfirmed: false)
+        }
+        return nil
+    }
+
+    private func setPendingServerMove(_ move: PendingServerMove, ofSourceID id: String) {
+        var all = pendingServerMoves
+        all[id] = [
+            "servers": move.servers.map(\.description).sorted(),
+            "confirmed": move.isConfirmed,
+        ] as [String: Any]
+        pendingServerMoves = all
+    }
+
+    private func clearServerMove(ofSourceID id: String) {
+        var all = pendingServerMoves
+        guard all.removeValue(forKey: id) != nil else { return }
+        pendingServerMoves = all
+    }
+
+    /// An address without the rest, which can hold a password.
+    private static func serverAndPath(of address: URL) -> String? {
+        var components = URLComponents(url: address, resolvingAgainstBaseURL: true)
+        components?.user = nil
+        components?.password = nil
+        components?.query = nil
+        components?.fragment = nil
+        return components?.string
     }
 
     /// Returns `true` when an error represents Swift concurrency or `URLSession` task cancellation.
@@ -1858,17 +1994,38 @@ public final class AppEnvironment {
     }
 
     public func refreshOnForegroundIfNeeded(now: Date = Date()) async {
+        isInForeground = true
         guard sources.contains(where: { $0.kind != .local }) else { return }
-        if let lastAutoRefreshDate,
-           now.timeIntervalSince(lastAutoRefreshDate) < autoRefreshCooldown
-        {
-            await syncReadingDirections()
-            return
+        // A refresh from the future means that the clock was set back.
+        let isCoolingDown = lastAutoRefreshDate.map { last in
+            now >= last && now.timeIntervalSince(last) < autoRefreshCooldown
+        } ?? false
+        if isCoolingDown {
+            async let directions: Void = syncReadingDirections()
+            // A refresh that the app left behind said nothing, so it has to be done again.
+            if !interruptedOPDSRefreshes.isEmpty {
+                await refreshAllSources(reportErrors: false, timestamp: now, onlyInterrupted: true)
+            }
+            await directions
+        } else {
+            await refreshAllSources(reportErrors: false, timestamp: now)
+            // A refresh that the app left behind said nothing, so it has to be done again.
+            if isInForeground, !interruptedOPDSRefreshes.isEmpty {
+                await refreshAllSources(reportErrors: false, timestamp: now, onlyInterrupted: true)
+            }
         }
-        await refreshAllSources(reportErrors: false, timestamp: now)
     }
 
-    private func refreshAllSources(reportErrors: Bool, timestamp: Date) async {
+    /// Call when the app leaves the foreground, where the system soon suspends it and drops its connections.
+    public func didEnterBackground() {
+        isInForeground = false
+        backgroundEntryCount += 1
+    }
+
+    private func refreshAllSources(reportErrors: Bool, timestamp: Date, onlyInterrupted: Bool = false) async {
+        if reportErrors {
+            opdsRefreshesAskedFor.formUnion(sources.filter { $0.kind == .opds }.map(\.id))
+        }
         let task: Task<Void, Never>
         if let existing = activeRefreshAllTask {
             if reportErrors {
@@ -1883,7 +2040,7 @@ public final class AppEnvironment {
                     self.activeRefreshAllTask = nil
                     self.shouldReportActiveRefreshAllErrors = false
                 }
-                await self.runRefreshAllSources(timestamp: timestamp)
+                await self.runRefreshAllSources(timestamp: timestamp, onlyInterrupted: onlyInterrupted)
             }
             activeRefreshAllTask = newTask
             task = newTask
@@ -1891,12 +2048,12 @@ public final class AppEnvironment {
         await task.value
     }
 
-    private func runRefreshAllSources(timestamp: Date) async {
+    private func runRefreshAllSources(timestamp: Date, onlyInterrupted: Bool) async {
         beginRefresh()
         defer { endRefresh() }
 
-        let remoteSources = sources.filter { $0.kind != .local }
-        guard !remoteSources.isEmpty else {
+        var waitingSources = sources.filter { $0.kind != .local }
+        guard !waitingSources.isEmpty else {
             reloadFromStore()
             return
         }
@@ -1904,19 +2061,29 @@ public final class AppEnvironment {
         var firstError: String?
         var succeededCount = 0
 
-        await withTaskGroup(of: (Bool, String?).self) { group in
-            for source in remoteSources {
-                group.addTask {
-                    await self.refreshSingleSourceForGroup(source)
-                }
+        // A person can ask for a refresh while one runs by itself, and then also wants the sources it left out.
+        while true {
+            let dueSources = waitingSources.filter { source in
+                shouldReportActiveRefreshAllErrors
+                    || isDueForRefresh(source, at: timestamp, onlyInterrupted: onlyInterrupted)
             }
+            guard !dueSources.isEmpty else { break }
+            waitingSources.removeAll { dueSources.contains($0) }
 
-            for await (succeeded, errorMessage) in group {
-                if succeeded {
-                    succeededCount += 1
-                    reloadFromStore()
-                } else if let errorMessage, firstError == nil {
-                    firstError = errorMessage
+            await withTaskGroup(of: (Bool, String?).self) { group in
+                for source in dueSources {
+                    group.addTask {
+                        await self.refreshSingleSourceForGroup(source, timestamp: timestamp)
+                    }
+                }
+
+                for await (succeeded, errorMessage) in group {
+                    if succeeded {
+                        succeededCount += 1
+                        reloadFromStore()
+                    } else if let errorMessage, firstError == nil {
+                        firstError = errorMessage
+                    }
                 }
             }
         }
@@ -1929,22 +2096,33 @@ public final class AppEnvironment {
         }
     }
 
-    private func refreshSingleSourceForGroup(_ source: Source) async -> (Bool, String?) {
+    private func isDueForRefresh(_ source: Source, at now: Date, onlyInterrupted: Bool) -> Bool {
+        if onlyInterrupted {
+            return interruptedOPDSRefreshes.contains(source.id)
+        }
+        return source.kind != .opds || opdsRefreshRecords[source.id]?.isDue(at: now) ?? true
+    }
+
+    private func refreshSingleSourceForGroup(_ source: Source, timestamp: Date) async -> (Bool, String?) {
         do {
-            try await refreshSourceInternal(source)
+            try await refreshSourceInternal(source, timestamp: timestamp)
             return (true, nil)
         } catch {
-            if Self.isCancellationError(error) {
+            if Self.isCancellationError(error) || source.kind == .opds {
                 return (false, nil)
             }
             return (false, "\(source.name): \(error.localizedDescription)")
         }
     }
 
+    /// An OPDS source's failure is also in `refreshNotices`, and so is a refresh that got only part of it.
     public func refreshSource(_ source: Source) async throws {
         beginRefresh()
         defer { endRefresh() }
-        try await refreshSourceInternal(source)
+        if source.kind == .opds {
+            opdsRefreshesAskedFor.insert(source.id)
+        }
+        try await refreshSourceInternal(source, timestamp: Date())
         reloadFromStore()
         if source.kind != .local {
             lastAutoRefreshDate = Date()
@@ -1979,13 +2157,14 @@ public final class AppEnvironment {
             credentials: credentials(for: source)?.taiyakuCredentials,
             session: customURLSession
         )
+        let revision = sourceRevisions[source.id]
 
         do {
             guard let hydrated = try await client.fetchSeriesVolumes(
                 sourceID: source.id,
                 remoteSeriesID: remoteSeriesID,
                 libraryRemoteID: resolvedLibraryRemoteID
-            ) else {
+            ), sourceRevisions[source.id] == revision else {
                 return
             }
             try catalogStore.upsertSeriesDetail(
@@ -1997,7 +2176,7 @@ public final class AppEnvironment {
             )
             reloadFromStore(preservingLibraryMembership: true)
         } catch {
-            guard !Self.isCancellationError(error) else { return }
+            guard !Self.isCancellationError(error), sourceRevisions[source.id] == revision else { return }
             let hasCachedVolumes = ((try? catalogStore.fetchVolumes(
                 seriesID: series.id,
                 taiyakuLibraryID: resolvedLibraryID,
@@ -2024,24 +2203,66 @@ public final class AppEnvironment {
         workDetailCache = workDetailCache.filter { !$0.key.hasPrefix(workPrefix) }
     }
 
-    /// Refreshes a single source and surfaces any sync failure on `lastErrorMessage`.
+    /// Refreshes a single source and surfaces any sync failure: an OPDS source's in `refreshNotices`,
+    /// any other on `lastErrorMessage`.
     public func refreshSourceReportingError(_ source: Source) async {
         do {
             try await refreshSource(source)
         } catch {
-            guard !Self.isCancellationError(error) else { return }
+            guard !Self.isCancellationError(error), source.kind != .opds else { return }
             lastErrorMessage = "\(source.name): \(error.localizedDescription)"
         }
     }
 
-    private func refreshSourceInternal(_ source: Source) async throws {
+    /// What the person should know about the OPDS sources in `scope`, and has not closed.
+    public func refreshNotices(for scope: LibraryScope) -> [SourceRefreshNotice] {
+        sources.filter { source in
+            switch scope {
+            case .all: true
+            case .taiyakuLibrary(let sourceID, _), .source(let sourceID): source.id == sourceID
+            }
+        }.compactMap { source in
+            opdsRefreshRecords[source.id]?.isNotice == true ? refreshProblem(of: source) : nil
+        }
+    }
+
+    /// What was wrong with the last refresh of an OPDS source, closed or not.
+    func refreshProblem(of source: Source) -> SourceRefreshNotice? {
+        opdsRefreshRecords[source.id]?.problem.map { SourceRefreshNotice(source: source, problem: $0) }
+    }
+
+    public func closeRefreshNotice(sourceID: String) {
+        opdsRefreshRecords[sourceID]?.close()
+    }
+
+    /// Throws `CancellationError` when the source is edited or deleted meanwhile, whatever else went wrong.
+    private func refreshSourceInternal(_ source: Source, timestamp: Date) async throws {
+        // The caller may hold the source as it was before an edit, with an address that the stored
+        // credential is not for.
+        guard let source = try catalogStore.fetchSources().first(where: { $0.id == source.id }) else {
+            throw CancellationError()
+        }
+        let revision = sourceRevisions[source.id]
+        do {
+            try await fetchAndStoreCatalog(of: source, revision: revision, timestamp: timestamp)
+        } catch {
+            try checkUnchanged(source, since: revision)
+            throw error
+        }
+    }
+
+    private func checkUnchanged(_ source: Source, since revision: Int?) throws {
+        guard sourceRevisions[source.id] == revision else { throw CancellationError() }
+    }
+
+    private func fetchAndStoreCatalog(of source: Source, revision: Int?, timestamp: Date) async throws {
         switch source.kind {
         case .taiyaku:
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
             clearWorkDetailCache(for: source.id)
             await syncPendingProgress(for: source.id)
-            guard !hasMoved(source) else { throw CancellationError() }
-            var didSyncDirections = false
+            // Also keeps the credential of the new address, which is the one stored now, from the old one.
+            try checkUnchanged(source, since: revision)
             do {
                 let client = TaiyakuClient(
                     baseURL: baseURL,
@@ -2049,6 +2270,7 @@ public final class AppEnvironment {
                     session: customURLSession
                 )
                 let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
+                try checkUnchanged(source, since: revision)
                 try catalogStore.upsertCatalog(
                     sourceID: source.id,
                     series: snapshot.series,
@@ -2065,40 +2287,28 @@ public final class AppEnvironment {
                     pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs
                 )
                 try refreshSavedDownloadDirectionContexts(for: source)
-                await directionCoordinator.sync(source: source)
-                didSyncDirections = true
             } catch {
-                if !didSyncDirections && !Self.isCancellationError(error) {
+                // Directions do not depend on the catalog, but after an edit they are for the refresh that follows it.
+                try checkUnchanged(source, since: revision)
+                if !Self.isCancellationError(error) {
                     await directionCoordinator.sync(source: source)
                 }
                 throw error
             }
+            await directionCoordinator.sync(source: source)
 
         case .opds:
-            guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
-            guard !hasMoved(source) else { throw CancellationError() }
-            let adapter = makeOPDSAdapter()
-            let catalog = try await adapter.buildLibraryIndex(
-                rootURL: baseURL,
-                sourceID: source.id,
-                authHeader: authHeader(for: source)
-            )
-            try catalogStore.upsertCatalog(
-                sourceID: source.id,
-                series: catalog.series,
-                volumes: catalog.volumes,
-                editions: catalog.editions,
-                pruneMissing: true
-            )
-            try catalogStore.recalculateUnreadCounts(sourceID: source.id)
-            let retiredTargets = try directionStore.retireOPDSStandaloneChoices(
-                sourceID: source.id,
-                refreshedVolumes: catalog.volumes
-            )
-            if !retiredTargets.isEmpty {
-                directionCoordinator.reloadCache(forSourceID: source.id)
+            // A crawl can take thousands of requests, and one that began earlier would undo a later one.
+            let refresh = activeOPDSRefreshes[source.id] ?? Task {
+                try await self.crawlAndStoreCatalog(of: source, timestamp: timestamp)
             }
-            try refreshSavedDownloadDirectionContexts(for: source)
+            activeOPDSRefreshes[source.id] = refresh
+            defer {
+                if activeOPDSRefreshes[source.id] == refresh {
+                    activeOPDSRefreshes[source.id] = nil
+                }
+            }
+            try await refresh.value
 
         case .local:
             break
@@ -2126,6 +2336,168 @@ public final class AppEnvironment {
         }
         guard !updates.isEmpty else { return }
         try downloadManager.updateDirectionContexts(updates)
+    }
+
+    /// Runs in the source's entry of `activeOPDSRefreshes`, which is cancelled when the source changes.
+    /// A refresh that went wrong because the app was suspended counts as cancelled too.
+    private func crawlAndStoreCatalog(of source: Source, timestamp: Date) async throws {
+        let backgroundEntries = backgroundEntryCount
+        var feedCount: Int?
+        do {
+            guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
+            var index = try await makeOPDSAdapter().buildLibraryIndex(
+                rootURL: baseURL,
+                sourceID: source.id,
+                authHeader: authHeader(for: source)
+            )
+            feedCount = index.feedCount
+            if index.isComplete, index.volumes.isEmpty {
+                index.gaps.foundNothing = try !catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true).isEmpty
+            }
+            // The source may be gone by now, and its addresses with it.
+            try Task.checkCancellation()
+            if !index.volumes.isEmpty {
+                // Before they are stored, because that can end halfway. The books of a partial crawl are under this
+                // address as well.
+                noteAddress(baseURL, ofSourceID: source.id)
+            }
+            let presentAddress = Self.serverAndPath(of: baseURL)
+            let pendingMove = pendingServerMove(ofSourceID: source.id)
+            var stored = try await catalogStore.addCrawled(
+                series: index.series,
+                volumes: index.volumes,
+                sourceID: source.id,
+                isComplete: index.isComplete,
+                servers: index.servers,
+                formerAddresses: (formerAddresses[source.id] ?? []).filter { $0 != presentAddress }
+                    .compactMap(URL.init(string:)),
+                serversBeforeMove: pendingMove?.servers,
+                serverMoveIsConfirmed: pendingMove?.isConfirmed ?? false,
+                seriesDidMove: { [weak self] in
+                    // The screens would look for the series, and for their directions, under the IDs from before.
+                    self?.reloadFromStore()
+                }
+            )
+            try Task.checkCancellation()
+            if let pendingMove {
+                if index.isComplete {
+                    clearServerMove(ofSourceID: source.id)
+                } else if stored.recognisedExistingBook, !pendingMove.isConfirmed {
+                    setPendingServerMove(
+                        PendingServerMove(servers: pendingMove.servers, isConfirmed: true),
+                        ofSourceID: source.id
+                    )
+                }
+            }
+            for join in try await join(stored.duplicates, of: source) {
+                stored.note(join)
+            }
+            try await moveDownloads(of: stored.volumeIDs, in: source)
+            let missingVolumeIDs = try await catalogStore.missingVolumeIDs(
+                sourceID: source.id,
+                foundVolumeIDs: stored.volumeIDs
+            )
+            try Task.checkCancellation()
+            var record = opdsRefreshRecords[source.id] ?? OPDSRefreshRecord()
+            let goneVolumeIDs = record.noteMissing(missingVolumeIDs, isComplete: index.isComplete)
+            if index.isComplete {
+                try catalogStore.finishCompleteCrawl(
+                    sourceID: source.id,
+                    goneVolumeIDs: goneVolumeIDs,
+                    openVolumeIDs: volumeIDsInReader
+                )
+            }
+            try refreshSavedDownloadDirectionContexts(for: source)
+            // Any other gap would be there again the next time.
+            if index.gaps.lostConnection, backgroundEntryCount != backgroundEntries {
+                opdsRefreshRecords[source.id] = record
+                interruptedOPDSRefreshes.insert(source.id)
+                reloadFromStore()
+                throw CancellationError()
+            }
+            let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
+            record.note(index, startedAt: timestamp, wasAskedFor: wasAskedFor)
+            opdsRefreshRecords[source.id] = record
+            interruptedOPDSRefreshes.remove(source.id)
+        } catch {
+            guard !Self.isCancellationError(error), !Task.isCancelled else { throw CancellationError() }
+            let wasCrawled = feedCount != nil
+            if backgroundEntryCount != backgroundEntries, wasCrawled || OPDSCrawlGaps.isLostConnection(error) {
+                interruptedOPDSRefreshes.insert(source.id)
+                throw CancellationError()
+            }
+            let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
+            opdsRefreshRecords[source.id, default: OPDSRefreshRecord()]
+                .note(error, feedCount: feedCount, startedAt: timestamp, wasAskedFor: wasAskedFor)
+            interruptedOPDSRefreshes.remove(source.id)
+            throw error
+        }
+    }
+
+    /// Makes one volume of each two that are the same book, unless the one to go is open.
+    ///
+    /// It works on the main actor, where nothing can open a volume or start a download between the look at
+    /// both and the change, and in steps that let the app respond in between.
+    private func join(_ duplicates: [DuplicateVolume], of source: Source) async throws -> [VolumeJoin] {
+        var joins: [VolumeJoin] = []
+        defer {
+            if !joins.isEmpty {
+                // Until then the screens can open a volume that is gone.
+                reloadFromStore()
+            }
+        }
+        // Of three, the second pair has the volume that was left of the first.
+        var keptIDs: [String: String] = [:]
+        var remaining = duplicates[...]
+        while !remaining.isEmpty {
+            try Task.checkCancellation()
+            var step: [VolumeJoin] = []
+            for duplicate in remaining.prefix(20) {
+                let listedID = keptIDs[duplicate.listedID] ?? duplicate.listedID
+                func download(of volumeID: String) -> DownloadState {
+                    liveDownloadState(sourceID: source.id, volumeID: volumeID, editionKey: "default")
+                }
+                guard let join = VolumeJoin(
+                    DuplicateVolume(listedID: listedID, otherID: duplicate.otherID),
+                    listedDownload: download(of: listedID),
+                    otherDownload: download(of: duplicate.otherID),
+                    openVolumeIDs: volumeIDsInReader
+                ) else {
+                    continue
+                }
+                if download(of: join.droppedID) != .remote {
+                    try downloadManager.deleteDownload(
+                        sourceID: source.id, volumeID: join.droppedID, editionKey: "default"
+                    )
+                }
+                keptIDs[duplicate.listedID] = join.keptID
+                step.append(join)
+            }
+            try catalogStore.join(step)
+            joins += step
+            remaining = remaining.dropFirst(20)
+            await Task.yield()
+        }
+        return joins
+    }
+
+    /// Has the downloads of these volumes that have not ended fetched from where the catalog has them now, in
+    /// steps that let the app respond in between.
+    private func moveDownloads(of volumeIDs: Set<String>, in source: Source) async throws {
+        var remaining = try await Array(downloadStore.movedRemoteURLs(sourceID: source.id, volumeIDs: volumeIDs))[...]
+        while !remaining.isEmpty {
+            try Task.checkCancellation()
+            for (id, remoteURL) in remaining.prefix(20) {
+                try downloadManager.move(id: id, to: remoteURL)
+            }
+            remaining = remaining.dropFirst(20)
+            await Task.yield()
+        }
+    }
+
+    private var volumeIDsInReader: Set<String> {
+        guard let activeReaderSession else { return [] }
+        return Set([activeReaderSession.volume.id, volumeIDReachedInReader].compactMap { $0 })
     }
 
     // MARK: - Local Archive Import (CBZ & EPUB)
@@ -3576,13 +3948,81 @@ public final class AppEnvironment {
         openReader(volume: volume, editionKey: editionKey)
     }
 
+    /// The series ID that the library currently has for `volume`, falling back to `volume.seriesID`.
+    /// An OPDS refresh can give a series a new ID while a reader holds an older `Volume` value.
+    public func currentSeriesID(for volume: Volume) -> String {
+        if let stored = try? catalogStore.fetchVolume(id: volume.id, includeEPUB: true),
+           stored.sourceID == volume.sourceID
+        {
+            return stored.seriesID
+        }
+        return volume.seriesID
+    }
+
+    /// Resolves the current ID of a series that may have moved during an OPDS refresh, using any
+    /// already-loaded volume (whose ID stays stable across moves).
+    public func currentSeriesID(for series: Series, knownVolumes: [Volume]) -> String {
+        if (try? catalogStore.seriesExists(id: series.id, sourceID: series.sourceID)) == true {
+            return series.id
+        }
+        for volume in knownVolumes {
+            if let stored = try? catalogStore.fetchVolume(id: volume.id, includeEPUB: true),
+               stored.sourceID == series.sourceID
+            {
+                return stored.seriesID
+            }
+        }
+        return series.id
+    }
+
+    private static func opdsSeriesID(for target: DirectionTarget, sourceID: String) -> String? {
+        switch target {
+        case let .localSeries(key): "\(sourceID):series:\(key)"
+        case let .localTitle(key): "\(sourceID):standalone:\(key)"
+        default: nil
+        }
+    }
+
+    /// Persists a reading-direction override (or clears it with `nil`) from a series detail screen,
+    /// resolving the current target and source in case an OPDS refresh moved the series while the menu was open.
+    @discardableResult
+    public func applySeriesDirection(
+        _ direction: ReadingDirection?,
+        target: DirectionTarget,
+        source: Source,
+        knownVolumes: [Volume]
+    ) -> Bool {
+        let resolvedSrc = resolvedSource(id: source.id) ?? source
+        let currentTarget: DirectionTarget
+        if resolvedSrc.kind == .opds,
+           let originalSeriesID = Self.opdsSeriesID(for: target, sourceID: resolvedSrc.id),
+           (try? catalogStore.seriesExists(id: originalSeriesID, sourceID: resolvedSrc.id)) == true
+        {
+            currentTarget = target
+        } else {
+            let identity = DirectionIdentity(catalogStore: catalogStore)
+            currentTarget = knownVolumes.lazy.compactMap { volume -> DirectionTarget? in
+                let resolved = identity.currentTarget(target, of: volume, source: resolvedSrc)
+                return resolved != target ? resolved : nil
+            }.first ?? target
+        }
+        do {
+            try directionCoordinator.set(direction, for: currentTarget, source: resolvedSrc)
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
     /// Resolves the next same-media-kind volume in the series along with any carried-over edition key.
     public func nextVolumeResolution(
         after volume: Volume,
         activeEditionKey: String?,
         activeMediaKind: MediaKind
     ) -> NextVolumeResolution? {
-        let orderedVolumes = (try? catalogStore.fetchVolumes(seriesID: volume.seriesID, includeEPUB: true)) ?? []
+        let seriesID = currentSeriesID(for: volume)
+        let orderedVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         return NextVolumeResolver.resolve(
             after: volume,
             in: orderedVolumes,
@@ -3598,7 +4038,8 @@ public final class AppEnvironment {
         activeEditionKey: String?,
         activeMediaKind: MediaKind
     ) -> NextVolumeResolution? {
-        let orderedVolumes = (try? catalogStore.fetchVolumes(seriesID: volume.seriesID, includeEPUB: true)) ?? []
+        let seriesID = currentSeriesID(for: volume)
+        let orderedVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         return NextVolumeResolver.resolvePrevious(
             before: volume,
             in: orderedVolumes,
@@ -3668,12 +4109,15 @@ public final class AppEnvironment {
     ) -> Bool {
         guard let target = session.directionContext.target,
               target.isItemTarget,
-              let resolvedSrc = session.source ?? resolvedSource(id: session.volume.sourceID)
+              let resolvedSrc = resolvedSource(id: session.volume.sourceID) ?? session.source
         else {
             return false
         }
         do {
-            try directionCoordinator.set(direction, for: target, source: resolvedSrc)
+            let current = DirectionIdentity(catalogStore: catalogStore).currentTarget(
+                target, of: session.volume, source: resolvedSrc
+            )
+            try directionCoordinator.set(direction, for: current, source: resolvedSrc)
             return true
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -3908,20 +4352,26 @@ public final class AppEnvironment {
 
     /// Resolves a source-scoped OPDS `Series.id`, preferring an existing catalog series grouping
     /// over partial direct feed metadata so browsing flat or search feeds never drops crawled grouping.
+    ///
+    /// `volumeID` and `standaloneSeriesID` are the IDs that the library has for the publication.
     private func resolvedOPDSSeriesID(
         for publication: OPDSPublication,
         fallbackPublication: OPDSPublication? = nil,
-        source: Source
+        source: Source,
+        volumeID: String,
+        standaloneSeriesID: String
     ) -> String {
-        let primaryVolumeID = "\(source.id):vol:\(publication.id)"
         let catalogVolume: Volume? =
-            (try? catalogStore.fetchVolume(id: primaryVolumeID, includeEPUB: true))
+            (try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
             ?? fallbackPublication.flatMap { fallback in
-                guard fallback.id != publication.id else { return nil }
-                return try? catalogStore.fetchVolume(
-                    id: "\(source.id):vol:\(fallback.id)",
-                    includeEPUB: true
-                )
+                guard fallback.id != publication.id,
+                      let ids = try? catalogStore.ids(
+                          listedAs: "\(source.id):vol:\(fallback.id)", title: fallback.title, sourceID: source.id
+                      )
+                else {
+                    return nil
+                }
+                return try? catalogStore.fetchVolume(id: ids.volume, includeEPUB: true)
             }
 
         let seriesPrefix = "\(source.id):series:"
@@ -3944,12 +4394,13 @@ public final class AppEnvironment {
             metadataPublication = publication
         }
 
-        return OPDSAdapter.seriesID(
+        let seriesID = OPDSAdapter.seriesID(
             sourceID: source.id,
             publication: metadataPublication,
             contextID: nil,
             contextTitle: nil
         )
+        return seriesID.hasPrefix(seriesPrefix) ? seriesID : standaloneSeriesID
     }
 
     /// Streams or opens an `OPDSPublication` directly from `OPDSCatalogBrowserView`, fetching
@@ -3968,10 +4419,15 @@ public final class AppEnvironment {
                 throw AppEnvironmentError.streamingUnavailable
             }
 
-            let volumeID = "\(source.id):vol:\(publication.id)"
-            let seriesID = resolvedOPDSSeriesID(for: publication, source: source)
+            let listing = "\(source.id):vol:\(publication.id)"
+            let (volumeID, standaloneSeriesID) = try catalogStore.ids(
+                listedAs: listing, title: publication.title, sourceID: source.id
+            )
+            let seriesID = resolvedOPDSSeriesID(
+                for: publication, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+            )
             let edition = Edition(
-                id: "\(volumeID):default",
+                id: "\(listing):default",
                 key: "default",
                 label: "EPUB",
                 pageCount: publication.effectivePageCount,
@@ -4041,14 +4497,19 @@ public final class AppEnvironment {
             resolvedPublication = manifestPub
         }
 
-        let volumeID = "\(source.id):vol:\(resolvedPublication.id)"
+        let listing = "\(source.id):vol:\(resolvedPublication.id)"
+        let (volumeID, standaloneSeriesID) = try catalogStore.ids(
+            listedAs: listing, title: publication.title, sourceID: source.id
+        )
         let seriesID = resolvedOPDSSeriesID(
             for: resolvedPublication,
             fallbackPublication: publication,
-            source: source
+            source: source,
+            volumeID: volumeID,
+            standaloneSeriesID: standaloneSeriesID
         )
         let edition = Edition(
-            id: "\(volumeID):default",
+            id: "\(listing):default",
             key: "default",
             label: "OPDS Stream",
             pageCount: provider.pageCount,
@@ -4104,8 +4565,13 @@ public final class AppEnvironment {
         }
         let acquisitionURL = primaryAcquisition.href
 
-        let volumeID = "\(source.id):vol:\(publication.id)"
-        let seriesID = resolvedOPDSSeriesID(for: publication, source: source)
+        let listing = "\(source.id):vol:\(publication.id)"
+        let (volumeID, standaloneSeriesID) = try catalogStore.ids(
+            listedAs: listing, title: publication.title, sourceID: source.id
+        )
+        let seriesID = resolvedOPDSSeriesID(
+            for: publication, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+        )
         let isGroupedSeries = seriesID.hasPrefix("\(source.id):series:")
         let seriesTitle: String
         if let seriesInfo = publication.series, !seriesInfo.name.isEmpty {
@@ -4160,7 +4626,7 @@ public final class AppEnvironment {
         }
 
         let edition = Edition(
-            id: "\(volumeID):default",
+            id: "\(listing):default",
             key: "default",
             label: editionLabel,
             pageCount: publication.effectivePageCount,
@@ -4536,13 +5002,7 @@ public final class AppEnvironment {
         if hydratedCount > 0 {
             updated.pageCount = hydratedCount
         }
-        try? catalogStore.upsertCatalog(
-            sourceID: volume.sourceID,
-            series: [],
-            volumes: [],
-            editions: [updated],
-            pruneMissing: false
-        )
+        try? catalogStore.updateStream(of: updated)
         return updated
     }
 
@@ -5499,6 +5959,9 @@ private struct ReaderSessionHostView: View {
         .statusBarHidden(hostHidesStatusBar)
         .persistentSystemOverlays((activeIsBookSession && hostHidesStatusBar) ? .hidden : .visible)
         .preferredColorScheme(hostColorScheme)
+        .onChange(of: handoffState.activeSession.volume.id, initial: true) { _, volumeID in
+            environment.volumeIDReachedInReader = volumeID
+        }
         .onDisappear {
             slowHandoffTask?.cancel()
             slowHandoffTask = nil
