@@ -1,10 +1,19 @@
 import { useId, useRef } from 'react'
 import { Link } from 'react-router'
-import { coverSizeOf, keepsApart, useBrowsePrefs } from './browseModule'
+import { coverSizeOf, useBrowsePrefs } from './browseModule'
 import { editionCount, volumeCount } from './browseTerminology'
 import { Cover } from './Cover'
-import { firstScreenCovers, narrowedTo, type Tile } from './library'
+import { type CoverKey, gridParts } from './coverSelection'
+import { CoverToggle } from './CoverSelect'
+import {
+  coverKeyOfTile,
+  firstScreenCovers,
+  narrowedTo,
+  type Tile,
+} from './library'
 import { useReseat } from './reseat'
+import { useDocumentPaint } from './shell'
+import type { CoverSelection } from './useCoverSelection'
 import type { PanelState } from './volumePanel'
 import { SeveralEditions, VolumeTile } from './VolumeTile.tsx'
 
@@ -23,6 +32,7 @@ export function SeriesGrid({
   library,
   state,
   firstScreen,
+  selection,
 }: {
   /** In the order drawn, in one list or, kept apart, in two. */
   tiles: readonly Tile[]
@@ -39,29 +49,30 @@ export function SeriesGrid({
   state: PanelState
   /** The caller's eager cover budget when it already accounts for the viewport. */
   firstScreen?: number
+  selection?: CoverSelection
 }) {
   const prefs = useBrowsePrefs()
+  const documentPaint = useDocumentPaint()
   const grid =
     firstScreen ??
-    firstScreenCovers(coverSizeOf(prefs), window.innerWidth, window.innerHeight)
-      .grid
-  const apart = keepsApart(prefs)
+    (documentPaint
+      ? 1
+      : firstScreenCovers(
+          coverSizeOf(prefs),
+          window.innerWidth,
+          window.innerHeight,
+        ).grid)
+  const parts = gridParts(tiles, prefs)
   const id = useId()
   const drawn = {
     firstScreen: grid,
     library,
     state,
+    selection,
+    order: parts.flatMap((part) => part.tiles.map(coverKeyOfTile)),
   }
-  if (!apart) return <TileList tiles={tiles} from={0} {...drawn} />
-  const series = tiles.filter((t) => t.kind === 'series')
-  const parts = [
-    { name: 'Series', tiles: series, from: 0 },
-    {
-      name: 'Books',
-      tiles: tiles.filter((t) => t.kind === 'book'),
-      from: series.length,
-    },
-  ]
+  if (parts[0].name === undefined)
+    return <TileList tiles={tiles} from={0} {...drawn} />
   // One box round both lists: kept apart they are still one page of tiles,
   // and a pointer or focus in either shows the marks in both (`library.css`).
   return (
@@ -93,12 +104,16 @@ function TileList({
   firstScreen,
   library,
   state,
+  selection,
+  order,
 }: {
   tiles: readonly Tile[]
   from: number
   firstScreen: number
   library: number | undefined
   state: PanelState
+  selection?: CoverSelection
+  order: readonly CoverKey[]
 }) {
   const { alwaysShowAligned, showFullGridTitles } = useBrowsePrefs()
   const list = useRef<HTMLUListElement>(null)
@@ -126,31 +141,54 @@ function TileList({
               eager={eager}
               state={state}
               meta={editionCount(w.editions.length)}
+              selection={selection}
+              selectionList="grid"
+              order={order}
             />
           )
         }
         const s = t.series
+        const content = (
+          <>
+            <span className="cover-box cover-stack">
+              <Cover
+                src={s.cover}
+                title={s.title}
+                author={s.author}
+                eager={eager}
+              />
+              {s.aligned > 0 ? (
+                <span className="aligned">⇄ {s.aligned}</span>
+              ) : (
+                s.editions > s.works && (
+                  <SeveralEditions title="has works in several editions" />
+                )
+              )}
+            </span>
+            <span className="title">{s.title}</span>
+            <span className="meta">{volumeCount(s.works)}</span>
+          </>
+        )
         return (
           <li key={`series:${s.id}`}>
-            <Link to={narrowedTo(`/series/${s.id}`, library)}>
-              <span className="cover-box cover-stack">
-                <Cover
-                  src={s.cover}
+            <div className="tile-body">
+              {selection?.active ? (
+                <span className="cover-static">{content}</span>
+              ) : (
+                <Link to={narrowedTo(`/series/${s.id}`, library)}>
+                  {content}
+                </Link>
+              )}
+              {selection && (
+                <CoverToggle
+                  selection={selection}
+                  list="grid"
+                  order={order}
+                  cover={coverKeyOfTile(t)}
                   title={s.title}
-                  author={s.author}
-                  eager={eager}
                 />
-                {s.aligned > 0 ? (
-                  <span className="aligned">⇄ {s.aligned}</span>
-                ) : (
-                  s.editions > s.works && (
-                    <SeveralEditions title="has works in several editions" />
-                  )
-                )}
-              </span>
-              <span className="title">{s.title}</span>
-              <span className="meta">{volumeCount(s.works)}</span>
-            </Link>
+              )}
+            </div>
           </li>
         )
       })}

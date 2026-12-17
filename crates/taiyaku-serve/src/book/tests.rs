@@ -7145,3 +7145,43 @@ fn requests_at_once_are_each_sent_their_document_and_leave_the_budget_kept() {
     assert!(sent.size() <= budget, "{} kept over {budget}", sent.size());
     assert!(sent.len() >= 1, "and the newest is kept");
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_mark_book_uses_the_disk_book_cache() {
+    let tmp = crate::test_support::Fixture::new("book-verify-mark-disk-cache");
+    let books = tmp.join("books");
+    let first = taiyaku_read::test_support::epub(
+        &tmp,
+        "first.epub",
+        &["Verify mark book disk cache block."],
+    );
+    let second = tmp.join("second.epub");
+    std::fs::copy(&first, &second).unwrap();
+    let digest = crate::test_support::sha256_of(&first);
+    let revision = format!("epub-v1:{digest}:1");
+    let input = |path: &std::path::Path| BookInput {
+        work: 1,
+        edition: "raw".into(),
+        path: path.to_string_lossy().into_owned(),
+        digest: digest.clone(),
+        block_count: 1,
+        revision: revision.clone(),
+    };
+
+    let stamp = verify_mark_book(&books, &input(&first)).expect("verifies first copy");
+    assert_eq!(stamp, FileStamp::of_path(&first).unwrap());
+    assert!(
+        read_file(&books, &digest).is_some_and(|file| file.is_file()),
+        "verify_mark_book populates the disk book cache"
+    );
+
+    let reads = HeldReads::of(&digest, 0);
+    let second_stamp = verify_mark_book(&books, &input(&second)).expect("verifies second copy");
+    assert_eq!(second_stamp, FileStamp::of_path(&second).unwrap());
+    assert_eq!(
+        reads.reads(),
+        0,
+        "verify_mark_book restores from the disk book cache without re-parsing"
+    );
+}

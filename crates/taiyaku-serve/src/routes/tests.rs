@@ -5442,8 +5442,8 @@ fn a_job_on_every_directory(state: &crate::ServeState) {
 }
 
 /// **An account granted only a library with no directory sees nothing**, through
-/// the real guard, on every `GET` route [`grant_postures`] says reads the
-/// grant (spec §3), each asked as [`get_for`] says. The grant is written by
+/// the real guard, on every route [`grant_postures`] says reads the grant
+/// (spec §3). The grant is written by
 /// hand, as `account::tests` writes it, and `access_for` reads it as
 /// `Access::Only` with no directory, which the guard puts on every request.
 ///
@@ -5471,6 +5471,7 @@ async fn an_account_granted_only_a_library_with_no_dir_sees_nothing() {
     a_job_on_every_directory(&state);
     let router =
         crate::test_support::authenticating(build_router(Arc::clone(&state)), &state.library);
+    let marks = "/api/library/marks";
     let routes: Vec<(String, Shows)> = grant_postures()
         .into_iter()
         .filter(|(_, posture)| !matches!(posture, GrantPosture::GrantIndependent { .. }))
@@ -5483,11 +5484,12 @@ async fn an_account_granted_only_a_library_with_no_dir_sees_nothing() {
         // drives its grant; with a book there, its bare GET, which carries no
         // `block`, would be a 400, on which `what_it_shows` panics.
         .filter(|(pattern, _)| {
-            !matches!(
-                *pattern,
-                "/api/works/{work}/{edition}/book/images/{index}"
-                    | "/api/works/{work}/{edition}/book/characters"
-            )
+            *pattern != marks
+                && !matches!(
+                    *pattern,
+                    "/api/works/{work}/{edition}/book/images/{index}"
+                        | "/api/works/{work}/{edition}/book/characters"
+                )
         })
         .map(|(pattern, _)| get_for(pattern, held_library))
         .collect();
@@ -5514,6 +5516,19 @@ async fn an_account_granted_only_a_library_with_no_dir_sees_nothing() {
                 wrong.push(format!("GET {uri}, {grant}: shows {shown}"));
             }
         }
+        let response = crate::test_support::send_json(
+            &router,
+            axum::http::Method::POST,
+            marks,
+            &serde_json::json!({"action": "unread", "works": [], "series": [1]}),
+        )
+        .await;
+        let expected = if sees {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(response.status(), expected, "POST {marks}, {grant}");
     }
     // Collected, so a failing run names every route that answered wrongly.
     assert!(wrong.is_empty(), "{wrong:#?}");

@@ -2,6 +2,7 @@ import { act, type ReactNode, useState } from 'react'
 import { MemoryRouter, type NavigateFunction, useNavigate } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../src/api'
+import { GateContext } from '../src/gate'
 import * as library from '../src/library'
 import { ABOUT, LIBRARY_STATUS, seriesRead } from '../src/pageReads'
 import { entryOf, heldCounts, IDLE_KEPT, read, readSet } from '../src/reads'
@@ -10,6 +11,7 @@ import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
 import { landRouteChunks } from './support/routeChunks'
+import { serveFeed } from './support/scanFeed'
 
 await landRouteChunks()
 
@@ -76,6 +78,7 @@ vi.mock('../src/library', async (importOriginal) => ({
   status: vi.fn(),
   home: vi.fn(),
   grid: vi.fn(),
+  search: vi.fn(),
   oneSeries: vi.fn(),
   work: vi.fn(),
 }))
@@ -365,6 +368,150 @@ describe('the page under a reader', () => {
 })
 
 describe('the page shown again from under a reader', () => {
+  const select = (host: HTMLElement, title: string) => async () => {
+    await flush(() => need<HTMLButtonElement>(host, '.select-entry').click())
+    await flush(() =>
+      need<HTMLButtonElement>(
+        host,
+        `button[aria-label="${title}"][aria-pressed]`,
+      ).click(),
+    )
+  }
+  const read = (host: HTMLElement) => {
+    const action = [...host.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Mark as read',
+    )
+    if (!action) throw new Error('no Mark as read button')
+    return flush(() => action.click())
+  }
+  const go = async (to: string) => {
+    await act(async () => navigate?.(to))
+    await land()
+  }
+
+  it.each([
+    { from: '/?library=1', to: '/', first: 'Seven', next: 'Eight' },
+    { from: '/?q=Seven', to: '/?q=Eight', first: 'Seven', next: 'Eight' },
+    { from: '/series/7', to: '/series/8', first: 'Volume 1', next: 'Volume 5' },
+  ])(
+    'lets a late mark refresh $to without cancelling its new selection',
+    async ({ from, to, first, next }) => {
+      vi.mocked(library.search).mockImplementation(async (q) => ({
+        query: q,
+        series: [q === 'Seven' ? SEVEN.series : EIGHT.series],
+        unfiled: [],
+      }))
+      const answer = deferred<Response>()
+      const fetch = vi.fn().mockReturnValue(answer.promise)
+      vi.stubGlobal('fetch', fetch)
+      serveFeed({ ended: 0, libraries: [] })
+      const host = await at(from)
+      await select(host, first)()
+      await read(host)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      await go(to)
+      expect(host.textContent).not.toContain('1 selected')
+      await select(host, next)()
+      const before = [library.grid, library.search, library.oneSeries].map(
+        (fn) => vi.mocked(fn).mock.calls.length,
+      )
+      await flush(() => answer.resolve(new Response(null, { status: 204 })))
+      await land()
+      expect(
+        need(host, `button[aria-label="${next}"][aria-pressed]`).getAttribute(
+          'aria-pressed',
+        ),
+      ).toBe('true')
+      const after = [library.grid, library.search, library.oneSeries].map(
+        (fn) => vi.mocked(fn).mock.calls.length,
+      )
+      const visibleRead = to.includes('/series') ? 2 : to.includes('?q') ? 1 : 0
+      expect(after[visibleRead]).toBe(before[visibleRead] + 1)
+      await back()
+      expect(host.textContent).not.toContain('1 selected')
+    },
+  )
+
+  it('drops selection on a retained page before an old mark finishes', async () => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(answer.promise))
+    const host = await at('/series/7')
+    await select(host, 'Volume 1')()
+    await read(host)
+    const shell = need<HTMLElement>(host, '.library')
+    await go('/read/v1')
+    expect(shell.style.display).toBe('none')
+    await back()
+    expect(need(host, '.library')).toBe(shell)
+    expect(host.textContent).not.toContain('1 selected')
+    await select(host, 'Volume 2')()
+    await flush(() => answer.resolve(new Response(null, { status: 204 })))
+    expect(
+      need(host, 'button[aria-label="Volume 2"]').getAttribute('aria-pressed'),
+    ).toBe('true')
+  })
+
+  it('hears Escape after the More popover and the phone drawer', async () => {
+    const who = {
+      user_id: 1,
+      admin: true,
+      can_download: true,
+      can_stream: true,
+      can_stamp: false,
+    }
+    const host = await at(
+      '/series/7',
+      <GateContext value={{ who, signOut: () => undefined }}>
+        <AppRoutes />
+      </GateContext>,
+    )
+    await select(host, 'Volume 1')()
+    const menu = need<HTMLButtonElement>(host, '.menu-button')
+    const more = need<HTMLButtonElement>(host, 'button.account-button')
+    const pressEscape = () =>
+      flush(() => {
+        document.activeElement?.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+    await flush(() => menu.click())
+    await flush(() => more.click())
+    expect(more.getAttribute('aria-expanded')).toBe('true')
+
+    await pressEscape()
+    expect(more.getAttribute('aria-expanded')).toBe('false')
+    expect(menu.getAttribute('aria-expanded')).toBe('true')
+    expect(host.textContent).toContain('1 selected')
+    await pressEscape()
+    expect(menu.getAttribute('aria-expanded')).toBe('false')
+    expect(host.textContent).toContain('1 selected')
+    await pressEscape()
+    expect(host.textContent).not.toContain('1 selected')
+  })
+
+  it('drops a choice removed from view by a late library refresh', async () => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(answer.promise))
+    serveFeed({ ended: 0, libraries: [] })
+    const host = await at('/')
+    await select(host, 'Seven')()
+    await read(host)
+    await go('/?show=unread')
+    await select(host, 'Seven')()
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [{ ...card(7, 'Seven'), unread: 0 }, card(8, 'Eight')],
+      unfiled: [],
+    })
+    await flush(() => answer.resolve(new Response(null, { status: 204 })))
+    await land()
+    expect(host.querySelector('button[aria-label="Seven"]')).toBeNull()
+    expect(host.textContent).toContain('0 selected')
+  })
+
   it('reads the series page again once on the way back, after the reader’s last progress save, drawing what it had until then', async () => {
     vi.mocked(library.oneSeries).mockClear()
     const host = await at('/series/7')

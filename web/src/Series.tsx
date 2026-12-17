@@ -22,13 +22,16 @@
  * edition is `?edition=` (spec `2026-10-28-loading-library-design.md` §5.1), so
  * that Back brings it back.
  */
-import { useRef } from 'react'
-import { useParams, useSearchParams } from 'react-router'
+import { useMemo, useRef } from 'react'
+import { useLocation, useParams, useSearchParams } from 'react-router'
 import { useBack } from './back'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
+import type { CoverKey } from './coverSelection'
+import { SelectRow } from './CoverSelect'
 import { useGate } from './gate'
 import {
   firstScreenCovers,
+  libraryParam,
   type SeriesCard,
   unreadable,
   type WorkCard,
@@ -39,7 +42,9 @@ import { seriesPageRead } from './pageReads'
 import { useReseat } from './reseat'
 import { useKeptScroll } from './scrollKeeper'
 import { PageLoading } from './settingsLayout'
+import { useDocumentPaint } from './shell'
 import { useDocumentTitle } from './title'
+import { afterClosingPanels, useCoverSelection } from './useCoverSelection'
 import { usePage } from './usePage'
 import { ViewMenu } from './ViewMenu'
 import { useVolumePanel } from './volumePanel'
@@ -268,6 +273,9 @@ export function Series() {
   const { id } = useParams()
   const [params, setParams] = useSearchParams()
   const body = seriesPageRead(id, params)
+  const location = useLocation()
+  const library = libraryParam(params.get('library'))
+  const selectionScope = `${location.key}:${location.pathname}:${location.search}:${layout}`
 
   // **Only the series the address names is drawn**, and only once its read
   // is in hand: `usePage` answers for the address it is given, so a move to
@@ -280,6 +288,16 @@ export function Series() {
     loadingDrawn,
   } = usePage<[Loaded]>(body === undefined ? [] : [body])
   const loaded = ready ? answer : undefined
+  const volumeOrder = useMemo(
+    () => loaded?.works.map((w): CoverKey => `book:${w.id}`) ?? [],
+    [loaded],
+  )
+  const selectable = useMemo(() => new Set(volumeOrder), [volumeOrder])
+  const coverSelection = useCoverSelection(
+    selectionScope,
+    typeof library === 'number' ? library : undefined,
+    selectable,
+  )
   useDocumentTitle(loaded?.series.title)
   useKeptScroll(ready)
   const back = useBack()
@@ -309,6 +327,7 @@ export function Series() {
     backTo: (tile) => tileFocusTarget(panel, tile),
     page: id,
   })
+  const selection = afterClosingPanels(coverSelection, volumePanel)
 
   // **Both attachments are grid-only, by decision rather than accident.** The
   // selector's job is "which edition's cover do I see", and the table shows
@@ -332,11 +351,14 @@ export function Series() {
   // no columns of covers to move.
   const volumes = useRef<HTMLUListElement>(null)
   useReseat(volumes, loaded !== undefined && layout !== 'table')
-  const { grid: firstScreen } = firstScreenCovers(
-    coverSizeOf(prefs),
-    window.innerWidth,
-    window.innerHeight,
-  )
+  const documentPaint = useDocumentPaint()
+  const firstScreen = documentPaint
+    ? 1
+    : firstScreenCovers(
+        coverSizeOf(prefs),
+        window.innerWidth,
+        window.innerHeight,
+      ).grid
   // **`'all'` rather than the first edition**, so the page with the selector
   // on renders identically to the page with it off until the reader chooses.
   // A default of "the first edition" would silently dim every volume the hub
@@ -373,9 +395,20 @@ export function Series() {
       {!ready && <PageLoading drawn={loadingDrawn} />}
       {loaded && (
         <>
-          <div className="page-head">
+          <div
+            className="page-head"
+            data-series-grid={layout !== 'table' ? '' : undefined}
+          >
             <h1>{loaded.series.title}</h1>
-            <ViewMenu keys={SERIES_VIEW} />
+            {layout === 'table' ? (
+              <ViewMenu keys={SERIES_VIEW} />
+            ) : (
+              <div className="series-head-actions">
+                <SelectRow scope={selectionScope} selection={selection}>
+                  <ViewMenu keys={SERIES_VIEW} />
+                </SelectRow>
+              </div>
+            )}
           </div>
           {showEditionSelector && (
             <label className="edition-selector">
@@ -424,6 +457,8 @@ export function Series() {
                     shown={shown}
                     eager={i < firstScreen}
                     state={volumePanel}
+                    selection={selection}
+                    order={volumeOrder}
                   />
                 )
               })}

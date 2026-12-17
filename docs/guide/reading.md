@@ -113,6 +113,33 @@ edition selector, panel and density on a series page, the continue strip and
 density on the library. The reader's own chrome has a `Library` button for the
 way back out.
 
+You can select covers to mark works read or unread on the library page (the
+Continue strip, the library grid and search results) and on a series page's
+grid layout. On a device with hover, hovering a cover reveals a hollow ring in
+its top-left corner that selects that cover and enters Select mode; on any
+device, the **Select** button beside **View** toggles Select mode on. While
+selecting, every selectable cover shows an empty ring or a checked circle, and
+clicking, tapping or pressing **Space** or **Enter** on a cover toggles it
+instead of opening it. **Shift-click** selects every cover between the last
+toggled cover and the clicked one within the same list (Continue, the library
+grid or search results, or the series grid); when series and standalone books
+are kept apart on the library page, a range runs through series first and then
+standalone books. Leave Select mode by pressing **Select** again, pressing
+**Escape** (once any open popover, panel or drawer is closed), deselecting the
+last selected cover, or leaving the page.
+
+**Mark as read** writes your reading position at the end of the edition each
+selected work opens in, leaving any other editions' positions alone, so
+finished works leave Continue and a series' next unread volume can show there.
+**Mark as unread** clears your saved positions across every edition of each
+selected work. Selecting a series tile applies the action to every work in that
+series visible in the current library scope, respecting your account's
+library grants and any `?library=` filter. Neither action touches notes or
+another reader's positions. A next-volume suggestion in Continue has no saved
+position of its own yet — it appears only because the previous volume is
+finished — so marking it unread has nothing to clear and leaves it visible;
+marking it read finishes it so the volume after it, if any, can appear instead.
+
 In vertical text, the reader keeps the selected Latin typeface and uses
 bundled Japanese glyphs where that face has none. Publisher Default and the
 serif choices use Shippori Mincho B1; the sans-serif and monospace choices use

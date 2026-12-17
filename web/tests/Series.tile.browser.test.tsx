@@ -253,7 +253,9 @@ const libraryGrid = () =>
 
 /** The library grid's `index`th series link and the ⇄ on its cover. */
 const gridTile = (grid: Element, index = 0) => {
-  const link = grid.querySelectorAll<HTMLAnchorElement>('.grid > li > a')[index]
+  const link = grid.querySelectorAll<HTMLAnchorElement>(
+    '.grid > li > .tile-body > a',
+  )[index]
   const mark = link?.querySelector<HTMLElement>('.cover-box .aligned')
   if (link === undefined || mark == null) throw new Error('no series tile')
   return { link, mark, cover: link.querySelector('.cover-box') as Element }

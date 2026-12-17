@@ -265,7 +265,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!menuOpen) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenuOpen(false)
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      event.preventDefault()
+      setMenuOpen(false)
     }
     const sidebar =
       typeof window.matchMedia === 'function'

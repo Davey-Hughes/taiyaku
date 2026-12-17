@@ -245,6 +245,12 @@ export interface PanelState {
   focused: (slug: string) => void
   /** Closes the open panel, after the editor's save; `after` runs once it has. */
   close: (after?: () => void) => void
+  /** Closes through the editor and holds the panel closed until the entry ends. */
+  closeForSelection: (
+    signal: AbortSignal,
+    closed: () => void,
+    refused: () => void,
+  ) => void
   /**
    * `close` for a tile that has left the screen's view: its own focus and
    * pointer coming back into it or its panel leave the close waiting.
@@ -404,6 +410,8 @@ export function useVolumePanel({
   const editor = useRef<TitleFlush>(null)
   /** The newest `choosePanel` call; one waiting on a save is then dropped. */
   const choosing = useRef<symbol>(undefined)
+  const selectionEntry = useRef<AbortSignal>(undefined)
+  const enteringSelection = () => selectionEntry.current?.aborted === false
   /**
    * The volume whose panel is open as of the last change `choosePanel`
    * made, which `open` holds only from the next render.
@@ -478,10 +486,13 @@ export function useVolumePanel({
   const choosePanel = (
     next: string | undefined,
     after?: () => void,
+    entry?: { signal: AbortSignal; refused: () => void },
   ): symbol => {
     const call = Symbol()
+    if (!entry && enteringSelection()) return call
     choosing.current = call
     const ask = () => {
+      if (entry?.signal.aborted) return
       const answer =
         next === opened.current ? null : (editor.current?.flush() ?? null)
       if (answer === null) {
@@ -498,6 +509,7 @@ export function useVolumePanel({
       }
       void answer.then((stored) => {
         if (stored && choosing.current === call) ask()
+        else entry?.refused()
       })
     }
     ask()
@@ -539,7 +551,7 @@ export function useVolumePanel({
   // document's root, which may be the way to ↓ Download; and in `button` mode,
   // focus arriving outside. In `on-select` mode, focus on another tile moves
   // the panel instead.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `choosePanel`, `refocus` and `backTo` read only refs, `setOpen` and the mode, so those from the render that opened the panel serve until it closes or the mode changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: The handlers read only refs, `setOpen` and the mode, so those from the render that opened the panel serve until it closes or the mode changes.
   useEffect(() => {
     if (open === undefined) return
     const inside = (target: EventTarget | null) =>
@@ -558,6 +570,7 @@ export function useVolumePanel({
         return
       }
       event.stopPropagation()
+      // A close already waiting for Select still owns the editor's save.
       choosePanel(undefined, refocus(backTo(tile)))
     }
     const onPress = (event: PointerEvent) => {
@@ -616,6 +629,7 @@ export function useVolumePanel({
   }
 
   const reveal = (slug: string) => {
+    if (enteringSelection()) return
     choosePanel(slug)
     // An entry is the check of its read: once a newer read has overtaken it,
     // that read draws nothing, so it holds back no read sent now.
@@ -922,6 +936,11 @@ export function useVolumePanel({
     focused,
     close: (after) => {
       choosePanel(undefined, after)
+    },
+    closeForSelection: (signal, closed, refused) => {
+      if (signal.aborted) return
+      selectionEntry.current = signal
+      choosePanel(undefined, closed, { signal, refused })
     },
     leave: (after) => {
       leaving.current = choosePanel(undefined, after)

@@ -635,6 +635,61 @@ fn held_slot(conn: &Connection, (user_id, work_id): (i64, i64)) -> Option<u32> {
 }
 
 #[test]
+fn a_live_save_on_a_later_named_edition_wins_a_timestamp_tie() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let stamp = "2099-01-01 00:00:00";
+    put_progress_at(
+        &conn,
+        work,
+        1,
+        &Progress {
+            edition: "en".into(),
+            slot: 2,
+        },
+        Some(stamp),
+        Numbering::Store,
+    )
+    .unwrap();
+    put_progress_at(
+        &conn,
+        work,
+        1,
+        &Progress {
+            edition: "raw-mono".into(),
+            slot: 5,
+        },
+        Some(stamp),
+        Numbering::Store,
+    )
+    .unwrap();
+    let imported = progress(&conn, work, 1).unwrap();
+    assert_eq!(
+        (
+            &*imported[0].edition,
+            &*imported[0].updated,
+            &*imported[1].updated
+        ),
+        ("en", stamp, stamp)
+    );
+
+    assert_eq!(
+        put_in_order(
+            &conn,
+            library.progress_order(),
+            Arrival::next(),
+            (1, work),
+            7
+        ),
+        Ok(Landed::Written)
+    );
+    let saved = progress(&conn, work, 1).unwrap();
+    assert_eq!((&*saved[0].edition, saved[0].slot), ("raw-mono", 7));
+    assert_eq!(saved[1], imported[0]);
+}
+
+#[test]
 fn superseded_and_rolled_back_saves_leave_the_position_and_end_evidence_intact() {
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();

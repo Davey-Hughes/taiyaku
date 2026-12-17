@@ -89,9 +89,9 @@ Because "finished" will be exact (the last page has been on screen), a reader wh
 - **A next-volume card** (a volume shown because the one before it is finished, with no position of its own): Mark as read finishes it, so the volume after it (if any) shows next. Mark as unread has nothing to clear, so the card stays; taking it out of Continue is O815.
 
 ### Starting and leaving Select mode
-- **Dot:** on a device with hover, a hovered cover shows a dot in its top-left corner (free on every cover today; ⇄ is top-right, `i` bottom-right). It shows and hides like `i` (hover, or `:focus-visible`, never left shown by a mouse press, O283, O420). Clicking it selects that tile and enters Select mode.
-- **Select button:** in the page head beside View, on every device. It is the only way in on touch, and lets a keyboard start selection.
-- **Leaving:** × in the Select row, Escape (heard last, after the open popover, the `i` panel and the phone drawer, which already stop their own Escape), or leaving the page. A selection does not survive navigation.
+- **Hover shortcut:** on a device with hover, a hovered cover shows a hollow ring in its top-left corner (free on every cover today; ⇄ is top-right, `i` bottom-right). It shows and hides like `i` (hover, or `:focus-visible`, never left shown by a mouse press, O283, O420). Clicking it selects that tile and enters Select mode.
+- **Select button:** a toggle in the page head beside View, on every device. It is the only way in on touch, and lets a keyboard start selection.
+- **Leaving:** pressing Select again (even if nothing is selected), deselecting the last cover, Escape (heard last, after the open popover, the `i` panel and the phone drawer, which already stop their own Escape), or leaving the page. A selection does not survive navigation.
 
 ### In Select mode
 - Every selectable tile shows its state in the top-left corner (empty ring or filled check); `i` and ↓ hide while selecting (*my call*, one control per cover).
@@ -100,7 +100,7 @@ Because "finished" will be exact (the last page has been on screen), a reader wh
 - Keyboard: Space or Enter on a focused tile toggles it.
 
 ### The Select row
-- While selecting, the page head's controls are replaced in place by: ×, "N selected", Mark as read, Mark as unread. On the library page that is the whole row (search box, Select, View). On a series page the title stays and only the controls (Select, View) are replaced (*my call*; the scratch-server round settles the look). The head keeps its height, so nothing below moves. (The reader already has a text "selection bar" for look-up; the library's is "the Select row".)
+- While selecting, "N selected", Mark as read and Mark as unread take the place of the ordinary controls around Select. Select stays where it was, and the series title and head keep their geometry, so nothing below moves. (The reader already has a text "selection bar" for look-up; the library's is "the Select row".)
 - With nothing selected, the two actions are disabled.
 - After an action, the library views re-read (`invalidateLibraryViews`) and Select mode ends. *My call.*
 
@@ -115,8 +115,8 @@ Because "finished" will be exact (the last page has been on screen), a reader wh
 1. "No tile has more than one control on its cover" (compact-tiles spec, O283): on a hover device a hovered cover shows the dot and `i`. Touch tiles keep one control (no dot).
 2. Series tiles are one bare link today; the dot needs a wrapper around the cover so it moves with the cover when the grid reflows (`reseat.ts` glides the tile's first child). Nothing visible changes.
 
-### Scratch-server round
-Before PR 2 is final the owner tries the dot, the ring and check, and the Select row on a scratch server (memory recipe, 127.0.0.1:4399) and rules on the look.
+### Scratch-server round (2026-12-15)
+Select still opens empty with both actions disabled, and a passive refresh that removes the last selected cover leaves the mode open. The owner asked to keep Select in place as the way in and out, and removed the separate ×. The compact count sits with the controls and can grow without moving the buttons. The action buttons are shorter on desktop, with at least 44 px targets on touch. The hover shortcut and the unselected ring both have a clear centre, a translucent light stroke and a dark contrast edge; the 18 px filled check has a subtle rim and shadow.
 
 ## O811, the follow-up PR 1 files (not built here)
 An unopened volume opens in the edition the reader last read that series in, wherever it is opened from (Continue, the series page, a link), when the volume has a visible edition with that key; else the hub. Owner 2026-12-06: likely a user-level setting. Today both readers start a work with no position at slot 0 of the hub (`web/src/reading.ts` `restore`) and a Continue or series-page link names no edition, so it touches both readers, the links, and the Continue card's cover (`opens`).

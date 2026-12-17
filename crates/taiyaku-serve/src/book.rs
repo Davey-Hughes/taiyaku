@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use taiyaku_core::{BlockLink, Sidecar};
-use taiyaku_library::{EndObservation, account::Access, book_pins};
+use taiyaku_library::{EndObservation, account::Access, book_pins, marks::BookInput};
 use taiyaku_read::FileStamp;
 
 use crate::ServeState;
@@ -1185,7 +1185,7 @@ fn document<'a>(
                     .as_ref()
                     .is_some_and(|(_, actual)| Some(*actual) == *stamp);
                 verified &= same_file;
-                books.push((*key, *edition, book, same_file));
+                books.push((*key, *edition, book, *stamp));
             }
             Err(why) if !matches!(path.try_exists(), Ok(false)) => return Err(why),
             Err(why) => {
@@ -1280,7 +1280,7 @@ fn document<'a>(
 
     let editions: serde_json::Map<String, serde_json::Value> = books
         .iter()
-        .map(|(key, edition, read, same_file)| {
+        .map(|(key, edition, read, stamp)| {
             let blocks: Vec<serde_json::Value> = read
                 .book
                 .blocks
@@ -1310,17 +1310,12 @@ fn document<'a>(
             if let Some((digest, _)) = &read.archive {
                 sent["image_version"] = crate::cover::book_image_version(digest).into();
                 let member = &edition.members[0];
-                if *same_file
-                    && *digest == member.sha256
-                    && blocks.len() == read.book.blocks.len()
-                    && u32::try_from(blocks.len()) == Ok(member.pages)
-                    && member.pages > 0
-                    && edition.spreads.is_empty()
+                if edition.spreads.is_empty()
+                    && let Some(revision) =
+                        read.progress_revision(*stamp, &member.sha256, member.pages)
+                    && revisions.get(*key) == Some(&revision)
                 {
-                    let revision = EndObservation::epub_revision(digest, member.pages);
-                    if revisions.get(*key) == Some(&revision) && read.end_images_numbered() {
-                        sent["progress_revision"] = revision.into();
-                    }
+                    sent["progress_revision"] = revision.into();
                 }
             }
             let served: Vec<(&taiyaku_read::Figure, usize)> = read
@@ -1700,6 +1695,26 @@ impl ReadBook {
         *self.folded.get(&src.to_ascii_lowercase())?
     }
 
+    /// Evidence is tied to the catalog member and a complete reader projection
+    /// of that exact archive.
+    fn progress_revision(
+        &self,
+        stamp: Option<FileStamp>,
+        member_digest: &str,
+        block_count: u32,
+    ) -> Option<String> {
+        let (digest, actual) = self.archive.as_ref()?;
+        let count = self.book.blocks.len();
+        (stamp == Some(*actual)
+            && digest == member_digest
+            && block_count > 0
+            && u32::try_from(count) == Ok(block_count)
+            && self.sentences.len() >= count
+            && self.marks.len() >= count
+            && self.end_images_numbered())
+        .then(|| EndObservation::epub_revision(digest, block_count))
+    }
+
     /// The end must retain its local images even if the ordinary projection
     /// can omit unresolved references. Numbering identifies the image; the
     /// reader still has to load it.
@@ -1869,18 +1884,19 @@ fn png_figure_size(bytes: &[u8]) -> Option<(u32, u32)> {
 type Slot = Arc<OnceLock<Result<Arc<ReadBook>, String>>>;
 
 /// The book at `path`, read and split into sentences once for that file
-/// identity and catalog digest. Requests that miss together, as a book's text
-/// and every image it draws do, read it once (O334). Kept on disk in `books` by digest
-/// alone too, so a restart or eviction can restore it after verifying the
-/// current file's bytes ([`read_file`]).
+/// identity and catalog digest. Its projection is kept on disk in `books` by
+/// digest alone too, so a restart or eviction can restore it after verifying
+/// the current file's bytes ([`read_file`]).
 fn read(
     books: &std::path::Path,
     sha256: &str,
     path: &std::path::Path,
 ) -> Result<Arc<ReadBook>, String> {
-    // Keyed by the path too: two copies of one file share a hash, and a
-    // request for a copy still there must not be handed the error of one gone
-    // since the scan, or [`document`] would close a book that reads.
+    // Requests that miss together, as a book's text and its images do, must
+    // share an in-memory read (O334). Keyed by the path too: two copies of one
+    // file share a hash, and a request for a copy still there must not be
+    // handed the error of one gone since the scan, or [`document`] would close
+    // a book that reads.
     static READ_CACHE: OnceLock<Mutex<ReadCache>> = OnceLock::new();
     read_in(
         READ_CACHE.get_or_init(|| Mutex::new(ReadCache::new(KEPT))),
@@ -1888,6 +1904,23 @@ fn read(
         sha256,
         path,
     )
+}
+
+/// Check the catalog's single visible EPUB member without projecting a
+/// document or aligning editions. The caller rechecks the stamp at apply.
+pub(crate) fn verify_mark_book(
+    books: &std::path::Path,
+    input: &BookInput,
+) -> Result<FileStamp, String> {
+    let path = std::path::Path::new(&input.path);
+    let book = read(books, &input.digest, path)?;
+    let stamp = FileStamp::of_path(path)?;
+    let revision = book.progress_revision(Some(stamp), &input.digest, input.block_count);
+    if revision.as_ref() == Some(&input.revision) {
+        Ok(stamp)
+    } else {
+        Err("the EPUB ending could not be verified".into())
+    }
 }
 
 /// Books read, by the hash and path [`read`] keys them by, each in its slot.

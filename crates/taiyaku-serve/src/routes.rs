@@ -2791,6 +2791,10 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         ("/api/library/works/{slug}", get(crate::library_api::work)),
         ("/api/library/search", get(crate::library_api::search)),
         ("/api/library/status", get(crate::library_api::status)),
+        (
+            "/api/library/marks",
+            axum::routing::post(crate::library_api::marks::mark),
+        ),
         // **Spec C3 §7, and in `guarded_routes` rather than
         // `open_routes`** — the identical argument the C1 comment above
         // makes, and one these routes cannot afford to get wrong: they
@@ -3053,15 +3057,10 @@ pub(crate) enum GrantPosture {
     /// A list: the route answers 200, and material outside the grant must
     /// simply never be named in the body.
     Filters,
-    /// **Both of the above, for a route with two distinct grant-facing
-    /// jobs.** Progress, notes and truth refuse a work outside the grant
-    /// (`Refuses`) and, for a work the caller sees part of, leave out what sits
-    /// on an edition outside it (`Filters`) — two different questions, neither
-    /// of which subsumes the other. A second table (refuse-postures crossed
-    /// with filter-postures) was rejected: most routes need only one axis, so a
-    /// second table would carry an empty column for nearly every entry. A
-    /// combined variant costs one arm in each match already written for
-    /// `Refuses` and `Filters` and states the truth in one place.
+    /// Both refusal and filtering matter independently. Progress, notes and
+    /// truth refuse a hidden work and omit hidden editions of a visible one.
+    /// Manual marks refuse explicit hidden targets as missing and filter out
+    /// hidden works when expanding a series.
     RefusesAndFilters,
     /// The grant cannot apply — `reason` says why, stated per entry rather
     /// than inherited, the same rule [`open_routes`] holds its own list to.
@@ -3197,6 +3196,7 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
         ("/api/library/works/{slug}", Filters),
         ("/api/library/search", Filters),
         ("/api/library/status", Filters),
+        ("/api/library/marks", RefusesAndFilters),
         // Spec C3 §7's inbox. Every entry states its own reason rather than
         // inheriting a shared one, which is the rule `GrantPosture` holds
         // this table to — and here they genuinely differ: one lists, one
@@ -3608,7 +3608,7 @@ pub(crate) enum NarrowingPosture {
     /// It takes a page index or a member ordinal in the account's numbering
     /// and reads the full numbering's.
     Translates,
-    /// It sends a document, list or count built from the account's view.
+    /// It sends or acts on a document, list or count built from the account's view.
     Narrows,
     /// It sends a whole document and takes it back whole, keeping what the
     /// account is not sent.
@@ -3685,6 +3685,7 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/works/{slug}", Narrows),
         ("/api/library/search", Narrows),
         ("/api/library/status", Narrows),
+        ("/api/library/marks", Narrows),
         ("/api/library/proposals", ADMIN),
         ("/api/library/proposals/{id}", ADMIN),
         ("/api/library/proposals/{id}/resolution", ADMIN),
