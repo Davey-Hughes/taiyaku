@@ -976,7 +976,7 @@ struct SourceEditorSheet: View {
                 )
             } else {
                 let resolution = resolvedInputCredentials()
-                saved = try environment.saveSource(
+                saved = try await environment.saveSource(
                     existingID: existingSource?.id,
                     kind: kind,
                     name: name,

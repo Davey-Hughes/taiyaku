@@ -57,6 +57,7 @@ public struct DownloadsView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var metadataByKey: [String: VolumeMetadata] = [:]
     @State private var isSelectingDownloads = false
@@ -345,39 +346,52 @@ public struct DownloadsView: View {
             fallback: meta?.volume.coverURL ?? meta?.series?.coverURL
         )
 
-        return HStack(alignment: .center, spacing: 12) {
-            AuthenticatedCoverImage(
-                url: coverURL,
-                authHeader: environment.authHeader(for: record.sourceID),
-                title: title,
-                author: meta?.volume.author,
-                cornerRadius: 5
-            )
-            .frame(width: 40)
+        // Between the cover and the buttons, words of this size break every few letters.
+        let isStateBelow = dynamicTypeSize.isAccessibilitySize
 
-            VStack(alignment: .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        if let seriesTitle = meta?.series?.title, seriesTitle != title {
-                            Text(seriesTitle)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                AuthenticatedCoverImage(
+                    url: coverURL,
+                    authHeader: environment.authHeader(for: record.sourceID),
+                    title: title,
+                    author: meta?.volume.author,
+                    cornerRadius: 5
+                )
+                .frame(width: 40)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                            // A list starts the line at the lowest text, which can be the state below the cover.
+                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                        HStack(spacing: 6) {
+                            if let seriesTitle = meta?.series?.title, seriesTitle != title {
+                                Text(seriesTitle)
+                                    .lineLimit(1)
+                                Text("·")
+                            }
+                            Text(editionLabel)
                                 .lineLimit(1)
-                            Text("·")
                         }
-                        Text(editionLabel)
-                            .lineLimit(1)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
 
+                    if !isStateBelow {
+                        activeProgressView(for: record.state)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                activeControlButtons(for: record)
+            }
+
+            if isStateBelow {
                 activeProgressView(for: record.state)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            activeControlButtons(for: record)
         }
         .padding(.vertical, 4)
     }
@@ -445,15 +459,7 @@ public struct DownloadsView: View {
             .accessibilityElement(children: .combine)
 
         case .failed(let reason):
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .accessibilityHidden(true)
-                Text(reason)
-                    .lineLimit(2)
-            }
-            .font(.caption)
-            .foregroundStyle(.red)
-            .accessibilityElement(children: .combine)
+            DownloadFailureLabel(reason: reason)
 
         case .remote, .completed:
             EmptyView()
@@ -687,6 +693,22 @@ public struct DownloadsView: View {
         case .completed: return 4
         case .remote: return 5
         }
+    }
+}
+
+/// Why a download failed. A long reason ends with what to do about it, so none of it is cut off.
+struct DownloadFailureLabel: View {
+    let reason: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .accessibilityHidden(true)
+            Text(reason)
+        }
+        .font(.caption)
+        .foregroundStyle(.red)
+        .accessibilityElement(children: .combine)
     }
 }
 #endif

@@ -11,11 +11,11 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
     private struct ResourcePayload: Sendable {
         let data: Data
         let contentType: String
-        let mimeType: String
         let isHTMLDocument: Bool
+        let bridgeScript: String?
     }
 
-    nonisolated static let scheme = "taiyaku-epub"
+    nonisolated static let scheme = BookContentPolicy.scheme
     nonisolated static let host = "book"
     nonisolated static let spineQueryItemName = "taiyaku_spine"
 
@@ -108,6 +108,9 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let path = Self.archivePath(from: requestURL)
         let isTopLevelSpine = Self.isTopLevelSpineRequest(requestURL)
+        // The bridge belongs to the chapter, so the web view's own word counts beside WebKit's.
+        let isMainDocument = (webView as? BookWebView)?.isWaiting(for: requestURL) == true
+            || urlSchemeTask.request.mainDocumentURL.map { $0 == requestURL } ?? true
         let currentArchive = archive
         let currentHost = requestURL.host ?? archiveHost
         let currentPrefs = preferences
@@ -125,26 +128,32 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     metrics: currentMetrics,
                     isVertical: currentIsVertical
                 )
+                let networkBlock = await BookWebView.networkBlock()
 
                 guard let self else { return }
                 guard !self.shouldAbortTask(taskID) else { return }
 
-                let response = HTTPURLResponse(
+                // Without its headers the document would arrive without the content policy.
+                guard let response = HTTPURLResponse(
                     url: requestURL,
                     statusCode: 200,
                     httpVersion: "HTTP/1.1",
                     headerFields: [
                         "Content-Type": payload.contentType,
                         "Content-Length": "\(payload.data.count)",
+                        "Content-Security-Policy": BookContentPolicy.contentSecurityPolicy,
                         "Cache-Control": payload.isHTMLDocument ? "no-store" : "max-age=3600",
                     ]
-                ) ?? URLResponse(
-                    url: requestURL,
-                    mimeType: payload.mimeType,
-                    expectedContentLength: payload.data.count,
-                    textEncodingName: payload.isHTMLDocument ? "utf-8" : nil
-                )
+                ) else {
+                    throw URLError(.cannotParseResponse)
+                }
 
+                if let bridgeScript = payload.bridgeScript, isMainDocument {
+                    (webView as? BookWebView)?.prepareForDocument(
+                        bridgeScript: bridgeScript,
+                        networkBlock: networkBlock
+                    )
+                }
                 urlSchemeTask.didReceive(response)
                 guard !self.shouldAbortTask(taskID) else { return }
                 urlSchemeTask.didReceive(payload.data)
@@ -209,24 +218,20 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 isPaged: preferences.layoutMode == .paged,
                 isVertical: isVertical
             )
-            let injected = BookThemeCSSGenerator.injectReaderAssets(
-                into: htmlString,
-                css: css,
-                script: script
-            )
+            let injected = BookThemeCSSGenerator.injectReaderAssets(into: htmlString, css: css)
             return ResourcePayload(
                 data: Data(injected.utf8),
                 contentType: "text/html; charset=utf-8",
-                mimeType: isHTMLDocument ? mime : "text/html",
-                isHTMLDocument: true
+                isHTMLDocument: true,
+                bridgeScript: script
             )
         }
 
         return ResourcePayload(
             data: rawData,
             contentType: mime,
-            mimeType: mime,
-            isHTMLDocument: false
+            isHTMLDocument: false,
+            bridgeScript: nil
         )
     }
 }

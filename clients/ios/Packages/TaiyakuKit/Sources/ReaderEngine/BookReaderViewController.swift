@@ -485,16 +485,12 @@ public final class BookReaderViewController: UIViewController {
     }
 
     private func makeConfiguredWebView(interactive: Bool) -> WKWebView {
-        let contentController = WKUserContentController()
-        contentController.add(WeakScriptMessageProxy(target: self), name: "taiyakuBook")
+        let configuration = BookWebView.makeConfiguration(
+            schemeHandler: schemeHandler,
+            messageHandler: WeakScriptMessageProxy(target: self)
+        )
 
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.userContentController = contentController
-        configuration.setURLSchemeHandler(schemeHandler, forURLScheme: EPUBURLSchemeHandler.scheme)
-        configuration.allowsInlineMediaPlayback = true
-
-        let wv = WKWebView(frame: view.bounds, configuration: configuration)
+        let wv = BookWebView(frame: view.bounds, configuration: configuration)
         wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         wv.navigationDelegate = self
         wv.isOpaque = false
@@ -1123,7 +1119,7 @@ public final class BookReaderViewController: UIViewController {
         removeTransitionSnapshot()
         pendingSearchHighlight = nil
         activeSearchHighlight = nil
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "taiyakuBook")
+        (webView as? BookWebView)?.removeBridge()
         webView?.stopLoading()
     }
 
@@ -1296,7 +1292,9 @@ public final class BookReaderViewController: UIViewController {
             fragment: preservedFragment,
             transition: .none,
             recordBackStack: false,
-            suppressProgressOnReady: suppressProgressEmit,
+            // Only a chapter still on its way has a turn to report. One that was on screen comes back
+            // without anyone having turned to it, and a report would send its place over a newer one.
+            suppressProgressOnReady: suppressProgressEmit || isChapterReady,
             preserveScrubQueue: true
         )
         if let preservedSearch {
@@ -1441,7 +1439,7 @@ public final class BookReaderViewController: UIViewController {
                 "return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));",
                 arguments: [:],
                 in: nil,
-                in: .page
+                in: BookWebView.bridgeWorld
             ) { _ in
                 Task { @MainActor in
                     fireOnce()
@@ -2676,7 +2674,7 @@ public final class BookReaderViewController: UIViewController {
     private func disposeWebView(_ targetWebView: WKWebView) {
         targetWebView.scrollView.delegate = nil
         targetWebView.navigationDelegate = nil
-        targetWebView.configuration.userContentController.removeScriptMessageHandler(forName: "taiyakuBook")
+        (targetWebView as? BookWebView)?.removeBridge()
         targetWebView.stopLoading()
         targetWebView.removeFromSuperview()
     }
@@ -3443,24 +3441,42 @@ extension BookReaderViewController: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
     ) {
-        guard webView === self.webView else {
-            decisionHandler(.allow)
+        guard let webView = webView as? BookWebView else {
+            decisionHandler(.cancel)
             return
         }
-        guard let url = navigationAction.request.url else {
+        switch webView.navigationDecision(for: navigationAction, isOpenChapter: webView === self.webView) {
+        case .allow:
             decisionHandler(.allow)
-            return
-        }
-
-        if navigationAction.navigationType == .linkActivated {
+        case .cancel:
+            decisionHandler(.cancel)
+            loadChapterAgainIfMissing(from: webView)
+        case .openLink(let url):
             beginTurn()
-            if activateLinkURL(url) {
-                decisionHandler(.cancel)
+            _ = activateLinkURL(url)
+            decisionHandler(.cancel)
+        }
+    }
+
+    private func loadChapterAgainIfMissing(from webView: BookWebView) {
+        let expectedGeneration = chapterLoadGeneration
+        Task { @MainActor [weak self] in
+            guard await webView.isChapterMissing(),
+                  let self,
+                  self.chapterLoadGeneration == expectedGeneration
+            else {
                 return
             }
+            if webView === self.webView {
+                self.reloadCurrentChapterPreservingPendingTarget()
+            } else {
+                self.handlePreloadedNavigationFailure(webView)
+            }
         }
+    }
 
-        decisionHandler(.allow)
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        (webView as? BookWebView)?.documentArrived(with: navigation)
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
