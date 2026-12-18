@@ -22,6 +22,13 @@ import type { PanelState } from './volumePanel'
 export interface CoverSelection {
   active: boolean
   entering: boolean
+  /**
+   * Select mode as the page draws it: entered, or entering while an open
+   * panel saves. The Select button's pressed state and every cover's link
+   * read this one flag, so no frame shows Select pressed over a cover that
+   * opens.
+   */
+  on: boolean
   pending: boolean
   error: string | undefined
   keys: ReadonlySet<CoverKey>
@@ -130,6 +137,7 @@ export function useCoverSelection(
   return {
     active,
     entering,
+    on: active || entering,
     pending,
     error,
     keys,

@@ -17,7 +17,7 @@ export function SelectRow({
   disabled?: boolean
   scope?: string
 }) {
-  const { active, entering, pending, keys, error } = selection
+  const { active, on, pending, keys, error } = selection
   const entry = useRef<HTMLButtonElement>(null)
   const reveals = useReveals()
   const beforeCommit = useRef({ active: false, scope, reveals })
@@ -39,7 +39,6 @@ export function SelectRow({
   }, [active, scope, reveals])
 
   const held = pending || keys.size === 0
-  const pressed = active || entering
   return (
     <div
       className={active ? 'select-tools select-row' : 'select-tools'}
@@ -51,9 +50,9 @@ export function SelectRow({
         ref={entry}
         type="button"
         className="select-entry"
-        disabled={!pressed && disabled}
-        aria-pressed={pressed}
-        onClick={pressed ? selection.cancel : selection.start}
+        disabled={!on && disabled}
+        aria-pressed={on}
+        onClick={on ? selection.cancel : selection.start}
       >
         Select
       </button>

@@ -879,7 +879,7 @@ export function Library() {
                           : undefined
                       }
                     >
-                      {lost || selection.active ? (
+                      {lost || selection.on ? (
                         // **O62 — the link is the treatment, not a badge.** This
                         // strip is the likeliest place to meet a work whose files
                         // just vanished: the reader was mid-read when they went,

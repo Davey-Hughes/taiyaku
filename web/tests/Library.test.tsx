@@ -3985,10 +3985,11 @@ describe('the Continue row’s panel — O417', () => {
       vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [lamp] })
     })
 
+    // By its title: while Select is pressed the tile draws no link.
     const lampTile = (host: HTMLElement) =>
       need(
         [...host.querySelectorAll('ul.grid > li')].find(
-          (li) => li.querySelector('a[href$="/lamp-alone"]') !== null,
+          (li) => li.querySelector('.title')?.textContent === 'Lamp Alone',
         ),
         'the book’s tile',
       )
@@ -4043,13 +4044,31 @@ describe('the Continue row’s panel — O417', () => {
     }
 
     it('keeps the grid panel closed while Select waits on the Continue editor', async () => {
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [series({ id: 9, title: 'Moth' })],
+        unfiled: [lamp],
+      })
       const { host, select, finish } = await startWithTitleSave()
+      // Select shows pressed, so no cover opens anything while entry waits.
+      expect(
+        cards(host).map((card) => card.querySelector(':scope > a') !== null),
+        'Continue links while entering',
+      ).toEqual(cards(host).map(() => false))
+      expect(
+        host.querySelector('a[href*="/series/9"]'),
+        'the series link while entering',
+      ).toBeNull()
+      expect(
+        lampTile(host).querySelector('a[href$="/lamp-alone"]'),
+        'the reader link while entering',
+      ).toBeNull()
       const book = need(
-        lampTile(host).querySelector<HTMLAnchorElement>('a'),
-        'book link',
+        lampTile(host).querySelector<HTMLElement>('.cover-static'),
+        'book cover',
       )
       await hoverOn(book)
       await focusOn(book)
+      expect(document.activeElement, 'focus on the book').toBe(book)
       expect(panelsDrawn(host)).toEqual(['Continue'])
       expect(vi.mocked(library.work)).not.toHaveBeenCalledWith('lamp-alone')
       await finish()
@@ -4057,6 +4076,7 @@ describe('the Continue row’s panel — O417', () => {
       expect(host.querySelector('.select-entry')).toBe(select)
       await press(select)
       expect(panelsDrawn(host)).toEqual([])
+      expect(host.querySelector('a[href*="/series/9"]')).not.toBeNull()
       await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
       expect(panelsDrawn(host)).toEqual(['Lamp Alone'])
     })

@@ -198,7 +198,7 @@ export function VolumeTile({
           by. The open panel stays out of it, under the tile's
           laid box and above every cover. */}
       <div className="tile-body">
-        {lost || selecting ? (
+        {lost || selection?.on ? (
           // **O62 — the link is the treatment, not a badge.** This is the
           // grid, the *default* layout (`browseModule.defaults.layout` is
           // `'grid'`), so the guard `Series.tsx`'s `Table` carries has to be

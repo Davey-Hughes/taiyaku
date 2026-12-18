@@ -172,7 +172,7 @@ function TileList({
         return (
           <li key={`series:${s.id}`}>
             <div className="tile-body">
-              {selection?.active ? (
+              {selection?.on ? (
                 <span className="cover-static">{content}</span>
               ) : (
                 <Link to={narrowedTo(`/series/${s.id}`, library)}>
