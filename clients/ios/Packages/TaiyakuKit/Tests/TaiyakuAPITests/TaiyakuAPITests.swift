@@ -1628,6 +1628,191 @@ struct TaiyakuAPITests {
         #expect(requestCount.get() == 0)
     }
 
+    @Test func testPutProgressReturnsSavedOn204AndConflictPositionsOn409() async throws {
+        let nextResponse = LockedBox<(Int, Data)>((204, Data()))
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let (status, body) = nextResponse.get()
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, body)
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+
+        // 204 -> .saved
+        nextResponse.set((204, Data()))
+        let saved = try await client.putProgress(
+            work: "active-work",
+            edition: "raw",
+            slot: 10,
+            save: "p1",
+            knew: [:]
+        )
+        #expect(saved == .saved)
+
+        // 409 with populated positions (including `save`) -> .conflict(positions)
+        nextResponse.set((
+            409,
+            Data(#"{"positions":[{"edition":"raw","slot":42,"updated":"2026-12-16 09:00:00","save":"w2"}]}"#.utf8)
+        ))
+        let conflict = try await client.putProgress(
+            work: "active-work",
+            edition: "raw",
+            slot: 10,
+            save: "p1",
+            knew: ["raw": ["w1"]]
+        )
+        #expect(conflict == .conflict([
+            TaiyakuPositionDTO(
+                edition: "raw",
+                slot: 42,
+                updated: "2026-12-16 09:00:00",
+                at: nil,
+                end: nil,
+                save: "w2"
+            )
+        ]))
+
+        // 409 with empty positions -> .conflict([])
+        nextResponse.set((409, Data(#"{"positions":[]}"#.utf8)))
+        let emptyConflict = try await client.putProgress(
+            work: "active-work",
+            edition: "raw",
+            slot: 10,
+            save: "p1",
+            knew: ["raw": ["w1"]]
+        )
+        #expect(emptyConflict == .conflict([]))
+
+        // 409 with malformed JSON -> .invalidResponse
+        nextResponse.set((409, Data("not json".utf8)))
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.putProgress(work: "active-work", edition: "raw", slot: 10)
+        }
+
+        // 409 with unparseable `updated` -> .invalidResponse
+        nextResponse.set((
+            409,
+            Data(#"{"positions":[{"edition":"raw","slot":42,"updated":"yesterday","save":"w2"}]}"#.utf8)
+        ))
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.putProgress(work: "active-work", edition: "raw", slot: 10)
+        }
+
+        // 200 proxy redirect -> .invalidResponse
+        nextResponse.set((200, Data("<html>Sign in</html>".utf8)))
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.putProgress(work: "active-work", edition: "raw", slot: 10)
+        }
+
+        // 404, 422, 500 -> .httpStatus
+        for status in [404, 422, 500] {
+            nextResponse.set((status, Data("err-\(status)".utf8)))
+            await #expect(throws: TaiyakuAPIError.httpStatus(status, "err-\(status)")) {
+                try await client.putProgress(work: "active-work", edition: "raw", slot: 10)
+            }
+        }
+
+        // 401 -> .unauthorized
+        nextResponse.set((401, Data("nope".utf8)))
+        await #expect(throws: TaiyakuAPIError.unauthorized) {
+            try await client.putProgress(work: "active-work", edition: "raw", slot: 10)
+        }
+    }
+
+    @Test func testPutProgressEncodesEmptyKnewVsOmittedKnew() async throws {
+        let capturedBodies = LockedBox<[Data]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            if let body = self.readBody(from: request) {
+                capturedBodies.withLock { $0.append(body) }
+            }
+            let url = try #require(request.url)
+            return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        try await client.putProgress(work: "w", edition: "en", slot: 3, save: "s1", knew: [:])
+        try await client.putProgress(work: "w", edition: "en", slot: 3, save: "s2", knew: nil)
+
+        let bodies = capturedBodies.get()
+        #expect(bodies.count == 2)
+
+        let emptyKnewJSON = try #require(JSONSerialization.jsonObject(with: bodies[0]) as? [String: Any])
+        #expect(emptyKnewJSON["save"] as? String == "s1")
+        let emptyKnewMap = try #require(emptyKnewJSON["knew"] as? [String: Any])
+        #expect(emptyKnewMap.isEmpty)
+
+        let omittedKnewJSON = try #require(JSONSerialization.jsonObject(with: bodies[1]) as? [String: Any])
+        #expect(omittedKnewJSON["save"] as? String == "s2")
+        #expect(omittedKnewJSON["knew"] == nil)
+    }
+
+    @Test func testProgressPayloadWithAnchorOverrideResolvesRenumberedSlot() throws {
+        let initialEdition = TaiyakuSidecarEdition(
+            label: "Raw",
+            members: [
+                TaiyakuMember(path: "ch2.cbz", sha256: "ch2-sha", pages: 10),
+            ]
+        )
+        let capturedMid = try #require(initialEdition.memberPage(forSlot: 5, reading: .rtl))
+        let capturedEnd = try #require(initialEdition.memberPage(forSlot: 9, reading: .rtl))
+
+        // Server inserts a 10-page chapter 1 before chapter 2 and appends chapter 3 after.
+        let renumberedDetail = TaiyakuWorkDetail(
+            work: TaiyakuWorkInfo(title: "Test", reading: .rtl),
+            editions: [
+                "raw": TaiyakuSidecarEdition(
+                    label: "Raw",
+                    members: [
+                        TaiyakuMember(path: "ch1.cbz", sha256: "ch1-sha", pages: 10),
+                        TaiyakuMember(path: "ch2.cbz", sha256: "ch2-sha", pages: 10),
+                        TaiyakuMember(path: "ch3.cbz", sha256: "ch3-sha", pages: 8),
+                    ]
+                ),
+            ],
+            hub: "raw"
+        )
+
+        let midPayload = try #require(
+            renumberedDetail.progressPayload(
+                editionKey: "raw",
+                pageIndex: 5,
+                isCompleted: false,
+                anchorOverride: capturedMid,
+                save: "p1",
+                knew: ["raw": ["w1"]]
+            )
+        )
+        #expect(midPayload.slot == 15)
+        #expect(midPayload.at == capturedMid)
+        #expect(midPayload.end == nil)
+        #expect(midPayload.save == "p1")
+        #expect(midPayload.knew == ["raw": ["w1"]])
+
+        let endPayload = try #require(
+            renumberedDetail.progressPayload(
+                editionKey: "raw",
+                pageIndex: 9,
+                isCompleted: true,
+                anchorOverride: capturedEnd,
+                save: "p2",
+                knew: nil
+            )
+        )
+        #expect(endPayload.slot == 19)
+        #expect(endPayload.at == capturedEnd)
+        #expect(endPayload.end == TaiyakuEndObservationDTO(kind: "comic", at: capturedEnd))
+        #expect(endPayload.save == "p2")
+        #expect(endPayload.knew == nil)
+    }
+
     @Test func testPercentEncodedURLsAndRemotePageProvider() async throws {
         let pngData = try makePNGData(width: 16, height: 24)
         let (session, host, cleanup) = makeMockSession { request in

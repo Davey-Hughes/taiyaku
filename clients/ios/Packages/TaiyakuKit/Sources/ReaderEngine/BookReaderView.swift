@@ -153,19 +153,33 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         {
             context.coordinator.lastArchiveFileURL = archive.fileURL
             context.coordinator.lastEditionKey = activeEditionKey
+            var switchTargetBookProgress: Double?
+            var suppressProgressOnReady = false
+            if let reconciledTarget,
+               context.coordinator.lastAppliedReconciledToken != reconciledTarget.token,
+               reconciledTarget.editionKey == activeEditionKey
+            {
+                context.coordinator.lastAppliedReconciledToken = reconciledTarget.token
+                switchTargetBookProgress = reconciledTarget.landAtEnd ? 1.0 : reconciledTarget.bookProgress
+                suppressProgressOnReady = true
+            }
             uiViewController.switchArchive(
                 archive,
                 editionKey: activeEditionKey,
-                editions: editions
+                editions: editions,
+                targetBookProgress: switchTargetBookProgress,
+                suppressProgressOnReady: suppressProgressOnReady
             )
         }
 
         if let reconciledTarget,
-           context.coordinator.lastAppliedReconciledToken != reconciledTarget.token
+           context.coordinator.lastAppliedReconciledToken != reconciledTarget.token,
+           reconciledTarget.editionKey == activeEditionKey
         {
             context.coordinator.lastAppliedReconciledToken = reconciledTarget.token
-            if let bookProgress = reconciledTarget.bookProgress, reconciledTarget.editionKey == activeEditionKey {
-                uiViewController.applyReconciledPosition(bookProgress: bookProgress)
+            let targetProgress = reconciledTarget.landAtEnd ? 1.0 : reconciledTarget.bookProgress
+            if let targetProgress {
+                uiViewController.applyReconciledPosition(bookProgress: targetProgress)
             }
         }
     }

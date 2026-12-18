@@ -1,4 +1,5 @@
 import Foundation
+import CoreModels
 
 /// Library entry returned inside `GET /api/library/status`.
 public struct TaiyakuLibraryEntryDTO: Codable, Sendable, Equatable {
@@ -367,6 +368,21 @@ public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
         )
     }
 
+    /// Converts this sidecar edition into a compact `PersistedEditionLayout` for offline anchor capture.
+    public func persistedLayout(reading: TaiyakuReadingDirection) -> PersistedEditionLayout {
+        PersistedEditionLayout(
+            isRTL: reading == .rtl,
+            members: members.map { PersistedEditionMember(sha256: $0.sha256, pages: $0.pages) },
+            spreads: spreads,
+            isBook: isBook
+        )
+    }
+
+    /// Resolves a member-page anchor to its slot index in this edition matching `taiyaku_core::Edition::slot_of`.
+    public func slotIndex(forAnchor anchor: TaiyakuMemberPageDTO, reading: TaiyakuReadingDirection) -> Int? {
+        persistedLayout(reading: reading).slotIndex(forAnchor: anchor.anchor)
+    }
+
     public init(
         label: String,
         members: [TaiyakuMember],
@@ -522,12 +538,17 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
 
     /// Builds a `PUT /api/works/{work}/progress` payload converting `pageIndex` (or
     /// `bookProgress` when provided for a book edition) into a server slot and attaching
-    /// `at` plus `end` observation when `isCompleted` is `true`.
+    /// `at`, `end` observation when `isCompleted` is `true`, and optional `save`/`knew`.
+    /// When `anchorOverride` is provided, re-resolves `slot` from the anchor and preserves
+    /// that anchor on `at` (and comic `end.at`) across renumbered server sidecars.
     public func progressPayload(
         editionKey: String,
         pageIndex: Int,
         isCompleted: Bool,
-        bookProgress: Double? = nil
+        bookProgress: Double? = nil,
+        anchorOverride: TaiyakuMemberPageDTO? = nil,
+        save: String? = nil,
+        knew: PositionSaveKnewMap? = nil
     ) -> TaiyakuPutProgressRequestDTO? {
         guard let edition = editions[editionKey] else {
             return nil
@@ -541,14 +562,32 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
         } else {
             targetPageIndex = pageIndex
         }
-        guard let slot = edition.slotIndex(
-            forPage: targetPageIndex,
-            isCompleted: isCompleted,
-            reading: work.reading
-        ) else {
-            return nil
+        let slot: Int
+        let at: TaiyakuMemberPageDTO?
+        if let anchorOverride {
+            if let anchoredSlot = edition.slotIndex(forAnchor: anchorOverride, reading: work.reading) {
+                slot = anchoredSlot
+            } else if let fallbackSlot = edition.slotIndex(
+                forPage: targetPageIndex,
+                isCompleted: isCompleted,
+                reading: work.reading
+            ) {
+                slot = fallbackSlot
+            } else {
+                return nil
+            }
+            at = anchorOverride
+        } else {
+            guard let computedSlot = edition.slotIndex(
+                forPage: targetPageIndex,
+                isCompleted: isCompleted,
+                reading: work.reading
+            ) else {
+                return nil
+            }
+            slot = computedSlot
+            at = edition.memberPage(forSlot: slot, reading: work.reading)
         }
-        let at = edition.memberPage(forSlot: slot, reading: work.reading)
         let end: TaiyakuEndObservationDTO?
         if isCompleted {
             if edition.isBook {
@@ -567,7 +606,9 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
             edition: editionKey,
             slot: slot,
             at: at,
-            end: end
+            end: end,
+            save: save,
+            knew: knew
         )
     }
 }
@@ -585,6 +626,17 @@ public struct TaiyakuMemberPageDTO: Codable, Sendable, Equatable {
         self.page = page
         self.half = half
     }
+
+    public init(_ anchor: MemberPageAnchor) {
+        self.sha256 = anchor.sha256
+        self.nth = anchor.nth
+        self.page = anchor.page
+        self.half = anchor.half
+    }
+
+    public var anchor: MemberPageAnchor {
+        MemberPageAnchor(sha256: sha256, nth: nth, page: page, half: half)
+    }
 }
 
 /// Completion observation recorded on a server progress row.
@@ -600,30 +652,33 @@ public struct TaiyakuEndObservationDTO: Codable, Sendable, Equatable {
     }
 }
 
-/// Per-edition reading position returned by `GET /api/works/{work}/progress`.
+/// Per-edition reading position returned by `GET /api/works/{work}/progress` and `409 Conflict`.
 public struct TaiyakuPositionDTO: Codable, Sendable, Equatable {
     public let edition: String
     public let slot: Int
     public let updated: String
     public let at: TaiyakuMemberPageDTO?
     public let end: TaiyakuEndObservationDTO?
+    public let save: String?
 
     public init(
         edition: String,
         slot: Int,
         updated: String,
         at: TaiyakuMemberPageDTO? = nil,
-        end: TaiyakuEndObservationDTO? = nil
+        end: TaiyakuEndObservationDTO? = nil,
+        save: String? = nil
     ) {
         self.edition = edition
         self.slot = slot
         self.updated = updated
         self.at = at
         self.end = end
+        self.save = save
     }
 }
 
-/// Envelope returned by `GET /api/works/{work}/progress` on `200 OK`.
+/// Envelope returned by `GET /api/works/{work}/progress` on `200 OK` and `PUT` on `409 Conflict`.
 public struct TaiyakuProgressResponseDTO: Codable, Sendable, Equatable {
     public let positions: [TaiyakuPositionDTO]
 
@@ -632,22 +687,34 @@ public struct TaiyakuProgressResponseDTO: Codable, Sendable, Equatable {
     }
 }
 
+/// Outcome of `PUT /api/works/{work}/progress`.
+public enum TaiyakuPutProgressResult: Sendable, Equatable {
+    case saved
+    case conflict([TaiyakuPositionDTO])
+}
+
 /// Request body sent to `PUT /api/works/{work}/progress`.
 public struct TaiyakuPutProgressRequestDTO: Codable, Sendable, Equatable {
     public let edition: String
     public let slot: Int
     public let at: TaiyakuMemberPageDTO?
     public let end: TaiyakuEndObservationDTO?
+    public let save: String?
+    public let knew: PositionSaveKnewMap?
 
     public init(
         edition: String,
         slot: Int,
         at: TaiyakuMemberPageDTO? = nil,
-        end: TaiyakuEndObservationDTO? = nil
+        end: TaiyakuEndObservationDTO? = nil,
+        save: String? = nil,
+        knew: PositionSaveKnewMap? = nil
     ) {
         self.edition = edition
         self.slot = slot
         self.at = at
         self.end = end
+        self.save = save
+        self.knew = knew
     }
 }

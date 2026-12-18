@@ -449,26 +449,52 @@ public struct TaiyakuClient: Sendable {
 
     /// Saves a reading position (`PUT /api/works/{work}/progress`).
     ///
-    /// Only `204 No Content` counts as saved. A sign-in proxy can redirect the PUT to a login page
-    /// that answers 200, and treating that as success would drop the position.
+    /// Only `204 No Content` counts as saved and `409 Conflict` returns the server's current
+    /// positions. A sign-in proxy can redirect the PUT to a login page that answers 200, and
+    /// treating that as success would drop the position.
+    @discardableResult
     public func putProgress(
         work: String,
         edition: String,
         slot: Int,
         at: TaiyakuMemberPageDTO? = nil,
-        end: TaiyakuEndObservationDTO? = nil
-    ) async throws {
+        end: TaiyakuEndObservationDTO? = nil,
+        save: String? = nil,
+        knew: PositionSaveKnewMap? = nil
+    ) async throws -> TaiyakuPutProgressResult {
         let encodedWork = Self.percentEncodePathSegment(work)
         let url = buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/progress")
         var request = metadataRequest(for: url, method: "PUT")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
-            TaiyakuPutProgressRequestDTO(edition: edition, slot: slot, at: at, end: end)
+            TaiyakuPutProgressRequestDTO(
+                edition: edition,
+                slot: slot,
+                at: at,
+                end: end,
+                save: save,
+                knew: knew
+            )
         )
-        let (_, response) = try await performDataRequest(request)
-        guard response.statusCode == 204 else {
-            throw TaiyakuAPIError.invalidResponse
+        let (data, response) = try await performRawRequest(request)
+        if response.statusCode == 204 {
+            return .saved
         }
+        if response.statusCode == 409 {
+            let decoded: TaiyakuProgressResponseDTO
+            do {
+                decoded = try JSONDecoder().decode(TaiyakuProgressResponseDTO.self, from: data)
+            } catch {
+                throw TaiyakuAPIError.invalidResponse
+            }
+            // A position without a readable time could be the newest, so its age must not be guessed.
+            guard decoded.positions.allSatisfy({ Self.parseServerDate($0.updated) != nil }) else {
+                throw TaiyakuAPIError.invalidResponse
+            }
+            return .conflict(decoded.positions)
+        }
+        try validateSuccess(response, data: data)
+        throw TaiyakuAPIError.invalidResponse
     }
 
     /// Converts a 0-based `pageIndex` (and completion status) into a server slot payload using
@@ -476,45 +502,61 @@ public struct TaiyakuClient: Sendable {
     ///
     /// Throws `TaiyakuAPIError.unmappedPosition` without sending when `detail` is missing or does not
     /// cover `edition`: a bare page number loses the completion and is too low after a joined spread.
+    @discardableResult
     public func putProgress(
         work: String,
         edition: String,
         pageIndex: Int,
         isCompleted: Bool,
         detail: TaiyakuWorkDetail?,
-        bookProgress: Double? = nil
-    ) async throws {
+        bookProgress: Double? = nil,
+        anchorOverride: TaiyakuMemberPageDTO? = nil,
+        save: String? = nil,
+        knew: PositionSaveKnewMap? = nil
+    ) async throws -> TaiyakuPutProgressResult {
         guard let payload = detail?.progressPayload(
             editionKey: edition,
             pageIndex: pageIndex,
             isCompleted: isCompleted,
-            bookProgress: bookProgress
+            bookProgress: bookProgress,
+            anchorOverride: anchorOverride,
+            save: save,
+            knew: knew
         ) else {
             throw TaiyakuAPIError.unmappedPosition(edition: edition)
         }
-        try await putProgress(
+        return try await putProgress(
             work: work,
             edition: payload.edition,
             slot: payload.slot,
             at: payload.at,
-            end: payload.end
+            end: payload.end,
+            save: payload.save,
+            knew: payload.knew
         )
     }
 
     /// Saves a `ReadingProgress` value (including `bookLocator?.bookProgress` for book editions)
     /// via `PUT /api/works/{work}/progress`.
+    @discardableResult
     public func putProgress(
         work: String,
         progress: ReadingProgress,
-        detail: TaiyakuWorkDetail?
-    ) async throws {
+        detail: TaiyakuWorkDetail?,
+        anchorOverride: TaiyakuMemberPageDTO? = nil,
+        save: String? = nil,
+        knew: PositionSaveKnewMap? = nil
+    ) async throws -> TaiyakuPutProgressResult {
         try await putProgress(
             work: work,
             edition: progress.editionKey,
             pageIndex: progress.pageIndex,
             isCompleted: progress.isCompleted,
             detail: detail,
-            bookProgress: progress.bookLocator?.bookProgress
+            bookProgress: progress.bookLocator?.bookProgress,
+            anchorOverride: anchorOverride,
+            save: save,
+            knew: knew
         )
     }
 
