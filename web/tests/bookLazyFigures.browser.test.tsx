@@ -457,10 +457,12 @@ async function heldThenDrawn(
   await waited(1150)
   expect(viewOf(text, plate), 'while its bytes are held').toEqual(held)
   const saved = lastSaved()
-  expect(saved, 'the place moved to, saved').toEqual({
-    edition: 'en',
-    slot: held.saves,
-  })
+  expect(saved, 'the place moved to, saved').toEqual(
+    expect.objectContaining({
+      edition: 'en',
+      slot: held.saves,
+    }),
+  )
   await act(() => servedImages.release(run, imageOf(plate)))
   expect(await until(() => plate.naturalWidth > 0), 'its bytes come').toBe(true)
   await act(() => plate.decode())

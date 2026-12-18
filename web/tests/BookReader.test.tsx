@@ -1,5 +1,12 @@
 import { act, type ComponentProps, Profiler, StrictMode } from 'react'
-import { Link, MemoryRouter, Route, Routes, useNavigate } from 'react-router'
+import {
+  Link,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 import {
   afterEach,
   beforeEach,
@@ -13,7 +20,9 @@ import {
   lookUpAt,
   progressSaved,
   putProgress,
+  type ServerPosition,
   type StoredProgress,
+  whenSignedOut,
 } from '../src/api'
 import {
   bookImageUrl,
@@ -1026,11 +1035,11 @@ describe('book volume handoffs', () => {
     commit()
     await progressSaved()
     expect(puts).toEqual([
-      {
+      expect.objectContaining({
         edition: 'en',
         slot: 4,
         end: { kind: 'epub', revision: 'the-served-revision' },
-      },
+      }),
     ])
   })
 
@@ -1055,11 +1064,11 @@ describe('book volume handoffs', () => {
     await pending
     await progressSaved()
     expect(puts).toEqual([
-      {
+      expect.objectContaining({
         edition: 'en',
         slot: 4,
         end: { kind: 'epub', revision: 'the-served-revision' },
-      },
+      }),
     ])
   })
 
@@ -2163,7 +2172,7 @@ describe('BookReader', () => {
     expect(current?.textContent).toBe('CHAPTER TWO · The End')
     scrolledPast(3)
     await savedProgress()
-    expect(puts).toEqual([{ edition: 'en', slot: 3 }])
+    expect(puts).toEqual([expect.objectContaining({ edition: 'en', slot: 3 })])
     press('t')
     expect(host.querySelector('[aria-label="Contents"]')).toBeNull()
     press('Tab')
@@ -3093,7 +3102,7 @@ describe('BookReader', () => {
       text.dispatchEvent(new Event('scroll'))
     })
     await savedProgress()
-    expect(puts).toEqual([{ edition: 'ko', slot: 3 }])
+    expect(puts).toEqual([expect.objectContaining({ edition: 'ko', slot: 3 })])
   })
 
   it('keeps the block at the top when a setting redraws the text', async () => {
@@ -3172,7 +3181,7 @@ describe('BookReader', () => {
     press('PageDown')
     expect(page()).toBe(1)
     await savedProgress()
-    expect(puts).toEqual([{ edition: 'en', slot: 2 }])
+    expect(puts).toEqual([expect.objectContaining({ edition: 'en', slot: 2 })])
     touch(host, { x: 300 })
     expect(readout(host)).toBe(
       'page 2 of 3 · <1m read · CHAPTER ONE · page 2 of 2',
@@ -7756,7 +7765,7 @@ describe('BookReader', () => {
     expect(puts).toEqual([])
     scrolledPast(3)
     await savedProgress()
-    expect(puts).toEqual([{ edition: 'ko', slot: 3 }])
+    expect(puts).toEqual([expect.objectContaining({ edition: 'ko', slot: 3 })])
   })
 
   it('saves the block at the top once scrolling has stopped, and reads it out', async () => {
@@ -7770,7 +7779,7 @@ describe('BookReader', () => {
       text.dispatchEvent(new Event('scroll'))
     })
     await savedProgress()
-    expect(puts).toEqual([{ edition: 'en', slot: 1 }])
+    expect(puts).toEqual([expect.objectContaining({ edition: 'en', slot: 1 })])
     expect(readout(host)).toBe(
       '19% · <1m read · CHAPTER ONE · 32% of the chapter',
     )
@@ -9255,7 +9264,9 @@ describe('a book’s images between blocks', () => {
           .dispatchEvent(new Event('load'))
       })
       await savedProgress()
-      expect(puts).toEqual([{ edition: 'en', slot: 2 }])
+      expect(puts).toEqual([
+        expect.objectContaining({ edition: 'en', slot: 2 }),
+      ])
       touch(host, { x: 300 })
       expect(readout(host)).toBe(
         'page 2 of 5 · <1m read · CHAPTER ONE · page 2 of 2',
@@ -10872,5 +10883,1516 @@ describe('a search match lit in a block', () => {
       expect(selected(host, from, to), `lit, ${from} to ${to}`).toEqual(want)
       expect(selected(plain, from, to), `plain, ${from} to ${to}`).toEqual(want)
     }
+  })
+})
+
+describe('checked position saves and conflict banner', () => {
+  const SAVE_ID = /^[A-Za-z0-9_-]{1,64}$/
+  const statusBanner = (host: HTMLElement) =>
+    host.querySelector<HTMLElement>('.position-conflict-banner[role="status"]')
+  const offerButton = (host: HTMLElement) =>
+    host.querySelector<HTMLButtonElement>('.position-conflict-offer')
+  const closeButton = (host: HTMLElement) =>
+    host.querySelector<HTMLButtonElement>(
+      '.position-conflict-banner button[aria-label="Close"]',
+    )
+
+  const percentBook = {
+    title: 'Percent Book',
+    hub: 'en',
+    editions: {
+      en: {
+        label: 'English',
+        language: 'en',
+        progress_revision: 'rev-en',
+        blocks: Array.from({ length: 4 }, (_, i) => ({
+          text: `${i}`.repeat(10),
+          heading: false,
+          sentences: [[0, 10]],
+        })),
+      },
+      ko: {
+        label: 'Korean',
+        language: 'ko',
+        progress_revision: 'rev-ko',
+        blocks: Array.from({ length: 4 }, (_, i) => ({
+          text: `${i}`.repeat(10),
+          heading: false,
+          sentences: [[0, 10]],
+        })),
+      },
+    },
+    alignments: [
+      {
+        to: 'ko',
+        links: [
+          [0, 1, 0, 1],
+          [1, 2, 1, 2],
+          [2, 3, 2, 3],
+          [3, 4, 3, 4],
+        ],
+        sentences: [
+          [0, 1, 0, 1],
+          [1, 2, 1, 2],
+          [2, 3, 2, 3],
+          [3, 4, 3, 4],
+        ],
+        pins: [],
+      },
+    ],
+  }
+
+  interface CheckedBookHarnessOpts {
+    bookData?: typeof percentBook
+    getPositions?: () => Promise<Response>
+    onPut?: (
+      body: Record<string, unknown>,
+      count: number,
+    ) => Promise<Response> | Response
+    detail?: Record<string, unknown>
+    seriesWorks?: Record<string, unknown>[]
+    props?: Partial<ComponentProps<typeof BookReader>>
+    withRouter?: boolean
+  }
+
+  async function openCheckedBook(opts: CheckedBookHarnessOpts = {}) {
+    clearBookPreload()
+    const puts: Record<string, unknown>[] = []
+    const bookData = opts.bookData ?? percentBook
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/works/w/book') return Response.json(bookData)
+      if (url === '/api/works/w/notes') {
+        return Response.json(
+          { work: 'w', notes: [] },
+          { headers: { etag: '"n0"' } },
+        )
+      }
+      if (url === '/api/library/works/w') {
+        return Response.json(opts.detail ?? { series: null })
+      }
+      if (url.startsWith('/api/library/series/')) {
+        return Response.json({
+          series: {
+            id: 7,
+            title: 'The Books',
+            works: opts.seriesWorks?.length ?? 2,
+            editions: 4,
+            aligned: 2,
+            added: 0,
+            unread: 2,
+            cover: null,
+            titles: [],
+          },
+          works: opts.seriesWorks ?? [],
+        })
+      }
+      if (url === '/api/works/w/progress') {
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>
+          puts.push(body)
+          if (opts.onPut) return await opts.onPut(body, puts.length)
+          return new Response(null, { status: 204 })
+        }
+        if (opts.getPositions) return await opts.getPositions()
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    Element.prototype.scrollIntoView = vi.fn()
+    const onLeave = vi.fn()
+    let routerLocation = '/book/w'
+    function LocationProbe() {
+      routerLocation = useLocation().pathname
+      return null
+    }
+    const readerEl = <BookReader work="w" onLeave={onLeave} {...opts.props} />
+    const host = mount(
+      opts.withRouter ? (
+        <MemoryRouter initialEntries={['/book/w']}>
+          {readerEl}
+          <LocationProbe />
+        </MemoryRouter>
+      ) : (
+        readerEl
+      ),
+    )
+    await land()
+    return {
+      host,
+      puts,
+      fetchMock,
+      onLeave,
+      location: () => routerLocation,
+    }
+  }
+
+  it('fetches getProgressPositions, degrades non-401 errors to knew {}, propagates 401, seeds resumed positions, handles endsOnOpening, and omits knew on old server', async () => {
+    // 1. 401 Unauthenticated propagates: triggers whenSignedOut, does not open book or draw error.
+    const signedOut = vi.fn()
+    whenSignedOut(signedOut)
+    onTestFinished(() => whenSignedOut(() => {}))
+    const auth = await openCheckedBook({
+      getPositions: async () => new Response('unauthorized', { status: 401 }),
+    })
+    expect(signedOut).toHaveBeenCalledTimes(1)
+    expect(auth.host.querySelector('.book-failed')).toBeNull()
+    expect(auth.host.querySelector('[data-block]')).toBeNull()
+    unmount(auth.host)
+
+    // 2. Non-401 GET failure degrades to [] -> knew: {} on first turn.
+    paged()
+    paging([0, 1, 2, 3])
+    const failedGet = await openCheckedBook({
+      getPositions: async () => new Response('down', { status: 503 }),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(failedGet.puts).toHaveLength(1)
+    expect(failedGet.puts[0]).toMatchObject({
+      edition: 'en',
+      slot: 1,
+      knew: {},
+    })
+    expect(failedGet.puts[0].save).toMatch(SAVE_ID)
+    unmount(failedGet.host)
+
+    // 3. Resumed open seeds positions[0] and older; 204 updates confirmed id for next turn.
+    paging([0, 1, 2, 3])
+    const resumed = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 1, updated: 't2', save: 's-en-1' },
+            { edition: 'ko', slot: 2, updated: 't1', save: 's-ko-2' },
+          ] satisfies ServerPosition[],
+        }),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(resumed.puts).toHaveLength(1)
+    const firstId = resumed.puts[0].save as string
+    expect(firstId).toMatch(SAVE_ID)
+    expect(resumed.puts[0].knew).toEqual({
+      en: ['s-en-1'],
+      ko: ['s-ko-2'],
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(resumed.puts).toHaveLength(2)
+    expect(resumed.puts[1].knew).toEqual({
+      en: [firstId],
+      ko: ['s-ko-2'],
+    })
+    unmount(resumed.host)
+
+    // 4. endsOnOpening seeds only positions on the opened last block.
+    paging([0, 1, 2, 3])
+    const endMatched = await openCheckedBook({
+      props: { handoff: { landAtEnd: true } },
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 3, updated: 't2', save: 's-en-end' },
+            { edition: 'ko', slot: 1, updated: 't1', save: 's-ko-old' },
+          ] satisfies ServerPosition[],
+        }),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowLeft')
+    await savedProgress()
+    expect(endMatched.puts[0].knew).toEqual({ en: ['s-en-end'] })
+    unmount(endMatched.host)
+
+    paging([0, 1, 2, 3])
+    const endMid = await openCheckedBook({
+      props: { handoff: { landAtEnd: true } },
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 1, updated: 't2', save: 's-en-mid' },
+          ] satisfies ServerPosition[],
+        }),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowLeft')
+    await savedProgress()
+    expect(endMid.puts[0].knew).toEqual({})
+    unmount(endMid.host)
+
+    // 5. Old server omitting save omits knew on PUT.
+    paging([0, 1, 2, 3])
+    const oldServer = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [{ edition: 'en', slot: 1, updated: 't1' }],
+        }),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(oldServer.puts[0].save).toMatch(SAVE_ID)
+    expect('knew' in oldServer.puts[0]).toBe(false)
+  })
+
+  it('409 acceptOnScreen records id without banner, and 409 cleared resends capped at 2 per turn', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    let call = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        call += 1
+        if (call === 1) {
+          return Response.json(
+            {
+              positions: [
+                { edition: 'en', slot: 1, updated: 't2', save: 's-screen-1' },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return Response.json(
+          { positions: [] satisfies ServerPosition[] },
+          { status: 409 },
+        )
+      },
+    })
+
+    // First turn onto slot 1 gets 409 with slot 1 (already on screen) -> no banner, records id.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(1)
+
+    // Second turn sends recorded id in knew, gets empty 409s -> resends automatically capped at 2 retries (3 PUTs).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(4)
+    expect(puts[1].knew).toEqual({ en: ['s-screen-1'] })
+    expect(puts[2].knew).toEqual({})
+    expect(puts[3].knew).toEqual({})
+  })
+
+  it('sends book end without knew on first attempt and includes knew after 409 overtaken', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    let attempt = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 3, updated: 't1', save: 's-en-3' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        attempt += 1
+        if (attempt === 1) {
+          return Response.json(
+            {
+              positions: [
+                { edition: 'en', slot: 3, updated: 't1', save: 's-en-3' },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+    layoutEnding(host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+
+    expect(puts).toHaveLength(2)
+    expect(puts[0]).toMatchObject({
+      edition: 'en',
+      slot: 3,
+      end: { kind: 'epub', revision: 'rev-en' },
+    })
+    expect(puts[0].save).toMatch(SAVE_ID)
+    expect('knew' in puts[0]).toBe(false)
+
+    expect(puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 3,
+      end: { kind: 'epub', revision: 'rev-en' },
+      knew: { en: ['s-en-3'] },
+    })
+    expect(puts[1].save).toMatch(SAVE_ID)
+    expect(statusBanner(host)).toBeNull()
+  })
+
+  it('shows Continue from 75% on 409, cancels pending debounce, suppresses saves, and jumping sends 0 PUTs', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    const pendingPut = deferred<Response>()
+    onTestFinished(() =>
+      pendingPut.resolve(new Response(null, { status: 204 })),
+    )
+    let callCount = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        callCount += 1
+        return callCount === 1
+          ? pendingPut.promise
+          : new Response(null, { status: 204 })
+      },
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(puts).toHaveLength(1)
+
+    // Arm a second debounced save while the first save is still in flight.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await act(() => new Promise((done) => requestAnimationFrame(done)))
+    expect(puts).toHaveLength(1)
+
+    await act(async () => {
+      pendingPut.resolve(
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 3, updated: 't2', save: 's-other-75' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(statusBanner(host)).not.toBeNull()
+    expect(offerButton(host)?.textContent).toBe('Continue from 75%')
+
+    // Pending debounce was cancelled and nothing saves while the banner stays open, even on resize reflow.
+    act(() => window.dispatchEvent(new Event('resize')))
+    await act(async () => vi.advanceTimersByTime(1500))
+    vi.useRealTimers()
+    await land()
+    expect(puts).toHaveLength(1)
+
+    // Clicking Continue jumps to block 3 without sending a PUT.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    act(() => offerButton(host)!.click())
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(statusBanner(host)).toBeNull()
+    expect(host.querySelector('.book-text')?.scrollLeft).toBe(3 * 600)
+    await act(async () => vi.advanceTimersByTime(1500))
+    vi.useRealTimers()
+    await land()
+    expect(puts).toHaveLength(1)
+  })
+
+  it('opens finished offer in another book edition on last block with 0 PUTs and seeds restoreEnd', async () => {
+    paged()
+    paging([0, 1, 2, [3, 4]])
+    const origRangeRects = Range.prototype.getClientRects
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              {
+                edition: 'ko',
+                slot: 3,
+                updated: 't2',
+                save: 's-ko-fin',
+                end: { kind: 'epub', revision: 'rev-ko' },
+              },
+              { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    Object.defineProperty(text, 'clientHeight', { value: 800 })
+    Object.defineProperty(Range.prototype, 'getClientRects', {
+      configurable: true,
+      value(this: Range) {
+        const block = this.startContainer.parentElement?.closest('[data-block]')
+        const rects = block?.getClientRects()
+        const line =
+          rects && rects.length > 0 ? rects[rects.length - 1] : undefined
+        return line ? [new DOMRect(line.left, 40, 10, 20)] : []
+      },
+    })
+    onTestFinished(() => {
+      Object.defineProperty(Range.prototype, 'getClientRects', {
+        configurable: true,
+        value: origRangeRects,
+      })
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+
+    expect(offerButton(host)?.textContent).toBe(
+      'Finished on another device. Go to the last page',
+    )
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    act(() => offerButton(host)!.click())
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(statusBanner(host)).toBeNull()
+    expect(text.dataset.edition).toBe('ko')
+    expect(text.scrollLeft).toBe(4 * 600)
+
+    // Trigger resize reflow and pagehide; seeded restoreEnd keeps end page at 2400 with 0 extra PUTs.
+    act(() => window.dispatchEvent(new Event('resize')))
+    await act(async () => vi.advanceTimersByTime(1500))
+    vi.useRealTimers()
+    await land()
+    expect(text.scrollLeft).toBe(4 * 600)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    await progressSaved()
+    expect(puts).toHaveLength(1)
+  })
+
+  it('handles cross-kind comic finish and unavailable edition safely without crashing or saving', async () => {
+    const comicFin = await openCheckedBook({
+      withRouter: true,
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              {
+                edition: 'raw-cbz',
+                slot: 12,
+                updated: 't2',
+                save: 's-comic-fin',
+                end: {
+                  kind: 'comic',
+                  at: { sha256: 'raw', nth: 0, page: 12 },
+                },
+              },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    scrolledPast(1)
+    const text = comicFin.host.querySelector<HTMLElement>('.book-text')!
+    act(() => {
+      text.scrollTop = 100
+      text.dispatchEvent(new Event('scroll'))
+    })
+    await savedProgress()
+
+    expect(offerButton(comicFin.host)?.textContent).toBe(
+      'Finished on another device. Go to the last page',
+    )
+    act(() => offerButton(comicFin.host)!.click())
+    await land()
+    expect(statusBanner(comicFin.host)).toBeNull()
+    expect(comicFin.location()).toBe('/read/w')
+    expect(comicFin.puts).toHaveLength(1)
+    unmount(comicFin.host)
+
+    const deletedFin = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              {
+                edition: 'missing-epub',
+                slot: 5,
+                updated: 't2',
+                save: 's-missing',
+                end: { kind: 'epub', revision: 'rev-missing' },
+              },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    scrolledPast(1)
+    const deletedText =
+      deletedFin.host.querySelector<HTMLElement>('.book-text')!
+    act(() => {
+      deletedText.scrollTop = 100
+      deletedText.dispatchEvent(new Event('scroll'))
+    })
+    await savedProgress()
+    act(() => offerButton(deletedFin.host)!.click())
+    await land()
+    expect(statusBanner(deletedFin.host)).toBeNull()
+    expect(deletedText.dataset.edition).toBe('en')
+    expect(deletedFin.puts).toHaveLength(1)
+  })
+
+  it('clicking Close sends current on-screen position with updated knew', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    let call = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        call += 1
+        return call === 1
+          ? Response.json(
+              {
+                positions: [
+                  { edition: 'en', slot: 3, updated: 't2', save: 's-other-75' },
+                ] satisfies ServerPosition[],
+              },
+              { status: 409 },
+            )
+          : new Response(null, { status: 204 })
+      },
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(offerButton(host)?.textContent).toBe('Continue from 75%')
+
+    act(() => closeButton(host)!.click())
+    await land()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(2)
+    expect(puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 1,
+      knew: { en: ['s-other-75'] },
+    })
+  })
+
+  it('ignores held repeat keys while banner is open and closes and saves on a fresh key turn', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    let call = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        call += 1
+        return call === 1
+          ? Response.json(
+              {
+                positions: [
+                  { edition: 'en', slot: 3, updated: 't2', save: 's-other-75' },
+                ] satisfies ServerPosition[],
+              },
+              { status: 409 },
+            )
+          : new Response(null, { status: 204 })
+      },
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(statusBanner(host)).not.toBeNull()
+    expect(host.querySelector('.book-text')?.scrollLeft).toBe(600)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const repeat = press('ArrowRight', { repeat: true })
+    expect(repeat.defaultPrevented).toBe(true)
+    await act(async () => vi.advanceTimersByTime(1500))
+    vi.useRealTimers()
+    await land()
+    expect(statusBanner(host)).not.toBeNull()
+    expect(host.querySelector('.book-text')?.scrollLeft).toBe(600)
+    expect(puts).toHaveLength(1)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    expect(statusBanner(host)).toBeNull()
+    expect(host.querySelector('.book-text')?.scrollLeft).toBe(1200)
+    await savedProgress()
+    expect(puts).toHaveLength(2)
+    expect(puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 2,
+      knew: { en: ['s-other-75'] },
+    })
+  })
+
+  it('moving to next volume closes banner and sends outgoing finish, and drops 409 settling after handoff or unmount silently', async () => {
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const pendingHandoff = deferred<Response>()
+    onTestFinished(() =>
+      pendingHandoff.resolve(new Response(null, { status: 204 })),
+    )
+    const { host, transition, puts, fetch } = await handoffReader({}, {
+      edition: 'en',
+      slot: 5,
+      save: 's-en-5',
+    } as StoredProgress)
+    layoutEnding(host)
+
+    // Make the first save stay in flight with a 409 conflict while turning off the end.
+    fetch.mockImplementation(async (url, init) => {
+      if (url === '/api/works/w/progress' && init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body)))
+        if (puts.length === 1) {
+          return Response.json(
+            {
+              positions: [
+                { edition: 'en', slot: 0, updated: 't2', save: 's-other-0' },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 204 })
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageUp')
+    await savedProgress()
+    expect(statusBanner(host)).not.toBeNull()
+
+    // Turning forward back to the end closes the banner, then arms and promotes the next volume cleanly.
+    press('PageDown')
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    expect(transition).toHaveBeenCalledTimes(1)
+    act(() => transition.mock.calls[0][0].commitOutgoing())
+    await progressSaved()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(2)
+    expect(puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 4,
+      end: { kind: 'epub', revision: 'the-served-revision' },
+    })
+    expect('knew' in (puts[1] as object)).toBe(false)
+    unmount(host)
+
+    // A pending debounced save armed before 409 offer is cancelled so arming boundary and promoting while the banner is still open does not flush it.
+    clearBookPreload()
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const pendingBeforeFlush = deferred<Response>()
+    onTestFinished(() =>
+      pendingBeforeFlush.resolve(new Response(null, { status: 204 })),
+    )
+    const cancelFlush = await handoffReader({}, {
+      edition: 'en',
+      slot: 0,
+      save: 's-en-0',
+    } as StoredProgress)
+    cancelFlush.fetch.mockImplementation(async (url, init) => {
+      if (url === '/api/works/w/progress' && init?.method === 'PUT') {
+        cancelFlush.puts.push(JSON.parse(String(init.body)))
+        if (cancelFlush.puts.length === 1) return pendingBeforeFlush.promise
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 204 })
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+    expect(cancelFlush.puts).toHaveLength(1)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await act(() => new Promise((done) => requestAnimationFrame(done)))
+    await act(async () => {
+      pendingBeforeFlush.resolve(
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 0, updated: 't2', save: 's-other-cancel' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(statusBanner(cancelFlush.host)).not.toBeNull()
+    layoutEnding(cancelFlush.host)
+    press('PageDown')
+    act(() => boundaryPill(cancelFlush.host)?.click())
+    act(() => cancelFlush.transition.mock.calls[0][0].commitOutgoing())
+    await progressSaved()
+    expect(cancelFlush.puts).toHaveLength(2)
+    expect(cancelFlush.puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 4,
+      end: { kind: 'epub', revision: 'the-served-revision' },
+    })
+    unmount(cancelFlush.host)
+
+    // 409 settling after handoff commit is dropped silently.
+    clearBookPreload()
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const handoff2 = await handoffReader({}, {
+      edition: 'en',
+      slot: 5,
+      save: 's-en-5',
+    } as StoredProgress)
+    layoutEnding(handoff2.host)
+    handoff2.fetch.mockImplementation(async (url, init) => {
+      if (url === '/api/works/w/progress' && init?.method === 'PUT') {
+        handoff2.puts.push(JSON.parse(String(init.body)))
+        if (handoff2.puts.length === 1) return pendingHandoff.promise
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 204 })
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageUp')
+    await savedProgress()
+    expect(handoff2.puts).toHaveLength(1)
+    press('PageDown')
+    press('PageDown')
+    act(() => boundaryPill(handoff2.host)?.click())
+    act(() => handoff2.transition.mock.calls[0][0].commitOutgoing())
+    await land()
+    await act(async () => {
+      pendingHandoff.resolve(
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 0, updated: 't3', save: 's-late-handoff' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await progressSaved()
+    expect(statusBanner(handoff2.host)).toBeNull()
+    expect(handoff2.puts).toHaveLength(2)
+    expect(handoff2.puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 4,
+      end: { kind: 'epub', revision: 'the-served-revision' },
+    })
+    unmount(handoff2.host)
+
+    // 409 settling after unmount is dropped silently.
+    paged()
+    paging([0, 1, 2, 3])
+    const pendingUnmount = deferred<Response>()
+    onTestFinished(() =>
+      pendingUnmount.resolve(new Response(null, { status: 204 })),
+    )
+    const unmounting = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => pendingUnmount.promise,
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(unmounting.puts).toHaveLength(1)
+    unmount(unmounting.host)
+    await act(async () => {
+      pendingUnmount.resolve(
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 3, updated: 't3', save: 's-late-unmount' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await land()
+    expect(unmounting.puts).toHaveLength(1)
+  })
+
+  it('closing flush via pagehide or visibilitychange after an unanswered save includes its id in knew', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    const unanswered1 = deferred<Response>()
+    onTestFinished(() =>
+      unanswered1.resolve(new Response(null, { status: 204 })),
+    )
+    let call = 0
+    const first = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        call += 1
+        return call === 1
+          ? unanswered1.promise
+          : new Response(null, { status: 204 })
+      },
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(first.puts).toHaveLength(1)
+    const firstId = first.puts[0].save as string
+
+    press('ArrowRight')
+    await act(() => new Promise((done) => requestAnimationFrame(done)))
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    await land()
+    expect(first.puts).toHaveLength(2)
+    expect(first.puts[1].knew).toEqual({
+      en: ['s-en-0', firstId],
+    })
+    unanswered1.resolve(new Response(null, { status: 204 }))
+    await progressSaved()
+    unmount(first.host)
+
+    paging([0, 1, 2, 3])
+    const unanswered2 = deferred<Response>()
+    onTestFinished(() =>
+      unanswered2.resolve(new Response(null, { status: 204 })),
+    )
+    let call2 = 0
+    const second = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        call2 += 1
+        return call2 === 1
+          ? unanswered2.promise
+          : new Response(null, { status: 204 })
+      },
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(second.puts).toHaveLength(1)
+    const secondFirstId = second.puts[0].save as string
+
+    press('ArrowRight')
+    await act(() => new Promise((done) => requestAnimationFrame(done)))
+    const visSpy = vi
+      .spyOn(document, 'visibilityState', 'get')
+      .mockReturnValue('hidden')
+    try {
+      act(() => document.dispatchEvent(new Event('visibilitychange')))
+    } finally {
+      visSpy.mockRestore()
+    }
+    await land()
+    expect(second.puts).toHaveLength(2)
+    expect(second.puts[1].knew).toEqual({
+      en: ['s-en-0', secondFirstId],
+    })
+  })
+
+  it('ongoing scroll does not dismiss banner, while fresh scroll after settling closes it and saves', async () => {
+    const pending409 = deferred<Response>()
+    onTestFinished(() =>
+      pending409.resolve(new Response(null, { status: 204 })),
+    )
+    let call = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        call += 1
+        return call === 1
+          ? pending409.promise
+          : new Response(null, { status: 204 })
+      },
+    })
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    scrolledPast(1)
+    act(() => {
+      text.scrollTop = 100
+      text.dispatchEvent(new Event('scroll'))
+    })
+    await savedProgress()
+    expect(puts).toHaveLength(1)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    scrolledPast(2)
+    act(() => {
+      text.scrollTop = 200
+      text.dispatchEvent(new Event('scroll'))
+    })
+    await act(async () => {
+      pending409.resolve(
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 3, updated: 't2', save: 's-other-75' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(statusBanner(host)).not.toBeNull()
+
+    // Coasting scroll before settling does not dismiss banner or save.
+    act(() => {
+      text.scrollTop = 220
+      text.dispatchEvent(new Event('scroll'))
+    })
+    await act(async () => vi.advanceTimersByTime(50))
+    expect(statusBanner(host)).not.toBeNull()
+    expect(puts).toHaveLength(1)
+
+    // Settle scroll, then start a fresh scroll to block 2.
+    act(() => text.dispatchEvent(new Event('scrollend')))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(statusBanner(host)).not.toBeNull()
+
+    act(() => {
+      text.scrollTop = 260
+      text.dispatchEvent(new Event('scroll'))
+    })
+    expect(statusBanner(host)).toBeNull()
+    await savedProgress()
+    expect(puts).toHaveLength(2)
+    expect(puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 2,
+      knew: { en: ['s-other-75'] },
+    })
+  })
+
+  it('handles 409 acceptOnScreen on book end, ignore on later own save, drop on stale finish, and capped finish resends', async () => {
+    // 1. acceptOnScreen when p.end matches book end on screen: no banner, seeds restoreEnd, records id.
+    paged()
+    paging([0, 1, 2, 3])
+    let step = 0
+    const endScreen = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 3, updated: 't1', save: 's-en-3' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        step += 1
+        if (step === 1) {
+          return Response.json(
+            {
+              positions: [
+                {
+                  edition: 'en',
+                  slot: 3,
+                  updated: 't2',
+                  save: 's-other-end',
+                  end: { kind: 'epub', revision: 'rev-en' },
+                },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+    layoutEnding(endScreen.host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+    expect(statusBanner(endScreen.host)).toBeNull()
+    expect(endScreen.puts).toHaveLength(1)
+
+    // Seeded restoreEnd keeps resize and pagehide from re-saving.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    act(() => window.dispatchEvent(new Event('resize')))
+    await act(async () => vi.advanceTimersByTime(1500))
+    vi.useRealTimers()
+    await land()
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    await progressSaved()
+    expect(endScreen.puts).toHaveLength(1)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowLeft')
+    await savedProgress()
+    expect(endScreen.puts).toHaveLength(2)
+    expect(endScreen.puts[1].knew).toEqual({ en: ['s-other-end'] })
+    unmount(endScreen.host)
+
+    // 2. ignore when 409 returns a later own save id, and drop on a non-newest finish.
+    paging([0, 1, 2, 3])
+    const pendingFirst = deferred<Response>()
+    const pendingFinish = deferred<Response>()
+    onTestFinished(() => {
+      pendingFirst.resolve(new Response(null, { status: 204 }))
+      pendingFinish.resolve(new Response(null, { status: 204 }))
+    })
+    let callIdx = 0
+    const ordering = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        callIdx += 1
+        if (callIdx === 1) return pendingFirst.promise
+        if (callIdx === 3) return pendingFinish.promise
+        return new Response(null, { status: 204 })
+      },
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    const firstOwnId = ordering.puts[0].save as string
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    const secondOwnId = ordering.puts[1].save as string
+
+    await act(async () => {
+      pendingFirst.resolve(
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 2, updated: 't2', save: secondOwnId },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await land()
+    expect(statusBanner(ordering.host)).toBeNull()
+
+    layoutEnding(ordering.host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+    expect(ordering.puts).toHaveLength(3)
+    expect(firstOwnId).toMatch(SAVE_ID)
+
+    // Supersede the in-flight finish with another turn, then settle the finish with empty 409 -> drop.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowLeft')
+    await savedProgress()
+    expect(ordering.puts).toHaveLength(4)
+
+    await act(async () => {
+      pendingFinish.resolve(
+        Response.json(
+          { positions: [] satisfies ServerPosition[] },
+          { status: 409 },
+        ),
+      )
+      await Promise.resolve()
+    })
+    await land()
+    expect(statusBanner(ordering.host)).toBeNull()
+    expect(ordering.puts).toHaveLength(4)
+    unmount(ordering.host)
+
+    // 3. Capped resends on overtaken finish clear unconfirmed finish after MAX_CONFLICT_RESENDS (2).
+    paging([0, 1, 2, 3])
+    const capped = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+    layoutEnding(capped.host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+    expect(capped.puts).toHaveLength(3)
+    expect(statusBanner(capped.host)).toBeNull()
+  })
+
+  it('deduplicates identical 409 offers, recovers from PUT errors, dismisses finish banner with end, and opens comic finish via detail.editions', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => errSpy.mockRestore())
+
+    // 1. Two in-flight saves return the same 409 offer -> deduplicated banner, then Close at book end sends end + hits 503 catch.
+    paged()
+    paging([0, 1, 2, 3])
+    const dup1 = deferred<Response>()
+    const dup2 = deferred<Response>()
+    onTestFinished(() => {
+      dup1.resolve(new Response(null, { status: 204 }))
+      dup2.resolve(new Response(null, { status: 204 }))
+    })
+    let putNum = 0
+    const dup = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        putNum += 1
+        if (putNum === 1) return dup1.promise
+        if (putNum === 2) return dup2.promise
+        return new Response('down', { status: 503 })
+      },
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(dup.puts).toHaveLength(2)
+
+    const dupAnswer: ServerPosition[] = [
+      { edition: 'en', slot: 0, updated: 't2', save: 's-other-dup' },
+    ]
+    await act(async () => {
+      dup1.resolve(Response.json({ positions: dupAnswer }, { status: 409 }))
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(offerButton(dup.host)?.textContent).toBe('Continue from 0%')
+
+    await act(async () => {
+      dup2.resolve(Response.json({ positions: dupAnswer }, { status: 409 }))
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(dup.host.querySelectorAll('.position-conflict-banner')).toHaveLength(
+      1,
+    )
+
+    act(() => closeButton(dup.host)!.click())
+    await land()
+    expect(statusBanner(dup.host)).toBeNull()
+    expect(dup.puts).toHaveLength(3)
+    expect(dup.puts[2]).toMatchObject({
+      edition: 'en',
+      slot: 2,
+      knew: { en: ['s-other-dup'] },
+    })
+    expect(errSpy).toHaveBeenCalledTimes(1)
+    unmount(dup.host)
+
+    // 2. Dismissing banner at book end includes end in the retry PUT.
+    paging([0, 1, 2, 3])
+    let finDismissStep = 0
+    const finDismiss = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 3, updated: 't1', save: 's-en-3' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        finDismissStep += 1
+        if (finDismissStep === 1) {
+          return Response.json(
+            {
+              positions: [
+                {
+                  edition: 'en',
+                  slot: 1,
+                  updated: 't2',
+                  save: 's-other-end-dismiss',
+                },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+    layoutEnding(finDismiss.host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+    expect(offerButton(finDismiss.host)?.textContent).toBe('Continue from 25%')
+    act(() => closeButton(finDismiss.host)!.click())
+    await land()
+    expect(statusBanner(finDismiss.host)).toBeNull()
+    expect(finDismiss.puts).toHaveLength(2)
+    expect(finDismiss.puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 3,
+      end: { kind: 'epub', revision: 'rev-en' },
+      knew: { en: ['s-other-end-dismiss'] },
+    })
+    unmount(finDismiss.host)
+
+    // 3. Non-book edition detected from detail.editions navigates to /read/w cleanly.
+    const detailComic = await openCheckedBook({
+      withRouter: true,
+      detail: {
+        series: null,
+        editions: [
+          {
+            key: 'raw-cbz',
+            label: 'Raw',
+            members: 1,
+            pages: 12,
+            missing: 0,
+            book: false,
+            cover: null,
+          },
+        ],
+      },
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              {
+                edition: 'raw-cbz',
+                slot: 12,
+                updated: 't2',
+                save: 's-cbz-detail',
+                end: { kind: 'epub', revision: 'rev-other' },
+              },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    scrolledPast(1)
+    const text = detailComic.host.querySelector<HTMLElement>('.book-text')!
+    act(() => {
+      text.scrollTop = 100
+      text.dispatchEvent(new Event('scroll'))
+    })
+    await savedProgress()
+    act(() => offerButton(detailComic.host)!.click())
+    await land()
+    expect(detailComic.location()).toBe('/read/w')
+  })
+
+  it('finish refused with acceptOnScreen against a non-finish server position clears unconfirmed finish so confirmVolume sends outgoing finish', async () => {
+    clearBookPreload()
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition, puts, fetch } = await handoffReader({}, {
+      edition: 'en',
+      slot: 2,
+      save: 's-en-2',
+    } as StoredProgress)
+    layoutEnding(host)
+
+    fetch.mockImplementation(async (url, init) => {
+      if (url === '/api/works/w/progress' && init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body)))
+        if (puts.length === 1) {
+          return Response.json(
+            {
+              positions: [
+                {
+                  edition: 'en',
+                  slot: 4,
+                  updated: 't2',
+                  save: 's-nonfinish-4',
+                },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 204 })
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('PageDown')
+    await savedProgress()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toMatchObject({
+      edition: 'en',
+      slot: 4,
+      end: { kind: 'epub', revision: 'the-served-revision' },
+    })
+
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    expect(transition).toHaveBeenCalledTimes(1)
+    act(() => transition.mock.calls[0][0].commitOutgoing())
+    await progressSaved()
+    expect(puts).toHaveLength(2)
+    expect(puts[1]).toMatchObject({
+      edition: 'en',
+      slot: 4,
+      end: { kind: 'epub', revision: 'the-served-revision' },
+    })
+    expect('knew' in (puts[1] as object)).toBe(false)
+  })
+
+  it('activating Accept or Close on the conflict banner restores focus to .book-text rather than dropping to body', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    let step = 0
+    const { host } = await openCheckedBook({
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        step += 1
+        if (step <= 2) {
+          return Response.json(
+            {
+              positions: [
+                {
+                  edition: 'en',
+                  slot: step === 1 ? 3 : 1,
+                  updated: `t${step + 1}`,
+                  save: `s-other-${step}`,
+                },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+    const bookText = host.querySelector<HTMLElement>('.book-text')!
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    const accept = offerButton(host)!
+    expect(accept).not.toBeNull()
+    act(() => accept.focus())
+    expect(document.activeElement).toBe(accept)
+    act(() => accept.click())
+    await land()
+    expect(statusBanner(host)).toBeNull()
+    expect(document.activeElement).toBe(bookText)
+    expect(document.activeElement).not.toBe(document.body)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowLeft')
+    await savedProgress()
+    const close = closeButton(host)!
+    expect(close).not.toBeNull()
+    act(() => close.focus())
+    expect(document.activeElement).toBe(close)
+    act(() => close.click())
+    await land()
+    expect(statusBanner(host)).toBeNull()
+    expect(document.activeElement).toBe(bookText)
+    expect(document.activeElement).not.toBe(document.body)
   })
 })

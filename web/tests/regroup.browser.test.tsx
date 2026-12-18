@@ -24,7 +24,7 @@ import { mount } from './support/mount'
 
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
-  getProgress: vi.fn(),
+  getProgressPositions: vi.fn(),
   pageArtwork: false,
   getNotes: vi.fn(),
   putNotes: vi.fn(),
@@ -65,7 +65,7 @@ vi.mock('../src/api', async (importOriginal) => {
       return `data:image/svg+xml,${encodeURIComponent(svg)}`
     },
     getSidecarWithEtag: ports.getSidecarWithEtag,
-    getProgress: ports.getProgress,
+    getProgressPositions: ports.getProgressPositions,
     getNotes: ports.getNotes,
     putNotes: ports.putNotes,
     putProgress: ports.putProgress,
@@ -147,7 +147,7 @@ beforeEach(() => {
     doc: { work: WORK, notes: [] },
     etag: 'n1',
   })
-  ports.putProgress.mockResolvedValue(undefined)
+  ports.putProgress.mockResolvedValue({ kind: 'saved' })
   ports.logout.mockResolvedValue(undefined)
   ports.listKeys.mockResolvedValue([])
   ports.listSessions.mockResolvedValue([])
@@ -184,7 +184,9 @@ async function reader(reading: 'ltr' | 'rtl', slot: number, breaks?: number[]) {
     }),
     etag: 's1',
   })
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot, updated: 'now' },
+  ])
   if (breaks) {
     localStorage.setItem(
       REGROUP,

@@ -1,17 +1,19 @@
 import {
   type RefObject,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from 'react'
 import { flushSync } from 'react-dom'
+import { UNSAFE_NavigationContext } from 'react-router'
 import {
   Unauthenticated,
   WorkMissing,
   WorkNotFound,
   getNotes,
-  getProgress,
+  getProgressPositions,
   getSidecarWithEtag,
   OPENING_SAVE_WAIT_MS,
   pageUrl,
@@ -19,6 +21,8 @@ import {
   progressSavedWithin,
   putNotes,
   putProgress,
+  type PutProgressBody,
+  type ServerPosition,
   type StoredProgress,
 } from './api'
 import {
@@ -80,6 +84,7 @@ import { GroupView } from './GroupView'
 import {
   useConstant,
   useDecodeQueue,
+  useDrawn,
   useDrawnSrcs,
   useFlushOnHide,
   useLatest,
@@ -259,10 +264,16 @@ import {
 } from './resolver'
 import {
   applyIntent,
+  initialPrevious,
   takeOffered,
   verdictFor,
   type ReadingIntent,
 } from './session'
+import { PositionSaveSession } from './positionSaves'
+import {
+  type ConflictOfferCopy,
+  PositionConflictBanner,
+} from './PositionConflictBanner'
 import { cryptoRandom, ulid } from './ulid'
 import { useDocumentTitle } from './title'
 import { Viewport } from './Viewport.tsx'
@@ -304,6 +315,12 @@ const NO_WINDOW_WIDTH = 1280
  */
 const READING_TICK_MS = 30_000
 
+/** Quiet period after a scroll event before considering the gesture settled. */
+const SCROLL_SETTLE_MS = 150
+
+/** Maximum automatic 409 retries per turn to bound pathological servers. */
+const MAX_CONFLICT_RESENDS = 2
+
 /**
  * The two calls `notesWrite.ts` makes, bound once at module level rather than
  * rebuilt per render: the object's identity never matters to `saveNotes`, but
@@ -339,7 +356,7 @@ const STARTUP_PORTS: StartupPorts = {
   // reopen at the place before it.
   progress: async (slug) => {
     await progressSavedWithin(OPENING_SAVE_WAIT_MS)
-    return getProgress(slug)
+    return getProgressPositions(slug)
   },
   // After this reader's notes writes for the work still out, for the same
   // bound and the same reason: a reader closed with a note in its debounce
@@ -589,6 +606,115 @@ function comicEndArtwork(
 
 function comicEndImages(area: HTMLElement) {
   return [...area.querySelectorAll<HTMLImageElement>('[data-comic-end-cell]')]
+}
+
+interface ConflictBannerState {
+  key: number
+  copy: ConflictOfferCopy
+  offered: ServerPosition
+  answer: readonly ServerPosition[]
+  refusedEdition: string
+  saveSession: PositionSaveSession
+  fromEnd: boolean
+}
+
+function scrollVisibleSlots(
+  area: HTMLElement,
+  grouped: readonly Group[],
+): { slots: number[]; primary: number | undefined; atEnd: boolean } {
+  const bounds = area.getBoundingClientRect()
+  if (bounds.width <= 0 || bounds.height <= 0) {
+    return { slots: [], primary: undefined, atEnd: false }
+  }
+  const visible: number[] = []
+  let primary: number | undefined
+  for (const el of area.querySelectorAll<HTMLElement>(
+    '[data-comic-scroll-slot]',
+  )) {
+    if (!intersects(el.getBoundingClientRect(), bounds)) continue
+    const slot = Number(el.dataset.comicScrollSlot)
+    if (!Number.isInteger(slot)) continue
+    if (primary === undefined) primary = slot
+    const group = grouped.find((g) => g.slots[0] === slot)
+    if (group) visible.push(...group.slots)
+    else visible.push(slot)
+  }
+  const finalEl = area.querySelector<HTMLElement>('[data-comic-scroll-final]')
+  const atEnd =
+    comicEndImages(area).some((img) =>
+      intersects(img.getBoundingClientRect(), bounds),
+    ) ||
+    (finalEl !== null && intersects(finalEl.getBoundingClientRect(), bounds))
+  const finalGroup = grouped.at(-1)
+  if (atEnd && finalGroup) {
+    visible.push(...finalGroup.slots)
+    if (primary === undefined) primary = finalGroup.slots[0]
+  }
+  return { slots: visible, primary, atEnd }
+}
+
+function groupSlotsAt(
+  session: Session,
+  edition: string,
+  slot: number,
+  mode: Mode,
+  prefsMap: Record<string, object>,
+): number[] {
+  const slots = allSlots(session.resolver, edition)
+  const direction = effectiveDirection(
+    session.reading,
+    sliceFor(prefsMap, directionModule).override[edition],
+  )
+  const creditPages = session.resolver.credits(edition)
+  const skipped = sliceFor(prefsMap, creditsModule).skip
+    ? skippedFrom(slots, creditPages, slot)
+    : EMPTY_SLOTS
+  const derivedBreaks = alignedBreaksCached(
+    emptyBreaksCache(),
+    session.resolver,
+    session.editions[0],
+    edition,
+    direction,
+  )
+  const grouped = groupedBy(
+    slots,
+    mode,
+    direction,
+    breaksFor(sliceFor(prefsMap, regroupModule), session.work, edition),
+    derivedBreaks,
+    skipped,
+  )
+  return grouped.find((g) => g.slots.includes(slot))?.slots ?? [slot]
+}
+
+function compareCompanion(
+  session: Session,
+  layout: Layout,
+): string | undefined {
+  if (layout !== 'compare' || session.editions.length < 2) return undefined
+  return session.editions[
+    (session.editions.indexOf(session.state.viewing) + 1) %
+      session.editions.length
+  ]
+}
+
+function isCompareCompanionSlot(
+  session: Session,
+  layout: Layout,
+  companion: string | undefined,
+  prefsMap: Record<string, object>,
+  p: { edition: string; slot: number },
+): boolean {
+  if (layout !== 'compare' || companion !== p.edition) return false
+  const there = display(swap(session.state, p.edition), session.resolver)
+  if (there.kind !== 'at') return false
+  return groupSlotsAt(
+    session,
+    p.edition,
+    there.slot,
+    'single',
+    prefsMap,
+  ).includes(p.slot)
 }
 
 function endCandidate(view: ComicEndView) {
@@ -889,6 +1015,30 @@ function App({
   const [endAttempt, setEndAttempt] = useState(0)
   const [fresh, setFresh] = useState(false)
   const finishedEdition = useRef<string | undefined>(undefined)
+  const navContext = useContext(UNSAFE_NavigationContext)
+  const drawn = useDrawn()
+  const saveSessionRef = useRef<PositionSaveSession | undefined>(undefined)
+  const [conflictBanner, setConflictBanner] = useState<ConflictBannerState>()
+  const conflictBannerRef = useRef<ConflictBannerState | undefined>(undefined)
+  const bannerKeyRef = useRef(0)
+  const writeProgressRef = useRef<{ flush: () => void } | undefined>(undefined)
+  const skipNextProgressWrite = useRef(false)
+  const placingSync = useRef(false)
+  const placedAt = useRef<{ left: number; top: number } | undefined>(undefined)
+  const scrollingNowRef = useRef(false)
+  const ignoreScrollForBannerRef = useRef(false)
+  const scrollDismissPendingRef = useRef(false)
+  const scrollDismissEndRetryRef = useRef(false)
+  const scrollSettleTimerRef = useRef<
+    ReturnType<typeof setTimeout> | undefined
+  >(undefined)
+  const clearConflictBanner = useConstant(() => () => {
+    conflictBannerRef.current = undefined
+    ignoreScrollForBannerRef.current = false
+    scrollDismissPendingRef.current = false
+    scrollDismissEndRetryRef.current = false
+    setConflictBanner(undefined)
+  })
   // O176: what the load threw, when it threw anything but a 401, as
   // `ReaderFailed.tsx`'s `LoadFailure` — the slug for a `WorkNotFound` or a
   // `WorkMissing`, and for anything else the sentence `messageOf` makes. No
@@ -935,6 +1085,8 @@ function App({
   const currentDetail =
     detailAnswer?.work === work ? detailAnswer.detail : undefined
   const detail = currentDetail ?? undefined
+  const detailRef = useRef(detail)
+  detailRef.current = detail
   // O173: until the work has loaded — and for good if it never does — the tab
   // says the app's name rather than the last screen's. `ReaderHeading` names
   // the work once the reader draws.
@@ -1082,6 +1234,8 @@ function App({
     loadPrefs,
     savePrefs,
   )
+  const prefsMapRef = useRef(prefsMap)
+  prefsMapRef.current = prefsMap
 
   // Typed reads of each module's own slice — `sliceFor` (`module.ts`) restores
   // the `P` a plain `Record<string, object>` can't carry, so every site below
@@ -1097,6 +1251,10 @@ function App({
   // Compared, the edition viewed is drawn as single draws it, with the next
   // edition's page beside it (`companionPage`).
   const mode: Mode = layout === 'compare' ? 'single' : layout
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+  const modeRef = useRef(mode)
+  modeRef.current = mode
   // The reading mode is a preference, not component state. `layoutModule`
   // holds it, which is what makes it load, save and reach the settings panel;
   // `setMode` writes that slice and nothing else changes: `layout` is the
@@ -1117,6 +1275,9 @@ function App({
   const regroupPrefs = sliceFor(prefsMap, regroupModule)
   const fitPrefs = sliceFor(prefsMap, fitModule)
   const borrowPrefs = sliceFor(prefsMap, borrowModule)
+  const borrowPrefsRef = useRef(borrowPrefs)
+  borrowPrefsRef.current = borrowPrefs
+  const comicEndViewRef = useRef<ComicEndView | undefined>(undefined)
   // Read here rather than beside `creditsPrefs` further down, because two
   // effects declared above the `if (!session) return null` guard close over
   // it — the wheel subscription and the swap's own geometry — and a binding
@@ -1535,6 +1696,64 @@ function App({
           setNotesHistory(emptyHistory(read.notes.notes))
         })
         if (cancelled) return
+        writeProgressRef.current?.flush()
+        saveSessionRef.current?.dispose()
+        const posSession = new PositionSaveSession()
+        const progress = opened.progress
+        const state = opened.session.state
+        const landedAtStored =
+          !handoff?.landAtEnd &&
+          progress !== undefined &&
+          state.authority === progress.edition &&
+          state.slot === progress.slot
+        if (opened.positions.length === 0) {
+          posSession.seed(opened.positions, { kind: 'none' })
+        } else if (landedAtStored) {
+          posSession.seed(opened.positions, { kind: 'atIndex', index: 0 })
+        } else {
+          const prefs = prefsMapRef.current
+          const chosenMode = sliceFor(prefs, layoutModule).mode
+          const openLayout: Layout =
+            chosenMode === 'compare' && opened.session.editions.length < 2
+              ? 'single'
+              : chosenMode
+          const openMode: Mode =
+            openLayout === 'compare' ? 'single' : openLayout
+          const shown = withBorrow(
+            display(state, opened.session.resolver),
+            state,
+            opened.session.resolver,
+            opened.session.editions,
+            sliceFor(prefs, borrowModule),
+          )
+          const visible =
+            shown.kind === 'at'
+              ? groupSlotsAt(
+                  opened.session,
+                  shown.edition,
+                  shown.slot,
+                  openMode,
+                  prefs,
+                )
+              : []
+          const openCompanion = compareCompanion(opened.session, openLayout)
+          posSession.seed(opened.positions, {
+            kind: 'onScreenOnly',
+            isOnScreen: (p) =>
+              (shown.kind === 'at' &&
+                p.edition === shown.edition &&
+                visible.includes(p.slot)) ||
+              isCompareCompanionSlot(
+                opened.session,
+                openLayout,
+                openCompanion,
+                prefs,
+                p,
+              ),
+          })
+        }
+        saveSessionRef.current = posSession
+        clearConflictBanner()
         openingState.current = opened.session.state
         setFresh(
           opened.progress === undefined &&
@@ -1585,7 +1804,7 @@ function App({
     return () => {
       cancelled = true
     }
-  }, [work, handoff])
+  }, [work, handoff, clearConflictBanner])
 
   // Depends on `resolver`/`editions` rather than `session` itself, so this
   // subscribes once after load rather than on every keypress — the handler
@@ -1700,8 +1919,9 @@ function App({
         case 'reading':
           if (
             event.repeat &&
-            plan.action.intent.kind === 'step' &&
-            atPagedEdge(plan.action.intent.by)
+            (conflictBannerRef.current !== undefined ||
+              (plan.action.intent.kind === 'step' &&
+                atPagedEdge(plan.action.intent.by)))
           )
             return
           return readerIntent(plan.action.intent, { interaction: 'keyboard' })
@@ -1957,10 +2177,13 @@ function App({
             !input.deferEdgeSave &&
             edge === 'next' &&
             state?.viewing === state?.authority
-          )
+          ) {
+            clearConflictBanner()
             setEndAttempt((count) => count + 1)
+          }
           return
         }
+        clearConflictBanner()
         setEndAttempt((count) => count + 1)
         // A turn carries both zoom and pan (spec §3) and re-clamps. Not a
         // mapping: same edition, same coordinate space.
@@ -2038,6 +2261,18 @@ function App({
     }
   }, [session?.resolver, session?.editions, interactive])
 
+  const sendCheckedProgressRef = useRef<
+    (
+      targetWork: string,
+      position: StoredProgress,
+      opts?: {
+        afterPending?: boolean
+        bypassBanner?: boolean
+        isRetry?: boolean
+        resendCount?: number
+      },
+    ) => Promise<void>
+  >(async () => undefined)
   // Built once and kept, not a module-level singleton and not a `useState`:
   // its pending timer must survive every render in between rather than being
   // replaced by a fresh, un-armed debounce on each one. `hooks.ts`'s
@@ -2045,10 +2280,255 @@ function App({
   // built value straight to `useRef` is the wrong shape — and a test that
   // watches it not rebuild.
   const writeProgress = useConstant(() =>
-    debounce<[string, StoredProgress]>((work, position) => {
-      putProgress(work, position).catch((err: unknown) => console.error(err))
-    }, PROGRESS_DEBOUNCE_MS),
+    debounce<[string, StoredProgress, { isRetry?: boolean }?]>(
+      (targetWork, position, opts) => {
+        void sendCheckedProgressRef.current(targetWork, position, opts)
+      },
+      PROGRESS_DEBOUNCE_MS,
+    ),
   )
+  writeProgressRef.current = writeProgress
+  const isPositionOnScreen = useConstant(() => (p: ServerPosition): boolean => {
+    const current = sessionRef.current
+    if (!current) return false
+    const shown = withBorrow(
+      display(current.state, current.resolver),
+      current.state,
+      current.resolver,
+      current.editions,
+      borrowPrefsRef.current,
+    )
+    if (shown.kind !== 'at') return false
+    if (p.edition === shown.edition) {
+      if (modeRef.current === 'scroll' && pageAreaRef.current) {
+        const { slots: visible } = scrollVisibleSlots(
+          pageAreaRef.current,
+          groupedRef.current ?? [],
+        )
+        if (visible.length > 0) return visible.includes(p.slot)
+      }
+      const group = groupedRef.current?.find((g) =>
+        g.slots.includes(shown.slot),
+      )
+      return (group?.slots ?? [shown.slot]).includes(p.slot)
+    }
+    return isCompareCompanionSlot(
+      current,
+      layoutRef.current,
+      companionRef.current,
+      prefsMapRef.current,
+      p,
+    )
+  })
+  const currentOnScreenPosition = useConstant(
+    () =>
+      (includeEnd = false): StoredProgress | undefined => {
+        const current = sessionRef.current
+        if (!current) return undefined
+        const shown = display(current.state, current.resolver)
+        const area = pageAreaRef.current
+        if (modeRef.current === 'scroll' && shown.kind === 'at' && area) {
+          const edition = shown.edition
+          const { primary, atEnd } = scrollVisibleSlots(
+            area,
+            groupedRef.current ?? [],
+          )
+          const endView = comicEndViewRef.current
+          const endShown =
+            atEnd &&
+            endView !== undefined &&
+            endView.edition === edition &&
+            (includeEnd ||
+              finishedEdition.current === edition ||
+              comicEndArtwork(
+                endView.urls,
+                comicEndImages(area),
+                area.getBoundingClientRect(),
+              ) === 'shown')
+          if (endShown) {
+            const endPos = endView.endPosition()
+            if (endPos) {
+              finishedEdition.current = edition
+              return endPos
+            }
+          }
+          if (primary !== undefined) {
+            finishedEdition.current = undefined
+            return {
+              edition,
+              slot: primary,
+              at: current.resolver.memberPage(edition, primary),
+            }
+          }
+        }
+        const edition = current.state.authority
+        const slot = current.state.slot
+        const endView = comicEndViewRef.current
+        if (
+          endView !== undefined &&
+          endView.edition === edition &&
+          (includeEnd ||
+            (finishedEdition.current === edition &&
+              area !== null &&
+              comicEndArtwork(
+                endView.urls,
+                comicEndImages(area),
+                area.getBoundingClientRect(),
+              ) === 'shown'))
+        ) {
+          const endPos = endView.endPosition()
+          if (endPos) {
+            finishedEdition.current = edition
+            return endPos
+          }
+        }
+        finishedEdition.current = undefined
+        return {
+          edition,
+          slot,
+          at: current.resolver.memberPage(edition, slot),
+        }
+      },
+  )
+  const sendCheckedProgress = useConstant(
+    () =>
+      async (
+        targetWork: string,
+        position: StoredProgress,
+        opts: {
+          afterPending?: boolean
+          bypassBanner?: boolean
+          isRetry?: boolean
+          resendCount?: number
+        } = {},
+      ): Promise<void> => {
+        const saveSession = saveSessionRef.current
+        if (!saveSession?.active) return
+        if (conflictBannerRef.current && !opts.bypassBanner) return
+        if (opts.isRetry && !drawn.current) return
+        const isFinish = position.end !== undefined
+        const prepared = saveSession.beginSave(position.edition, {
+          isFinish,
+          isRetry: opts.isRetry,
+        })
+        const body: PutProgressBody = {
+          ...position,
+          save: prepared.wire.save,
+          ...(prepared.wire.knew !== undefined
+            ? { knew: prepared.wire.knew }
+            : {}),
+        }
+        try {
+          const result = opts.afterPending
+            ? await putProgress(targetWork, body, { afterPending: true })
+            : await putProgress(targetWork, body)
+          if (!saveSession.active || !drawn.current) return
+          if (result.kind === 'saved') {
+            saveSession.onSaved(prepared)
+            return
+          }
+          const conflict = saveSession.onConflict(
+            prepared,
+            result.positions,
+            isPositionOnScreen,
+          )
+          switch (conflict.kind) {
+            case 'ignore':
+              return
+            case 'drop':
+              if (isFinish) finishedEdition.current = undefined
+              return
+            case 'acceptOnScreen':
+              if (
+                conflict.position.end !== undefined &&
+                conflict.position.edition ===
+                  sessionRef.current?.state.authority
+              ) {
+                finishedEdition.current = conflict.position.edition
+              } else if (
+                isFinish &&
+                conflict.position.end === undefined &&
+                finishedEdition.current === position.edition
+              ) {
+                finishedEdition.current = undefined
+              }
+              return
+            case 'resend': {
+              const resendCount = opts.resendCount ?? 0
+              if (resendCount >= MAX_CONFLICT_RESENDS) {
+                if (isFinish) finishedEdition.current = undefined
+                return
+              }
+              await sendCheckedProgress(targetWork, position, {
+                afterPending: opts.afterPending,
+                bypassBanner: opts.bypassBanner,
+                isRetry: true,
+                resendCount: resendCount + 1,
+              })
+              return
+            }
+            case 'offer': {
+              writeProgress.cancel()
+              if (isFinish) finishedEdition.current = undefined
+              const current = sessionRef.current
+              if (!current) return
+              const { offered, answer } = conflict
+              const copy: ConflictOfferCopy =
+                offered.end !== undefined
+                  ? { kind: 'finished' }
+                  : {
+                      kind: 'comic-page',
+                      page:
+                        (allSlots(current.resolver, offered.edition)[
+                          offered.slot
+                        ]?.page ?? offered.slot) + 1,
+                    }
+              const existing = conflictBannerRef.current
+              if (
+                existing &&
+                existing.offered.edition === offered.edition &&
+                existing.offered.save === offered.save &&
+                existing.offered.slot === offered.slot &&
+                (existing.offered.end !== undefined) ===
+                  (offered.end !== undefined)
+              ) {
+                const nextState: ConflictBannerState = {
+                  ...existing,
+                  offered,
+                  answer,
+                  refusedEdition: prepared.edition,
+                  saveSession,
+                  fromEnd: existing.fromEnd || isFinish,
+                }
+                conflictBannerRef.current = nextState
+                setConflictBanner(nextState)
+                saveSession.markOfferDrawn(offered, answer, prepared.edition)
+                return
+              }
+              ignoreScrollForBannerRef.current = scrollingNowRef.current
+              scrollDismissPendingRef.current = false
+              const nextState: ConflictBannerState = {
+                key: ++bannerKeyRef.current,
+                copy,
+                offered,
+                answer,
+                refusedEdition: prepared.edition,
+                saveSession,
+                fromEnd: isFinish,
+              }
+              conflictBannerRef.current = nextState
+              setConflictBanner(nextState)
+            }
+          }
+        } catch (err: unknown) {
+          if (!saveSession.active || !drawn.current) return
+          saveSession.onError(prepared)
+          if (isFinish) finishedEdition.current = undefined
+          console.error(err)
+        }
+      },
+  )
+  sendCheckedProgressRef.current = sendCheckedProgress
   // The page a turn lands on is named here, as the turn is recorded, and not
   // when the debounce fires: by then a correction's re-read may have swapped
   // the resolver, and the new layout can show another page at the same slot
@@ -2057,6 +2537,10 @@ function App({
   // Built once, since `useProgressWrite` re-runs its effect when it changes.
   const recordProgress = useConstant(
     () => (work: string, position: { edition: string; slot: number }) => {
+      if (skipNextProgressWrite.current) {
+        skipNextProgressWrite.current = false
+        return
+      }
       const { edition, slot } = position
       const resolver = sessionRef.current?.resolver
       // Keep the earlier save until the final group is actually presented.
@@ -2100,6 +2584,118 @@ function App({
   // writers are handed to it; nothing else here holds a pending write.
   useFlushOnHide(writeProgress, saveNotes, !staged)
 
+  // Dispose only after `useFlushOnHide`'s cleanup so an unmount flush runs with
+  // the session still active before any late 409 is dropped.
+  useEffect(() => {
+    return () => {
+      saveSessionRef.current?.dispose()
+      saveSessionRef.current = undefined
+      conflictBannerRef.current = undefined
+    }
+  }, [])
+
+  const programmaticScroll = useConstant(() => (run: () => void) => {
+    const area = pageAreaRef.current
+    const beforeLeft = area?.scrollLeft
+    const beforeTop = area?.scrollTop
+    placingSync.current = true
+    try {
+      run()
+    } finally {
+      placingSync.current = false
+    }
+    if (
+      area &&
+      (area.scrollLeft !== beforeLeft || area.scrollTop !== beforeTop)
+    ) {
+      placedAt.current = { left: area.scrollLeft, top: area.scrollTop }
+    }
+  })
+
+  // Ignore a scroll gesture that was already running when the conflict banner
+  // opened; dismiss and save only once scrolling settles and a fresh scroll begins.
+  useEffect(() => {
+    const area = pageAreaRef.current
+    if (!loaded || !area || staged) return
+    const settleScroll = () => {
+      if (scrollSettleTimerRef.current !== undefined) {
+        clearTimeout(scrollSettleTimerRef.current)
+        scrollSettleTimerRef.current = undefined
+      }
+      scrollingNowRef.current = false
+      ignoreScrollForBannerRef.current = false
+      scrollDismissPendingRef.current = false
+      scrollDismissEndRetryRef.current = false
+    }
+    const onScroll = () => {
+      if (placingSync.current) return
+      const placed = placedAt.current
+      if (
+        placed &&
+        area.scrollLeft === placed.left &&
+        area.scrollTop === placed.top
+      ) {
+        placedAt.current = undefined
+        return
+      }
+      placedAt.current = undefined
+      scrollingNowRef.current = true
+      if (scrollSettleTimerRef.current !== undefined) {
+        clearTimeout(scrollSettleTimerRef.current)
+      }
+      scrollSettleTimerRef.current = setTimeout(settleScroll, SCROLL_SETTLE_MS)
+      if (modeRef.current !== 'scroll') return
+      const banner = conflictBannerRef.current
+      if (banner) {
+        if (ignoreScrollForBannerRef.current) return
+        const fromEnd = banner.fromEnd
+        clearConflictBanner()
+        scrollDismissPendingRef.current = true
+        scrollDismissEndRetryRef.current = fromEnd
+        const position = currentOnScreenPosition(fromEnd)
+        if (position) {
+          writeProgress(
+            work,
+            position,
+            fromEnd && position.end !== undefined
+              ? { isRetry: true }
+              : undefined,
+          )
+        }
+        return
+      }
+      if (scrollDismissPendingRef.current) {
+        const position = currentOnScreenPosition()
+        if (position) {
+          writeProgress(
+            work,
+            position,
+            scrollDismissEndRetryRef.current && position.end !== undefined
+              ? { isRetry: true }
+              : undefined,
+          )
+        }
+      }
+    }
+    area.addEventListener('scroll', onScroll, { passive: true })
+    area.addEventListener('scrollend', settleScroll)
+    return () => {
+      if (scrollSettleTimerRef.current !== undefined) {
+        clearTimeout(scrollSettleTimerRef.current)
+        scrollSettleTimerRef.current = undefined
+      }
+      area.removeEventListener('scroll', onScroll)
+      area.removeEventListener('scrollend', settleScroll)
+    }
+  }, [
+    loaded,
+    staged,
+    work,
+    clearConflictBanner,
+    currentOnScreenPosition,
+    writeProgress,
+  ])
+
   function confirmVolume(
     direction: VolumeBoundaryDirection,
     hint: AdjacentVolumeHint,
@@ -2128,14 +2724,21 @@ function App({
       commitOutgoing() {
         if (committed) return
         committed = true
+        const hadBanner = conflictBannerRef.current !== undefined
+        clearConflictBanner()
         writeProgress.flush()
         saveNotes.flush()
-        if (!completion || finishedEdition.current === completion.edition)
-          return
-        finishedEdition.current = completion.edition
-        void putProgress(work, completion, { afterPending: true }).catch(
-          (err: unknown) => console.error(err),
-        )
+        if (
+          completion &&
+          (hadBanner || finishedEdition.current !== completion.edition)
+        ) {
+          finishedEdition.current = completion.edition
+          void sendCheckedProgress(work, completion, {
+            afterPending: true,
+            bypassBanner: true,
+          })
+        }
+        saveSessionRef.current?.dispose()
       },
     })
   }
@@ -2182,12 +2785,15 @@ function App({
     session?.state.authority,
     session?.state.slot,
     session?.state.viewing,
+    programmaticScroll,
   )
   useLayoutEffect(() => {
     const area = pageAreaRef.current
     if (!loaded || !area || mode !== 'scroll' || !openingAtEnd) return
-    area.scrollTop = area.scrollHeight
-  }, [loaded, mode, openingAtEnd])
+    programmaticScroll(() => {
+      area.scrollTop = area.scrollHeight
+    })
+  }, [loaded, mode, openingAtEnd, programmaticScroll])
 
   // How large a page to ask for — `pageSize.ts` holds the rule and the
   // measurement behind it. `1 / view.w` is the magnification: `view` is a
@@ -2235,13 +2841,7 @@ function App({
   // other page does: the page read in the cell its reading order puts first.
   // Declared above the `!session` guard so the prefetch effect below warms the
   // companion's neighbours and re-runs when entering or leaving compare mode.
-  const companion =
-    layout === 'compare' && session
-      ? session.editions[
-          (session.editions.indexOf(session.state.viewing) + 1) %
-            session.editions.length
-        ]
-      : undefined
+  const companion = session ? compareCompanion(session, layout) : undefined
   const companionRef = useLatest(companion)
 
   // Warms the browser's own cache for the slots `modules/prefetch.ts`'s
@@ -2555,7 +3155,11 @@ function App({
       borrowPrefs,
     )
     const ready = () => {
-      if (mode === 'scroll' && openingAtEnd) area.scrollTop = area.scrollHeight
+      if (mode === 'scroll' && openingAtEnd) {
+        programmaticScroll(() => {
+          area.scrollTop = area.scrollHeight
+        })
+      }
       stageResult.current = 'ready'
       stageCallbacks.current.onReady?.()
     }
@@ -2581,7 +3185,15 @@ function App({
         })
       },
     )
-  }, [staged, failure, session, borrowPrefs, mode, openingAtEnd])
+  }, [
+    staged,
+    failure,
+    session,
+    borrowPrefs,
+    mode,
+    openingAtEnd,
+    programmaticScroll,
+  ])
   useEffect(() => {
     const area = pageAreaRef.current
     if (staged || !loaded || area === null || toldDrawn.current) return
@@ -2676,6 +3288,7 @@ function App({
   // the viewed edition and commits authority there.
   function take(slot: number) {
     if (!interactive) return
+    clearConflictBanner()
     setEndAttempt((count) => count + 1)
     setSession((prev) =>
       prev
@@ -2689,10 +3302,129 @@ function App({
   // chose, not another edition to peek at and return from.
   function goToSlot(slot: number) {
     if (!interactive) return
+    if (conflictBannerRef.current) {
+      const current = sessionRef.current
+      if (
+        current &&
+        current.state.authority === current.state.viewing &&
+        current.state.slot === slot
+      ) {
+        dismissConflictBanner()
+        return
+      }
+      clearConflictBanner()
+    }
     setEndAttempt((count) => count + 1)
     setSession((prev) =>
       prev ? { ...prev, state: navigate(prev.state, slot) } : prev,
     )
+  }
+
+  function acceptConflictOffer() {
+    const banner = conflictBannerRef.current
+    if (!banner) return
+    const restoreFocus = Boolean(
+      document.activeElement?.closest('.position-conflict-banner'),
+    )
+    clearConflictBanner()
+    writeProgress.cancel()
+    const current = sessionRef.current
+    if (!current) return
+    const { offered } = banner
+    const isBookFinish =
+      offered.end?.kind === 'epub' ||
+      detailRef.current?.editions.find((e) => e.key === offered.edition)
+        ?.book === true
+    if (isBookFinish) {
+      if (navContext?.navigator) {
+        navContext.navigator.push(`/book/${encodeURIComponent(work)}`)
+      } else if (restoreFocus) {
+        pageAreaRef.current?.focus({ preventScroll: true })
+      }
+      return
+    }
+    if (restoreFocus) {
+      pageAreaRef.current?.focus({ preventScroll: true })
+    }
+    const count = current.editions.includes(offered.edition)
+      ? current.resolver.slotCount(offered.edition)
+      : undefined
+    if (count === undefined || count <= 0) return
+    const targetSlot =
+      offered.end !== undefined
+        ? count - 1
+        : Math.max(0, Math.min(offered.slot, count - 1))
+    finishedEdition.current =
+      offered.end !== undefined ? offered.edition : undefined
+    if (
+      current.state.authority !== offered.edition ||
+      current.state.slot !== targetSlot
+    ) {
+      skipNextProgressWrite.current = true
+    }
+    if (
+      modeRef.current === 'scroll' &&
+      current.state.authority === offered.edition &&
+      current.state.slot === targetSlot &&
+      current.state.viewing === offered.edition
+    ) {
+      const area = pageAreaRef.current
+      const groups = groupedRef.current
+      const finalGroup = groups?.at(-1)
+      const group = groups?.find((g) => g.slots.includes(targetSlot))
+      const target =
+        group !== undefined
+          ? group === finalGroup
+            ? area?.querySelector<HTMLElement>('[data-comic-scroll-final]')
+            : area?.querySelector<HTMLElement>(
+                `[data-comic-scroll-slot="${group.slots[0]}"]`,
+              )
+          : targetSlot === count - 1
+            ? area?.querySelector<HTMLElement>('[data-comic-scroll-final]')
+            : area?.querySelector<HTMLElement>(
+                `[data-comic-scroll-slot="${targetSlot}"]`,
+              )
+      if (target) {
+        programmaticScroll(() => {
+          target.scrollIntoView({ block: 'start' })
+        })
+      }
+    }
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            state: {
+              authority: offered.edition,
+              slot: targetSlot,
+              viewing: offered.edition,
+            },
+            previous:
+              offered.edition === prev.previous
+                ? initialPrevious(prev.editions, offered.edition)
+                : prev.previous,
+          }
+        : prev,
+    )
+  }
+
+  function dismissConflictBanner() {
+    const banner = conflictBannerRef.current
+    if (!banner) return
+    const restoreFocus = Boolean(
+      document.activeElement?.closest('.position-conflict-banner'),
+    )
+    clearConflictBanner()
+    if (restoreFocus) {
+      pageAreaRef.current?.focus({ preventScroll: true })
+    }
+    writeProgress.cancel()
+    const position = currentOnScreenPosition(banner.fromEnd)
+    if (!position) return
+    void sendCheckedProgress(work, position, {
+      bypassBanner: true,
+      isRetry: true,
+    })
   }
 
   // The filmstrip's click job while `pending` is set. The slot→`Position`
@@ -3239,6 +3971,7 @@ function App({
       }),
     }
   }
+  comicEndViewRef.current = comicEndView
   // 1-based — `alt` text is read by a person (directly, or by a screen
   // reader), the same category `Gap`'s page numbers below fall into, so it
   // gets the same conversion at the same kind of boundary: the internal,
@@ -4097,6 +4830,7 @@ function App({
                 data-comic-scroll-slot={
                   g === finalGroup ? undefined : g.slots[0]
                 }
+                data-comic-scroll-final={g === finalGroup ? '' : undefined}
                 // Positioned, so each group's own overlay measures against the
                 // page in *this* group rather than the scrolling column.
                 style={{ position: 'relative' }}
@@ -4185,7 +4919,7 @@ function App({
           fresh={fresh}
           finished={finishedEdition}
           write={writeProgress}
-          enabled={interactive}
+          enabled={interactive && !conflictBanner}
         />
       )}
       {at && annotationsPrefs.reveal && notesPlacement === 'below' && (
@@ -4265,6 +4999,22 @@ function App({
           onCancel={() => {
             setPending(undefined)
             setCorrectionNotice(undefined)
+          }}
+        />
+      )}
+      {!staged && conflictBanner && (
+        <PositionConflictBanner
+          key={conflictBanner.key}
+          offer={conflictBanner.copy}
+          chromeVisible={chromeVisible}
+          onAccept={acceptConflictOffer}
+          onDismiss={dismissConflictBanner}
+          onDrawn={() => {
+            conflictBanner.saveSession.markOfferDrawn(
+              conflictBanner.offered,
+              conflictBanner.answer,
+              conflictBanner.refusedEdition,
+            )
           }}
         />
       )}

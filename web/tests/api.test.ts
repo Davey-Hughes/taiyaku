@@ -1,11 +1,16 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  type PutProgressResult,
+  type ServerPosition,
   Unauthenticated,
   WorkMissing,
   WorkNotFound,
   getJson,
   getNotes,
   getProgress,
+  getProgressPositions,
   getSidecar,
   getSidecarWithEtag,
   getTruth,
@@ -31,6 +36,28 @@ import {
   thumbUrl,
 } from '../src/api'
 import { deferred } from './support/async'
+
+interface PositionSavesWireContract {
+  wire: {
+    get: { positions: ServerPosition[] }
+    put: {
+      edition: string
+      slot: number
+      save: string
+      knew: Record<string, string[]>
+    }
+    refusedEmpty: { positions: ServerPosition[] }
+  }
+}
+
+function loadPositionSavesContract(): PositionSavesWireContract {
+  const contractPath = fileURLToPath(
+    new URL('../../docs/contracts/position-saves.json', import.meta.url),
+  )
+  return JSON.parse(
+    readFileSync(contractPath, 'utf8'),
+  ) as PositionSavesWireContract
+}
 
 describe('url building', () => {
   it('addresses a page by flat index', () => {
@@ -236,6 +263,128 @@ describe('network calls', () => {
     )
   })
 
+  it('getProgressPositions resolves to [] on a 204 (nothing recorded)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(null, { status: 204 })),
+    )
+
+    await expect(getProgressPositions('taiyaku')).resolves.toEqual([])
+  })
+
+  it('getProgressPositions resolves to [] on an empty positions array', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ positions: [] }), { status: 200 }),
+        ),
+    )
+
+    await expect(getProgressPositions('taiyaku')).resolves.toEqual([])
+  })
+
+  it('getProgressPositions returns every position newest-first with updated, end, and save intact (and allows omitted save)', async () => {
+    const contract = loadPositionSavesContract()
+    const legacy = {
+      positions: [{ edition: 'en', slot: 2, updated: '2026-12-16 08:00:00' }],
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(contract.wire.get), { status: 200 }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              positions: [
+                {
+                  edition: 'raw',
+                  slot: 8,
+                  updated: '2026-12-16 10:00:00',
+                  save: 's2',
+                  end: {
+                    kind: 'comic',
+                    at: { sha256: 'abc', nth: 0, page: 8 },
+                  },
+                },
+                {
+                  edition: 'en',
+                  slot: 3,
+                  updated: '2026-12-16 09:00:00',
+                  save: 's1',
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(legacy), { status: 200 }),
+        ),
+    )
+
+    await expect(getProgressPositions('taiyaku')).resolves.toStrictEqual(
+      contract.wire.get.positions,
+    )
+    await expect(getProgressPositions('taiyaku')).resolves.toStrictEqual([
+      {
+        edition: 'raw',
+        slot: 8,
+        updated: '2026-12-16 10:00:00',
+        save: 's2',
+        end: { kind: 'comic', at: { sha256: 'abc', nth: 0, page: 8 } },
+      },
+      {
+        edition: 'en',
+        slot: 3,
+        updated: '2026-12-16 09:00:00',
+        save: 's1',
+      },
+    ])
+    await expect(getProgressPositions('taiyaku')).resolves.toStrictEqual(
+      legacy.positions,
+    )
+  })
+
+  it('getProgressPositions rejects on a 500 carrying the server wording', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response('database unavailable', { status: 500 }),
+        ),
+    )
+
+    await expect(getProgressPositions('taiyaku')).rejects.toThrow(
+      /reading progress: 500 database unavailable/,
+    )
+  })
+
+  it('getProgressPositions rejects on malformed 200 JSON or missing positions array', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response('not json', { status: 200 }))
+        .mockResolvedValueOnce(new Response('{}', { status: 200 }))
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ positions: [{ edition: 'raw', slot: 1 }] }),
+            { status: 200 },
+          ),
+        ),
+    )
+
+    await expect(getProgressPositions('taiyaku')).rejects.toThrow()
+    await expect(getProgressPositions('taiyaku')).rejects.toThrow()
+    await expect(getProgressPositions('taiyaku')).rejects.toThrow()
+  })
+
   it('getProgress resolves to undefined on a 204 (nothing recorded)', async () => {
     // Response.ok is true for 204, so this only stays correct if the 204
     // check runs before the !res.ok check — reordering those two lines would
@@ -351,7 +500,9 @@ describe('network calls', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const progress = { edition: 'en-mono', slot: 12 }
-    await expect(putProgress('taiyaku', progress)).resolves.toBeUndefined()
+    await expect(putProgress('taiyaku', progress)).resolves.toEqual({
+      kind: 'saved',
+    })
 
     expect(fetchMock).toHaveBeenCalledWith('/api/works/taiyaku/progress', {
       method: 'PUT',
@@ -359,6 +510,162 @@ describe('network calls', () => {
       body: JSON.stringify(progress),
       keepalive: true,
     })
+  })
+
+  it('putProgress sends save and knew matching contract wire.put with keepalive and resolves saved on 204', async () => {
+    const contract = loadPositionSavesContract()
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result: PutProgressResult = await putProgress(
+      'taiyaku',
+      contract.wire.put,
+    )
+    expect(result).toEqual({ kind: 'saved' })
+    expect(fetchMock).toHaveBeenCalledWith('/api/works/taiyaku/progress', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(contract.wire.put),
+      keepalive: true,
+    })
+  })
+
+  it('putProgress returns conflict and positions on 409 (populated, wire.refusedEmpty, and omitted save)', async () => {
+    const contract = loadPositionSavesContract()
+    const legacy = {
+      positions: [{ edition: 'en', slot: 2, updated: '2026-12-16 08:00:00' }],
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(contract.wire.get), { status: 409 }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(contract.wire.refusedEmpty), {
+            status: 409,
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(legacy), { status: 409 }),
+        ),
+    )
+
+    await expect(
+      putProgress('taiyaku', { edition: 'en', slot: 12, save: 'p1', knew: {} }),
+    ).resolves.toStrictEqual({
+      kind: 'conflict',
+      positions: contract.wire.get.positions,
+    })
+    await expect(
+      putProgress('taiyaku', {
+        edition: 'en',
+        slot: 12,
+        save: 'p2',
+        knew: { en: ['w1'] },
+      }),
+    ).resolves.toStrictEqual({
+      kind: 'conflict',
+      positions: [],
+    })
+    await expect(
+      putProgress('taiyaku', { edition: 'en', slot: 12, save: 'p3', knew: {} }),
+    ).resolves.toStrictEqual({
+      kind: 'conflict',
+      positions: legacy.positions,
+    })
+  })
+
+  it.each([
+    ['invalid JSON', 'not-json'],
+    ['empty body', ''],
+    ['JSON null', 'null'],
+    ['JSON array', '[]'],
+    ['missing positions field', '{}'],
+    ['non-array positions field', '{"positions":"bad"}'],
+    ['null item in positions', '{"positions":[null]}'],
+    ['missing edition', '{"positions":[{"slot":1,"updated":"now"}]}'],
+    ['missing slot', '{"positions":[{"edition":"en","updated":"now"}]}'],
+    [
+      'negative slot',
+      '{"positions":[{"edition":"en","slot":-1,"updated":"now"}]}',
+    ],
+    ['missing updated', '{"positions":[{"edition":"en","slot":1}]}'],
+    [
+      'non-string save',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","save":123}]}',
+    ],
+    [
+      'malformed end',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","end":"done"}]}',
+    ],
+    [
+      'unknown end kind',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","end":{"kind":"other"}}]}',
+    ],
+    [
+      'non-object at',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","at":"bad"}]}',
+    ],
+    [
+      'empty at object',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","at":{}}]}',
+    ],
+    [
+      'negative at.nth',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","at":{"sha256":"abc","nth":-1,"page":0}}]}',
+    ],
+    [
+      'fractional at.page',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","at":{"sha256":"abc","nth":0,"page":1.5}}]}',
+    ],
+    [
+      'invalid at.half',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","at":{"sha256":"abc","nth":0,"page":0,"half":"middle"}}]}',
+    ],
+    [
+      'malformed comic end.at',
+      '{"positions":[{"edition":"en","slot":1,"updated":"now","end":{"kind":"comic","at":{"sha256":123,"nth":0,"page":0}}}]}',
+    ],
+  ])(
+    'putProgress throws on 409 with %s rather than returning empty positions',
+    async (_, body) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(new Response(body, { status: 409 })),
+      )
+
+      await expect(
+        putProgress('taiyaku', {
+          edition: 'en',
+          slot: 12,
+          save: 'p1',
+          knew: {},
+        }),
+      ).rejects.toThrow()
+    },
+  )
+
+  it('putProgress rejects on 422 and 500 with server wording', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response('invalid save id', { status: 422 }))
+        .mockResolvedValueOnce(
+          new Response('database is locked', { status: 500 }),
+        ),
+    )
+
+    await expect(
+      putProgress('taiyaku', { edition: 'en', slot: 1, save: 'bad' }),
+    ).rejects.toThrow(/writing progress: 422 invalid save id/)
+    await expect(
+      putProgress('taiyaku', { edition: 'en', slot: 1, save: 'p1' }),
+    ).rejects.toThrow(/writing progress: 500 database is locked/)
   })
 
   // The server places a position by the page it names ahead of its slot, so a
@@ -626,6 +933,7 @@ describe('being signed out', () => {
       ['listWorks', () => listWorks()],
       ['getSidecar', () => getSidecar('t')],
       ['getProgress', () => getProgress('t')],
+      ['getProgressPositions', () => getProgressPositions('t')],
       ['putProgress', () => putProgress('t', { edition: 'raw', slot: 0 })],
       ['getNotes', () => getNotes('t')],
       ['getTruth', () => getTruth('t')],
@@ -884,6 +1192,7 @@ describe('being signed out is routed once, from one place', () => {
       ['listWorks', () => listWorks()],
       ['getSidecar', () => getSidecar('t')],
       ['getProgress', () => getProgress('t')],
+      ['getProgressPositions', () => getProgressPositions('t')],
       ['putProgress', () => putProgress('t', { edition: 'raw', slot: 0 })],
       ['getNotes', () => getNotes('t')],
       ['putNotes', () => putNotes('t', 'tag', { work: 't', notes: [] })],
@@ -1135,6 +1444,107 @@ describe('progressSaved', () => {
     answers[1].reject(new TypeError('Failed to fetch'))
     await failed
     await settledYet(failed)
+    expect(progressSavesOut()).toBe(0)
+  })
+
+  it('settles cleanly in savesOut when a 409 conflict arrives, waiting for its body and ordering afterPending', async () => {
+    const first = deferred<Response>()
+    const followUp = deferred<Response>()
+    const fetch = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(followUp.promise)
+    vi.stubGlobal('fetch', fetch)
+
+    const p1 = putProgress('w', {
+      edition: 'raw',
+      slot: 1,
+      save: 'p1',
+      knew: {},
+    })
+    const p2 = putProgress(
+      'w',
+      { edition: 'raw', slot: 2, save: 'p2', knew: { raw: ['w2'] } },
+      { afterPending: true },
+    )
+    const waited = progressSaved()
+    let body!: ReadableStreamDefaultController<Uint8Array>
+    try {
+      first.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              body = controller
+              loose.push(() => {
+                try {
+                  controller.close()
+                } catch {
+                  // Closed by the test already.
+                }
+              })
+            },
+          }),
+          { status: 409 },
+        ),
+      )
+
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(await settledYet(waited)).toBe(false)
+
+      body.enqueue(
+        new TextEncoder().encode(
+          JSON.stringify({
+            positions: [
+              {
+                edition: 'raw',
+                slot: 4,
+                updated: '2026-12-16 09:00:00',
+                save: 'w2',
+              },
+            ],
+          }),
+        ),
+      )
+      body.close()
+
+      await expect(p1).resolves.toEqual({
+        kind: 'conflict',
+        positions: [
+          {
+            edition: 'raw',
+            slot: 4,
+            updated: '2026-12-16 09:00:00',
+            save: 'w2',
+          },
+        ],
+      })
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(await settledYet(waited)).toBe(false)
+
+      followUp.resolve(saved())
+      await expect(p2).resolves.toEqual({ kind: 'saved' })
+      await expect(waited).resolves.toBeUndefined()
+      expect(progressSavesOut()).toBe(0)
+    } finally {
+      first.resolve(saved())
+      followUp.resolve(saved())
+    }
+  })
+
+  it('settles cleanly in savesOut when a 409 carries malformed JSON', async () => {
+    const answers = heldFetch()
+    const sent = putProgress('w', {
+      edition: 'raw',
+      slot: 1,
+      save: 'p1',
+      knew: {},
+    })
+    const failed = expect(sent).rejects.toThrow()
+    const waited = progressSaved()
+
+    answers[0].resolve(new Response('not json', { status: 409 }))
+    await failed
+    await expect(waited).resolves.toBeUndefined()
     expect(progressSavesOut()).toBe(0)
   })
 })

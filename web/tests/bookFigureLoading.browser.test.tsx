@@ -472,7 +472,9 @@ describe('the rendered book end', () => {
         expect(await until(() => showsBookEnd(text, 'ja'))).toBe(true)
         await settled()
         rerender(null)
-        expect(writes()).toEqual([{ edition: 'ja', slot: 0, end }])
+        expect(writes()).toEqual([
+          expect.objectContaining({ edition: 'ja', slot: 0, end }),
+        ])
       } finally {
         await held.dispose()
       }
@@ -522,11 +524,11 @@ describe('the rendered book end', () => {
         rerender(null)
         await settled()
         expect(writes().filter((write) => write.end)).toEqual([
-          {
+          expect.objectContaining({
             edition: 'en',
             slot: 0,
             end: { kind: 'epub', revision: 'figure-1600' },
-          },
+          }),
         ])
       } finally {
         await held.dispose()
@@ -595,7 +597,9 @@ describe('the rendered book end', () => {
       ).toBe(image)
       await act(() => new Promise((done) => setTimeout(done, 1150)))
       expect(scrolled).toHaveBeenCalledTimes(1)
-      expect(writes()).toEqual([{ edition: 'en', slot: 0, end }])
+      expect(writes()).toEqual([
+        expect.objectContaining({ edition: 'en', slot: 0, end }),
+      ])
     },
   )
 
@@ -650,7 +654,9 @@ describe('the rendered book end', () => {
       await pressed('PageDown')
       expect(onScreen(text, image)).toBe(true)
       await act(() => new Promise((done) => setTimeout(done, 1150)))
-      expect(writes()).toEqual([{ edition: 'en', slot: 0 }])
+      expect(writes()).toEqual([
+        expect.objectContaining({ edition: 'en', slot: 0 }),
+      ])
       if (outcome === 'switch') await pressed(' ')
       if (outcome === 'leave') rerender(null)
       if (outcome === 'resize') {
@@ -670,10 +676,14 @@ describe('the rendered book end', () => {
       rerender(null)
       await settled()
       expect(writes().filter((write) => write.end)).toEqual(
-        outcome === 'load' ? [{ edition: 'en', slot: 0, end }] : [],
+        outcome === 'load'
+          ? [expect.objectContaining({ edition: 'en', slot: 0, end })]
+          : [],
       )
       if (outcome === 'switch') {
-        expect(writes().at(-1)).toEqual({ edition: 'ja', slot: 0 })
+        expect(writes().at(-1)).toEqual(
+          expect.objectContaining({ edition: 'ja', slot: 0 }),
+        )
       }
     },
   )

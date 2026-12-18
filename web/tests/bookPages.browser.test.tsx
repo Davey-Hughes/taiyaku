@@ -1187,7 +1187,7 @@ describe('vertical scrolled wheel input while a font is loading', () => {
         .map(([, init]) => JSON.parse(String(init?.body)))
       expect({ shown: topBlock(text), saved }).toEqual({
         shown: moved ? destination : startingBlock,
-        saved: moved ? [{ edition: 'ja', slot }] : [],
+        saved: moved ? [{ edition: 'ja', slot, save: expect.any(String) }] : [],
       })
     },
   )

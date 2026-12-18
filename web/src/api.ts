@@ -6,6 +6,7 @@
  * fetching them into memory first would defeat both.
  */
 import type { NotesDoc } from './notes'
+import type { KnewMap } from './positionSaves'
 import type { At } from './resolver'
 import type { TruthDoc } from './truth'
 
@@ -543,12 +544,73 @@ export interface StoredProgress {
 }
 
 /** One position per edition, as the server stores them. */
-interface ServerPosition extends StoredProgress {
+export interface ServerPosition extends StoredProgress {
   updated: string
+  save?: string
+}
+
+export interface PutProgressBody extends StoredProgress {
+  save?: string
+  knew?: KnewMap
+}
+
+export type PutProgressResult =
+  | { kind: 'saved' }
+  | { kind: 'conflict'; positions: ServerPosition[] }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+}
+
+function isAt(value: unknown): value is At {
+  if (!isRecord(value)) return false
+  if (typeof value.sha256 !== 'string') return false
+  if (!isNonNegativeInt(value.nth) || !isNonNegativeInt(value.page))
+    return false
+  if (
+    value.half !== undefined &&
+    value.half !== 'left' &&
+    value.half !== 'right'
+  )
+    return false
+  return true
+}
+
+function isEndObservation(end: unknown): end is EndObservation {
+  if (!isRecord(end)) return false
+  if (end.kind === 'comic') return isAt(end.at)
+  if (end.kind === 'epub') return typeof end.revision === 'string'
+  return false
+}
+
+function isServerPosition(item: unknown): item is ServerPosition {
+  if (!isRecord(item)) return false
+  if (typeof item.edition !== 'string' || item.edition.length === 0)
+    return false
+  if (!isNonNegativeInt(item.slot)) return false
+  if (typeof item.updated !== 'string') return false
+  if (item.save !== undefined && typeof item.save !== 'string') return false
+  if (item.at !== undefined && !isAt(item.at)) return false
+  if (item.end !== undefined && !isEndObservation(item.end)) return false
+  return true
+}
+
+function parsePositions(body: unknown, context: string): ServerPosition[] {
+  if (!isRecord(body) || !Array.isArray(body.positions)) {
+    throw new Error(`${context}: missing positions array`)
+  }
+  if (!body.positions.every(isServerPosition)) {
+    throw new Error(`${context}: malformed position entry`)
+  }
+  return body.positions
 }
 
 /**
- * `undefined` where nothing is recorded — the server answers 204, not 404.
+ * `[]` where nothing is recorded — the server answers 204, not 404.
  *
  * The server answers **every** edition's position, newest first. The reader
  * resumes into the head: it opens one edition at a time, and the most recently
@@ -556,15 +618,20 @@ interface ServerPosition extends StoredProgress {
  * server-side — switching edition and coming back finds the place that
  * edition held.
  */
+export async function getProgressPositions(
+  work: string,
+): Promise<ServerPosition[]> {
+  const res = await request(`/api/works/${seg(work)}/progress`)
+  if (res.status === 204) return []
+  if (!res.ok)
+    throw new Error(`reading progress: ${res.status} ${await res.text()}`)
+  return parsePositions(await res.json(), 'reading progress')
+}
+
 export async function getProgress(
   work: string,
 ): Promise<StoredProgress | undefined> {
-  const res = await request(`/api/works/${seg(work)}/progress`)
-  if (res.status === 204) return undefined
-  if (!res.ok)
-    throw new Error(`reading progress: ${res.status} ${await res.text()}`)
-  const body = (await res.json()) as { positions?: ServerPosition[] }
-  const newest = body.positions?.[0]
+  const [newest] = await getProgressPositions(work)
   if (!newest) return undefined
   const { edition, slot, end } = newest
   return end === undefined ? { edition, slot } : { edition, slot, end }
@@ -589,9 +656,9 @@ export async function getProgress(
  */
 export function putProgress(
   work: string,
-  progress: StoredProgress,
+  progress: PutProgressBody,
   { afterPending = false }: { afterPending?: boolean } = {},
-): Promise<void> {
+): Promise<PutProgressResult> {
   // A volume handoff can flush a partial save and then send completion. The
   // partial save must not reach storage after completion, or vice versa on
   // a quick return and turn in the outgoing volume.
@@ -614,20 +681,30 @@ export function putProgress(
 
 async function sendProgress(
   work: string,
-  progress: StoredProgress,
-): Promise<void> {
+  progress: PutProgressBody,
+): Promise<PutProgressResult> {
   const res = await request(`/api/works/${seg(work)}/progress`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(progress),
     keepalive: true,
   })
+  if (res.status === 409) {
+    return {
+      kind: 'conflict',
+      positions: parsePositions(await res.json(), 'writing progress 409'),
+    }
+  }
   if (!res.ok)
     throw new Error(`writing progress: ${res.status} ${await res.text()}`)
+  return { kind: 'saved' }
 }
 
 /** The progress saves sent and not yet settled. */
-const savesOut = new Map<Promise<void>, { work: string; ordered: boolean }>()
+const savesOut = new Map<
+  Promise<PutProgressResult>,
+  { work: string; ordered: boolean }
+>()
 
 /**
  * Settles once every progress save sent before the call has settled; never

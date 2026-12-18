@@ -13,6 +13,7 @@ import { bSlots, fakeResolver, whole } from './support/fixtures'
 import {
   type FetchedNotes,
   type FetchedSidecar,
+  Unauthenticated,
   WorkMissing,
   WorkNotFound,
 } from '../src/api'
@@ -47,7 +48,7 @@ function scripted(over: Partial<StartupPorts> = {}) {
     },
     progress: async () => {
       calls.push('progress')
-      return undefined
+      return []
     },
     notes: async () => {
       calls.push('notes')
@@ -74,7 +75,7 @@ describe('openWork', () => {
 
   it('reads the sidecar for the slug it was given, not the first work listed', async () => {
     const sidecarFn = vi.fn(async () => ({ json: sidecar(), etag: '"v1"' }))
-    const progressFn = vi.fn(async () => undefined)
+    const progressFn = vi.fn(async () => [])
     const notesFn = vi.fn(async () => ({
       doc: { work: 'gotoubun-v03', notes: [] },
       etag: '"n1"',
@@ -93,16 +94,42 @@ describe('openWork', () => {
 
   it('starts at slot 0 of the hub with nothing recorded', async () => {
     const { ports } = scripted()
-    const { session } = await openWork(ports, 'gotoubun')
-    expect(session.state).toEqual({ authority: 'a', slot: 0, viewing: 'a' })
+    const opened = await openWork(ports, 'gotoubun')
+    expect(opened.session.state).toEqual({
+      authority: 'a',
+      slot: 0,
+      viewing: 'a',
+    })
+    expect(opened.positions).toEqual([])
+    expect(opened.progress).toBeUndefined()
   })
 
-  it('restores a stored position', async () => {
+  it('restores a stored position and exposes all positions with progress as the newest', async () => {
+    const positions = [
+      {
+        edition: 'b',
+        slot: 4,
+        updated: '2026-12-16 09:00:00',
+        save: 's2',
+      },
+      {
+        edition: 'a',
+        slot: 2,
+        updated: '2026-12-15 20:30:00',
+        save: 's1',
+      },
+    ]
     const { ports } = scripted({
-      progress: async () => ({ edition: 'b', slot: 4 }),
+      progress: async () => positions,
     })
-    const { session } = await openWork(ports, 'gotoubun')
-    expect(session.state).toEqual({ authority: 'b', slot: 4, viewing: 'b' })
+    const opened = await openWork(ports, 'gotoubun')
+    expect(opened.session.state).toEqual({
+      authority: 'b',
+      slot: 4,
+      viewing: 'b',
+    })
+    expect(opened.positions).toStrictEqual(positions)
+    expect(opened.progress).toStrictEqual(positions[0])
   })
 
   it('opens at the carried ending and seeds previous from the restored authority', async () => {
@@ -115,7 +142,9 @@ describe('openWork', () => {
         }),
       }),
       resolve: async () => fakeResolver({ en: whole(20), jp: whole(16) }, {}),
-      progress: async () => ({ edition: 'en', slot: 12 }),
+      progress: async () => [
+        { edition: 'en', slot: 12, updated: '2026-12-16 09:00:00' },
+      ],
     })
     const { session } = await openWork(ports, 'gotoubun', {
       carriedEdition: 'jp',
@@ -133,7 +162,9 @@ describe('openWork', () => {
    */
   it('drops a stored slot the edition no longer has', async () => {
     const { ports } = scripted({
-      progress: async () => ({ edition: 'b', slot: 400 }),
+      progress: async () => [
+        { edition: 'b', slot: 400, updated: '2026-12-16 09:00:00' },
+      ],
     })
     const { session } = await openWork(ports, 'gotoubun')
     expect(session.state).toEqual({ authority: 'b', slot: 0, viewing: 'b' })
@@ -505,6 +536,68 @@ describe('openWork', () => {
       },
     })
     await expect(openWork(ports, 'gotoubun')).rejects.toThrow('sidecar is down')
+  })
+
+  it('still opens at slot 0 of the hub with positions [] and progress undefined when the progress read fails with a non-Unauthenticated error', async () => {
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', record)
+    try {
+      const { ports } = scripted({
+        progress: async () => {
+          throw new Error('reading progress: 500 database is locked')
+        },
+      })
+      const opened = await openWork(ports, 'gotoubun')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(opened.session.state).toEqual({
+        authority: 'a',
+        slot: 0,
+        viewing: 'a',
+      })
+      expect(opened.positions).toEqual([])
+      expect(opened.progress).toBeUndefined()
+    } finally {
+      process.off('unhandledRejection', record)
+    }
+    expect(unhandled).toEqual([])
+  })
+
+  it('rejects with Unauthenticated when the progress read rejects with Unauthenticated', async () => {
+    const authErr = new Unauthenticated()
+    const { ports } = scripted({
+      progress: async () => {
+        throw authErr
+      },
+    })
+    await expect(openWork(ports, 'gotoubun')).rejects.toBe(authErr)
+  })
+
+  it('leaves no unhandled rejection when sidecar fails beside a progress Unauthenticated rejection', async () => {
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', record)
+    try {
+      const { ports } = scripted({
+        sidecar: async () => {
+          throw new Error('sidecar is down')
+        },
+        progress: async () => {
+          throw new Unauthenticated()
+        },
+      })
+      await expect(openWork(ports, 'gotoubun')).rejects.toThrow(
+        'sidecar is down',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    } finally {
+      process.off('unhandledRejection', record)
+    }
+    expect(unhandled).toEqual([])
   })
 })
 

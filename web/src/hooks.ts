@@ -472,12 +472,17 @@ export function useScrollToCurrent(
   authority: string | undefined,
   slot: number | undefined,
   viewing: string | undefined,
+  onProgrammaticScroll?: (scroll: () => void) => void,
 ): React.RefObject<HTMLDivElement | null> {
   const current = useRef<HTMLDivElement>(null)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `authority`, `slot` and `viewing` are triggers, not closure reads — the body touches only `mode` and the ref, and exists to re-scroll when the position changes. Removing them, which is what this rule suggests, would leave scroll mode never following the reader.
+  const scrollCallback = useRef(onProgrammaticScroll)
+  scrollCallback.current = onProgrammaticScroll
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `authority`, `slot` and `viewing` are triggers, not closure reads — the body touches only `mode` and the refs, and exists to re-scroll when the position changes. Removing them, which is what this rule suggests, would leave scroll mode never following the reader.
   useEffect(() => {
     if (mode !== 'scroll') return
-    current.current?.scrollIntoView({ block: 'start' })
+    const scroll = () => current.current?.scrollIntoView({ block: 'start' })
+    if (scrollCallback.current) scrollCallback.current(scroll)
+    else scroll()
   }, [mode, authority, slot, viewing])
   return current
 }

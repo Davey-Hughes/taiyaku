@@ -202,8 +202,8 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 6914 tests, plus 7,700 in `web/`'s TypeScript — 2,627 in the `node`
-project and 5,073 in the `jsdom` one — and 3,882 cases run across 87 files
+Six crates, 6914 tests, plus 7,812 in `web/`'s TypeScript — 2,694 in the `node`
+project and 5,118 in the `jsdom` one — and 3,882 cases run across 87 files
 (99 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 56 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,

@@ -42,7 +42,7 @@ import { ringOf } from './support/ring'
 
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
-  getProgress: vi.fn(),
+  getProgressPositions: vi.fn(),
   getNotes: vi.fn(),
   putNotes: vi.fn(),
   putProgress: vi.fn(),
@@ -75,7 +75,7 @@ vi.mock('../src/resolver', () => ({
 vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getSidecarWithEtag: ports.getSidecarWithEtag,
-  getProgress: ports.getProgress,
+  getProgressPositions: ports.getProgressPositions,
   getNotes: ports.getNotes,
   putNotes: ports.putNotes,
   putProgress: ports.putProgress,
@@ -164,12 +164,14 @@ beforeEach(() => {
     }),
     etag: 's1',
   })
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 2, updated: 'now' },
+  ])
   ports.getNotes.mockResolvedValue({
     doc: { work: WORK, notes: [] },
     etag: 'n1',
   })
-  ports.putProgress.mockResolvedValue(undefined)
+  ports.putProgress.mockResolvedValue({ kind: 'saved' })
   ports.logout.mockResolvedValue(undefined)
   ports.listKeys.mockResolvedValue([])
   ports.listSessions.mockResolvedValue([])
@@ -328,7 +330,10 @@ describe('comic progress follows the presented end', () => {
       if (status === 200) {
         expect(loaded(5)).toBe(true)
         await until(() => ports.putProgress.mock.calls.length === 1)
-        expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+        expect(ports.putProgress).toHaveBeenCalledWith(
+          WORK,
+          expect.objectContaining(finished),
+        )
       } else {
         expect(image(5)?.naturalWidth).toBe(0)
         act(() => window.dispatchEvent(new Event('pagehide')))
@@ -359,14 +364,20 @@ describe('comic progress follows the presented end', () => {
     await wheel(9000)
     await until(() => loaded(5))
     await until(() => ports.putProgress.mock.calls.length === 1)
-    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenLastCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
     await wheel(-9000)
     await until(() => ports.putProgress.mock.calls.length === 2)
-    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
-      edition: 'raw',
-      slot: 0,
-      at: { sha256: 'raw', nth: 0, page: 0 },
-    })
+    expect(ports.putProgress).toHaveBeenLastCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 0,
+        at: { sha256: 'raw', nth: 0, page: 0 },
+      }),
+    )
     await wheel(900)
     await until(() => document.querySelector('.page-area')!.scrollTop > 0)
     act(() => window.dispatchEvent(new Event('pagehide')))
@@ -379,7 +390,9 @@ describe('comic progress follows the presented end', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'scroll' }),
     )
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     await reader(800, 600)
     const area = document.querySelector<HTMLElement>('.page-area')!
     await until(() => loaded(5))
@@ -390,7 +403,10 @@ describe('comic progress follows the presented end', () => {
     await wheel(250)
     await until(() => ports.putProgress.mock.calls.length === 1)
     expect(area.scrollTop).toBe(top)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 
   async function scrollReaderAtEnd() {
@@ -420,7 +436,9 @@ describe('comic progress follows the presented end', () => {
       await serveComicArtwork()
       localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
       ports.workDetail.mockResolvedValue({ ...WORK_DETAIL, series })
-      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'raw', slot: 5, updated: 'now' },
+      ])
       const request = vi.fn()
       await reader(800, 600, undefined, undefined, request)
       const area = await scrollReaderAtEnd()
@@ -432,7 +450,10 @@ describe('comic progress follows the presented end', () => {
         .element(page.getByText(notice, { exact: true }).first())
         .toBeVisible()
       await expect.poll(() => ports.putProgress.mock.calls.length).toBe(1)
-      expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+      expect(ports.putProgress).toHaveBeenCalledWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
       expect(request).not.toHaveBeenCalled()
     },
   )
@@ -440,7 +461,9 @@ describe('comic progress follows the presented end', () => {
   it('leaves progress untouched when a PageDown handoff is cancelled or never promoted', async () => {
     await serveComicArtwork()
     localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     ports.oneSeries.mockResolvedValue({
       series: { ...SERIES_DETAIL, works: 2, editions: 4, unread: 1 },
       works: [
@@ -516,7 +539,9 @@ describe('comic progress follows the presented end', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'scroll' }),
     )
-    ports.getProgress.mockResolvedValue(finished)
+    ports.getProgressPositions.mockResolvedValue([
+      { ...finished, updated: 'now' },
+    ])
     await reader(800, 600)
     const area = await scrollReaderAtEnd()
     const bottom = area.scrollTop
@@ -594,11 +619,16 @@ describe('comic progress follows the presented end', () => {
     expect(ports.putProgress).not.toHaveBeenCalled()
     await wheel(250)
     await until(() => ports.putProgress.mock.calls.length === 1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 
   it('keeps committed navigation eligible until the scroll target comes into view and loads', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 'now' },
+    ])
     const { area, end, last } = await pendingScrollEnd(1650)
     end.style.minHeight = '350px'
     expect(end.getBoundingClientRect().top).toBeGreaterThan(
@@ -614,7 +644,10 @@ describe('comic progress follows the presented end', () => {
     last.resolve(200)
     await until(() => loaded(5))
     await until(() => ports.putProgress.mock.calls.length === 1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 })
 
@@ -1591,7 +1624,9 @@ async function readerInAGap() {
     'taiyaku.prefs.borrow',
     JSON.stringify({ enabled: false }),
   )
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 5, updated: 'now' },
+  ])
   const pairs: Record<string, number> = {}
   for (let i = 0; i < 5; i++) {
     pairs[`raw|en|${i}`] = i
@@ -2553,7 +2588,9 @@ describe('O216: a drag of the strip, then a key', () => {
       }),
       etag: 's1',
     })
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 30 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 30, updated: 'now' },
+    ])
     ports.workDetail.mockResolvedValue({
       id: 1,
       slug: WORK,

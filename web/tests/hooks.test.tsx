@@ -704,4 +704,28 @@ describe('useScrollToCurrent', () => {
     p.render({ mode: 'scroll', slot: 150 })
     expect(p.scrolled).toEqual([{ block: 'start' }])
   })
+
+  it('routes programmatic scrolls through onProgrammaticScroll when provided', () => {
+    const wrapped: string[] = []
+    const scrolled: unknown[] = []
+    const p = probe(
+      (at: At) => {
+        const ref = useScrollToCurrent(at.mode, 'ja', at.slot, 'ja', (fn) => {
+          wrapped.push('before')
+          fn()
+          wrapped.push('after')
+        })
+        const el = document.createElement('div')
+        el.scrollIntoView = (arg?: unknown) => void scrolled.push(arg)
+        ref.current = el
+        return ref
+      },
+      { mode: 'scroll', slot: 0 },
+    )
+    expect(wrapped).toEqual(['before', 'after'])
+    expect(scrolled).toEqual([{ block: 'start' }])
+    p.render({ mode: 'scroll', slot: 1 })
+    expect(wrapped).toEqual(['before', 'after', 'before', 'after'])
+    expect(scrolled).toEqual([{ block: 'start' }, { block: 'start' }])
+  })
 })

@@ -3156,7 +3156,7 @@ describe('a font completing in vertical text', () => {
       )
       expect({ shown: shown.first, saved }).toEqual({
         shown: turned.first,
-        saved: [{ edition: 'ja', slot }],
+        saved: [expect.objectContaining({ edition: 'ja', slot })],
       })
     },
   )
@@ -3298,7 +3298,9 @@ describe('a font completing in vertical text', () => {
         JSON.parse(String(init?.body)),
       )
       const moved = scenario === 'landing' || scenario === 'font at target'
-      expect(saved).toEqual(moved ? [{ edition: 'ja', slot: 14 }] : [])
+      expect(saved).toEqual(
+        moved ? [expect.objectContaining({ edition: 'ja', slot: 14 })] : [],
+      )
     },
   )
 
@@ -3397,7 +3399,9 @@ describe('a font completing in vertical text', () => {
       }).toEqual({
         top: landing,
         intendedVisible: true,
-        saved: [{ edition: 'ja', slot: repeat ? 18 : 14 }],
+        saved: [
+          expect.objectContaining({ edition: 'ja', slot: repeat ? 18 : 14 }),
+        ],
       })
     },
   )
@@ -3507,7 +3511,11 @@ describe('a font completing in vertical text', () => {
       const saved = progressSent().map(([, init]) =>
         JSON.parse(String(init?.body)),
       )
-      expect(saved).toEqual(clamp && !moves ? [] : [{ edition: 'ja', slot }])
+      expect(saved).toEqual(
+        clamp && !moves
+          ? []
+          : [expect.objectContaining({ edition: 'ja', slot })],
+      )
     },
   )
 
@@ -3550,7 +3558,7 @@ describe('a font completing in vertical text', () => {
     )
     expect({ shown: shown.first, saved }).toEqual({
       shown: turned.first,
-      saved: [{ edition: 'ja', slot }],
+      saved: [expect.objectContaining({ edition: 'ja', slot })],
     })
   })
 
@@ -4432,15 +4440,17 @@ describe('reopening a paged book returns to the page it was left on', () => {
         await pressed('PageDown')
         expect(endInView(text)).toBe(false)
         await waitForSave()
-        expect(sentBody()).toEqual({ edition: 'en', slot: 0 })
+        expect(sentBody()).toMatchObject({ edition: 'en', slot: 0 })
+        expect(sentBody().end).toBeUndefined()
         await turnedUntil(text, endInView)
         expect(endInView(text)).toBe(true)
         await waitForSave()
-        expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
+        expect(sentBody()).toMatchObject({ edition: 'en', slot: 0, end })
         await pressed('PageUp')
         expect(endInView(text)).toBe(false)
         await leftAt(0)
-        expect(sentBody()).toEqual({ edition: 'en', slot: 0 })
+        expect(sentBody()).toMatchObject({ edition: 'en', slot: 0 })
+        expect(sentBody().end).toBeUndefined()
       })
 
       it(`reopens a valid ending read-only through reflow, paged=${paged}`, async () => {
@@ -4462,11 +4472,11 @@ describe('reopening a paged book returns to the page it was left on', () => {
       await entered(input)
       const top = text.scrollTop
       await waitForSave()
-      expect(sentBody()).toEqual({ edition: 'en', slot: LONG_LAST })
+      expect(sentBody()).toMatchObject({ edition: 'en', slot: LONG_LAST })
       await entered(input)
       expect(text.scrollTop).toBe(top)
       await leftAt(0)
-      expect(sentBody()).toEqual({ edition: 'en', slot: LONG_LAST })
+      expect(sentBody()).toMatchObject({ edition: 'en', slot: LONG_LAST })
       expect(progressSent()).toHaveLength(2)
     })
 
@@ -4491,12 +4501,13 @@ describe('reopening a paged book returns to the page it was left on', () => {
           ?.closest('.reader-bottom-bar'),
       ).toBe(bar)
       await waitForSave()
-      expect(sentBody()).toEqual({ edition: 'en', slot: 0 })
+      expect(sentBody()).toMatchObject({ edition: 'en', slot: 0 })
+      expect(sentBody().end).toBeUndefined()
       const top = text.scrollTop
       await pressed('Escape')
       expect(text.scrollTop).toBe(top)
       await leftAt(0)
-      expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
+      expect(sentBody()).toMatchObject({ edition: 'en', slot: 0, end })
     })
 
     it('does not restore stale evidence but proves a clamped turn on a short legacy position', async () => {
@@ -4512,7 +4523,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
       await pressed('PageDown')
       expect(short.scrollLeft).toBe(0)
       await leftAt(0)
-      expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
+      expect(sentBody()).toMatchObject({ edition: 'en', slot: 0, end })
     })
 
     it.each(['without a turn', 'after a no-op Slide'] as const)(
@@ -4570,7 +4581,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
         expect(progressSent()).toEqual([])
         await leftAt(0)
         expect(progressSent()).toHaveLength(1)
-        expect(sentBody()).toEqual({ edition: 'ja', slot: 0, end })
+        expect(sentBody()).toMatchObject({ edition: 'ja', slot: 0, end })
       },
     )
 
@@ -4604,7 +4615,11 @@ describe('reopening a paged book returns to the page it was left on', () => {
         await leftAt(0)
         expect(
           progressSent().map(([, init]) => JSON.parse(String(init?.body))),
-        ).toEqual(result === 'empty' ? [{ edition: 'en', slot: 0, end }] : [])
+        ).toEqual(
+          result === 'empty'
+            ? [expect.objectContaining({ edition: 'en', slot: 0, end })]
+            : [],
+        )
       },
     )
     // Paged, the last two blocks start a page, so both open on the last.
@@ -5070,7 +5085,9 @@ describe('the look-up’s own scroll, vertical and paged', () => {
       expect(onScreen(kept, 22)).toBe(true)
       const before = await leftAt(20)
       const withoutLookup = writes()
-      expect(withoutLookup).toEqual([{ edition: 'ja', slot: before }])
+      expect(withoutLookup).toEqual([
+        expect.objectContaining({ edition: 'ja', slot: before }),
+      ])
       const control = await reopenMatchPage(before)
       expect(onScreen(control, 22)).toBe(true)
       const reopened = shownPlace(control)
@@ -5091,7 +5108,9 @@ describe('the look-up’s own scroll, vertical and paged', () => {
         )
       }
       const left = await leftAt(20)
-      expect(writes()).toEqual(withoutLookup)
+      expect(writes()).toEqual([
+        expect.objectContaining({ edition: 'ja', slot: before }),
+      ])
       expect(left).toBe(before)
 
       const again = await reopenMatchPage(left)
@@ -5141,7 +5160,7 @@ describe('the look-up’s own scroll, vertical and paged', () => {
       expect({ shown, left, writes: writes() }).toEqual({
         shown: destination,
         left: slot,
-        writes: [{ edition: 'ja', slot }],
+        writes: [expect.objectContaining({ edition: 'ja', slot })],
       })
     },
   )
@@ -5264,7 +5283,7 @@ it.each(clampedDockedLookupCases)(
     expect({ wordVisible, left, writes: lookupProgress() }).toEqual({
       wordVisible: true,
       left: before,
-      writes: [{ edition: 'ja', slot: before }],
+      writes: [expect.objectContaining({ edition: 'ja', slot: before })],
     })
   },
 )
@@ -5277,7 +5296,7 @@ it.each(clampedDockedLookupCases)(
     const left = await leftAt(20)
     expect({ left, writes: lookupProgress() }).toEqual({
       left: before,
-      writes: [{ edition: 'ja', slot: before }],
+      writes: [expect.objectContaining({ edition: 'ja', slot: before })],
     })
   },
 )
@@ -5303,7 +5322,9 @@ it('keeps a docked lookup word in view when only the far end shrinks', async () 
   expect(placeOf(text)).toEqual(original)
   expect(visible()).toBe(true)
   expect(await leftAt(20)).toBe(before)
-  expect(lookupProgress()).toEqual([{ edition: 'ja', slot: before }])
+  expect(lookupProgress()).toEqual([
+    expect.objectContaining({ edition: 'ja', slot: before }),
+  ])
 })
 
 it.each([
@@ -5428,7 +5449,7 @@ it.each([
     expect({ shown, left, writes: lookupProgress() }).toEqual({
       shown: resized,
       left: moved.slot,
-      writes: [{ edition: 'ja', slot: moved.slot }],
+      writes: [expect.objectContaining({ edition: 'ja', slot: moved.slot })],
     })
   },
 )
