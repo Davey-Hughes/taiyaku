@@ -160,6 +160,16 @@ bookmark where you were reading. If you scroll the text, turn a page, or go
 to a different place with the panel open, the reader keeps and saves your
 new position even if the font is still loading.
 
+If another device or browser tab saved a newer place in this edition or
+finished the volume while the reader is open, your next save keeps that place
+on the server and shows a banner (`Continue from page …`, `Continue from …%`, or
+`Finished on another device. Go to the last page`). While the banner is open,
+nothing is saved; choose it to go there without overwriting the server (opening
+that edition's last page when finished in another edition), or close it, turn a
+page, or start a fresh scroll in scroll mode to stay where you are and save
+your place instead. When a volume is marked unread elsewhere, turning a page
+resends your current place automatically.
+
 In the series header, an administrator can open **Cover** and choose
 **Upload cover** or **Replace cover** to set artwork for the series.
 Choose **Reset to volume cover** to return to automatic series artwork.

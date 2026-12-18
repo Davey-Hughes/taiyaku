@@ -95,6 +95,7 @@ vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getNotes: vi.fn(),
   getProgress: vi.fn(),
+  getProgressPositions: vi.fn(),
   getSidecarWithEtag: vi.fn(),
   pageUrl: (_: string, edition: string, page: number) =>
     `data:image/png;base64,!${edition}-${page}`,
@@ -184,6 +185,7 @@ beforeEach(() => {
   window.scrollTo(0, 0)
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(api.getProgress).mockResolvedValue(undefined)
+  vi.mocked(api.getProgressPositions).mockResolvedValue([])
   vi.mocked(api.getNotes).mockResolvedValue({
     doc: { work: 'work-1', notes: [] },
     etag: '"n"',
@@ -758,6 +760,9 @@ function progressRoute(
 ) {
   const real = window.fetch.bind(window)
   vi.mocked(api.getProgress).mockImplementation(async () => held.current)
+  vi.mocked(api.getProgressPositions).mockImplementation(async () => [
+    { ...held.current, updated: 'now' },
+  ])
   const fetches = vi
     .spyOn(window, 'fetch')
     .mockImplementation(async (input, init) => {

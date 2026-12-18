@@ -888,7 +888,13 @@ it('finishes a fully drawn comic on an explicit Next after a passive backward la
   const at = { sha256: rawHash, nth: 0, page: 2 }
   expect(view.writes).toContainEqual({
     slug: 'reverse-1',
-    progress: { edition: 'raw', slot: 2, at, end: { kind: 'comic', at } },
+    progress: {
+      edition: 'raw',
+      slot: 2,
+      at,
+      end: { kind: 'comic', at },
+      save: expect.any(String),
+    },
   })
 })
 
@@ -934,6 +940,7 @@ it('carries a fully shown peek and saves its ending only on promotion', async ()
         slot: 2,
         at,
         end: { kind: 'comic', at },
+        save: expect.any(String),
       },
     },
   ])

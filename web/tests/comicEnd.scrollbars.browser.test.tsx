@@ -10,7 +10,7 @@ import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 
 const ports = vi.hoisted(() => ({
-  getProgress: vi.fn(),
+  getProgressPositions: vi.fn(),
   putProgress: vi.fn(),
 }))
 
@@ -52,7 +52,7 @@ beforeEach(() => {
     'taiyaku.prefs.layout',
     JSON.stringify({ mode: 'scroll' }),
   )
-  ports.putProgress.mockResolvedValue(undefined)
+  ports.putProgress.mockResolvedValue({ kind: 'saved' })
 })
 
 async function reader(last?: Promise<number>) {
@@ -106,7 +106,9 @@ async function positionWithoutInput(area: HTMLElement, top: number) {
 }
 
 it('observes a loaded ending reached by dragging the native scrollbar thumb', async () => {
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 0, updated: 'now' },
+  ])
   const area = await reader()
   expect(area.scrollTop).toBe(0)
   await positionWithoutInput(area, area.scrollHeight)
@@ -117,11 +119,11 @@ it('observes a loaded ending reached by dragging the native scrollbar thumb', as
     .toBe(area.scrollHeight)
   await expect
     .poll(() => ports.putProgress.mock.calls)
-    .toEqual([[work, finish]])
+    .toEqual([[work, expect.objectContaining(finish)]])
 })
 
 it('replaces a saved finish after dragging the native scrollbar thumb away', async () => {
-  ports.getProgress.mockResolvedValue(finish)
+  ports.getProgressPositions.mockResolvedValue([{ ...finish, updated: 'now' }])
   const area = await reader()
   // Restore selects the last group's start. Put its thumb at the bottom before
   // grabbing it.
@@ -134,17 +136,19 @@ it('replaces a saved finish after dragging the native scrollbar thumb away', asy
     .toEqual([
       [
         work,
-        {
+        expect.objectContaining({
           edition: 'raw',
           slot: 0,
           at: { sha256: 'raw', nth: 0, page: 0 },
-        },
+        }),
       ],
     ])
 })
 
 it('discards a thumb visit to the ending when the reader leaves before the final image loads', async () => {
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 0, updated: 'now' },
+  ])
   const last = deferred<number>()
   const area = await reader(last.promise)
   const finalImage = area.querySelector<HTMLImageElement>('img[alt="page 6"]')!
