@@ -48,7 +48,7 @@ A source's password, API key and session cookies go only to that source's own se
 - If the source's address is http, they also go to https on the same host, at the same port number or at 443. Any other port counts as another server, because one machine can run several services.
 - A redirect to another server, or from https to http, drops them. A sign-in or download that fails for that reason asks you to check the source's address.
 - When you change a source's server, user name or password, its running downloads stop before the change is saved. After a change of user name or password they start again with the new one; after a change of server they stay paused, and its waiting downloads are paused too. The refresh that follows gives each download whose book it finds the new address. Resume it after that; it starts over there. A refresh can also find a file at another path of the same server: a running download still finishes at the old path, and one that is paused starts over at the new path when you resume it.
-- Cookies are kept in memory only, and dropped when you edit or delete the source. Downloads carry no cookies: behind a gate that needs them, a book can be read but not downloaded.
+- Cookies are kept in memory only, and dropped when you edit or delete the source. Standard downloads continue indefinitely in the background. Behind a gate that needs cookies, downloads run in the source's in-memory session so they can finish brief switches away from the app, pause with resume data if iOS reclaims background time, and automatically resume from where they left off when you return to the app.
 
 ## What an EPUB can do
 

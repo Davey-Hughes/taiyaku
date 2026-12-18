@@ -2724,6 +2724,77 @@ struct OPDSClientTests {
         }
     }
 
+    @Test(.needsLoopback)
+    func testOPDSAdapterUsesInjectedThrowawaySessionPoolForCookieGate() async throws {
+        let cookieValue = "gate-\(UUID().uuidString)"
+        let server = try LoopbackHTTPServer { path, headers in
+            guard headers["cookie"]?.contains("GATE=\(cookieValue)") == true else {
+                return (
+                    302,
+                    [
+                        "Location": path,
+                        "Set-Cookie": "GATE=\(cookieValue); Path=/",
+                    ],
+                    Data()
+                )
+            }
+            return (
+                200,
+                ["Content-Type": "application/opds+json"],
+                Data(#"{"metadata":{"title":"Gated OPDS"}}"#.utf8)
+            )
+        }
+        defer { server.stop() }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let feedURL = baseURL.appendingPathComponent("opds/v2/catalog")
+        let unauthed = SourceAuthorization(headerValue: nil, sourceURL: feedURL, keepsCookies: true)
+        defer { AuthenticatedSessionPool.shared.invalidate(authHeader: unauthed) }
+
+        let throwaway = AuthenticatedSessionPool()
+        let adapter = OPDSAdapter(sessions: throwaway)
+        let (_, feed) = try await adapter.detectAndFetchFeed(
+            url: feedURL,
+            authHeader: unauthed,
+            allowCookies: true
+        )
+        #expect(feed.title == "Gated OPDS")
+        #expect(throwaway.hasCookies(for: feedURL, authHeader: unauthed))
+        #expect(!AuthenticatedSessionPool.shared.hasCookies(for: feedURL, authHeader: unauthed))
+        let sharedCookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
+        #expect(!sharedCookies.contains { $0.value == cookieValue })
+    }
+
+    @Test(.needsLoopback)
+    func testAuthenticatedSessionPoolHasCookiesReflectsOriginIsolationAndInvalidation() async throws {
+        let cookieValue = "pool-\(UUID().uuidString)"
+        let server = try LoopbackHTTPServer { _, _ in
+            (
+                200,
+                [
+                    "Content-Type": "application/opds+json",
+                    "Set-Cookie": "SESSION=\(cookieValue); Path=/",
+                ],
+                Data(#"{"metadata":{"title":"Pool"}}"#.utf8)
+            )
+        }
+        defer { server.stop() }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let feedURL = baseURL.appendingPathComponent("opds")
+        let otherOriginURL = URL(string: "http://127.0.0.1:\(server.port == 65535 ? 1 : server.port + 1)/opds")!
+        let auth = SourceAuthorization(headerValue: nil, sourceURL: feedURL, keepsCookies: true)
+        let pool = AuthenticatedSessionPool()
+
+        #expect(!pool.hasCookies(for: feedURL, authHeader: auth))
+        _ = try await pool.data(for: URLRequest(url: feedURL, authorization: auth), authHeader: auth)
+        #expect(pool.hasCookies(for: feedURL, authHeader: auth))
+        #expect(!pool.hasCookies(for: otherOriginURL, authHeader: auth))
+
+        pool.invalidate(authHeader: auth)
+        #expect(!pool.hasCookies(for: feedURL, authHeader: auth))
+    }
+
     // MARK: - Test Helpers
 
     private func authorization(_ headerValue: String, host: String) -> SourceAuthorization? {

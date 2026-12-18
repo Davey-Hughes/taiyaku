@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import Testing
@@ -7,7 +8,9 @@ import ZIPFoundation
 @testable import ArchiveReader
 @testable import CoreModels
 @testable import DownloadEngine
+import OPDSClient
 @testable import Storage
+import TestSupport
 
 private final class MutableClock: @unchecked Sendable {
     private let lock = NSLock()
@@ -143,7 +146,13 @@ private final class MockDownloadTransport: DownloadTransport, @unchecked Sendabl
         handler?(.progress(id: id, attempt: resolvedAttempt, bytesReceived: bytesReceived, totalBytes: totalBytes))
     }
 
-    func emitFinished(id: String, attempt: UInt64? = nil, temporaryFileURL: URL, statusCode: Int? = 200) {
+    func emitFinished(
+        id: String,
+        attempt: UInt64? = nil,
+        temporaryFileURL: URL,
+        statusCode: Int? = 200,
+        mimeType: String? = nil
+    ) {
         let (handler, resolvedAttempt): ((@Sendable (DownloadTransportEvent) -> Void)?, UInt64) = lock.withLock {
             let activeAttempt = _activeAttemptsByID[id]
             let resolved = attempt ?? activeAttempt ?? 0
@@ -153,7 +162,28 @@ private final class MockDownloadTransport: DownloadTransport, @unchecked Sendabl
             }
             return (eventHandler, resolved)
         }
-        handler?(.finished(id: id, attempt: resolvedAttempt, temporaryFileURL: temporaryFileURL, statusCode: statusCode))
+        handler?(
+            .finished(
+                id: id,
+                attempt: resolvedAttempt,
+                temporaryFileURL: temporaryFileURL,
+                statusCode: statusCode,
+                mimeType: mimeType
+            )
+        )
+    }
+
+    func emitSuspended(id: String, attempt: UInt64? = nil, resumeData: Data?) {
+        let (handler, resolvedAttempt): ((@Sendable (DownloadTransportEvent) -> Void)?, UInt64) = lock.withLock {
+            let activeAttempt = _activeAttemptsByID[id]
+            let resolved = attempt ?? activeAttempt ?? 0
+            if attempt == nil || attempt == activeAttempt {
+                _activeIDs.remove(id)
+                _activeAttemptsByID.removeValue(forKey: id)
+            }
+            return (eventHandler, resolved)
+        }
+        handler?(.suspended(id: id, attempt: resolvedAttempt, resumeData: resumeData))
     }
 
     func emitFailed(id: String, attempt: UInt64? = nil, reason: String, resumeData: Data? = nil) {
@@ -1743,8 +1773,8 @@ struct DownloadEngineTests {
         transport.setEventHandler { event in
             switch event {
             case let .failed(id, _, reason, _): outcomes.set(outcomes.get() + ["\(id): \(reason)"])
-            case let .finished(id, _, _, _): outcomes.set(outcomes.get() + ["\(id): finished"])
-            case .progress: break
+            case let .finished(id, _, _, _, _): outcomes.set(outcomes.get() + ["\(id): finished"])
+            case .progress, .suspended: break
             }
         }
         let session = makeStubbedSession()
@@ -2251,6 +2281,828 @@ struct DownloadEngineTests {
             entries.append(("OEBPS/Images/cover.png", coverImageData))
         }
         try makeValidZIP(at: url, entries: entries)
+    }
+
+    // MARK: - O921: HTML error classification, background wakeup chaining, and cookie-download expiration resume
+
+    @Test("HTML sign-in pages surface as web-page errors while non-HTML corruption stays ZIP failure and mislabelled ZIP succeeds")
+    @MainActor
+    func testHTMLSignInPageSurfacesAsWebPageInsteadOfZIPVerificationError() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let db = try DatabaseManager.inMemory()
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 4
+        )
+
+        // 1. text/html MIME type with non-ZIP body -> web page error.
+        let htmlByMime = tempDir.appendingPathComponent("signin-mime.tmp")
+        try Data("Sign in required".utf8).write(to: htmlByMime)
+        let id1 = try manager.enqueue(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/v1.cbz")!
+        )
+        transport.emitFinished(id: id1, temporaryFileURL: htmlByMime, statusCode: 200, mimeType: "text/html")
+
+        // 2. HTML body sniffed even when MIME type is application/octet-stream -> web page error.
+        let htmlByBody = tempDir.appendingPathComponent("signin-body.tmp")
+        try Data("  \n<!DOCTYPE html><html><body>Login</body></html>".utf8).write(to: htmlByBody)
+        let id2 = try manager.enqueue(
+            sourceID: "src", volumeID: "v2", editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/v2.cbz")!
+        )
+        transport.emitFinished(id: id2, temporaryFileURL: htmlByBody, statusCode: 200, mimeType: "application/octet-stream")
+
+        // 3. Non-HTML corrupt bytes -> ZIP verification failure.
+        let corrupt = tempDir.appendingPathComponent("corrupt.tmp")
+        try Data("not-a-zip-or-html".utf8).write(to: corrupt)
+        let id3 = try manager.enqueue(
+            sourceID: "src", volumeID: "v3", editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/v3.cbz")!
+        )
+        transport.emitFinished(id: id3, temporaryFileURL: corrupt, statusCode: 200, mimeType: "application/octet-stream")
+
+        // 4. Mislabelled valid ZIP served as text/html -> succeeds.
+        let validZIP = tempDir.appendingPathComponent("mislabelled.tmp")
+        try makeValidZIP(at: validZIP, entries: [("001.png", Data("page".utf8))])
+        let id4 = try manager.enqueue(
+            sourceID: "src", volumeID: "v4", editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/v4.cbz")!
+        )
+        transport.emitFinished(id: id4, temporaryFileURL: validZIP, statusCode: 200, mimeType: "text/html")
+
+        await manager.waitForPendingCommits()
+
+        #expect(manager.downloads[id1]?.state == .failed(reason: DownloadManager.webPageInsteadOfFileReason))
+        #expect(manager.downloads[id2]?.state == .failed(reason: DownloadManager.webPageInsteadOfFileReason))
+        #expect(manager.downloads[id3]?.state == .failed(reason: "Downloaded file failed ZIP archive verification"))
+        #expect(manager.downloads[id4]?.state.isCompleted == true)
+    }
+
+    @Test("Background wakeup starts the next queued background download before backgroundCompletionHandler fires")
+    @MainActor
+    func testBackgroundWakeupStartsNextQueuedDownloadBeforeCompletionHandlerFires() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bgConfig = URLSessionConfiguration.ephemeral
+        bgConfig.protocolClasses = [StubbedTransferProtocol.self]
+
+        let id1 = DownloadManager.downloadID(sourceID: "src", volumeID: "v1", editionKey: "raw")
+        let id2 = DownloadManager.downloadID(sourceID: "src", volumeID: "v2", editionKey: "raw")
+
+        let db = try DatabaseManager.inMemory()
+        let dlStore = DownloadStore(database: db)
+        try dlStore.enqueue(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            remoteURL: URL(string: "stub://never/v1.cbz")!
+        )
+        try dlStore.updateState(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            state: .downloading(bytesReceived: 10, totalBytes: 100)
+        )
+        try dlStore.enqueue(
+            sourceID: "src", volumeID: "v2", editionKey: "raw",
+            remoteURL: URL(string: "stub://never/v2.cbz")!
+        )
+
+        let bgTransport = BackgroundURLSessionTransport(
+            sessionIdentifier: "dev.taiyaku.test.wakeup.\(UUID().uuidString)",
+            stagingDirectory: tempDir.appendingPathComponent("StageWakeup", isDirectory: true),
+            configurationOverride: bgConfig
+        )
+        defer { bgTransport.invalidateAndCancel() }
+
+        let manager = DownloadManager(
+            downloadStore: dlStore,
+            transport: bgTransport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+
+        let zip1 = tempDir.appendingPathComponent("v1-finished.cbz")
+        try makeValidZIP(at: zip1, entries: [("001.png", Data("page-1".utf8))])
+
+        let session = makeStubbedSession()
+        defer { session.invalidateAndCancel() }
+        let task1 = session.downloadTask(with: URL(string: "stub://never/v1.cbz")!)
+        task1.taskDescription = id1
+
+        let wakeupSnapshot = TestLockedBox<(id1Completed: Bool, id2Started: Bool)?>(nil)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            bgTransport.handleEventsForBackgroundURLSession {
+                Task { @MainActor in
+                    let isOneDone = manager.downloads[id1]?.state.isCompleted == true
+                    let isTwoStarted: Bool
+                    if case .downloading? = manager.downloads[id2]?.state {
+                        isTwoStarted = manager.activeIDs == [id2]
+                    } else {
+                        isTwoStarted = false
+                    }
+                    wakeupSnapshot.set((isOneDone, isTwoStarted))
+                    continuation.resume()
+                }
+            }
+            bgTransport.urlSession(session, downloadTask: task1, didFinishDownloadingTo: zip1)
+            bgTransport.urlSessionDidFinishEvents(forBackgroundURLSession: session)
+        }
+
+        let observed = try #require(wakeupSnapshot.get())
+        #expect(observed.id1Completed == true)
+        #expect(observed.id2Started == true)
+    }
+
+    @Test("Suspended foreground cookie download preserves resumeData, stays queued in background, and auto-resumes on foreground")
+    @MainActor
+    func testSuspendedForegroundDownloadPreservesResumeDataAndAutoResumesOnForeground() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let db = try DatabaseManager.inMemory()
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+
+        let id = try manager.enqueue(
+            sourceID: "src",
+            volumeID: "v1",
+            editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/v1.cbz")!,
+            authHeader: SourceAuthorization(headerValue: nil, sourceURL: URL(string: "https://example.com")!, keepsCookies: true)
+        )
+        #expect(transport.startedRequests.count == 1)
+        #expect(transport.startedRequests[0].resumeData == nil)
+
+        let savedResumeData = Data("opaque-resume-token".utf8)
+        transport.emitSuspended(id: id, resumeData: savedResumeData)
+
+        // Must stay queued (not failed) and must NOT restart while still backgrounded.
+        #expect(manager.downloads[id]?.state == .queued)
+        #expect(manager.activeIDs.isEmpty)
+        manager.drainQueue()
+        #expect(transport.startedRequests.count == 1)
+
+        // Returning to foreground resumes automatically with the preserved resumeData.
+        manager.handleWillEnterForeground()
+        #expect(transport.startedRequests.count == 2)
+        #expect(transport.startedRequests[1].resumeData == savedResumeData)
+        if case .downloading? = manager.downloads[id]?.state {
+            // Expected.
+        } else {
+            Issue.record("Expected downloading state after foreground resume, got \(String(describing: manager.downloads[id]?.state))")
+        }
+    }
+
+    @Test("Cookie-gated foreground download acquires background task, yields resumeData on expiration, and resumes with Range and cookie", .needsLoopback)
+    @MainActor
+    func testCookieGatedForegroundDownloadExpirationProducesResumeDataAndResumesWithRangeAndCookie() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let zipURL = tempDir.appendingPathComponent("source.cbz")
+        try makeValidZIP(at: zipURL, entries: [("001.png", Data(repeating: 0x41, count: 65_536))])
+        let fullArchive = try Data(contentsOf: zipURL)
+        let splitPoint = fullArchive.count / 2
+
+        let server = try ResumableCookieGateServer(archive: fullArchive, pauseAtByte: splitPoint)
+        defer { server.stop() }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let bookURL = baseURL.appendingPathComponent("book.cbz")
+        let auth = try #require(SourceAuthorization(headerValue: nil, sourceURL: baseURL, keepsCookies: true))
+
+        // Warm the in-memory session pool with the gate cookie so the download routes to the foreground session.
+        let pool = AuthenticatedSessionPool()
+        let (_, warmResponse) = try await pool.data(
+            for: URLRequest(url: baseURL.appendingPathComponent("ping"), authorization: auth),
+            authHeader: auth
+        )
+        #expect((warmResponse as? HTTPURLResponse)?.statusCode == 200)
+        #expect(pool.hasCookies(for: bookURL, authHeader: auth))
+
+        let bgController = FakeBackgroundTaskController()
+        let transport = BackgroundURLSessionTransport(
+            sessionIdentifier: "dev.taiyaku.test.cookie-expire.\(UUID().uuidString)",
+            stagingDirectory: tempDir.appendingPathComponent("Stage", isDirectory: true),
+            configurationOverride: .ephemeral,
+            sessions: pool,
+            backgroundTaskController: bgController
+        )
+        defer { transport.invalidateAndCancel() }
+
+        let db = try DatabaseManager.inMemory()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+
+        let id = try manager.enqueue(
+            sourceID: "src",
+            volumeID: "v1",
+            editionKey: "raw",
+            remoteURL: bookURL,
+            authHeader: auth
+        )
+
+        // Wait until the first half of the file has been written to the client and the server is holding mid-stream.
+        for _ in 0..<250 {
+            if server.isHoldingFirstTransfer && manager.liveProgress(for: id).bytesReceived > 0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(bgController.beganNames == ["taiyaku.cookie-download"])
+        #expect(bgController.endedTokens.isEmpty)
+
+        // Simulate iOS reclaiming background execution time.
+        bgController.fireLatestExpiration()
+        server.releaseHold()
+
+        for _ in 0..<250 where manager.downloads[id]?.state != .queued || bgController.endedTokens.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(manager.downloads[id]?.state == .queued)
+        #expect(bgController.endedTokens.count == 1)
+
+        // Return to foreground: download auto-resumes with Range + Cookie and completes.
+        server.sendFullResponses = true
+        manager.handleWillEnterForeground()
+
+        for _ in 0..<250 where manager.downloads[id]?.state.isCompleted != true {
+            if case .failed(let reason)? = manager.downloads[id]?.state {
+                Issue.record("Unexpected download failure: \(reason)")
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(manager.downloads[id]?.state.isCompleted == true)
+        #expect(bgController.endedTokens.count == 2)
+
+        let bookRequests = server.requests.filter { $0.path == "/book.cbz" }
+        #expect(bookRequests.count == 2)
+        #expect(bookRequests.allSatisfy { $0.cookie?.contains("GATE=open") == true })
+        #expect(bookRequests.last?.rangeHeader?.hasPrefix("bytes=") == true)
+        let savedPath = try #require(manager.downloads[id]?.state.localPath)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: savedPath)) == fullArchive)
+    }
+
+    @Test("Stale background-task expiration is ignored after a newer foreground download acquires a token, and immediate expiration ends its token", .needsLoopback)
+    @MainActor
+    func testStaleBackgroundTaskExpirationIgnoredAfterNewerTaskAcquires() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let zipURL = tempDir.appendingPathComponent("source.cbz")
+        try makeValidZIP(at: zipURL, entries: [("001.png", Data(repeating: 0x42, count: 32_768))])
+        let fullArchive = try Data(contentsOf: zipURL)
+
+        let server = try ResumableCookieGateServer(archive: fullArchive, pauseAtByte: fullArchive.count / 2)
+        defer { server.stop() }
+        server.sendFullResponses = true
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let auth = try #require(SourceAuthorization(headerValue: nil, sourceURL: baseURL, keepsCookies: true))
+        let pool = AuthenticatedSessionPool()
+        _ = try await pool.data(for: URLRequest(url: baseURL.appendingPathComponent("ping"), authorization: auth), authHeader: auth)
+
+        let bgController = FakeBackgroundTaskController()
+        let transport = BackgroundURLSessionTransport(
+            sessionIdentifier: "dev.taiyaku.test.stale-exp.\(UUID().uuidString)",
+            stagingDirectory: tempDir.appendingPathComponent("Stage", isDirectory: true),
+            configurationOverride: .ephemeral,
+            sessions: pool,
+            backgroundTaskController: bgController
+        )
+        defer { transport.invalidateAndCancel() }
+
+        let db = try DatabaseManager.inMemory()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+
+        // Download 1 completes and releases token 1 (expiration handler index 0).
+        let id1 = try manager.enqueue(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            remoteURL: baseURL.appendingPathComponent("book1.cbz"),
+            authHeader: auth
+        )
+        for _ in 0..<250 where manager.downloads[id1]?.state.isCompleted != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(manager.downloads[id1]?.state.isCompleted == true)
+        #expect(bgController.endedTokens.count == 1)
+
+        // Download 2 pauses mid-stream holding token 2.
+        server.sendFullResponses = false
+        let id2 = try manager.enqueue(
+            sourceID: "src", volumeID: "v2", editionKey: "raw",
+            remoteURL: baseURL.appendingPathComponent("book2.cbz"),
+            authHeader: auth
+        )
+        for _ in 0..<250 where !server.isHoldingFirstTransfer || bgController.beganNames.count < 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Firing stale expiration handler from token 1 must NOT suspend download 2 or end token 2.
+        bgController.fireExpiration(at: 0)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(bgController.endedTokens.count == 1)
+        if case .downloading? = manager.downloads[id2]?.state {
+            // Expected: still downloading.
+        } else {
+            Issue.record("Stale expiration disrupted active download 2: \(String(describing: manager.downloads[id2]?.state))")
+        }
+
+        server.releaseHold()
+        for _ in 0..<250 where manager.downloads[id2]?.state.isCompleted != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(manager.downloads[id2]?.state.isCompleted == true)
+        #expect(bgController.endedTokens.count == 2)
+
+        // Part B: synchronous expiration firing inside beginBackgroundTask immediately ends token and suspends task.
+        server.sendFullResponses = false
+        bgController.expireSynchronouslyOnNextBegin = true
+        let id3 = try manager.enqueue(
+            sourceID: "src", volumeID: "v3", editionKey: "raw",
+            remoteURL: baseURL.appendingPathComponent("book3.cbz"),
+            authHeader: auth
+        )
+        for _ in 0..<250 where manager.downloads[id3]?.state != .queued || bgController.endedTokens.count < 3 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(manager.downloads[id3]?.state == .queued)
+        #expect(bgController.endedTokens.count == 3)
+        server.releaseHold()
+    }
+
+    @Test("Benign Set-Cookie with mid-stream network drop fails on background path without triggering foreground cookie fallback", .needsLoopback)
+    @MainActor
+    func testBenignSetCookieWithMidStreamNetworkDropDoesNotTriggerForegroundFallback() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let server = try MidStreamDropWithCookieServer()
+        defer { server.stop() }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let bookURL = baseURL.appendingPathComponent("book.cbz")
+        let auth = try #require(SourceAuthorization(headerValue: nil, sourceURL: baseURL, keepsCookies: true))
+        let pool = AuthenticatedSessionPool()
+        let bgController = FakeBackgroundTaskController()
+
+        let transport = BackgroundURLSessionTransport(
+            sessionIdentifier: "dev.taiyaku.test.midstream-drop.\(UUID().uuidString)",
+            stagingDirectory: tempDir.appendingPathComponent("Stage", isDirectory: true),
+            configurationOverride: .ephemeral,
+            sessions: pool,
+            backgroundTaskController: bgController
+        )
+        defer { transport.invalidateAndCancel() }
+
+        let db = try DatabaseManager.inMemory()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+
+        let id = try manager.enqueue(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            remoteURL: bookURL,
+            authHeader: auth
+        )
+
+        for _ in 0..<250 {
+            if case .failed? = manager.downloads[id]?.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard case .failed? = manager.downloads[id]?.state else {
+            Issue.record("Expected download to fail after mid-stream drop, got \(String(describing: manager.downloads[id]?.state))")
+            return
+        }
+        #expect(server.requestCount == 1)
+        #expect(!pool.hasCookies(for: bookURL, authHeader: auth))
+        #expect(bgController.beganNames.isEmpty)
+    }
+
+    @Test("continuedTask rejects cookie-flag mismatch and leavePaused drops stale resumeData on source address move", .needsLoopback)
+    @MainActor
+    func testContinuedTaskRejectsCookieFlagMismatchAndLeavePausedDropsResumeData() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Part A: produce real resumeData from a cookie-enabled request and verify continuedTask rejects cookie-less request.
+        let zipURL = tempDir.appendingPathComponent("source.cbz")
+        try makeValidZIP(at: zipURL, entries: [("001.png", Data(repeating: 0x43, count: 65_536))])
+        let fullArchive = try Data(contentsOf: zipURL)
+        let server = try ResumableCookieGateServer(archive: fullArchive, pauseAtByte: fullArchive.count / 2)
+        defer { server.stop() }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let bookURL = baseURL.appendingPathComponent("book.cbz")
+        let auth = try #require(SourceAuthorization(headerValue: nil, sourceURL: baseURL, keepsCookies: true))
+        let pool = AuthenticatedSessionPool()
+        _ = try await pool.data(for: URLRequest(url: baseURL.appendingPathComponent("ping"), authorization: auth), authHeader: auth)
+
+        let session = pool.session(for: auth)
+        let cookieRequest = URLRequest(url: bookURL, authorization: auth)
+        #expect(cookieRequest.httpShouldHandleCookies == true)
+        let task = session.downloadTask(with: cookieRequest)
+        task.resume()
+        for _ in 0..<250 where !server.isHoldingFirstTransfer || task.countOfBytesReceived == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let resumeData: Data? = await withCheckedContinuation { continuation in
+            task.cancel(byProducingResumeData: { continuation.resume(returning: $0) })
+        }
+        server.releaseHold()
+        let realResumeData = try #require(resumeData)
+
+        let dlRequest = DownloadRequest(id: "src:v1:raw", remoteURL: bookURL, authHeader: auth, resumeData: realResumeData)
+        var cookieLessRequest = cookieRequest
+        cookieLessRequest.httpShouldHandleCookies = false
+        let mismatched = BackgroundURLSessionTransport.continuedTask(for: dlRequest, sending: cookieLessRequest, in: session)
+        #expect(mismatched == nil)
+
+        let matched = BackgroundURLSessionTransport.continuedTask(for: dlRequest, sending: cookieRequest, in: session)
+        #expect(matched != nil)
+        matched?.cancel()
+
+        // Part B: changeSource(movesAddress: true) calls leavePaused and drops stale resumeData before a later resume.
+        let db = try DatabaseManager.inMemory()
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+        let id = try manager.enqueue(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            remoteURL: URL(string: "https://old.example/book.cbz")!
+        )
+        transport.emitSuspended(id: id, resumeData: Data("stale-resume".utf8))
+        #expect(manager.downloads[id]?.state == .queued)
+
+        _ = try await manager.changeSource("src", movesAddress: true) {}
+        #expect(manager.downloads[id]?.state == .paused)
+
+        try manager.resume(id: id)
+        #expect(transport.startedRequests.count == 2)
+        #expect(transport.startedRequests[1].resumeData == nil)
+    }
+
+    @Test("Late .suspended arriving after handleWillEnterForeground auto-resumes immediately, while a later background cycle parks again")
+    @MainActor
+    func testLateSuspendedEventAfterWillEnterForegroundAutoResumesImmediately() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let db = try DatabaseManager.inMemory()
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: db),
+            transport: transport,
+            downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+            maxConcurrentDownloads: 1
+        )
+
+        let id = try manager.enqueue(
+            sourceID: "src", volumeID: "v1", editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/v1.cbz")!
+        )
+        #expect(transport.startedRequests.count == 1)
+
+        // Foreground returns BEFORE async cancel(byProducingResumeData:) delivers `.suspended`.
+        manager.handleWillEnterForeground()
+        let lateResumeData = Data("late-resume-data".utf8)
+        transport.emitSuspended(id: id, resumeData: lateResumeData)
+
+        // Must immediately restart with preserved resumeData instead of remaining stranded in `.queued`.
+        #expect(transport.startedRequests.count == 2)
+        #expect(transport.startedRequests[1].resumeData == lateResumeData)
+        if case .downloading? = manager.downloads[id]?.state {
+            // Expected.
+        } else {
+            Issue.record("Expected immediate resume to .downloading, got \(String(describing: manager.downloads[id]?.state))")
+        }
+
+        // Entering background clears the pending-resume marker so a subsequent expiration parks until foreground.
+        manager.handleWillEnterForeground()
+        manager.handleDidEnterBackground()
+        let laterResumeData = Data("later-resume-data".utf8)
+        transport.emitSuspended(id: id, resumeData: laterResumeData)
+        #expect(manager.downloads[id]?.state == .queued)
+        #expect(transport.startedRequests.count == 2)
+
+        manager.handleWillEnterForeground()
+        #expect(transport.startedRequests.count == 3)
+        #expect(transport.startedRequests[2].resumeData == laterResumeData)
+    }
+}
+
+private final class FakeBackgroundTaskController: BackgroundTaskControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextRawValue: UInt64 = 1
+    private var _beganNames: [String] = []
+    private var _endedTokens: [BackgroundTaskToken] = []
+    private var expirations: [@Sendable () -> Void] = []
+    private var _expireSynchronouslyOnNextBegin = false
+
+    var beganNames: [String] { lock.withLock { _beganNames } }
+    var endedTokens: [BackgroundTaskToken] { lock.withLock { _endedTokens } }
+    var expireSynchronouslyOnNextBegin: Bool {
+        get { lock.withLock { _expireSynchronouslyOnNextBegin } }
+        set { lock.withLock { _expireSynchronouslyOnNextBegin = newValue } }
+    }
+
+    func beginBackgroundTask(
+        named name: String,
+        expirationHandler: @escaping @Sendable () -> Void
+    ) -> BackgroundTaskToken? {
+        let (token, shouldExpireNow): (BackgroundTaskToken, Bool) = lock.withLock {
+            let token = BackgroundTaskToken(rawValue: nextRawValue)
+            nextRawValue &+= 1
+            _beganNames.append(name)
+            expirations.append(expirationHandler)
+            let expireNow = _expireSynchronouslyOnNextBegin
+            _expireSynchronouslyOnNextBegin = false
+            return (token, expireNow)
+        }
+        if shouldExpireNow {
+            expirationHandler()
+        }
+        return token
+    }
+
+    func endBackgroundTask(_ token: BackgroundTaskToken) {
+        lock.withLock {
+            _endedTokens.append(token)
+        }
+    }
+
+    func fireLatestExpiration() {
+        let handler = lock.withLock { expirations.last }
+        handler?()
+    }
+
+    func fireExpiration(at index: Int) {
+        let handler = lock.withLock { index < expirations.count ? expirations[index] : nil }
+        handler?()
+    }
+}
+
+/// Loopback HTTP server that sends a `200 OK` with a benign `Set-Cookie` and abruptly drops the
+/// connection mid-stream (producing `NSURLErrorNetworkConnectionLost`).
+private final class MidStreamDropWithCookieServer: @unchecked Sendable {
+    let port: UInt16
+    private let listener: Int32
+    private let lock = NSLock()
+    private var _requestCount = 0
+
+    var requestCount: Int { lock.withLock { _requestCount } }
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var reuse: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, len) == 0 && Darwin.listen(fd, 16) == 0 && Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        guard ok else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        self.listener = fd
+        self.port = UInt16(bigEndian: addr.sin_port)
+
+        Thread.detachNewThread { [weak self] in
+            while true {
+                let client = Darwin.accept(fd, nil, nil)
+                if client < 0 { return }
+                var noSigPipe: Int32 = 1
+                Darwin.setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                Thread.detachNewThread { [weak self] in
+                    self?.handle(client: client)
+                    Darwin.close(client)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        Darwin.shutdown(listener, SHUT_RDWR)
+        Darwin.close(listener)
+    }
+
+    private func handle(client: Int32) {
+        var raw = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let sep = Data("\r\n\r\n".utf8)
+        while raw.range(of: sep) == nil {
+            let n = Darwin.read(client, &buffer, buffer.count)
+            if n <= 0 { return }
+            raw.append(buffer, count: n)
+        }
+        lock.withLock { _requestCount += 1 }
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/zip\r\n"
+            + "Set-Cookie: SESSION=benign; Path=/\r\n"
+            + "Content-Length: 65536\r\n"
+            + "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(Data(repeating: 0x50, count: 1024))
+        payload.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            _ = Darwin.write(client, base, payload.count)
+        }
+    }
+}
+
+/// Loopback HTTP server behind a cookie gate that pauses the first transfer mid-stream and honors
+/// `Range` requests on resume so `URLSessionDownloadTask.cancel(byProducingResumeData:)` can be tested end-to-end.
+private final class ResumableCookieGateServer: @unchecked Sendable {
+    struct Request: Sendable {
+        let path: String
+        let cookie: String?
+        let rangeHeader: String?
+    }
+
+    let port: UInt16
+    private let listener: Int32
+    private let archive: Data
+    private let pauseAtByte: Int
+    private let lock = NSLock()
+    private let holdSemaphore = DispatchSemaphore(value: 0)
+    private var _requests: [Request] = []
+    private var _holding = false
+    private var _sendFull = false
+
+    var requests: [Request] { lock.withLock { _requests } }
+    var isHoldingFirstTransfer: Bool { lock.withLock { _holding } }
+    var sendFullResponses: Bool {
+        get { lock.withLock { _sendFull } }
+        set { lock.withLock { _sendFull = newValue } }
+    }
+
+    init(archive: Data, pauseAtByte: Int) throws {
+        self.archive = archive
+        self.pauseAtByte = pauseAtByte
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var reuse: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, len) == 0 && Darwin.listen(fd, 16) == 0 && Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        guard ok else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        self.listener = fd
+        self.port = UInt16(bigEndian: addr.sin_port)
+
+        Thread.detachNewThread { [weak self] in
+            while true {
+                let client = Darwin.accept(fd, nil, nil)
+                if client < 0 { return }
+                var noSigPipe: Int32 = 1
+                Darwin.setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                Thread.detachNewThread { [weak self] in
+                    self?.handle(client: client)
+                    Darwin.close(client)
+                }
+            }
+        }
+    }
+
+    func releaseHold() {
+        holdSemaphore.signal()
+    }
+
+    func stop() {
+        holdSemaphore.signal()
+        Darwin.shutdown(listener, SHUT_RDWR)
+        Darwin.close(listener)
+    }
+
+    private func handle(client: Int32) {
+        var raw = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let sep = Data("\r\n\r\n".utf8)
+        while raw.range(of: sep) == nil {
+            let n = Darwin.read(client, &buffer, buffer.count)
+            if n <= 0 { return }
+            raw.append(buffer, count: n)
+        }
+        guard let head = String(data: raw, encoding: .utf8) else { return }
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = lines.first?.split(separator: " ") ?? []
+        guard parts.count >= 2 else { return }
+        let path = String(parts[1])
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if line.isEmpty { break }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headers[line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] =
+                line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        let cookie = headers["cookie"]
+        let rangeHeader = headers["range"]
+        lock.withLock {
+            _requests.append(Request(path: path, cookie: cookie, rangeHeader: rangeHeader))
+        }
+
+        guard cookie?.contains("GATE=open") == true else {
+            let reply = "HTTP/1.1 302 Found\r\nLocation: \(path)\r\nSet-Cookie: GATE=open; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            Self.writeAll(Data(reply.utf8), to: client)
+            return
+        }
+
+        if path == "/ping" {
+            let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            Self.writeAll(Data(reply.utf8), to: client)
+            return
+        }
+
+        if let rangeHeader, rangeHeader.hasPrefix("bytes="),
+           let startText = rangeHeader.dropFirst(6).split(separator: "-").first,
+           let start = Int(startText), start >= 0, start < archive.count
+        {
+            let slice = archive.subdata(in: start..<archive.count)
+            let reply = "HTTP/1.1 206 Partial Content\r\n"
+                + "Content-Type: application/zip\r\n"
+                + "Accept-Ranges: bytes\r\n"
+                + "ETag: \"book-v1\"\r\n"
+                + "Content-Range: bytes \(start)-\(archive.count - 1)/\(archive.count)\r\n"
+                + "Content-Length: \(slice.count)\r\n"
+                + "Connection: close\r\n\r\n"
+            Self.writeAll(Data(reply.utf8), to: client)
+            Self.writeAll(slice, to: client)
+            return
+        }
+
+        let replyHead = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/zip\r\n"
+            + "Accept-Ranges: bytes\r\n"
+            + "ETag: \"book-v1\"\r\n"
+            + "Content-Length: \(archive.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        Self.writeAll(Data(replyHead.utf8), to: client)
+
+        if sendFullResponses {
+            Self.writeAll(archive, to: client)
+            return
+        }
+
+        Self.writeAll(archive.subdata(in: 0..<pauseAtByte), to: client)
+        lock.withLock { _holding = true }
+        _ = holdSemaphore.wait(timeout: .now() + 10)
+        lock.withLock { _holding = false }
+        Self.writeAll(archive.subdata(in: pauseAtByte..<archive.count), to: client)
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) {
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+                if n <= 0 { return }
+                sent += n
+            }
+        }
     }
 }
 

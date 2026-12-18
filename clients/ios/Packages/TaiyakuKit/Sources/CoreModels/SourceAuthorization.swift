@@ -253,7 +253,7 @@ public final class CredentialRedirectPolicy: NSObject, URLSessionTaskDelegate, @
 
     /// The reason to show when `response` is a refusal by a server that was not given the credential,
     /// or on any cross-origin redirect when `rejectAnyDeparture` is `true`.
-    func refusal(
+    public func refusal(
         of response: URLResponse,
         to request: URLRequest,
         authorization: SourceAuthorization?,
