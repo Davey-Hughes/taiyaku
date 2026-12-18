@@ -662,7 +662,15 @@ fn a_folder_whose_page_changes_during_its_read_stores_nothing() {
         Some((unit.size, unit.mtime)),
         "sanity: the folder's own stamp is as scanned"
     );
-    assert!(matches!(read, Read::NotItsDigest(None)), "{read:?}");
+    let Read::NotItsDigest(NotIts::Hashed { digest: hashed, .. }) = &read else {
+        panic!("not a walk that hashed every page: {read:?}");
+    };
+    assert_ne!(hashed, &digest, "the fixture: the page moved");
+    assert_eq!(
+        Ok(hashed),
+        taiyaku_read::member_digest(&unit.path).as_ref(),
+        "carries the digest of the bytes the walk read"
+    );
 }
 
 /// A folder's page replaced, after its scan, by a link to nothing, its own
@@ -690,7 +698,7 @@ fn a_folder_whose_walk_ends_on_a_read_error_carries_the_error() {
 
     let read = read(&unit, &digest, &mut |_, _| true);
 
-    let Read::NotItsDigest(Some(why)) = &read else {
+    let Read::NotItsDigest(NotIts::Ended(why)) = &read else {
         panic!("not the read error: {read:?}");
     };
     assert!(why.contains("p10.png"), "names the page: {why}");
@@ -1140,7 +1148,10 @@ fn a_strip_folder_changed_between_its_walks_stores_nothing() {
             Some((unit.size, unit.mtime)),
             "{name}: the fixture: the folder's own stamp is as scanned"
         );
-        assert!(matches!(read, Read::NotItsDigest(None)), "{name}: {read:?}");
+        assert!(
+            matches!(read, Read::NotItsDigest(NotIts::Changed)),
+            "{name}: {read:?}"
+        );
     }
 }
 
@@ -1242,7 +1253,14 @@ fn a_strip_folder_that_is_not_its_digest_is_not_walked_again() {
         Some((unit.size, unit.mtime)),
         "the fixture: the folder's own stamp is as scanned"
     );
-    assert!(matches!(read, Read::NotItsDigest(None)), "{read:?}");
+    let Read::NotItsDigest(NotIts::Hashed { digest: hashed, .. }) = &read else {
+        panic!("not a walk that hashed every page: {read:?}");
+    };
+    assert_eq!(
+        Ok(hashed),
+        taiyaku_read::member_digest(&unit.path).as_ref(),
+        "carries the digest of the bytes the walk read"
+    );
     assert!(
         !asked.iter().any(|&(phase, _)| phase == Phase::Join),
         "no second walk: {asked:?}"

@@ -3299,34 +3299,44 @@ fn what_the_pass_cannot_do_is_said_on_stderr() {
     );
 }
 
-/// Two volume folders whose pages do not hash to the digests their scans took:
-/// one with a page rewritten in place, which moves no stamp of the folder's,
-/// and one with a page replaced by a link to nothing, its stamp put back, so
-/// its walk ends on a read error. Each pass reads both and stores nothing, and
-/// says so once for each: the rewrite for the first, the error for the second.
-/// Read from a child run of this test, as above, which runs two passes.
+/// Volume folders whose pages do not hash to their scans' digests, each said
+/// on stderr in its case's words over two passes (O898): Delta, a page
+/// rewritten in place and dated after the folder, and Zeta, a wrong digest
+/// over pages older than the folder, each seen by the first pass and taken by
+/// the second, said as rewritten and as the scan's misread; Eta, misread once
+/// by the first walk and stored by the second; Theta, a third digest in the
+/// second pass; Epsilon, a walk a read error ends (O347), said in each pass.
+/// Read from a child run of this test.
 #[test]
-fn a_folder_whose_pages_do_not_hash_to_its_digest_is_said_once_a_pass() {
+fn a_folder_whose_pages_do_not_hash_to_its_digest_is_said_in_the_words_of_its_case() {
     const CHILD: &str = "TAIYAKU_TEST_PASS_SAYS_NOT_ITS_DIGEST";
     const REWRITTEN: &str = "Delta/Delta v01";
+    const WRONG: &str = "Zeta/Zeta v01";
+    const MISREAD: &str = "Eta/Eta v01";
+    const THREE_WAYS: &str = "Theta/Theta v01";
     const BROKEN: &str = "Epsilon/Epsilon v01";
+    const FOLDERS: [&str; 5] = [REWRITTEN, WRONG, MISREAD, THREE_WAYS, BROKEN];
     if std::env::var_os(CHILD).is_some() {
         let (fixture, library, root) = scanned("pass-says-not-its-digest", &VOLUMES[..1]);
-        for folder in [REWRITTEN, BROKEN] {
+        for folder in FOLDERS {
             test_support::write_pages(&root.path.join(folder), 3);
+        }
+        for page in 0..3 {
+            dated_from_its_folder(&root.path.join(WRONG).join(format!("{page:03}.jpg")), -3600);
         }
         {
             let conn = library.conn();
             scan::scan_root(&conn, &root).expect("walks the folders");
             derive::derive(&conn).expect("derives");
         }
-        for folder in [REWRITTEN, BROKEN] {
-            assert!(
-                digest_at(&library, root.id, folder).is_some(),
-                "the fixture: the derive took {folder}'s digest"
-            );
-        }
-        grow(&root.path.join(REWRITTEN).join("000.jpg"));
+        let taken = FOLDERS.map(|folder| {
+            digest_at(&library, root.id, folder)
+                .unwrap_or_else(|| panic!("the fixture: the derive took {folder}'s digest"))
+        });
+        let rewritten = root.path.join(REWRITTEN).join("000.jpg");
+        grow(&rewritten);
+        dated_from_its_folder(&rewritten, 3600);
+        let wrong = wrongly_digested(&library, &root, WRONG);
         let broken = root.path.join(BROKEN);
         let stamp = fingerprints::stamp_of(&broken);
         let modified = std::fs::metadata(&broken)
@@ -3344,57 +3354,631 @@ fn a_folder_whose_pages_do_not_hash_to_its_digest_is_said_once_a_pass() {
             stamp,
             "the fixture: the folder's own stamp is as scanned"
         );
-        let state = state_of(Arc::clone(&library), &fixture, polling());
+        let misread = misread_once(&root.path.join(MISREAD), "000.jpg", None);
+        let three_ways = misread_once(
+            &root.path.join(THREE_WAYS),
+            "000.jpg",
+            Some(b"a third reading".to_vec()),
+        );
+        let settings = hooked(polling(), move |path, index| {
+            misread(path, index);
+            three_ways(path, index);
+        });
+        let state = state_of(Arc::clone(&library), &fixture, settings);
+        let hashed = |folder: &str| {
+            taiyaku_read::member_digest(&root.path.join(folder)).expect("hashes the folder")
+        };
+        assert_ne!(
+            hashed(REWRITTEN),
+            taken[0],
+            "the fixture: Delta's pages moved"
+        );
+        let held_digests = || FOLDERS.map(|folder| readings_at(&library, &root, folder).1.0);
+
         kicked(&state);
+
+        assert_eq!(
+            FOLDERS.map(|folder| digest_at(&library, root.id, folder)),
+            [
+                Some(taken[0].clone()),
+                Some(wrong.clone()),
+                Some(taken[2].clone()),
+                Some(taken[3].clone()),
+                Some(taken[4].clone()),
+            ],
+            "the first pass changes no digest"
+        );
+        assert_eq!(
+            held_digests(),
+            [None, None, None, None, None],
+            "and holds none"
+        );
+
         kicked(&state);
-        for folder in [REWRITTEN, BROKEN] {
-            assert_eq!(
-                outcome_of(&library, &root, folder),
-                None,
-                "nothing is stored for {folder}"
-            );
-        }
+
+        assert_eq!(
+            FOLDERS.map(|folder| digest_at(&library, root.id, folder)),
+            [
+                Some(hashed(REWRITTEN)),
+                Some(taken[1].clone()),
+                Some(taken[2].clone()),
+                Some(taken[3].clone()),
+                Some(taken[4].clone()),
+            ],
+            "the second pass's walks agree with the first's for Delta and Zeta alone"
+        );
+        assert_eq!(
+            held_digests(),
+            [Some(taken[0].clone()), Some(wrong), None, None, None],
+            "a digest taken again holds the one it replaced"
+        );
+        assert_eq!(
+            FOLDERS.map(|folder| row_of(&library, &root, folder).map(|row| row.sha256)),
+            [None, None, Some(taken[2].clone()), None, None],
+            "Eta, read true by the second pass, is stored under the digest it holds"
+        );
         return;
     }
-    let ran =
-        std::process::Command::new(std::env::current_exe().expect("the test binary's own path"))
-            .args([
-                "--exact",
-                "fingerprint_pass::tests::a_folder_whose_pages_do_not_hash_to_its_digest_is_said_once_a_pass",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .expect("runs this test as a child");
-    let stderr = String::from_utf8_lossy(&ran.stderr);
-    assert!(ran.status.success(), "the child passes: {stderr}");
-    let said = |words: &[&str]| {
+    let stderr = stderr_of_child(
+        "a_folder_whose_pages_do_not_hash_to_its_digest_is_said_in_the_words_of_its_case",
+        CHILD,
+    );
+    let said = |folder: &str, words: &[&str]| {
         stderr
             .lines()
             .filter(|line| {
                 line.starts_with("taiyaku: the fingerprint pass: ")
+                    && line.contains(&format!("/{folder}: "))
                     && words.iter().all(|word| line.contains(word))
             })
             .count()
     };
+    const SEEN: &str = "its pages do not hash to the digest its scan took, so nothing is stored \
+                        or changed, and it will retake on a later pass if it reads the same";
+    const THIRD: &str = "its pages hash to neither the digest its scan took nor the one an \
+                         earlier pass's read of them did, so nothing is stored or changed";
+    const TAKES: &str = "its pages do not hash to the digest its scan took, and two passes' \
+                         reads of them agree, so it takes theirs";
+    const REWRITE: &str = "pages rewritten since the scan";
+    const SCAN_MISREAD: &str = "the scan's hash did not match unchanged pages";
+    for (folder, case, other) in [
+        ("Delta v01", REWRITE, SCAN_MISREAD),
+        ("Zeta v01", SCAN_MISREAD, REWRITE),
+    ] {
+        for (step, words) in [("seen", SEEN), ("taken", TAKES)] {
+            assert_eq!(
+                said(folder, &[words, case]),
+                1,
+                "{folder}: {step} once, as {case}; the child's stderr: {stderr}"
+            );
+        }
+        assert_eq!(
+            said(folder, &[other]),
+            0,
+            "{folder}: never as {other}; the child's stderr: {stderr}"
+        );
+        assert_eq!(
+            said(folder, &[]),
+            2,
+            "{folder}: and nothing else; the child's stderr: {stderr}"
+        );
+    }
     assert_eq!(
-        said(&["Delta v01: its pages do not hash to the digest its scan took"]),
-        2,
-        "the rewrite, once in each pass; the child's stderr: {stderr}"
+        said("Eta v01", &[SEEN]),
+        1,
+        "Eta: its misread seen; the child's stderr: {stderr}"
     );
     assert_eq!(
-        said(&[
-            "Epsilon v01: it could not be read whole, so nothing is stored",
-            "001.jpg: ",
-        ]),
+        said("Eta v01", &[]),
+        1,
+        "Eta: and nothing else; the child's stderr: {stderr}"
+    );
+    for (step, words) in [
+        ("seen in the first pass", SEEN),
+        ("a third in the second", THIRD),
+    ] {
+        assert_eq!(
+            said("Theta v01", &[words]),
+            1,
+            "Theta: {step}; the child's stderr: {stderr}"
+        );
+    }
+    assert_eq!(
+        said("Theta v01", &[]),
         2,
-        "the read error, once in each pass; the child's stderr: {stderr}"
+        "Theta: and nothing else; the child's stderr: {stderr}"
     );
     assert_eq!(
-        said(&["Epsilon v01: its pages do not hash"]),
-        0,
-        "no rewrite said of the folder that could not be read; the child's stderr: {stderr}"
+        said(
+            "Epsilon v01",
+            &[
+                "it could not be read whole, so nothing is stored",
+                "001.jpg: "
+            ]
+        ),
+        2,
+        "Epsilon: the read error, once in each pass; the child's stderr: {stderr}"
+    );
+    assert_eq!(
+        said("Epsilon v01", &[]),
+        2,
+        "Epsilon: and nothing else; the child's stderr: {stderr}"
+    );
+}
+
+/// The volume folder [`scanned_folder`] makes.
+const VOLUME_FOLDER: &str = "Iota/Iota v01";
+
+/// A page of [`VOLUME_FOLDER`] as `seed` draws it: one that decodes, so a read of
+/// the folder stores it whole.
+fn folder_page(seed: u32) -> Vec<u8> {
+    taiyaku_read::test_support::print_page(96, 128, [6, 3, 2, 5], seed)
+}
+
+/// A library over `<fixture>/lib` holding [`VOLUME_FOLDER`], three pages drawn by
+/// [`folder_page`] from seeds 0 to 2, each dated an hour before the folder,
+/// walked and derived.
+fn scanned_folder(tag: &str) -> (Fixture, Arc<Library>, scan::Root) {
+    let fixture = Fixture::new(tag);
+    let top = fixture.join("lib");
+    let folder = top.join(VOLUME_FOLDER);
+    std::fs::create_dir_all(&folder).expect("makes the folder");
+    for page in 0..3 {
+        std::fs::write(folder.join(format!("{page:03}.png")), folder_page(page))
+            .expect("writes a page");
+    }
+    for page in 0..3 {
+        dated_from_its_folder(&folder.join(format!("{page:03}.png")), -3600);
+    }
+    let library = test_support::library();
+    let root = {
+        let conn = library.conn();
+        let root = scan::add_root(&conn, &top).expect("adds the directory");
+        scan::scan_root(&conn, &root).expect("walks it");
+        derive::derive(&conn).expect("derives");
+        root
+    };
+    (fixture, library, root)
+}
+
+/// Date `page` `secs` seconds after its folder's own mtime, or before it
+/// where `secs` is negative. A page's own mtime moves no stamp of its
+/// folder's; the pass reads a page newer than the folder as one rewritten
+/// since the scan (O898).
+fn dated_from_its_folder(page: &Path, secs: i64) {
+    let folder = page.parent().expect("a page in a folder");
+    let made = std::fs::metadata(folder)
+        .and_then(|meta| meta.modified())
+        .expect("the folder's mtime");
+    let by = Duration::from_secs(secs.unsigned_abs());
+    let at = if secs < 0 { made - by } else { made + by };
+    std::fs::File::open(page)
+        .and_then(|file| file.set_modified(at))
+        .expect("dates the page");
+}
+
+/// Give `rel_path`'s entry, and the member the derive made of it, a digest
+/// its pages do not hash to, as a scan that hashed bytes the pages do not
+/// hold leaves them (O898), and answer it.
+fn wrongly_digested(library: &Library, root: &scan::Root, rel_path: &str) -> String {
+    let wrong = "0f".repeat(32);
+    let taken = digest_at(library, root.id, rel_path).expect("the derive took its digest");
+    let conn = library.conn();
+    conn.execute(
+        "UPDATE scan_entry SET sha256 = ?1 WHERE root_id = ?2 AND rel_path = ?3",
+        rusqlite::params![wrong, root.id, rel_path],
+    )
+    .expect("gives the entry the wrong digest");
+    let members = conn
+        .execute(
+            "UPDATE member SET sha256 = ?1 WHERE sha256 = ?2",
+            rusqlite::params![wrong, taken],
+        )
+        .expect("gives the member the wrong digest");
+    assert_eq!(
+        members, 1,
+        "the fixture: one member holds {rel_path}'s digest"
+    );
+    wrong
+}
+
+/// An entry's digest, format, pages, title and layout.
+type Reading = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// `rel_path`'s reading, then the reading it holds (O320).
+fn readings_at(library: &Library, root: &scan::Root, rel_path: &str) -> (Reading, Reading) {
+    library
+        .conn()
+        .query_row(
+            "SELECT sha256, format, pages, title, layout,
+                    held_sha256, held_format, held_pages, held_title, held_layout
+               FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![root.id, rel_path],
+            |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                    (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?),
+                ))
+            },
+        )
+        .unwrap_or_else(|e| panic!("{rel_path} has an entry: {e}"))
+}
+
+/// A hook, for [`hooked`], that rewrites `folder`'s page `page` as the
+/// folder's first walk starts, and once that walk has read it writes `then`
+/// in its place, or puts the page back where `then` is `None`: so the walk
+/// hashes bytes the folder held only while it read them (O898).
+fn misread_once(
+    folder: &Path,
+    page: &str,
+    then: Option<Vec<u8>>,
+) -> impl Fn(&Path, usize) + Send + Sync + 'static {
+    let folder = folder.to_owned();
+    let page = folder.join(page);
+    let then = then.unwrap_or_else(|| std::fs::read(&page).expect("reads the page"));
+    let armed = AtomicBool::new(true);
+    move |path, index| {
+        if path != folder || !armed.load(SeqCst) {
+            return;
+        }
+        match index {
+            0 => std::fs::write(&page, b"a misread page").expect("rewrites the page"),
+            1 => {
+                std::fs::write(&page, &then).expect("writes the page again");
+                armed.store(false, SeqCst);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The digest the pass keeps for `rel_path` for a later pass's walk to
+/// confirm (O898), if it keeps one.
+fn candidate_at(state: &ServeState, root: &scan::Root, rel_path: &str) -> Option<String> {
+    locked(&state.fingerprints.candidates)
+        .get(&(root.id, rel_path.to_owned()))
+        .map(|candidate| candidate.walked.clone())
+}
+
+/// O898: a folder whose held digest its pages do not hash to, as a scan that
+/// hashed bytes its pages do not hold leaves it. The first pass's walk is
+/// remembered and changes nothing; the second's agrees, so the pass takes
+/// their digest in place of the held one, which the entry holds with the
+/// reading it named, as a walk holds a reading it clears; the third pass
+/// stores the folder under it.
+#[test]
+fn a_folder_whose_held_digest_is_wrong_takes_its_pages_digest_on_a_later_pass() {
+    let (fixture, library, root) = scanned_folder("pass-wrong-digest");
+    let right = digest_at(&library, root.id, VOLUME_FOLDER).expect("the derive took its digest");
+    let wrong = wrongly_digested(&library, &root, VOLUME_FOLDER);
+    let scanned = readings_at(&library, &root, VOLUME_FOLDER);
+    let (before, held) = scanned.clone();
+    assert_eq!(
+        held,
+        (None, None, None, None, None),
+        "the fixture: nothing held"
+    );
+    assert_eq!(
+        (before.1.as_deref(), before.2),
+        (Some("dir"), Some(3)),
+        "the fixture: a folder of three pages"
+    );
+    let state = state_of(Arc::clone(&library), &fixture, one_worker());
+
+    kicked(&state);
+
+    assert_eq!(
+        readings_at(&library, &root, VOLUME_FOLDER),
+        scanned,
+        "the first pass changes nothing"
+    );
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        Some(right.clone()),
+        "and remembers its walk's digest"
+    );
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(
+        after,
+        (
+            Some(right.clone()),
+            before.1.clone(),
+            before.2,
+            before.3.clone(),
+            before.4.clone()
+        ),
+        "the pages' digest, the reading otherwise as scanned"
+    );
+    assert_eq!(
+        held,
+        (Some(wrong.clone()), before.1, before.2, before.3, before.4),
+        "the wrong digest held, with the reading it named"
+    );
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        None,
+        "the digest taken is forgotten"
+    );
+    let conn = library.conn();
+    for digest in [&right, &wrong] {
+        assert_eq!(
+            fingerprints::read(&conn, digest).expect("reads the store"),
+            None,
+            "nothing stored under {digest} by the passes so far"
+        );
+    }
+    drop(conn);
+
+    kicked(&state);
+
+    assert_eq!(
+        row_of(&library, &root, VOLUME_FOLDER).map(|row| (row.sha256, row.outcome)),
+        Some((right, Outcome::Whole)),
+        "the third pass stores it under its pages' digest"
+    );
+}
+
+/// O898: one walk of a folder hashes bytes its pages do not hold, a page
+/// rewritten as the walk starts and put back once read. That walk's digest is
+/// remembered and nothing changes; the next pass's walk reads the pages true,
+/// so the folder is stored under the digest it held and the misread forgotten.
+#[test]
+fn one_bad_read_of_a_folder_changes_nothing() {
+    let (fixture, library, root) = scanned_folder("pass-one-bad-read");
+    let digest = digest_at(&library, root.id, VOLUME_FOLDER).expect("the derive took its digest");
+    let settings = hooked(
+        one_worker(),
+        misread_once(&root.path.join(VOLUME_FOLDER), "000.png", None),
+    );
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(after.0, Some(digest.clone()), "the held digest stands");
+    assert_eq!(held.0, None, "and nothing is held");
+    assert_eq!(
+        row_of(&library, &root, VOLUME_FOLDER),
+        None,
+        "nothing stored"
+    );
+    assert!(
+        candidate_at(&state, &root, VOLUME_FOLDER).is_some_and(|walked| walked != digest),
+        "the misread is remembered"
+    );
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(
+        after.0,
+        Some(digest.clone()),
+        "the held digest still stands"
+    );
+    assert_eq!(held.0, None, "and nothing is held");
+    assert_eq!(
+        row_of(&library, &root, VOLUME_FOLDER).map(|row| (row.sha256, row.outcome)),
+        Some((digest, Outcome::Whole)),
+        "the next pass stores it under the digest it held"
+    );
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        None,
+        "and forgets the misread"
+    );
+}
+
+/// O898: a folder whose page is rewritten as the first pass's walk starts and
+/// again once that walk has read it, so the two passes' walks and the held
+/// digest all differ: the second pass's digest takes the first's place and
+/// nothing changes, and the third pass's walk, agreeing with the second's,
+/// takes it.
+#[test]
+fn a_folder_hashing_differently_on_each_pass_keeps_its_digest_until_two_agree() {
+    let (fixture, library, root) = scanned_folder("pass-three-ways");
+    let digest = digest_at(&library, root.id, VOLUME_FOLDER).expect("the derive took its digest");
+    let settings = hooked(
+        one_worker(),
+        misread_once(
+            &root.path.join(VOLUME_FOLDER),
+            "000.png",
+            Some(folder_page(99)),
+        ),
+    );
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let first = candidate_at(&state, &root, VOLUME_FOLDER).expect("the first walk is remembered");
+    let pages = taiyaku_read::member_digest(&root.path.join(VOLUME_FOLDER)).expect("hashes it");
+    assert_ne!(pages, digest, "the fixture: the folder's pages moved");
+    assert_ne!(first, pages, "the fixture: the first walk read other bytes");
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(after.0, Some(digest.clone()), "the held digest stands");
+    assert_eq!(held.0, None, "and nothing is held");
+    assert_eq!(
+        row_of(&library, &root, VOLUME_FOLDER),
+        None,
+        "nothing stored"
+    );
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        Some(pages.clone()),
+        "the second walk's digest takes the first's place"
+    );
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(
+        (after.0, held.0),
+        (Some(pages), Some(digest)),
+        "the third walk agrees with the second, and its digest is taken"
+    );
+}
+
+/// O898: a folder whose held digest is wrong, and whose own mtime moves
+/// between two passes, its entry recording the move but keeping the digest.
+/// The second pass's walk hashes the folder as the first's did, but the folder
+/// is not the one the first read, so it is seen afresh and nothing changes;
+/// the third pass's walk takes the digest.
+#[test]
+fn a_folder_whose_stamp_moves_between_passes_is_seen_afresh() {
+    let (fixture, library, root) = scanned_folder("pass-retake-stamp-moves");
+    let right = digest_at(&library, root.id, VOLUME_FOLDER).expect("the derive took its digest");
+    let wrong = wrongly_digested(&library, &root, VOLUME_FOLDER);
+    let state = state_of(Arc::clone(&library), &fixture, one_worker());
+
+    kicked(&state);
+
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        Some(right.clone()),
+        "the fixture: the first walk is remembered"
+    );
+    let folder = root.path.join(VOLUME_FOLDER);
+    let moved = std::fs::metadata(&folder)
+        .and_then(|meta| meta.modified())
+        .expect("the folder's mtime")
+        + Duration::from_secs(7200);
+    std::fs::File::open(&folder)
+        .and_then(|dir| dir.set_modified(moved))
+        .expect("moves the folder's mtime");
+    let (size, mtime) = fingerprints::stamp_of(&folder).expect("stamps the folder");
+    library
+        .conn()
+        .execute(
+            "UPDATE scan_entry SET size = ?1, mtime = ?2 WHERE root_id = ?3 AND rel_path = ?4",
+            rusqlite::params![size, mtime, root.id, VOLUME_FOLDER],
+        )
+        .expect("records the folder's new stamp");
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(after.0, Some(wrong.clone()), "the wrong digest stands");
+    assert_eq!(held.0, None, "and nothing is held");
+
+    kicked(&state);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(
+        (after.0, held.0),
+        (Some(right), Some(wrong)),
+        "the third walk agrees with the second, and its digest is taken"
+    );
+}
+
+/// O898, O320: a folder whose held digest is wrong, in a directory paused as
+/// the second pass's walk reads it. The two walks agree, but paused means
+/// frozen, so its digest is not taken again.
+#[test]
+fn a_folder_in_a_directory_paused_as_it_is_read_keeps_its_digest() {
+    let (fixture, library, root) = scanned_folder("pass-paused-retake");
+    let wrong = wrongly_digested(&library, &root, VOLUME_FOLDER);
+    let settings = hooked(one_worker(), {
+        let library = Arc::clone(&library);
+        let root = root.clone();
+        let walks = AtomicUsize::new(0);
+        move |_, index| {
+            if index == 0 && walks.fetch_add(1, SeqCst) == 1 {
+                directory_paused(&library, &root);
+            }
+        }
+    });
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    assert!(
+        scan::paused(&library.conn())
+            .expect("reads the pauses")
+            .is_empty(),
+        "the fixture: the first walk reads an unpaused directory"
+    );
+
+    kicked(&state);
+
+    assert!(
+        scan::paused(&library.conn())
+            .expect("reads the pauses")
+            .contains(&root.id),
+        "the fixture: the directory was paused"
+    );
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(after.0, Some(wrong), "the wrong digest stands");
+    assert_eq!(held.0, None, "and nothing is held");
+}
+
+/// O898: a cancel as a folder's walk agrees with an earlier pass's ends the
+/// wait for the job lock before the write: nothing changes, and the digest
+/// stays remembered, so the next walk that agrees takes it.
+#[test]
+fn a_cancel_as_a_folders_digest_is_confirmed_changes_nothing() {
+    let (fixture, library, root) = scanned_folder("pass-cancel-retake");
+    let right = digest_at(&library, root.id, VOLUME_FOLDER).expect("the derive took its digest");
+    let wrong = wrongly_digested(&library, &root, VOLUME_FOLDER);
+    let settings = polling();
+    let state = state_of(Arc::clone(&library), &fixture, polling());
+    let unit = fingerprints::due(&library.conn(), fingerprint::VERSION, None)
+        .expect("lists what is due")
+        .into_iter()
+        .find(|unit| unit.rel_path == VOLUME_FOLDER)
+        .expect("the folder is due");
+    let large = LargePages::new(settings.large_page_bytes);
+    let (counts, passed_over) = (Mutex::default(), Mutex::default());
+    let retake = |job: &Job| {
+        super::Reading {
+            state: &state,
+            settings: &settings,
+            job,
+            large: &large,
+            build: None,
+            counts: &counts,
+            passed_over: &passed_over,
+            queue: Mutex::default(),
+        }
+        .retake(&unit, &wrong, &right, None);
+    };
+    retake(&Job::fingerprint(Instant::now()));
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        Some(right.clone()),
+        "the fixture: an earlier pass's walk remembered"
+    );
+
+    let cancelled = Job::fingerprint(Instant::now());
+    cancelled.request_cancel();
+    retake(&cancelled);
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(after.0, Some(wrong.clone()), "the held digest stands");
+    assert_eq!(held.0, None, "and nothing is held");
+    assert_eq!(
+        candidate_at(&state, &root, VOLUME_FOLDER),
+        Some(right.clone()),
+        "the digest stays remembered"
+    );
+
+    retake(&Job::fingerprint(Instant::now()));
+
+    let (after, held) = readings_at(&library, &root, VOLUME_FOLDER);
+    assert_eq!(
+        (after.0, held.0),
+        (Some(right), Some(wrong)),
+        "the next walk that agrees takes it"
     );
 }
 
@@ -4316,6 +4900,32 @@ fn a_reads_record_is_deleted_before_its_row_is_stored() {
         "stored once the record went"
     );
     assert_eq!(read_records(&library), [], "none left");
+}
+
+/// O899: a read's record whose delete the store refuses as the read ends is
+/// left to the coordinator, which tries the delete again after the listing.
+/// A trigger refuses the delete while the digest has no row.
+#[test]
+fn a_reads_record_the_store_will_not_delete_at_its_end_is_deleted_later() {
+    let (fixture, library, root) = scanned("pass-unmark-refused", &VOLUMES[..1]);
+    library
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER refuse_an_unmark_before_the_row BEFORE DELETE ON fingerprint_reading
+             WHEN NOT EXISTS (SELECT 1 FROM fingerprint WHERE sha256 = OLD.sha256)
+             BEGIN SELECT RAISE(ABORT, 'its row is not stored'); END;",
+        )
+        .expect("refuses a record's delete before its row");
+    let state = state_of(Arc::clone(&library), &fixture, one_worker());
+
+    kicked(&state);
+
+    assert_eq!(
+        outcome_of(&library, &root, VOLUMES[0]),
+        Some(Outcome::Whole),
+        "stored, though its record stood"
+    );
+    assert_eq!(read_records(&library), [], "the record went after the row");
 }
 
 /// O638: a start says each read it counted, against the limit, and each file

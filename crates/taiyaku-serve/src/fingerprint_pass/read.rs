@@ -21,13 +21,33 @@ pub(crate) enum Read {
     /// be its digest's content: nothing is stored, and it stays due.
     Gone,
     /// A folder whose pages do not hash to the digest the read was given:
-    /// nothing is stored, and it stays due. With the error that ended the read
-    /// before every page was hashed, where one did (O347); with none, its pages
-    /// changed, as after a page is rewritten in place, which moves no stamp of
-    /// the folder's, so no scan takes its digest again.
-    NotItsDigest(Option<String>),
+    /// nothing is stored, and it stays due. How far the read got decides what
+    /// the pass does next ([`NotIts`]).
+    NotItsDigest(NotIts),
     /// `between` said to stop.
     Stopped,
+}
+
+/// How a folder's read came to be [`Read::NotItsDigest`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotIts {
+    /// The walk hashed every page, to `digest`. A page rewritten in place
+    /// since the scan, which moves no stamp of the folder's, a scan that
+    /// hashed bytes the pages do not hold, and a bad read by this walk all
+    /// look alike to one walk: the pass takes `digest` in place of the held
+    /// one only where a later pass's walk hashes the folder to it too (O898).
+    /// `newest` is the newest of the pages' own mtimes as the walk read them,
+    /// which suggests, by whole-second mtimes, whether a page moved since the
+    /// scan.
+    Hashed { digest: String, newest: Option<i64> },
+    /// The error that ended the read before every page was hashed (O347).
+    /// No digest of the pages was taken, so nothing changes, and every pass
+    /// reads the folder again until its own mtime moves or the error is mended.
+    Ended(String),
+    /// No one walk hashed every page to a digest of its own: the folder lists
+    /// no page, or its pages changed between the walk and a strip join's
+    /// second walk. The next pass reads it again.
+    Changed,
 }
 
 /// Where a read is when it asks `between` whether to go on.
@@ -67,19 +87,16 @@ pub(crate) fn read_unit(
     // A folder has no one file whose stamp moves when a page is rewritten in
     // place, so the bytes each of its walks reads are checked against the digest.
     let mut running = unit.folder.then(Sha256::new);
-    let hashes_to_digest =
-        |running: Option<Sha256>| running.is_none_or(|hasher| hex(&hasher.finalize()) == digest);
-    // The error that ended the read before every page was hashed, if one did.
-    let (prints, outcome, reason, failed, its_digest) = match listing(path) {
+    // What a folder's walk hashed, where it is not `digest`.
+    let not_digest = |running: Option<Sha256>| {
+        running
+            .map(|hasher| hex(&hasher.finalize()))
+            .filter(|hashed| hashed != digest)
+    };
+    let (prints, outcome, reason, not_its) = match listing(path) {
         Err(e) => {
-            let its_digest = hashes_to_digest(running);
-            (
-                Vec::new(),
-                Outcome::Unreadable,
-                Some(e.clone()),
-                Some(e),
-                its_digest,
-            )
+            let not_its = not_digest(running).map(|_| NotIts::Ended(e.clone()));
+            (Vec::new(), Outcome::Unreadable, Some(e), not_its)
         }
         Ok((names, unread)) if names.is_empty() => {
             let why = if unread.is_empty() {
@@ -87,8 +104,8 @@ pub(crate) fn read_unit(
             } else {
                 unread_reason(&unread)
             };
-            let its_digest = hashes_to_digest(running);
-            (Vec::new(), Outcome::Unreadable, Some(why), None, its_digest)
+            let not_its = not_digest(running).map(|_| NotIts::Changed);
+            (Vec::new(), Outcome::Unreadable, Some(why), not_its)
         }
         Ok((names, unread)) => {
             let count = names.len();
@@ -103,9 +120,15 @@ pub(crate) fn read_unit(
             let reason = walk.reason(&unread);
             // Before the join, so a folder that is not its digest, which
             // stores nothing, is not walked again.
-            let mut its_digest = hashes_to_digest(running);
+            let mut not_its = not_digest(running).map(|hashed| match &walk.failed {
+                Some(why) => NotIts::Ended(why.clone()),
+                None => NotIts::Hashed {
+                    digest: hashed,
+                    newest: walk.newest,
+                },
+            });
             let runs = fingerprint::tight_strip_runs(&walk.sizes);
-            let prints = if runs.is_empty() || !its_digest {
+            let prints = if runs.is_empty() || not_its.is_some() {
                 walk.prints
             } else {
                 match joined(
@@ -118,20 +141,20 @@ pub(crate) fn read_unit(
                 ) {
                     Ok(prints) => prints,
                     Err(Read::Gone) if unit.folder => {
-                        its_digest = false;
+                        not_its = Some(NotIts::Changed);
                         Vec::new()
                     }
                     Err(ended) => return ended,
                 }
             };
-            (prints, outcome, reason, walk.failed, its_digest)
+            (prints, outcome, reason, not_its)
         }
     };
     if fingerprints::stamp_of(path) != stamp {
         return Read::Gone;
     }
-    if !its_digest {
-        return Read::NotItsDigest(failed);
+    if let Some(not_its) = not_its {
+        return Read::NotItsDigest(not_its);
     }
     Read::Stored(Row {
         sha256: digest.to_owned(),
@@ -222,6 +245,9 @@ struct Walk {
     undecoded: Vec<(String, String)>,
     /// The read error that ended the walk early.
     failed: Option<String>,
+    /// The newest of a folder's pages' own mtimes, in whole seconds, as the
+    /// walk read them; `None` for a file, whose pages have none of their own.
+    newest: Option<i64>,
 }
 
 impl Walk {
@@ -263,9 +289,12 @@ fn walk(
     let mut undecoded = Vec::new();
     let mut stopped = false;
     let mut read_all = false;
+    let mut newest = None;
     let walked = taiyaku_read::for_each_member_page(path, &mut |entry, bytes| {
         if let Some(hasher) = running.as_deref_mut() {
             hasher.update(bytes);
+            let page = fingerprints::stamp_of(&path.join(&entry.name));
+            newest = newest.max(page.map(|(_, mtime)| mtime));
         }
         let described = large.run(bytes.len(), || {
             fingerprint::decode_luma(bytes)
@@ -313,6 +342,7 @@ fn walk(
         read,
         undecoded,
         failed,
+        newest,
     })
 }
 

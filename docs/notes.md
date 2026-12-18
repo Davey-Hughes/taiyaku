@@ -30463,15 +30463,54 @@ it left.
 
 **A folder whose pages do not hash to its digest.** A folder's own size and
 mtime do not move when a page in it is rewritten in place, so a scan keeps
-the digest it took, and the hash the walk takes of the pages it reads cannot
-match it: each pass reads such a folder whole, stores nothing, and does not
-try it again that pass (`fingerprint_pass::read`'s `Read::NotItsDigest`). A
-folder that cannot be listed, or whose walk ends on a read error, hashes
-short of its digest the same way, where a file in that state is stored
-unreadable or partial (O347). The pass says so on stderr each time, naming
-the folder, with the error where one ended the read, since nothing else
-shows the cost. A rewrite lasts until the folder's own mtime moves and a
-scan takes its digest again.
+the digest it took, and a scan can hash bytes the pages do not hold. Either
+way the hash the walk takes of the pages it reads does not match the digest,
+and nothing is stored (`fingerprint_pass::read`'s `Read::NotItsDigest`).
+One walk cannot tell its own misread from a held digest that is wrong, so a
+folder's held digest is swapped only when the walks of two different passes
+both hashed every page to the same digest, and that digest differs from the
+held one (O898; the owner's ruling of 2026-12-14). The first such walk
+changes nothing: the pass remembers its digest in memory
+(`fingerprint_pass::Pass`'s `candidates`), stamped with the held digest,
+size and mtime it was seen against. A later pass's walk to the same digest,
+of the folder as it was, writes it in place of the held one, where the entry
+still holds it, the folder's size and mtime are unchanged and its directory
+is not paused (O320); the old digest is held with the reading it named, as a
+walk holds a reading it clears. A later walk to the held digest stores the
+row as usual and forgets the remembered digest, a walk to a third digest
+takes its place and changes nothing, and a remembered digest whose stamp no
+longer matches is seen afresh. Nothing is stored in the pass that swaps, and
+the folder's identity moves at the next derive. No stamp alias records the
+move (the owner's ruling, 2026-12-14). A restart forgets what was
+remembered, which delays a swap by one pass.
+A pass tries each folder once, so the two walks are two passes', but both are ordinary buffered reads: a misread that the page cache
+serves identically to two passes' walks can still move a folder's identity.
+If the next pass's walk reads the same misread, it stores a row under the
+wrong digest, which then stays until the folder's own mtime moves or
+`fingerprint::VERSION` changes. A misread page that does not decode leaves
+that row partial or unreadable, which `STALE` in `fingerprints` lists again
+under the next build, so for such a row the wrong digest stays until the
+folder's own mtime moves, `fingerprint::VERSION` changes or the build
+changes. The ruling accepts that limit. A folder that
+cannot be listed, or whose walk ends on a read error, hashes short of its
+digest the same way, where a file in that state is stored unreadable or
+partial; such a folder is read by every pass until its own mtime moves or
+the error is mended (O347), and nothing is remembered for it. The pass says
+each case on stderr, naming the folder, with the error where one ended the
+read, since nothing else shows the cost. Where a walk hashed every page, it
+says whether its digest is remembered (`will retake on a later pass if it
+reads the same`), replaces one an earlier pass remembered, or is taken;
+a cancel during its wait for the job lock says nothing, and a write the
+store refuses says only the store's error. Each such line adds
+`pages rewritten since the scan` if a page's own mtime, as the walk read it,
+is newer than the folder's mtime as the scan recorded it, and `the scan's
+hash did not match unchanged pages` otherwise. The comparison is of
+whole-second mtimes, not of bytes. The digest was taken after a walk recorded that mtime,
+so a page rewritten since is usually newer, but a page rewritten in place
+with its time kept, as a copy that keeps times leaves it, or rewritten in the
+same second as the folder's last change, reads as unchanged. One rewritten
+in place after the folder last changed but before the scan is newer, and
+reads as rewritten.
 
 **What makes a file partial.** A page that fails to decode keeps its place
 as a record that it was not decoded, the border sample passes over it as
