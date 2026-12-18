@@ -32,6 +32,7 @@ import { clipboardContext } from './support/clipboard'
 import { tokenColour } from './support/colour'
 import { press, typeInto } from './support/input'
 import { mount, rerender } from './support/mount'
+import { whileSettling } from './support/steady'
 import {
   holdTheClock,
   holdTheClockAsPressed,
@@ -716,23 +717,15 @@ async function movesOf(
   press: () => Promise<unknown>,
   settled: () => boolean,
 ) {
-  const top = () => contentTop(later)
-  const global = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-  global.IS_REACT_ACT_ENVIRONMENT = false
-  const tops = [top()]
-  try {
-    await press()
-    let quiet = 0
-    const until = performance.now() + 3000
-    while (quiet < 20 && performance.now() < until) {
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-      tops.push(top())
-      quiet = settled() ? quiet + 1 : 0
-    }
-    expect(quiet, 'settled').toBe(20)
-  } finally {
-    global.IS_REACT_ACT_ENVIRONMENT = true
-  }
+  const run = await whileSettling({
+    read: () => contentTop(later),
+    action: press,
+    settled: () => settled(),
+    quietFrames: 20,
+    label: 'settled',
+    observeShifts: false,
+  })
+  const tops = run.frames.map((f) => f.value)
   return tops.filter((top, i) => i > 0 && top !== tops[i - 1]).length
 }
 

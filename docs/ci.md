@@ -1415,6 +1415,42 @@ body there is 375 px wide while the root's `clientWidth` still reads 390, and
 `Shell.browser.test.tsx` measures sideways scroll by the root's `scrollLeft`
 at its far edge.
 
+### Stability guards and the browser probe
+
+Because CI runs `node` and `jsdom` without Playwright, visual stability checks
+split across two halves (`docs/superpowers/specs/2026-12-17-web-flash-prevention-design.md`
+§5.1):
+
+- **The `node` CI half: `web/tests/steadyGuards.test.ts`** loads `web/src/**/*.tsx`
+  and `web/tests/**/*.{ts,tsx}` as raw text via `import.meta.glob`, strips
+  comments while preserving strings, template literals, regexes, and escapes,
+  and enforces three structural rules on every push:
+  1. **Store-managed page reads:** parses `web/src/pageReads.ts` to find every
+     client reader wrapped inside `read(...)`, and fails if any top-level route
+     screen or `Shell.tsx` imports one (named, aliased, or via namespace) or
+     calls bare `fetch(` directly (`Proposals.tsx` and `Shell.tsx` carry
+     explicit `listProposals` allowlist entries until they move onto `usePage`
+     in §5.2).
+  2. **Gated wait copy:** fails on any `Loading…` literal outside
+     `settingsLayout.tsx`'s `PageLoading`, `WaitWords.tsx`,
+     `VolumeBoundaryBanner.tsx`, and the `NotePanel.tsx` allowlist entry.
+  3. **Centralised act toggling:** fails on raw `IS_REACT_ACT_ENVIRONMENT`
+     assignments anywhere under `web/tests/` outside
+     `web/tests/support/browser-setup.ts`, `web/tests/support/act.ts`,
+     `web/tests/support/act.test.tsx`, and `web/tests/steadyGuards.test.ts`;
+     callers use `withoutAct` (`tests/support/act.ts`) or `byHand`
+     (`tests/support/byHand.ts`).
+- **The local Chromium probe: `web/tests/support/steady.ts`** drives real
+  renders outside `act()` via `withoutAct` while sampling frames (`rAF` or
+  `motion.ts`'s `eachFrame`), optional DOM mutations (`wait.ts`'s `watchDrawn`),
+  and Chromium's `PerformanceObserver` (`layout-shift`) until settled
+  (`whileSettling`, `watchFrames`, `observeLayoutShifts`), checked by
+  `expectNoLayoutShift`, `expectNoIntermediate`, and `expectMovesAtMost`.
+  Vitest Browser Mode runs inside an iframe where Chromium reports
+  `hadRecentInput: false` on `layout-shift` entries even after user clicks, so
+  tests measuring intentional click-induced insertions pass `observeShifts: false`
+  or begin observing after the click.
+
 ## The one documentation claim a gate can check
 
 `docs/status.md` opens "What is built" with "Five crates, N tests", and repeats

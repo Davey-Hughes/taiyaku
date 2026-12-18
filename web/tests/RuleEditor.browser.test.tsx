@@ -15,6 +15,7 @@ import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { RuleEditor } from '../src/RuleEditor'
 import * as rulesApi from '../src/rules'
+import { withoutAct } from './support/act'
 import { deferred, settleUntil } from './support/async'
 import { pressOn } from './support/callout'
 import { tokenColour } from './support/colour'
@@ -1756,8 +1757,7 @@ describe('the Rules screen’s previews, one at a time (O51)', () => {
         '.rule-row input[type="checkbox"]',
       )
 
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       await until('the first preview, sent', () => taken.length === 1)
       taken[0].answer(71)
       await until('the first preview, drawn', () =>
@@ -1799,9 +1799,7 @@ describe('the Rules screen’s previews, one at a time (O51)', () => {
           (one) => one.textContent,
         ),
       ).toEqual([])
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   })
 })
 

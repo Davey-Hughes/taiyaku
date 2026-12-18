@@ -5,6 +5,7 @@ import { page, userEvent } from 'vitest/browser'
 import { GateContext, type Gated } from '../src/gate'
 import type { Position } from '../src/resolver'
 import { fakeResolver, whole } from './support/fixtures'
+import { withoutAct as outsideAct } from './support/act'
 import { focused } from './support/focused'
 import '../src/index.css'
 import { mount } from './support/mount'
@@ -344,20 +345,6 @@ async function saves(
 async function savesNothing(since: number, step: string) {
   await new Promise((r) => setTimeout(r, 600))
   expect(ports.putProgress.mock.calls.slice(since), step).toEqual([])
-}
-
-/**
- * Real keys, outside `act`, as a reader presses them: the pairing changes on
- * a preference write and a render, and nothing here waits for it but the
- * screen.
- */
-async function outsideAct(run: () => Promise<void>) {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
-  try {
-    await run()
-  } finally {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  }
 }
 
 describe('b realigns two-page pairs from the pair on screen, with real keys (O426)', () => {

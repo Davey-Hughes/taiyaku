@@ -115,13 +115,13 @@ export async function dragged(
 }
 
 /**
- * Runs `read` in each frame from here until the test's page is unmounted
- * (`beforeUnmount`), as drawn: in an observer made after the page's, so
- * after its lists and its Continue row are laid, of a box resized each
- * frame, so that it runs in every frame and not only those the page
- * resizes in.
+ * Runs `read` in each frame from here until `stop` is called or the test's
+ * page is unmounted (`beforeUnmount`), as drawn: in an observer made after
+ * the page's, so after its lists and its Continue row are laid, of a box
+ * resized each frame, so that it runs in every frame and not only those the
+ * page resizes in.
  */
-export function eachFrame(read: () => void): void {
+export function eachFrame(read: () => void): () => void {
   const ticker = document.createElement('div')
   ticker.style.cssText =
     'position: fixed; left: 0; top: 0; width: 1px; height: 1px; visibility: hidden; pointer-events: none'
@@ -129,17 +129,22 @@ export function eachFrame(read: () => void): void {
   const observer = new ResizeObserver(read)
   observer.observe(ticker)
   let on = true
+  let rafId = 0
   const tick = () => {
     if (!on) return
     ticker.style.width = ticker.style.width === '1px' ? '2px' : '1px'
-    requestAnimationFrame(tick)
+    rafId = requestAnimationFrame(tick)
   }
-  requestAnimationFrame(tick)
-  beforeUnmount(() => {
+  rafId = requestAnimationFrame(tick)
+  const stop = () => {
+    if (!on) return
     on = false
+    cancelAnimationFrame(rafId)
     observer.disconnect()
     ticker.remove()
-  })
+  }
+  beforeUnmount(stop)
+  return stop
 }
 
 /** Whether `animation` is a script's Web Animation, not a CSS one. */

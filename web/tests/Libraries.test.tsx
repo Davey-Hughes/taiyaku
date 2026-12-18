@@ -28,6 +28,7 @@ import { RuleEditor } from '../src/RuleEditor'
 import { SplitEditions } from '../src/SplitEditions.tsx'
 import * as splitApi from '../src/splitEditions'
 import * as rulesApi from '../src/rules'
+import { withoutAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
 import './support/dialog'
 import { holdOf } from './support/held'
@@ -1977,23 +1978,22 @@ describe('Libraries, making one', () => {
       thrown.push(e.error ?? e.message)
     }
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const actEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
     window.addEventListener('error', onError)
     try {
       // One task of input events with no `act` around them, as a
       // paste-by-keys tool sends them: an update the picker reports from
       // an effect then nests in the next, past React's limit.
-      globalThis.IS_REACT_ACT_ENVIRONMENT = false
-      box.focus()
-      for (let n = 1; n <= 120; n++) {
-        setValue?.call(box, want.slice(0, n))
-        box.dispatchEvent(new Event('input', { bubbles: true }))
-      }
-      await new Promise((done) => {
-        setTimeout(done, 0)
+      await withoutAct(async () => {
+        box.focus()
+        for (let n = 1; n <= 120; n++) {
+          setValue?.call(box, want.slice(0, n))
+          box.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        await new Promise((done) => {
+          setTimeout(done, 0)
+        })
       })
     } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = actEnvironment
       window.removeEventListener('error', onError)
     }
     const said = logged.mock.calls.map((call) => String(call[0]))
@@ -4118,8 +4118,7 @@ describe('Libraries, one directory in several libraries', () => {
     // transition, which `act` would hold until it ended. jsdom draws no
     // activation for a key, so the Enter is followed by the click a browser
     // sends for it on a focused link.
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       kids.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
       )
@@ -4129,9 +4128,7 @@ describe('Libraries, one directory in several libraries', () => {
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
       await new Promise((resolve) => setTimeout(resolve, 60))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     expect(here()).toBe('/config/libraries/Kids/dirs/30')
     expect(dirPageBack(host)).toBe('‹ Kids')
     expect(document.activeElement).toBe(

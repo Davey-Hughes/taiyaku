@@ -13,6 +13,7 @@ import { frameTime, NEAR_PX, SNAP_PX } from '../src/reseatTiming'
 import { Series } from '../src/Series'
 import { Shell } from '../src/Shell.tsx'
 import { ABOUT } from './support/about'
+import { withoutAct as outsideAct } from './support/act'
 import { inProgress, offGrid } from './support/continueRow'
 import { GridWithPanel } from './support/grid'
 import { BROWSE_KEY, homePage } from './support/homePage'
@@ -589,16 +590,6 @@ async function stillAfter(
   const { boxes } = restOf(drawn.list)
   await reducedMotion(false)
   return boxes
-}
-
-/** Runs `input` with React scheduling its work as the app does, not held for `act`. */
-async function outsideAct<T>(input: () => Promise<T>): Promise<T> {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
-  try {
-    return await input()
-  } finally {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  }
 }
 
 const ADMIN: Me = {

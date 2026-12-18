@@ -13,6 +13,7 @@ import {
 import { describe, expect, it, vi } from 'vitest'
 import { Licence } from '../src/Licence'
 import { focused } from './support/focused'
+import { withoutAct } from './support/act'
 import { settleUntil } from './support/async'
 import { licenceTextsLanded } from './support/licence'
 import { mount, rerender } from './support/mount'
@@ -863,7 +864,6 @@ describe('Licence', () => {
         landed(real)
       }
     }
-    const actEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
     const host = document.createElement('div')
     document.body.append(host)
     const root = createRoot(host)
@@ -883,39 +883,41 @@ describe('Licence', () => {
 
       // The return, in a transition outside `act`, so that its effects run
       // in a task after its commit; the chunk lands at the commit.
-      globalThis.IS_REACT_ACT_ENVIRONMENT = false
-      function LandsAtCommit() {
-        useLayoutEffect(() => {
-          land?.()
-        }, [])
-        return null
-      }
-      startTransition(() => {
-        root.render(
-          <MemoryRouter initialEntries={['/about/licence']}>
-            <LandsAtCommit />
-            <Page />
-          </MemoryRouter>,
+      await withoutAct(async () => {
+        function LandsAtCommit() {
+          useLayoutEffect(() => {
+            land?.()
+          }, [])
+          return null
+        }
+        startTransition(() => {
+          root.render(
+            <MemoryRouter initialEntries={['/about/licence']}>
+              <LandsAtCommit />
+              <Page />
+            </MemoryRouter>,
+          )
+        })
+        const until = performance.now() + 1000
+        while (
+          host.querySelector('nav.licence-contents') === null &&
+          performance.now() < until
+        ) {
+          await new Promise((done) => {
+            setTimeout(done, 10)
+          })
+        }
+        expect(host.querySelector('.page-title')?.textContent).toBe('Licence')
+        expect(host.querySelector('nav.licence-contents')).not.toBeNull()
+        expect(host.querySelectorAll('.settings-section')).toHaveLength(
+          WORKS_DRAWN.length,
         )
       })
-      const until = performance.now() + 1000
-      while (
-        host.querySelector('nav.licence-contents') === null &&
-        performance.now() < until
-      ) {
-        await new Promise((done) => {
-          setTimeout(done, 10)
-        })
-      }
-      expect(host.querySelector('.page-title')?.textContent).toBe('Licence')
-      expect(host.querySelector('nav.licence-contents')).not.toBeNull()
-      expect(host.querySelectorAll('.settings-section')).toHaveLength(
-        WORKS_DRAWN.length,
-      )
     } finally {
-      root.unmount()
+      act(() => {
+        root.unmount()
+      })
       host.remove()
-      globalThis.IS_REACT_ACT_ENVIRONMENT = actEnvironment
       vi.doUnmock('../src/licenceTexts')
     }
   })

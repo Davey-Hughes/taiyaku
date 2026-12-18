@@ -16,6 +16,7 @@ import { PHONE_LAYOUT, SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { AppRoutes } from '../src/Routes'
 import * as usersApi from '../src/users'
 import { ABOUT } from './support/about'
+import { withoutAct } from './support/act'
 import { deferred } from './support/async'
 import { licenceTextsLanded } from './support/licence'
 import { inProgress } from './support/continueRow'
@@ -563,9 +564,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
     const host = await app(width, '/series/1')
     const address = '/?library=1&show=unread&sort=added'
     await open(address)
-    const landed = []
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    const landed = await withoutAct(async () => {
+      const landed = []
       scrollerAt(host).scrollTop = 2500
       await idle()
       landed.push(scrolled(host))
@@ -579,9 +579,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
       landed.push([here(), scrolled(host)])
       await back()
       landed.push(here())
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+      return landed
+    })
     expect(landed).toEqual([
       at(2500),
       [address, [0, 0]],
@@ -609,9 +608,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
       if (!chip) throw new Error('no Unread chip')
       return chip
     }
-    const landed = []
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    const landed = await withoutAct(async () => {
+      const landed = []
       await userEvent.click(need(host, 'button.sort'))
       await idle()
       await userEvent.click(unread())
@@ -625,9 +623,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
       landed.push([here(), scrolled(host), history.length - entries])
       await back()
       landed.push(here())
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+      return landed
+    })
     expect(landed).toEqual([
       address,
       at(2500),
@@ -650,9 +647,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
   ])('lands %s at the top of `/` drawn, adding no entry', async (_, link) => {
     const host = await app(width, '/series/1')
     await open('/')
-    const landed = []
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    const landed = await withoutAct(async () => {
+      const landed = []
       scrollerAt(host).scrollTop = 2500
       await idle()
       landed.push(scrolled(host))
@@ -660,9 +656,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
       landed.push([here(), scrolled(host)])
       await back()
       landed.push(here())
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+      return landed
+    })
     expect(landed).toEqual([at(2500), ['/', [0, 0]], '/series/1'])
   })
 
@@ -765,10 +760,9 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
         ? scroller.getBoundingClientRect().top
         : 0) +
       scroller.scrollTop
-    const landed = []
-    const wanted = []
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    const [landed, wanted] = await withoutAct(async () => {
+      const landed = []
+      const wanted = []
       for (let round = 0; round < 8; round++) {
         const y = Math.round(top - 300 + round * 7)
         scroller.scrollTop = y
@@ -786,9 +780,8 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
         landed.push([here(), scrolled(host)])
         wanted.push(['/', at(y)])
       }
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+      return [landed, wanted]
+    })
     expect(landed).toEqual(wanted)
   })
 
@@ -1067,17 +1060,15 @@ const across = (side: 'width' | 'height', from: number, to: number) =>
 const PAGES = ['/', '/?q=kaguya', '/series/1', '/config/libraries']
 
 /**
- * The app at `path` in a window 1280 by 800, with nothing in `act` from
- * here on, as the app runs: a wheel and a drag draw covers as they come
- * into view.
+ * Runs `run` at `path` in a window 1280 by 800, with nothing in `act`, as the
+ * app runs: a wheel and a drag draw covers as they come into view.
  */
-async function drawnAt(path: string): Promise<HTMLElement> {
+async function drawnAt(
+  path: string,
+  run: (host: HTMLElement) => Promise<void>,
+): Promise<void> {
   const host = await app(1280, path, 800)
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
-  onTestFinished(() => {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  })
-  return host
+  await withoutAct(() => run(host))
 }
 
 describe('the place across the scroller swap, from 1280 × 800', () => {
@@ -1088,25 +1079,26 @@ describe('the place across the scroller swap, from 1280 × 800', () => {
   it.each(PAGES)(
     'keeps the element at the top through a width drag to 880 px and back, on %s',
     async (path) => {
-      const host = await drawnAt(path)
-      await wheeled(host, 0.5)
-      const away = scrolled(host)[0] > 200
-      const anchor = anchorOf(host)
-      const seen = watched(host, () => anchor, shareOf(host, anchor))
-      const drawn = await dragged(across('width', 1280, 880))
-      // The fixture tells: the page stood away from its top, and the drag
-      // reached 880 px.
-      expect({
-        away,
-        narrowest: Math.min(...drawn.map(({ width }) => width)),
-        held: held(seen),
-      }).toEqual({
-        away: true,
-        narrowest: 880,
-        held: [
-          [true, true, 0],
-          [false, true, 0],
-        ],
+      await drawnAt(path, async (host) => {
+        await wheeled(host, 0.5)
+        const away = scrolled(host)[0] > 200
+        const anchor = anchorOf(host)
+        const seen = watched(host, () => anchor, shareOf(host, anchor))
+        const drawn = await dragged(across('width', 1280, 880))
+        // The fixture tells: the page stood away from its top, and the drag
+        // reached 880 px.
+        expect({
+          away,
+          narrowest: Math.min(...drawn.map(({ width }) => width)),
+          held: held(seen),
+        }).toEqual({
+          away: true,
+          narrowest: 880,
+          held: [
+            [true, true, 0],
+            [false, true, 0],
+          ],
+        })
       })
     },
   )
@@ -1114,140 +1106,145 @@ describe('the place across the scroller swap, from 1280 × 800', () => {
   it.each(PAGES)(
     'keeps the element at the top through a height drag to 480 px and back, on %s',
     async (path) => {
-      const host = await drawnAt(path)
-      await wheeled(host, 0.5)
-      const away = scrolled(host)[0] > 200
-      const anchor = anchorOf(host)
-      const seen = watched(host, () => anchor, shareOf(host, anchor))
-      const drawn = await dragged(across('height', 800, 480))
-      expect({
-        away,
-        shortest: Math.min(...drawn.map(({ height }) => height)),
-        held: held(seen),
-      }).toEqual({
-        away: true,
-        shortest: 480,
-        held: [
-          [true, true, 0],
-          [false, true, 0],
-        ],
+      await drawnAt(path, async (host) => {
+        await wheeled(host, 0.5)
+        const away = scrolled(host)[0] > 200
+        const anchor = anchorOf(host)
+        const seen = watched(host, () => anchor, shareOf(host, anchor))
+        const drawn = await dragged(across('height', 800, 480))
+        expect({
+          away,
+          shortest: Math.min(...drawn.map(({ height }) => height)),
+          held: held(seen),
+        }).toEqual({
+          away: true,
+          shortest: 480,
+          held: [
+            [true, true, 0],
+            [false, true, 0],
+          ],
+        })
       })
     },
   )
 
   it('keeps the same anchor over ten crossings', async () => {
-    const host = await drawnAt('/')
-    await wheeled(host, 0.5)
-    const anchor = anchorOf(host)
-    const seen = watched(host, () => anchor, shareOf(host, anchor))
-    for (let round = 0; round < 5; round++) {
-      await dragged(across('width', 1280, 880))
-    }
-    expect(held(seen)).toEqual(
-      Array.from({ length: 10 }, (_, i) => [i % 2 === 0, true, 0]),
-    )
+    await drawnAt('/', async (host) => {
+      await wheeled(host, 0.5)
+      const anchor = anchorOf(host)
+      const seen = watched(host, () => anchor, shareOf(host, anchor))
+      for (let round = 0; round < 5; round++) {
+        await dragged(across('width', 1280, 880))
+      }
+      expect(held(seen)).toEqual(
+        Array.from({ length: 10 }, (_, i) => [i % 2 === 0, true, 0]),
+      )
+    })
   })
 
   it('leaves a page at its top at its top', async () => {
-    const host = await drawnAt('/')
-    const seen = watched(host, () => need(host, 'main'))
-    for (let round = 0; round < 5; round++) {
-      await dragged(across('width', 1280, 880))
-    }
-    expect(entered(seen).map((frame) => [frame.phone, frame.view])).toEqual(
-      Array.from({ length: 10 }, (_, i) => [i % 2 === 0, [0, 0]]),
-    )
+    await drawnAt('/', async (host) => {
+      const seen = watched(host, () => need(host, 'main'))
+      for (let round = 0; round < 5; round++) {
+        await dragged(across('width', 1280, 880))
+      }
+      expect(entered(seen).map((frame) => [frame.phone, frame.view])).toEqual(
+        Array.from({ length: 10 }, (_, i) => [i % 2 === 0, [0, 0]]),
+      )
+    })
   })
 
   // Scrolled to its end in the phone layout, where the page is the longer
   // of the two, so the sidebar's layout cannot scroll that far.
   it('holds a page scrolled to its end over ten crossings', async () => {
-    const host = await drawnAt('/config/libraries')
-    await dragged(ramp(1280, 880, 20).map((width) => ({ width })))
-    // At the end with the bar carried out, the view's top is the window's,
-    // which the sidebar's `<main>` can reach, so no crossing would meet its
-    // end. Keyboard focus on ☰, which Escape leaves there, holds the bar
-    // whole down to the end, and the view starts under it.
-    await userEvent.click(
-      page.getByRole('button', { name: 'Menu', exact: true }),
-    )
-    await idle()
-    await userEvent.keyboard('{Escape}')
-    await idle()
-    const focused = need(host, '.menu-button').matches(':focus-visible')
-    await wheeled(host, 1)
-    const atEnd =
-      scrollY >= document.documentElement.scrollHeight - innerHeight - 1
-    const pinned = lineOf(host)
-    const anchor = anchorOf(host)
-    const share = shareOf(host, anchor)
-    // How far short of its share the page's end held the anchor at the
-    // start, where the way back lands it again.
-    const { top, height } = anchor.getBoundingClientRect()
-    const short = top - (lineOf(host) - share * height)
-    const seen = watched(host, () => anchor, share)
-    for (let round = 0; round < 5; round++) {
-      await dragged(across('width', 880, 1280))
-    }
-    // The drag's last step crosses: its frame's observers run after it ends.
-    await frames(2)
-    const views = entered(seen)
-    expect({
-      fixture: { focused, atEnd, pinned },
-      held: views.map((frame) => {
-        if (frame.same && near(frame.off, short) === 0) return 'in place'
-        return frame.atEnd && frame.off > short
-          ? 'at its end'
-          : frame.off - short
-      }),
-      again: views
-        .slice(2)
-        .map((frame, i) =>
-          frame.view.map((y, side) => near(y, views[i].view[side])),
+    await drawnAt('/config/libraries', async (host) => {
+      await dragged(ramp(1280, 880, 20).map((width) => ({ width })))
+      // At the end with the bar carried out, the view's top is the window's,
+      // which the sidebar's `<main>` can reach, so no crossing would meet its
+      // end. Keyboard focus on ☰, which Escape leaves there, holds the bar
+      // whole down to the end, and the view starts under it.
+      await userEvent.click(
+        page.getByRole('button', { name: 'Menu', exact: true }),
+      )
+      await idle()
+      await userEvent.keyboard('{Escape}')
+      await idle()
+      const focused = need(host, '.menu-button').matches(':focus-visible')
+      await wheeled(host, 1)
+      const atEnd =
+        scrollY >= document.documentElement.scrollHeight - innerHeight - 1
+      const pinned = lineOf(host)
+      const anchor = anchorOf(host)
+      const share = shareOf(host, anchor)
+      // How far short of its share the page's end held the anchor at the
+      // start, where the way back lands it again.
+      const { top, height } = anchor.getBoundingClientRect()
+      const short = top - (lineOf(host) - share * height)
+      const seen = watched(host, () => anchor, share)
+      for (let round = 0; round < 5; round++) {
+        await dragged(across('width', 880, 1280))
+      }
+      // The drag's last step crosses: its frame's observers run after it ends.
+      await frames(2)
+      const views = entered(seen)
+      expect({
+        fixture: { focused, atEnd, pinned },
+        held: views.map((frame) => {
+          if (frame.same && near(frame.off, short) === 0) return 'in place'
+          return frame.atEnd && frame.off > short
+            ? 'at its end'
+            : frame.off - short
+        }),
+        again: views
+          .slice(2)
+          .map((frame, i) =>
+            frame.view.map((y, side) => near(y, views[i].view[side])),
+          ),
+      }).toEqual({
+        fixture: { focused: true, atEnd: true, pinned: 52 },
+        held: Array.from({ length: 10 }, (_, i) =>
+          i % 2 === 0 ? 'at its end' : 'in place',
         ),
-    }).toEqual({
-      fixture: { focused: true, atEnd: true, pinned: 52 },
-      held: Array.from({ length: 10 }, (_, i) =>
-        i % 2 === 0 ? 'at its end' : 'in place',
-      ),
-      again: Array.from({ length: 8 }, () => [0, 0]),
+        again: Array.from({ length: 8 }, () => [0, 0]),
+      })
     })
   })
 
   it('lands Back after a swap at the place put back', async () => {
-    const host = await drawnAt('/')
-    await wheeled(host, 0.5)
-    const anchor = anchorOf(host)
-    const share = shareOf(host, anchor)
-    const href = need(anchor, 'a').getAttribute('href')
-    await dragged(ramp(1280, 880, 20).map((width) => ({ width })))
-    await idle()
-    const line = lineOf(host)
-    // A tile wholly in view, clear of the phone bar.
-    const tile = [...host.querySelectorAll('main .grid > li a')].find((a) => {
-      const { top, bottom } = a.getBoundingClientRect()
-      return top > line + 50 && bottom < innerHeight - 50
-    }) as HTMLElement
-    await userEvent.click(tile)
-    await idle()
-    const opened = here()
-    await back()
-    const again = need(host, `main .grid > li a[href="${href}"]`).closest(
-      'li',
-    ) as Element
-    const { top, height } = again.getBoundingClientRect()
-    expect({
-      opened,
-      back: here(),
-      phone: matchMedia(PHONE_LAYOUT).matches,
-      same: picks(host, again),
-      off: near(top, lineOf(host) - share * height),
-    }).toEqual({
-      opened: tile.getAttribute('href'),
-      back: '/',
-      phone: true,
-      same: true,
-      off: 0,
+    await drawnAt('/', async (host) => {
+      await wheeled(host, 0.5)
+      const anchor = anchorOf(host)
+      const share = shareOf(host, anchor)
+      const href = need(anchor, 'a').getAttribute('href')
+      await dragged(ramp(1280, 880, 20).map((width) => ({ width })))
+      await idle()
+      const line = lineOf(host)
+      // A tile wholly in view, clear of the phone bar.
+      const tile = [...host.querySelectorAll('main .grid > li a')].find((a) => {
+        const { top, bottom } = a.getBoundingClientRect()
+        return top > line + 50 && bottom < innerHeight - 50
+      }) as HTMLElement
+      await userEvent.click(tile)
+      await idle()
+      const opened = here()
+      await back()
+      const again = need(host, `main .grid > li a[href="${href}"]`).closest(
+        'li',
+      ) as Element
+      const { top, height } = again.getBoundingClientRect()
+      expect({
+        opened,
+        back: here(),
+        phone: matchMedia(PHONE_LAYOUT).matches,
+        same: picks(host, again),
+        off: near(top, lineOf(host) - share * height),
+      }).toEqual({
+        opened: tile.getAttribute('href'),
+        back: '/',
+        phone: true,
+        same: true,
+        off: 0,
+      })
     })
   })
 
@@ -1258,47 +1255,48 @@ describe('the place across the scroller swap, from 1280 × 800', () => {
   it.each([0.3, 0.7])(
     'keeps the cover at the top through one step to 880 px, a still pause and one step back, %s of the way down',
     async (share) => {
-      const host = await drawnAt('/')
-      await wheeled(host, share)
-      const away = scrolled(host)[0] > 200
-      const anchor = anchorOf(host)
-      const kept = shareOf(host, anchor)
-      const placed = () => {
-        const { top, height } = anchor.getBoundingClientRect()
-        return {
-          phone: matchMedia(PHONE_LAYOUT).matches,
-          same: picks(host, anchor),
-          off: near(top, lineOf(host) - kept * height),
+      await drawnAt('/', async (host) => {
+        await wheeled(host, share)
+        const away = scrolled(host)[0] > 200
+        const anchor = anchorOf(host)
+        const kept = shareOf(host, anchor)
+        const placed = () => {
+          const { top, height } = anchor.getBoundingClientRect()
+          return {
+            phone: matchMedia(PHONE_LAYOUT).matches,
+            same: picks(host, anchor),
+            off: near(top, lineOf(host) - kept * height),
+          }
         }
-      }
-      const narrowed = await dragged([{ width: 880 }])
-      await frames(6)
-      await new Promise((resolve) => setTimeout(resolve, 400))
-      await frames(2)
-      const narrow = placed()
-      // The fixture tells: at 880 a cover before it shares its row, so a
-      // place read again there would be another cover.
-      const before = anchor.previousElementSibling
-      const shared =
-        before !== null &&
-        Math.abs(
-          before.getBoundingClientRect().top -
-            anchor.getBoundingClientRect().top,
-        ) < 0.5
-      await dragged([{ width: 1280 }])
-      await frames(6)
-      expect({
-        away,
-        narrowest: Math.min(...narrowed.map(({ width }) => width)),
-        shared,
-        narrow,
-        wide: placed(),
-      }).toEqual({
-        away: true,
-        narrowest: 880,
-        shared: true,
-        narrow: { phone: true, same: true, off: 0 },
-        wide: { phone: false, same: true, off: 0 },
+        const narrowed = await dragged([{ width: 880 }])
+        await frames(6)
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        await frames(2)
+        const narrow = placed()
+        // The fixture tells: at 880 a cover before it shares its row, so a
+        // place read again there would be another cover.
+        const before = anchor.previousElementSibling
+        const shared =
+          before !== null &&
+          Math.abs(
+            before.getBoundingClientRect().top -
+              anchor.getBoundingClientRect().top,
+          ) < 0.5
+        await dragged([{ width: 1280 }])
+        await frames(6)
+        expect({
+          away,
+          narrowest: Math.min(...narrowed.map(({ width }) => width)),
+          shared,
+          narrow,
+          wide: placed(),
+        }).toEqual({
+          away: true,
+          narrowest: 880,
+          shared: true,
+          narrow: { phone: true, same: true, off: 0 },
+          wide: { phone: false, same: true, off: 0 },
+        })
       })
     },
   )
@@ -1307,31 +1305,32 @@ describe('the place across the scroller swap, from 1280 × 800', () => {
   // it is exact: kept as a distance in px, this one would be put back
   // wholly above the view.
   it('keeps a cover the top crosses in its last few px at 880 at the top in the first frame beside the sidebar, widening to 1280', async () => {
-    const host = await drawnAt('/')
-    await dragged(ramp(1280, 880, 20).map((width) => ({ width })))
-    // The drag's last step crosses: its frame's observers run after it ends.
-    await frames(2)
-    const covers = host.querySelectorAll('main .grid > li')
-    const cover = covers[Math.floor(covers.length / 2)]
-    const scroller = scrollerAt(host)
-    // Past it and back up, as a scroll down carries the bar out of the
-    // window and one up of more than its height brings it back whole.
-    scroller.scrollTop +=
-      cover.getBoundingClientRect().bottom - 8 - lineOf(host) + 100
-    await frames(3)
-    scroller.scrollTop -= 100
-    await frames(3)
-    expect(need(host, '.phone-bar').getBoundingClientRect().top).toBe(0)
-    const anchor = anchorOf(host)
-    const into = Math.round(
-      anchor.getBoundingClientRect().bottom - lineOf(host),
-    )
-    const seen = watched(host, () => anchor, shareOf(host, anchor))
-    await dragged(ramp(880, 1280, 20).map((width) => ({ width })))
-    await frames(2)
-    expect({ into, held: held(seen) }).toEqual({
-      into: 8,
-      held: [[false, true, 0]],
+    await drawnAt('/', async (host) => {
+      await dragged(ramp(1280, 880, 20).map((width) => ({ width })))
+      // The drag's last step crosses: its frame's observers run after it ends.
+      await frames(2)
+      const covers = host.querySelectorAll('main .grid > li')
+      const cover = covers[Math.floor(covers.length / 2)]
+      const scroller = scrollerAt(host)
+      // Past it and back up, as a scroll down carries the bar out of the
+      // window and one up of more than its height brings it back whole.
+      scroller.scrollTop +=
+        cover.getBoundingClientRect().bottom - 8 - lineOf(host) + 100
+      await frames(3)
+      scroller.scrollTop -= 100
+      await frames(3)
+      expect(need(host, '.phone-bar').getBoundingClientRect().top).toBe(0)
+      const anchor = anchorOf(host)
+      const into = Math.round(
+        anchor.getBoundingClientRect().bottom - lineOf(host),
+      )
+      const seen = watched(host, () => anchor, shareOf(host, anchor))
+      await dragged(ramp(880, 1280, 20).map((width) => ({ width })))
+      await frames(2)
+      expect({ into, held: held(seen) }).toEqual({
+        into: 8,
+        held: [[false, true, 0]],
+      })
     })
   })
 
@@ -1345,42 +1344,54 @@ describe('the place across the scroller swap, from 1280 × 800', () => {
     'keeps a sliver of the Continue row at the top through a width drag to 880 px and back, %s',
     async (_, anchors) => {
       vi.mocked(library.home).mockResolvedValue(HOME)
-      const host = await drawnAt('/')
-      const roots = [
-        document.documentElement,
-        document.body,
-        need(host, 'main'),
-      ]
-      for (const root of roots)
-        root.style.overflowAnchor = anchors ? '' : 'none'
-      onTestFinished(() => {
-        for (const root of roots) root.style.overflowAnchor = ''
-      })
-      const row = need(host, '.continue ul')
-      await topAt(host, row, row.getBoundingClientRect().height - 40)
-      const anchor = anchorOf(host)
-      const seen = watched(host, () => anchor, shareOf(host, anchor))
-      const drawn = await dragged(across('width', 1280, 880))
-      expect({
-        inRow: row.contains(anchor),
-        narrowest: Math.min(...drawn.map(({ width }) => width)),
-        held: held(seen),
-      }).toEqual({
-        inRow: true,
-        narrowest: 880,
-        held: [
-          [true, true, 0],
-          [false, true, 0],
-        ],
+      await drawnAt('/', async (host) => {
+        const roots = [
+          document.documentElement,
+          document.body,
+          need(host, 'main'),
+        ]
+        for (const root of roots)
+          root.style.overflowAnchor = anchors ? '' : 'none'
+        onTestFinished(() => {
+          for (const root of roots) root.style.overflowAnchor = ''
+        })
+        const row = need(host, '.continue ul')
+        await topAt(host, row, row.getBoundingClientRect().height - 40)
+        const anchor = anchorOf(host)
+        const seen = watched(host, () => anchor, shareOf(host, anchor))
+        const drawn = await dragged(across('width', 1280, 880))
+        expect({
+          inRow: row.contains(anchor),
+          narrowest: Math.min(...drawn.map(({ width }) => width)),
+          held: held(seen),
+        }).toEqual({
+          inRow: true,
+          narrowest: 880,
+          held: [
+            [true, true, 0],
+            [false, true, 0],
+          ],
+        })
       })
     },
   )
 })
 
+type Turned = (
+  lands: 'top' | 'share' | 'offset',
+  kept: Kept,
+  options?: { lead?: number; afterResize?: () => void },
+) => Promise<{
+  size: string
+  ios: boolean
+  clamped: boolean
+  first: { off: number; atEnd: boolean }
+}>
+
 /**
  * A phone at `path` with `coverSize` px covers, held upright (440 × 956) or
- * on its side (956 × 440), its screen turned to match, and nothing in `act`
- * from here on. The page anchors its scroll or does not, as `anchors` says:
+ * on its side (956 × 440), its screen turned to match, then `run` with nothing
+ * in `act`. The page anchors its scroll or does not, as `anchors` says:
  * the keeper's put-back must land the same whichever a phone's browser
  * does through a turn. `panel`, where given, is the browse preference's.
  */
@@ -1399,6 +1410,7 @@ async function phoneAt(
     panel?: 'off'
     showFullGridTitles?: boolean
   },
+  run: (arg: { host: HTMLElement; turned: Turned }) => Promise<void>,
 ) {
   localStorage.setItem(
     BROWSE_KEY,
@@ -1428,65 +1440,59 @@ async function phoneAt(
   onTestFinished(() => {
     for (const root of roots) root.style.overflowAnchor = ''
   })
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
-  onTestFinished(() => {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  })
-  await idle()
-  let held = upright
-  /**
-   * Turns the phone: `orientationchange` `lead` ms ahead where given, as iOS
-   * sends it, then the screen and the window around the frame. Then, in one
-   * task, the frame's box and what iOS does with the new size: it sets its own
-   * scroll (`lands`: the page's top, the same share of its height, or the same
-   * offset as far as the page allows) and sends the resize event ahead of the
-   * frame's observers, where Chromium sends its own after them; `afterResize`
-   * runs right after. Gives the size laid, whether the scroll landed, if the
-   * page's end clamped it, and `kept`'s anchor in the first frame laid.
-   */
-  const turned = async (
-    lands: 'top' | 'share' | 'offset',
-    kept: Kept,
-    { lead, afterResize }: { lead?: number; afterResize?: () => void } = {},
-  ) => {
-    const root = document.documentElement
-    const was = { y: scrollY, height: root.scrollHeight }
-    held = !held
-    if (lead !== undefined) {
-      dispatchEvent(new Event('orientationchange'))
-      await new Promise((resolve) => setTimeout(resolve, lead))
-    }
-    const size = { width: held ? 440 : 956, height: held ? 956 : 440 }
-    await turn(held ? 'portrait-primary' : 'landscape-primary', size)
-    const first = firstFrame(host, kept)
-    sizeFrame(size)
-    const target = {
-      top: 0,
-      share: Math.round((was.y * root.scrollHeight) / was.height),
-      offset: Math.round(was.y),
-    }[lands]
-    const end = root.scrollHeight - innerHeight
-    scrollTo(0, target)
-    const landed = {
-      size: `${innerWidth} × ${innerHeight}`,
-      ios: scrollOf() === Math.min(target, end),
-      clamped: target > end,
-    }
-    dispatchEvent(new Event('resize'))
-    afterResize?.()
+  await withoutAct(async () => {
     await idle()
-    const { off, atEnd } = await first
-    expect(
-      screen.orientation.type,
-      'the screen the page reports after the turn',
-    ).toBe(held ? 'portrait-primary' : 'landscape-primary')
-    expect(
-      `${window.parent.innerWidth} × ${window.parent.innerHeight}`,
-      'the window around the frame after the turn',
-    ).toBe(landed.size)
-    return { ...landed, first: { off, atEnd } }
-  }
-  return { host, turned }
+    let held = upright
+    /**
+     * Turns the phone: `orientationchange` `lead` ms ahead where given, as iOS
+     * sends it, then the screen and the window around the frame. Then, in one
+     * task, the frame's box and what iOS does with the new size: it sets its own
+     * scroll (`lands`: the page's top, the same share of its height, or the same
+     * offset as far as the page allows) and sends the resize event ahead of the
+     * frame's observers, where Chromium sends its own after them; `afterResize`
+     * runs right after. Gives the size laid, whether the scroll landed, if the
+     * page's end clamped it, and `kept`'s anchor in the first frame laid.
+     */
+    const turned: Turned = async (lands, kept, { lead, afterResize } = {}) => {
+      const root = document.documentElement
+      const was = { y: scrollY, height: root.scrollHeight }
+      held = !held
+      if (lead !== undefined) {
+        dispatchEvent(new Event('orientationchange'))
+        await new Promise((resolve) => setTimeout(resolve, lead))
+      }
+      const size = { width: held ? 440 : 956, height: held ? 956 : 440 }
+      await turn(held ? 'portrait-primary' : 'landscape-primary', size)
+      const first = firstFrame(host, kept)
+      sizeFrame(size)
+      const target = {
+        top: 0,
+        share: Math.round((was.y * root.scrollHeight) / was.height),
+        offset: Math.round(was.y),
+      }[lands]
+      const end = root.scrollHeight - innerHeight
+      scrollTo(0, target)
+      const landed = {
+        size: `${innerWidth} × ${innerHeight}`,
+        ios: scrollOf() === Math.min(target, end),
+        clamped: target > end,
+      }
+      dispatchEvent(new Event('resize'))
+      afterResize?.()
+      await idle()
+      const { off, atEnd } = await first
+      expect(
+        screen.orientation.type,
+        'the screen the page reports after the turn',
+      ).toBe(held ? 'portrait-primary' : 'landscape-primary')
+      expect(
+        `${window.parent.innerWidth} × ${window.parent.innerHeight}`,
+        'the window around the frame after the turn',
+      ).toBe(landed.size)
+      return { ...landed, first: { off, atEnd } }
+    }
+    await run({ host, turned })
+  })
 }
 
 /** The page's scroll, as the document's. */
@@ -1594,130 +1600,152 @@ describe.each([
   })
 
   it('keeps a sliver of the Continue row at the top, turned upright', async () => {
-    const { host, turned } = await phoneAt('/', {
-      upright: false,
-      coverSize: 121,
-      anchors,
-    })
-    const row = need(host, '.continue ul')
-    await topAt(host, row, row.getBoundingClientRect().height - 40)
-    const sliver = Math.round(row.getBoundingClientRect().bottom - lineOf(host))
-    const kept = keptOf(host, anchorOf(host))
-    const landed = await turned('top', kept)
-    expect({
-      sliver,
-      inRow: row.contains(kept.anchor),
-      landed,
-      ...placed(host, kept),
-      seen: row.getBoundingClientRect().bottom > lineOf(host),
-    }).toEqual({
-      sliver: 40,
-      inRow: true,
-      landed: {
-        size: '440 × 956',
-        ios: true,
-        clamped: false,
-        first: { off: 0, atEnd: false },
+    await phoneAt(
+      '/',
+      {
+        upright: false,
+        coverSize: 121,
+        anchors,
       },
-      same: true,
-      off: 0,
-      seen: true,
-    })
+      async ({ host, turned }) => {
+        const row = need(host, '.continue ul')
+        await topAt(host, row, row.getBoundingClientRect().height - 40)
+        const sliver = Math.round(
+          row.getBoundingClientRect().bottom - lineOf(host),
+        )
+        const kept = keptOf(host, anchorOf(host))
+        const landed = await turned('top', kept)
+        expect({
+          sliver,
+          inRow: row.contains(kept.anchor),
+          landed,
+          ...placed(host, kept),
+          seen: row.getBoundingClientRect().bottom > lineOf(host),
+        }).toEqual({
+          sliver: 40,
+          inRow: true,
+          landed: {
+            size: '440 × 956',
+            ios: true,
+            clamped: false,
+            first: { off: 0, atEnd: false },
+          },
+          same: true,
+          off: 0,
+          seen: true,
+        })
+      },
+    )
   })
 
   it.each(['top', 'share'] as const)(
     'keeps the cover at the top on its side, iOS landing at the %s',
     async (lands) => {
-      const { host, turned } = await phoneAt('/', {
-        upright: true,
-        coverSize: 121,
-        anchors,
-      })
-      const cover = host.querySelectorAll('main .grid > li')[MIDDLE]
-      await topAt(host, cover, 30)
-      const picked = anchorOf(host) === cover
-      const kept = keptOf(host, cover)
-      const landed = await turned(lands, kept)
-      expect({
-        picked,
-        landed,
-        ...placed(host, kept),
-      }).toEqual({
-        picked: true,
-        landed: {
-          size: '956 × 440',
-          ios: true,
-          clamped: false,
-          first: { off: 0, atEnd: false },
+      await phoneAt(
+        '/',
+        {
+          upright: true,
+          coverSize: 121,
+          anchors,
         },
-        same: true,
-        off: 0,
-      })
+        async ({ host, turned }) => {
+          const cover = host.querySelectorAll('main .grid > li')[MIDDLE]
+          await topAt(host, cover, 30)
+          const picked = anchorOf(host) === cover
+          const kept = keptOf(host, cover)
+          const landed = await turned(lands, kept)
+          expect({
+            picked,
+            landed,
+            ...placed(host, kept),
+          }).toEqual({
+            picked: true,
+            landed: {
+              size: '956 × 440',
+              ios: true,
+              clamped: false,
+              first: { off: 0, atEnd: false },
+            },
+            same: true,
+            off: 0,
+          })
+        },
+      )
     },
   )
 
   it.each(['top', 'share'] as const)(
     'lands a turn and its return where the reader started, iOS landing at the %s',
     async (lands) => {
-      const { host, turned } = await phoneAt('/', {
-        upright: true,
-        coverSize: 121,
-        anchors,
-      })
-      const cover = host.querySelectorAll('main .grid > li')[MIDDLE]
-      await topAt(host, cover, 30)
-      const start = scrollOf()
-      const kept = keptOf(host, cover)
-      const there = await turned(lands, kept)
-      const sideways = anchorOf(host) !== cover
-      const back = await turned(lands, kept)
-      expect({
-        sideways,
-        first: [there.first.off, back.first.off],
-        back: near(scrollOf(), start),
-        ...placed(host, kept),
-      }).toEqual({
-        sideways: true,
-        first: [0, 0],
-        back: 0,
-        same: true,
-        off: 0,
-      })
+      await phoneAt(
+        '/',
+        {
+          upright: true,
+          coverSize: 121,
+          anchors,
+        },
+        async ({ host, turned }) => {
+          const cover = host.querySelectorAll('main .grid > li')[MIDDLE]
+          await topAt(host, cover, 30)
+          const start = scrollOf()
+          const kept = keptOf(host, cover)
+          const there = await turned(lands, kept)
+          const sideways = anchorOf(host) !== cover
+          const back = await turned(lands, kept)
+          expect({
+            sideways,
+            first: [there.first.off, back.first.off],
+            back: near(scrollOf(), start),
+            ...placed(host, kept),
+          }).toEqual({
+            sideways: true,
+            first: [0, 0],
+            back: 0,
+            same: true,
+            off: 0,
+          })
+        },
+      )
     },
   )
 
   it.each(['top', 'share', 'offset'] as const)(
     'lands a turn and its return where the reader started on a series page, iOS landing at the %s',
     async (lands) => {
-      const { host, turned } = await phoneAt('/series/1', {
-        upright: true,
-        coverSize: 96,
-        anchors,
-      })
-      // The first of its row with 3 columns upright, and in the middle of
-      // a row with 8 on its side, as `MIDDLE` is; the page on its side ends
-      // above its offset upright.
-      const cover = host.querySelectorAll('main .volumes > li')[36]
-      await topAt(host, cover, 20)
-      const start = scrollOf()
-      const kept = keptOf(host, cover)
-      const there = await turned(lands, kept)
-      const sideways = anchorOf(host) !== cover
-      const back = await turned(lands, kept)
-      expect({
-        clamped: there.clamped,
-        sideways,
-        first: [there.first.off, back.first.off],
-        back: near(scrollOf(), start),
-        ...placed(host, kept),
-      }).toEqual({
-        clamped: lands === 'offset',
-        sideways: true,
-        first: [0, 0],
-        back: 0,
-        same: true,
-        off: 0,
-      })
+      await phoneAt(
+        '/series/1',
+        {
+          upright: true,
+          coverSize: 96,
+          anchors,
+        },
+        async ({ host, turned }) => {
+          // The first of its row with 3 columns upright, and in the middle of
+          // a row with 8 on its side, as `MIDDLE` is; the page on its side ends
+          // above its offset upright.
+          const cover = host.querySelectorAll('main .volumes > li')[36]
+          await topAt(host, cover, 20)
+          const start = scrollOf()
+          const kept = keptOf(host, cover)
+          const there = await turned(lands, kept)
+          const sideways = anchorOf(host) !== cover
+          const back = await turned(lands, kept)
+          expect({
+            clamped: there.clamped,
+            sideways,
+            first: [there.first.off, back.first.off],
+            back: near(scrollOf(), start),
+            ...placed(host, kept),
+          }).toEqual({
+            clamped: lands === 'offset',
+            sideways: true,
+            first: [0, 0],
+            back: 0,
+            same: true,
+            off: 0,
+          })
+        },
+      )
     },
   )
 
@@ -1728,98 +1756,119 @@ describe.each([
         ...SERIES_PAGE,
         works: SERIES_PAGE.works.slice(0, 33),
       })
-      const { host, turned } = await phoneAt('/series/1', {
-        upright: false,
-        coverSize: 96,
-        anchors,
-        showFullGridTitles: true,
-      })
-      // On its side 8 columns: cover 24 leads the fourth row of five, the
-      // last holding one cover. Upright, with 3 columns, it stands within
-      // three rows of the end, nearer than the view is tall.
-      const cover = host.querySelectorAll('main .volumes > li')[24]
-      await topAt(host, cover, 20)
-      const start = scrollOf()
-      const picked = anchorOf(host) === cover
-      const kept = keptOf(host, cover)
-      const upright = await turned(lands, kept)
-      const stopped = upright.first.atEnd && upright.first.off > 1
-      const back = await turned(lands, kept)
-      expect({
-        picked,
-        stopped,
-        first: back.first.off,
-        back: near(scrollOf(), start),
-        ...placed(host, kept),
-      }).toEqual({
-        picked: true,
-        stopped: true,
-        first: 0,
-        back: 0,
-        same: true,
-        off: 0,
-      })
+      await phoneAt(
+        '/series/1',
+        {
+          upright: false,
+          coverSize: 96,
+          anchors,
+          showFullGridTitles: true,
+        },
+        async ({ host, turned }) => {
+          // On its side 8 columns: cover 24 leads the fourth row of five, the
+          // last holding one cover. Upright, with 3 columns, it stands within
+          // three rows of the end, nearer than the view is tall.
+          const cover = host.querySelectorAll('main .volumes > li')[24]
+          await topAt(host, cover, 20)
+          const start = scrollOf()
+          const picked = anchorOf(host) === cover
+          const kept = keptOf(host, cover)
+          const upright = await turned(lands, kept)
+          const stopped = upright.first.atEnd && upright.first.off > 1
+          const back = await turned(lands, kept)
+          expect({
+            picked,
+            stopped,
+            first: back.first.off,
+            back: near(scrollOf(), start),
+            ...placed(host, kept),
+          }).toEqual({
+            picked: true,
+            stopped: true,
+            first: 0,
+            back: 0,
+            same: true,
+            off: 0,
+          })
+        },
+      )
     },
   )
 
   it('keeps a cover whose top stands below the view’s top as far below it, through a turn and its return', async () => {
-    const { host, turned } = await phoneAt('/', {
-      upright: false,
-      coverSize: 121,
-      anchors,
-    })
-    // The first of its row with 6 columns on its side, and with 3 upright;
-    // its top 10 px below the view's, which falls in the gap above its row.
-    const cover = host.querySelectorAll('main .grid > li')[60]
-    await topAt(host, cover, -10)
-    const start = scrollOf()
-    const picked = anchorOf(host) === cover
-    const kept = keptOf(host, cover)
-    const there = await turned('top', kept)
-    const upright = placed(host, kept)
-    const back = await turned('top', kept)
-    expect({
-      picked,
-      below: Math.round(kept.below),
-      first: [there.first.off, back.first.off],
-      upright,
-      back: near(scrollOf(), start),
-      ...placed(host, kept),
-    }).toEqual({
-      picked: true,
-      below: 10,
-      first: [0, 0],
-      upright: { same: true, off: 0 },
-      back: 0,
-      same: true,
-      off: 0,
-    })
+    await phoneAt(
+      '/',
+      {
+        upright: false,
+        coverSize: 121,
+        anchors,
+      },
+      async ({ host, turned }) => {
+        // The first of its row with 6 columns on its side, and with 3 upright;
+        // its top 10 px below the view's, which falls in the gap above its row.
+        const cover = host.querySelectorAll('main .grid > li')[60]
+        await topAt(host, cover, -10)
+        const start = scrollOf()
+        const picked = anchorOf(host) === cover
+        const kept = keptOf(host, cover)
+        const there = await turned('top', kept)
+        const upright = placed(host, kept)
+        const back = await turned('top', kept)
+        expect({
+          picked,
+          below: Math.round(kept.below),
+          first: [there.first.off, back.first.off],
+          upright,
+          back: near(scrollOf(), start),
+          ...placed(host, kept),
+        }).toEqual({
+          picked: true,
+          below: 10,
+          first: [0, 0],
+          upright: { same: true, off: 0 },
+          back: 0,
+          same: true,
+          off: 0,
+        })
+      },
+    )
   })
 
   it('keeps the place the reader scrolled to after a turn on the way back', async () => {
-    const { host, turned } = await phoneAt('/', {
-      upright: true,
-      coverSize: 121,
-      anchors,
-    })
-    const cover = host.querySelectorAll('main .grid > li')[MIDDLE]
-    await topAt(host, cover, 30)
-    const start = scrollOf()
-    await turned('top', keptOf(host, cover))
-    const turnedTo = scrollOf()
-    // Over the view's middle: `<main>`'s is far below it.
-    await mouse.moveTo(innerWidth / 2, innerHeight / 2)
-    await mouse.wheel(300)
-    await rested(host)
-    const scrolled = scrollOf() - turnedTo
-    const kept = keptOf(host, anchorOf(host))
-    const back = await turned('top', kept)
-    expect({
-      scrolled: scrolled > 200,
-      first: back.first.off,
-      ...placed(host, kept),
-      start: near(scrollOf(), start) === 0,
-    }).toEqual({ scrolled: true, first: 0, same: true, off: 0, start: false })
+    await phoneAt(
+      '/',
+      {
+        upright: true,
+        coverSize: 121,
+        anchors,
+      },
+      async ({ host, turned }) => {
+        const cover = host.querySelectorAll('main .grid > li')[MIDDLE]
+        await topAt(host, cover, 30)
+        const start = scrollOf()
+        await turned('top', keptOf(host, cover))
+        const turnedTo = scrollOf()
+        // Over the view's middle: `<main>`'s is far below it.
+        await mouse.moveTo(innerWidth / 2, innerHeight / 2)
+        await mouse.wheel(300)
+        await rested(host)
+        const scrolled = scrollOf() - turnedTo
+        const kept = keptOf(host, anchorOf(host))
+        const back = await turned('top', kept)
+        expect({
+          scrolled: scrolled > 200,
+          first: back.first.off,
+          ...placed(host, kept),
+          start: near(scrollOf(), start) === 0,
+        }).toEqual({
+          scrolled: true,
+          first: 0,
+          same: true,
+          off: 0,
+          start: false,
+        })
+      },
+    )
   })
 
   // With no Continue row, whose own sideways scroll at a step the keeper
@@ -1833,58 +1882,65 @@ describe.each([
       ...GRID,
       series: GRID.series.map((card) => ({ ...card, cover: null })),
     })
-    const { host, turned } = await phoneAt('/', {
-      upright: true,
-      coverSize: 121,
-      anchors,
-      // Panel off: this holds the page without a panel's gutter (O417).
-      panel: 'off',
-    })
-    // Opened at the page's top by a real click, which focuses the page
-    // too; the panel stays open as the page scrolls and turns.
-    await userEvent.click(page.getByRole('button', { name: 'View' }))
-    const slider = page.getByRole('slider', { name: /cover size/i }).element()
-    const grid = need(host, 'main .grid')
-    const cover = grid.children[MIDDLE]
-    await topAt(host, cover, 30)
-    const start = scrollOf()
-    const kept = keptOf(host, cover)
-    await turned('top', kept)
-    const columns = [columnsOf(grid)]
-    // Stepped from where the page stands, which a reader on a phone with
-    // a keyboard can do: the slider keeps its focus as the page scrolls.
-    ;(slider as HTMLElement).focus({ preventScroll: true })
-    await userEvent.keyboard('{ArrowLeft}')
-    await idle()
-    columns.push(columnsOf(grid))
-    const moved = offOf(host, kept) !== 0
-    const steppedTo = keptOf(host, anchorOf(host))
-    const back = await turned('top', steppedTo)
-    const returned = {
-      first: back.first.off,
-      ...placed(host, steppedTo),
-      start: near(scrollOf(), start) === 0,
-    }
-    // The step ends one pairing, not every one after it: a further turn
-    // and its return, with nothing between, land where this return did.
-    const returnedTo = scrollOf()
-    const there = await turned('top', steppedTo)
-    const again = await turned('top', steppedTo)
-    expect({
-      columns,
-      moved,
-      returned,
-      again: {
-        first: [there.first.off, again.first.off],
-        ...placed(host, steppedTo),
-        back: near(scrollOf(), returnedTo),
+    await phoneAt(
+      '/',
+      {
+        upright: true,
+        coverSize: 121,
+        anchors,
+        // Panel off: this holds the page without a panel's gutter (O417).
+        panel: 'off',
       },
-    }).toEqual({
-      columns: [6, 7],
-      moved: true,
-      returned: { first: 0, same: true, off: 0, start: false },
-      again: { first: [0, 0], same: true, off: 0, back: 0 },
-    })
+      async ({ host, turned }) => {
+        // Opened at the page's top by a real click, which focuses the page
+        // too; the panel stays open as the page scrolls and turns.
+        await userEvent.click(page.getByRole('button', { name: 'View' }))
+        const slider = page
+          .getByRole('slider', { name: /cover size/i })
+          .element()
+        const grid = need(host, 'main .grid')
+        const cover = grid.children[MIDDLE]
+        await topAt(host, cover, 30)
+        const start = scrollOf()
+        const kept = keptOf(host, cover)
+        await turned('top', kept)
+        const columns = [columnsOf(grid)]
+        // Stepped from where the page stands, which a reader on a phone with
+        // a keyboard can do: the slider keeps its focus as the page scrolls.
+        ;(slider as HTMLElement).focus({ preventScroll: true })
+        await userEvent.keyboard('{ArrowLeft}')
+        await idle()
+        columns.push(columnsOf(grid))
+        const moved = offOf(host, kept) !== 0
+        const steppedTo = keptOf(host, anchorOf(host))
+        const back = await turned('top', steppedTo)
+        const returned = {
+          first: back.first.off,
+          ...placed(host, steppedTo),
+          start: near(scrollOf(), start) === 0,
+        }
+        // The step ends one pairing, not every one after it: a further turn
+        // and its return, with nothing between, land where this return did.
+        const returnedTo = scrollOf()
+        const there = await turned('top', steppedTo)
+        const again = await turned('top', steppedTo)
+        expect({
+          columns,
+          moved,
+          returned,
+          again: {
+            first: [there.first.off, again.first.off],
+            ...placed(host, steppedTo),
+            back: near(scrollOf(), returnedTo),
+          },
+        }).toEqual({
+          columns: [6, 7],
+          moved: true,
+          returned: { first: 0, same: true, off: 0, start: false },
+          again: { first: [0, 0], same: true, off: 0, back: 0 },
+        })
+      },
+    )
   })
 })
 
@@ -1943,8 +1999,6 @@ async function until(from: number, ms: number) {
   await idle()
 }
 
-type Turned = Awaited<ReturnType<typeof phoneAt>>['turned']
-
 /**
  * From the bar at rest mid-page, a wheel down half the bar's height, with
  * the turn sent from its first `scroll` event, which the bar's own listener
@@ -1990,7 +2044,9 @@ describe.each([
     vi.mocked(library.home).mockResolvedValue(HOME)
   })
 
-  const upright = () => phoneAt('/', { upright: true, coverSize: 121, anchors })
+  const upright = (
+    run: (arg: { host: HTMLElement; turned: Turned }) => Promise<void>,
+  ) => phoneAt('/', { upright: true, coverSize: 121, anchors }, run)
 
   it.each(
     [1, 0.5, 0].flatMap((f) =>
@@ -1999,143 +2055,149 @@ describe.each([
   )(
     'keeps the share of the bar in view across a turn, %s, landing at %s',
     async (f, lands) => {
-      const { host, turned } = await upright()
-      const fixture = await shownMidPage(host, (1 - f) * H)
-      const before = shownOf(host)
-      const kept = keptOf(host, anchorOf(host))
-      const from = performance.now()
-      const landed = await turned(lands, kept, { lead: 60 })
-      await until(from, 60 + TURN_HOLD_MS)
-      expect({
-        fixture,
-        before,
-        size: landed.size,
-        ios: landed.ios,
-        off: barOff(barOf(host).getBoundingClientRect().top, f),
-      }).toEqual({
-        fixture: SHOWN_MID_PAGE,
-        before: f,
-        size: '956 × 440',
-        ios: true,
-        off: 0,
+      await upright(async ({ host, turned }) => {
+        const fixture = await shownMidPage(host, (1 - f) * H)
+        const before = shownOf(host)
+        const kept = keptOf(host, anchorOf(host))
+        const from = performance.now()
+        const landed = await turned(lands, kept, { lead: 60 })
+        await until(from, 60 + TURN_HOLD_MS)
+        expect({
+          fixture,
+          before,
+          size: landed.size,
+          ios: landed.ios,
+          off: barOff(barOf(host).getBoundingClientRect().top, f),
+        }).toEqual({
+          fixture: SHOWN_MID_PAGE,
+          before: f,
+          size: '956 × 440',
+          ios: true,
+          off: 0,
+        })
       })
     },
   )
 
   it('keeps the share across a turn begun while a wheel scrolls', async () => {
-    const { host, turned } = await upright()
-    const fixture = await shownMidPage(host, 0)
-    const { f, landed } = await turnedWhileWheeling(host, turned)
-    expect({
-      fixture,
-      f,
-      size: landed.size,
-      off: barOff(barOf(host).getBoundingClientRect().top, f),
-    }).toEqual({
-      fixture: SHOWN_MID_PAGE,
-      f: 0.5,
-      size: '956 × 440',
-      off: 0,
+    await upright(async ({ host, turned }) => {
+      const fixture = await shownMidPage(host, 0)
+      const { f, landed } = await turnedWhileWheeling(host, turned)
+      expect({
+        fixture,
+        f,
+        size: landed.size,
+        off: barOff(barOf(host).getBoundingClientRect().top, f),
+      }).toEqual({
+        fixture: SHOWN_MID_PAGE,
+        f: 0.5,
+        size: '956 × 440',
+        off: 0,
+      })
     })
   })
 
   // The turn's own scrolls each come after a re-place at the same scroll,
   // which the band rule leaves alone; the reader's do not.
   it('holds the share in view through a wheel inside the turn’s hold', async () => {
-    const { host, turned } = await upright()
-    const fixture = await shownMidPage(host, 0)
-    let resizedAt = Number.NaN
-    let wheeled: Promise<boolean> | undefined
-    await turned('share', keptOf(host, anchorOf(host)), {
-      lead: 60,
-      afterResize: () => {
-        resizedAt = performance.now()
-        wheeled = new Promise((resolve) => setTimeout(resolve, 100)).then(() =>
-          wheelBy(host, 30),
-        )
-      },
+    await upright(async ({ host, turned }) => {
+      const fixture = await shownMidPage(host, 0)
+      let resizedAt = Number.NaN
+      let wheeled: Promise<boolean> | undefined
+      await turned('share', keptOf(host, anchorOf(host)), {
+        lead: 60,
+        afterResize: () => {
+          resizedAt = performance.now()
+          wheeled = new Promise((resolve) => setTimeout(resolve, 100)).then(
+            () => wheelBy(host, 30),
+          )
+        },
+      })
+      const moved = await wheeled
+      const inHold = performance.now() - resizedAt < TURN_HOLD_MS
+      expect({
+        fixture,
+        moved,
+        inHold,
+        top: barOf(host).getBoundingClientRect().top,
+      }).toEqual({ fixture: SHOWN_MID_PAGE, moved: true, inHold: true, top: 0 })
     })
-    const moved = await wheeled
-    const inHold = performance.now() - resizedAt < TURN_HOLD_MS
-    expect({
-      fixture,
-      moved,
-      inHold,
-      top: barOf(host).getBoundingClientRect().top,
-    }).toEqual({ fixture: SHOWN_MID_PAGE, moved: true, inHold: true, top: 0 })
   })
 
   it.each([1, 0.5])(
     'places the bar against iOS’s scroll on the turn’s first resize, %s of it in view',
     async (f) => {
-      const { host, turned } = await upright()
-      const fixture = await shownMidPage(host, (1 - f) * H)
-      const before = shownOf(host)
-      const y = scrollY
-      let at: { top: number; moved: boolean } | undefined
-      await turned('share', keptOf(host, anchorOf(host)), {
-        lead: 60,
-        afterResize: () => {
-          at = {
-            top: barOf(host).getBoundingClientRect().top,
-            moved: Math.abs(scrollY - y) > H,
-          }
-        },
+      await upright(async ({ host, turned }) => {
+        const fixture = await shownMidPage(host, (1 - f) * H)
+        const before = shownOf(host)
+        const y = scrollY
+        let at: { top: number; moved: boolean } | undefined
+        await turned('share', keptOf(host, anchorOf(host)), {
+          lead: 60,
+          afterResize: () => {
+            at = {
+              top: barOf(host).getBoundingClientRect().top,
+              moved: Math.abs(scrollY - y) > H,
+            }
+          },
+        })
+        if (at === undefined) throw new Error('no resize')
+        expect({
+          fixture,
+          before,
+          moved: at.moved,
+          off: barOff(at.top, f),
+        }).toEqual({ fixture: SHOWN_MID_PAGE, before: f, moved: true, off: 0 })
       })
-      if (at === undefined) throw new Error('no resize')
-      expect({
-        fixture,
-        before,
-        moved: at.moved,
-        off: barOff(at.top, f),
-      }).toEqual({ fixture: SHOWN_MID_PAGE, before: f, moved: true, off: 0 })
     },
   )
 
   it.each([1, 0.5])(
     'places the bar in the first frame laid at the new size, %s of it in view',
     async (f) => {
-      const { host, turned } = await upright()
-      const fixture = await shownMidPage(host, (1 - f) * H)
-      const before = shownOf(host)
-      const kept = keptOf(host, anchorOf(host))
-      let first: ReturnType<typeof firstFrame> | undefined
-      const landed = await turned('share', kept, {
-        lead: 60,
-        afterResize: () => {
-          first = firstFrame(host, kept)
-        },
+      await upright(async ({ host, turned }) => {
+        const fixture = await shownMidPage(host, (1 - f) * H)
+        const before = shownOf(host)
+        const kept = keptOf(host, anchorOf(host))
+        let first: ReturnType<typeof firstFrame> | undefined
+        const landed = await turned('share', kept, {
+          lead: 60,
+          afterResize: () => {
+            first = firstFrame(host, kept)
+          },
+        })
+        if (first === undefined) throw new Error('no resize')
+        const { barTop } = await first
+        expect({
+          fixture,
+          before,
+          ios: landed.ios,
+          off: barOff(barTop, f),
+        }).toEqual({ fixture: SHOWN_MID_PAGE, before: f, ios: true, off: 0 })
       })
-      if (first === undefined) throw new Error('no resize')
-      const { barTop } = await first
-      expect({
-        fixture,
-        before,
-        ios: landed.ios,
-        off: barOff(barTop, f),
-      }).toEqual({ fixture: SHOWN_MID_PAGE, before: f, ios: true, off: 0 })
     },
   )
 
   it('puts the reader’s place back under the bar’s held line', async () => {
-    const { host, turned } = await upright()
-    const fixture = await shownMidPage(host, 0)
-    const before = shownOf(host)
-    const kept = keptOf(host, anchorOf(host))
-    const landed = await turned('share', kept, { lead: 60 })
-    expect({
-      fixture,
-      before,
-      ios: landed.ios,
-      first: near(landed.first.off, 0),
-      ...placed(host, kept),
-    }).toEqual({
-      fixture: SHOWN_MID_PAGE,
-      before: 1,
-      ios: true,
-      first: 0,
-      same: true,
-      off: 0,
+    await upright(async ({ host, turned }) => {
+      const fixture = await shownMidPage(host, 0)
+      const before = shownOf(host)
+      const kept = keptOf(host, anchorOf(host))
+      const landed = await turned('share', kept, { lead: 60 })
+      expect({
+        fixture,
+        before,
+        ios: landed.ios,
+        first: near(landed.first.off, 0),
+        ...placed(host, kept),
+      }).toEqual({
+        fixture: SHOWN_MID_PAGE,
+        before: 1,
+        ios: true,
+        first: 0,
+        same: true,
+        off: 0,
+      })
     })
   })
 
@@ -2145,49 +2207,51 @@ describe.each([
   // row, whose new column puts the place back a second time.
   it('puts the reader’s place back under the bar’s foot where iOS lands a turn at the top while the bar tracks', async () => {
     vi.mocked(library.home).mockResolvedValue({ ...HOME, continuing: [] })
-    const { host, turned } = await upright()
-    const fixture = await shownMidPage(host, 0)
-    scrollNeverEnds()
-    const moved = await wheelBy(host, H / 2)
-    const tracking = !barOf(host).hasAttribute('data-at-rest')
-    const f = shownOf(host)
-    const kept = keptOf(host, anchorOf(host))
-    const landed = await turned('top', kept, { lead: 60 })
-    expect({
-      fixture,
-      moved,
-      tracking,
-      f,
-      ios: landed.ios,
-      first: near(landed.first.off, 0),
-      ...placed(host, kept),
-    }).toEqual({
-      fixture: SHOWN_MID_PAGE,
-      moved: true,
-      tracking: true,
-      f: 0.5,
-      ios: true,
-      first: 0,
-      same: true,
-      off: 0,
+    await upright(async ({ host, turned }) => {
+      const fixture = await shownMidPage(host, 0)
+      scrollNeverEnds()
+      const moved = await wheelBy(host, H / 2)
+      const tracking = !barOf(host).hasAttribute('data-at-rest')
+      const f = shownOf(host)
+      const kept = keptOf(host, anchorOf(host))
+      const landed = await turned('top', kept, { lead: 60 })
+      expect({
+        fixture,
+        moved,
+        tracking,
+        f,
+        ios: landed.ios,
+        first: near(landed.first.off, 0),
+        ...placed(host, kept),
+      }).toEqual({
+        fixture: SHOWN_MID_PAGE,
+        moved: true,
+        tracking: true,
+        f: 0.5,
+        ios: true,
+        first: 0,
+        same: true,
+        off: 0,
+      })
     })
   })
 
   it('rests at the end of a turn begun while a wheel scrolls', async () => {
-    const { host, turned } = await upright()
-    const fixture = await shownMidPage(host, 0)
-    const { f } = await turnedWhileWheeling(host, turned)
-    const bar = barOf(host)
-    expect({
-      fixture,
-      f,
-      rest: bar.hasAttribute('data-at-rest'),
-      position: getComputedStyle(bar).position,
-    }).toEqual({
-      fixture: SHOWN_MID_PAGE,
-      f: 0.5,
-      rest: true,
-      position: 'relative',
+    await upright(async ({ host, turned }) => {
+      const fixture = await shownMidPage(host, 0)
+      const { f } = await turnedWhileWheeling(host, turned)
+      const bar = barOf(host)
+      expect({
+        fixture,
+        f,
+        rest: bar.hasAttribute('data-at-rest'),
+        position: getComputedStyle(bar).position,
+      }).toEqual({
+        fixture: SHOWN_MID_PAGE,
+        f: 0.5,
+        rest: true,
+        position: 'relative',
+      })
     })
   })
 
@@ -2195,79 +2259,81 @@ describe.each([
   it.each(['in the hold', 'after it'] as const)(
     'shows the bar after a turn with the drawer open, closed %s',
     async (when) => {
-      const { host, turned } = await upright()
-      const fixture = await shownMidPage(host, H - 30)
-      const shown = Math.round(shownOf(host) * H)
-      const shell = need(host, '.library')
-      await clickShown(need(host, '.menu-button'))
-      await idle()
-      const open = shell.classList.contains('menu-open')
-      const under = await barRested(host)
-      let resizedAt = Number.NaN
-      let escaped: Promise<void> | undefined
-      await turned('share', keptOf(host, anchorOf(host)), {
-        lead: 60,
-        afterResize: () => {
-          resizedAt = performance.now()
-          if (when === 'in the hold') {
-            escaped = new Promise((resolve) => setTimeout(resolve, 300)).then(
-              () => userEvent.keyboard('{Escape}'),
-            )
-          }
-        },
-      })
-      if (when === 'after it') {
+      await upright(async ({ host, turned }) => {
+        const fixture = await shownMidPage(host, H - 30)
+        const shown = Math.round(shownOf(host) * H)
+        const shell = need(host, '.library')
+        await clickShown(need(host, '.menu-button'))
+        await idle()
+        const open = shell.classList.contains('menu-open')
+        const under = await barRested(host)
+        let resizedAt = Number.NaN
+        let escaped: Promise<void> | undefined
+        await turned('share', keptOf(host, anchorOf(host)), {
+          lead: 60,
+          afterResize: () => {
+            resizedAt = performance.now()
+            if (when === 'in the hold') {
+              escaped = new Promise((resolve) => setTimeout(resolve, 300)).then(
+                () => userEvent.keyboard('{Escape}'),
+              )
+            }
+          },
+        })
+        if (when === 'after it') {
+          await until(resizedAt, TURN_HOLD_MS)
+        } else {
+          await escaped
+        }
+        const whole = barOf(host).getBoundingClientRect().top
+        if (when === 'after it') await userEvent.keyboard('{Escape}')
+        const closedAt = performance.now() - resizedAt
+        const closed = !shell.classList.contains('menu-open')
         await until(resizedAt, TURN_HOLD_MS)
-      } else {
-        await escaped
-      }
-      const whole = barOf(host).getBoundingClientRect().top
-      if (when === 'after it') await userEvent.keyboard('{Escape}')
-      const closedAt = performance.now() - resizedAt
-      const closed = !shell.classList.contains('menu-open')
-      await until(resizedAt, TURN_HOLD_MS)
-      const bar = barOf(host)
-      expect({
-        fixture,
-        shown,
-        open,
-        under,
-        closed,
-        inHold: closedAt < TURN_HOLD_MS,
-        whole,
-        top: bar.getBoundingClientRect().top,
-        rest: bar.hasAttribute('data-at-rest'),
-      }).toEqual({
-        fixture: SHOWN_MID_PAGE,
-        shown: 30,
-        open: true,
-        under: true,
-        closed: true,
-        inHold: when === 'in the hold',
-        whole: 0,
-        top: 0,
-        rest: true,
+        const bar = barOf(host)
+        expect({
+          fixture,
+          shown,
+          open,
+          under,
+          closed,
+          inHold: closedAt < TURN_HOLD_MS,
+          whole,
+          top: bar.getBoundingClientRect().top,
+          rest: bar.hasAttribute('data-at-rest'),
+        }).toEqual({
+          fixture: SHOWN_MID_PAGE,
+          shown: 30,
+          open: true,
+          under: true,
+          closed: true,
+          inHold: when === 'in the hold',
+          whole: 0,
+          top: 0,
+          rest: true,
+        })
       })
     },
   )
 
   it('keeps tracking through a height-only resize', async () => {
-    const { host } = await upright()
-    const fixture = await shownMidPage(host, 0)
-    sizeFrame({ height: 900 })
-    await frames(2)
-    const size = `${innerWidth} × ${innerHeight}`
-    const moved = await wheelBy(host, 100)
-    expect({
-      fixture,
-      size,
-      moved,
-      out: barOf(host).getBoundingClientRect().bottom <= 0,
-    }).toEqual({
-      fixture: SHOWN_MID_PAGE,
-      size: '440 × 900',
-      moved: true,
-      out: true,
+    await upright(async ({ host }) => {
+      const fixture = await shownMidPage(host, 0)
+      sizeFrame({ height: 900 })
+      await frames(2)
+      const size = `${innerWidth} × ${innerHeight}`
+      const moved = await wheelBy(host, 100)
+      expect({
+        fixture,
+        size,
+        moved,
+        out: barOf(host).getBoundingClientRect().bottom <= 0,
+      }).toEqual({
+        fixture: SHOWN_MID_PAGE,
+        size: '440 × 900',
+        moved: true,
+        out: true,
+      })
     })
   })
 })
@@ -2282,23 +2348,21 @@ describe('the place through a desktop window dragged across square', () => {
   it('ends where it started, from 800 × 700 in the phone layout to 600 wide and back', async () => {
     localStorage.setItem(BROWSE_KEY, JSON.stringify({ coverSize: 121 }))
     const host = await app(800, '/', 700)
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    onTestFinished(() => {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    await withoutAct(async () => {
+      await idle()
+      await topAt(host, host.querySelectorAll('main .grid > li')[MIDDLE], 30)
+      const anchor = anchorOf(host)
+      const start = anchor.getBoundingClientRect().top
+      const facing = screen.orientation.type
+      const drawn = await dragged(across('width', 800, 600))
+      await idle()
+      const widths = drawn.map(({ width }) => width)
+      expect({
+        phone: matchMedia(PHONE_LAYOUT).matches,
+        widths: [Math.min(...widths), widths[widths.length - 1]],
+        facing: screen.orientation.type === facing,
+        end: near(anchor.getBoundingClientRect().top, start),
+      }).toEqual({ phone: true, widths: [600, 800], facing: true, end: 0 })
     })
-    await idle()
-    await topAt(host, host.querySelectorAll('main .grid > li')[MIDDLE], 30)
-    const anchor = anchorOf(host)
-    const start = anchor.getBoundingClientRect().top
-    const facing = screen.orientation.type
-    const drawn = await dragged(across('width', 800, 600))
-    await idle()
-    const widths = drawn.map(({ width }) => width)
-    expect({
-      phone: matchMedia(PHONE_LAYOUT).matches,
-      widths: [Math.min(...widths), widths[widths.length - 1]],
-      facing: screen.orientation.type === facing,
-      end: near(anchor.getBoundingClientRect().top, start),
-    }).toEqual({ phone: true, widths: [600, 800], facing: true, end: 0 })
   })
 })

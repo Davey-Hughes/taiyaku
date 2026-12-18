@@ -19,6 +19,7 @@ import { wasmResolver } from '../src/resolver'
 import { AppRoutes } from '../src/Routes'
 import { forgetScroll } from '../src/scrollKeeper'
 import { ABOUT } from './support/about'
+import { withoutAct as outsideAct } from './support/act'
 import { deferred } from './support/async'
 import { inProgress } from './support/continueRow'
 import { fakeResolver, whole } from './support/fixtures'
@@ -361,16 +362,6 @@ function above(host: HTMLElement, link: Element, gap = 300): number {
       scroller.scrollTop -
       gap,
   )
-}
-
-/** Runs `steps` with nothing in `act`, as the app runs. */
-async function outsideAct<T>(steps: () => Promise<T>): Promise<T> {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
-  try {
-    return await steps()
-  } finally {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  }
 }
 
 describe.each([1280, 390])('Back at %i px', (width) => {

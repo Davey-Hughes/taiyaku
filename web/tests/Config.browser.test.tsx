@@ -20,6 +20,7 @@ import { DirPicker } from '../src/DirPicker'
 import * as usersApi from '../src/users'
 import { DeriveSection, ScanReport } from '../src/ScanReport'
 import { Row, Section } from '../src/settingsLayout'
+import { withoutAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
 import { holdOf } from './support/held'
 import { channels, contrast, tokenColour } from './support/colour'
@@ -5522,23 +5523,23 @@ describe('a library page’s lines for a directory another library holds too', (
       characterData: true,
       attributes: true,
     })
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
     try {
-      ;(host.querySelector('form.add-library') as Element).dispatchEvent(
-        new Event('submit', { bubbles: true, cancelable: true }),
-      )
-      const until = performance.now() + 3000
-      while (
-        (host.querySelector('.library-page .add-root > .linked')?.textContent ??
-          '') === '' &&
-        performance.now() < until
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
-      await new Promise((resolve) => setTimeout(resolve, 120))
+      await withoutAct(async () => {
+        ;(host.querySelector('form.add-library') as Element).dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        )
+        const until = performance.now() + 3000
+        while (
+          (host.querySelector('.library-page .add-root > .linked')
+            ?.textContent ?? '') === '' &&
+          performance.now() < until
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        await new Promise((resolve) => setTimeout(resolve, 120))
+      })
     } finally {
       watcher.disconnect()
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
     }
     const line = host.querySelector(
       '.library-page .add-root > .linked',
