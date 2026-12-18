@@ -90,6 +90,7 @@ let package = Package(
                 "CoreModels",
                 "Storage",
                 "ArchiveReader",
+                "OPDSClient",
             ]
         ),
         .target(
@@ -165,6 +166,8 @@ let package = Package(
                 "CoreModels",
                 "Storage",
                 "ArchiveReader",
+                "OPDSClient",
+                "TestSupport",
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
             ]
         ),

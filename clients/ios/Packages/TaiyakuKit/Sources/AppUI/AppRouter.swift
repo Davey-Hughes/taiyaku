@@ -366,6 +366,7 @@ public enum AppEnvironmentError: LocalizedError, Sendable {
     case missingSource
     case missingCredentials
     case unsupportedLocalArchive(String)
+    case serverSentWebPage
     case streamingUnavailable
     case importInProgress
 
@@ -379,6 +380,8 @@ public enum AppEnvironmentError: LocalizedError, Sendable {
             return "Enter both username and password to sign in."
         case .unsupportedLocalArchive(let name):
             return "“\(name)” does not contain readable comic pages or EPUB chapters."
+        case .serverSentWebPage:
+            return DownloadManager.webPageInsteadOfFileReason
         case .streamingUnavailable:
             return "This OPDS publication does not advertise page streaming. Download it to read offline."
         case .importInProgress:
@@ -1343,14 +1346,17 @@ public final class AppEnvironment {
             authHeaderProvider: { sourceID in
                 guard let sources = try? catStore.fetchSources(),
                       let source = sources.first(where: { $0.id == sourceID }),
-                      let authRef = source.authRef,
-                      let stored = try? credentials.credentials(for: authRef)
+                      source.kind != .local
                 else {
                     return nil
                 }
+                let header = source.authRef.flatMap {
+                    try? credentials.credentials(for: $0)?.authorizationHeaderValue
+                }
                 return SourceAuthorization(
-                    headerValue: stored.authorizationHeaderValue,
-                    sourceURL: source.baseURL
+                    headerValue: header,
+                    sourceURL: source.baseURL,
+                    keepsCookies: true
                 )
             }
         )
@@ -1403,8 +1409,8 @@ public final class AppEnvironment {
         return base.appendingPathComponent("EPUBCache", isDirectory: true)
     }
 
-    public func makeOPDSAdapter() -> OPDSAdapter {
-        OPDSAdapter(session: customURLSession)
+    public func makeOPDSAdapter(sessions: AuthenticatedSessionPool = .shared) -> OPDSAdapter {
+        OPDSAdapter(session: customURLSession, sessions: sessions)
     }
 
     /// Number of downloads currently queued or actively transferring.
@@ -1683,7 +1689,7 @@ public final class AppEnvironment {
         SourceAuthorization(
             headerValue: source.authRef.flatMap { cachedAuth(for: $0)?.authorizationHeader },
             sourceURL: source.baseURL,
-            keepsCookies: source.kind == .taiyaku
+            keepsCookies: source.kind != .local
         )
     }
 
@@ -1970,14 +1976,15 @@ public final class AppEnvironment {
             }
             return parts.joined(separator: " • ")
         case .opds:
-            let adapter = makeOPDSAdapter()
+            let adapter = makeOPDSAdapter(sessions: AuthenticatedSessionPool())
             let (version, feed) = try await adapter.detectAndFetchFeed(
                 url: baseURL,
                 authHeader: SourceAuthorization(
                     headerValue: sourceCredentials?.authorizationHeaderValue,
-                    sourceURL: baseURL
+                    sourceURL: baseURL,
+                    keepsCookies: true
                 ),
-                allowCookies: false
+                allowCookies: true
             )
             let versionLabel = version == .v2 ? "OPDS 2.0" : "OPDS 1.2"
             return "Connected (\(versionLabel)) • \(feed.title)"
@@ -2041,7 +2048,11 @@ public final class AppEnvironment {
         guard let previous = source(id: id) else { throw AppEnvironmentError.missingSource }
         let newCredentials = replaceCredentials ? sourceCredentials : credentials(for: previous)
         let before = authHeader(for: previous)
-        let after = SourceAuthorization(headerValue: newCredentials?.authorizationHeaderValue, sourceURL: baseURL)
+        let after = SourceAuthorization(
+            headerValue: newCredentials?.authorizationHeaderValue,
+            sourceURL: baseURL,
+            keepsCookies: previous.kind != .local
+        )
         guard before?.origin != after?.origin || before?.headerValue != after?.headerValue else {
             return try save()
         }
@@ -2154,6 +2165,9 @@ public final class AppEnvironment {
                 coverCache.removeEntries(forSourceID: source.id)
             } else if replaceCredentials && previousAuthHeader != updatedAuthHeader {
                 coverCache.removeEntries(forSourceID: source.id, authHeader: previousAuthHeader)
+                if previousAuthHeader?.headerValue == nil {
+                    coverCache.removeEntries(forSourceID: source.id, authHeader: nil)
+                }
             }
             legacyMarksSources.remove(source.id)
             if urlOrKindChanged || (replaceCredentials && previousAuthHeader != updatedAuthHeader) {
@@ -2409,6 +2423,7 @@ public final class AppEnvironment {
     /// Runs pending progress flushes and throttled foreground refreshes without letting one
     /// unreachable source delay other sources, and coalesces repeated foreground activations.
     public func handleForegroundActivation(now: Date = Date()) async {
+        downloadManager.handleWillEnterForeground()
         if let existing = activeForegroundActivationTask {
             await existing.value
             return
@@ -2453,6 +2468,7 @@ public final class AppEnvironment {
     public func didEnterBackground() {
         isInForeground = false
         backgroundEntryCount += 1
+        downloadManager.handleDidEnterBackground()
     }
 
     private func refreshAllSources(reportErrors: Bool, timestamp: Date, onlyInterrupted: Bool = false) async {
@@ -6644,6 +6660,9 @@ public final class AppEnvironment {
             }
 
             guard EPUBArchive.isEPUBArchive(at: tempURL) else {
+                if ZIPVerifier.looksLikeHTML(mimeType: httpResponse.mimeType, fileURL: tempURL) {
+                    throw AppEnvironmentError.serverSentWebPage
+                }
                 throw AppEnvironmentError.unsupportedLocalArchive(remoteURL.lastPathComponent)
             }
 

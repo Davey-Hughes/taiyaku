@@ -16,7 +16,7 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
     /// Holds a `URLSession` alive until every caller referencing this wrapper drops it, deferring
     /// `finishTasksAndInvalidate()` to `deinit` so concurrent `invalidate(...)` calls never race
     /// with task creation (which would raise an uncatchable `NSGenericException`).
-    private final class ManagedSession: @unchecked Sendable {
+    fileprivate final class ManagedSession: @unchecked Sendable {
         let session: URLSession
 
         init(session: URLSession) {
@@ -114,12 +114,50 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
         return managedSession(for: authHeader)
     }
 
+    /// Retained handle to an ephemeral `URLSession` from the pool. Keep this handle alive for the
+    /// lifetime of tasks created on `session` so concurrent `invalidate(...)` calls cannot
+    /// invalidate the session while a task is being created.
+    public final class SessionLease: @unchecked Sendable {
+        private let managed: ManagedSession
+
+        public var session: URLSession { managed.session }
+
+        fileprivate init(managed: ManagedSession) {
+            self.managed = managed
+        }
+    }
+
     /// Returns the ephemeral `URLSession` isolated to `authHeader`, or `cookieLessSession` when
     /// `authHeader` is absent or empty. Prefer `data(for:authHeader:allowCookies:)` or
     /// `download(for:authHeader:)` for network requests so the session stays retained across
     /// concurrent `invalidate(...)` calls.
     public func session(for authHeader: SourceAuthorization?) -> URLSession {
         managedSession(for: authHeader)?.session ?? cookieLessSession
+    }
+
+    /// Returns a retained lease for `authHeader`'s ephemeral session when `authHeader` keeps cookies
+    /// and covers `url`, or `nil` otherwise.
+    public func sessionLease(for authHeader: SourceAuthorization?, reaching url: URL) -> SessionLease? {
+        guard let managed = managedSession(for: authHeader, reaching: url) else {
+            return nil
+        }
+        return SessionLease(managed: managed)
+    }
+
+    /// Returns whether an existing in-memory session for `authHeader` already holds cookies
+    /// applicable to `url` without creating a new session.
+    public func hasCookies(for url: URL, authHeader: SourceAuthorization?) -> Bool {
+        guard let authHeader, authHeader.keepsCookies, authHeader.covers(url) else {
+            return false
+        }
+        let fingerprint = Self.authFingerprint(for: authHeader)
+        let managed: ManagedSession? = lock.withLock {
+            sessionsByFingerprint[fingerprint]
+        }
+        guard let managed else { return false }
+        let address = authHeader.address(for: url)
+        let cookies = managed.session.configuration.httpCookieStorage?.cookies(for: address) ?? []
+        return !cookies.isEmpty
     }
 
     /// Executes a `data(for:)` request while retaining the credential-scoped `ManagedSession` so

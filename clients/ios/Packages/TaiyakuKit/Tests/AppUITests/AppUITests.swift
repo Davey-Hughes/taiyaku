@@ -6704,7 +6704,7 @@ struct AppUITests {
         #expect(persistedUncachedSeries.author == "Persisted Store Author")
     }
 
-    @Test("OPDS testConnection disables cookies and OPDS EPUB cache requests gate cookies on auth")
+    @Test("OPDS testConnection and OPDS EPUB cache requests allow in-memory cookies for authed and unauthed sources")
     @MainActor
     func testOPDSTestConnectionAndEPUBCacheCookiePolicies() async throws {
         let host = "opds-cookie-policy-\(UUID().uuidString.lowercased()).local"
@@ -6848,14 +6848,14 @@ struct AppUITests {
 
         try #require(snapshot.count == 4)
         #expect(snapshot[0].path == "/opds/v2/catalog")
-        #expect(snapshot[0].shouldHandleCookies == false)
+        #expect(snapshot[0].shouldHandleCookies == true)
         #expect(snapshot[1].path == "/opds/v2/catalog")
-        #expect(snapshot[1].shouldHandleCookies == false)
+        #expect(snapshot[1].shouldHandleCookies == true)
         #expect(snapshot[2].path == "/books/authed.epub")
         #expect(snapshot[2].shouldHandleCookies == true)
         #expect(snapshot[2].cachePolicy == .reloadIgnoringLocalCacheData)
         #expect(snapshot[3].path == "/books/unauthed.epub")
-        #expect(snapshot[3].shouldHandleCookies == false)
+        #expect(snapshot[3].shouldHandleCookies == true)
         #expect(snapshot[3].cachePolicy == .reloadIgnoringLocalCacheData)
     }
 
@@ -6910,6 +6910,50 @@ struct AppUITests {
         try env.deleteSource(edited)
         let updatedSessionAfterDelete = AuthenticatedSessionPool.shared.session(for: updatedAuth)
         #expect(updatedSessionAfterDelete !== updatedSessionBeforeDelete)
+    }
+
+    @Test("Unauthenticated OPDS and Taiyaku sources keep cookies in authHeader and download authHeaderProvider")
+    @MainActor
+    func testUnauthenticatedRemoteSourcesKeepCookies() async throws {
+        let db = try DatabaseManager.inMemory()
+        let creds = InMemoryCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
+        let opdsURL = URL(string: "https://opds.example/catalog")!
+        let taiyakuURL = URL(string: "https://taiyaku.example")!
+
+        let opdsSource = try await env.saveSource(
+            kind: .opds,
+            name: "Public OPDS",
+            baseURL: opdsURL,
+            sourceCredentials: nil
+        )
+        let taiyakuSource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "Public Taiyaku",
+            baseURL: taiyakuURL,
+            sourceCredentials: nil
+        )
+        let localSource = try await env.saveSource(
+            kind: .local,
+            name: "Local",
+            baseURL: nil,
+            sourceCredentials: nil
+        )
+
+        let opdsAuth = try #require(env.authHeader(for: opdsSource))
+        #expect(opdsAuth.headerValue == nil)
+        #expect(opdsAuth.keepsCookies == true)
+        #expect(AuthenticatedSessionPool.authFingerprint(for: opdsAuth) != "none")
+
+        let taiyakuAuth = try #require(env.authHeader(for: taiyakuSource))
+        #expect(taiyakuAuth.headerValue == nil)
+        #expect(taiyakuAuth.keepsCookies == true)
+
+        #expect(env.authHeader(for: localSource) == nil)
     }
 }
 

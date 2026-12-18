@@ -4,7 +4,11 @@ import Observation
 import UniformTypeIdentifiers
 import ArchiveReader
 import CoreModels
+import OPDSClient
 import Storage
+#if os(iOS)
+import UIKit
+#endif
 
 /// Errors thrown by `DownloadManager`.
 public enum DownloadEngineError: Error, Sendable, Equatable {
@@ -40,8 +44,91 @@ public struct DownloadRequest: Sendable, Hashable {
 /// reconnected from an OS background session created in a previous process launch).
 public enum DownloadTransportEvent: Sendable {
     case progress(id: String, attempt: UInt64, bytesReceived: Int64, totalBytes: Int64?)
-    case finished(id: String, attempt: UInt64, temporaryFileURL: URL, statusCode: Int?)
+    case finished(id: String, attempt: UInt64, temporaryFileURL: URL, statusCode: Int?, mimeType: String? = nil)
     case failed(id: String, attempt: UInt64, reason: String, resumeData: Data?)
+    case suspended(id: String, attempt: UInt64, resumeData: Data?)
+}
+
+/// Token identifying an active OS background-execution assertion.
+public struct BackgroundTaskToken: Hashable, Sendable {
+    public let rawValue: UInt64
+
+    public init(rawValue: UInt64) {
+        self.rawValue = rawValue
+    }
+}
+
+/// Abstraction over `UIApplication.beginBackgroundTask` so foreground cookie-gated downloads
+/// finish brief app switches and yield with `resumeData` when background time expires.
+public protocol BackgroundTaskControlling: AnyObject, Sendable {
+    func beginBackgroundTask(
+        named name: String,
+        expirationHandler: @escaping @Sendable () -> Void
+    ) -> BackgroundTaskToken?
+    func endBackgroundTask(_ token: BackgroundTaskToken)
+}
+
+/// Default `BackgroundTaskControlling` backed by `UIApplication.shared` on iOS.
+public final class SystemBackgroundTaskController: BackgroundTaskControlling, @unchecked Sendable {
+    public static let shared = SystemBackgroundTaskController()
+
+    #if os(iOS)
+    private let lock = NSLock()
+    private var nextToken: UInt64 = 1
+    private var taskIdentifiersByToken: [BackgroundTaskToken: UIBackgroundTaskIdentifier] = [:]
+    #endif
+
+    public init() {}
+
+    public func beginBackgroundTask(
+        named name: String,
+        expirationHandler: @escaping @Sendable () -> Void
+    ) -> BackgroundTaskToken? {
+        #if os(iOS)
+        let beginOnMain: @Sendable () -> UIBackgroundTaskIdentifier = {
+            MainActor.assumeIsolated {
+                UIApplication.shared.beginBackgroundTask(withName: name) {
+                    expirationHandler()
+                }
+            }
+        }
+        let uiTaskID: UIBackgroundTaskIdentifier
+        if Thread.isMainThread {
+            uiTaskID = beginOnMain()
+        } else {
+            uiTaskID = DispatchQueue.main.sync(execute: beginOnMain)
+        }
+        guard uiTaskID != .invalid else { return nil }
+        return lock.withLock {
+            let token = BackgroundTaskToken(rawValue: nextToken)
+            nextToken &+= 1
+            taskIdentifiersByToken[token] = uiTaskID
+            return token
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    public func endBackgroundTask(_ token: BackgroundTaskToken) {
+        #if os(iOS)
+        let uiTaskID: UIBackgroundTaskIdentifier? = lock.withLock {
+            taskIdentifiersByToken.removeValue(forKey: token)
+        }
+        guard let uiTaskID, uiTaskID != .invalid else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                UIApplication.shared.endBackgroundTask(uiTaskID)
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(uiTaskID)
+                }
+            }
+        }
+        #endif
+    }
 }
 
 /// Abstraction over `URLSession` background downloads for deterministic testing.
@@ -62,13 +149,131 @@ public extension DownloadTransport {
     }
 }
 
-/// Production download transport backed by a background `URLSession`.
+/// Production download transport backed by a background `URLSession`, falling back to an
+/// in-memory `AuthenticatedSessionPool` session for cookie-gated sources.
 public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, URLSessionDownloadDelegate, @unchecked Sendable {
     public static let defaultSessionIdentifier = "dev.taiyaku.downloads"
     static let interruptedReason = "Download interrupted before completion"
+    private static let cookieBackgroundTaskName = "taiyaku.cookie-download"
+
+    private struct HeldBackgroundResponse {
+        let stagedURL: URL
+        let statusCode: Int
+        let mimeType: String?
+    }
+
+    private struct BackgroundTaskMetrics {
+        let firstRedirectTarget: URL?
+        let didRedirect: Bool
+        let hasSetCookieOnOwnOrigin: Bool
+        let firstDeparture: (from: WebOrigin, to: WebOrigin)?
+    }
+
+    private struct ForegroundTaskKey: Hashable {
+        let sessionID: ObjectIdentifier
+        let taskIdentifier: Int
+    }
+
+    private struct ForegroundDownloadEntry {
+        let id: String
+        let attempt: UInt64
+        let task: URLSessionDownloadTask
+        let lease: AuthenticatedSessionPool.SessionLease
+        let delegate: ForegroundDownloadTaskDelegate
+        let key: ForegroundTaskKey
+    }
+
+    private final class ForegroundDownloadTaskDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let id: String
+        let attempt: UInt64
+        let originalRequest: URLRequest
+        let authorization: SourceAuthorization?
+        let redirectPolicy = CredentialRedirectPolicy()
+        weak var transport: BackgroundURLSessionTransport?
+
+        init(
+            id: String,
+            attempt: UInt64,
+            originalRequest: URLRequest,
+            authorization: SourceAuthorization?,
+            transport: BackgroundURLSessionTransport
+        ) {
+            self.id = id
+            self.attempt = attempt
+            self.originalRequest = originalRequest
+            self.authorization = authorization
+            self.transport = transport
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            redirectPolicy.urlSession(
+                session,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: request,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            transport?.handleForegroundProgress(
+                id: id,
+                attempt: attempt,
+                session: session,
+                taskIdentifier: downloadTask.taskIdentifier,
+                totalBytesWritten: totalBytesWritten,
+                totalBytesExpectedToWrite: totalBytesExpectedToWrite
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            transport?.handleForegroundFinished(
+                id: id,
+                attempt: attempt,
+                session: session,
+                task: downloadTask,
+                location: location,
+                originalRequest: originalRequest,
+                authorization: authorization,
+                redirectPolicy: redirectPolicy
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didCompleteWithError error: (any Error)?
+        ) {
+            transport?.handleForegroundCompletion(
+                id: id,
+                attempt: attempt,
+                session: session,
+                task: task,
+                error: error
+            )
+        }
+    }
 
     public let sessionIdentifier: String
     private let stagingDirectory: URL
+    private let sessions: AuthenticatedSessionPool
+    private let backgroundTaskController: any BackgroundTaskControlling
     private let lock = NSLock()
     private var session: URLSession?
     private var eventHandler: (@Sendable (DownloadTransportEvent) -> Void)?
@@ -76,21 +281,37 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     private var tasksByID: [String: URLSessionDownloadTask] = [:]
     private var idsByTaskIdentifier: [Int: String] = [:]
     private var attemptsByTaskIdentifier: [Int: UInt64] = [:]
+    private var requestsByTaskIdentifier: [Int: DownloadRequest] = [:]
     private var finishedTaskIdentifiers: Set<Int> = []
     private var suppressedCancelTaskIdentifiers: Set<Int> = []
     private var refusedRedirectsByTaskIdentifier: [Int: RefusedRedirect] = [:]
+    private var heldResponsesByTaskIdentifier: [Int: HeldBackgroundResponse] = [:]
+    private var metricsByTaskIdentifier: [Int: BackgroundTaskMetrics] = [:]
+    private var foregroundTasksByID: [String: ForegroundDownloadEntry] = [:]
+    private var foregroundSessionAuthByID: [String: SourceAuthorization] = [:]
+    private var finishedForegroundTasks: Set<ForegroundTaskKey> = []
+    private var suppressedCancelForegroundTasks: Set<ForegroundTaskKey> = []
+    private var activeForegroundStagingCount = 0
+    private var backgroundTaskToken: BackgroundTaskToken?
+    private var backgroundTaskGeneration: UInt64 = 0
+    private var expiredBackgroundTaskGeneration: UInt64?
+    private var isAcquiringBackgroundTask = false
     private var backgroundCompletionHandler: (@Sendable () -> Void)?
     private var didFinishBackgroundEventsPendingHandler = false
     private let configurationOverride: URLSessionConfiguration?
 
     public convenience init(
         sessionIdentifier: String = BackgroundURLSessionTransport.defaultSessionIdentifier,
-        stagingDirectory: URL? = nil
+        stagingDirectory: URL? = nil,
+        sessions: AuthenticatedSessionPool = .shared,
+        backgroundTaskController: any BackgroundTaskControlling = SystemBackgroundTaskController.shared
     ) {
         self.init(
             sessionIdentifier: sessionIdentifier,
             stagingDirectory: stagingDirectory,
-            configurationOverride: nil
+            configurationOverride: nil,
+            sessions: sessions,
+            backgroundTaskController: backgroundTaskController
         )
     }
 
@@ -99,11 +320,15 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     init(
         sessionIdentifier: String,
         stagingDirectory: URL?,
-        configurationOverride: URLSessionConfiguration?
+        configurationOverride: URLSessionConfiguration?,
+        sessions: AuthenticatedSessionPool = .shared,
+        backgroundTaskController: any BackgroundTaskControlling = SystemBackgroundTaskController.shared
     ) {
         self.configurationOverride = configurationOverride
         self.sessionIdentifier = sessionIdentifier
         self.stagingDirectory = stagingDirectory ?? FileManager.default.temporaryDirectory
+        self.sessions = sessions
+        self.backgroundTaskController = backgroundTaskController
         super.init()
     }
 
@@ -230,7 +455,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     /// Resume data repeats the request it was made from, password and all. By now the source may have another
     /// address or password, and the file another path on the same server. Only the request in the data tells
     /// where it is from when an earlier launch started the transfer.
-    private static func continuedTask(
+    static func continuedTask(
         for request: DownloadRequest,
         sending urlRequest: URLRequest,
         in session: URLSession
@@ -239,7 +464,8 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         let task = session.downloadTask(withResumeData: resumeData)
         if let repeated = task.originalRequest,
            addressAskedFor(by: repeated) == urlRequest.url,
-           repeated.value(forHTTPHeaderField: "Authorization") == urlRequest.value(forHTTPHeaderField: "Authorization")
+           repeated.value(forHTTPHeaderField: "Authorization") == urlRequest.value(forHTTPHeaderField: "Authorization"),
+           repeated.httpShouldHandleCookies == urlRequest.httpShouldHandleCookies
         {
             return task
         }
@@ -256,8 +482,32 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     }
 
     public func startDownload(_ request: DownloadRequest) {
+        if shouldUseForegroundCookieSession(for: request),
+           startForegroundDownload(request)
+        {
+            return
+        }
+        startBackgroundDownload(request)
+    }
+
+    private func shouldUseForegroundCookieSession(for request: DownloadRequest) -> Bool {
+        guard let authHeader = request.authHeader,
+              authHeader.keepsCookies,
+              authHeader.covers(request.remoteURL)
+        else {
+            return false
+        }
+        if sessions.hasCookies(for: request.remoteURL, authHeader: authHeader) {
+            return true
+        }
+        let rememberedAuth = lock.withLock { foregroundSessionAuthByID[request.id] }
+        return rememberedAuth == authHeader
+    }
+
+    private func startBackgroundDownload(_ request: DownloadRequest) {
         let task: URLSessionDownloadTask = lock.withLock {
             didFinishBackgroundEventsPendingHandler = false
+            foregroundSessionAuthByID.removeValue(forKey: request.id)
             let activeSession = ensureSessionLocked()
             let urlRequest = Self.makeURLRequest(for: request)
             let downloadTask = Self.continuedTask(for: request, sending: urlRequest, in: activeSession)
@@ -266,60 +516,297 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             tasksByID[request.id] = downloadTask
             idsByTaskIdentifier[downloadTask.taskIdentifier] = request.id
             attemptsByTaskIdentifier[downloadTask.taskIdentifier] = request.attempt
+            requestsByTaskIdentifier[downloadTask.taskIdentifier] = request
             return downloadTask
         }
         task.resume()
     }
 
+    private func startForegroundDownload(_ request: DownloadRequest) -> Bool {
+        guard let authHeader = request.authHeader,
+              let lease = sessions.sessionLease(for: authHeader, reaching: request.remoteURL)
+        else {
+            return false
+        }
+        var urlRequest = URLRequest(url: request.remoteURL, authorization: authHeader)
+        urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        let downloadTask = Self.continuedTask(for: request, sending: urlRequest, in: lease.session)
+            ?? lease.session.downloadTask(with: urlRequest)
+        let delegate = ForegroundDownloadTaskDelegate(
+            id: request.id,
+            attempt: request.attempt,
+            originalRequest: urlRequest,
+            authorization: authHeader,
+            transport: self
+        )
+        downloadTask.taskDescription = request.id
+        downloadTask.delegate = delegate
+        let key = ForegroundTaskKey(
+            sessionID: ObjectIdentifier(lease.session),
+            taskIdentifier: downloadTask.taskIdentifier
+        )
+        lock.withLock {
+            foregroundTasksByID[request.id] = ForegroundDownloadEntry(
+                id: request.id,
+                attempt: request.attempt,
+                task: downloadTask,
+                lease: lease,
+                delegate: delegate,
+                key: key
+            )
+            foregroundSessionAuthByID[request.id] = authHeader
+        }
+        acquireBackgroundTaskAssertionIfNeeded()
+        downloadTask.resume()
+        return true
+    }
+
     public func pauseDownload(id: String, completion: @escaping @Sendable (Data?) -> Void) {
-        let task: URLSessionDownloadTask? = lock.withLock {
-            guard let existing = tasksByID.removeValue(forKey: id) else {
-                return nil
+        let (backgroundTask, foregroundEntry, tokenToEnd): (
+            URLSessionDownloadTask?,
+            ForegroundDownloadEntry?,
+            BackgroundTaskToken?
+        ) = lock.withLock {
+            if let existing = tasksByID.removeValue(forKey: id) {
+                idsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
+                attemptsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
+                requestsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
+                suppressedCancelTaskIdentifiers.insert(existing.taskIdentifier)
+                return (existing, nil, nil)
             }
-            idsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
-            attemptsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
-            suppressedCancelTaskIdentifiers.insert(existing.taskIdentifier)
-            return existing
+            if let entry = foregroundTasksByID.removeValue(forKey: id) {
+                suppressedCancelForegroundTasks.insert(entry.key)
+                let token = takeBackgroundTaskTokenIfIdleLocked()
+                return (nil, entry, token)
+            }
+            return (nil, nil, nil)
         }
 
-        guard let task else {
-            completion(nil)
+        if let tokenToEnd {
+            backgroundTaskController.endBackgroundTask(tokenToEnd)
+        }
+
+        if let backgroundTask {
+            backgroundTask.cancel(byProducingResumeData: { resumeData in
+                completion(resumeData)
+            })
             return
         }
-
-        task.cancel(byProducingResumeData: { resumeData in
-            completion(resumeData)
-        })
+        if let foregroundEntry {
+            foregroundEntry.task.cancel(byProducingResumeData: { resumeData in
+                completion(resumeData)
+            })
+            return
+        }
+        completion(nil)
     }
 
     public func cancelDownload(id: String) {
-        let task: URLSessionDownloadTask? = lock.withLock {
-            guard let existing = tasksByID.removeValue(forKey: id) else {
-                return nil
+        let (backgroundTask, foregroundEntry, tokenToEnd): (
+            URLSessionDownloadTask?,
+            ForegroundDownloadEntry?,
+            BackgroundTaskToken?
+        ) = lock.withLock {
+            foregroundSessionAuthByID.removeValue(forKey: id)
+            if let existing = tasksByID.removeValue(forKey: id) {
+                idsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
+                attemptsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
+                requestsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
+                suppressedCancelTaskIdentifiers.insert(existing.taskIdentifier)
+                return (existing, nil, nil)
             }
-            idsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
-            attemptsByTaskIdentifier.removeValue(forKey: existing.taskIdentifier)
-            suppressedCancelTaskIdentifiers.insert(existing.taskIdentifier)
-            return existing
+            if let entry = foregroundTasksByID.removeValue(forKey: id) {
+                suppressedCancelForegroundTasks.insert(entry.key)
+                let token = takeBackgroundTaskTokenIfIdleLocked()
+                return (nil, entry, token)
+            }
+            return (nil, nil, nil)
         }
-        task?.cancel()
+        if let tokenToEnd {
+            backgroundTaskController.endBackgroundTask(tokenToEnd)
+        }
+        backgroundTask?.cancel()
+        foregroundEntry?.task.cancel()
     }
 
     public func invalidateAndCancel() {
-        let existingSession: URLSession? = lock.withLock {
+        let (existingSession, foregroundEntries, heldFiles, tokenToEnd): (
+            URLSession?,
+            [ForegroundDownloadEntry],
+            [URL],
+            BackgroundTaskToken?
+        ) = lock.withLock {
             let current = session
             session = nil
             tasksByID.removeAll()
             idsByTaskIdentifier.removeAll()
             attemptsByTaskIdentifier.removeAll()
+            requestsByTaskIdentifier.removeAll()
             finishedTaskIdentifiers.removeAll()
             suppressedCancelTaskIdentifiers.removeAll()
             refusedRedirectsByTaskIdentifier.removeAll()
+            let files = heldResponsesByTaskIdentifier.values.map(\.stagedURL)
+            heldResponsesByTaskIdentifier.removeAll()
+            metricsByTaskIdentifier.removeAll()
+            let fgEntries = Array(foregroundTasksByID.values)
+            foregroundTasksByID.removeAll()
+            foregroundSessionAuthByID.removeAll()
+            finishedForegroundTasks.removeAll()
+            suppressedCancelForegroundTasks.removeAll()
+            activeForegroundStagingCount = 0
+            let token = backgroundTaskToken
+            backgroundTaskToken = nil
+            backgroundTaskGeneration &+= 1
+            if backgroundTaskGeneration == 0 {
+                backgroundTaskGeneration = 1
+            }
+            expiredBackgroundTaskGeneration = nil
             backgroundCompletionHandler = nil
             didFinishBackgroundEventsPendingHandler = false
-            return current
+            return (current, fgEntries, files, token)
+        }
+        for file in heldFiles {
+            try? FileManager.default.removeItem(at: file)
+        }
+        for entry in foregroundEntries {
+            entry.task.cancel()
+        }
+        if let tokenToEnd {
+            backgroundTaskController.endBackgroundTask(tokenToEnd)
         }
         existingSession?.invalidateAndCancel()
+    }
+
+    private func advanceBackgroundTaskGenerationLocked() -> UInt64 {
+        backgroundTaskGeneration &+= 1
+        if backgroundTaskGeneration == 0 {
+            backgroundTaskGeneration = 1
+        }
+        return backgroundTaskGeneration
+    }
+
+    private func acquireBackgroundTaskAssertionIfNeeded() {
+        let generation: UInt64? = lock.withLock {
+            guard !foregroundTasksByID.isEmpty, backgroundTaskToken == nil, !isAcquiringBackgroundTask else {
+                return nil
+            }
+            isAcquiringBackgroundTask = true
+            expiredBackgroundTaskGeneration = nil
+            return advanceBackgroundTaskGenerationLocked()
+        }
+        guard let generation else { return }
+
+        let token = backgroundTaskController.beginBackgroundTask(
+            named: Self.cookieBackgroundTaskName
+        ) { [weak self] in
+            self?.handleBackgroundTaskExpiration(generation: generation)
+        }
+
+        let (tokenToEndImmediately, expiringAfterAcquisition, handler): (
+            BackgroundTaskToken?,
+            [ForegroundDownloadEntry],
+            (@Sendable (DownloadTransportEvent) -> Void)?
+        ) = lock.withLock {
+            isAcquiringBackgroundTask = false
+            let expiredWhileAcquiring = expiredBackgroundTaskGeneration == generation
+            if expiredWhileAcquiring {
+                expiredBackgroundTaskGeneration = nil
+                _ = advanceBackgroundTaskGenerationLocked()
+                let entries = Array(foregroundTasksByID.values)
+                foregroundTasksByID.removeAll()
+                for entry in entries {
+                    suppressedCancelForegroundTasks.insert(entry.key)
+                }
+                return (token, entries, eventHandler)
+            }
+            guard let token else { return (nil, [], nil) }
+            if backgroundTaskGeneration != generation
+                || (foregroundTasksByID.isEmpty && activeForegroundStagingCount == 0)
+            {
+                return (token, [], nil)
+            }
+            backgroundTaskToken = token
+            return (nil, [], nil)
+        }
+
+        if !expiringAfterAcquisition.isEmpty {
+            cancelExpiringForegroundTasks(
+                expiringAfterAcquisition,
+                handler: handler,
+                tokenToEnd: tokenToEndImmediately
+            )
+        } else if let tokenToEndImmediately {
+            backgroundTaskController.endBackgroundTask(tokenToEndImmediately)
+        }
+    }
+
+    private func takeBackgroundTaskTokenIfIdleLocked() -> BackgroundTaskToken? {
+        guard foregroundTasksByID.isEmpty && activeForegroundStagingCount == 0 else { return nil }
+        let token = backgroundTaskToken
+        backgroundTaskToken = nil
+        if token != nil {
+            _ = advanceBackgroundTaskGenerationLocked()
+            expiredBackgroundTaskGeneration = nil
+        }
+        return token
+    }
+
+    private func handleBackgroundTaskExpiration(generation: UInt64) {
+        let (isCurrent, expiring, handler, tokenToEnd): (
+            Bool,
+            [ForegroundDownloadEntry],
+            (@Sendable (DownloadTransportEvent) -> Void)?,
+            BackgroundTaskToken?
+        ) = lock.withLock {
+            guard generation == backgroundTaskGeneration else {
+                return (false, [], nil, nil)
+            }
+            if isAcquiringBackgroundTask && backgroundTaskToken == nil {
+                // Record expiration arriving before `beginBackgroundTask` returns so the acquirer
+                // ends the expired token immediately and suspends active tasks.
+                expiredBackgroundTaskGeneration = generation
+                return (false, [], nil, nil)
+            }
+            let entries = Array(foregroundTasksByID.values)
+            foregroundTasksByID.removeAll()
+            for entry in entries {
+                suppressedCancelForegroundTasks.insert(entry.key)
+            }
+            let token = backgroundTaskToken
+            backgroundTaskToken = nil
+            _ = advanceBackgroundTaskGenerationLocked()
+            return (true, entries, eventHandler, token)
+        }
+        guard isCurrent else { return }
+
+        guard !expiring.isEmpty else {
+            if let tokenToEnd {
+                backgroundTaskController.endBackgroundTask(tokenToEnd)
+            }
+            return
+        }
+
+        cancelExpiringForegroundTasks(expiring, handler: handler, tokenToEnd: tokenToEnd)
+    }
+
+    private func cancelExpiringForegroundTasks(
+        _ expiring: [ForegroundDownloadEntry],
+        handler: (@Sendable (DownloadTransportEvent) -> Void)?,
+        tokenToEnd: BackgroundTaskToken?
+    ) {
+        let group = DispatchGroup()
+        for entry in expiring {
+            group.enter()
+            entry.task.cancel(byProducingResumeData: { resumeData in
+                handler?(.suspended(id: entry.id, attempt: entry.attempt, resumeData: resumeData))
+                group.leave()
+            })
+        }
+        group.notify(queue: DispatchQueue.global(qos: .utility)) { [backgroundTaskController] in
+            if let tokenToEnd {
+                backgroundTaskController.endBackgroundTask(tokenToEnd)
+            }
+        }
     }
 
     private func ensureSessionLocked() -> URLSession {
@@ -333,6 +820,163 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         )
         session = created
         return created
+    }
+
+    private func stageDownloadedFile(from location: URL) throws -> URL {
+        let fileManager = FileManager.default
+        let stagedURL = stagingDirectory.appendingPathComponent("taiyaku-dl-\(UUID().uuidString).tmp")
+        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        try fileManager.moveItem(at: location, to: stagedURL)
+        return stagedURL
+    }
+
+    // MARK: - Foreground Cookie-Session Callbacks
+
+    private func handleForegroundProgress(
+        id: String,
+        attempt: UInt64,
+        session: URLSession,
+        taskIdentifier: Int,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let key = ForegroundTaskKey(sessionID: ObjectIdentifier(session), taskIdentifier: taskIdentifier)
+        let handler: (@Sendable (DownloadTransportEvent) -> Void)? = lock.withLock {
+            guard !suppressedCancelForegroundTasks.contains(key),
+                  !finishedForegroundTasks.contains(key)
+            else {
+                return nil
+            }
+            return eventHandler
+        }
+        guard let handler else { return }
+        let totalBytes: Int64? = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
+        handler(.progress(id: id, attempt: attempt, bytesReceived: totalBytesWritten, totalBytes: totalBytes))
+    }
+
+    private func handleForegroundFinished(
+        id: String,
+        attempt: UInt64,
+        session: URLSession,
+        task: URLSessionDownloadTask,
+        location: URL,
+        originalRequest: URLRequest,
+        authorization: SourceAuthorization?,
+        redirectPolicy: CredentialRedirectPolicy
+    ) {
+        let key = ForegroundTaskKey(sessionID: ObjectIdentifier(session), taskIdentifier: task.taskIdentifier)
+        let (handler, tokenToEndImmediately, suppressed): (
+            (@Sendable (DownloadTransportEvent) -> Void)?,
+            BackgroundTaskToken?,
+            Bool
+        ) = lock.withLock {
+            let wasSuppressed = suppressedCancelForegroundTasks.contains(key)
+            let wasCurrentTask = foregroundTasksByID[id]?.key == key
+            if wasCurrentTask {
+                foregroundTasksByID.removeValue(forKey: id)
+            }
+            if !wasSuppressed && wasCurrentTask {
+                foregroundSessionAuthByID.removeValue(forKey: id)
+            }
+            finishedForegroundTasks.insert(key)
+            if wasSuppressed {
+                return (eventHandler, takeBackgroundTaskTokenIfIdleLocked(), true)
+            }
+            activeForegroundStagingCount += 1
+            return (eventHandler, nil, false)
+        }
+        if suppressed {
+            if let tokenToEndImmediately {
+                backgroundTaskController.endBackgroundTask(tokenToEndImmediately)
+            }
+            return
+        }
+        // Keep the background assertion alive until staging and `.finished` delivery complete.
+        defer {
+            let tokenToEnd: BackgroundTaskToken? = lock.withLock {
+                activeForegroundStagingCount = max(0, activeForegroundStagingCount - 1)
+                return takeBackgroundTaskTokenIfIdleLocked()
+            }
+            if let tokenToEnd {
+                backgroundTaskController.endBackgroundTask(tokenToEnd)
+            }
+        }
+
+        if let response = task.response,
+           let refusal = redirectPolicy.refusal(of: response, to: originalRequest, authorization: authorization)
+        {
+            handler?(.failed(id: id, attempt: attempt, reason: refusal.localizedDescription, resumeData: nil))
+            return
+        }
+
+        let stagedURL: URL
+        do {
+            stagedURL = try stageDownloadedFile(from: location)
+        } catch {
+            handler?(
+                .failed(
+                    id: id,
+                    attempt: attempt,
+                    reason: "Failed to stage downloaded file: \(error.localizedDescription)",
+                    resumeData: nil
+                )
+            )
+            return
+        }
+
+        let httpResponse = task.response as? HTTPURLResponse
+        handler?(
+            .finished(
+                id: id,
+                attempt: attempt,
+                temporaryFileURL: stagedURL,
+                statusCode: httpResponse?.statusCode,
+                mimeType: httpResponse?.mimeType
+            )
+        )
+    }
+
+    private func handleForegroundCompletion(
+        id: String,
+        attempt: UInt64,
+        session: URLSession,
+        task: URLSessionTask,
+        error: (any Error)?
+    ) {
+        let key = ForegroundTaskKey(sessionID: ObjectIdentifier(session), taskIdentifier: task.taskIdentifier)
+        let (handler, alreadyFinished, suppressedCancel, tokenToEnd): (
+            (@Sendable (DownloadTransportEvent) -> Void)?,
+            Bool,
+            Bool,
+            BackgroundTaskToken?
+        ) = lock.withLock {
+            if foregroundTasksByID[id]?.key == key {
+                foregroundTasksByID.removeValue(forKey: id)
+            }
+            let finished = finishedForegroundTasks.remove(key) != nil
+            let suppressed = suppressedCancelForegroundTasks.remove(key) != nil
+            if !suppressed {
+                foregroundSessionAuthByID.removeValue(forKey: id)
+            }
+            let token = takeBackgroundTaskTokenIfIdleLocked()
+            return (eventHandler, finished, suppressed, token)
+        }
+        if let tokenToEnd {
+            backgroundTaskController.endBackgroundTask(tokenToEnd)
+        }
+        guard !alreadyFinished else { return }
+        guard let error else {
+            if !suppressedCancel {
+                handler?(.failed(id: id, attempt: attempt, reason: Self.interruptedReason, resumeData: nil))
+            }
+            return
+        }
+        let nsError = error as NSError
+        if suppressedCancel, nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+            return
+        }
+        let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        handler?(.failed(id: id, attempt: attempt, reason: error.localizedDescription, resumeData: resumeData))
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -368,12 +1012,13 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        if holdRefusedRedirect(of: downloadTask) {
+        if holdResponseForMetricsIfNeeded(of: downloadTask, temporaryLocation: location) {
             return
         }
         let (id, attempt, handler): (String?, UInt64, (@Sendable (DownloadTransportEvent) -> Void)?) = lock.withLock {
             let resolvedID = idsByTaskIdentifier.removeValue(forKey: downloadTask.taskIdentifier) ?? downloadTask.taskDescription
             let attempt = attemptsByTaskIdentifier.removeValue(forKey: downloadTask.taskIdentifier) ?? 0
+            requestsByTaskIdentifier.removeValue(forKey: downloadTask.taskIdentifier)
             if let resolvedID, tasksByID[resolvedID]?.taskIdentifier == downloadTask.taskIdentifier {
                 tasksByID.removeValue(forKey: resolvedID)
             }
@@ -384,11 +1029,9 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
 
         // Synchronously relocate the downloaded temporary file before returning, since URLSession
         // removes `location` immediately after this delegate method exits.
-        let fileManager = FileManager.default
-        let stagedURL = stagingDirectory.appendingPathComponent("taiyaku-dl-\(UUID().uuidString).tmp")
+        let stagedURL: URL
         do {
-            try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-            try fileManager.moveItem(at: location, to: stagedURL)
+            stagedURL = try stageDownloadedFile(from: location)
         } catch {
             handler?(
                 .failed(
@@ -401,8 +1044,16 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
             return
         }
 
-        let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode
-        handler?(.finished(id: id, attempt: attempt, temporaryFileURL: stagedURL, statusCode: statusCode))
+        let httpResponse = downloadTask.response as? HTTPURLResponse
+        handler?(
+            .finished(
+                id: id,
+                attempt: attempt,
+                temporaryFileURL: stagedURL,
+                statusCode: httpResponse?.statusCode,
+                mimeType: httpResponse?.mimeType
+            )
+        )
     }
 
     public func urlSession(
@@ -410,45 +1061,98 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         task: URLSessionTask,
         didCompleteWithError error: (any Error)?
     ) {
-        let redirect = lock.withLock {
-            refusedRedirectsByTaskIdentifier.removeValue(forKey: task.taskIdentifier)
-        }
-        if error == nil, let redirect, let statusCode = redirect.statusCode {
-            settle(redirect, refusedWith: statusCode, task: task)
-            return
-        }
-        let (id, attempt, handler, alreadyFinished, suppressedCancel): (
-            String?,
-            UInt64,
-            (@Sendable (DownloadTransportEvent) -> Void)?,
-            Bool,
-            Bool
+        let (
+            id,
+            attempt,
+            originalDownloadRequest,
+            heldResponse,
+            redirect,
+            collectedMetrics,
+            handler,
+            alreadyFinished,
+            suppressedCancel
         ) = lock.withLock {
-            let resolvedID = idsByTaskIdentifier.removeValue(forKey: task.taskIdentifier) ?? task.taskDescription
-            let attempt = attemptsByTaskIdentifier.removeValue(forKey: task.taskIdentifier) ?? 0
-            if let resolvedID, tasksByID[resolvedID]?.taskIdentifier == task.taskIdentifier {
+            let taskID = task.taskIdentifier
+            let resolvedID = idsByTaskIdentifier.removeValue(forKey: taskID) ?? task.taskDescription
+            let attempt = attemptsByTaskIdentifier.removeValue(forKey: taskID) ?? 0
+            let originalReq = requestsByTaskIdentifier.removeValue(forKey: taskID)
+            let held = heldResponsesByTaskIdentifier.removeValue(forKey: taskID)
+            let redirect = refusedRedirectsByTaskIdentifier.removeValue(forKey: taskID)
+            let collected = metricsByTaskIdentifier.removeValue(forKey: taskID)
+            if let resolvedID, tasksByID[resolvedID]?.taskIdentifier == taskID {
                 tasksByID.removeValue(forKey: resolvedID)
             }
-            let finished = finishedTaskIdentifiers.remove(task.taskIdentifier) != nil
-            let suppressed = suppressedCancelTaskIdentifiers.remove(task.taskIdentifier) != nil
-            return (resolvedID, attempt, eventHandler, finished, suppressed)
+            let finished = finishedTaskIdentifiers.remove(taskID) != nil
+            let suppressed = suppressedCancelTaskIdentifiers.remove(taskID) != nil
+            return (resolvedID, attempt, originalReq, held, redirect, collected, eventHandler, finished, suppressed)
         }
 
-        guard let id, !alreadyFinished else { return }
-        guard let error else {
-            // The file was handed to an earlier launch that ended before it could record it, and the
-            // session has no second copy to give.
-            if !suppressedCancel {
-                handler?(.failed(id: id, attempt: attempt, reason: Self.interruptedReason, resumeData: nil))
+        if alreadyFinished || suppressedCancel {
+            if let heldResponse {
+                try? FileManager.default.removeItem(at: heldResponse.stagedURL)
             }
             return
         }
-        let nsError = error as NSError
-        if suppressedCancel, nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+
+        guard let id else {
+            if let heldResponse {
+                try? FileManager.default.removeItem(at: heldResponse.stagedURL)
+            }
             return
         }
-        let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-        handler?(.failed(id: id, attempt: attempt, reason: error.localizedDescription, resumeData: resumeData))
+
+        if let error {
+            if let heldResponse {
+                try? FileManager.default.removeItem(at: heldResponse.stagedURL)
+            }
+            let nsError = error as NSError
+            let isRedirectLoop = nsError.domain == NSURLErrorDomain
+                && nsError.code == NSURLErrorHTTPTooManyRedirects
+            let isAuthError = nsError.domain == NSURLErrorDomain
+                && (nsError.code == NSURLErrorUserAuthenticationRequired
+                    || nsError.code == NSURLErrorUserCancelledAuthentication)
+            let stayedOnOwnOrigin = collectedMetrics?.firstDeparture == nil
+            let hasOwnCookie = collectedMetrics?.hasSetCookieOnOwnOrigin == true
+            if stayedOnOwnOrigin,
+               isRedirectLoop || (hasOwnCookie && isAuthError),
+               let originalDownloadRequest,
+               let authHeader = originalDownloadRequest.authHeader,
+               authHeader.keepsCookies,
+               authHeader.covers(originalDownloadRequest.remoteURL)
+            {
+                let retryRequest = DownloadRequest(
+                    id: id,
+                    remoteURL: originalDownloadRequest.remoteURL,
+                    authHeader: authHeader,
+                    resumeData: nil,
+                    attempt: attempt
+                )
+                if startForegroundDownload(retryRequest) {
+                    return
+                }
+            }
+            let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+            handler?(.failed(id: id, attempt: attempt, reason: error.localizedDescription, resumeData: resumeData))
+            return
+        }
+
+        if let heldResponse {
+            settleHeldBackgroundResponse(
+                heldResponse,
+                id: id,
+                attempt: attempt,
+                task: task,
+                originalDownloadRequest: originalDownloadRequest,
+                redirect: redirect,
+                metrics: collectedMetrics,
+                handler: handler
+            )
+            return
+        }
+
+        // The file was handed to an earlier launch that ended before it could record it, and the
+        // session has no second copy to give.
+        handler?(.failed(id: id, attempt: attempt, reason: Self.interruptedReason, resumeData: nil))
     }
 
     public func urlSession(
@@ -457,18 +1161,28 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         let requestedURL = task.originalRequest?.url
-        let target = metrics.transactionMetrics.lazy.compactMap(\.request.url).first { $0 != requestedURL }
+        let authHeader = lock.withLock { requestsByTaskIdentifier[task.taskIdentifier]?.authHeader }
+        let firstRedirectTarget = metrics.transactionMetrics.lazy
+            .compactMap(\.request.url)
+            .first { $0 != requestedURL }
+        let didRedirect = metrics.transactionMetrics.count > 1
+        let hasSetCookie = Self.hasSetCookieOnOwnOrigin(metrics: metrics, authorization: authHeader)
+        let departure = Self.firstDeparture(in: metrics, startingFrom: requestedURL)
         lock.withLock {
-            refusedRedirectsByTaskIdentifier[task.taskIdentifier, default: RefusedRedirect()].target = target
+            metricsByTaskIdentifier[task.taskIdentifier] = BackgroundTaskMetrics(
+                firstRedirectTarget: firstRedirectTarget,
+                didRedirect: didRedirect,
+                hasSetCookieOnOwnOrigin: hasSetCookie,
+                firstDeparture: departure
+            )
+            refusedRedirectsByTaskIdentifier[task.taskIdentifier, default: RefusedRedirect()].target = firstRedirectTarget
         }
     }
 
-    // MARK: - Refused redirects
+    // MARK: - Refused redirects & cookie-gate fallback
 
     /// What is known about a task that a server refused after a redirect.
     private struct RefusedRedirect {
-        /// Set once the refusal has arrived.
-        var statusCode: Int?
         /// Where the first redirect of the chain led.
         var target: URL?
         /// How many redirects of this download have been followed by a task of their own.
@@ -477,82 +1191,177 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
 
     private static let maxFollowedRedirects = 16
 
-    /// Takes note of a refusal that may only mean the credential was lost on the way.
-    ///
-    /// A background session follows redirects without asking its delegate and removes `Authorization`
-    /// from every one. Which servers the chain went through is known when the task completes.
-    private func holdRefusedRedirect(of task: URLSessionDownloadTask) -> Bool {
-        guard let response = task.response as? HTTPURLResponse,
-              ForeignServerRefusal.isRefusalWithoutCredential(response),
-              let original = task.originalRequest,
-              original.value(forHTTPHeaderField: "Authorization") != nil,
-              response.url != original.url
-        else {
+    private static func hasSetCookieOnOwnOrigin(
+        metrics: URLSessionTaskMetrics,
+        authorization: SourceAuthorization?
+    ) -> Bool {
+        guard let authorization else { return false }
+        for transaction in metrics.transactionMetrics {
+            guard let requestURL = transaction.request.url,
+                  authorization.covers(requestURL),
+                  let response = transaction.response as? HTTPURLResponse,
+                  let setCookie = response.value(forHTTPHeaderField: "Set-Cookie"),
+                  !setCookie.isEmpty
+            else {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func firstDeparture(
+        in metrics: URLSessionTaskMetrics,
+        startingFrom initialURL: URL?
+    ) -> (from: WebOrigin, to: WebOrigin)? {
+        var previousOrigin = initialURL.flatMap(WebOrigin.init)
+        for transaction in metrics.transactionMetrics {
+            guard let url = transaction.request.url, let currentOrigin = WebOrigin(url) else {
+                continue
+            }
+            if let from = previousOrigin, !from.sharesCredential(with: currentOrigin) {
+                return (from, currentOrigin)
+            }
+            previousOrigin = currentOrigin
+        }
+        return nil
+    }
+
+    /// Holds an auth refusal or HTML response until `didFinishCollecting metrics` reveals whether
+    /// the background session dropped a credential across a redirect or hit a cookie gate.
+    private func holdResponseForMetricsIfNeeded(
+        of task: URLSessionDownloadTask,
+        temporaryLocation: URL
+    ) -> Bool {
+        guard let response = task.response as? HTTPURLResponse else {
+            return false
+        }
+        let original = task.originalRequest
+        let hadAuthorization = original?.value(forHTTPHeaderField: "Authorization") != nil
+        let isRedirectRefusal = hadAuthorization
+            && ForeignServerRefusal.isRefusalWithoutCredential(response)
+            && response.url != original?.url
+        let authHeader = lock.withLock { requestsByTaskIdentifier[task.taskIdentifier]?.authHeader }
+        let isCookieCandidate = (authHeader?.keepsCookies == true)
+            && (ForeignServerRefusal.isRefusal(response.statusCode)
+                || (response.statusCode < 500 && response.mimeType?.lowercased() == "text/html"))
+        guard isRedirectRefusal || isCookieCandidate else {
+            return false
+        }
+        guard let stagedURL = try? stageDownloadedFile(from: temporaryLocation) else {
             return false
         }
         lock.withLock {
-            refusedRedirectsByTaskIdentifier[task.taskIdentifier, default: RefusedRedirect()]
-                .statusCode = response.statusCode
+            heldResponsesByTaskIdentifier[task.taskIdentifier] = HeldBackgroundResponse(
+                stagedURL: stagedURL,
+                statusCode: response.statusCode,
+                mimeType: response.mimeType
+            )
         }
         return true
     }
 
-    /// Asks the redirect's target again, with the credential, when it is on the same server as the
-    /// address that redirected. Otherwise reports the download as failed.
-    private func settle(_ redirect: RefusedRedirect, refusedWith statusCode: Int, task: URLSessionTask) {
-        let (followUp, event, handler): (
-            URLSessionDownloadTask?,
-            DownloadTransportEvent?,
-            (@Sendable (DownloadTransportEvent) -> Void)?
-        ) = lock.withLock {
-            let taskIdentifier = task.taskIdentifier
-            let id = idsByTaskIdentifier.removeValue(forKey: taskIdentifier) ?? task.taskDescription
-            let attempt = attemptsByTaskIdentifier.removeValue(forKey: taskIdentifier) ?? 0
-            if let id, tasksByID[id]?.taskIdentifier == taskIdentifier {
-                tasksByID.removeValue(forKey: id)
-            }
-            let wasStopped = suppressedCancelTaskIdentifiers.remove(taskIdentifier) != nil
-            guard let id, !wasStopped, let original = task.originalRequest else {
-                return (nil, nil, nil)
-            }
+    private func settleHeldBackgroundResponse(
+        _ held: HeldBackgroundResponse,
+        id: String,
+        attempt: UInt64,
+        task: URLSessionTask,
+        originalDownloadRequest: DownloadRequest?,
+        redirect: RefusedRedirect?,
+        metrics: BackgroundTaskMetrics?,
+        handler: (@Sendable (DownloadTransportEvent) -> Void)?
+    ) {
+        let original = task.originalRequest
+        let hadAuthorization = original?.value(forHTTPHeaderField: "Authorization") != nil
+        let isHTML = held.statusCode < 500 && held.mimeType?.lowercased() == "text/html"
+        let isAuthRefusal = ForeignServerRefusal.isRefusal(held.statusCode)
+        let nonArchiveHTML = isHTML && !ZIPVerifier.isValidZIPHeader(at: held.stagedURL)
 
-            let from = original.url.flatMap(WebOrigin.init)
-            let to = redirect.target.flatMap(WebOrigin.init)
-            if let target = redirect.target, let from, let to, from.sharesCredential(with: to),
-               redirect.followed < Self.maxFollowedRedirects
-            {
-                var request = original
-                request.url = target
-                request.mainDocumentURL = Self.addressAskedFor(by: original)
-                let next = ensureSessionLocked().downloadTask(with: request)
-                next.taskDescription = id
-                tasksByID[id] = next
-                idsByTaskIdentifier[next.taskIdentifier] = id
-                attemptsByTaskIdentifier[next.taskIdentifier] = attempt
-                refusedRedirectsByTaskIdentifier[next.taskIdentifier] = RefusedRedirect(
-                    followed: redirect.followed + 1
-                )
-                return (next, nil, nil)
-            }
-
-            var reason = (200...299).contains(statusCode)
-                ? "The server sent a web page instead of the file."
-                : "HTTP error \(statusCode)"
-            if let from, let to, !from.sharesCredential(with: to) {
-                // Only a task that carried the credential comes here.
+        if let departure = metrics?.firstDeparture {
+            let isRefused = hadAuthorization ? (isAuthRefusal || isHTML) : isAuthRefusal
+            if isRefused {
+                try? FileManager.default.removeItem(at: held.stagedURL)
                 let refusal = ForeignServerRefusal(
-                    cause: .redirect(from: from, droppedCredential: true),
-                    server: to,
-                    statusCode: statusCode
+                    cause: .redirect(from: departure.from, droppedCredential: hadAuthorization),
+                    server: departure.to,
+                    statusCode: held.statusCode
                 )
-                reason = refusal.localizedDescription
+                handler?(.failed(id: id, attempt: attempt, reason: refusal.localizedDescription, resumeData: nil))
+                return
             }
-            return (nil, .failed(id: id, attempt: attempt, reason: reason, resumeData: nil), eventHandler)
+        } else if let originalDownloadRequest,
+                  let authHeader = originalDownloadRequest.authHeader,
+                  authHeader.keepsCookies,
+                  authHeader.covers(originalDownloadRequest.remoteURL)
+        {
+            let cookieGateWithSetCookie = (metrics?.hasSetCookieOnOwnOrigin == true) && (isAuthRefusal || nonArchiveHTML)
+            let unauthedRedirectGate = (metrics?.didRedirect == true)
+                && authHeader.headerValue == nil
+                && (isAuthRefusal || nonArchiveHTML)
+            if cookieGateWithSetCookie || unauthedRedirectGate {
+                try? FileManager.default.removeItem(at: held.stagedURL)
+                let retryRequest = DownloadRequest(
+                    id: id,
+                    remoteURL: originalDownloadRequest.remoteURL,
+                    authHeader: authHeader,
+                    resumeData: nil,
+                    attempt: attempt
+                )
+                if startForegroundDownload(retryRequest) {
+                    return
+                }
+            }
         }
-        followUp?.resume()
-        if let event {
-            handler?(event)
+
+        if hadAuthorization,
+           let original,
+           isAuthRefusal || nonArchiveHTML,
+           let target = metrics?.firstRedirectTarget ?? redirect?.target,
+           target != original.url,
+           let from = original.url.flatMap(WebOrigin.init),
+           let to = WebOrigin(target),
+           from.sharesCredential(with: to)
+        {
+            try? FileManager.default.removeItem(at: held.stagedURL)
+            let followed = redirect?.followed ?? 0
+            if followed < Self.maxFollowedRedirects {
+                let followUp: URLSessionDownloadTask = lock.withLock {
+                    var request = original
+                    request.url = target
+                    request.mainDocumentURL = Self.addressAskedFor(by: original)
+                    let next = ensureSessionLocked().downloadTask(with: request)
+                    next.taskDescription = id
+                    tasksByID[id] = next
+                    idsByTaskIdentifier[next.taskIdentifier] = id
+                    attemptsByTaskIdentifier[next.taskIdentifier] = attempt
+                    if let originalDownloadRequest {
+                        requestsByTaskIdentifier[next.taskIdentifier] = originalDownloadRequest
+                    }
+                    refusedRedirectsByTaskIdentifier[next.taskIdentifier] = RefusedRedirect(
+                        followed: followed + 1
+                    )
+                    return next
+                }
+                followUp.resume()
+                return
+            }
+
+            let reason = (200...299).contains(held.statusCode)
+                ? DownloadManager.webPageInsteadOfFileReason
+                : "HTTP error \(held.statusCode)"
+            handler?(.failed(id: id, attempt: attempt, reason: reason, resumeData: nil))
+            return
         }
+
+        handler?(
+            .finished(
+                id: id,
+                attempt: attempt,
+                temporaryFileURL: held.stagedURL,
+                statusCode: held.statusCode,
+                mimeType: held.mimeType
+            )
+        )
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -609,6 +1418,40 @@ public final class DownloadProgress {
 public final class DownloadManager {
     public static let defaultProgressPersistInterval: TimeInterval = 0.75
     public static let defaultProgressPublishInterval: TimeInterval = 0.25
+    public nonisolated static let webPageInsteadOfFileReason = "The server sent a web page instead of the file."
+
+    private final class ForegroundNotificationToken: @unchecked Sendable {
+        #if os(iOS)
+        private let observers: [NSObjectProtocol]
+
+        init(
+            onWillEnterForeground: @escaping @Sendable () -> Void,
+            onDidEnterBackground: @escaping @Sendable () -> Void
+        ) {
+            let foreground = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                onWillEnterForeground()
+            }
+            let background = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                onDidEnterBackground()
+            }
+            self.observers = [foreground, background]
+        }
+
+        deinit {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+        #endif
+    }
 
     private struct DownloadMetadata {
         let sourceID: String
@@ -650,6 +1493,9 @@ public final class DownloadManager {
     @ObservationIgnored private var lastProgressPublishAtByID: [String: Date] = [:]
     @ObservationIgnored private var pendingCommitTasksByToken: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeCommitTokenByID: [String: UUID] = [:]
+    @ObservationIgnored private var suspendedForBackgroundIDs: [String] = []
+    @ObservationIgnored private var pendingForegroundResumeAttemptByID: [String: UInt64] = [:]
+    @ObservationIgnored private var foregroundNotificationToken: ForegroundNotificationToken?
 
     public init(
         downloadStore: DownloadStore,
@@ -720,6 +1566,20 @@ public final class DownloadManager {
         self.transport.setBackgroundCommitWaiter { [weak self] in
             await self?.waitForPendingCommits()
         }
+        #if os(iOS)
+        self.foregroundNotificationToken = ForegroundNotificationToken(
+            onWillEnterForeground: { [weak self] in
+                Self.runOnMainActor {
+                    self?.handleWillEnterForeground()
+                }
+            },
+            onDidEnterBackground: { [weak self] in
+                Self.runOnMainActor {
+                    self?.handleDidEnterBackground()
+                }
+            }
+        )
+        #endif
 
         if !persistedDownloadingIDs.isEmpty {
             reconcileReconnectedDownloads(persistedDownloadingOrder: persistedDownloadingIDs)
@@ -910,6 +1770,32 @@ public final class DownloadManager {
         startNextQueuedIfPossible()
     }
 
+    /// Resumes foreground cookie-gated downloads that yielded when OS background time expired,
+    /// and marks in-flight active transfers so a late `.suspended` callback resumes immediately.
+    public func handleWillEnterForeground() {
+        for id in activeIDs {
+            if let attempt = activeAttemptByID[id] {
+                pendingForegroundResumeAttemptByID[id] = attempt
+            }
+        }
+        guard !suspendedForBackgroundIDs.isEmpty else { return }
+        let toResume = suspendedForBackgroundIDs
+        suspendedForBackgroundIDs.removeAll()
+        for id in toResume.reversed() {
+            guard let record = downloads[id], record.state == .queued else { continue }
+            if !queuedIDs.contains(id) {
+                queuedIDs.insert(id, at: 0)
+            }
+        }
+        startNextQueuedIfPossible()
+    }
+
+    /// Clears pending late-suspension auto-resume markers when leaving the foreground so a later
+    /// background expiration parks downloads until the next foreground entry.
+    public func handleDidEnterBackground() {
+        pendingForegroundResumeAttemptByID.removeAll()
+    }
+
     /// Enqueues an edition download and immediately starts it if concurrency capacity is available.
     @discardableResult
     public func enqueue(
@@ -939,7 +1825,11 @@ public final class DownloadManager {
             directionContext: resolvedDirectionContext
         )
 
-        if activeIDs.contains(id) || queuedIDs.contains(id) || pendingReconnectionIDs.contains(id) {
+        if activeIDs.contains(id)
+            || queuedIDs.contains(id)
+            || pendingReconnectionIDs.contains(id)
+            || suspendedForBackgroundIDs.contains(id)
+        {
             if knownURL != remoteURL {
                 // It belongs to the file at the address before.
                 resumeDataByID.removeValue(forKey: id)
@@ -1040,6 +1930,12 @@ public final class DownloadManager {
             lastProgressPersistAtByID.removeValue(forKey: id)
             lastProgressPublishAtByID.removeValue(forKey: id)
             try persistState(.paused, for: record)
+        } else if let suspendedIndex = suspendedForBackgroundIDs.firstIndex(of: id) {
+            suspendedForBackgroundIDs.remove(at: suspendedIndex)
+            bumpGeneration(for: id)
+            lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
+            try persistState(.paused, for: record)
         }
     }
 
@@ -1069,6 +1965,7 @@ public final class DownloadManager {
             }
             startNextQueuedIfPossible()
         case .queued:
+            suspendedForBackgroundIDs.removeAll { $0 == id }
             if !queuedIDs.contains(id) {
                 queuedIDs.append(id)
             }
@@ -1133,8 +2030,10 @@ public final class DownloadManager {
         if movesAddress {
             // All at once, because a place that becomes free goes to the next download that waits.
             let waiting = queuedIDs.filter { downloads[$0]?.sourceID == sourceID }
+            let suspended = suspendedForBackgroundIDs.filter { downloads[$0]?.sourceID == sourceID }
             queuedIDs.removeAll(where: waiting.contains)
-            leavePaused(stopped.keys + waiting)
+            suspendedForBackgroundIDs.removeAll(where: suspended.contains)
+            leavePaused(Array(stopped.keys) + waiting + suspended)
         } else {
             startAgain(stopped)
         }
@@ -1168,6 +2067,7 @@ public final class DownloadManager {
             guard let record = downloads[id] else { continue }
             _ = removeActiveTracking(for: id)
             bumpGeneration(for: id)
+            resumeDataByID.removeValue(forKey: id)
             lastProgressPersistAtByID.removeValue(forKey: id)
             lastProgressPublishAtByID.removeValue(forKey: id)
             settle(.paused, for: record)
@@ -1213,6 +2113,7 @@ public final class DownloadManager {
         if let queuedIndex = queuedIDs.firstIndex(of: id) {
             queuedIDs.remove(at: queuedIndex)
         }
+        suspendedForBackgroundIDs.removeAll { $0 == id }
 
         if let record = downloads[id] {
             try persistState(.remote, for: record)
@@ -1238,6 +2139,7 @@ public final class DownloadManager {
         if let queuedIndex = queuedIDs.firstIndex(of: id) {
             queuedIDs.remove(at: queuedIndex)
         }
+        suspendedForBackgroundIDs.removeAll { $0 == id }
         resumeDataByID.removeValue(forKey: id)
         lastProgressPersistAtByID.removeValue(forKey: id)
         lastProgressPublishAtByID.removeValue(forKey: id)
@@ -1270,6 +2172,7 @@ public final class DownloadManager {
         if let queuedIndex = queuedIDs.firstIndex(of: id) {
             queuedIDs.remove(at: queuedIndex)
         }
+        suspendedForBackgroundIDs.removeAll { $0 == id }
 
         let fileManager = FileManager.default
         var archiveCandidateURLs: [URL] = [
@@ -1486,7 +2389,7 @@ public final class DownloadManager {
                 )
             }
 
-        case let .finished(id, attempt, temporaryFileURL, statusCode):
+        case let .finished(id, attempt, temporaryFileURL, statusCode, mimeType):
             guard let record = downloads[id],
                   isCurrentTransferEvent(id: id, attempt: attempt, record: record)
             else {
@@ -1537,6 +2440,7 @@ public final class DownloadManager {
 
                 enum PreparedArchive: Sendable {
                     case invalidZIP
+                    case webPage
                     case staged(stagedURL: URL, destination: URL)
                     case failed(String)
                 }
@@ -1544,8 +2448,9 @@ public final class DownloadManager {
                 let prepared: PreparedArchive = await Task.detached(priority: .utility) {
                     let fileManager = FileManager.default
                     guard ZIPVerifier.isValidZIPHeader(at: temporaryFileURL) else {
+                        let isWebPage = ZIPVerifier.looksLikeHTML(mimeType: mimeType, fileURL: temporaryFileURL)
                         try? fileManager.removeItem(at: temporaryFileURL)
-                        return .invalidZIP
+                        return isWebPage ? .webPage : .invalidZIP
                     }
                     let resolvedKind: MediaKind
                     if let configuredMediaKind {
@@ -1601,6 +2506,16 @@ public final class DownloadManager {
                     self.lastProgressPublishAtByID.removeValue(forKey: id)
                     self.settle(
                         .failed(reason: "Downloaded file failed ZIP archive verification"),
+                        for: currentRecord
+                    )
+                    self.startNextQueuedIfPossible()
+
+                case .webPage:
+                    _ = self.removeActiveTracking(for: id)
+                    self.lastProgressPersistAtByID.removeValue(forKey: id)
+                    self.lastProgressPublishAtByID.removeValue(forKey: id)
+                    self.settle(
+                        .failed(reason: Self.webPageInsteadOfFileReason),
                         for: currentRecord
                     )
                     self.startNextQueuedIfPossible()
@@ -1688,6 +2603,29 @@ public final class DownloadManager {
                 settle(.failed(reason: reason), for: record)
             }
             startNextQueuedIfPossible()
+
+        case let .suspended(id, attempt, resumeData):
+            guard let record = downloads[id],
+                  isCurrentTransferEvent(id: id, attempt: attempt, record: record)
+            else {
+                return
+            }
+            let shouldResumeImmediately = pendingForegroundResumeAttemptByID[id] == attempt
+            _ = removeActiveTracking(for: id)
+            lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
+            if let resumeData {
+                resumeDataByID[id] = resumeData
+            }
+            settle(.queued, for: record)
+            if shouldResumeImmediately {
+                if !queuedIDs.contains(id) {
+                    queuedIDs.insert(id, at: 0)
+                }
+                startNextQueuedIfPossible()
+            } else if !suspendedForBackgroundIDs.contains(id) {
+                suspendedForBackgroundIDs.append(id)
+            }
         }
     }
 
@@ -1720,6 +2658,7 @@ public final class DownloadManager {
         if pendingReconnectionIDs.remove(id) != nil {
             removed = true
         }
+        pendingForegroundResumeAttemptByID.removeValue(forKey: id)
         return removed
     }
 
