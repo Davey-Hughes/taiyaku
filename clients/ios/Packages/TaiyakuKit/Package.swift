@@ -146,6 +146,7 @@ let package = Package(
                 "TaiyakuAPI",
                 "CoreModels",
                 "ArchiveReader",
+                "TestSupport",
             ]
         ),
         .testTarget(
@@ -174,6 +175,7 @@ let package = Package(
                 "CoreModels",
                 "ArchiveReader",
                 "TaiyakuAPI",
+                "TestSupport",
             ]
         ),
         .testTarget(

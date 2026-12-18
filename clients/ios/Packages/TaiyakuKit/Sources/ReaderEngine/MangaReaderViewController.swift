@@ -282,7 +282,18 @@ public final class MangaReaderViewController: UIViewController {
     private var dragStartWasAtEnd = false
     private var dragStartWasAtStart = false
     private var lastDragTouchPointInView: CGPoint?
+    private struct PendingPrefetchRequest {
+        let centerPage: Int
+        let priorityPages: [Int]
+        let pageCount: Int
+        let editionKey: String
+        let provider: any PageProvider
+        let additionalPages: [Int]
+    }
+
     private var isReportingPagesOnScreen = false
+    private var latestPrefetchRequest: PendingPrefetchRequest?
+    private var isDispatchingPrefetch = false
     private var pendingLandAtEnd: Bool
     private var initialLoadTracker = InitialPageLoadFailureTracker()
 
@@ -314,6 +325,11 @@ public final class MangaReaderViewController: UIViewController {
     /// Active page provider for the currently displayed edition, exposed for HUD thumbnail decoding.
     public var activePageProvider: (any PageProvider)? {
         currentProvider
+    }
+
+    /// Active page prefetch cache, exposed so the HUD filmstrip reuses pages already held by the reader.
+    public var activePrefetchCache: PagePrefetchCache {
+        prefetchCache
     }
 
     public init(
@@ -708,6 +724,7 @@ public final class MangaReaderViewController: UIViewController {
     /// Cancels all in-flight edition swaps, cell loads, and cached decode/prefetch tasks, for a reader that has
     /// closed. It loads nothing from then on.
     public func cancelAllWork() {
+        latestPrefetchRequest = nil
         swapTask?.cancel()
         swapTask = nil
         cancelCellLoadTasks()
@@ -1613,18 +1630,46 @@ public final class MangaReaderViewController: UIViewController {
 
     private func prefetchAroundCurrentPage(additionalPages: [Int] = []) {
         guard let provider = currentProvider, activePageCount > 0 else { return }
-        let editionKey = currentEdition.key
-        let centerPage = currentPageIndex
-        let total = activePageCount
-        let cache = prefetchCache
-        Task {
-            await cache.prefetch(
-                around: centerPage,
-                pageCount: total,
-                editionKey: editionKey,
-                provider: provider,
-                additionalPages: additionalPages
-            )
+        let ownSlotPages: [Int]
+        if let slotIdx = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) {
+            ownSlotPages = slots[slotIdx].pageIndices
+        } else {
+            ownSlotPages = [currentPageIndex]
+        }
+        let mergedAdditional: [Int]
+        if let pending = latestPrefetchRequest,
+           pending.editionKey == currentEdition.key,
+           pending.centerPage == currentPageIndex
+        {
+            mergedAdditional = pending.additionalPages + additionalPages
+        } else {
+            mergedAdditional = additionalPages
+        }
+        latestPrefetchRequest = PendingPrefetchRequest(
+            centerPage: currentPageIndex,
+            priorityPages: ownSlotPages,
+            pageCount: activePageCount,
+            editionKey: currentEdition.key,
+            provider: provider,
+            additionalPages: mergedAdditional
+        )
+        if !isDispatchingPrefetch {
+            isDispatchingPrefetch = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.isDispatchingPrefetch = false }
+                while let request = self.latestPrefetchRequest {
+                    self.latestPrefetchRequest = nil
+                    await self.prefetchCache.prefetch(
+                        around: request.centerPage,
+                        pageCount: request.pageCount,
+                        editionKey: request.editionKey,
+                        provider: request.provider,
+                        additionalPages: request.additionalPages,
+                        priorityPages: request.priorityPages
+                    )
+                }
+            }
         }
         reportPagesOnScreen()
     }
@@ -1944,6 +1989,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         // A cell laid out as the reader closes would show the refused load as an error.
         if !missingPages.isEmpty, !prefetchCache.isClosed, let provider = currentProvider {
             let cache = prefetchCache
+            let isCurrentSlot = slot.pageIndices.contains(currentPageIndex)
             let loadTask = Task { @MainActor [weak self, weak cell] in
                 defer {
                     self?.cellLoadTasks.completeIfMatching(for: indexPath, token: token)
@@ -1955,7 +2001,8 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                                 forPage: page,
                                 editionKey: editionKey,
                                 provider: provider,
-                                cache: cache
+                                cache: cache,
+                                blocksPrefetches: isCurrentSlot
                             ))
                         }
                     }
@@ -2004,7 +2051,8 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         forPage page: Int,
         editionKey: String,
         provider: any PageProvider,
-        cache: PagePrefetchCache
+        cache: PagePrefetchCache,
+        blocksPrefetches: Bool
     ) async -> Result<UIImage, Error> {
         var canRetry = true
         while true {
@@ -2013,7 +2061,8 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                     for: page,
                     editionKey: editionKey,
                     provider: provider,
-                    priority: .userInitiated
+                    priority: blocksPrefetches ? .userInitiated : .utility,
+                    blocksPrefetches: blocksPrefetches
                 ))
             } catch {
                 let wasCancelled = error is CancellationError || (error as? URLError)?.code == .cancelled

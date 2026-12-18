@@ -357,11 +357,13 @@ struct MangaStripLoadingTests {
     /// The smallest limit holds three decoded strips, the largest seven.
     @Test(arguments: [(128, 536), (512, 744)])
     func aStripIsFetchedOnceWhileTheReaderStaysNear(cacheLimitMB: Int, width: CGFloat) async throws {
+        let decodeConfig = config(cacheLimitMB: cacheLimitMB)
+        let radius = decodeConfig.prefetchRadius
         let reader = try await Reader(
             pages: Array(repeating: Self.longStrip, count: 30),
             initialPage: 5,
             // Memory warnings other suites post would empty it.
-            cache: PagePrefetchCache(config: config(cacheLimitMB: cacheLimitMB), notificationCenter: NotificationCenter())
+            cache: PagePrefetchCache(config: decodeConfig, notificationCenter: NotificationCenter())
         )
         var strips: [Int: WeakImage] = [:]
         func turn(to page: Int) async throws {
@@ -371,12 +373,12 @@ struct MangaStripLoadingTests {
             strips[page] = WeakImage(image: reader.images(of: page).first)
             // Turning on sooner gives up pages at the edge of the prefetch window, which are asked for again.
             try await reader.wait { reader in
-                (page - 3...page + 3).allSatisfy { reader.cache.cachedImage(editionKey: "raw", pageIndex: $0) != nil }
+                (page - radius...page + radius).allSatisfy { reader.cache.cachedImage(editionKey: "raw", pageIndex: $0) != nil }
             }
         }
         for page in Array(5...15) + [14, 13, 14, 15, 14, 13] { try await turn(to: page) }
         try await Task.sleep(for: .milliseconds(300))
-        #expect(reader.provider.requestLog.sorted() == Array(2...18))
+        #expect(reader.provider.requestLog.sorted() == Array((5 - radius)...(15 + radius)))
 
         // A cell waiting for reuse must not hold on to what the cache has let go of.
         try await turn(to: 26)
@@ -386,13 +388,16 @@ struct MangaStripLoadingTests {
 
     /// The strips leave the other pages little memory, and more of those come in than fit.
     @Test func theNarrowPagesNearTheReaderOutlastOthers() async throws {
+        let decodeConfig = config(cacheLimitMB: 128)
+        let radius = decodeConfig.prefetchRadius
+        let near = (10 - radius)...(10 + radius)
         let provider = StripProvider(sizes: Array(repeating: Self.longStrip, count: 40))
-        let cache = PagePrefetchCache(config: config(cacheLimitMB: 128), notificationCenter: NotificationCenter())
+        let cache = PagePrefetchCache(config: decodeConfig, notificationCenter: NotificationCenter())
         await cache.setPagesOnScreen([10], pageCount: 40, editionKey: "raw", provider: provider)
-        for page in Array(7...13) + Array(20..<40) {
+        for page in Array(near) + Array(20..<40) {
             try await cache.load(page, from: provider)
         }
-        #expect((7...13).allSatisfy { cache.cachedPage(editionKey: "raw", pageIndex: $0) != nil })
+        #expect(near.allSatisfy { cache.cachedPage(editionKey: "raw", pageIndex: $0) != nil })
         #expect(!(20..<40).allSatisfy { cache.cachedPage(editionKey: "raw", pageIndex: $0) != nil })
     }
 

@@ -99,8 +99,7 @@ final class AppDependencies {
         environment.reloadFromStore()
         environment.downloadManager.drainQueue()
         Task { @MainActor [weak self] in
-            await self?.environment?.syncPendingProgress()
-            await self?.environment?.refreshOnForegroundIfNeeded()
+            await self?.environment?.handleForegroundActivation()
         }
     }
 
