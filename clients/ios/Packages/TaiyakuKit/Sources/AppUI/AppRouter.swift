@@ -882,11 +882,16 @@ public final class AppEnvironment {
     public var activeReaderSession: ReaderSession?
     /// The volume that the reader has moved on to from the one in `activeReaderSession`.
     @ObservationIgnored var volumeIDReachedInReader: String?
+    /// Monotonic counter incremented on every reader-open request so slow async OPDS opens
+    /// cannot replace or hijack a newer reader session.
+    @ObservationIgnored private var readerOpenGeneration: UInt64 = 0
     public var progressSyncDebounceInterval: Duration
     public private(set) var sourceEditorDrafts: [SourceKind: SourceEditorDraft] = [:]
     public var pendingConnectRequest: PendingConnectRequest?
     public private(set) var deferredConnectRequest: PendingConnectRequest?
     public private(set) var modalDismissGeneration: UInt64 = 0
+    /// Incremented on explicit refresh or cache-clear actions so failed covers retry their `.task(id:)`.
+    public private(set) var coverRefreshToken: Int = 0
     public private(set) var activeChildModalIDs: Set<UUID> = []
     public private(set) var isAwaitingReaderDismiss: Bool = false
     public private(set) var isAwaitingConnectSheetDismiss: Bool = false
@@ -1064,6 +1069,7 @@ public final class AppEnvironment {
         guard url.scheme?.lowercased() == "taiyaku" else {
             return false
         }
+        readerOpenGeneration &+= 1
 
         let payload: TaiyakuConnectPayload
         let serverURL: URL
@@ -1157,6 +1163,7 @@ public final class AppEnvironment {
             return
         }
         selectedTab = .sources
+        readerOpenGeneration &+= 1
         deferredConnectRequest = nil
         pendingConnectRequest = deferred
     }
@@ -2251,6 +2258,10 @@ public final class AppEnvironment {
         await refreshAllSources(reportErrors: true, timestamp: Date())
     }
 
+    public func bumpCoverRefreshToken() {
+        coverRefreshToken &+= 1
+    }
+
     public func refresh(scope: LibraryScope) async {
         switch scope {
         case .all:
@@ -2258,10 +2269,12 @@ public final class AppEnvironment {
         case .taiyakuLibrary(let sourceID, _), .source(let sourceID):
             guard let target = source(id: sourceID) else {
                 reloadFromStore()
+                bumpCoverRefreshToken()
                 return
             }
             if target.kind == .local {
                 reloadFromStore()
+                bumpCoverRefreshToken()
                 return
             }
             // SwiftUI's .refreshable cancels its task when isRefreshing updates the view body.
@@ -2363,7 +2376,10 @@ public final class AppEnvironment {
 
     private func runRefreshAllSources(timestamp: Date, onlyInterrupted: Bool) async {
         beginRefresh()
-        defer { endRefresh() }
+        defer {
+            endRefresh()
+            bumpCoverRefreshToken()
+        }
 
         var waitingSources = sources.filter { $0.kind != .local }
         guard !waitingSources.isEmpty else {
@@ -2431,7 +2447,10 @@ public final class AppEnvironment {
     /// An OPDS source's failure is also in `refreshNotices`, and so is a refresh that got only part of it.
     public func refreshSource(_ source: Source) async throws {
         beginRefresh()
-        defer { endRefresh() }
+        defer {
+            endRefresh()
+            bumpCoverRefreshToken()
+        }
         if source.kind == .opds {
             opdsRefreshesAskedFor.insert(source.id)
         }
@@ -2451,6 +2470,11 @@ public final class AppEnvironment {
         taiyakuLibraryID: String? = nil,
         userInitiated: Bool = false
     ) async {
+        defer {
+            if userInitiated {
+                bumpCoverRefreshToken()
+            }
+        }
         if userInitiated {
             await Task { @MainActor [weak self] in
                 await self?.runRefreshSeriesDetail(
@@ -3387,6 +3411,7 @@ public final class AppEnvironment {
             editionKey: record.editionKey,
             download: record
         )
+        readerOpenGeneration &+= 1
         activeReaderSession = ReaderSession(
             volume: syntheticVolume,
             editions: [edition],
@@ -4795,6 +4820,7 @@ public final class AppEnvironment {
     }
 
     public func openReader(volume: Volume, editionKey: String? = nil, page: Int? = nil) {
+        readerOpenGeneration &+= 1
         activeReaderSession = makeReaderSession(
             volume: volume,
             editionKey: editionKey,
@@ -4860,6 +4886,10 @@ public final class AppEnvironment {
     /// its WebPub/Divina manifest first for comics or creating an EPUB reader session backed by
     /// the publication's acquisition URL.
     public func openOPDSPublication(_ publication: OPDSPublication, source: Source) async throws {
+        guard !Task.isCancelled else { return }
+        readerOpenGeneration &+= 1
+        let openGeneration = readerOpenGeneration
+
         if publication.mediaKind == .epub {
             let acquisitionLink = publication.primaryAcquisitionLink
                 ?? publication.links.first { link in
@@ -4914,6 +4944,7 @@ public final class AppEnvironment {
                 source: source,
                 editionKey: "default"
             )
+            guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
             activeReaderSession = ReaderSession(
                 volume: volume,
                 editions: [edition],
@@ -4946,9 +4977,12 @@ public final class AppEnvironment {
                 url: manifestLink.href,
                 authHeader: auth
             )
+            guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
             provider = try adapter.makePageProvider(for: manifestPub, authHeader: auth)
             resolvedPublication = manifestPub
         }
+
+        guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
 
         let listing = "\(source.id):vol:\(resolvedPublication.id)"
         let (volumeID, standaloneSeriesID) = try catalogStore.ids(
@@ -4992,6 +5026,7 @@ public final class AppEnvironment {
             source: source,
             editionKey: "default"
         )
+        guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
         activeReaderSession = ReaderSession(
             volume: volume,
             editions: [edition],
@@ -5758,6 +5793,7 @@ public final class AppEnvironment {
     public func clearImageCache() {
         coverCache.clear()
         clearEPUBCache()
+        bumpCoverRefreshToken()
     }
 
     public func clearEPUBCache() {
