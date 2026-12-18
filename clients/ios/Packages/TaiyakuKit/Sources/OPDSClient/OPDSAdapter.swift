@@ -22,6 +22,7 @@ public struct OPDSAdapter: Sendable {
     ]
 
     private let session: URLSession?
+    private let sessions: AuthenticatedSessionPool
     private let maxDepth: Int
     private let maxFeeds: Int
     private let maxPagesPerFeed: Int
@@ -35,6 +36,7 @@ public struct OPDSAdapter: Sendable {
     /// a page, and each series is a feed of its own, so a library of 5,000 series takes 5,250 feeds.
     public init(
         session: URLSession? = nil,
+        sessions: AuthenticatedSessionPool = .shared,
         maxDepth: Int = 8,
         maxFeeds: Int = 20_000,
         maxPagesPerFeed: Int = 2_000,
@@ -42,6 +44,7 @@ public struct OPDSAdapter: Sendable {
         metadataTimeout: TimeInterval = OPDSAdapter.defaultMetadataTimeout
     ) {
         self.session = session
+        self.sessions = sessions
         self.maxDepth = maxDepth
         self.maxFeeds = maxFeeds
         self.maxPagesPerFeed = maxPagesPerFeed
@@ -137,7 +140,7 @@ public struct OPDSAdapter: Sendable {
         if let session {
             (data, response) = try await session.data(for: request, authorization: authHeader)
         } else {
-            (data, response) = try await AuthenticatedSessionPool.shared.data(
+            (data, response) = try await sessions.data(
                 for: request,
                 authHeader: authHeader,
                 allowCookies: allowCookies
@@ -193,7 +196,7 @@ public struct OPDSAdapter: Sendable {
         if let session {
             (data, response) = try await session.data(for: request, authorization: authHeader)
         } else {
-            (data, response) = try await AuthenticatedSessionPool.shared.data(
+            (data, response) = try await sessions.data(
                 for: request,
                 authHeader: authHeader
             )

@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import ZIPFoundation
 @testable import AppUI
+import ArchiveReader
 import CoreModels
 @testable import DownloadEngine
 import OPDSClient
@@ -1539,6 +1540,344 @@ struct CredentialScopeTests {
         }
         #expect(reason.contains("Check the source's address"))
         #expect(source.requests.filter { $0.path == "/book.epub" }.map { $0.headers["authorization"] } == [nil])
+    }
+
+    // MARK: - O921: Cookie-gated OPDS/Taiyaku downloads & HTML sign-in errors
+
+    private func makeMinimalEPUBData() throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let entries: [(String, Data)] = [
+            ("mimetype", Data("application/epub+zip".utf8)),
+            ("META-INF/container.xml", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """.utf8)),
+            ("OEBPS/content.opf", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>Gated Book</dc:title>
+                <dc:language>en</dc:language>
+                <dc:identifier id="uid">urn:uuid:gated-1</dc:identifier>
+              </metadata>
+              <manifest>
+                <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine><itemref idref="ch1"/></spine>
+            </package>
+            """.utf8)),
+            ("OEBPS/ch1.xhtml", Data("<html><body><p>Hello</p></body></html>".utf8)),
+        ]
+        for (path, data) in entries {
+            try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(data.count)) { position, size in
+                data.subdata(in: Int(position)..<Int(position) + size)
+            }
+        }
+        return try #require(archive.data)
+    }
+
+    @Test("An OPDS server behind a cookie gate works for connection test, refresh, cover, page stream, EPUB cache, and downloads", arguments: [true, false])
+    @MainActor
+    func opdsBehindAGate(needsSignIn: Bool) async throws {
+        let cbzArchive = try makeArchive()
+        let epubArchive = try makeMinimalEPUBData()
+        let catalogJSON = Data(#"""
+        {
+          "metadata": { "title": "Gated OPDS" },
+          "publications": [
+            {
+              "metadata": { "title": "Gated Comic", "identifier": "urn:gated:comic" },
+              "images": [{ "href": "/cover.png", "type": "image/png" }],
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/book.cbz", "type": "application/vnd.comicbook+zip" },
+                { "rel": "self", "href": "/manifest.json", "type": "application/opds-publication+json" }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let manifestJSON = Data(#"""
+        {
+          "metadata": { "title": "Gated Comic", "identifier": "urn:gated:comic" },
+          "readingOrder": [{ "href": "/page/0.png", "type": "image/png" }]
+        }
+        """#.utf8)
+
+        let gate = try RecordingHTTPServer { request in
+            if needsSignIn, request.headers["authorization"] != Self.header {
+                return (401, [:], Data())
+            }
+            guard request.headers["cookie"]?.contains("GATE=open") == true else {
+                return (302, ["Location": request.path, "Set-Cookie": "GATE=open; Path=/"], Data())
+            }
+            switch request.path {
+            case "/opds":
+                return (200, Self.feedType, catalogJSON)
+            case "/manifest.json":
+                return (200, ["Content-Type": "application/opds-publication+json"], manifestJSON)
+            case "/cover.png", "/page/0.png":
+                return (200, ["Content-Type": "image/png"], Data("png".utf8))
+            case "/book.cbz":
+                return (200, ["Content-Type": "application/vnd.comicbook+zip"], cbzArchive)
+            case "/book.epub":
+                return (200, ["Content-Type": "application/epub+zip"], epubArchive)
+            default:
+                return (404, [:], Data())
+            }
+        }
+
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: gate.url("/opds"), kind: .opds)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        var source = saved
+        if !needsSignIn {
+            source = try await environment.saveSource(
+                existingID: saved.id, kind: .opds, name: "Source", baseURL: gate.url("/opds"), sourceCredentials: nil
+            )
+        }
+        defer { try? environment.deleteSource(source) }
+
+        // 1. testConnection succeeds in a throwaway pool without touching HTTPCookieStorage.shared or shared pool.
+        let credentials = needsSignIn ? SourceCredentials.basic(username: "reader", password: "hunter2") : nil
+        let summary = try await environment.testConnection(kind: .opds, baseURL: gate.url("/opds"), sourceCredentials: credentials)
+        #expect(summary.contains("Gated OPDS"))
+        #expect(gate.requests.last?.headers["cookie"] == "GATE=open")
+        #expect(HTTPCookieStorage.shared.cookies(for: gate.url("/"))?.contains { $0.name == "GATE" } != true)
+
+        let afterTest = gate.requests.count
+        let auth = try #require(environment.authHeader(for: source))
+        #expect(!AuthenticatedSessionPool.shared.hasCookies(for: gate.url("/opds"), authHeader: auth))
+
+        // 2. Refresh crawls the catalog and populates the source's in-memory session cookie.
+        try await environment.refreshSource(source)
+        #expect(gate.requests.dropFirst(afterTest).first?.headers["cookie"] == nil)
+        #expect(gate.requests.last?.headers["cookie"] == "GATE=open")
+        #expect(AuthenticatedSessionPool.shared.hasCookies(for: gate.url("/opds"), authHeader: auth))
+
+        // 3. Cover, page stream, EPUB cache, and warm download all reuse the in-memory gate cookie.
+        let afterRefresh = gate.requests.count
+        let coverReq = CoverImageRequestBuilder.makeRequest(url: gate.url("/cover.png"), authHeader: auth)
+        let (_, coverResp) = try await AuthenticatedSessionPool.shared.data(for: coverReq, authHeader: auth)
+        #expect((coverResp as? HTTPURLResponse)?.statusCode == 200)
+
+        let pages = OPDSRemotePageProvider(pageLinks: [OPDSLink(href: gate.url("/page/0.png"))], authHeader: auth)
+        _ = try await pages.pageData(at: 0)
+
+        let (epubVol, epubEd) = makeBook(sourceID: source.id, remoteURL: gate.url("/book.epub"))
+        let cachedEPUB = try await environment.resolveLocalEPUBFile(for: epubVol, edition: epubEd)
+        #expect(EPUBArchive.isEPUBArchive(at: cachedEPUB))
+
+        let (dlVol, dlEd) = makeBook(sourceID: source.id, remoteURL: gate.url("/book.cbz"))
+        try environment.enqueueDownload(volume: dlVol, editions: [dlEd])
+        let warmState = try await finishedState(environment.downloadManager)
+        guard case .completed = warmState else {
+            Issue.record("Warm OPDS cookie-gated download failed: \(warmState)")
+            return
+        }
+
+        let warmRequests = gate.requests.dropFirst(afterRefresh)
+        #expect(Set(warmRequests.map(\.path)).isSuperset(of: ["/cover.png", "/page/0.png", "/book.epub", "/book.cbz"]))
+        #expect(warmRequests.allSatisfy { $0.headers["cookie"] == "GATE=open" })
+
+        // 4. Cold download (empty pool) falls back from background session to foreground cookie session once.
+        AuthenticatedSessionPool.shared.invalidate(authHeader: auth)
+        #expect(!AuthenticatedSessionPool.shared.hasCookies(for: gate.url("/book.cbz"), authHeader: auth))
+        try environment.downloadManager.deleteDownload(sourceID: dlVol.sourceID, volumeID: dlVol.id, editionKey: dlEd.key)
+        try environment.enqueueDownload(volume: dlVol, editions: [dlEd])
+        let coldState = try await finishedState(environment.downloadManager)
+        guard case .completed = coldState else {
+            Issue.record("Cold OPDS cookie-gated download failed: \(coldState)")
+            return
+        }
+        #expect(HTTPCookieStorage.shared.cookies(for: gate.url("/"))?.contains { $0.name == "GATE" } != true)
+    }
+
+    @Test("A Taiyaku download behind a cookie gate succeeds both cold and warm, with and without sign-in", arguments: [true, false])
+    @MainActor
+    func taiyakuDownloadBehindAGate(needsSignIn: Bool) async throws {
+        let archive = try makeArchive()
+        let gate = try RecordingHTTPServer { request in
+            if needsSignIn, request.headers["authorization"] != Self.header {
+                return (401, [:], Data())
+            }
+            guard request.headers["cookie"]?.contains("GATE=open") == true else {
+                return (302, ["Location": request.path, "Set-Cookie": "GATE=open; Path=/"], Data())
+            }
+            if request.path.hasPrefix("/api/works/") {
+                return (200, ["Content-Type": "application/zip"], archive)
+            }
+            return (200, ["Content-Type": "application/json"], Data("[]".utf8))
+        }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: gate.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        var source = saved
+        if !needsSignIn {
+            source = try await environment.saveSource(
+                existingID: saved.id, kind: .taiyaku, name: "Source", baseURL: gate.url(""), sourceCredentials: nil
+            )
+        }
+        defer { try? environment.deleteSource(source) }
+
+        let (volume, edition) = makeBook(sourceID: source.id, remoteURL: gate.url("/api/works/demo/raw/download"))
+
+        // Cold download (no cookies in pool yet -> background falls back once to foreground cookie session).
+        try environment.enqueueDownload(volume: volume, editions: [edition])
+        let coldState = try await finishedState(environment.downloadManager)
+        guard case .completed = coldState else {
+            Issue.record("Cold Taiyaku cookie-gated download failed: \(coldState)")
+            return
+        }
+
+        // Warm download (cookie already in pool -> routes directly to foreground cookie session in 1 request).
+        let beforeWarm = gate.requests.count
+        try environment.downloadManager.deleteDownload(sourceID: volume.sourceID, volumeID: volume.id, editionKey: edition.key)
+        try environment.enqueueDownload(volume: volume, editions: [edition])
+        let warmState = try await finishedState(environment.downloadManager)
+        guard case .completed = warmState else {
+            Issue.record("Warm Taiyaku cookie-gated download failed: \(warmState)")
+            return
+        }
+        let warmRequests = Array(gate.requests.dropFirst(beforeWarm))
+        #expect(warmRequests.count == 1)
+        #expect(warmRequests.first?.headers["cookie"] == "GATE=open")
+        #expect(HTTPCookieStorage.shared.cookies(for: gate.url("/"))?.contains { $0.name == "GATE" } != true)
+    }
+
+    @Test("A cookie-gated download drops cookies and credentials on cross-origin redirects, including away and back", arguments: [true, false])
+    @MainActor
+    func cookieGatedDownloadDropsCookiesOnCrossOriginRedirect(needsSignIn: Bool) async throws {
+        let other = try makeOpenServer(status: 403)
+        let gate = try makeGate(needsSignIn: needsSignIn)
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: gate.url("/opds"), kind: .opds)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        var source = saved
+        if !needsSignIn {
+            source = try await environment.saveSource(
+                existingID: saved.id, kind: .opds, name: "Source", baseURL: gate.url("/opds"), sourceCredentials: nil
+            )
+        }
+        defer { try? environment.deleteSource(source) }
+
+        // Warm the pool with GATE=open so downloads start on the foreground cookie-carrying session.
+        let auth = try #require(environment.authHeader(for: source))
+        _ = try await AuthenticatedSessionPool.shared.data(
+            for: URLRequest(url: gate.url("/warm"), authorization: auth),
+            authHeader: auth
+        )
+        #expect(AuthenticatedSessionPool.shared.hasCookies(for: gate.url("/warm"), authHeader: auth))
+
+        // 1. Direct redirect to another origin must strip Cookie and Authorization.
+        let away = gate.redirecting(302, to: other.url("/book.cbz").absoluteString)
+        let (vol1, ed1) = makeBook(sourceID: source.id, remoteURL: away)
+        try environment.enqueueDownload(volume: vol1, editions: [ed1])
+        guard case .failed(let reason) = try await finishedState(environment.downloadManager) else {
+            Issue.record("Expected cross-origin refusal failure")
+            return
+        }
+        #expect(reason.contains("redirected to http://127.0.0.1:\(other.port)"))
+        #expect(other.requests.count == 1)
+        #expect(other.requests.first?.headers["cookie"] == nil)
+        #expect(other.requests.first?.headers["authorization"] == nil)
+
+        // 2. Redirect away and back to own origin keeps Cookie and Authorization stripped on return.
+        try environment.downloadManager.deleteDownload(sourceID: vol1.sourceID, volumeID: vol1.id, editionKey: ed1.key)
+        let bounceBack = gate.redirecting(302, to: other.redirecting(302, to: gate.url("/returned.cbz").absoluteString).absoluteString)
+        let (vol2, ed2) = makeBook(sourceID: source.id, remoteURL: bounceBack)
+        try environment.enqueueDownload(volume: vol2, editions: [ed2])
+        _ = try await finishedState(environment.downloadManager)
+        let returned = gate.requests.filter { $0.path == "/returned.cbz" }
+        #expect(!returned.isEmpty)
+        #expect(returned.allSatisfy { $0.headers["cookie"] == nil && $0.headers["authorization"] == nil })
+    }
+
+    @Test("A cookie-gated download drops cookies and credentials on an https-to-http downgrade redirect")
+    func cookieGatedDownloadDropsCookiesOnHTTPSDowngrade() async throws {
+        let httpsURL = URL(string: "https://secure-gate.example/book.cbz")!
+        let httpURL = URL(string: "http://secure-gate.example/book.cbz")!
+        let auth = try #require(SourceAuthorization(headerValue: Self.header, sourceURL: httpsURL, keepsCookies: true))
+
+        var initial = URLRequest(url: httpsURL, authorization: auth)
+        initial.setValue("GATE=open", forHTTPHeaderField: "Cookie")
+        #expect(initial.httpShouldHandleCookies == true)
+        #expect(initial.value(forHTTPHeaderField: "Authorization") == Self.header)
+
+        let policy = CredentialRedirectPolicy()
+        let redirectResponse = try #require(
+            HTTPURLResponse(url: httpsURL, statusCode: 302, httpVersion: nil, headerFields: ["Location": httpURL.absoluteString])
+        )
+        var proposed = URLRequest(url: httpURL)
+        proposed.httpShouldHandleCookies = true
+        proposed.setValue("GATE=open", forHTTPHeaderField: "Cookie")
+        proposed.setValue(Self.header, forHTTPHeaderField: "Authorization")
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dummyTask = session.downloadTask(with: initial)
+        defer { dummyTask.cancel() }
+
+        let nextRequest = await withCheckedContinuation { continuation in
+            policy.urlSession(session, task: dummyTask, willPerformHTTPRedirection: redirectResponse, newRequest: proposed) { req in
+                continuation.resume(returning: req)
+            }
+        }
+        let downgraded = try #require(nextRequest)
+        #expect(downgraded.httpShouldHandleCookies == false)
+        #expect(downgraded.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(downgraded.value(forHTTPHeaderField: "Authorization") == nil)
+
+        let refusedHTML = try #require(
+            HTTPURLResponse(url: httpURL, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"])
+        )
+        let refusal = try #require(policy.refusal(of: refusedHTML, to: initial, authorization: auth))
+        #expect(refusal.localizedDescription.contains("redirected to http://secure-gate.example"))
+    }
+
+    @Test("Wrong-password HTML sign-in pages surface as web-page errors for CBZ downloads and EPUB cache", arguments: [false, true])
+    @MainActor
+    func wrongPasswordHTMLSurfacesAsWebPageError(viaLoginRedirect: Bool) async throws {
+        let html = Data("<!DOCTYPE html><html><body><form>Sign in</form></body></html>".utf8)
+        let sourceServer = try RecordingHTTPServer { request in
+            if viaLoginRedirect, request.path != "/login" {
+                return (302, ["Location": "/login"], Data())
+            }
+            return (200, ["Content-Type": "text/html; charset=utf-8"], html)
+        }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: sourceServer.url("/opds"), kind: .opds)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        defer { try? environment.deleteSource(saved) }
+
+        // 1. CBZ download via DownloadManager.
+        let (cbzVol, cbzEd) = makeBook(sourceID: saved.id, remoteURL: sourceServer.url("/book.cbz"))
+        try environment.enqueueDownload(volume: cbzVol, editions: [cbzEd])
+        guard case .failed(let reason) = try await finishedState(environment.downloadManager) else {
+            Issue.record("Expected CBZ download to fail with web page error")
+            return
+        }
+        #expect(reason == "The server sent a web page instead of the file.")
+
+        // 2. EPUB cache download via resolveLocalEPUBFile.
+        let (epubVol, epubEd) = makeBook(sourceID: saved.id, remoteURL: sourceServer.url("/book.epub"))
+        do {
+            _ = try await environment.resolveLocalEPUBFile(for: epubVol, edition: epubEd)
+            Issue.record("Expected EPUB cache download to fail with web page error")
+        } catch {
+            #expect(error.localizedDescription == "The server sent a web page instead of the file.")
+        }
     }
 }
 

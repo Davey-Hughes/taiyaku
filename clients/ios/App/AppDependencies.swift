@@ -97,6 +97,7 @@ final class AppDependencies {
         backgroundTransport.clearPendingBackgroundFinishIfNeeded()
         guard let environment else { return }
         environment.reloadFromStore()
+        environment.downloadManager.handleWillEnterForeground()
         environment.downloadManager.drainQueue()
         Task { @MainActor [weak self] in
             await self?.environment?.handleForegroundActivation()
@@ -127,14 +128,17 @@ final class AppDependencies {
                 authHeaderProvider: { sourceID in
                     guard let sources = try? catalogStore.fetchSources(),
                           let source = sources.first(where: { $0.id == sourceID }),
-                          let authRef = source.authRef,
-                          let creds = try? keychain.credentials(for: authRef)
+                          source.kind != .local
                     else {
                         return nil
                     }
+                    let header = source.authRef.flatMap {
+                        try? keychain.credentials(for: $0)?.authorizationHeaderValue
+                    }
                     return SourceAuthorization(
-                        headerValue: creds.authorizationHeaderValue,
-                        sourceURL: source.baseURL
+                        headerValue: header,
+                        sourceURL: source.baseURL,
+                        keepsCookies: true
                     )
                 }
             )
