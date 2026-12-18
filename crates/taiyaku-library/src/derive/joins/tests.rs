@@ -4,16 +4,20 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use taiyaku_core::{
-    Alignment, PageRange, Quality, RunEntry, Slot, SlotSpan, SolverInfo, Source, Verdict,
+    Alignment, Half, PageRange, Quality, RunEntry, Slot, SlotSpan, SolverInfo, Source, Verdict,
 };
 
-use super::{Applicable, Edge, Joins, applicable, apply, drop_solver_alignment, ordered};
+use super::{
+    Applicable, Edge, Joins, applicable, apply, cut_at_spreads, drop_solver_alignment, ordered,
+};
 use crate::account::Access;
 use crate::derive::tests::commits_during;
 use crate::derive::{self, DeriveReport, Group, GroupKey};
 use crate::matches::{self, NewPair, State};
 use crate::progress::{Outcome, Step, Unwatched};
-use crate::scan::tests::{write_archive, write_archive_labelled, write_pages};
+use crate::scan::tests::{
+    DOUBLE, SINGLE, write_archive, write_archive_labelled, write_pages, write_sized,
+};
 use crate::scan::{self, InLibrary, Root};
 use crate::test_support::{Recording, library_of_root};
 use crate::{Library, browse, libraries, preview, project, rules, state};
@@ -4067,6 +4071,258 @@ fn every_stored_alignment_reads_back_through_runs_of() {
     }
 }
 
+/// A run loses each page pair of which one side alone is a spread, whichever
+/// side that is, and stands whole where both are. Each side's spreads are its
+/// own pages, and two runs that meet stay two.
+#[test]
+fn a_run_is_cut_where_one_side_is_a_spread() {
+    let run = |from: (u32, u32), to: (u32, u32)| {
+        (PageRange::new(from.0, from.1), PageRange::new(to.0, to.1))
+    };
+    let cut = |runs: &[(PageRange, PageRange)], from: &[u32], to: &[u32]| {
+        let pages = |spreads: &[u32]| spreads.iter().copied().collect();
+        cut_at_spreads(runs, &pages(from), &pages(to))
+    };
+    let whole = [run((0, 5), (0, 5))];
+    let parted = [run((0, 1), (0, 1)), run((3, 5), (3, 5))];
+    assert_eq!(cut(&whole, &[2], &[]), parted);
+    assert_eq!(cut(&whole, &[], &[2]), parted);
+    assert_eq!(cut(&whole, &[2], &[2]), whole);
+
+    let meeting = [run((0, 3), (4, 7)), run((4, 5), (8, 9))];
+    assert_eq!(cut(&meeting, &[1], &[5]), meeting);
+    assert_eq!(
+        cut(&meeting, &[0, 5], &[]),
+        [run((1, 3), (5, 7)), run((4, 4), (8, 8))],
+        "a run cut at its first page, and one at its last"
+    );
+}
+
+/// [`english_and_raw_of`], each volume of whole images of the sizes given, so
+/// the scan reads its spreads: the two directories and the two digests.
+fn english_and_raw_sized(
+    shelf: &Shelf,
+    conn: &Connection,
+    en: &[(u32, u32)],
+    ja: &[(u32, u32)],
+) -> ([Root; 2], [String; 2]) {
+    let (en_path, ja_path) = ("Oshi/v01/Oshi v01.cbz", "Oshinoko/v01/Oshinoko v01.cbz");
+    write_sized(&shelf.path("Volumes", en_path), en, 0);
+    write_sized(&shelf.path("Raw", ja_path), ja, 50);
+    let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &[]);
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &[]);
+    derive::derive(conn).expect("derives");
+    let digests = [digest(conn, &volumes, en_path), digest(conn, &raw, ja_path)];
+    for file in &digests {
+        read(conn, file, "whole");
+    }
+    ([volumes, raw], digests)
+}
+
+/// The runs a derive gives the volume `en` is on in a store no scan has read a
+/// size for, whose scans then read them and leave the flags to the next derive.
+fn aligned_before_sizes(conn: &Connection, roots: &[Root; 2], en: &str) -> Vec<RunEntry> {
+    conn.execute_batch(
+        "UPDATE scan_entry SET layout = NULL, counted_by = NULL; DELETE FROM page_flag;",
+    )
+    .expect("a store no scan has read a size for");
+    derive::derive(conn).expect("derives the join");
+    for root in roots {
+        scan::scan_root(conn, root).expect("reads the sizes");
+    }
+    alignments(conn, holder(conn, en))[0].runs.clone()
+}
+
+/// Of two joined volumes the English alone holds a spread, page 2: that page is
+/// unpaired, the rest reads, and the figures are those of the runs. So it ends
+/// for a pair joined with its flags and for one aligned before any size was
+/// read, and the derive after writes nothing.
+#[test]
+fn a_joined_pairs_alignment_reads_under_the_scans_flags() {
+    for late in [false, true] {
+        let shelf = Shelf::new("joins-one-spread");
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let en = [SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE];
+        let (roots, [en, ja]) = english_and_raw_sized(&shelf, &conn, &en, &[SINGLE; 6]);
+        paged_pair(&conn, (&en, 6), (&ja, 6), &[[0, 5, 0, 5]], Some(0.75));
+        if late {
+            assert_eq!(
+                aligned_before_sizes(&conn, &roots, &en),
+                [paired((0, 5), (0, 5))],
+                "the fixture: aligned with no flag"
+            );
+        }
+
+        derive::derive(&conn).expect("derives the flags");
+
+        let doc = project::sidecar(&conn, holder(&conn, &en)).expect("projects");
+        let changes = conn.total_changes();
+        derive::derive(&conn).expect("derives again");
+        let alignment = &doc.alignments[0];
+        assert_eq!(
+            (&doc.editions["en"].spreads, &doc.editions["ja"].spreads),
+            (&vec![2], &Vec::new()),
+            "the fixture: the English edition's spread, late: {late}"
+        );
+        assert_eq!(
+            alignment.runs,
+            [
+                paired((0, 1), (0, 1)),
+                unpaired((2, 2)),
+                paired((3, 5), (3, 5)),
+            ],
+            "late: {late}"
+        );
+        assert_eq!(doc.runs_of(alignment).map(|runs| runs.len()), Ok(3));
+        assert_eq!(
+            (alignment.quality, doc.quality_of("en", "ja")),
+            (
+                Some(Quality {
+                    verdict: Verdict::Fragmented,
+                    slots: 7,
+                    paired: 5,
+                    avg_run: 2.5,
+                }),
+                alignment.quality
+            ),
+            "late: {late}"
+        );
+        assert_eq!(conn.total_changes() - changes, 0, "late: {late}");
+    }
+}
+
+/// Two joined volumes that both join pages 1 and 3, one inside their run and
+/// one at its end: both stay paired, half with half, so the run names the half
+/// its work reads last, and every slot of the English volume is counted.
+#[test]
+fn a_joined_pair_sharing_a_spread_keeps_its_page_paired() {
+    let shelf = Shelf::new("joins-shared-spread");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let pages = [SINGLE, DOUBLE, SINGLE, DOUBLE, SINGLE, SINGLE];
+    let (_, [en, ja]) = english_and_raw_sized(&shelf, &conn, &pages[..5], &pages);
+    paged_pair(
+        &conn,
+        (&en, 5),
+        (&ja, 6),
+        &[[0, 3, 0, 3], [4, 4, 5, 5]],
+        None,
+    );
+    for (reading, last) in [("rtl", Half::Left), ("ltr", Half::Right)] {
+        conn.execute("UPDATE work SET reading = ?1", [reading])
+            .expect("sets the direction");
+
+        derive::derive(&conn).expect("derives");
+
+        let doc = project::sidecar(&conn, holder(&conn, &en)).expect("projects");
+        let mut shared = paired((0, 3), (0, 3));
+        shared.a.end.half = Some(last);
+        shared.b = Some(shared.a);
+        assert_eq!(
+            doc.alignments[0].runs,
+            [shared, paired((4, 4), (5, 5))],
+            "{reading}"
+        );
+        assert_eq!(
+            (doc.alignments[0].quality, doc.quality_of("en", "ja")),
+            (
+                Some(Quality {
+                    verdict: Verdict::Fragmented,
+                    slots: 7,
+                    paired: 7,
+                    avg_run: 3.5,
+                }),
+                doc.alignments[0].quality
+            ),
+            "{reading}"
+        );
+    }
+}
+
+/// The cut a derive makes on writing a work gives what the joins write for the
+/// same pair, or each derive would write the alignment twice: where the English
+/// volume alone joins page 1 and both join page 3, at which a run ends, and where
+/// each joins one page of a run the other does not, which still reads.
+#[test]
+fn the_cut_of_a_stored_alignment_is_the_one_the_joins_write() {
+    let at = |spreads: &[usize]| {
+        let mut sizes = [SINGLE; 8];
+        for page in spreads {
+            sizes[*page] = DOUBLE;
+        }
+        sizes
+    };
+    for (en_sizes, ja_sizes, end) in [(at(&[1, 3]), at(&[3]), 3), (at(&[1]), at(&[5]), 7)] {
+        let shelf = Shelf::new("joins-recut");
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let (_, [en, ja]) = english_and_raw_sized(&shelf, &conn, &en_sizes, &ja_sizes);
+        paged_pair(&conn, (&en, 8), (&ja, 8), &[[0, end, 0, end]], Some(0.75));
+        derive::derive(&conn).expect("derives the join");
+        let work = holder(&conn, &en);
+        let joined = alignments(&conn, work);
+        let mut doc = project::sidecar(&conn, work).expect("projects");
+        doc.alignments[0].quality = None;
+        doc.alignments[0].runs = vec![paired((0, end), (0, end))];
+        state::put_alignments(&conn, work, &doc).expect("the alignment from before the flags");
+
+        derive::spreads::recut(&conn, work, &doc.alignments).expect("cuts it");
+
+        assert_eq!(alignments(&conn, work), joined, "a run to page {end}");
+    }
+}
+
+/// Two joined volumes aligned before any size was read, whose flags then stand
+/// at different pages of their one run and even out its slots. The derive that
+/// flags them cuts the run at both pages and writes one alignment: the joins
+/// leave the rows the work was written with, and the derive after writes none.
+#[test]
+fn a_joined_pair_the_flags_would_shift_is_cut_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rusqlite::hooks::Action;
+    let shelf = Shelf::new("joins-evened");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let (mut en, mut ja) = ([SINGLE; 8], [SINGLE; 8]);
+    (en[1], ja[5]) = (DOUBLE, DOUBLE);
+    let (roots, [en, ja]) = english_and_raw_sized(&shelf, &conn, &en, &ja);
+    paged_pair(&conn, (&en, 8), (&ja, 8), &[[0, 7, 0, 7]], Some(0.75));
+    assert_eq!(
+        aligned_before_sizes(&conn, &roots, &en),
+        [paired((0, 7), (0, 7))],
+        "the fixture: aligned with no flag"
+    );
+    let written = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&written);
+    conn.update_hook(Some(move |action, _: &str, table: &str, _: i64| {
+        if action == Action::SQLITE_INSERT && table == "alignment" {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    }))
+    .expect("hooks");
+
+    derive::derive(&conn).expect("derives the flags");
+    let flagged = written.load(Ordering::SeqCst);
+    derive::derive(&conn).expect("derives again");
+
+    conn.update_hook(None::<fn(Action, &str, &str, i64)>)
+        .expect("unhooks");
+    assert_eq!(
+        alignments(&conn, holder(&conn, &en))[0].runs,
+        [
+            paired((0, 0), (0, 0)),
+            unpaired((1, 1)),
+            paired((2, 4), (2, 4)),
+            unpaired((5, 5)),
+            paired((6, 7), (6, 7)),
+        ]
+    );
+    assert_eq!((flagged, written.load(Ordering::SeqCst)), (1, 1));
+}
+
 /// Before the join each volume is a work of its own and no series counts one
 /// aligned; after it, the English series counts its one volume.
 #[test]
@@ -4867,7 +5123,7 @@ fn turning_matching_off_unjoins_and_back_on_rejoins_without_scoring() {
     assert_eq!(scores(&conn), scored, "and the pair stands as scored");
 }
 
-/// The raw's edition on the English work holds a spread flag when its pair is
+/// The raw's edition on the English work holds a book pin when its pair is
 /// split, so `fold::move_edition` refuses: both editions stand, the place
 /// stays on the English work, and every derive counts it and says why.
 #[test]
@@ -4887,11 +5143,10 @@ fn a_refused_move_leaves_both_editions_and_is_counted() {
         "the fixture: the place joined with the raw"
     );
     conn.execute(
-        "INSERT INTO page_flag (edition_id, kind, page)
-         SELECT id, 'spread', 1 FROM edition WHERE work_id = ?1 AND key = 'ja'",
+        "INSERT INTO book_pin (work_id, edition, hub_block, block) VALUES (?1, 'ja', 0, 0)",
         [english],
     )
-    .expect("a spread on the joined raw");
+    .expect("a book pin on the joined raw");
     matches::set_state(&conn, &[id], State::Split, None).expect("splits the pair");
 
     let report = derive::derive(&conn).expect("derives the split");
@@ -4916,14 +5171,80 @@ fn a_refused_move_leaves_both_editions_and_is_counted() {
             0,
             1,
             vec![format!(
-                "edition `ja` of work {english} holds a spread flag, so a slot past it would \
-                 name another page on work {back}; nothing was moved and nothing was deleted"
+                "edition `ja` of work {english} holds a book pin naming blocks of its own work's \
+                 hub, which cannot follow it to work {back}; nothing was moved and nothing was \
+                 deleted"
             )]
         ),
         "counted, and why"
     );
     let again = derive::derive(&conn).expect("derives again");
     assert_eq!(again.unmoved_editions, 1, "and counted again: {again:?}");
+}
+
+/// Splitting a joined edition whose scanned archive carries spread flags moves
+/// it back onto its own work with its flags and reading position intact.
+#[test]
+fn splitting_a_joined_edition_with_scanned_spreads_moves_it_back() {
+    let shelf = Shelf::new("joins-split-spreads");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let ja_pages = [SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE];
+    let (_, [en, ja]) = english_and_raw_sized(&shelf, &conn, &[SINGLE; 5], &ja_pages);
+    let id = pair(&conn, &en, &ja, 0.95);
+    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    reader(&conn);
+    place(&conn, raws, "ja", 3);
+    derive::derive(&conn).expect("derives the join");
+    assert_eq!(
+        (
+            holder(&conn, &ja),
+            project::sidecar(&conn, english).expect("projects").editions["ja"]
+                .spreads
+                .clone(),
+            places(&conn)
+                .into_iter()
+                .map(|p| (p.work_id, p.edition, p.slot))
+                .collect::<Vec<_>>(),
+        ),
+        (english, vec![1], vec![(english, "ja".to_string(), 3)]),
+        "the fixture: joined raw keeps its scanned spread and reading position"
+    );
+    matches::set_state(&conn, &[id], State::Split, None).expect("splits the pair");
+
+    let report = derive::derive(&conn).expect("derives the split");
+
+    assert_eq!(
+        (
+            report.moved_editions,
+            report.unmoved_editions,
+            &report.unfoldable,
+        ),
+        (1, 0, &Vec::new()),
+        "moved cleanly, nothing refused"
+    );
+    let back = holder(&conn, &ja);
+    assert_ne!(back, english, "the raw is back on a work of its own");
+    assert_eq!(
+        (
+            editions(&conn, english),
+            editions(&conn, back),
+            project::sidecar(&conn, back).expect("projects").editions["ja"]
+                .spreads
+                .clone(),
+            places(&conn)
+                .into_iter()
+                .map(|p| (p.work_id, p.edition, p.slot))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            vec![labelled(VOLUMES, None)],
+            vec![labelled(RAW, None)],
+            vec![1],
+            vec![(back, "ja".to_string(), 3)],
+        ),
+        "raw left the English work, kept its spread flag and reading position"
+    );
 }
 
 /// One reader holds one note id on the raw's work and on the English work, in
@@ -5670,11 +5991,11 @@ fn left_with_its_hub_gone(
 /// hub, a Japanese raw and German; Yuki's fan translation. Hana's French and
 /// Gin's English pair at 0.95 and Gin's raw and Yuki at 0.93, so Gin's work is
 /// written onto by no group: its English and German join Hana, and its raw,
-/// whose key Hana holds, is left behind and joins Yuki. `spread` flags a page
-/// of Gin's raw first, which a move of that edition refuses. Answers the
+/// whose key Hana holds, is left behind and joins Yuki. `pinned` adds a book
+/// pin on Gin's raw first, which a move of that edition refuses. Answers the
 /// store, the six digests (Hana's two, Gin's three, Yuki's), the two pairs
 /// and the report of the derive that joins them.
-fn gin_strays(shelf: &Shelf, spread: bool) -> (Library, [String; 6], [i64; 2], DeriveReport) {
+fn gin_strays(shelf: &Shelf, pinned: bool) -> (Library, [String; 6], [i64; 2], DeriveReport) {
     let library = Library::open_in_memory().expect("open");
     let (files, pairs, report) = {
         let conn = library.conn();
@@ -5702,13 +6023,13 @@ fn gin_strays(shelf: &Shelf, spread: bool) -> (Library, [String; 6], [i64; 2], D
             (gin, gin),
             "the fixture: Gin's three editions share a work"
         );
-        if spread {
+        if pinned {
             conn.execute(
-                "INSERT INTO page_flag (edition_id, kind, page)
-                 SELECT id, 'spread', 1 FROM edition WHERE work_id = ?1 AND key = 'ja'",
+                "INSERT INTO book_pin (work_id, edition, hub_block, block)
+                 VALUES (?1, 'ja', 0, 0)",
                 [gin],
             )
-            .expect("flags a spread on Gin's raw");
+            .expect("pins Gin's raw");
         }
         let pairs = [
             pair(&conn, &files[0], &files[2], 0.95),
@@ -5758,8 +6079,8 @@ fn a_stray_works_edition_bound_with_its_hub_is_left_to_the_fold() {
     );
 }
 
-/// As above, with a spread flagged on Gin's raw: its move is refused and
-/// counted, and the refusal says why.
+/// As above, with a book pin on Gin's raw: its move is refused and counted,
+/// and the refusal says why.
 #[test]
 fn a_stray_works_edition_whose_move_is_refused_is_counted() {
     let shelf = Shelf::new("joins-stray-refused");
@@ -5771,8 +6092,8 @@ fn a_stray_works_edition_whose_move_is_refused_is_counted() {
         "the raw's move refused: {report:?}"
     );
     assert!(
-        report.unfoldable.iter().any(|why| why.contains("spread")),
-        "the refusal names the spread: {:?}",
+        report.unfoldable.iter().any(|why| why.contains("book pin")),
+        "the refusal names the pin: {:?}",
         report.unfoldable
     );
 }

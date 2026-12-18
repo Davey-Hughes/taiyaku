@@ -265,7 +265,7 @@ impl Holder {
 
 const fn slot_shown(found: SlotOf) -> u32 {
     match found {
-        SlotOf::Exact(slot) | SlotOf::PageOnly(slot) => slot,
+        SlotOf::Exact(slot) | SlotOf::Widened(slot) | SlotOf::PageOnly(slot) => slot,
     }
 }
 

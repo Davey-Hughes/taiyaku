@@ -30,3 +30,33 @@ fn the_decode_ceiling_admits_the_largest_page_in_the_corpus() {
         "and the default this replaces must not, or raising it bought nothing"
     );
 }
+
+/// An archive's sizes are read only when it is counted, so the zip and RAR
+/// signatures name the size reading: without it no archive already in a
+/// library would be measured. A PDF's and a book's do not, since each names
+/// cached renders and covers, which would all be made again.
+#[test]
+fn the_archive_signatures_name_the_size_reading() {
+    let mut archives = vec!["zip"];
+    if cfg!(rar) {
+        archives.push("rar");
+    }
+    for format in archives {
+        let signature = reader_signature(format);
+        assert!(
+            signature.as_deref().is_some_and(|s| s.ends_with(":sizes1")),
+            "{format}: {signature:?}"
+        );
+    }
+    if cfg!(pdf) {
+        let signature = reader_signature("pdf");
+        assert!(
+            signature.as_deref().is_some_and(|s| s.ends_with(":q256mp")),
+            "pdf: {signature:?}"
+        );
+    }
+    assert_eq!(
+        reader_signature("epub-reflow").as_deref(),
+        Some("epub-reflow:v1")
+    );
+}

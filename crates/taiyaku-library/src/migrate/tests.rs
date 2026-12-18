@@ -138,7 +138,7 @@ fn a_versioned_progress_json_migrates_every_position() {
 }
 
 #[test]
-fn portable_end_observations_round_trip_with_only_exact_comic_anchors() {
+fn portable_end_observations_round_trip_with_exact_and_widened_comic_anchors() {
     let root = scratch("progress-evidence");
     let path = root.join("taiyaku.json");
     let layout = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
@@ -228,6 +228,63 @@ fn portable_end_observations_round_trip_with_only_exact_comic_anchors() {
                     .unwrap();
             assert_eq!(anchored[1].at.as_ref(), Some(at));
         }
+    }
+}
+
+/// A document written while its last page was whole, read into a library that
+/// flags the page: the reader saw both halves, so the place and its evidence
+/// go to the second, the anchor the row is written with.
+#[test]
+fn an_end_on_a_whole_page_is_imported_onto_the_spread_it_became() {
+    let layout = |spreads: &str| {
+        format!(
+            r#"{{"taiyaku":1,"work":{{"title":"T","reading":"rtl"}},
+              "editions":{{"raw":{{"label":"R","members":[
+                {{"path":"raw.cbz","sha256":"deadbeef","pages":6}}],"spreads":{spreads}}}}},
+              "hub":"raw","alignments":[]}}"#
+        )
+    };
+    for (spreads, slot, half) in [
+        ("[]", 5, None),
+        ("[5]", 6, Some(taiyaku_core::Half::Left)),
+        ("[1,5]", 7, Some(taiyaku_core::Half::Left)),
+    ] {
+        let root = scratch("progress-evidence-widened");
+        let path = root.join("taiyaku.json");
+        let library = Library::open_in_memory().unwrap();
+        let conn = library.conn();
+        let doc = taiyaku_core::Sidecar::from_json(&layout(spreads)).unwrap();
+        let id = crate::import::sidecar(&conn, &doc, &path).unwrap();
+        write_sibling(
+            &root,
+            "progress.json",
+            r#"{"taiyaku_progress":2,"positions":[{"edition":"raw","slot":5,
+                "updated":"2026-12-01 09:00:00","end":{"kind":"comic",
+                "at":{"sha256":"deadbeef","nth":0,"page":5}}}]}"#,
+        );
+
+        let report = work(&conn, id, THE_READER, &path).unwrap();
+
+        assert_eq!(report.progress, Some(ProgressOutcome::Applied));
+        let held =
+            state::progress_anchored_in(&conn, id, THE_READER, state::Numbering::Store).unwrap();
+        let at = taiyaku_core::MemberPage {
+            sha256: "deadbeef".into(),
+            nth: 0,
+            page: 5,
+            half,
+        };
+        assert_eq!(
+            held.iter()
+                .map(|p| (p.slot, p.at.as_ref(), p.end.as_ref()))
+                .collect::<Vec<_>>(),
+            [(
+                slot,
+                Some(&at),
+                Some(&EndObservation::Comic { at: at.clone() })
+            )],
+            "spreads {spreads}"
+        );
     }
 }
 

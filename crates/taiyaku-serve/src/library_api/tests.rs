@@ -841,7 +841,11 @@ async fn comic_progress_after_a_spread_edit_follows_the_page_and_half() {
         saved["positions"][0]["slot"], 3,
         "the whole page restores on the first half"
     );
-    assert!(saved["positions"][0].get("end").is_none());
+    assert_eq!(
+        saved["positions"][0]["end"],
+        serde_json::json!({"kind": "comic", "at": terminal}),
+        "the reader saw both halves"
+    );
     put_comic_end(&router, &slug, "en", 3, &first_half).await;
     assert!(
         get_json(&router, &path).await["positions"][0]
@@ -874,6 +878,193 @@ async fn comic_progress_after_a_spread_edit_follows_the_page_and_half() {
         )
         .expect("the approximate save wrote its resume position");
     assert!(stored.is_none());
+}
+
+/// `library` served after `pages` of edition `key` of the work `slug` are
+/// flagged as spreads, as a scan that measures them flags them.
+fn router_after_spreads(
+    library: &std::sync::Arc<taiyaku_library::Library>,
+    fixture: &test_support::Fixture,
+    (slug, key): (&str, &str),
+    pages: &[u32],
+) -> (axum::Router, std::sync::Arc<crate::ServeState>) {
+    for page in pages {
+        let flagged = library
+            .conn()
+            .execute(
+                "INSERT INTO page_flag (edition_id, kind, page)
+                 SELECT e.id, 'spread', ?3 FROM edition e JOIN work w ON w.id = e.work_id
+                  WHERE w.slug = ?1 AND e.key = ?2",
+                rusqlite::params![slug, key, page],
+            )
+            .expect("flags a spread");
+        assert_eq!(flagged, 1, "the fixture: one edition {key} of {slug}");
+    }
+    let works = crate::works::from_library(library).expect("projects the current layout");
+    test_support::router_over(library.clone(), crate::Works::fixed(works), fixture)
+}
+
+/// The document `router` serves for the work `slug`, in its caller's numbering.
+async fn served(router: &axum::Router, slug: &str) -> taiyaku_core::Sidecar {
+    let doc = get_json(router, &format!("/api/works/{slug}")).await;
+    taiyaku_core::Sidecar::from_json(&doc.to_string()).expect("a sidecar")
+}
+
+/// A volume finished while its last page was whole is still finished once a
+/// scan flags the page: the place is sent on the spread's first slot with the
+/// end it was saved with, and Home offers the next volume.
+#[tokio::test]
+async fn a_finished_place_is_sent_with_its_end_after_its_last_page_becomes_a_spread() {
+    let (router, state, fixture, [slug, next]) = two_volumes_of_two_editions();
+    let doc = served(&router, &slug).await;
+    let last = doc.editions["en"]
+        .member_page(3, doc.work.reading)
+        .expect("the whole last page");
+    put_comic_end(&router, &slug, "en", 3, &last).await;
+
+    // Page 1 too, so the place's slot is not the one stored.
+    let (router, _) = router_after_spreads(&state.library, &fixture, (&slug, "en"), &[1, 3]);
+
+    let saved = get_json(&router, &format!("/api/works/{slug}/progress")).await;
+    let position = &saved["positions"][0];
+    assert_eq!(position["slot"], 4, "{saved}");
+    assert_eq!(position["at"], serde_json::json!(last), "{saved}");
+    assert_eq!(
+        position["end"],
+        serde_json::json!({"kind": "comic", "at": last}),
+        "{saved}"
+    );
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "read"), std::slice::from_ref(&slug));
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&next));
+}
+
+/// A tab opened before the last two pages were flagged names them whole. The
+/// end it saw on the last page is the edition's end, so it is saved on that
+/// spread's second half, where a tab opened since would save it. Anything less
+/// than that page seen to its end is a place and no end.
+#[tokio::test]
+async fn an_end_seen_on_a_whole_page_now_the_last_spread_is_saved_as_the_end() {
+    let (router, state, fixture, [slug, _]) = two_volumes_of_two_editions();
+    let before = served(&router, &slug).await;
+    let whole = |slot| {
+        before.editions["en"]
+            .member_page(slot, before.work.reading)
+            .expect("a whole page")
+    };
+    let (penultimate, last) = (whole(2), whole(3));
+    let (router, _) = router_after_spreads(&state.library, &fixture, (&slug, "en"), &[2, 3]);
+    let after = served(&router, &slug).await;
+    let half = |slot| {
+        after.editions["en"]
+            .member_page(slot, after.work.reading)
+            .expect("a half")
+    };
+    let end = |at: &taiyaku_core::MemberPage| serde_json::json!({"kind": "comic", "at": at});
+
+    for (why, body, slot, ends) in [
+        (
+            "the last page's end",
+            serde_json::json!({"slot": 3, "at": last, "end": end(&last)}),
+            5,
+            true,
+        ),
+        (
+            "the page before it",
+            serde_json::json!({"slot": 2, "at": penultimate, "end": end(&penultimate)}),
+            2,
+            false,
+        ),
+        (
+            "no end seen",
+            serde_json::json!({"slot": 3, "at": last}),
+            4,
+            false,
+        ),
+        (
+            "a place on one half alone",
+            serde_json::json!({"slot": 4, "at": half(4), "end": end(&last)}),
+            4,
+            false,
+        ),
+        (
+            "a slot of another page, with no page named",
+            serde_json::json!({"slot": 1, "end": end(&last)}),
+            1,
+            false,
+        ),
+    ] {
+        let mut body = body;
+        body["edition"] = "en".into();
+        put_progress_body(&router, &slug, body).await;
+
+        let saved = get_json(&router, &format!("/api/works/{slug}/progress")).await;
+        let position = &saved["positions"][0];
+        let at = half(slot);
+        assert_eq!(position["slot"], slot, "{why}: {saved}");
+        assert_eq!(position["at"], serde_json::json!(at), "{why}: {saved}");
+        assert_eq!(
+            position.get("end"),
+            ends.then_some(&end(&at)),
+            "{why}: {saved}"
+        );
+        let home = get_json(&router, "/api/library/home").await;
+        let strip = if ends { "read" } else { "continuing" };
+        assert!(
+            slugs_on(&home, strip).contains(&slug),
+            "{why}: on {strip}: {home}"
+        );
+    }
+}
+
+/// Both of the above for an account sent only the edition's middle member,
+/// whose last page is another slot in the numbering it is sent than in the
+/// store's.
+#[tokio::test]
+async fn a_narrowed_editions_last_page_becoming_a_spread_keeps_its_end() {
+    use test_support::Reader;
+
+    let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+    let library = &merged.state.library;
+    let kid = merged.user_id(Reader::KidsOnly);
+    let slug = &merged.slug;
+    let path = format!("/api/works/{slug}/progress");
+    let fixture = test_support::Fixture::new("narrowed-widened-end");
+    let as_kid = |pages: &[u32]| {
+        let (_, state) = router_after_spreads(library, &fixture, (slug, "raw"), pages);
+        test_support::authenticating_as(crate::build_router(state), library, kid)
+    };
+    let router = as_kid(&[]);
+    let doc = served(&router, slug).await;
+    let last = doc.editions["raw"]
+        .member_page(2, doc.work.reading)
+        .expect("part2's whole last page");
+    put_comic_end(&router, slug, "raw", 2, &last).await;
+
+    let router = as_kid(&[4]);
+
+    let saved = get_json(&router, &path).await;
+    let position = &saved["positions"][0];
+    assert_eq!(position["slot"], 2, "the spread's first slot: {saved}");
+    assert_eq!(position["end"]["kind"], "comic", "{saved}");
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "read"), std::slice::from_ref(slug));
+
+    put_comic_end(&router, slug, "raw", 2, &last).await;
+    let doc = served(&router, slug).await;
+    let second_half = doc.editions["raw"]
+        .member_page(3, doc.work.reading)
+        .expect("its second half");
+    let saved = get_json(&router, &path).await;
+    let position = &saved["positions"][0];
+    assert_eq!(position["slot"], 3, "{saved}");
+    assert_eq!(
+        position["end"],
+        serde_json::json!({"kind": "comic", "at": second_half}),
+        "{saved}"
+    );
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "read"), std::slice::from_ref(slug));
 }
 
 #[tokio::test]

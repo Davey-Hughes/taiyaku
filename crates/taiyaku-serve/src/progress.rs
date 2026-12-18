@@ -272,8 +272,26 @@ fn optional_observation<'de, D: Deserializer<'de>>(
 }
 
 impl Body {
-    /// Translate a comic observation only from the exact page this request
-    /// names. Placement alone may have followed a stamp or a lost half.
+    /// The slot this save is written on, `sent` the one its page was found at
+    /// and `last` the edition's last as sent: `sent`, or `last` for an end
+    /// seen on a whole page that is now the last spread. That reader saw both
+    /// halves, and an end counts only with the position on it.
+    pub(crate) fn saved_on(&self, view: &View, sent: u32, last: u32) -> u32 {
+        let Some(EndObservation::Comic { at }) = &self.end else {
+            return sent;
+        };
+        if self.at.as_ref().is_some_and(|original| original != at) {
+            return sent;
+        }
+        match view.slot_of_anchor(&self.edition, at) {
+            Some(found @ SlotOf::Widened(first)) if first == sent && found.reaches(last) => last,
+            Some(SlotOf::Exact(_) | SlotOf::Widened(_) | SlotOf::PageOnly(_)) | None => sent,
+        }
+    }
+
+    /// Translate a comic observation only from the page this request names,
+    /// where that page reaches `sent`, the slot saved ([`Self::saved_on`]).
+    /// Placement alone may have followed a stamp or a lost half.
     pub(crate) fn observation(
         &mut self,
         view: &View,
@@ -283,7 +301,9 @@ impl Body {
         match self.end.take()? {
             EndObservation::Comic { at }
                 if self.at.as_ref().is_none_or(|original| *original == at)
-                    && view.slot_of_anchor(&self.edition, &at) == Some(SlotOf::Exact(sent)) =>
+                    && view
+                        .slot_of_anchor(&self.edition, &at)
+                        .is_some_and(|found| found.reaches(sent)) =>
             {
                 let doc = view.full();
                 let at = doc
@@ -311,14 +331,19 @@ fn observation_sent(
     match position.end.as_ref()? {
         EndObservation::Comic { at: original } => {
             let full = view.full();
-            let exact = full
+            let found = full
                 .editions
                 .get(&position.edition)?
-                .slot_of(original, full.work.reading);
-            if exact != Some(SlotOf::Exact(position.slot))
-                || position.at.as_ref() != Some(original)
-                || edition.slots(doc.work.reading).len().checked_sub(1) != Some(slot as usize)
-            {
+                .slot_of(original, full.work.reading)?;
+            // `slot` is `position.slot` in the numbering sent, so what was
+            // found at one is at the other.
+            let sent = match found {
+                SlotOf::Exact(at) if at == position.slot => SlotOf::Exact(slot),
+                SlotOf::Widened(first) if first == position.slot => SlotOf::Widened(slot),
+                SlotOf::Exact(_) | SlotOf::Widened(_) | SlotOf::PageOnly(_) => return None,
+            };
+            let last = edition.slots(doc.work.reading).len().checked_sub(1)?;
+            if position.at.as_ref() != Some(original) || !sent.reaches(u32::try_from(last).ok()?) {
                 return None;
             }
             Some(EndObservation::Comic { at: at?.clone() })
@@ -361,7 +386,9 @@ pub(crate) fn place(
     stored: Option<&MemberPage>,
 ) -> Placed {
     match view.slot_of_anchor(edition, at) {
-        Some(SlotOf::Exact(slot) | SlotOf::PageOnly(slot)) => Placed::Slot(slot),
+        Some(SlotOf::Exact(slot) | SlotOf::Widened(slot) | SlotOf::PageOnly(slot)) => {
+            Placed::Slot(slot)
+        }
         None if stored == Some(at) => Placed::Kept,
         None => Placed::Refused,
     }

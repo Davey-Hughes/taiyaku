@@ -100,11 +100,11 @@ enum Scope {
 /// a scan to that, and `DeriveReport::kept_editions` for what the second costs.
 ///
 /// Derivation owns what the facts, the rules and the match table decide: which
-/// files are members of which edition of which work, and `by = solver`
-/// alignments for pairs matched by content ([`put_solver_alignment`]). Any
-/// other alignment, a work's name and direction, its credits and its spreads
-/// come from `align`, `credits` or a person, and a module that walks a
-/// filesystem must not be the thing that deletes them.
+/// files are members of which edition of which work, the spreads of a file new
+/// to its edition, and `by = solver` alignments for pairs matched by content
+/// ([`put_solver_alignment`]). Any other alignment or spread, a work's name
+/// and direction, and its credits come from `align`, `credits` or a person, and
+/// a module that walks a filesystem must not be the thing that deletes them.
 ///
 /// This extends a principle the store already had: [`replace_editions`] carries
 /// `chapter_declared` across its own wholesale replace, keyed on `sha256`.
@@ -994,7 +994,7 @@ pub fn volume_text(volume: f64) -> String {
 ///
 /// **Under [`Scope::Scan`] the page flags are carried too**, for the same
 /// reason and by the same means: a scan's document declares no `credits`, and
-/// `spreads` only a PDF's page boxes read, which go only onto an edition
+/// `spreads` only what its files' sizes read, which go only onto an edition
 /// holding none, so replacing from it would delete `taiyaku credits --write`'s
 /// output on every rescan. Under [`Scope::Document`] they are replaced from
 /// the document, which is what lets a `taiyaku.json` that drops a credit page
@@ -1008,14 +1008,14 @@ pub fn volume_text(volume: f64) -> String {
 /// members are unchanged *and no fold takes it* — `derive::superseded` and
 /// `fold::absorb` delete a work precisely when its material is unchanged and
 /// already held by another — so a spoke edition that gained or lost a member
-/// keeps its credit and spread flags at the page numbers they had before the
-/// member set moved, pointing at whatever is now at those offsets. (A folded
-/// work's flags are not left pointing anywhere either: a fold writes its spread
-/// flags onto a twin holding none, and counts a credit flag, which its `DELETE`
-/// takes; O76, O121.) Re-running `taiyaku credits --write` over that edition is
-/// the recovery, and nothing signals the need. Deleting them instead would cost
-/// that same re-run on every rescan of every edition, which is why this is the
-/// residual case rather than the design.
+/// keeps its credit flags at the page numbers they had before the member set
+/// moved, pointing at whatever is now at those offsets; `derive::spreads` has
+/// moved its spread flags. (A folded work's are not left pointing anywhere
+/// either: a fold writes its spread flags onto a twin holding none, and counts a
+/// credit flag, which its `DELETE` takes; O76, O121.) Re-running `taiyaku
+/// credits --write` over that edition is the recovery, and nothing signals the
+/// need. Deleting them instead would cost that same re-run on every rescan of
+/// every edition, which is why this is the residual case rather than the design.
 fn replace_editions(
     conn: &Connection,
     work_id: i64,
@@ -1184,12 +1184,12 @@ fn replace_editions(
                 }
             }
             // A scan's document says nothing of credits, and of spreads only
-            // what a PDF's page boxes read (spec §8), so what the library
-            // already held stands, less the flags derive dropped off a copy
-            // the edition no longer shows
-            // (`derive::drop_flags_off_old_copies`). Its spreads go only onto
-            // an edition holding none, so a new one has them before anyone
-            // reads it and no held set is mixed with another (O76, O121).
+            // what its files' page sizes read (spec §8), so what the library
+            // already held stands, as derive left it for these files
+            // (`derive::drop_flags_off_old_copies`, `derive::spreads::settle`).
+            // The document's spreads go only onto an edition holding none, so
+            // a new one has them before anyone reads it and no held set is
+            // mixed with another (O76, O121).
             Scope::Scan => {
                 let held = held_flags.get(key).map_or(&[][..], Vec::as_slice);
                 // An empty set cannot tell cleared by hand from never measured,
@@ -1557,9 +1557,9 @@ pub(crate) fn replace_alignments(
     Ok(())
 }
 
-/// Store `alignment`, the solver's for a pair matched by content, under
-/// `work_id`, replacing the `by = solver` rows for its two editions either
-/// way round: true when it wrote.
+/// Store `alignment`, the solver's for a pair matched by content or one derive
+/// cut at its spreads, under `work_id`, replacing the `by = solver` rows for its
+/// two editions either way round: true when it wrote.
 ///
 /// **Nothing is written where a person answers for the pair**: an alignment
 /// `by = hand` either way round, or a solver's holding a hand-corrected run,

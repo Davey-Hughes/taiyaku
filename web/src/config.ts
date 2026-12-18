@@ -365,7 +365,10 @@ export interface Derived {
    * every derive.
    */
   unretired_editions: number
-  /** Page flags dropped because the copy they marked is no longer the one shown there. */
+  /**
+   * Page flags dropped because the copy they marked is no longer the one shown
+   * there, or because another file took their file's place.
+   */
   dropped_page_flags: number
   /**
    * Solver alignments dropped where no stored pair names the two copies their

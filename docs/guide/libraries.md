@@ -292,7 +292,11 @@ placed by their pages, two volume editions where either holds several files,
 or a pair in a library where matching is off — is aligned with `taiyaku align`.
 A scan's alignment is in whole pages: where one edition holds a spread as one
 image and the other as two pages, that stretch is left unpaired, so a raw made
-of spreads is aligned only in fragments.
+of spreads is aligned only in fragments. A scan detects joined spreads from
+page sizes for CBZ, CBR and PDF archives — not for directories of loose images
+— cuts a solver alignment wherever only one side flags a spread, and withholds
+conflicting scanned spread flags from the two editions a hand-made alignment
+names so that alignment keeps pairing the same pages.
 
 ## Rules
 

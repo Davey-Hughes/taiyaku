@@ -302,8 +302,8 @@ impl Edition {
 
     /// Where `at` stands in this edition's slots now. `None` where that copy
     /// of the archive is gone, or `at.page` is past its end rather than a page
-    /// of the next member; [`SlotOf::PageOnly`] where the page is there and
-    /// its half is not.
+    /// of the next member; elsewhere the page is there, and [`SlotOf`] says
+    /// whether all that `at` names is.
     ///
     /// The copy is matched by occurrence as well as digest, because one archive
     /// can stand twice in an edition (derive keeps two such files as two
@@ -327,8 +327,13 @@ impl Edition {
                     };
                     return match slots.iter().position(|s| *s == exact) {
                         Some(i) => Some(SlotOf::Exact(slot_position(i))),
-                        None => slot_index(&slots, Slot { page, half: None })
-                            .map(|i| SlotOf::PageOnly(slot_position(i))),
+                        None => slot_index(&slots, Slot { page, half: None }).map(|i| {
+                            let first = slot_position(i);
+                            match at.half {
+                                None => SlotOf::Widened(first),
+                                Some(_) => SlotOf::PageOnly(first),
+                            }
+                        }),
                     };
                 }
                 seen += 1;
@@ -363,10 +368,23 @@ pub struct MemberPage {
 pub enum SlotOf {
     /// The slot naming that page and half.
     Exact(u32),
-    /// The page is there and its half is not: a half on a page that is no
-    /// longer a spread, or a whole page that now is one. The page's first
-    /// slot in reading order.
+    /// A whole page that is now a spread: the spread's first slot in reading
+    /// order. All the anchor named is still there, across two slots.
+    Widened(u32),
+    /// A half on a page that is no longer a spread: the page's slot.
     PageOnly(u32),
+}
+
+impl SlotOf {
+    /// Whether a reader who saw all this anchor names has seen slot `end`.
+    #[must_use]
+    pub fn reaches(self, end: u32) -> bool {
+        match self {
+            Self::Exact(slot) => slot == end,
+            Self::Widened(first) => first + 1 == end,
+            Self::PageOnly(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

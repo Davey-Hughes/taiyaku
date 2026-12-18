@@ -664,10 +664,10 @@ pub struct DeriveReport {
     pub unretired_editions: usize,
     /// Page flags, spreads and credit pages alike, dropped because the copy
     /// their edition showed on that page is one it no longer shows there
-    /// ([`drop_flags_off_old_copies`]): a flag measures one file's page, and
-    /// restored by page number it would mark another file's. Counted for
-    /// [`Self::discarded_rows`]' reason: a measurement or a person's
-    /// classification the store no longer holds.
+    /// ([`drop_flags_off_old_copies`]), and spreads alone where another file,
+    /// with none read, took their file's place ([`spreads::settle`]): a flag
+    /// measures one file's page, not another's. Counted for
+    /// [`Self::discarded_rows`]' reason.
     pub dropped_page_flags: usize,
     /// Solver alignments dropped where a content link puts two editions on
     /// one work and no stored pair names the two files they show, or the one
@@ -1864,8 +1864,9 @@ struct Entry {
     /// `scan_entry.size`: an archive's bytes, and for a folder the
     /// directory's own size, which [`bytes_to_hash`] does not count by.
     size: u64,
-    /// The direction and spreads a PDF's count read, `scan_entry.layout`;
-    /// `None` for any other file.
+    /// The direction and spreads a PDF's or an archive's count read,
+    /// `scan_entry.layout`; `None` for any other entry, and for an archive
+    /// whose page sizes are still to be read.
     layout: Option<Layout>,
 }
 
@@ -3221,6 +3222,15 @@ fn series_id_of(conn: &Connection, sort_title: &str) -> Result<Option<i64>, Stri
     .map_err(|e| format!("looking up the series `{sort_title}`: {e}"))
 }
 
+/// The member `candidate` becomes.
+fn member_of(candidate: &Candidate) -> Member {
+    Member {
+        path: candidate.path.clone(),
+        sha256: candidate.sha256.clone(),
+        pages: candidate.pages,
+    }
+}
+
 /// The document [`write_work`] imports for one group, with `held_hub` the hub
 /// of the work [`held_work`] found at the group's address.
 fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
@@ -3241,14 +3251,7 @@ fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
                 // the only honest label. C4's root editor is where a better
                 // one would come from.
                 label: key.clone(),
-                members: ordered
-                    .iter()
-                    .map(|c| Member {
-                        path: c.path.clone(),
-                        sha256: c.sha256.clone(),
-                        pages: c.pages,
-                    })
-                    .collect(),
+                members: ordered.iter().copied().map(member_of).collect(),
                 spreads,
                 credits: Vec::new(),
             },
@@ -3345,9 +3348,9 @@ struct Unchanged {
 /// takes none for a work it leaves as it stands (O272). Each check is one
 /// of `write_work`'s writes with nothing left to do, and whatever is not
 /// checked counts as a change, so a doubt costs a rewrite, never a skipped one.
-/// A PDF edition's spreads are not among the checks, since the write puts them
-/// only over none: a set a `taiyaku.json` cleared is written back at the next
-/// rewrite, as an empty set cannot tell cleared by hand from never measured.
+/// Spreads are checked against [`spreads::wanted`], so a set a `taiyaku.json`
+/// cleared is written back: an empty one cannot tell cleared by hand from
+/// never measured.
 fn unchanged(
     conn: &Connection,
     series_id: Option<i64>,
@@ -3478,7 +3481,9 @@ fn unchanged(
             }
         }
     }
-    if named != group.editions.len() {
+    if named != group.editions.len()
+        || spreads::differ(conn, work_id, &spreads::wanted(conn, work_id, &doc)?)?
+    {
         return Ok(None);
     }
     Ok(Some(Unchanged {
@@ -3821,7 +3826,7 @@ fn write_work(
     let mut tx = crate::Nested::open(conn, "write_work")
         .map_err(|e| format!("starting to write a work of `{}`: {e}", group.named()))?;
     let held = held_work(conn, series_id, group, placed)?;
-    let doc = document(group, held.as_ref().map(|(_, hub, _)| hub.as_str()));
+    let mut doc = document(group, held.as_ref().map(|(_, hub, _)| hub.as_str()));
     // **Counted before the import, because afterwards the row already holds
     // the new key and the move is unobservable.** `content_key` is recomputed
     // here rather than returned from `import` — a sha256 over a handful of
@@ -3848,10 +3853,14 @@ fn write_work(
         Some(id) => Some(id),
         None => held.as_ref().map(|(id, _, _)| *id),
     };
-    let mut changed = Vec::new();
+    let (mut changed, mut to_cut) = (Vec::new(), Vec::new());
     if let Some(at) = writes_onto {
         let (dropped, keys) = drop_flags_off_old_copies(conn, at, group)?;
-        report.dropped_page_flags += dropped;
+        // After the drop, which reads each flag by the files held, and before
+        // the import, which restores each by its page number.
+        let (lost, cut) = spreads::settle(conn, at, &mut doc, &keys)?;
+        report.dropped_page_flags += dropped + lost;
+        to_cut = cut;
         changed.extend(keys.into_iter().map(|key| (at, key)));
     }
     // The second identity probe: this work's address, for a work that has no
@@ -3863,6 +3872,8 @@ fn write_work(
         _ => BTreeSet::new(),
     };
     let (work_id, inserted) = crate::import::scanned_inserting(conn, &doc, held_id)?;
+    // After the import, which writes the pages and the flags they are cut by.
+    spreads::recut(conn, work_id, &to_cut)?;
     // A derived title names the files its work holds. A ranged file leaving
     // for a book of its own takes its name with it (`v01-03` sorts before
     // `v01`), so the work is titled again from what it holds now, where a
@@ -6291,11 +6302,10 @@ fn write_spares(conn: &Connection, work_id: i64, group: &Group) -> Result<(), St
 /// Drop each page flag of work `work_id` that sat on a page an edition of
 /// `group` no longer shows from the same file at the same place, where the
 /// copy that edition shows changes ([`copy_sets::shown_copy_changed`]): how
-/// many, and each such edition's key. A flag measures one file's page: put
-/// by page number onto another copy it would mark a page nobody measured, so
-/// it goes, and `taiyaku align` or `taiyaku credits --write` measures the
-/// shown copy again. A page both files show alike, as the first copy of a
-/// stitched edition does, keeps its flags (copies spec §6).
+/// many, and each such edition's key. A flag measures one file's page, so none
+/// goes by page number onto another copy (copies spec §6): that copy takes the
+/// spreads its own scan read in [`spreads::settle`], which moves a spread whose
+/// file stays too, and `taiyaku credits --write` measures its credits again.
 #[expect(
     clippy::similar_names,
     reason = "spared holds what the spares statement reads, as held does for members"
@@ -6355,6 +6365,11 @@ fn drop_flags_off_old_copies(
             continue;
         }
         changed.push(key.clone());
+        let files: Vec<Member> = in_page_order(candidates)
+            .into_iter()
+            .map(member_of)
+            .collect();
+        let stays = spreads::staying(conn, work_id, key, &files)?;
         let shown: Vec<(&str, i64)> = in_page_order(candidates)
             .into_iter()
             .map(|candidate| (candidate.sha256.as_str(), i64::from(candidate.pages)))
@@ -6370,7 +6385,9 @@ fn drop_flags_off_old_copies(
             .and_then(Iterator::collect)
             .map_err(failed)?;
         for (edition, kind, page) in standing {
-            if page_of(&held, page) != page_of(&shown, page) {
+            let was = page_of(&held, page);
+            let moves = kind == "spread" && was.is_some_and(|(file, _)| stays.contains(file));
+            if was != page_of(&shown, page) && !moves {
                 forget
                     .execute(rusqlite::params![edition, kind, page])
                     .map_err(failed)?;
@@ -6726,6 +6743,7 @@ mod fill;
 mod joins;
 mod placement;
 mod reading;
+pub(crate) mod spreads;
 
 #[cfg(test)]
 mod chapter_tests;

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use crate::rar::{BACKENDS, Backend, DecodingVisitor, Entry, Visitor, with_backend};
 use crate::test_support::{RarFixture, TempDir, rar_fixtures, sha256_hex};
 use crate::{
-    PageEntry, archive_page, for_each_member_page, member_entry, member_page, member_page_entries,
-    member_page_names, member_page_sizes, member_pages, member_unread_entries, read_edition,
+    PageEntry, PageSizes, archive_page, count_member, for_each_member_page, member_entry,
+    member_page, member_page_entries, member_page_names, member_page_sizes, member_pages,
+    member_unread_entries, read_edition,
 };
 
 /// Every fixture, after checking there is one: a loop over none passes.
@@ -998,6 +999,27 @@ fn a_damaged_page_is_skipped_when_its_member_is_measured() {
     });
 }
 
+/// A page that does not decode has no size and keeps its index in reading
+/// order. The archive stores p10, p2, p1, so sizes given in stored order would
+/// put the gap first.
+#[test]
+fn a_damaged_page_keeps_its_place_among_the_sizes() {
+    let dir = TempDir::new("rar-damaged-sizes");
+    let fixture = fixture("rar5-compressed.rar");
+    let mut flipped = std::fs::read(&fixture.path).expect("the fixture reads");
+    let (_, data_start, _) = rar5_block_named(&flipped, "p10.png");
+    flipped[data_start + 4] ^= 0x10;
+    let path = dir.join("rar5-compressed.rar");
+    std::fs::write(&path, flipped).expect("the copy writes");
+    each_backend(|backend| {
+        assert_eq!(
+            count_member(&path).map(|counted| (counted.pages, counted.page_sizes)),
+            Ok((3, PageSizes::Read(vec![Some((8, 8)), Some((8, 8)), None]))),
+            "{backend}: p1, p2, p10"
+        );
+    });
+}
+
 /// Plan D7: a RAR's pages are described from their headers, as a zip's are from
 /// its central directory, so a page damaged on disk under a whole header is
 /// described with the size and CRC32 its header declares, and refused when it
@@ -1712,6 +1734,21 @@ fn a_listed_page_no_visit_hands_over_is_not_read() {
     });
 }
 
+/// A read that fails after the count costs the sizes, never the count: the
+/// cause is kept, so a scan knows to read the file again.
+#[test]
+fn a_count_stands_where_its_sizes_are_not_read() {
+    let fixture = fixture("rar5-stored.rar");
+    let counted = with_backend(&HandsNothing, || count_member(&fixture.path));
+    assert_eq!(
+        counted.map(|counted| (counted.pages, counted.page_sizes)),
+        Ok((
+            6,
+            PageSizes::TryLater(format!("{}: p01.png: not read", fixture.path.display()))
+        ))
+    );
+}
+
 /// Lists, reads and visits as the first backend does, and renames
 /// `<path>.next` over `path` once the archive is listed and before any page
 /// of it is read, as a download renames a new file into place.
@@ -1794,6 +1831,27 @@ fn a_page_is_read_from_the_archive_it_was_listed_from() {
             "{at}: the replacement was not renamed into place"
         );
     }
+}
+
+/// Six pages are counted, then an archive of five is renamed over the path and
+/// measured: its sizes are another file's, so none is kept against the count.
+#[test]
+fn sizes_of_another_archive_than_was_counted_are_for_later() {
+    let dir = TempDir::new("rar-replaced-sizes");
+    let (path, next) = (dir.join("book.rar"), dir.join("book.rar.next"));
+    std::fs::copy(fixture("rar5-stored.rar").path, &path).expect("the copy writes");
+    std::fs::copy(fixture("rar4.rar").path, &next).expect("the copy writes");
+    let counted = with_backend(&ReplacedAfterListing, || count_member(&path));
+    assert_eq!(
+        counted.map(|counted| (counted.pages, counted.page_sizes)),
+        Ok((
+            6,
+            PageSizes::TryLater(format!(
+                "{}: changed while taiyaku counted it: 6 pages listed and 5 measured",
+                path.display()
+            ))
+        ))
+    );
 }
 
 /// Criterion 1, on archives that are not solid: one page reads the entry

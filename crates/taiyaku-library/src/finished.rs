@@ -379,10 +379,10 @@ pub fn accepts_observation(
                 // A settled EPUB view may resume in an earlier block. Its
                 // anchor must still belong to the visible, revision-bound member.
                 EndObservation::Epub { .. } => {
-                    let Some(SlotOf::Exact(slot)) =
-                        saved.and_then(|at| layout.edition.slot_of(at, layout.reading))
-                    else {
-                        return false;
+                    let slot = match saved.and_then(|at| layout.edition.slot_of(at, layout.reading))
+                    {
+                        Some(SlotOf::Exact(slot) | SlotOf::Widened(slot)) => slot,
+                        Some(SlotOf::PageOnly(_)) | None => return false,
                     };
                     Narrowed::new(&layout.edition, &layout.visible).is_some_and(|narrowed| {
                         matches!(
@@ -445,11 +445,11 @@ fn approves(layout: &Layout, saved: Option<&MemberPage>, end: &EndObservation) -
             saved == Some(at)
                 && visible_formats(layout)
                     .all(|format| format.is_some_and(|format| Format::PAGED.contains(&format)))
-                && matches!(
-                    layout.edition.slot_of(at, layout.reading),
-                    Some(SlotOf::Exact(slot))
-                        if end_of(&layout.edition, &layout.visible, layout.reading) == Some(slot)
-                )
+                && layout
+                    .edition
+                    .slot_of(at, layout.reading)
+                    .zip(end_of(&layout.edition, &layout.visible, layout.reading))
+                    .is_some_and(|(found, end)| found.reaches(end))
         }
         EndObservation::Epub { revision } => epub_revision(layout).as_ref() == Some(revision),
     }
