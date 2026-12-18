@@ -4662,9 +4662,12 @@ fn a_finished_volume_brings_the_next_into_continue() {
         &Access::Every,
         &Access::Every,
         1,
-        "w.id = ?",
-        &[&v2],
-        "w.id",
+        WorkQuery {
+            predicate: "w.id = ?",
+            extra: &[&v2],
+            order: "w.id",
+        },
+        None,
     )
     .expect("lists volume 2");
     let (card, want) = (&home.continuing[0], &listed[0]);
@@ -4678,6 +4681,7 @@ fn a_finished_volume_brings_the_next_into_continue() {
     assert_eq!(card.pages, want.pages, "pages");
     assert_eq!(card.opens, want.opens, "opens");
     assert_eq!(card.unread, want.unread, "unread");
+    assert_eq!(card.finished, want.finished, "finished");
 }
 
 /// 5 finished and read last, 6 never opened, 7 half-read: the furthest read
@@ -7164,5 +7168,360 @@ fn visible_series_and_standalone_helpers_respect_grants_missing_and_filing() {
     assert_eq!(
         visible_standalone_slug(&conn, &Access::Every, 999).expect("slug unknown"),
         None
+    );
+}
+
+#[test]
+fn work_and_series_cards_report_finished_across_all_browse_views() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Horizon');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'Horizon', 'romaji', 1);
+         INSERT INTO work (id, series_id, content_key, slug, title, volume, reading, hub)
+         VALUES (1, 1, 'ck-1', 'horizon-v1', 'Horizon Vol 1', 1.0, 'ltr', 'raw'),
+                (2, 1, 'ck-2', 'horizon-v2', 'Horizon Vol 2', 2.0, 'ltr', 'raw'),
+                (3, 1, 'ck-3', 'horizon-v3', 'Horizon Vol 3', 3.0, 'ltr', 'raw'),
+                (4, NULL, 'ck-4', 'horizon-solo-new', 'Horizon Solo New', NULL, 'ltr', 'raw'),
+                (5, NULL, 'ck-5', 'horizon-solo-done', 'Horizon Solo Done', NULL, 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'raw', 'Raw'),
+                (2, 2, 'raw', 'Raw'),
+                (3, 3, 'raw', 'Raw'),
+                (4, 4, 'raw', 'Raw'),
+                (5, 5, 'raw', 'Raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/h1.cbz', 'sha-1', 10, 1),
+                (2, 2, 0, '/library/h2.cbz', 'sha-2', 10, 1),
+                (3, 3, 0, '/library/h3.cbz', 'sha-3', 10, 1),
+                (4, 4, 0, '/library/h4.cbz', 'sha-4', 10, 1),
+                (5, 5, 0, '/library/h5.cbz', 'sha-5', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+         VALUES (1, 'h1.cbz', 'file', 'zip', 100, 0),
+                (1, 'h2.cbz', 'file', 'zip', 100, 0),
+                (1, 'h3.cbz', 'file', 'zip', 100, 0),
+                (1, 'h4.cbz', 'file', 'zip', 100, 0),
+                (1, 'h5.cbz', 'file', 'zip', 100, 0);
+         INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, 2, 'raw', 4, '2026-12-17 09:00:00');",
+    )
+    .expect("seeding");
+    comic_position(&conn, 3, "raw", 9, "2026-12-17 10:00:00");
+    comic_position(&conn, 5, "raw", 9, "2026-12-17 11:00:00");
+
+    let all_series = series(&conn, &Access::Every, 1, None).expect("series");
+    assert_eq!(all_series.len(), 1);
+    assert_eq!(all_series[0].works, 3);
+    assert_eq!(all_series[0].unread, 1);
+    assert_eq!(all_series[0].finished, 1);
+
+    let (card, works) = one_series(&conn, &Access::Every, 1, 1, None)
+        .expect("one_series")
+        .expect("visible");
+    assert_eq!(card.works, 3);
+    assert_eq!(card.unread, 1);
+    assert_eq!(card.finished, 1);
+    assert_eq!(
+        works
+            .iter()
+            .map(|w| (w.id, w.unread, w.finished))
+            .collect::<Vec<_>>(),
+        vec![(1, true, false), (2, false, false), (3, false, true)]
+    );
+
+    for (slug, want_unread, want_finished) in [
+        ("horizon-v1", true, false),
+        ("horizon-v2", false, false),
+        ("horizon-v3", false, true),
+        ("horizon-solo-new", true, false),
+        ("horizon-solo-done", false, true),
+    ] {
+        let detail = work(&conn, &Access::Every, 1, slug)
+            .expect("work")
+            .expect("visible");
+        assert_eq!(detail.card.unread, want_unread, "{slug} unread");
+        assert_eq!(detail.card.finished, want_finished, "{slug} finished");
+    }
+
+    let solos = unfiled(&conn, &Access::Every, 1, None).expect("unfiled");
+    assert_eq!(
+        solos
+            .iter()
+            .map(|w| (w.slug.as_str(), w.unread, w.finished))
+            .collect::<Vec<_>>(),
+        vec![
+            ("horizon-solo-done", false, true),
+            ("horizon-solo-new", true, false),
+        ]
+    );
+
+    let hits = search(&conn, &Access::Every, 1, "Horizon", None).expect("search");
+    assert_eq!(hits.series.len(), 1);
+    assert_eq!(hits.series[0].unread, 1);
+    assert_eq!(hits.series[0].finished, 1);
+    assert_eq!(
+        hits.unfiled
+            .iter()
+            .map(|w| (w.slug.as_str(), w.unread, w.finished))
+            .collect::<Vec<_>>(),
+        vec![
+            ("horizon-solo-done", false, true),
+            ("horizon-solo-new", true, false),
+        ]
+    );
+
+    let home_lists = home(&conn, &Access::Every, 1, None).expect("home");
+    assert!(
+        home_lists.read.iter().all(|w| !w.unread && w.finished),
+        "every card in home.read is finished"
+    );
+    assert!(
+        home_lists.continuing.iter().all(|w| !w.finished),
+        "no card in home.continuing is finished"
+    );
+    let added_by_id: HashMap<i64, (bool, bool)> = home_lists
+        .added
+        .iter()
+        .map(|w| (w.id, (w.unread, w.finished)))
+        .collect();
+    assert_eq!(added_by_id[&1], (true, false));
+    assert_eq!(added_by_id[&2], (false, false));
+    assert_eq!(added_by_id[&3], (false, true));
+    assert_eq!(added_by_id[&4], (true, false));
+    assert_eq!(added_by_id[&5], (false, true));
+}
+
+#[test]
+fn multi_edition_newest_position_decides_finished_on_work_and_series_cards() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Dual');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'Dual', 'romaji', 1);
+         INSERT INTO work (id, series_id, content_key, slug, title, volume, reading, hub)
+         VALUES (1, 1, 'ck-1', 'dual-v1', 'Dual Vol 1', 1.0, 'ltr', 'en');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'en', 'English'),
+                (2, 1, 'raw', 'Raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/dual-en.cbz', 'sha-en', 10, 1),
+                (2, 2, 0, '/library/dual-raw.cbz', 'sha-raw', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+         VALUES (1, 'dual-en.cbz', 'file', 'zip', 100, 0),
+                (1, 'dual-raw.cbz', 'file', 'zip', 100, 0);",
+    )
+    .expect("seeding");
+
+    // Older finished `en` superseded by newer mid-read `raw` must NOT be finished.
+    comic_position(&conn, 1, "en", 9, "2026-12-17 09:00:00");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, 1, 'raw', 3, '2026-12-17 10:00:00')",
+        [],
+    )
+    .expect("inserts newer mid-read raw");
+
+    assert_eq!(
+        series(&conn, &Access::Every, 1, None).expect("series")[0].finished,
+        0
+    );
+    let (card, works) = one_series(&conn, &Access::Every, 1, 1, None)
+        .expect("one_series")
+        .expect("visible");
+    assert_eq!(card.finished, 0);
+    assert_eq!(card.unread, 0);
+    assert_eq!(works[0].opens, "raw");
+    assert!(!works[0].unread);
+    assert!(!works[0].finished);
+    assert!(
+        !work(&conn, &Access::Every, 1, "dual-v1")
+            .expect("work")
+            .expect("visible")
+            .card
+            .finished
+    );
+    assert_eq!(
+        search(&conn, &Access::Every, 1, "Dual", None)
+            .expect("search")
+            .series[0]
+            .finished,
+        0
+    );
+    let home_mid = home(&conn, &Access::Every, 1, None).expect("home");
+    assert!(home_mid.read.is_empty());
+    assert_eq!(home_mid.continuing.len(), 1);
+    assert!(!home_mid.continuing[0].finished);
+
+    // Newer finished `en` superseding older mid-read `raw` MUST be finished.
+    comic_position(&conn, 1, "en", 9, "2026-12-17 11:00:00");
+
+    assert_eq!(
+        series(&conn, &Access::Every, 1, None).expect("series")[0].finished,
+        1
+    );
+    let (card, works) = one_series(&conn, &Access::Every, 1, 1, None)
+        .expect("one_series")
+        .expect("visible");
+    assert_eq!(card.finished, 1);
+    assert_eq!(card.unread, 0);
+    assert_eq!(works[0].opens, "en");
+    assert!(!works[0].unread);
+    assert!(works[0].finished);
+    assert!(
+        work(&conn, &Access::Every, 1, "dual-v1")
+            .expect("work")
+            .expect("visible")
+            .card
+            .finished
+    );
+    assert_eq!(
+        search(&conn, &Access::Every, 1, "Dual", None)
+            .expect("search")
+            .series[0]
+            .finished,
+        1
+    );
+    let home_done = home(&conn, &Access::Every, 1, None).expect("home");
+    assert_eq!(home_done.read.len(), 1);
+    assert!(home_done.read[0].finished);
+}
+
+#[test]
+fn narrowed_grant_and_library_scope_keep_series_and_work_finished_accurate() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name) VALUES (1, 'Lib A'), (2, 'Lib B');
+         INSERT INTO root (id, path) VALUES (10, '/lib-a'), (20, '/lib-b');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 10), (2, 20);
+         INSERT INTO series (id, sort_title) VALUES (1, 'Scoped');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'Scoped', 'romaji', 1);
+         INSERT INTO work (id, series_id, content_key, slug, title, volume, reading, hub, missing_since)
+         VALUES (1, 1, 'ck-1', 'scoped-v1', 'Scoped Vol 1', 1.0, 'ltr', 'en', NULL),
+                (2, 1, 'ck-2', 'scoped-v2', 'Scoped Vol 2', 2.0, 'ltr', 'raw', NULL),
+                (3, 1, 'ck-3', 'scoped-v3', 'Scoped Vol 3', 3.0, 'ltr', 'en', NULL),
+                (4, 1, 'ck-4', 'scoped-v4', 'Scoped Vol 4', 4.0, 'ltr', 'en', '2026-12-01 00:00:00');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'en', 'English'),
+                (2, 2, 'raw', 'Raw'),
+                (3, 3, 'en', 'English'),
+                (4, 3, 'raw', 'Raw'),
+                (5, 4, 'en', 'English');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/lib-a/s1.cbz', 'sha-1', 10, 10),
+                (2, 2, 0, '/lib-b/s2.cbz', 'sha-2', 10, 20),
+                (3, 3, 0, '/lib-a/s3-en.cbz', 'sha-3-en', 10, 10),
+                (4, 4, 0, '/lib-b/s3-raw.cbz', 'sha-3-raw', 10, 20),
+                (5, 5, 0, '/lib-a/s4.cbz', 'sha-4', 10, 10);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, sha256)
+         VALUES (10, 's1.cbz', 'file', 'zip', 100, 0, 'sha-1'),
+                (20, 's2.cbz', 'file', 'zip', 100, 0, 'sha-2'),
+                (10, 's3-en.cbz', 'file', 'zip', 100, 0, 'sha-3-en'),
+                (20, 's3-raw.cbz', 'file', 'zip', 100, 0, 'sha-3-raw'),
+                (10, 's4.cbz', 'file', 'zip', 100, 0, 'sha-4');",
+    )
+    .expect("seeding");
+    // Vol 2 (Lib B), Vol 3's `raw` (Lib B), and missing Vol 4 (Lib A) are finished.
+    comic_position(&conn, 2, "raw", 9, "2026-12-17 09:00:00");
+    comic_position(&conn, 3, "raw", 9, "2026-12-17 10:00:00");
+    comic_position(&conn, 4, "en", 9, "2026-12-17 11:00:00");
+
+    // Full grant, all libraries: Vol 1 unstarted, Vol 2 + Vol 3 finished; missing Vol 4 excluded.
+    let every_all = series(&conn, &Access::Every, 1, None).expect("series");
+    assert_eq!(every_all[0].works, 3);
+    assert_eq!(every_all[0].unread, 1);
+    assert_eq!(every_all[0].finished, 2);
+
+    // Full grant narrowed to Lib A: Vol 1 and Vol 3 are visible (Vol 2 excluded).
+    // Vol 3 is finished under the full account grant via `raw`, so finished == 1.
+    let every_a = series(&conn, &Access::Every, 1, Some(1)).expect("series lib A");
+    assert_eq!(every_a[0].works, 2);
+    assert_eq!(every_a[0].unread, 1);
+    assert_eq!(every_a[0].finished, 1);
+    let (one_a_card, one_a_works) = one_series(&conn, &Access::Every, 1, 1, Some(1))
+        .expect("one_series lib A")
+        .expect("visible");
+    assert_eq!(one_a_card.works, 2);
+    assert_eq!(one_a_card.finished, 1);
+    assert_eq!(
+        one_a_works
+            .iter()
+            .map(|w| (w.id, w.unread, w.finished))
+            .collect::<Vec<_>>(),
+        vec![(1, true, false), (3, false, true)]
+    );
+
+    // Restricted account grant to Lib A only: Vol 2 is hidden AND Vol 3's finished
+    // `raw` edition is outside the account grant, so finished == 0.
+    let only_a = Access::Only {
+        roots: vec![10],
+        libraries: vec![1],
+    };
+    let restricted_grid = series(&conn, &only_a, 1, None).expect("restricted series");
+    assert_eq!(restricted_grid[0].works, 2);
+    assert_eq!(restricted_grid[0].unread, 1);
+    assert_eq!(restricted_grid[0].finished, 0);
+    let (restricted_card, restricted_works) = one_series(&conn, &only_a, 1, 1, None)
+        .expect("restricted one_series")
+        .expect("visible");
+    assert_eq!(restricted_card.works, 2);
+    assert_eq!(restricted_card.finished, 0);
+    assert_eq!(
+        restricted_works
+            .iter()
+            .map(|w| (w.id, w.unread, w.finished))
+            .collect::<Vec<_>>(),
+        vec![(1, true, false), (3, false, false)]
+    );
+    assert!(
+        !work(&conn, &only_a, 1, "scoped-v3")
+            .expect("work")
+            .expect("visible")
+            .card
+            .finished
+    );
+}
+
+#[test]
+fn listing_a_series_with_finished_works_is_o85_statement_invariant() {
+    let (small_lib, _sen, _sraw) = library_with_volumes(2);
+    let (large_lib, _len, _lraw) = library_with_volumes(6);
+    for library in [&small_lib, &large_lib] {
+        let conn = library.conn();
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM work ORDER BY id")
+            .expect("prep")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("collect");
+        for id in ids {
+            comic_position(&conn, id, "en", 1, "2026-12-17 10:00:00");
+        }
+    }
+
+    let (small_one, small_works) = statements_listing_series(&small_lib);
+    let (large_one, large_works) = statements_listing_series(&large_lib);
+    assert_eq!(small_works, 2);
+    assert_eq!(large_works, 6);
+    assert_eq!(
+        small_one, large_one,
+        "one_series with finished works must not scale statement count with works"
+    );
+
+    let (small_grid, small_cards) =
+        count_statements(|| series(&small_lib.conn(), &Access::Every, 1, None).expect("series"));
+    let (large_grid, large_cards) =
+        count_statements(|| series(&large_lib.conn(), &Access::Every, 1, None).expect("series"));
+    assert_eq!(small_cards[0].finished, 2);
+    assert_eq!(large_cards[0].finished, 6);
+    assert_eq!(
+        small_grid, large_grid,
+        "series grid with finished works must not scale statement count with works"
     );
 }

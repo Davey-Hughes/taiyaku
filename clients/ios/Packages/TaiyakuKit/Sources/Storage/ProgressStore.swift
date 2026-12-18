@@ -248,6 +248,16 @@ public struct ProgressStore: Sendable {
         }
     }
 
+    /// Deletes all reading progress rows across every edition of `volumeID`.
+    public func deleteAllProgress(volumeID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "DELETE FROM reading_progress WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+        }
+    }
+
     /// Deletes a pending reading progress row only when its `saveID` still matches `expectedSaveID`.
     @discardableResult
     public func deleteProgress(volumeID: String, editionKey: String, ifSaveID expectedSaveID: String) throws -> Bool {
@@ -688,6 +698,184 @@ public struct ProgressStore: Sendable {
                 return nil
             }
             return try JSONDecoder().decode(PersistedEditionLayout.self, from: data)
+        }
+    }
+
+    // MARK: - Server read-state reconciliation & edition pruning
+
+    /// Summary of local progress rows removed while reconciling server read states.
+    public struct ReconciledProgressDelta: Sendable, Equatable {
+        public let deletedEditions: [(volumeID: String, editionKey: String)]
+        public let changedVolumeIDs: Set<String>
+
+        public init(
+            deletedEditions: [(volumeID: String, editionKey: String)] = [],
+            changedVolumeIDs: Set<String> = []
+        ) {
+            self.deletedEditions = deletedEditions
+            self.changedVolumeIDs = changedVolumeIDs
+        }
+
+        public static func == (lhs: ReconciledProgressDelta, rhs: ReconciledProgressDelta) -> Bool {
+            lhs.changedVolumeIDs == rhs.changedVolumeIDs
+                && lhs.deletedEditions.count == rhs.deletedEditions.count
+                && zip(lhs.deletedEditions, rhs.deletedEditions).allSatisfy {
+                    $0.volumeID == $1.volumeID && $0.editionKey == $1.editionKey
+                }
+        }
+    }
+
+    /// Clears `position_known_saves` and `pending_position_offers` for `volumeID` while keeping
+    /// offline `taiyaku_edition_layouts` intact.
+    public func clearCheckedSaveState(forVolumeID volumeID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "DELETE FROM position_known_saves WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+            try db.execute(
+                sql: "DELETE FROM pending_position_offers WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+        }
+    }
+
+    /// Reconciles local synced `reading_progress` and O916 checked-save state against server card
+    /// read states without fabricating synthetic `reading_progress` rows.
+    ///
+    /// Volumes with a queued row in `pending_library_marks` are skipped so unsent local marks win
+    /// over stale server cards. Checked-save state (`position_known_saves` and
+    /// `pending_position_offers`) is cleared only when zero `needsSync = 1` rows remain so O916
+    /// conflict detection keeps its `knew` ledger for unsent local turns.
+    public func reconcileServerReadStates(
+        _ states: [(volumeID: String, state: ServerReadState?)]
+    ) throws -> ReconciledProgressDelta {
+        guard !states.isEmpty else { return ReconciledProgressDelta() }
+        return try database.dbQueue.write { db in
+            var deletedEditions: [(volumeID: String, editionKey: String)] = []
+            var changedVolumeIDs: Set<String> = []
+
+            for (volumeID, state) in states {
+                guard state == .finished || state == .unread else { continue }
+                let hasPendingMark = try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM pending_library_marks WHERE volumeID = ? LIMIT 1",
+                    arguments: [volumeID]
+                ) != nil
+                if hasPendingMark {
+                    continue
+                }
+
+                let deletedKeys: [String]
+                if state == .finished {
+                    deletedKeys = try String.fetchAll(
+                        db,
+                        sql: """
+                        SELECT editionKey
+                        FROM reading_progress
+                        WHERE volumeID = ? AND needsSync = 0 AND isCompleted = 0
+                        ORDER BY editionKey ASC
+                        """,
+                        arguments: [volumeID]
+                    )
+                    if !deletedKeys.isEmpty {
+                        try db.execute(
+                            sql: """
+                            DELETE FROM reading_progress
+                            WHERE volumeID = ? AND needsSync = 0 AND isCompleted = 0
+                            """,
+                            arguments: [volumeID]
+                        )
+                    }
+                } else {
+                    deletedKeys = try String.fetchAll(
+                        db,
+                        sql: """
+                        SELECT editionKey
+                        FROM reading_progress
+                        WHERE volumeID = ? AND needsSync = 0
+                        ORDER BY editionKey ASC
+                        """,
+                        arguments: [volumeID]
+                    )
+                    if !deletedKeys.isEmpty {
+                        try db.execute(
+                            sql: """
+                            DELETE FROM reading_progress
+                            WHERE volumeID = ? AND needsSync = 0
+                            """,
+                            arguments: [volumeID]
+                        )
+                    }
+                }
+
+                if !deletedKeys.isEmpty {
+                    changedVolumeIDs.insert(volumeID)
+                    for key in deletedKeys {
+                        deletedEditions.append((volumeID: volumeID, editionKey: key))
+                    }
+                }
+
+                let hasUnsyncedRow = try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM reading_progress WHERE volumeID = ? AND needsSync = 1 LIMIT 1",
+                    arguments: [volumeID]
+                ) != nil
+                if !hasUnsyncedRow {
+                    try db.execute(
+                        sql: "DELETE FROM position_known_saves WHERE volumeID = ?",
+                        arguments: [volumeID]
+                    )
+                    try db.execute(
+                        sql: "DELETE FROM pending_position_offers WHERE volumeID = ?",
+                        arguments: [volumeID]
+                    )
+                }
+            }
+
+            return ReconciledProgressDelta(
+                deletedEditions: deletedEditions,
+                changedVolumeIDs: changedVolumeIDs
+            )
+        }
+    }
+
+    /// Removes synced (`needsSync = 0`) progress rows for editions known to the sidecar that are no
+    /// longer present in the server's `GET /api/works/{slug}/progress` response.
+    @discardableResult
+    public func pruneSyncedEditions(
+        volumeID: String,
+        inSidecarEditions sidecarEditionKeys: Set<String>,
+        absentFromRemoteEditions remoteEditionKeys: Set<String>
+    ) throws -> [String] {
+        let targetKeys = sidecarEditionKeys.subtracting(remoteEditionKeys).sorted()
+        guard !targetKeys.isEmpty else { return [] }
+        let encodedKeys = String(decoding: try JSONEncoder().encode(targetKeys), as: UTF8.self)
+        return try database.dbQueue.write { db in
+            let deletedKeys = try String.fetchAll(
+                db,
+                sql: """
+                SELECT editionKey
+                FROM reading_progress
+                WHERE volumeID = ?
+                  AND needsSync = 0
+                  AND editionKey IN (SELECT value FROM json_each(?))
+                ORDER BY editionKey ASC
+                """,
+                arguments: [volumeID, encodedKeys]
+            )
+            if !deletedKeys.isEmpty {
+                try db.execute(
+                    sql: """
+                    DELETE FROM reading_progress
+                    WHERE volumeID = ?
+                      AND needsSync = 0
+                      AND editionKey IN (SELECT value FROM json_each(?))
+                    """,
+                    arguments: [volumeID, encodedKeys]
+                )
+            }
+            return deletedKeys
         }
     }
 

@@ -155,7 +155,9 @@ public enum LibraryMediaClassifier: Sendable {
 /// Shared progress fraction and caption formatters for comics and EPUBs across library and detail views.
 public enum VolumeProgressFormatter: Sendable {
     public static func progressFraction(for volume: Volume) -> Double {
-        guard let progress = volume.progress else { return 0 }
+        guard let progress = volume.progress else {
+            return volume.isFinished ? 1.0 : 0.0
+        }
         let isBook = LibraryMediaClassifier.effectiveMediaKind(for: volume) == .epub
         return progressFraction(for: progress, isBook: isBook)
     }
@@ -207,10 +209,10 @@ public enum VolumeProgressFormatter: Sendable {
     }
 
     public static func seriesVolumeSubtitle(for volume: Volume, editions: [Edition]) -> String? {
+        if volume.isFinished {
+            return "Completed"
+        }
         if let progress = volume.progress {
-            if progress.isCompleted {
-                return "Completed"
-            }
             if LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions) {
                 return bookProgressPercentText(for: progress)
             }
@@ -226,6 +228,20 @@ public enum VolumeProgressFormatter: Sendable {
             return "\(pages) pages"
         }
         return nil
+    }
+}
+
+/// Pure selection helpers for unread volumes and next-to-read volume across series views.
+public enum SeriesVolumeSelector: Sendable {
+    public static func unreadVolumes(in volumes: [Volume]) -> [Volume] {
+        volumes.filter { !$0.isFinished }
+    }
+
+    public static func nextReadableVolume(in volumes: [Volume]) -> Volume? {
+        if let inProgress = volumes.first(where: { $0.isInProgress }) {
+            return inProgress
+        }
+        return unreadVolumes(in: volumes).first ?? volumes.first
     }
 }
 
@@ -948,7 +964,7 @@ public struct LibraryView: View {
         Button {
             environment.openStandaloneBook(series: item)
         } label: {
-            Label(volume?.progress != nil ? "Continue Reading" : "Read", systemImage: "book.fill")
+            Label(volume?.isInProgress == true ? "Continue Reading" : "Read", systemImage: "book.fill")
         }
 
         if let volume {
@@ -988,17 +1004,18 @@ public struct LibraryView: View {
 
             Divider()
 
-            if volume.progress?.isCompleted == true {
-                Button {
-                    environment.markVolume(volume, completed: false)
-                } label: {
-                    Label("Mark as Unread", systemImage: "circle")
-                }
-            } else {
+            if !volume.isFinished {
                 Button {
                     environment.markVolume(volume, completed: true)
                 } label: {
                     Label("Mark as Read", systemImage: "checkmark.circle")
+                }
+            }
+            if volume.canMarkUnread {
+                Button {
+                    environment.markVolume(volume, completed: false)
+                } label: {
+                    Label("Mark as Unread", systemImage: "circle")
                 }
             }
         }

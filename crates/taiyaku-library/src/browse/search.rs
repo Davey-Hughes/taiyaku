@@ -6,8 +6,8 @@ use rusqlite::{Connection, params_from_iter};
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
 use super::{
-    MEMBER_SCAN, SearchResults, member_clause, narrowed, prepare, root_clause, series_cards,
-    unfiled_cards,
+    KnownPositions, MEMBER_SCAN, SearchResults, member_clause, narrowed, prepare, root_clause,
+    series_cards, unfiled_cards,
 };
 use crate::account::Access;
 
@@ -35,6 +35,7 @@ pub fn search(
     if query.is_empty() {
         return Ok(results);
     }
+    let _snapshot = crate::one_snapshot(conn).map_err(|e| format!("starting a search: {e}"))?;
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(results);
     };
@@ -42,12 +43,28 @@ pub fn search(
 
     if !hits.series.is_empty() {
         let ids = serde_json::to_string(&hits.series).map_err(|e| format!("encoding hits: {e}"))?;
-        results.series = series_cards(conn, &listed, access, user_id, Some(&ids))?;
-    }
-    if !hits.unfiled.is_empty() {
+        let newest = crate::finished::newest_positions(conn, user_id)?;
+        let done = crate::finished::finished(conn, access, &newest)?;
+        results.series = series_cards(conn, &listed, access, user_id, Some(&ids), Some(&done))?;
+        if !hits.unfiled.is_empty() {
+            let unfiled_ids =
+                serde_json::to_string(&hits.unfiled).map_err(|e| format!("encoding hits: {e}"))?;
+            results.unfiled = unfiled_cards(
+                conn,
+                &listed,
+                access,
+                user_id,
+                Some(&unfiled_ids),
+                Some(KnownPositions {
+                    newest: &newest,
+                    done: &done,
+                }),
+            )?;
+        }
+    } else if !hits.unfiled.is_empty() {
         let ids =
             serde_json::to_string(&hits.unfiled).map_err(|e| format!("encoding hits: {e}"))?;
-        results.unfiled = unfiled_cards(conn, &listed, access, user_id, Some(&ids))?;
+        results.unfiled = unfiled_cards(conn, &listed, access, user_id, Some(&ids), None)?;
     }
     Ok(results)
 }

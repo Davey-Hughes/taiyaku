@@ -3833,6 +3833,70 @@ struct AppUITests {
         #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadComic, editions: [comicEd]) == "24 pages")
     }
 
+    @Test("VolumeProgressFormatter and SeriesVolumeSelector respect serverReadState without local reading_progress")
+    func testVolumeProgressFormatterAndSelectorRespectServerReadState() {
+        let comicEd = Edition(id: "e1", key: "raw", label: "CBZ", pageCount: 180, isDefault: true, mediaKind: .comic, volumeID: "v1")
+        let serverFinished = Volume(
+            id: "v1",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Vol 1",
+            volumeNumber: 1,
+            mediaKind: .comic,
+            editions: [comicEd],
+            progress: nil,
+            remoteWorkID: 1,
+            serverReadState: .finished
+        )
+        let serverUnread = Volume(
+            id: "v2",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Vol 2",
+            volumeNumber: 2,
+            mediaKind: .comic,
+            editions: [comicEd],
+            progress: nil,
+            remoteWorkID: 2,
+            serverReadState: .unread
+        )
+        let serverInProgress = Volume(
+            id: "v3",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Vol 3",
+            volumeNumber: 3,
+            mediaKind: .comic,
+            editions: [comicEd],
+            progress: nil,
+            remoteWorkID: 3,
+            serverReadState: .inProgress
+        )
+
+        #expect(VolumeProgressFormatter.progressFraction(for: serverFinished) == 1.0)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: serverFinished, editions: [comicEd]) == "Completed")
+        #expect(serverFinished.isFinished && !serverFinished.isInProgress && serverFinished.canMarkUnread)
+        #expect(!serverInProgress.isFinished && serverInProgress.isInProgress && serverInProgress.canMarkUnread)
+        #expect(!serverUnread.isFinished && !serverUnread.isInProgress && !serverUnread.canMarkUnread)
+
+        let unread = SeriesVolumeSelector.unreadVolumes(in: [serverFinished, serverUnread, serverInProgress])
+        #expect(unread.map(\.id) == ["v2", "v3"])
+
+        // Prefers server in-progress Vol 3 over unread Vol 2 while skipping finished Vol 1.
+        #expect(SeriesVolumeSelector.nextReadableVolume(in: [serverFinished, serverUnread, serverInProgress])?.id == "v3")
+        // Falls back to first unread when none are in progress.
+        #expect(SeriesVolumeSelector.nextReadableVolume(in: [serverFinished, serverUnread])?.id == "v2")
+        // Falls back to first volume when all are finished.
+        #expect(SeriesVolumeSelector.nextReadableVolume(in: [serverFinished])?.id == "v1")
+
+        // Local incomplete progress overrides stale serverReadState == .finished.
+        var localResumed = serverFinished
+        localResumed.progress = ReadingProgress(volumeID: "v1", editionKey: "raw", pageIndex: 9, totalPages: 180, isCompleted: false)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: localResumed, editions: [comicEd]) == "p. 10 / 180")
+        #expect(SeriesVolumeSelector.unreadVolumes(in: [localResumed]).map(\.id) == ["v1"])
+        #expect(SeriesVolumeSelector.nextReadableVolume(in: [localResumed, serverUnread])?.id == "v1")
+    }
+
     @Test("LocalImportTypes allows ZIP, CBZ, and EPUB container UTTypes without duplicates")
     func testLocalImportAllowedContentTypes() {
         let types = LocalImportTypes.allowedContentTypes
@@ -4356,7 +4420,8 @@ struct AppUITests {
             volumes: [vol],
             editions: [edition]
         )
-        // Saved progress has totalPages = 101 and pageIndex = 25 (no bookLocator).
+        // Saved progress has totalPages = 101 and pageIndex = 25 (no bookLocator);
+        // mark unsynced so the server's 204 response does not clear it as a web unread mark.
         try env.progressStore.saveProgress(
             ReadingProgress(
                 volumeID: volID,
@@ -4367,7 +4432,7 @@ struct AppUITests {
                 updatedAt: Date(),
                 bookLocator: nil
             ),
-            needsSync: false
+            needsSync: true
         )
         env.reloadFromStore()
 

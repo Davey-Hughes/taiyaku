@@ -278,6 +278,27 @@ impl Newest {
     }
 }
 
+fn newest_from_row(
+    row: &rusqlite::Row<'_>,
+    read_at: String,
+    at_start: usize,
+) -> rusqlite::Result<Newest> {
+    Ok(Newest {
+        edition: row.get(1)?,
+        read_at,
+        // An incomplete legacy anchor cannot prove an end.
+        at: at_from_columns(AtColumns {
+            sha256: row.get(at_start)?,
+            nth: row.get(at_start + 1)?,
+            page: row.get(at_start + 2)?,
+            half: row.get(at_start + 3)?,
+        })
+        .ok()
+        .flatten(),
+        end: EndObservation::from_column(row, at_start + 4)?,
+    })
+}
+
 /// Each work `user_id` holds a position on, with its newest position.
 ///
 /// **`opens_by_work`'s `ORDER BY`, string for string** (`updated DESC,
@@ -311,28 +332,64 @@ pub(crate) fn newest_positions(
             let std::collections::hash_map::Entry::Vacant(entry) = out.entry(row.get(0)?) else {
                 continue;
             };
-            entry.insert(Newest {
-                edition: row.get(1)?,
-                // If datetime cannot read any time, use the earliest of times.
-                read_at: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                // An incomplete legacy anchor cannot prove an end.
-                at: at_from_columns(AtColumns {
-                    sha256: row.get(3)?,
-                    nth: row.get(4)?,
-                    page: row.get(5)?,
-                    half: row.get(6)?,
-                })
-                .ok()
-                .flatten(),
-                end: EndObservation::from_column(row, 7)?,
-            });
+            // If datetime cannot read any time, use the earliest of times.
+            let read_at = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            entry.insert(newest_from_row(row, read_at, 3)?);
         }
         Ok(out)
     };
     read().map_err(|e| format!("reading the newest positions: {e}"))
 }
 
+/// Each work in `work_ids` that `user_id` holds a position on, with its newest
+/// position (`updated DESC, edition`, matching [`newest_positions`]).
+///
+/// Never filters `end_observation IS NOT NULL` in SQL: an older finished
+/// edition superseded by a newer mid-read edition must resolve to the newer
+/// row so [`finished`] reports it unfinished. One statement for any number of
+/// works (O85).
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub(crate) fn newest_positions_for(
+    conn: &Connection,
+    user_id: i64,
+    work_ids: &[i64],
+) -> Result<HashMap<i64, Newest>, String> {
+    if work_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let wanted = serde_json::to_string(work_ids).map_err(|e| format!("encoding work ids: {e}"))?;
+    let mut stmt = prepare(
+        conn,
+        "SELECT p.work_id, p.edition,
+                p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation
+           FROM progress p
+          WHERE p.user_id = ? AND p.work_id IN (SELECT value FROM json_each(?))
+          ORDER BY p.work_id, p.updated DESC, p.edition",
+    )
+    .map_err(|e| format!("preparing the position listing: {e}"))?;
+    let mut read = || -> rusqlite::Result<_> {
+        let mut rows = stmt.query(rusqlite::params![user_id, wanted])?;
+        let mut out = HashMap::new();
+        while let Some(row) = rows.next()? {
+            // The first row per work is its newest, as ordered above.
+            let std::collections::hash_map::Entry::Vacant(entry) = out.entry(row.get(0)?) else {
+                continue;
+            };
+            entry.insert(newest_from_row(row, String::new(), 2)?);
+        }
+        Ok(out)
+    };
+    read().map_err(|e| format!("reading positions: {e}"))
+}
+
 /// The works whose newest position proves an end under the current grant.
+///
+/// Batches `layouts_of` by [`crate::browse::MARK_BATCH`] so large libraries
+/// stay under SQLite's parameter ceiling (two parameters per edition plus
+/// grant roots).
 ///
 /// # Errors
 ///
@@ -347,13 +404,20 @@ pub(crate) fn finished(
         .filter(|(_, at)| at.end.is_some())
         .map(|(work_id, at)| (*work_id, at.edition.clone()))
         .collect();
-    Ok(layouts_of(conn, account, &asked)?
-        .into_iter()
-        .filter_map(|((work, _), layout)| {
+    let mut done = HashSet::new();
+    for batch in asked.chunks(crate::browse::MARK_BATCH) {
+        for ((work, _), layout) in layouts_of(conn, account, batch)? {
             let position = &newest[&work];
-            approves(&layout, position.at.as_ref(), position.end.as_ref()?).then_some(work)
-        })
-        .collect())
+            if position
+                .end
+                .as_ref()
+                .is_some_and(|end| approves(&layout, position.at.as_ref(), end))
+            {
+                done.insert(work);
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// Whether a live observation matches the current end and the anchor this

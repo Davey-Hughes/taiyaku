@@ -1,0 +1,1297 @@
+import Foundation
+import Testing
+@testable import AppUI
+import CoreModels
+import Storage
+import TaiyakuAPI
+
+private final class LibraryMarksServerStub: @unchecked Sendable {
+    struct RecordedMark: Equatable, Sendable {
+        let action: LibraryMarkAction
+        let works: [Int64]
+        let series: [Int64]
+    }
+
+    struct RecordedPut: Sendable {
+        let slug: String
+        let body: TaiyakuPutProgressRequestDTO
+    }
+
+    struct WorkFixture: Sendable {
+        var id: Int64
+        var slug: String
+        var title: String
+        var volume: Double?
+        var pages: Int = 200
+        var editions: [(key: String, label: String, pages: Int, book: Bool)] = [("raw", "Raw", 200, false)]
+        var unread: Bool = true
+        var finished: Bool? = false
+    }
+
+    let host = "taiyaku-marks-\(UUID().uuidString.lowercased()).local"
+    private let lock = NSLock()
+    private var requestLog: [String] = []
+    private var recordedMarks: [RecordedMark] = []
+    private var recordedPuts: [RecordedPut] = []
+    private var markStatuses: [Int] = []
+    private var defaultMarkStatus: Int = 204
+    private var markTransportError: URLError.Code?
+    private var seriesTitle: String = "Test Series"
+    private var seriesWorks: [WorkFixture] = []
+    private var seriesFinishedOverride: Int?
+    private var unfiledWorks: [WorkFixture] = []
+    private var positionsBySlug: [String: [TaiyakuPositionDTO]] = [:]
+    private var beforeMarkResponse: (@Sendable (RecordedMark) -> Void)?
+
+    init() {
+        AppUITestURLProtocol.register(host: host) { [weak self] request in
+            guard let self else { throw URLError(.cancelled) }
+            return try self.handle(request)
+        }
+    }
+
+    deinit {
+        AppUITestURLProtocol.unregister(host: host)
+    }
+
+    var requests: [String] { lock.withLock { requestLog } }
+    var marks: [RecordedMark] { lock.withLock { recordedMarks } }
+    var puts: [RecordedPut] { lock.withLock { recordedPuts } }
+
+    func resetLogs() {
+        lock.withLock {
+            requestLog.removeAll()
+            recordedMarks.removeAll()
+            recordedPuts.removeAll()
+        }
+    }
+
+    func setMarkStatus(_ status: Int) {
+        lock.withLock {
+            markTransportError = nil
+            markStatuses.removeAll()
+            defaultMarkStatus = status
+        }
+    }
+
+    func enqueueMarkStatuses(_ statuses: [Int]) {
+        lock.withLock {
+            markTransportError = nil
+            markStatuses = statuses
+        }
+    }
+
+    func setMarkTransportError(_ code: URLError.Code?) {
+        lock.withLock { markTransportError = code }
+    }
+
+    func setBeforeMarkResponse(_ hook: (@Sendable (RecordedMark) -> Void)?) {
+        lock.withLock { beforeMarkResponse = hook }
+    }
+
+    func setSeriesWorks(_ works: [WorkFixture], finishedOverride: Int? = nil) {
+        lock.withLock {
+            seriesWorks = works
+            seriesFinishedOverride = finishedOverride
+        }
+    }
+
+    func setUnfiledWorks(_ works: [WorkFixture]) {
+        lock.withLock { unfiledWorks = works }
+    }
+
+    func setPositions(_ positions: [TaiyakuPositionDTO], forSlug slug: String) {
+        lock.withLock { positionsBySlug[slug] = positions }
+    }
+
+    private func handle(_ request: URLRequest) throws -> (HTTPURLResponse, Data) {
+        let url = request.url ?? URL(string: "https://\(host)/")!
+        let method = request.httpMethod ?? "GET"
+        let path = url.path
+        lock.withLock { requestLog.append("\(method) \(path)") }
+
+        if method == "POST", path == "/api/library/marks" {
+            let bodyData = AppUITestURLProtocol.readBody(from: request) ?? Data()
+            let decoded = try JSONDecoder().decode(TaiyakuLibraryMarksRequestDTO.self, from: bodyData)
+            let mark = RecordedMark(action: decoded.action, works: decoded.works, series: decoded.series)
+            let hook = lock.withLock { () -> (@Sendable (RecordedMark) -> Void)? in
+                recordedMarks.append(mark)
+                return beforeMarkResponse
+            }
+            hook?(mark)
+            let transportError = lock.withLock { markTransportError }
+            if let transportError {
+                throw URLError(transportError)
+            }
+            let status = lock.withLock { () -> Int in
+                if !markStatuses.isEmpty {
+                    return markStatuses.removeFirst()
+                }
+                return defaultMarkStatus
+            }
+            let responseBody: Data
+            switch status {
+            case 409:
+                responseBody = Data("work changed concurrently".utf8)
+            case 400:
+                responseBody = Data("invalid mark target".utf8)
+            default:
+                responseBody = Data()
+            }
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (response, responseBody)
+        }
+
+        if method == "GET", path == "/api/library/status" {
+            let json = #"{"libraries":[],"restricted":false}"#
+            return jsonResponse(url: url, body: json)
+        }
+
+        if method == "GET", path == "/api/library/series" {
+            let snapshot = lock.withLock { (seriesTitle, seriesWorks, seriesFinishedOverride, unfiledWorks) }
+            let seriesJSON: String
+            if snapshot.1.isEmpty {
+                seriesJSON = "[]"
+            } else {
+                let unreadCount = snapshot.1.filter(\.unread).count
+                let finishedCount = snapshot.2 ?? snapshot.1.filter { $0.finished == true }.count
+                let hasFinished = snapshot.1.contains { $0.finished != nil } || snapshot.2 != nil
+                let finishedField = hasFinished ? #","finished":\#(finishedCount)"# : ""
+                seriesJSON = """
+                [{
+                  "id": 1,
+                  "title": "\(snapshot.0)",
+                  "works": \(snapshot.1.count),
+                  "editions": \(snapshot.1.reduce(0) { $0 + $1.editions.count }),
+                  "aligned": 0,
+                  "added": 100,
+                  "unread": \(unreadCount)\(finishedField),
+                  "cover": null
+                }]
+                """
+            }
+            let unfiledJSON = "[" + snapshot.3.map(workCardJSON).joined(separator: ",") + "]"
+            return jsonResponse(url: url, body: #"{"series":\#(seriesJSON),"unfiled":\#(unfiledJSON)}"#)
+        }
+
+        if method == "GET", path == "/api/library/series/1" {
+            let snapshot = lock.withLock { (seriesTitle, seriesWorks, seriesFinishedOverride) }
+            let unreadCount = snapshot.1.filter(\.unread).count
+            let finishedCount = snapshot.2 ?? snapshot.1.filter { $0.finished == true }.count
+            let hasFinished = snapshot.1.contains { $0.finished != nil } || snapshot.2 != nil
+            let finishedField = hasFinished ? #","finished":\#(finishedCount)"# : ""
+            let worksJSON = "[" + snapshot.1.map(workCardJSON).joined(separator: ",") + "]"
+            let body = """
+            {
+              "series": {
+                "id": 1,
+                "title": "\(snapshot.0)",
+                "works": \(snapshot.1.count),
+                "editions": \(snapshot.1.reduce(0) { $0 + $1.editions.count }),
+                "aligned": 0,
+                "added": 100,
+                "unread": \(unreadCount)\(finishedField),
+                "cover": null
+              },
+              "works": \(worksJSON)
+            }
+            """
+            return jsonResponse(url: url, body: body)
+        }
+
+        if path.hasPrefix("/api/works/") {
+            let tail = String(path.dropFirst("/api/works/".count))
+            let parts = tail.split(separator: "/").map(String.init)
+            guard let slug = parts.first else {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if parts.count == 1, method == "GET" {
+                let work = lock.withLock {
+                    seriesWorks.first(where: { $0.slug == slug })
+                        ?? unfiledWorks.first(where: { $0.slug == slug })
+                }
+                let editions = work?.editions ?? [("raw", "Raw", 200, false)]
+                return jsonResponse(url: url, body: sidecarJSON(slug: slug, editions: editions))
+            }
+            if parts.count == 2, parts[1] == "progress" {
+                if method == "GET" {
+                    let stored = lock.withLock { positionsBySlug[slug] ?? [] }
+                    if stored.isEmpty {
+                        return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+                    }
+                    let encoded = try JSONEncoder().encode(TaiyakuProgressResponseDTO(positions: stored))
+                    return (
+                        HTTPURLResponse(
+                            url: url,
+                            statusCode: 200,
+                            httpVersion: nil,
+                            headerFields: ["Content-Type": "application/json"]
+                        )!,
+                        encoded
+                    )
+                }
+                if method == "PUT" {
+                    let bodyData = AppUITestURLProtocol.readBody(from: request) ?? Data()
+                    let decoded = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: bodyData)
+                    lock.withLock { recordedPuts.append(RecordedPut(slug: slug, body: decoded)) }
+                    return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+                }
+            }
+        }
+
+        return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+    }
+
+    private func jsonResponse(url: URL, body: String) -> (HTTPURLResponse, Data) {
+        (
+            HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!,
+            Data(body.utf8)
+        )
+    }
+
+    private func workCardJSON(_ work: WorkFixture) -> String {
+        let volumeJSON = work.volume.map { String($0) } ?? "null"
+        let finishedField = work.finished.map { #","finished":\#($0)"# } ?? ""
+        let opens = work.editions.first?.key ?? "raw"
+        let editionsJSON = work.editions.map { ed in
+            """
+            {
+              "key": "\(ed.key)",
+              "label": "\(ed.label)",
+              "members": 1,
+              "pages": \(ed.pages),
+              "missing": 0,
+              "book": \(ed.book),
+              "cover": null
+            }
+            """
+        }.joined(separator: ",")
+        return """
+        {
+          "id": \(work.id),
+          "slug": "\(work.slug)",
+          "title": "\(work.title)",
+          "volume": \(volumeJSON),
+          "volume_end": null,
+          "aligned": false,
+          "pages": \(work.pages),
+          "opens": "\(opens)",
+          "unread": \(work.unread)\(finishedField),
+          "editions": [\(editionsJSON)]
+        }
+        """
+    }
+
+    private func sidecarJSON(
+        slug: String,
+        editions: [(key: String, label: String, pages: Int, book: Bool)]
+    ) -> String {
+        let hub = editions.first?.key ?? "raw"
+        let editionsObj: String = editions.map { ed -> String in
+            let bookField = ed.book ? #","book":true"# : ""
+            let ext = ed.book ? "epub" : "cbz"
+            return """
+            "\(ed.key)": {
+              "label": "\(ed.label)",
+              "members": [{ "path": "\(slug)-\(ed.key).\(ext)", "sha256": "sha-\(slug)-\(ed.key)", "pages": \(ed.pages) }],
+              "spreads": []\(bookField)
+            }
+            """
+        }.joined(separator: ",")
+        return """
+        {
+          "taiyaku": 1,
+          "work": { "title": "\(slug)", "reading": "rtl" },
+          "hub": "\(hub)",
+          "editions": { \(editionsObj) },
+          "alignments": []
+        }
+        """
+    }
+}
+
+@Suite("Read/unread marks sync and reconciliation", .serialized)
+@MainActor
+struct ReadUnreadMarksTests {
+    private func makeEnv(
+        server: LibraryMarksServerStub? = nil
+    ) async throws -> (env: AppEnvironment, source: Source, cleanup: () -> Void) {
+        let suiteName = "taiyaku.test.readunread.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: defaults,
+            urlSession: URLSession(configuration: config),
+            progressSyncDebounceInterval: .milliseconds(1)
+        )
+        await env.storedPathRewrite?.value
+        let source = Source(
+            id: "taiyaku-1",
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://\(server?.host ?? "offline.local")")!
+        )
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+        return (env, source, { defaults.removePersistentDomain(forName: suiteName) })
+    }
+
+    private func seedSeriesAndVolume(
+        in env: AppEnvironment,
+        source: Source,
+        seriesID: String = "taiyaku-1:series:1",
+        slug: String = "vol-1",
+        remoteWorkID: Int64? = 42,
+        serverReadState: ServerReadState? = .unread,
+        editions editionKeys: [(key: String, mediaKind: MediaKind, pages: Int)] = [
+            ("raw", .comic, 200),
+            ("en", .comic, 200),
+        ]
+    ) throws -> (Series, Volume) {
+        let volumeID = TaiyakuClient.volumeID(sourceID: source.id, slug: slug)
+        let editions = editionKeys.enumerated().map { index, item in
+            Edition(
+                id: TaiyakuClient.editionID(sourceID: source.id, slug: slug, key: item.key),
+                key: item.key,
+                label: item.key,
+                pageCount: item.pages,
+                isDefault: index == 0,
+                mediaKind: item.mediaKind,
+                volumeID: volumeID
+            )
+        }
+        let series = Series(
+            id: seriesID,
+            sourceID: source.id,
+            title: "Test Series",
+            volumeCount: 1,
+            unreadCount: serverReadState == .finished ? 0 : 1
+        )
+        let volume = Volume(
+            id: volumeID,
+            sourceID: source.id,
+            seriesID: series.id,
+            title: slug,
+            volumeNumber: 1,
+            mediaKind: editions.first?.mediaKind ?? .comic,
+            editions: editions,
+            remoteWorkID: remoteWorkID,
+            serverReadState: serverReadState
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: [volume],
+            editions: editions,
+            pruneMissing: false,
+            volumeServerReadStateUpdate: .replaceFromServer
+        )
+        env.reloadFromStore()
+        return (series, volume)
+    }
+
+    @Test("Taiyaku markVolume Read & Unread posts /api/library/marks, clears progress & O916 state, and updates badge")
+    func testMarkVolumeTaiyakuReadAndUnreadPostsLibraryMarksClearsProgressAndUpdatesBadge() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let (series, volume) = try seedSeriesAndVolume(in: env, source: source)
+        let now = Date()
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 12, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "en", pageIndex: 30, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        try env.progressStore.recordServerPositionKnown(
+            volumeID: volume.id,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: "save-1",
+            seqFloor: 1
+        )
+        try env.progressStore.savePendingOffer(
+            PendingPositionOffer(
+                volumeID: volume.id,
+                sourceID: source.id,
+                refusedEditionKey: "raw",
+                offeredPosition: ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 40, totalPages: 200, isCompleted: false, updatedAt: now),
+                offeredSaveID: "save-2",
+                answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "save-2")]
+            )
+        )
+        env.reloadFromStore()
+        #expect(env.continueReading.count == 1)
+
+        // Mark as Read.
+        env.markVolume(volume, completed: true)
+
+        // Immediate local state: zero synthetic reading_progress rows, O916 state cleared, badge updated.
+        #expect(try env.progressStore.fetchProgress(volumeID: volume.id).isEmpty)
+        #expect(try env.progressStore.buildTurnKnew(volumeID: volume.id).isEmpty)
+        #expect(try env.progressStore.fetchPendingOffers(volumeID: volume.id).isEmpty)
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .finished)
+        #expect(env.series.first(where: { $0.id == series.id })?.unreadCount == 0)
+        #expect(env.continueReading.isEmpty)
+
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks == [.init(action: .read, works: [42], series: [])])
+        #expect(server.puts.isEmpty)
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+
+        // Mark as Unread.
+        let finishedVolume = try #require(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true))
+        env.markVolume(finishedVolume, completed: false)
+
+        #expect(try env.progressStore.fetchProgress(volumeID: volume.id).isEmpty)
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .unread)
+        #expect(env.series.first(where: { $0.id == series.id })?.unreadCount == 1)
+        #expect(env.continueReading.isEmpty)
+
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks == [
+            .init(action: .read, works: [42], series: []),
+            .init(action: .unread, works: [42], series: []),
+        ])
+        #expect(server.puts.isEmpty)
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+    }
+
+    @Test("Offline Read -> Unread collapses and rapid toggle while first POST is in flight keeps newer mark last")
+    func testOfflineMarkToggleCollapsesAndRapidToggleDoesNotDropNewerMark() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let (_, volume) = try seedSeriesAndVolume(in: env, source: source)
+
+        // Part 1: Offline Read -> Unread collapses to one queued .unread mark.
+        server.setMarkTransportError(.notConnectedToInternet)
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .read)
+
+        env.markVolume(volume, completed: false)
+        await env.waitForPendingProgressSyncs()
+        let collapsed = try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id)
+        #expect(collapsed.count == 1)
+        #expect(collapsed.first?.action == .unread)
+
+        // Reconnect and flush via syncPendingProgress (with zero unsynced reading_progress rows).
+        server.resetLogs()
+        server.setMarkTransportError(nil)
+        server.setMarkStatus(204)
+        await env.syncPendingProgress(for: source.id)
+
+        #expect(server.marks == [.init(action: .unread, works: [42], series: [])])
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+
+        // Part 2: Rapid Read -> Unread while first POST is in flight.
+        server.resetLogs()
+        final class FirstMarkGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didHold = false
+            private var entered = false
+            private let releaseSemaphore = DispatchSemaphore(value: 0)
+
+            func waitUntilEntered(timeout: Duration = .seconds(2)) async -> Bool {
+                let deadline = ContinuousClock.now + timeout
+                while ContinuousClock.now < deadline {
+                    if lock.withLock({ entered }) {
+                        return true
+                    }
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                return lock.withLock { entered }
+            }
+
+            func blockFirstReadIfNeeded(_ action: LibraryMarkAction) {
+                let shouldHold = lock.withLock { () -> Bool in
+                    guard !didHold, action == .read else { return false }
+                    didHold = true
+                    entered = true
+                    return true
+                }
+                guard shouldHold else { return }
+                _ = releaseSemaphore.wait(timeout: .now() + 5)
+            }
+
+            func release() {
+                releaseSemaphore.signal()
+            }
+        }
+        let gate = FirstMarkGate()
+        server.setBeforeMarkResponse { mark in
+            gate.blockFirstReadIfNeeded(mark.action)
+        }
+
+        env.markVolume(volume, completed: true)
+        let entered = await gate.waitUntilEntered()
+        #expect(entered)
+
+        // Tap Unread while the first Read POST is still in flight.
+        env.markVolume(volume, completed: false)
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+
+        // Release first Read POST so it completes with 204; it must NOT delete the newer .unread mark.
+        gate.release()
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks == [
+            .init(action: .read, works: [42], series: []),
+            .init(action: .unread, works: [42], series: []),
+        ])
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .unread)
+    }
+
+    @Test("Offline Unread followed by page turn flushes mark before PUT and holds PUT when mark flush fails")
+    func testOfflineUnreadFollowedByPageTurnFlushesMarkBeforePutAndHoldsPutOnMarkFailure() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let (series, volume) = try seedSeriesAndVolume(in: env, source: source)
+        try env.progressStore.recordServerPositionKnown(
+            volumeID: volume.id,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: "old-save",
+            seqFloor: 1
+        )
+
+        // Offline Unread fails with 503 so .unread stays queued and position_known_saves is cleared.
+        server.setMarkStatus(503)
+        env.markVolume(volume, completed: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+        #expect(try env.progressStore.buildTurnKnew(volumeID: volume.id).isEmpty)
+
+        // Local page turn while /api/library/marks still returns 503.
+        server.resetLogs()
+        env.saveProgress(
+            ReadingProgress(
+                volumeID: volume.id,
+                editionKey: "raw",
+                pageIndex: 5,
+                totalPages: 200,
+                isCompleted: false,
+                updatedAt: Date()
+            ),
+            sourceID: source.id,
+            seriesID: series.id,
+            refreshUI: true,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+
+        // Pending .unread mark stayed queued, serverReadState became .inProgress, and PUT was held!
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .inProgress)
+        #expect(server.puts.isEmpty)
+
+        // Explicit syncPendingProgress while marks still 503 must STILL hold PUT.
+        server.resetLogs()
+        await env.syncPendingProgress(for: source.id)
+        #expect(server.puts.isEmpty)
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+
+        // Server recovers (204): syncPendingProgress flushes POST /api/library/marks BEFORE PUT progress.
+        server.resetLogs()
+        server.setMarkStatus(204)
+        await env.syncPendingProgress(for: source.id)
+
+        let markIndex = try #require(server.requests.firstIndex(of: "POST /api/library/marks"))
+        let putIndex = try #require(server.requests.firstIndex(of: "PUT /api/works/vol-1/progress"))
+        #expect(markIndex < putIndex)
+        #expect(server.marks == [.init(action: .unread, works: [42], series: [])])
+        #expect(server.puts.count == 1)
+        #expect(server.puts.first?.body.slot == 5)
+        #expect(server.puts.first?.body.knew == [:])
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // Conversely: offline Read followed by local page turn drops superseded .read mark so only PUT is sent.
+        server.setMarkStatus(503)
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .read)
+
+        server.resetLogs()
+        server.setMarkStatus(204)
+        env.saveProgress(
+            ReadingProgress(
+                volumeID: volume.id,
+                editionKey: "raw",
+                pageIndex: 8,
+                totalPages: 200,
+                isCompleted: false,
+                updatedAt: Date()
+            ),
+            sourceID: source.id,
+            seriesID: series.id,
+            refreshUI: true,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks.isEmpty)
+        #expect(server.puts.count == 1)
+        #expect(server.puts.first?.body.slot == 8)
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+    }
+
+    @Test("404 falls back to legacy PUT and caches source, 409 retries once then drops + refreshes, 400 drops immediately")
+    func testMarkVolume404LegacyFallback409SingleRetryAnd400Drop() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let (series, volume) = try seedSeriesAndVolume(in: env, source: source)
+        server.setSeriesWorks([
+            .init(id: 42, slug: "vol-1", title: "vol-1", volume: 1, unread: true, finished: false),
+        ])
+
+        // 1. 404 falls back to legacy PUT and remembers source in legacyMarksSources.
+        server.setMarkStatus(404)
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks.count == 1)
+        #expect(server.puts.count == 1)
+        #expect(server.puts.first?.body.end != nil)
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+
+        // Subsequent mark skips /api/library/marks and goes straight to legacy PUT.
+        server.resetLogs()
+        env.markVolume(volume, completed: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(server.marks.isEmpty)
+        #expect(server.puts.count == 1)
+        #expect(server.puts.first?.body.slot == 0)
+
+        // Re-saving source credentials clears legacyMarksSources.
+        try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: source.name,
+            baseURL: source.baseURL,
+            sourceCredentials: .basic(username: "alice", password: "secret"),
+            replaceCredentials: true
+        )
+        // Re-seed serverReadState cleared by credential change.
+        try env.catalogStore.setServerReadState(.unread, forVolumeID: volume.id)
+
+        // 2. 409 on user tap retries once; if second attempt also 409, drops pending mark, sets lastErrorMessage, refreshes series.
+        server.resetLogs()
+        server.enqueueMarkStatuses([409, 409])
+        env.lastErrorMessage = nil
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks.count == 2)
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        #expect(env.lastErrorMessage != nil)
+        #expect(server.requests.contains("GET /api/library/series/1"))
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .unread)
+        #expect(env.series.first(where: { $0.id == series.id })?.unreadCount == 1)
+
+        // Next syncPendingProgress must not spin-retry the dropped 409 mark.
+        server.resetLogs()
+        await env.syncPendingProgress(for: source.id)
+        #expect(server.marks.isEmpty)
+
+        // 3. 400 drops pending mark immediately without retry.
+        server.resetLogs()
+        server.setMarkStatus(400)
+        env.lastErrorMessage = nil
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.marks.count == 1)
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        #expect(env.lastErrorMessage != nil)
+
+        // 4. 401 keeps pending mark queued.
+        server.resetLogs()
+        server.setMarkStatus(401)
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .read)
+    }
+
+    @Test("OPDS and Local markVolume(completed: false) deletes all local reading_progress rows across editions")
+    func testOPDSAndLocalMarkUnreadDeletesAllLocalProgressRows() async throws {
+        let (env, _, cleanup) = try await makeEnv(server: nil)
+        defer { cleanup() }
+
+        for kind in [SourceKind.opds, SourceKind.local] {
+            let src = Source(
+                id: "src-\(kind.rawValue)",
+                kind: kind,
+                name: kind.rawValue,
+                baseURL: kind == .opds ? URL(string: "https://opds.example.com")! : nil
+            )
+            try env.catalogStore.upsertSources([src])
+            let series = Series(
+                id: "\(src.id):series:1",
+                sourceID: src.id,
+                title: "Book",
+                volumeCount: 1,
+                unreadCount: 0
+            )
+            let volumeID = "\(src.id):vol:1"
+            let ed1 = Edition(id: "\(volumeID):ed1", key: "ed1", label: "Ed 1", pageCount: 100, isDefault: true, mediaKind: .comic, volumeID: volumeID)
+            let ed2 = Edition(id: "\(volumeID):ed2", key: "ed2", label: "Ed 2", pageCount: 100, isDefault: false, mediaKind: .comic, volumeID: volumeID)
+            let volume = Volume(id: volumeID, sourceID: src.id, seriesID: series.id, title: "Vol 1", mediaKind: .comic, editions: [ed1, ed2])
+            try env.catalogStore.upsertCatalog(sourceID: src.id, series: [series], volumes: [volume], editions: [ed1, ed2], pruneMissing: false)
+            try env.progressStore.saveProgress(
+                ReadingProgress(volumeID: volumeID, editionKey: "ed1", pageIndex: 99, totalPages: 100, isCompleted: true, updatedAt: Date()),
+                needsSync: false
+            )
+            try env.progressStore.saveProgress(
+                ReadingProgress(volumeID: volumeID, editionKey: "ed2", pageIndex: 25, totalPages: 100, isCompleted: false, updatedAt: Date()),
+                needsSync: false
+            )
+            env.reloadFromStore()
+
+            env.markVolume(volume, completed: false)
+
+            #expect(try env.progressStore.fetchProgress(volumeID: volumeID).isEmpty)
+            #expect(!env.continueReading.contains(where: { $0.id == volumeID }))
+            #expect(env.series.first(where: { $0.id == series.id })?.unreadCount == 1)
+        }
+    }
+
+    @Test("Series and catalog refresh flushes marks first, reconciles web Read/Unread without breaking O916, and preserves pending local marks")
+    func testWebReadAndUnreadReconciliationOnSeriesAndCatalogRefreshPreservesO916Conflict() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let seriesID = "taiyaku-1:series:1"
+        let series = Series(id: seriesID, sourceID: source.id, title: "Test Series", volumeCount: 4, unreadCount: 4)
+        let vWebReadID = TaiyakuClient.volumeID(sourceID: source.id, slug: "v-web-read")
+        let vWebReadCompletedID = TaiyakuClient.volumeID(sourceID: source.id, slug: "v-web-read-epub")
+        let vWebUnreadID = TaiyakuClient.volumeID(sourceID: source.id, slug: "v-web-unread")
+        let vUnsyncedID = TaiyakuClient.volumeID(sourceID: source.id, slug: "v-unsynced")
+        let unfiledID = TaiyakuClient.volumeID(sourceID: source.id, slug: "unfiled-book")
+
+        func makeVol(_ id: String, slug: String, remoteID: Int64, mediaKind: MediaKind = .comic) -> Volume {
+            let ed = Edition(
+                id: TaiyakuClient.editionID(sourceID: source.id, slug: slug, key: "raw"),
+                key: "raw",
+                label: "Raw",
+                pageCount: 200,
+                isDefault: true,
+                mediaKind: mediaKind,
+                volumeID: id
+            )
+            return Volume(
+                id: id,
+                sourceID: source.id,
+                seriesID: seriesID,
+                title: slug,
+                mediaKind: mediaKind,
+                editions: [ed],
+                remoteWorkID: remoteID,
+                serverReadState: .inProgress
+            )
+        }
+
+        let volumes = [
+            makeVol(vWebReadID, slug: "v-web-read", remoteID: 101),
+            makeVol(vWebReadCompletedID, slug: "v-web-read-epub", remoteID: 102, mediaKind: .epub),
+            makeVol(vWebUnreadID, slug: "v-web-unread", remoteID: 103),
+            makeVol(vUnsyncedID, slug: "v-unsynced", remoteID: 104),
+        ]
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: volumes,
+            editions: volumes.flatMap(\.editions),
+            pruneMissing: false,
+            volumeServerReadStateUpdate: .replaceFromServer
+        )
+
+        let now = Date()
+        let savedLocator = BookLocator(chapterIndex: 9, chapterProgress: 1.0, bookProgress: 1.0)
+        // v-web-read: synced incomplete progress -> should be deleted on web Read, zero synthetic row created.
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vWebReadID, editionKey: "raw", pageIndex: 20, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        // v-web-read-epub: synced completed EPUB row -> must keep bookLocator on web Read!
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vWebReadCompletedID, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: now, bookLocator: savedLocator),
+            needsSync: false
+        )
+        // v-web-unread: two synced editions (one completed, one mid-read) -> both deleted on web Unread.
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vWebUnreadID, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: now),
+            needsSync: false
+        )
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vWebUnreadID, editionKey: "en", pageIndex: 45, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        // v-unsynced: unsynced local turn + known server save -> must survive web Unread for O916 409!
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vUnsyncedID, editionKey: "raw", pageIndex: 55, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: true,
+            metadata: PendingProgressSaveMetadata(saveID: "local-save-1", turnKnew: ["raw": ["srv-save-1"]], mayHaveArrived: false, saveSeq: 1)
+        )
+        try env.progressStore.recordServerPositionKnown(
+            volumeID: vUnsyncedID,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: "srv-save-1",
+            seqFloor: 1
+        )
+
+        // Queue a pending mark on v-web-read so we verify refreshSeriesDetail flushes BEFORE GET /api/library/series/1.
+        try env.catalogStore.upsertPendingLibraryMark(
+            PendingLibraryMark(volumeID: vWebReadID, sourceID: source.id, remoteWorkID: 101, action: .read, updatedAt: now)
+        )
+
+        server.setSeriesWorks([
+            .init(id: 101, slug: "v-web-read", title: "v-web-read", volume: 1, unread: false, finished: true),
+            .init(id: 102, slug: "v-web-read-epub", title: "v-web-read-epub", volume: 2, editions: [("raw", "EPUB", 200, true)], unread: false, finished: true),
+            // Old-server style card for v-web-unread (finished == nil, unread == true).
+            .init(id: 103, slug: "v-web-unread", title: "v-web-unread", volume: 3, unread: true, finished: nil),
+            .init(id: 104, slug: "v-unsynced", title: "v-unsynced", volume: 4, unread: true, finished: false),
+        ], finishedOverride: 2)
+
+        await env.refreshSeriesDetail(series: series, taiyakuLibraryID: nil, userInitiated: true)
+
+        // Flush happened strictly BEFORE GET /api/library/series/1.
+        let markIdx = try #require(server.requests.firstIndex(of: "POST /api/library/marks"))
+        let seriesIdx = try #require(server.requests.firstIndex(of: "GET /api/library/series/1"))
+        #expect(markIdx < seriesIdx)
+
+        // v-web-read: synced incomplete deleted, zero synthetic row, serverReadState == .finished.
+        #expect(try env.progressStore.fetchProgress(volumeID: vWebReadID).isEmpty)
+        #expect(try env.catalogStore.fetchVolume(id: vWebReadID, includeEPUB: true)?.serverReadState == .finished)
+
+        // v-web-read-epub: completed EPUB bookLocator preserved.
+        let epubProgress = try env.progressStore.fetchProgress(volumeID: vWebReadCompletedID, editionKey: "raw")
+        #expect(epubProgress?.isCompleted == true)
+        #expect(epubProgress?.bookLocator == savedLocator)
+
+        // v-web-unread: all synced rows across both editions deleted.
+        #expect(try env.progressStore.fetchProgress(volumeID: vWebUnreadID).isEmpty)
+        #expect(try env.catalogStore.fetchVolume(id: vWebUnreadID, includeEPUB: true)?.serverReadState == .unread)
+
+        // v-unsynced: unsynced row AND position_known_saves preserved for O916 409 detection.
+        #expect(try env.progressStore.fetchProgress(volumeID: vUnsyncedID, editionKey: "raw")?.pageIndex == 55)
+        #expect(try env.progressStore.buildTurnKnew(volumeID: vUnsyncedID) == ["raw": ["srv-save-1"]])
+
+        // Unfiled book reconciliation via fetchCatalogSnapshot (refreshSource).
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: unfiledID, editionKey: "raw", pageIndex: 15, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        server.setUnfiledWorks([
+            .init(id: 201, slug: "unfiled-book", title: "Unfiled Book", volume: nil, unread: false, finished: true),
+        ])
+        try await env.refreshSource(source)
+
+        #expect(try env.progressStore.fetchProgress(volumeID: unfiledID).isEmpty)
+        let unfiledVol = try #require(try env.catalogStore.fetchVolume(id: unfiledID, includeEPUB: true))
+        #expect(unfiledVol.serverReadState == .finished)
+        #expect(unfiledVol.isFinished == true)
+        let unfiledSeries = try #require(env.series.first(where: { $0.id == "taiyaku-1:unfiled:unfiled-book" }))
+        #expect(unfiledSeries.unreadCount == 0)
+
+        // Pending offline mark survives a refresh where mark flush fails (server returns stale unreadCount).
+        server.setMarkStatus(503)
+        let vol3 = try #require(try env.catalogStore.fetchVolume(id: vWebUnreadID, includeEPUB: true))
+        env.markVolume(vol3, completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: vWebUnreadID)?.action == .read)
+
+        // Refresh series while /api/library/marks still fails (503) and server returns stale finishedOverride = 2.
+        await env.refreshSeriesDetail(series: series, taiyakuLibraryID: nil, userInitiated: true)
+        #expect(try env.catalogStore.fetchVolume(id: vWebUnreadID, includeEPUB: true)?.serverReadState == .finished)
+        // 4 volumes total: v-web-read (finished), v-web-read-epub (finished), v-web-unread (pending local .finished), v-unsynced (in progress) -> 1 unread!
+        #expect(env.series.first(where: { $0.id == seriesID })?.unreadCount == 1)
+    }
+
+    @Test("prepareTaiyakuReader handles 204 clear, prunes absent synced editions, and reader close preserves server-finished badges")
+    func testPrepareTaiyakuReader204ClearAndEditionPruningAndReaderCloseBadge() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let seriesID = "taiyaku-1:series:1"
+        let series = Series(id: seriesID, sourceID: source.id, title: "Five Volume Series", volumeCount: 5, unreadCount: 3)
+        var volumes: [Volume] = []
+        for idx in 1...5 {
+            let slug = "vol-\(idx)"
+            let id = TaiyakuClient.volumeID(sourceID: source.id, slug: slug)
+            let raw = Edition(id: TaiyakuClient.editionID(sourceID: source.id, slug: slug, key: "raw"), key: "raw", label: "Raw", pageCount: 200, isDefault: true, mediaKind: .comic, volumeID: id)
+            let en = Edition(id: TaiyakuClient.editionID(sourceID: source.id, slug: slug, key: "en"), key: "en", label: "EN", pageCount: 200, isDefault: false, mediaKind: .comic, volumeID: id)
+            let state: ServerReadState = (idx == 1 || idx == 3) ? .finished : .unread
+            volumes.append(Volume(
+                id: id,
+                sourceID: source.id,
+                seriesID: seriesID,
+                title: "Volume \(idx)",
+                volumeNumber: Double(idx),
+                mediaKind: .comic,
+                editions: [raw, en],
+                remoteWorkID: Int64(idx),
+                serverReadState: state
+            ))
+        }
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: volumes,
+            editions: volumes.flatMap(\.editions),
+            pruneMissing: false,
+            volumeServerReadStateUpdate: .replaceFromServer
+        )
+        server.setSeriesWorks(volumes.enumerated().map { idx, vol in
+            .init(
+                id: Int64(idx + 1),
+                slug: "vol-\(idx + 1)",
+                title: vol.title,
+                volume: Double(idx + 1),
+                editions: [("raw", "Raw", 200, false), ("en", "EN", 200, false)],
+                unread: vol.serverReadState == .unread,
+                finished: vol.serverReadState == .finished
+            )
+        })
+
+        // 1. Direct prepareTaiyakuReader receiving 204 clears synced rows across editions, clears O916 state, opens at page 0.
+        let vol2 = volumes[1]
+        let now = Date()
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vol2.id, editionKey: "raw", pageIndex: 42, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vol2.id, editionKey: "en", pageIndex: 88, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        try env.progressStore.recordServerPositionKnown(
+            volumeID: vol2.id,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: "srv-2",
+            seqFloor: 1
+        )
+        server.setPositions([], forSlug: "vol-2")
+
+        let prep204 = try await env.prepareTaiyakuReader(for: vol2, currentEditions: vol2.editions)
+        #expect(prep204.resolvedPageIndex == 0)
+        #expect(try env.progressStore.fetchProgress(volumeID: vol2.id).isEmpty)
+        #expect(try env.progressStore.buildTurnKnew(volumeID: vol2.id).isEmpty)
+        #expect(try env.catalogStore.fetchVolume(id: vol2.id, includeEPUB: true)?.serverReadState == .unread)
+
+        // 2. Non-empty remotePositions prunes synced editions absent from server and sets serverReadState from newest.
+        let vol4 = volumes[3]
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vol4.id, editionKey: "raw", pageIndex: 50, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vol4.id, editionKey: "en", pageIndex: 60, totalPages: 200, isCompleted: false, updatedAt: now),
+            needsSync: false
+        )
+        server.setPositions([
+            TaiyakuPositionDTO(
+                edition: "raw",
+                slot: 199,
+                updated: "2026-12-17T12:00:00Z",
+                end: TaiyakuEndObservationDTO(kind: "last_page"),
+                save: "save-end"
+            ),
+        ], forSlug: "vol-4")
+
+        _ = try await env.prepareTaiyakuReader(for: vol4, currentEditions: vol4.editions)
+        #expect(try env.progressStore.fetchProgress(volumeID: vol4.id, editionKey: "en") == nil)
+        #expect(try env.catalogStore.fetchVolume(id: vol4.id, includeEPUB: true)?.serverReadState == .finished)
+
+        // 3. Closing reader on Vol 2 (with Vol 1, Vol 3, Vol 4 server-finished and Vol 1 & Vol 3 having progress == nil)
+        // preserves unreadCount == 2 (never clobbers to 5).
+        env.finishReaderSession(seriesID: seriesID)
+        #expect(env.series.first(where: { $0.id == seriesID })?.unreadCount == 2)
+
+        // 4. Old-server response without `end` matching a completed local row keeps serverReadState == .finished.
+        let vol5 = volumes[4]
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: vol5.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: now),
+            needsSync: false
+        )
+        try env.catalogStore.setServerReadState(.finished, forVolumeID: vol5.id)
+        server.setPositions([
+            TaiyakuPositionDTO(
+                edition: "raw",
+                slot: 199,
+                updated: "2026-12-17T12:00:00Z",
+                end: nil,
+                save: nil
+            ),
+        ], forSlug: "vol-5")
+
+        _ = try await env.prepareTaiyakuReader(for: vol5, currentEditions: vol5.editions)
+        #expect(try env.catalogStore.fetchVolume(id: vol5.id, includeEPUB: true)?.serverReadState == .finished)
+    }
+
+    @Test("prepareTaiyakuReader skips stale server reconciliation when pending unread mark flush hits 503")
+    func testPrepareTaiyakuReaderSkipsStaleServerPositionWhileUnreadMarkFlushHits503() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let (series, volume) = try seedSeriesAndVolume(in: env, source: source, serverReadState: .inProgress)
+        server.setSeriesWorks([
+            .init(
+                id: 42,
+                slug: "vol-1",
+                title: "vol-1",
+                volume: 1,
+                editions: [("raw", "Raw", 200, false), ("en", "EN", 200, false)],
+                unread: false,
+                finished: false
+            ),
+        ])
+        server.setPositions([
+            TaiyakuPositionDTO(
+                edition: "raw",
+                slot: 80,
+                updated: "2026-12-17T12:00:00Z",
+                end: nil,
+                save: "srv-old-save"
+            ),
+        ], forSlug: "vol-1")
+
+        // Queue a local .unread mark while POST /api/library/marks returns 503.
+        server.setMarkStatus(503)
+        env.markVolume(volume, completed: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+
+        // Opening the reader while marks still return 503 must open at page 0 without re-adopting
+        // the stale server position or raising an O916 conflict offer.
+        let prep = try await env.prepareTaiyakuReader(for: volume, currentEditions: volume.editions)
+        #expect(prep.resolvedPageIndex == 0)
+        #expect(prep.adoptedProgress.isEmpty)
+        #expect(prep.conflictingProgress.isEmpty)
+        #expect(prep.pendingOffersByEdition.isEmpty)
+        #expect(prep.didReadServerPositions == false)
+        #expect(try env.progressStore.fetchProgress(volumeID: volume.id).isEmpty)
+        #expect(try env.progressStore.fetchPendingOffers(volumeID: volume.id).isEmpty)
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .unread)
+
+        // Even after a local turn while the .unread mark is still queued behind 503, reopening must
+        // keep the local turn without raising a bogus O916 conflict offer against the stale save.
+        env.saveProgress(
+            ReadingProgress(
+                volumeID: volume.id,
+                editionKey: "raw",
+                pageIndex: 5,
+                totalPages: 200,
+                isCompleted: false,
+                updatedAt: Date()
+            ),
+            sourceID: source.id,
+            seriesID: series.id,
+            refreshUI: true,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id)?.action == .unread)
+
+        let prepAfterTurn = try await env.prepareTaiyakuReader(for: volume, currentEditions: volume.editions)
+        #expect(prepAfterTurn.resolvedPageIndex == 5)
+        #expect(prepAfterTurn.adoptedProgress.isEmpty)
+        #expect(prepAfterTurn.pendingOffersByEdition.isEmpty)
+        #expect(try env.progressStore.fetchPendingOffers(volumeID: volume.id).isEmpty)
+    }
+
+    @Test("storeSource credential or URL change wipes pending_library_marks and serverReadState (plus remoteWorkID on URL change)")
+    func testStoreSourceCredentialOrURLChangeWipesPendingMarksAndServerReadState() async throws {
+        let server = LibraryMarksServerStub()
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+
+        let (_, volume) = try seedSeriesAndVolume(in: env, source: source, remoteWorkID: 77, serverReadState: .finished)
+        try env.catalogStore.upsertPendingLibraryMark(
+            PendingLibraryMark(volumeID: volume.id, sourceID: source.id, remoteWorkID: 77, action: .read, updatedAt: Date())
+        )
+
+        // Credential change wipes pending_library_marks and serverReadState, preserves remoteWorkID.
+        try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: source.name,
+            baseURL: source.baseURL,
+            sourceCredentials: .basic(username: "bob", password: "pw"),
+            replaceCredentials: true
+        )
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        let afterCreds = try #require(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true))
+        #expect(afterCreds.serverReadState == nil)
+        #expect(afterCreds.remoteWorkID == 77)
+
+        // Re-populate and change URL -> wipes pending_library_marks, serverReadState, AND remoteWorkID.
+        try env.catalogStore.setServerReadState(.finished, forVolumeID: volume.id)
+        try env.catalogStore.upsertPendingLibraryMark(
+            PendingLibraryMark(volumeID: volume.id, sourceID: source.id, remoteWorkID: 77, action: .unread, updatedAt: Date())
+        )
+        try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: source.name,
+            baseURL: URL(string: "https://other-server.local")!,
+            sourceCredentials: .basic(username: "bob", password: "pw"),
+            replaceCredentials: true
+        )
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        let afterURL = try #require(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true))
+        #expect(afterURL.serverReadState == nil)
+        #expect(afterURL.remoteWorkID == nil)
+    }
+}
+
+@Suite("Live server read/unread marks", .serialized)
+@MainActor
+struct LiveServerReadUnreadMarksTests {
+    @Test(
+        "End-to-end WorkCard.finished, SeriesCard.finished, POST /api/library/marks, and iOS reconciliation against live taiyaku serve",
+        .enabled(if: ProcessInfo.processInfo.environment["TAIYAKU_LIVE_SERVER_URL"] != nil)
+    )
+    func testLiveServerReadUnreadMarks() async throws {
+        let envVars = ProcessInfo.processInfo.environment
+        let baseURL = try #require(envVars["TAIYAKU_LIVE_SERVER_URL"].flatMap(URL.init(string:)))
+        let username = envVars["TAIYAKU_LIVE_SERVER_USER"] ?? "tester"
+        let password = try #require(envVars["TAIYAKU_LIVE_SERVER_KEY"])
+        let creds = TaiyakuCredentials.basic(username: username, password: password)
+
+        let suiteName = "taiyaku.live.marks.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: defaults,
+            urlSession: .shared,
+            progressSyncDebounceInterval: .milliseconds(1)
+        )
+        await env.storedPathRewrite?.value
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let source = try await env.saveSource(
+            existingID: nil,
+            kind: .taiyaku,
+            name: "Live Marks",
+            baseURL: baseURL,
+            sourceCredentials: .basic(username: username, password: password)
+        )
+        let webClient = TaiyakuClient(baseURL: baseURL, credentials: creds, session: .shared)
+
+        // 1. Initial catalog refresh loads the 2-volume comic series and standalone EPUB.
+        try await env.refreshSource(source)
+        let multiSeries = try #require(env.series.first(where: { $0.itemKind == .series && $0.volumeCount == 2 }))
+        let standaloneSeries = try #require(env.series.first(where: { $0.itemKind == .book }))
+        #expect(multiSeries.unreadCount == 2)
+        #expect(standaloneSeries.unreadCount == 1)
+
+        await env.refreshSeriesDetail(series: multiSeries, taiyakuLibraryID: nil, userInitiated: true)
+        let initialVolumes = try env.catalogStore.fetchVolumes(seriesID: multiSeries.id, includeEPUB: true)
+        #expect(initialVolumes.count == 2)
+        let vol1 = initialVolumes[0]
+        let vol2 = initialVolumes[1]
+        let vol1ID = try #require(vol1.remoteWorkID)
+        let vol2ID = try #require(vol2.remoteWorkID)
+        #expect(vol1.serverReadState == .unread)
+        #expect(vol2.serverReadState == .unread)
+
+        // 2. Web marks Vol 1 Read via POST /api/library/marks -> iOS refreshSeriesDetail reconciles without synthetic progress.
+        let webMarkRead = try await webClient.postLibraryMarks(action: .read, works: [vol1ID], series: [])
+        #expect(webMarkRead == .applied)
+
+        await env.refreshSeriesDetail(series: multiSeries, taiyakuLibraryID: nil, userInitiated: true)
+        let afterWebRead = try env.catalogStore.fetchVolumes(seriesID: multiSeries.id, includeEPUB: true)
+        let vol1AfterWeb = try #require(afterWebRead.first(where: { $0.id == vol1.id }))
+        let vol2AfterWeb = try #require(afterWebRead.first(where: { $0.id == vol2.id }))
+        #expect(vol1AfterWeb.serverReadState == .finished)
+        #expect(vol1AfterWeb.isFinished == true)
+        #expect(try env.progressStore.fetchProgress(volumeID: vol1.id).isEmpty)
+        #expect(SeriesVolumeSelector.unreadVolumes(in: afterWebRead).map(\.id) == [vol2.id])
+        #expect(env.series.first(where: { $0.id == multiSeries.id })?.unreadCount == 1)
+
+        // Verify raw server JSON exposes SeriesCard.finished == 1 and WorkCard.finished == true/false.
+        let authHeader = "Basic \(Data("\(username):\(password)".utf8).base64EncodedString())"
+        func fetchJSON(_ path: String) async throws -> Data {
+            var req = URLRequest(url: baseURL.appendingPathComponent(path))
+            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            #expect((resp as? HTTPURLResponse)?.statusCode == 200)
+            return data
+        }
+        let gridDTO = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: try await fetchJSON("api/library/series"))
+        let serverSeriesCard = try #require(gridDTO.series.first(where: { $0.works == 2 }))
+        #expect(serverSeriesCard.finished == 1)
+        let detailDTO = try JSONDecoder().decode(
+            TaiyakuSeriesDetailDTO.self,
+            from: try await fetchJSON("api/library/series/\(serverSeriesCard.id)")
+        )
+        #expect(detailDTO.series.finished == 1)
+        #expect(detailDTO.works.first(where: { Int64($0.id) == vol1ID })?.finished == true)
+        #expect(detailDTO.works.first(where: { Int64($0.id) == vol2ID })?.finished == false)
+
+        // 3. iOS marks Vol 2 Read via markVolume -> server reports finished == 2.
+        env.markVolume(vol2AfterWeb, completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        let gridAfterVol2Read = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: try await fetchJSON("api/library/series"))
+        #expect(gridAfterVol2Read.series.first(where: { $0.id == serverSeriesCard.id })?.finished == 2)
+        #expect(env.series.first(where: { $0.id == multiSeries.id })?.unreadCount == 0)
+
+        // 4. iOS marks Vol 1 Unread via markVolume -> server returns 204 on GET /progress and finished == 1.
+        env.markVolume(vol1AfterWeb, completed: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.catalogStore.fetchPendingLibraryMarks(sourceID: source.id).isEmpty)
+        let vol1Slug = TaiyakuClient.workSlug(fromVolumeID: vol1.id, sourceID: source.id)
+        let vol1Positions = try await webClient.fetchPositions(work: vol1Slug)
+        #expect(vol1Positions.isEmpty)
+        let gridAfterVol1Unread = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: try await fetchJSON("api/library/series"))
+        let updatedCard = try #require(gridAfterVol1Unread.series.first(where: { $0.id == serverSeriesCard.id }))
+        #expect(updatedCard.finished == 1)
+        #expect(updatedCard.unread == 1)
+        #expect(env.series.first(where: { $0.id == multiSeries.id })?.unreadCount == 1)
+        #expect(env.continueReading.isEmpty)
+
+        // 5. Standalone EPUB: web Read -> iOS catalog refresh shows finished + unreadCount == 0 -> iOS Unread clears server.
+        let standaloneVolID = try #require(standaloneSeries.standaloneVolumeID)
+        let standaloneVol = try #require(try env.catalogStore.fetchVolume(id: standaloneVolID, includeEPUB: true))
+        let standaloneWorkID = try #require(standaloneVol.remoteWorkID)
+        #expect(try await webClient.postLibraryMarks(action: .read, works: [standaloneWorkID], series: []) == .applied)
+
+        try await env.refreshSource(source)
+        let standaloneAfterRead = try #require(try env.catalogStore.fetchVolume(id: standaloneVolID, includeEPUB: true))
+        #expect(standaloneAfterRead.isFinished == true)
+        #expect(env.series.first(where: { $0.id == standaloneSeries.id })?.unreadCount == 0)
+
+        env.markVolume(standaloneAfterRead, completed: false)
+        await env.waitForPendingProgressSyncs()
+        let standaloneSlug = TaiyakuClient.workSlug(fromVolumeID: standaloneVolID, sourceID: source.id)
+        #expect(try await webClient.fetchPositions(work: standaloneSlug).isEmpty)
+        #expect(env.series.first(where: { $0.id == standaloneSeries.id })?.unreadCount == 1)
+    }
+}

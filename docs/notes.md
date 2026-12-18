@@ -42652,3 +42652,81 @@ gaps" as `O928`–`O930` in `docs/status.md`.
   Simulator tests (`CrossEditionOfferTests`, `ReaderOnScreenTests`) rather
   than in the live `taiyaku serve` loopback fixture.
 - Documented spec Known gaps remain open as `O928`–`O930` in `docs/status.md`.
+
+## Read and unread marks between web and iOS (O915, 2026-12-18)
+
+Both the server and `TaiyakuKit` now close `O915`
+(`docs/superpowers/specs/2026-12-17-ios-read-unread-marks-design.md`) on top of
+`O916` (`v10_checked_position_saves`).
+
+### What was built
+
+- **Server (`taiyaku-library::browse`, `taiyaku-serve::library_api`, `web/src/library.ts`):**
+  Added `WorkCard.finished: bool` and `SeriesCard.finished: i64` alongside the
+  existing `unread` fields (derived via `finished::finished` with `MARK_BATCH`
+  chunking and a single grouped `json_each(?)` pass to keep O85 statement
+  invariance), plus optional `finished` fields on web's TypeScript card types.
+- **Models & API (`CoreModels`, `TaiyakuAPI`):** Added `ServerReadState`,
+  `LibraryMarkAction`, `PendingLibraryMark`, `Volume.remoteWorkID`,
+  `Volume.serverReadState`, and canonical predicates `Volume.isFinished`,
+  `Volume.isInProgress`, and `Volume.canMarkUnread`. `TaiyakuClient` decodes
+  optional `finished` (mapping `Series.unreadCount` to `max(0, works - finished)`
+  with old-server fallback) and adds `postLibraryMarks(action:works:series:)`
+  treating only `204` as `.applied` (`200` proxy redirects throw
+  `TaiyakuAPIError.invalidResponse`).
+- **Storage (`v11_read_unread_marks`, `CatalogStore`, `ProgressStore`):**
+  Added `volumes.remoteWorkID`, `volumes.serverReadState`, and last-write-wins
+  `pending_library_marks` (cleared on `deleteSource` and source URL/credential
+  change); updated `recalculateSeriesCounts` across standalone, single-library,
+  and multi-library hydrated branches to use `Volume.isFinished`; added
+  `reconcileServerReadStates`, `pruneSyncedEditions`, `deleteAllProgress`, and
+  `clearCheckedSaveState(forVolumeID:)`.
+- **Sync & UI (`AppEnvironment`, `LibraryView`, `SeriesDetailView`):**
+  Routed Taiyaku `markVolume(_:completed:)` through `POST /api/library/marks`
+  with offline queueing, rapid-toggle preservation, mark-before-`PUT` and
+  mark-before-refresh flush ordering, `404` legacy-`PUT` fallback, `409` single
+  retry + series refresh, `400` drop, and OPDS/Local unread deleting all local
+  `reading_progress` rows; wired reconciliation into `refreshSeriesDetail`,
+  `fetchAndStoreCatalog`, and `prepareTaiyakuReader` (`204` clear + edition
+  pruning); switched checkmarks, dimmed titles, `"Completed"` subtitles,
+  `VolumeProgressFormatter`, `SeriesVolumeSelector` ("Download Unread" and
+  next-readable selection), and context menus (offering both Mark as Read and
+  Mark as Unread for in-progress volumes) to the canonical read-state
+  predicates.
+
+### What was checked
+
+- **Live loopback check against real `taiyaku serve` (`LiveServerReadUnreadMarksTests`):**
+  Built `taiyaku-cli` from this branch and scanned a scratch generated library
+  (a 2-volume CBZ series `Live Marks Series` + an unfiled EPUB `Live Standalone
+  Book`), then drove `AppEnvironment` + `TaiyakuClient` over `127.0.0.1`:
+  verified raw `SeriesCard.finished` and `WorkCard.finished`, web
+  `POST /api/library/marks` Read reconciling into iOS without synthetic
+  `reading_progress` rows and excluding Vol 1 from `SeriesVolumeSelector.unreadVolumes`,
+  iOS `markVolume(completed: true)` advancing server `finished` to `2`, iOS
+  `markVolume(completed: false)` returning `204` on `GET /api/works/{slug}/progress`
+  and restoring `unread == 1` with empty `continueReading`, and the same round-trip
+  on the standalone EPUB.
+- **Automated SwiftPM, Simulator, Rust & web suites:**
+  - `swift test --package-path clients/ios/Packages/TaiyakuKit`: 1,179 passed
+    across all targets (0 failures, 0 leaked `~/Library/Preferences/taiyaku*.plist`
+    files), including 9 new `ReadUnreadMarksTests` and
+    `testVolumeProgressFormatterAndSelectorRespectServerReadState`.
+  - iOS Simulator (`iPhone 17 Pro`): `ReaderOnScreenTests` passed 14/14 and
+    `AppUITests/AuthenticatedCoverImageTests` passed 2/2 (`** TEST SUCCEEDED **`).
+  - Rust & web regression checks: `taiyaku-library` (`browse` + `marks`) 195
+    passed, `taiyaku-serve` (`library_api`) 85 passed, `pnpm -C web test` 126
+    files / 2,694 tests passed.
+- **Hand-mutations:** Skipping `flushPendingLibraryMarks` before
+  `fetchUnsyncedStoredProgress` in `runPendingProgressSync` (caught by 2 tests,
+  3 issues), falling back to legacy page-1 `PUT` on `completed == false` in
+  `markVolume` (caught by 3 tests, 17 issues), and ignoring
+  `serverReadState == .finished` in `SeriesVolumeSelector.unreadVolumes`
+  (caught by `testVolumeProgressFormatterAndSelectorRespectServerReadState`, 2
+  issues).
+
+### What was not
+
+- No physical iPhone or iPad run, and no live run against a copy of a personal
+  library (the loopback run used generated scanned CBZ and EPUB fixtures).
+- `O928` remains open for the checked-position-saves offline clear race.

@@ -572,3 +572,70 @@ func bookThemesAndFontsMatchContract() throws {
     #expect(decodedMembership == membership)
     #expect(decodedMembership.author == "Marcel Proust")
 }
+
+@Test func testVolumeReadStatePredicatesAndPendingLibraryMarkCodable() throws {
+    let base = Volume(id: "v1", sourceID: "src", seriesID: "s1", title: "Vol 1")
+    #expect(base.remoteWorkID == nil)
+    #expect(base.serverReadState == nil)
+    #expect(base.isFinished == false)
+    #expect(base.isInProgress == false)
+    #expect(base.canMarkUnread == false)
+
+    var serverUnread = base
+    serverUnread.serverReadState = .unread
+    #expect(serverUnread.isFinished == false)
+    #expect(serverUnread.isInProgress == false)
+    #expect(serverUnread.canMarkUnread == false)
+
+    var serverFinished = base
+    serverFinished.remoteWorkID = 42
+    serverFinished.serverReadState = .finished
+    #expect(serverFinished.isFinished == true)
+    #expect(serverFinished.isInProgress == false)
+    #expect(serverFinished.canMarkUnread == true)
+
+    var serverInProgress = base
+    serverInProgress.serverReadState = .inProgress
+    #expect(serverInProgress.isFinished == false)
+    #expect(serverInProgress.isInProgress == true)
+    #expect(serverInProgress.canMarkUnread == true)
+
+    var localInProgressOverServerFinished = serverFinished
+    localInProgressOverServerFinished.progress = ReadingProgress(
+        volumeID: "v1",
+        editionKey: "raw",
+        pageIndex: 10,
+        totalPages: 100,
+        isCompleted: false
+    )
+    #expect(localInProgressOverServerFinished.isFinished == false)
+    #expect(localInProgressOverServerFinished.isInProgress == true)
+    #expect(localInProgressOverServerFinished.canMarkUnread == true)
+
+    var localFinishedOverServerUnread = serverUnread
+    localFinishedOverServerUnread.progress = ReadingProgress(
+        volumeID: "v1",
+        editionKey: "raw",
+        pageIndex: 99,
+        totalPages: 100,
+        isCompleted: true
+    )
+    #expect(localFinishedOverServerUnread.isFinished == true)
+    #expect(localFinishedOverServerUnread.isInProgress == false)
+    #expect(localFinishedOverServerUnread.canMarkUnread == true)
+
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    #expect(try decoder.decode(Volume.self, from: encoder.encode(serverFinished)) == serverFinished)
+
+    let mark = PendingLibraryMark(
+        volumeID: "v1",
+        sourceID: "src",
+        remoteWorkID: 42,
+        action: .unread,
+        updatedAt: Date(timeIntervalSince1970: 1_700_000_123)
+    )
+    #expect(try decoder.decode(PendingLibraryMark.self, from: encoder.encode(mark)) == mark)
+    #expect(Set(ServerReadState.allCases) == [.unread, .inProgress, .finished])
+    #expect(Set(LibraryMarkAction.allCases) == [.read, .unread])
+}
