@@ -125,39 +125,104 @@ struct Totals {
     children: Vec<Totals>,
 }
 
-/// Recursion ceiling for `totals`, far past any real release tree — the
+/// Hard recursion ceiling for `totals`, far past any real release tree (the
 /// deepest nesting `docs/sidecar.md` records is a volume split into chapter
-/// subdirectories, two levels — and there purely to turn a symlink cycle into
-/// a named error rather than an `Ok` with the cycle cut short.
+/// subdirectories, two levels).
 ///
-/// `path.is_dir()` follows symlinks, so a link back to an ancestor sends the
-/// walk back down into that ancestor at every level. The precise fix is a
-/// cycle guard: canonicalize each directory and refuse to revisit one already
-/// on the path down. That costs a syscall per directory, not worth paying for
-/// something this rare — a depth limit is free, but names the cycle only past
-/// `MAX_DEPTH` levels down rather than at its first revisit.
-///
-/// **Lower than "far above a real tree" alone would suggest.** A
-/// self-referential symlink does not recurse forever on this
-/// platform: Linux caps symlink resolution at 40 hops per lookup (`ELOOP`),
-/// and `Path::is_dir()` swallows that error and answers `false` rather than
-/// propagating it — so past roughly 40 levels the walk does not crash, it
-/// silently treats the cyclic subtree as childless and returns `Ok`, which is
-/// the "silent truncation" this limit exists to rule out. The ceiling has to
-/// fire before that happens, not after, so it sits at 32 — comfortably past
-/// any real release tree and comfortably short of where the OS starts lying
-/// about `is_dir`.
+/// The active ancestor stack catches symlink cycles at their first revisit,
+/// and `std::fs::metadata` surfaces `ELOOP` instead of letting `Path::is_dir()`
+/// swallow it; this limit stays as the bound on non-cyclic directory depth
+/// (O791).
 const MAX_DEPTH: u32 = 32;
 
-fn totals(dir: &Path, walked: &mut Walked) -> Result<Totals, String> {
-    totals_at(dir, 0, walked)
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirId(u64, u64);
+
+#[cfg(not(unix))]
+#[derive(Clone, PartialEq, Eq)]
+struct DirId(PathBuf);
+
+fn dir_id(path: &Path) -> Result<DirId, std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)?;
+        Ok(DirId(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(DirId(std::fs::canonicalize(path)?))
+    }
 }
 
-fn totals_at(dir: &Path, depth: u32, walked: &mut Walked) -> Result<Totals, String> {
+// `ErrorKind::FilesystemLoop` is unstable (`io_error_more`) on MSRV 1.92.
+fn is_symlink_loop(err: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(1921)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        windows,
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn totals(dir: &Path, walked: &mut Walked) -> Result<Totals, String> {
+    let mut ancestors = Vec::new();
+    totals_at(dir, 0, &mut ancestors, walked)
+}
+
+fn totals_at(
+    dir: &Path,
+    depth: u32,
+    ancestors: &mut Vec<(DirId, PathBuf)>,
+    walked: &mut Walked,
+) -> Result<Totals, String> {
     if depth > MAX_DEPTH {
         return Err(format!(
-            "{}: nested past {MAX_DEPTH} directories deep; a symlink cycle is the likely cause",
+            "{}: nested past {MAX_DEPTH} directories deep",
             dir.display()
+        ));
+    }
+    let id = dir_id(dir).map_err(|e| {
+        if is_symlink_loop(&e) {
+            format!("{}: symlink cycle", dir.display())
+        } else {
+            format!("{}: {e}", dir.display())
+        }
+    })?;
+    if let Some((_, ancestor)) = ancestors.iter().find(|(seen, _)| *seen == id) {
+        return Err(format!(
+            "{}: symlink cycle back to {}",
+            dir.display(),
+            ancestor.display()
         ));
     }
     walked.dirs += 1;
@@ -173,21 +238,29 @@ fn totals_at(dir: &Path, depth: u32, walked: &mut Walked) -> Result<Totals, Stri
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
-            child_paths.push(path);
-        } else if taiyaku_read::is_page_name(&name) {
-            here += 1;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => child_paths.push(path),
+            Err(e) if is_symlink_loop(&e) => {
+                return Err(format!("{}: symlink cycle", path.display()));
+            }
+            _ => {
+                if taiyaku_read::is_page_name(&name) {
+                    here += 1;
+                }
+            }
         }
     }
 
     child_paths.sort();
+    ancestors.push((id, dir.to_path_buf()));
     let mut children = Vec::new();
     let mut pages = here;
     for child in child_paths {
-        let child = totals_at(&child, depth + 1, walked)?;
+        let child = totals_at(&child, depth + 1, ancestors, walked)?;
         pages += child.pages;
         children.push(child);
     }
+    ancestors.pop();
     Ok(Totals {
         path: dir.to_path_buf(),
         pages,
