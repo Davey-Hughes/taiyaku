@@ -1874,7 +1874,7 @@ fn unfiled_cards(
 ///
 /// **Finished is derived from the newest saved position** ([`opens_by_work`]'s
 /// order) and its current end observation ([`crate::finished`]), never
-/// `completed_at` (O809). A comic needs an exact terminal anchor; an EPUB the
+/// `completed_at` (O809). A comic needs an anchor reaching its end; an EPUB the
 /// visible book's revision; a position without that still resumes in Continue.
 ///
 /// **Ends are checked under `access`, the account's grant, never `library`:**

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 use taiyaku_core::{Kind, RegionMember, TruthDoc, TruthEdition, TruthRegion};
 
-use super::{Moved, Outcome, absorb, move_edition};
+use super::{Moved, Outcome, absorb, keep_position_end_identity, move_edition};
 use crate::state::{progress, put_notes, put_progress, put_truth};
 use crate::{Note, Notes, Progress, Region};
 
@@ -449,11 +449,11 @@ fn end_evidence_follows_the_winning_position_in_a_fold() {
     }
 }
 
+/// A whole last page is the content the evidence named, and stays so where the
+/// twin holds it as a spread.
 #[test]
-fn end_evidence_survives_a_fold_resequence_only_on_the_same_page_and_half() {
-    for (source_spreads, target_spreads, keeps_end) in
-        [(&[][..], &[2][..], true), (&[7][..], &[2, 7][..], false)]
-    {
+fn end_evidence_survives_a_fold_resequence_on_its_whole_page() {
+    for (source_spreads, target_spreads) in [(&[][..], &[2][..]), (&[7][..], &[2, 7][..])] {
         let conn = open();
         seed_paged_work(
             &conn,
@@ -490,8 +490,35 @@ fn end_evidence_survives_a_fold_resequence_only_on_the_same_page_and_half() {
         let end: Option<String> = conn
             .query_row("SELECT end_observation FROM progress", [], |row| row.get(0))
             .expect("reading the moved observation");
-        assert_eq!(end.as_deref(), keeps_end.then_some(evidence));
+        assert_eq!(end.as_deref(), Some(evidence), "onto {target_spreads:?}");
     }
+}
+
+/// A half whose page is no longer a spread is not what the evidence named, and
+/// nothing says the reader saw the rest of that page.
+#[test]
+fn end_evidence_on_a_half_goes_with_its_spread() {
+    let conn = open();
+    seed_paged_work(&conn, 1, "target", "rtl", &[("raw", "bbb", 8, &[7])]);
+    place(&conn, 1, 1, "raw", 8);
+    let evidence = r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":7,"half":"left"}}"#;
+    conn.execute("UPDATE progress SET end_observation = ?1", [evidence])
+        .expect("marking the last half");
+    let kept = || -> Option<String> {
+        keep_position_end_identity(&conn, 1, "raw", None).expect("checks the evidence");
+        conn.query_row("SELECT end_observation FROM progress", [], |row| row.get(0))
+            .expect("reading the observation")
+    };
+    assert_eq!(
+        kept().as_deref(),
+        Some(evidence),
+        "the fixture: its own half"
+    );
+
+    conn.execute("DELETE FROM page_flag", [])
+        .expect("clearing the spread flag");
+
+    assert_eq!(kept(), None);
 }
 
 #[test]
@@ -3016,14 +3043,13 @@ fn the_twins_own_rows_are_placed_under_the_flags_it_takes() {
     );
 }
 
-/// **A row of the twin's own that the new flags would split is refused over,
-/// and so is an alignment of its own whose span they would lengthen.** A place
-/// on page 3, a whole page before the fold, has no whole-page slot once page 3
-/// is a spread; an alignment pairing `0-7` with `0-7` would pair nine slots
-/// with eight.
+/// **A place of the twin's own on a page the new flags make a spread stands on
+/// its first slot, and an alignment of its own whose span they would lengthen
+/// is refused over.** An alignment pairing `0-7` with `0-7` would pair ten
+/// slots with eight.
 #[test]
-fn a_twin_row_or_alignment_the_new_flags_would_move_refuses_the_fold() {
-    for (what, expected) in [("progress", "(1 progress)"), ("alignment", "(1 alignment)")] {
+fn the_new_flags_widen_a_twins_place_and_refuse_over_an_alignment_they_would_move() {
+    for what in ["progress", "alignment"] {
         let conn = open();
         seed_paged_work(
             &conn,
@@ -3036,9 +3062,28 @@ fn a_twin_row_or_alignment_the_new_flags_would_move_refuses_the_fold() {
                 ("en-color", "ccc", 8, &[]),
             ],
         );
-        seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 8, &[3])]);
+        seed_paged_work(
+            &conn,
+            2,
+            "superseded",
+            "rtl",
+            &[("colour", "bbb", 8, &[1, 3])],
+        );
         if what == "progress" {
             place(&conn, 1, 2, "full-color", 3);
+
+            folded(&conn, 2, 1);
+
+            let slot = position_slot(&conn, 1, 2, "full-color");
+            assert_eq!(
+                (
+                    spreads_on(&conn, 1, "full-color"),
+                    slot,
+                    page_at(&conn, 1, "full-color", slot)
+                ),
+                (vec![1, 3], 4, Some(right(3))),
+                "the twin takes the flags and the place on page 3 stands on its first slot"
+            );
         } else {
             write_alignments(
                 &conn,
@@ -3049,20 +3094,267 @@ fn a_twin_row_or_alignment_the_new_flags_would_move_refuses_the_fold() {
                     vec![run("0-7", Some("0-7"), false)],
                 )],
             );
+
+            let why = refusal(&conn, 2, 1);
+
+            assert!(why.contains("work 1's `full-color` (1 alignment)"), "{why}");
+            assert_eq!(
+                spreads_on(&conn, 1, "full-color"),
+                Vec::<u32>::new(),
+                "no flag written"
+            );
+        }
+    }
+}
+
+/// **An alignment of the twins' own that the flags they take leave pairing the
+/// same pages does not refuse the fold**, nor does one that paired none. With
+/// page 3 a spread on both sides `0-7` and `0-7` pair as they did. With
+/// spreads at pages 2 and 5 the spans still hold nine slots each, and the pages
+/// between pair one apart. `0-7` against `0-6` does not read before the fold.
+#[test]
+fn a_twins_alignment_the_new_flags_leave_pairing_its_pages_does_not_refuse() {
+    type Case<'a> = (&'a str, &'a str, &'a [u32], &'a [u32], bool);
+    let cases: [Case<'_>; 3] = [
+        ("0-7", "0-7", &[3], &[3], true),
+        ("0-7", "0-7", &[2], &[5], false),
+        ("0-7", "0-6", &[], &[3], true),
+    ];
+    for (a, b, en, colour, folds) in cases {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            "rtl",
+            &[
+                ("raw", "aaa", 8, &[]),
+                ("full-color", "bbb", 8, &[]),
+                ("en-color", "ccc", 8, &[]),
+            ],
+        );
+        seed_paged_work(
+            &conn,
+            2,
+            "superseded",
+            "rtl",
+            &[("colour", "bbb", 8, colour), ("en", "ccc", 8, en)],
+        );
+        write_alignments(
+            &conn,
+            1,
+            &[("en-color", "full-color", vec![run(a, Some(b), true)])],
+        );
+
+        if folds {
+            folded(&conn, 2, 1);
+            assert_eq!(
+                (
+                    spreads_on(&conn, 1, "en-color"),
+                    spreads_on(&conn, 1, "full-color"),
+                    alignments_on(&conn, 1),
+                ),
+                (
+                    en.to_vec(),
+                    colour.to_vec(),
+                    vec![("en-color".to_string(), "full-color".to_string())]
+                ),
+                "{a} against {b}: the flags are taken and the alignment stands"
+            );
+        } else {
+            let why = refusal(&conn, 2, 1);
+            assert!(why.contains("(1 alignment)"), "{a} against {b}: {why}");
+        }
+    }
+}
+
+/// **A place or a note on a whole page stands on the first slot of the spread
+/// that page is on the twin**, right half first or left as the works read, and
+/// counted past the spreads before it.
+#[test]
+fn a_whole_page_row_lands_on_the_twins_spread() {
+    type Case<'a> = (&'a str, &'a [u32], i64, taiyaku_core::Slot);
+    let cases: [Case<'_>; 3] = [
+        ("rtl", &[2], 2, right(2)),
+        ("ltr", &[2], 2, left(2)),
+        ("rtl", &[1, 2], 3, right(2)),
+    ];
+    for (reading, spreads, slot, first) in cases {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            reading,
+            &[("raw", "aaa", 6, &[]), ("full-color", "bbb", 6, spreads)],
+        );
+        seed_paged_work(
+            &conn,
+            2,
+            "superseded",
+            reading,
+            &[("colour", "bbb", 6, &[])],
+        );
+        place(&conn, 2, 1, "colour", 2);
+        seed_note(&conn, 2, "colour", 2);
+
+        folded(&conn, 2, 1);
+
+        let stands = [
+            position_slot(&conn, 1, 1, "full-color"),
+            note_slot(&conn, 1, "full-color"),
+        ]
+        .map(|slot| (slot, page_at(&conn, 1, "full-color", slot)));
+        assert_eq!(
+            stands,
+            [(slot, Some(first)); 2],
+            "{reading}, spreads {spreads:?}: the place, then the note"
+        );
+    }
+}
+
+/// **A half is not widened to its page.** The folded edition joins page 1 and
+/// the twin page 4 alone, so a place or a note on either half of page 1 has no
+/// slot there, though its page has one.
+#[test]
+fn a_half_with_no_half_on_the_twin_still_refuses_the_fold() {
+    for (what, slot) in [("progress", 1), ("progress", 2), ("note", 1), ("note", 2)] {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            "rtl",
+            &[("raw", "aaa", 8, &[]), ("full-color", "bbb", 8, &[4])],
+        );
+        seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 8, &[1])]);
+        if what == "progress" {
+            place(&conn, 2, 1, "colour", slot);
+        } else {
+            seed_note(&conn, 2, "colour", slot);
         }
 
         let why = refusal(&conn, 2, 1);
 
         assert!(
-            why.contains(&format!("work 1's `full-color` {expected}")),
-            "{what}: {why}"
-        );
-        assert_eq!(
-            spreads_on(&conn, 1, "full-color"),
-            Vec::<u32>::new(),
-            "{what}: no flag written"
+            why.contains(&format!("work 2's `colour` (1 {what})")),
+            "{what} on slot {slot}: {why}"
         );
     }
+}
+
+/// Folds a work of two editions of eight pages holding no flag, and a
+/// hand-corrected alignment pairing `a` with `b`, onto twins of these spreads.
+fn folded_onto_spreads(a: &str, b: &str, colour: &[u32], en: &[u32]) -> (Connection, Moved) {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "target",
+        "rtl",
+        &[
+            ("raw", "aaa", 8, &[]),
+            ("full-color", "bbb", 8, colour),
+            ("en-color", "ccc", 8, en),
+        ],
+    );
+    seed_paged_work(
+        &conn,
+        2,
+        "superseded",
+        "rtl",
+        &[("colour", "bbb", 8, &[]), ("en", "ccc", 8, &[])],
+    );
+    write_alignments(&conn, 2, &[("colour", "en", vec![run(a, Some(b), true)])]);
+    let moved = folded(&conn, 2, 1);
+    (conn, moved)
+}
+
+/// **A person's alignment is carried onto twins that both hold a spread it
+/// spans**, and still pairs each page with the page it did.
+#[test]
+fn a_hand_alignment_is_carried_where_both_twins_hold_the_same_spread() {
+    let (conn, moved) = folded_onto_spreads("0-6", "1-7", &[2], &[3]);
+
+    assert_eq!(
+        (moved.uncarried_alignments, alignments_on(&conn, 1)),
+        (0, vec![("full-color".to_string(), "en-color".to_string())])
+    );
+    assert_eq!(
+        [whole(1), right(2), left(2), whole(6)].map(|slot| resolves(
+            &conn,
+            1,
+            "full-color",
+            "en-color",
+            slot
+        )),
+        [whole(2), right(3), left(3), whole(7)].map(Some),
+        "each page answers the next one, a half its half"
+    );
+}
+
+/// **A person's alignment that would pair other pages on the twins, or none, is
+/// left behind and counted** (O76). A spread on one side alone leaves `0-7` and
+/// `0-7` of unequal lengths. Spreads at pages 2 and 5 even the lengths out, and
+/// pair page 3 with page 2. `0-7` against `0-6` read on neither work, or only
+/// on the twins, paired nothing it could still pair.
+#[test]
+fn a_hand_alignment_that_would_pair_other_pages_on_the_twins_is_left_and_counted() {
+    type Case<'a> = (&'a str, &'a [u32], &'a [u32]);
+    let cases: [Case<'_>; 6] = [
+        ("0-7", &[3], &[]),
+        ("0-7", &[], &[3]),
+        ("0-7", &[2], &[5]),
+        ("0-6", &[], &[]),
+        ("0-6", &[3], &[3]),
+        ("0-6", &[], &[3]),
+    ];
+    for (b, colour, en) in cases {
+        let (conn, moved) = folded_onto_spreads("0-7", b, colour, en);
+
+        assert_eq!(
+            (moved.uncarried_alignments, alignments_on(&conn, 1)),
+            (1, vec![]),
+            "0-7 against {b}, onto spreads {colour:?} and {en:?}"
+        );
+    }
+}
+
+/// **A whole-page note on a page its work joined after it was written is
+/// planned from the spread's first slot** (O244), not from the slot it holds.
+/// Written on page 3, slot 3, it answers slot 4 once pages 1 and 3 are spreads.
+/// The twin joins page 3 alone, where page 3 starts at slot 3 and the stored 3,
+/// page 2 on the folded work, is slot 2.
+#[test]
+fn a_whole_page_note_on_a_flagged_page_moves_from_the_spreads_first_slot() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "target",
+        "rtl",
+        &[("raw", "aaa", 6, &[]), ("full-color", "bbb", 6, &[3])],
+    );
+    seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 6, &[])]);
+    seed_note(&conn, 2, "colour", 3);
+    join_spread(&conn, 2, "colour", 1);
+    join_spread(&conn, 2, "colour", 3);
+    assert_eq!(
+        (
+            page_at(&conn, 2, "colour", 3),
+            page_at(&conn, 2, "colour", 4)
+        ),
+        (Some(whole(2)), Some(right(3))),
+        "the fixture: the stored slot names page 2, and page 3 starts at slot 4"
+    );
+
+    folded(&conn, 2, 1);
+
+    let slot = note_slot(&conn, 1, "full-color");
+    assert_eq!(
+        (slot, page_at(&conn, 1, "full-color", slot)),
+        (3, Some(right(3)))
+    );
 }
 
 /// **A half is a side of the scan, not a position in reading order.** The
@@ -3124,6 +3416,137 @@ fn across_reading_directions_a_half_keeps_its_side() {
         ((2, Some(left(1))), (1, Some(right(1))), 1),
         "each half keeps its side, and the alignment that cannot is counted"
     );
+}
+
+/// **Across opposite reading directions, a spread facing two whole pages must
+/// not carry and swap its halves** (O76): in LTR `1L` answers page 1 and `1R`
+/// page 2, whereas in RTL `1R` answers page 1 and `1L` page 2. A spread shared
+/// on both sides pairs `1L` with `1L` and `1R` with `1R` in either direction,
+/// and whole pages becoming shared spreads pair as they did, so both carry.
+#[test]
+fn across_reading_directions_a_one_sided_spread_is_left_and_a_shared_spread_carries() {
+    type Case<'a> = (
+        u32,
+        u32,
+        &'a [u32],
+        &'a [u32],
+        &'a [u32],
+        &'a [u32],
+        &'a str,
+        &'a str,
+        bool,
+    );
+    let cases: [Case<'_>; 4] = [
+        // One-sided spread on `from`: `1L <-> 1`, `1R <-> 2` in LTR would swap in RTL.
+        (4, 5, &[1], &[], &[1], &[], "0-3", "0-4", false),
+        // One-sided spread on `to`: `1 <-> 1L`, `2 <-> 1R` in LTR would swap in RTL.
+        (5, 4, &[], &[1], &[], &[1], "0-4", "0-3", false),
+        // Shared spread on both sides: `1L <-> 1L`, `1R <-> 1R` holds in both directions.
+        (4, 4, &[1], &[1], &[1], &[1], "0-3", "0-3", true),
+        // Whole pages becoming shared spreads on the twin: no halves swapped.
+        (4, 4, &[], &[], &[1], &[1], "0-3", "0-3", true),
+    ];
+    for (a_pages, b_pages, src_a, src_b, dst_a, dst_b, run_a, run_b, carried) in cases {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            "rtl",
+            &[
+                ("raw", "aaa", 4, &[]),
+                ("full-color", "bbb", a_pages, dst_a),
+                ("en-color", "ccc", b_pages, dst_b),
+            ],
+        );
+        seed_paged_work(
+            &conn,
+            2,
+            "superseded",
+            "ltr",
+            &[
+                ("colour", "bbb", a_pages, src_a),
+                ("en", "ccc", b_pages, src_b),
+            ],
+        );
+        write_alignments(
+            &conn,
+            2,
+            &[("colour", "en", vec![run(run_a, Some(run_b), true)])],
+        );
+
+        let moved = folded(&conn, 2, 1);
+
+        if carried {
+            assert_eq!(
+                (moved.uncarried_alignments, alignments_on(&conn, 1)),
+                (0, vec![("full-color".to_string(), "en-color".to_string())]),
+                "src {src_a:?}/{src_b:?} -> dst {dst_a:?}/{dst_b:?}: carried"
+            );
+            assert_eq!(
+                [right(1), left(1)].map(|slot| resolves(&conn, 1, "full-color", "en-color", slot)),
+                [Some(right(1)), Some(left(1))],
+                "each half still answers its own half"
+            );
+        } else {
+            assert_eq!(
+                (moved.uncarried_alignments, alignments_on(&conn, 1)),
+                (1, vec![]),
+                "src {src_a:?}/{src_b:?} -> dst {dst_a:?}/{dst_b:?}: left behind and counted"
+            );
+        }
+    }
+}
+
+/// **Across opposite reading directions, a half-bounded span must not expand
+/// and pair the other half** (O76): in LTR `0-1L` covers `[0, 1L]`, whereas in
+/// RTL it spans `[0, 1R, 1L]`, adding `(1R, 1R)` and shadowing a later run on
+/// `1R`. Both the two-run and single-run shapes are left behind and counted.
+#[test]
+fn across_reading_directions_a_half_bounded_span_that_expands_is_left_and_counted() {
+    let cases: [(&str, Vec<taiyaku_core::RunEntry>); 2] = [
+        (
+            "shadowed second run",
+            vec![
+                run("0-1L", Some("0-1L"), true),
+                run("1R-1R", Some("2-2"), true),
+            ],
+        ),
+        (
+            "single half-bounded run",
+            vec![run("0-1L", Some("0-1L"), true)],
+        ),
+    ];
+    for (label, runs) in cases {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            "rtl",
+            &[
+                ("raw", "aaa", 4, &[]),
+                ("full-color", "bbb", 4, &[1]),
+                ("en-color", "ccc", 4, &[1]),
+            ],
+        );
+        seed_paged_work(
+            &conn,
+            2,
+            "superseded",
+            "ltr",
+            &[("colour", "bbb", 4, &[1]), ("en", "ccc", 4, &[1])],
+        );
+        write_alignments(&conn, 2, &[("colour", "en", runs)]);
+
+        let moved = folded(&conn, 2, 1);
+
+        assert_eq!(
+            (moved.uncarried_alignments, alignments_on(&conn, 1)),
+            (1, vec![]),
+            "{label}: left behind and counted"
+        );
+    }
 }
 
 /// **Two copies of one note are compared where each will stand, not as
@@ -3333,14 +3756,14 @@ fn every_statement_that_places_a_slot_touches_only_its_own_row() {
 /// only a row that named a page can refuse.** `taiyaku-serve`'s
 /// `notes::validate` keeps a note stored past its edition's end on purpose.
 /// Three shapes: a note past the end on a twin that takes flags, a place past
-/// the end on a folded edition whose twin holds other flags, and the first
-/// again with a place on a page the flags split, which refuses and names that
-/// place alone.
+/// the end on a folded edition whose twin holds other flags, and the second
+/// again with a place on a half the twin does not hold, which refuses and
+/// counts that place alone.
 #[test]
 fn a_row_naming_no_page_is_carried_as_it_was_and_only_a_row_naming_one_refuses() {
     for shape in ["twin", "folded", "refused"] {
         let conn = open();
-        let twin_flags: &[u32] = if shape == "folded" { &[4] } else { &[] };
+        let twin_flags: &[u32] = if shape == "twin" { &[] } else { &[4] };
         seed_paged_work(
             &conn,
             1,
@@ -3349,24 +3772,24 @@ fn a_row_naming_no_page_is_carried_as_it_was_and_only_a_row_naming_one_refuses()
             &[("raw", "aaa", 6, &[]), ("full-color", "bbb", 6, twin_flags)],
         );
         seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 6, &[2])]);
-        if shape == "folded" {
+        if shape == "twin" {
+            insert_note(&conn, 1, 1, "01JPASTTHEEND", "full-color", 40);
+        } else {
             conn.execute(
                 "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (1, 2, 'colour', 40)",
                 [],
             )
             .expect("a place past the end of the folded edition");
-        } else {
-            insert_note(&conn, 1, 1, "01JPASTTHEEND", "full-color", 40);
         }
         if shape == "refused" {
-            place(&conn, 1, 2, "full-color", 2);
+            place(&conn, 2, 2, "colour", 2);
         }
 
         match shape {
             "refused" => {
                 let why = refusal(&conn, 2, 1);
                 assert!(why.contains("would leave 1 row(s)"), "{why}");
-                assert!(why.contains("work 1's `full-color` (1 progress)"), "{why}");
+                assert!(why.contains("work 2's `colour` (1 progress)"), "{why}");
             }
             "twin" => {
                 folded(&conn, 2, 1);
@@ -3394,13 +3817,12 @@ fn a_row_naming_no_page_is_carried_as_it_was_and_only_a_row_naming_one_refuses()
 /// **A folded edition holding no spread flags is unmeasured, and does not
 /// disagree with one that holds them.** Two copies of one archive meet on a
 /// twin holding none: `colour` measured a spread at page 2, `colour-copy` holds
-/// nothing, because a scan writes none on an archive's edition. The twin takes
-/// `[2]`. A note on the unmeasured copy on page 4 is placed under it; one on
-/// page 2 — a whole page there, half of a spread under the flags — refuses the
-/// fold.
+/// nothing, as a copy no scan has measured. The twin takes `[2]`. A note on the
+/// unmeasured copy on page 4 is placed under it, and one on page 2, a whole page
+/// there, stands on the spread's first slot.
 #[test]
 fn a_folded_edition_holding_no_flags_does_not_disagree_with_one_that_holds_them() {
-    for note_page_number in [4_u32, 2] {
+    for (note_page_number, slot, stands) in [(4_u32, 5, whole(4)), (2, 2, right(2))] {
         let conn = open();
         seed_paged_work(
             &conn,
@@ -3418,22 +3840,18 @@ fn a_folded_edition_holding_no_flags_does_not_disagree_with_one_that_holds_them(
         );
         seed_note(&conn, 2, "colour-copy", note_page_number);
 
-        if note_page_number == 4 {
-            folded(&conn, 2, 1);
-            let slot = note_slot(&conn, 1, "full-color");
-            assert_eq!(
-                (
-                    spreads_on(&conn, 1, "full-color"),
-                    slot,
-                    page_at(&conn, 1, "full-color", slot)
-                ),
-                (vec![2], 5, Some(whole(4))),
-                "the measured flag is taken and the unmeasured copy's note lands on its page"
-            );
-        } else {
-            let why = refusal(&conn, 2, 1);
-            assert!(why.contains("work 2's `colour-copy` (1 note)"), "{why}");
-        }
+        folded(&conn, 2, 1);
+
+        let landed = note_slot(&conn, 1, "full-color");
+        assert_eq!(
+            (
+                spreads_on(&conn, 1, "full-color"),
+                landed,
+                page_at(&conn, 1, "full-color", landed)
+            ),
+            (vec![2], slot, Some(stands)),
+            "the measured flag is taken and the unmeasured copy's note lands on its page"
+        );
     }
 }
 
@@ -4607,6 +5025,7 @@ fn move_refused(conn: &Connection, from: i64, into: i64) -> String {
     forbid_writes(
         conn,
         &[
+            "page_flag",
             "progress",
             "note",
             "truth_page",
@@ -5043,36 +5462,204 @@ fn a_solver_alignment_naming_the_key_goes_and_a_hand_one_is_counted() {
     );
 }
 
-/// A spread flag on the moving edition refuses; one on an edition the guest
-/// keeps does not.
+/// Moving an edition with spread flags onto a flagless twin carries its flags
+/// and resequences the twin's rows without double-resequencing the carried
+/// ones; if carrying those flags would break a target alignment, the move
+/// refuses with nothing written.
 #[test]
-fn an_edition_with_a_spread_flag_is_refused_and_nothing_is_written() {
-    let guest = |conn: &Connection, raw: &[u32], en: &[u32]| {
+fn moving_a_spread_flagged_edition_carries_its_flags_and_resequences_the_twin() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "host",
+        "rtl",
+        &[("fan", "fff", 8, &[]), ("en", "eee", 8, &[])],
+    );
+    seed_paged_work(
+        &conn,
+        2,
+        "guest",
+        "rtl",
+        &[("raw", "rrr", 8, &[3]), ("en", "eee", 8, &[2])],
+    );
+    // Reader 2 holds a place on page 4 (slot 4) and reader 1 a note on page 2
+    // (slot 2) on the flagless host, both unanchored so the stored slot is all
+    // they have; reader 1 holds a place on page 5 (slot 6) on the flagged guest.
+    place(&conn, 1, 2, "en", 4);
+    seed_note(&conn, 1, "en", 2);
+    conn.execute_batch(
+        "UPDATE progress SET at_sha256 = NULL, at_nth = NULL, at_page = NULL, at_half = NULL;
+         UPDATE note SET at_sha256 = NULL, at_nth = NULL, at_page = NULL, at_half = NULL;",
+    )
+    .expect("unanchored host rows");
+    place(&conn, 2, 1, "en", 6);
+
+    moved_edition(&conn, 2, 1);
+
+    let host_place = position_slot(&conn, 1, 2, "en");
+    let host_note = note_slot(&conn, 1, "en");
+    let guest_place = position_slot(&conn, 1, 1, "en");
+    assert_eq!(
+        (
+            spreads_on(&conn, 1, "en"),
+            spreads_on(&conn, 2, "raw"),
+            (host_place, page_at(&conn, 1, "en", host_place)),
+            (host_note, page_at(&conn, 1, "en", host_note)),
+            (guest_place, page_at(&conn, 1, "en", guest_place)),
+        ),
+        (
+            vec![2],
+            vec![3],
+            (5, Some(whole(4))),
+            (2, Some(right(2))),
+            (6, Some(whole(5))),
+        ),
+        "flags carried, host rows resequenced, carried place not placed twice, raw untouched"
+    );
+
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "host",
+        "rtl",
+        &[("fan", "fff", 8, &[]), ("en", "eee", 8, &[])],
+    );
+    seed_paged_work(
+        &conn,
+        2,
+        "guest",
+        "rtl",
+        &[("raw", "rrr", 8, &[]), ("en", "eee", 8, &[2])],
+    );
+    write_alignments(
+        &conn,
+        1,
+        &[("fan", "en", vec![run("0-7", Some("0-7"), true)])],
+    );
+
+    let why = move_refused(&conn, 2, 1);
+
+    assert!(
+        why.contains("work 1's `en` (1 alignment)"),
+        "the refusal names the broken target alignment: {why}"
+    );
+}
+
+/// Moving an edition with spread flags onto a twin holding the same scanned
+/// spreads moves its place (including on a spread half) and note cleanly.
+#[test]
+fn moving_a_spread_flagged_edition_onto_a_matching_twin_moves_cleanly() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "host",
+        "rtl",
+        &[("fan", "fff", 8, &[]), ("en", "eee", 8, &[2])],
+    );
+    seed_paged_work(
+        &conn,
+        2,
+        "guest",
+        "rtl",
+        &[("raw", "rrr", 8, &[]), ("en", "eee", 8, &[2])],
+    );
+    place(&conn, 2, 1, "en", 2);
+    seed_note(&conn, 2, "en", 5);
+
+    moved_edition(&conn, 2, 1);
+
+    let slot = position_slot(&conn, 1, 1, "en");
+    let note = note_slot(&conn, 1, "en");
+    assert_eq!(
+        (
+            spreads_on(&conn, 1, "en"),
+            (slot, page_at(&conn, 1, "en", slot)),
+            (note, page_at(&conn, 1, "en", note)),
+        ),
+        (vec![2], (2, Some(right(2))), (5, Some(whole(4)))),
+        "spread flags stand, half place and post-spread note stay on their pages"
+    );
+}
+
+/// Moving a flagless edition with an unanchored place and note onto a twin
+/// holding spread flags resequences slots accurately, including widening a
+/// whole page onto the twin's spread's first slot.
+#[test]
+fn moving_a_flagless_edition_onto_a_spread_flagged_twin_resequences_unanchored_rows() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "host",
+        "rtl",
+        &[("fan", "fff", 8, &[]), ("en", "eee", 8, &[1, 2])],
+    );
+    seed_paged_work(
+        &conn,
+        2,
+        "guest",
+        "rtl",
+        &[("raw", "rrr", 8, &[]), ("en", "eee", 8, &[])],
+    );
+    place(&conn, 2, 1, "en", 4);
+    seed_note(&conn, 2, "en", 2);
+    conn.execute_batch(
+        "UPDATE progress SET at_sha256 = NULL, at_nth = NULL, at_page = NULL, at_half = NULL;
+         UPDATE note SET at_sha256 = NULL, at_nth = NULL, at_page = NULL, at_half = NULL;",
+    )
+    .expect("unanchored guest rows");
+
+    moved_edition(&conn, 2, 1);
+
+    let slot = position_slot(&conn, 1, 1, "en");
+    let note = note_slot(&conn, 1, "en");
+    assert_eq!(
+        (
+            spreads_on(&conn, 1, "en"),
+            (slot, page_at(&conn, 1, "en", slot)),
+            (note, page_at(&conn, 1, "en", note)),
+        ),
+        (vec![1, 2], (6, Some(whole(4))), (3, Some(right(2)))),
+        "unanchored place shifts past both spreads; whole-page note widens to page 2's first slot"
+    );
+}
+
+/// Moving an edition with a place or a note on a spread half the twin does not
+/// hold still refuses with nothing written.
+#[test]
+fn moving_an_edition_with_a_row_on_a_half_the_twin_lacks_refuses() {
+    for what in ["progress", "note"] {
+        let conn = open();
         seed_paged_work(
-            conn,
+            &conn,
             1,
             "host",
             "rtl",
-            &[("fan", "fff", 8, &[]), ("en", "eee", 8, &[])],
+            &[("fan", "fff", 8, &[]), ("en", "eee", 8, &[4])],
         );
         seed_paged_work(
-            conn,
+            &conn,
             2,
             "guest",
             "rtl",
-            &[("raw", "rrr", 8, raw), ("en", "eee", 8, en)],
+            &[("raw", "rrr", 8, &[]), ("en", "eee", 8, &[1])],
         );
-        place(conn, 2, 1, "en", 5);
-    };
-    let conn = open();
-    guest(&conn, &[], &[2]);
-    let why = move_refused(&conn, 2, 1);
-    assert!(why.contains("spread"), "the refusal names the flag: {why}");
+        if what == "progress" {
+            place(&conn, 2, 1, "en", 1);
+        } else {
+            seed_note(&conn, 2, "en", 1);
+        }
 
-    let conn = open();
-    guest(&conn, &[2], &[]);
-    moved_edition(&conn, 2, 1);
-    assert_eq!(position_slot(&conn, 1, 1, "en"), 5);
+        let why = move_refused(&conn, 2, 1);
+
+        assert!(
+            why.contains(&format!("work 2's `en` (1 {what})")),
+            "{what}: {why}"
+        );
+    }
 }
 
 /// Handed one work twice, the move would copy each row onto itself and then

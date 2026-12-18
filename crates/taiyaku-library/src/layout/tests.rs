@@ -44,6 +44,32 @@ fn a_files_spreads_are_what_spread_flags_flags() {
     );
 }
 
+/// A page whose header did not read has no size: it is never a spread, takes no
+/// part in what an ordinary page is, and leaves each flag after it on its own
+/// page.
+#[test]
+fn a_page_with_no_size_moves_no_flag() {
+    let single = Some((1810, 2560));
+    let double = Some((3620, 2560));
+
+    assert_eq!(
+        [
+            Layout::of_archive(&[single, None, double, single]),
+            Layout::of_archive(&[None, None]),
+        ],
+        [
+            Layout {
+                right_to_left: false,
+                spreads: vec![2]
+            },
+            Layout {
+                right_to_left: false,
+                spreads: Vec::new()
+            },
+        ]
+    );
+}
+
 /// A column reads back as the layout it was written from, and text no scan
 /// wrote reads as none.
 #[test]

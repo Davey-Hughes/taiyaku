@@ -42206,3 +42206,89 @@ finish (`docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`,
   measured green `node` + `jsdom` counts and leaves the full-suite `browser`
   count unchanged while `positionSaves.browser.test.tsx` adds 12 passing
   Chromium cases.
+
+## Archive spread detection: CBZ and CBR at the scan (2026-12-17)
+
+The design is `docs/superpowers/specs/2026-12-15-archive-spread-detection-design.md`
+and the plan `docs/superpowers/plans/2026-12-15-archive-spread-detection.md`.
+This change reads drawn page sizes (with EXIF orientation) during CBZ and CBR
+counts under `:sizes1`, stores per-file spreads in `scan_entry.layout` via
+`taiyaku_core::spread_flags`, attaches them per file in derive while keeping
+whole-page places, notes and finished marks via `SlotOf::Widened`, cuts solver
+alignments (including chapter alignments) at spreads, withholds conflicting
+flags from editions joined by hand alignments, and carries whole-page state and
+compatible alignments across full folds and `move_edition`. It opens and closes
+O926, opens O927 (directories of loose images), and narrows O144, O395 and O871.
+
+### Rulings reversed and narrowed
+
+- **Reversed: Content matching, volume joins, decision 10 (2026-11-19).** A scan
+  previously wrote no spread flags because adding a spread shifted saved
+  positions. Positions and notes are anchored to their page (O244), and
+  `SlotOf::Widened` now maps a whole-page place or note onto a newly flagged
+  spread's first slot and keeps a volume finished on that page finished
+  (`SlotOf::reaches`) without losing it.
+- **Reversed: PDF reading, D6 (2026-12-09).** Spread detection from page sizes
+  at the scan no longer applies to PDF editions only; CBZ and CBR archives now
+  use the same `taiyaku_core::spread_flags` rule and `scan_entry.layout` column.
+- **Narrowed: "A replaced file is not a change of copy" (Content matching PR 4a,
+  "Rulings the spec does not hold").** For spread flags, a file replaced at the
+  same path with the same page count is treated as a repack and keeps its held
+  spread flags — unless its new bytes are already held in the work as another
+  file, or its old bytes still stand elsewhere in the library. A replacement
+  with a different page count takes the scan's spread flags instead. As noted in
+  the design's known limits, this check reads only what the store last saw of
+  the library (so a swap with a paused or unwalked directory, old bytes moved
+  outside any work or unhashed on an early pass, or an entry still listing the
+  old bytes can misclassify the repack).
+
+### Real-material measurements
+
+Every `taiyaku` run against `/home/davey/temp/manga-test` or `/mnt/daveynet`
+ran inside `bwrap --ro-bind` against copies of the database in scratch space,
+using release builds with the container image's feature flags
+(`rar-libarchive,pdf-hayro,avif-dav1d`, `LIBSQLITE3_FLAGS=-DSQLITE_MAX_VARIABLE_NUMBER=250000`).
+`/home/davey/temp/manga-test/library.db` kept the same SHA-256
+(`19f284ec96d9df31d4fa32f1ea04ec764d139988d9456745daf8710796beb3b2`) and full
+66,213-entry directory snapshot before and after.
+
+- **`berserk-v01` (219 pages, 469,243,574 bytes):**
+  `Berserk/Berserk - v01 (2003).cbz` recorded 9 spreads
+  `[8, 21, 58, 83, 94, 127, 150, 163, 180]` in `scan_entry.layout`, `page_flag`
+  and `GET /api/works/berserk-v01`. Driven in Playwright Chromium at `1440×900`
+  (`deviceScaleFactor: 1`) in two-page mode, page 8 drew alone spanning the full
+  viewport (`wide: true`, cell 0 `1440px`, cell 1 `0px` with
+  `aria-hidden="true"`) fetched at `?w=1536` (`1536×1086`), while its neighbours
+  paired cleanly (`6–7` before, `9–10` and `11–12` after) in two `720px` cells
+  fetched at `?w=1024` (`724×1024`).
+- **Recount on a copy of `manga-test` (local disk; 764 CBZs, 150,259 pages,
+  212.00 GB / 197.44 GiB):**
+  - `main` steady-state pass: `0.264s` (`scan --no-derive` `0.124s` + `derive`
+    `0.139s`; `structure_version = 17189`; `page_flag = 0`; `layout = NULL` on
+    all 764 zips).
+  - Branch recount (1st pass, `:sizes1`): `61.123s` (`scan --no-derive` `51.787s`
+    + `derive` `9.335s`; scan rate `67.8 ms/archive`, `2,901.5 pages/s` /
+    `0.34 ms/page`, `4,093.6 MB/s` archive-file throughput). Wrote `4,654`
+    spread flags across `631` CBZs (`133` with none, `0` with `"rtl":true`),
+    matching `631` editions across `631` works 1:1; `structure_version` moved
+    `17189` to `39354`; `0` refused folds, `0` unmoved editions, `0` dropped
+    page flags, `0` unreadable entries.
+  - Branch steady-state (2nd pass): `0.296s` (`scan --no-derive` `0.146s` +
+    `derive` `0.149s`; `0` recounts; `structure_version` unchanged at `39354`,
+    confirming O272).
+- **200-zip timing on read-only NAS mount (17 pure-CBZ directories under
+  `Manga/Volumes`; 200 CBZs, 59.494 GB / 55.408 GiB, 39,658 pages, `1,598`
+  spread pages across `178` archives, `22` with none):**
+  - Branch cold scan (`--no-derive`): `739.215s` (`12m 19.2s`; `3.70 s/archive` /
+    `3,696.1 ms/archive`, `53.6 pages/s` / `18.6 ms/page`, `80.5 MB/s`
+    archive-file throughput). Only central directories and image headers crossed
+    the wire; elapsed time is dominated by sequential per-page seek/read RTTs
+    over NFS.
+  - `main` warm central-directory-only scan: `9.055s` (`45.3 ms/archive`,
+    `4,379.7 pages/s`).
+  - Branch steady-state 2nd scan (all 17 roots in one invocation): `0.687s` (`0`
+    added, `0` updated, `0` gone).
+- **Pre-design script measurement (2026-12-15, separate from the real binary
+  runs above):** a standalone script running the same rule over all `3,337`
+  local zips of the test library flagged `6,506` of `215,199` pages across
+  `1,303` archives in `129 s` on local disk.

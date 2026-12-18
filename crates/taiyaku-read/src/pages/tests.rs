@@ -1623,9 +1623,12 @@ fn a_jpeg_xl_entry_is_a_page() {
 fn the_reader_signature_names_every_page_extension_for_zip() {
     let zip = reader_signature("zip");
 
-    assert_eq!(zip, Some(format!("zip:{}", IMAGE_EXTENSIONS.join(","))));
+    assert_eq!(
+        zip,
+        Some(format!("zip:{}:sizes1", IMAGE_EXTENSIONS.join(",")))
+    );
     assert!(
-        zip.as_deref().is_some_and(|zip| zip.ends_with(",jxl")),
+        zip.as_deref().is_some_and(|zip| zip.contains(",jxl:")),
         "{zip:?}"
     );
     assert_eq!(
@@ -1666,7 +1669,7 @@ fn the_reader_signature_names_libarchives_build_time_version_for_rar() {
     assert_eq!(
         reader_signature("rar"),
         Some(format!(
-            "rar:libarchive-{version}-rar4-cp437:{}",
+            "rar:libarchive-{version}-rar4-cp437:{}:sizes1",
             IMAGE_EXTENSIONS.join(",")
         ))
     );

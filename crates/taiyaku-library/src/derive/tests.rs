@@ -4,7 +4,8 @@ use rusqlite::Connection;
 
 use crate::progress::{Outcome, Step};
 use crate::scan::tests::{
-    SEVEN_ZIP, fixture, write_archive, write_archive_labelled, write_archive_of, write_pages,
+    DOUBLE, SEVEN_ZIP, SINGLE, fixture, write_archive, write_archive_labelled, write_archive_of,
+    write_pages, write_sized,
 };
 use crate::test_support::{Recording, Report};
 use crate::{Library, derive, scan};
@@ -6070,6 +6071,1812 @@ fn a_paused_directorys_changed_pdf_keeps_the_layout_its_work_was_written_from() 
     );
 }
 
+// --- Spreads of archives ----------------------------------------------------
+
+/// The scan that admits a CBZ flags its wide pages spreads, as it does a
+/// PDF's. Its work keeps the right-to-left default, as an archive declares no
+/// direction.
+#[test]
+fn an_archives_wide_pages_are_spreads_on_the_scan_that_admits_it() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads");
+    let cbz = tree.path().join("S/S v01.cbz");
+    write_sized(
+        &cbz,
+        &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, DOUBLE, SINGLE],
+        0,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+
+    derive::derive(&conn).expect("derive");
+
+    assert_eq!(
+        (work_at(&conn, &cbz), spreads_at(&conn, &cbz)),
+        (Some(("rtl".to_string(), 1)), vec![2, 5])
+    );
+}
+
+/// A store as builds before archive spreads leave it: the zip counted under
+/// the signature without the size reading, no layout, no flag, and a place
+/// saved on page 5. The next scan counts the file again and its derive flags
+/// page 2, under which the place, then on slot 5, still opens page 5. The
+/// derive after has nothing to write.
+#[test]
+fn a_work_scanned_before_archive_spreads_takes_them_once() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-upgrade");
+    let cbz = tree.path().join("S/S v01.cbz");
+    write_sized(
+        &cbz,
+        &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE, SINGLE],
+        0,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let signature = taiyaku_read::reader_signature("zip").expect("a zip is counted");
+    let before = signature
+        .strip_suffix(":sizes1")
+        .expect("the size reading ends the signature");
+    assert_eq!(
+        conn.execute(
+            "UPDATE scan_entry SET layout = NULL, counted_by = ?1 WHERE format = 'zip'",
+            [before],
+        ),
+        Ok(1),
+        "the fixture: the row such a build's scan wrote"
+    );
+    conn.execute("DELETE FROM page_flag", [])
+        .expect("and the edition its derive wrote, with no flag");
+    let work = the_work(&conn);
+    crate::state::put_progress(
+        &conn,
+        work,
+        1,
+        &crate::Progress {
+            edition: "raw".into(),
+            slot: 5,
+        },
+    )
+    .expect("a place on page 5");
+
+    scan::scan_root(&conn, &root).expect("the first scan after the upgrade");
+    derive::derive(&conn).expect("and its derive");
+
+    let place = crate::state::progress(&conn, work, 1).expect("reads the place")[0].slot;
+    let (edition, reading) = crate::project::layout(&conn, work, "raw")
+        .expect("reads raw")
+        .expect("raw stands");
+    assert_eq!(
+        (
+            spreads_at(&conn, &cbz),
+            place,
+            edition.member_page(place, reading).map(|at| at.page)
+        ),
+        (vec![2], 6, Some(5))
+    );
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("a second derive");
+    assert_eq!(conn.total_changes() - changes, 0, "no row changed");
+}
+
+/// A file holding a spread flag keeps the ones it holds, `taiyaku
+/// align`'s or a document's, over what the scan reads: page 4 here, where the
+/// scan has page 2. The work is left as it stands.
+#[test]
+fn an_edition_holding_spreads_keeps_them() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-held");
+    let cbz = tree.path().join("S/S v01.cbz");
+    write_sized(&cbz, &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    assert_eq!(
+        conn.execute("UPDATE page_flag SET page = 4 WHERE page = 2", []),
+        Ok(1),
+        "the fixture: the scan flagged page 2, and another measurement page 4"
+    );
+
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derive again");
+
+    assert_eq!(
+        (spreads_at(&conn, &cbz), conn.total_changes() - changes),
+        (vec![4], 0)
+    );
+}
+
+/// A spread flag belongs to the file it was measured on. An edition of one
+/// part, flagged on page 1 where the scan reads page 2, gains a part before
+/// it and one after it: each new part takes the scan's flags, and the held
+/// flag moves with its file and is not joined by the scan's. With the first
+/// part gone the rest move back.
+#[test]
+fn an_edition_that_gains_a_file_flags_it_and_moves_the_rest() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-grown");
+    let part = |n: u32| tree.path().join(format!("S/S - v01 - part{n}.cbz"));
+    write_sized(&part(2), &[SINGLE, SINGLE, DOUBLE, SINGLE], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives the one part");
+    assert_eq!(
+        conn.execute("UPDATE page_flag SET page = 1 WHERE page = 2", []),
+        Ok(1),
+        "the fixture: part 2 flagged by hand on page 1"
+    );
+    write_sized(&part(1), &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE], 10);
+    write_sized(&part(3), &[DOUBLE, SINGLE, SINGLE, SINGLE], 20);
+    scan::scan_root(&conn, &root).expect("walks the new parts");
+
+    derive::derive(&conn).expect("derives three parts");
+    let grown = spreads_at(&conn, &part(2));
+    std::fs::remove_file(part(1)).expect("part 1 goes");
+    scan::scan_root(&conn, &root).expect("walks without part 1");
+    derive::derive(&conn).expect("derives two parts");
+
+    assert_eq!(
+        [grown, spreads_at(&conn, &part(2))],
+        [vec![3, 6, 9], vec![1, 4]]
+    );
+}
+
+/// O871: of two parts, `pt 1` (5 pages) and `pt 2` (3), each with a spread
+/// flag no scan read, `pt 1` becomes `pt 3`. Only the order changes, so no copy
+/// does, and each flag moves with its file: `pt 2`'s page 2 from 7 to 2, and
+/// `pt 1`'s page 1 from 1 to 4.
+#[test]
+fn a_reorder_of_an_editions_files_moves_their_spreads() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-reordered");
+    let part = |n: u32| tree.path().join(format!("S/S v01 pt {n}.cbz"));
+    write_archive(&part(1), 5);
+    write_archive(&part(2), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 7 FROM edition;",
+    )
+    .expect("flags pt 1's page 1 and pt 2's page 2");
+    std::fs::rename(part(1), part(3)).expect("renames pt 1");
+    scan::scan_root(&conn, &root).expect("walks the rename");
+
+    let report = derive::derive(&conn).expect("derives the new order");
+
+    assert_eq!(
+        (
+            member_paths(&conn),
+            spreads_at(&conn, &part(2)),
+            report.dropped_page_flags
+        ),
+        (
+            [part(2), part(3)]
+                .map(|path| path.to_string_lossy().into_owned())
+                .to_vec(),
+            vec![2, 4],
+            0
+        )
+    );
+}
+
+/// One archive standing twice in an edition, as a store from before copies
+/// holds it, has its spreads apart, each copy named by its place among them:
+/// page 1 of the first and page 2 of the second stay theirs after ten pages
+/// arrive before both, and the copy left alone is the first.
+#[test]
+fn an_archive_that_stands_twice_keeps_each_copys_spreads() {
+    let document = |files: &[(&str, u32)], spreads: &[u32]| taiyaku_core::Sidecar {
+        taiyaku: taiyaku_core::VERSION,
+        work: taiyaku_core::Work {
+            title: "S".into(),
+            reading: taiyaku_core::Direction::RightToLeft,
+        },
+        editions: BTreeMap::from([(
+            "raw".to_string(),
+            taiyaku_core::Edition {
+                label: "raw".into(),
+                members: files
+                    .iter()
+                    .map(|&(sha256, pages)| taiyaku_core::Member {
+                        path: format!("{sha256}.cbz"),
+                        sha256: sha256.into(),
+                        pages,
+                    })
+                    .collect(),
+                spreads: spreads.to_vec(),
+                credits: Vec::new(),
+            },
+        )]),
+        hub: "raw".into(),
+        alignments: Vec::new(),
+    };
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let work = crate::import::scanned(&conn, &document(&[("aa", 4), ("aa", 4)], &[1, 6]), None)
+        .expect("imports one archive twice");
+    let spreads = |files: &[(&str, u32)]| -> Vec<u32> {
+        derive::spreads::wanted(&conn, work, &document(files, &[]))
+            .expect("reads the flags")
+            .remove("raw")
+            .expect("raw is named")
+            .into_iter()
+            .collect()
+    };
+
+    assert_eq!(
+        [
+            spreads(&[("bb", 10), ("aa", 4), ("aa", 4)]),
+            spreads(&[("aa", 4)])
+        ],
+        [vec![11, 16], vec![1]]
+    );
+}
+
+/// A file counted again at fewer pages keeps its flags on the pages it still
+/// has: one past its end would stand on the next file's page, whose own flag
+/// moves with it.
+#[test]
+fn a_held_spread_past_its_files_pages_is_dropped() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-shorter");
+    let part = |n: u32| tree.path().join(format!("S/S v01 pt {n}.cbz"));
+    write_archive(&part(1), 5);
+    write_archive(&part(2), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 4 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 7 FROM edition;
+         UPDATE scan_entry SET pages = 4 WHERE pages = 5 AND kind = 'file';",
+    )
+    .expect("flags pages 1 and 4 of pt 1 and 2 of pt 2, and pt 1 counted at 4");
+
+    derive::derive(&conn).expect("derives the count");
+
+    assert_eq!(spreads_at(&conn, &part(1)), [1, 6]);
+}
+
+/// Sizes the system failed to read on the scan before a derive leave a file
+/// with no spread, whether the edition is new with it or held a flag before it
+/// came. The next scan reads them, and the file takes them then, beside the
+/// flag `pt 1` holds; the derive after has nothing to write.
+#[test]
+fn a_file_whose_sizes_are_read_late_takes_its_spreads_then() {
+    for added in [false, true] {
+        let tree = crate::tests::tempdir("derive-cbz-spreads-late");
+        let part = |n: u32| tree.path().join(format!("S/S v01 pt {n}.cbz"));
+        write_sized(&part(1), &[SINGLE, DOUBLE, SINGLE, SINGLE], 0);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        if added {
+            derive::derive(&conn).expect("derives pt 1 alone");
+        }
+        write_sized(&part(2), &[SINGLE, SINGLE, DOUBLE, SINGLE], 10);
+        scan::scan_root(&conn, &root).expect("walks pt 2");
+        assert_eq!(
+            conn.execute(
+                "UPDATE scan_entry SET layout = NULL, counted_by = NULL
+                  WHERE rel_path = 'S/S v01 pt 2.cbz'",
+                [],
+            ),
+            Ok(1),
+            "the fixture: the row a scan leaves where the sizes did not read"
+        );
+        derive::derive(&conn).expect("derives with pt 2 unread");
+        let unread = spreads_at(&conn, &part(2));
+        scan::scan_root(&conn, &root).expect("reads pt 2's sizes");
+
+        derive::derive(&conn).expect("derives with pt 2 read");
+
+        let read = spreads_at(&conn, &part(2));
+        let changes = conn.total_changes();
+        derive::derive(&conn).expect("derives again");
+        assert_eq!(
+            (unread, read, conn.total_changes() - changes),
+            (vec![1], vec![1, 6], 0),
+            "added: {added}"
+        );
+    }
+}
+
+/// A file that holds no spread and whose scan read none is due nothing, so its
+/// edition, flagged on another file, is left as it stands.
+#[test]
+fn a_file_with_no_spread_to_take_leaves_its_edition_as_it_stands() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-none");
+    let part = |n: u32| tree.path().join(format!("S/S v01 pt {n}.cbz"));
+    write_sized(&part(1), &[SINGLE, DOUBLE, SINGLE, SINGLE], 0);
+    write_sized(&part(2), &[SINGLE; 4], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+
+    assert_eq!(
+        (spreads_at(&conn, &part(2)), conn.total_changes() - changes),
+        (vec![1], 0)
+    );
+}
+
+/// A better copy that takes an edition over is a file new to it: the old
+/// copy's flag goes, counted, and the new one shows with the spreads its own
+/// scan read.
+#[test]
+fn a_copy_that_takes_an_edition_over_shows_its_own_spreads() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-copy");
+    let foo = tree.path().join("Foo");
+    write_sized(&foo.join("Foo v01.cbz"), &[SINGLE, DOUBLE, SINGLE], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    let alone = spreads_at(&conn, &foo.join("Foo v01.cbz"));
+    let better = foo.join("Foo v01b.cbz");
+    write_sized(&better, &[SINGLE, SINGLE, SINGLE, SINGLE, DOUBLE], 10);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+
+    let report = derive::derive(&conn).expect("derives v01b");
+
+    assert_eq!(
+        member_paths(&conn),
+        [better.to_string_lossy().into_owned()],
+        "the fixture: v01b shows"
+    );
+    assert_eq!(
+        (alone, spreads_at(&conn, &better), report.dropped_page_flags),
+        (vec![1], vec![4], 1)
+    );
+}
+
+/// A part re-keyed out of an edition changes the copy it shows. The parts left
+/// keep the flags they hold, each moved with its file: `pt 3`'s page 1 from 8
+/// to 5, though `pt 1`, before the gap, is flagged too. So does `pt 3` repacked
+/// before the same derive, as it is still the same file.
+#[test]
+fn a_file_that_leaves_for_another_key_moves_the_spreads_after_it() {
+    for repacked in [false, true] {
+        let tree = crate::tests::tempdir("derive-cbz-spreads-rekeyed");
+        let part = |n: u32| tree.path().join(format!("S/S v01 pt {n}.cbz"));
+        write_archive(&part(1), 4);
+        write_archive(&part(2), 3);
+        write_archive(&part(3), 5);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        derive::derive(&conn).expect("derives");
+        conn.execute_batch(
+            "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 2 FROM edition;
+             INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 8 FROM edition;
+             INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+             VALUES (99, 'regex', 'pt 2', 'path', 'other');",
+        )
+        .expect("flags pt 1's page 2 and pt 3's page 1, and a rule keying pt 2 apart");
+        if repacked {
+            write_archive_labelled(&part(3), 5, "jpg", "repacked");
+            scan::scan_root(&conn, &root).expect("walks the repacked pt 3");
+        }
+
+        let report = derive::derive(&conn).expect("derives pt 2 apart");
+
+        assert_eq!(
+            files_by_key(&conn, the_work(&conn)),
+            [
+                ("other".to_owned(), "S v01 pt 2.cbz".to_owned()),
+                ("raw".to_owned(), "S v01 pt 1.cbz".to_owned()),
+                ("raw".to_owned(), "S v01 pt 3.cbz".to_owned()),
+            ],
+            "the fixture: one work of two editions"
+        );
+        assert_eq!(
+            (spreads_at(&conn, &part(3)), report.dropped_page_flags),
+            (vec![2, 5], 0),
+            "repacked: {repacked}"
+        );
+    }
+}
+
+/// A file whose bytes change where it stands, at the same page count, is still
+/// the same file: it keeps the spread it holds, page 1, over the one the scan
+/// reads of the new bytes, page 3, and the derive after has nothing to write.
+#[test]
+fn a_repacked_file_keeps_the_spreads_it_held() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-repacked");
+    let cbz = tree.path().join("S/S v01.cbz");
+    write_sized(&cbz, &[SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    let before = (
+        spreads_at(&conn, &cbz),
+        digest_at(&conn, root.id, "S/S v01.cbz"),
+    );
+    write_sized(&cbz, &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE], 10);
+    scan::scan_root(&conn, &root).expect("walks the repack");
+
+    let report = derive::derive(&conn).expect("derives the repack");
+
+    let kept = spreads_at(&conn, &cbz);
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        (
+            before.0,
+            before.1 == digest_at(&conn, root.id, "S/S v01.cbz"),
+            scan::tests::layouts_at(&conn, root.id, "S/S v01.cbz")
+                .0
+                .as_deref()
+        ),
+        (vec![1], false, Some(r#"{"rtl":false,"spreads":[3]}"#)),
+        "the fixture: other bytes, whose spread the scan reads on page 3"
+    );
+    assert_eq!(
+        (
+            kept,
+            report.dropped_page_flags,
+            conn.total_changes() - changes
+        ),
+        (vec![1], 0, 0)
+    );
+}
+
+/// A file of another page count in a held one's place is a new file: it takes
+/// the spread its own scan read, which stands in for the one the old file
+/// held, so none is counted as dropped.
+#[test]
+fn a_file_replaced_at_another_page_count_takes_its_own_spreads() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-recounted");
+    let cbz = tree.path().join("S/S v01.cbz");
+    write_sized(&cbz, &[SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    let before = spreads_at(&conn, &cbz);
+    write_sized(&cbz, &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE], 10);
+    scan::scan_root(&conn, &root).expect("walks the replaced file");
+
+    let report = derive::derive(&conn).expect("derives the replaced file");
+
+    assert_eq!(
+        (before, spreads_at(&conn, &cbz), report.dropped_page_flags),
+        (vec![1], vec![3], 0)
+    );
+}
+
+/// A directory of images that gains a page is a new list of pages no scan
+/// measures, so the spread it held is lost, and counted once. The archive
+/// after it keeps its own, moved by the page gained.
+#[test]
+fn a_directory_that_gains_a_page_loses_its_spreads_and_counts_them() {
+    let tree = crate::tests::tempdir("derive-dir-spreads-grown");
+    let images = tree.path().join("S/S v01 pt 1");
+    let cbz = tree.path().join("S/S v01 pt 2.cbz");
+    write_pages(&images, 4);
+    write_archive(&cbz, 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 5 FROM edition;",
+    )
+    .expect("flags page 1 of each part");
+    std::fs::write(images.join("004.jpg"), b"a fifth page").expect("adds a page");
+    scan::scan_root(&conn, &root).expect("walks the new page");
+
+    let reports = [(); 2].map(|()| derive::derive(&conn).expect("derives").dropped_page_flags);
+
+    assert_eq!(
+        member_paths(&conn),
+        [&images, &cbz].map(|path| path.to_string_lossy().into_owned()),
+        "the fixture: one edition of both parts"
+    );
+    assert_eq!((spreads_at(&conn, &images), reports), (vec![6], [1, 0]));
+}
+
+/// A spare moved to the path of the copy it stood behind is that other copy,
+/// whatever its page count: the old copy's spread goes, counted, and the one
+/// its own scan read shows.
+#[test]
+fn a_spare_moved_to_the_shown_copys_path_shows_its_own_spreads() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-swapped");
+    let foo = tree.path().join("Foo");
+    let (shown, spare) = (foo.join("Foo v01.cbz"), foo.join("Foo v01b.cbz"));
+    write_sized(&shown, &[SINGLE, DOUBLE, SINGLE], 0);
+    write_sized(&spare, &[SINGLE, SINGLE, DOUBLE], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives both");
+    let before = (
+        spreads_at(&conn, &shown),
+        spare_paths(&conn) == [spare.to_string_lossy()],
+    );
+    std::fs::rename(&spare, &shown).expect("v01b takes v01's place");
+    scan::scan_root(&conn, &root).expect("walks the move");
+
+    let report = derive::derive(&conn).expect("derives v01b alone");
+
+    assert_eq!(before, (vec![1], true), "the fixture: v01b is v01's spare");
+    assert_eq!(
+        (spreads_at(&conn, &shown), report.dropped_page_flags),
+        (vec![2], 1)
+    );
+}
+
+/// O320 for an archive: a paused directory's CBZ, changed since its work was
+/// written, is read by the layout that work was written from. Five single
+/// pages become seven with two spreads, and a second directory's edition has
+/// the work written again: the first edition still shows the five, and takes
+/// no spread of the new bytes.
+#[test]
+fn a_paused_directorys_changed_archive_keeps_the_layout_its_work_was_written_from() {
+    let one = crate::tests::tempdir("derive-cbz-held-layout-one");
+    let two = crate::tests::tempdir("derive-cbz-held-layout-two");
+    let cbz = one.path().join("X/X v01.cbz");
+    write_sized(&cbz, &[SINGLE; 5], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, one.path(), None);
+    derive::derive(&conn).expect("derive");
+    write_sized(
+        &cbz,
+        &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, DOUBLE, SINGLE],
+        10,
+    );
+    scan::scan_root(&conn, &root).expect("scans the change");
+    pause(&conn, &root);
+    let other = two.path().join("X/X v01.cbz");
+    write_sized(&other, &[SINGLE, DOUBLE, SINGLE], 20);
+    scanned_root(&conn, two.path(), Some("two"));
+
+    derive::derive(&conn).expect("derive again");
+
+    let pages: i64 = conn
+        .query_row(
+            "SELECT pages FROM member WHERE path = ?1",
+            [cbz.to_string_lossy().into_owned()],
+            |r| r.get(0),
+        )
+        .expect("the CBZ's member");
+    assert_eq!(
+        (
+            work_at(&conn, &cbz),
+            pages,
+            spreads_at(&conn, &cbz),
+            spreads_at(&conn, &other)
+        ),
+        (Some(("rtl".to_string(), 2)), 5, Vec::new(), vec![1])
+    );
+}
+
+/// Puts `from` in `to`'s place, under a stamp no walk has read, as two files
+/// written in one second can be of one size.
+fn takes_the_place_of(from: &std::path::Path, to: &std::path::Path, later: u64) {
+    std::fs::rename(from, to).expect("renames it");
+    let stamp = std::time::SystemTime::now() + std::time::Duration::from_secs(later);
+    std::fs::File::open(to)
+        .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(stamp)))
+        .expect("stamps it");
+}
+
+/// Two editions of one work swap files of one page count. Each file's bytes
+/// were the other edition's, so neither is a repack of the file whose path it
+/// takes: each edition takes the spreads the scan read of the file it now
+/// shows, or where it read none counts the one it held as dropped. The derive
+/// after has nothing to write.
+#[test]
+fn two_editions_that_swap_files_take_each_files_own_spreads() {
+    for measured in [true, false] {
+        let one = crate::tests::tempdir("derive-cbz-spreads-swap-one");
+        let two = crate::tests::tempdir("derive-cbz-spreads-swap-two");
+        let (first, second) = (
+            one.path().join("X/X v01.cbz"),
+            two.path().join("X/X v01.cbz"),
+        );
+        if measured {
+            write_sized(&first, &[SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE], 0);
+            write_sized(&second, &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE], 10);
+        } else {
+            write_archive(&first, 5);
+            write_archive(&second, 5);
+        }
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let roots = [
+            scanned_root(&conn, one.path(), None),
+            scanned_root(&conn, two.path(), Some("two")),
+        ];
+        derive::derive(&conn).expect("derives");
+        if !measured {
+            conn.execute_batch(
+                "INSERT INTO page_flag (edition_id, kind, page)
+                 SELECT id, 'spread', CASE key WHEN 'two' THEN 3 ELSE 1 END FROM edition",
+            )
+            .expect("flags no scan read");
+        }
+        let spreads = || [&first, &second].map(|file| spreads_at(&conn, file));
+        let before = (work_at(&conn, &first), spreads());
+        let aside = one.path().join("aside");
+        std::fs::rename(&first, &aside).expect("sets the first aside");
+        takes_the_place_of(&second, &first, 10);
+        takes_the_place_of(&aside, &second, 20);
+        for root in &roots {
+            scan::scan_root(&conn, root).expect("walks the swap");
+        }
+
+        let report = derive::derive(&conn).expect("derives the swap");
+
+        let after = spreads();
+        let changes = conn.total_changes();
+        derive::derive(&conn).expect("derives again");
+        assert_eq!(
+            before,
+            (Some(("rtl".to_string(), 2)), [vec![1], vec![3]]),
+            "the fixture: one work of two editions, each flagged"
+        );
+        assert_eq!(
+            (
+                after,
+                report.dropped_page_flags,
+                conn.total_changes() - changes
+            ),
+            if measured {
+                ([vec![3], vec![1]], 0, 0)
+            } else {
+                ([Vec::new(), Vec::new()], 2, 0)
+            },
+            "measured: {measured}"
+        );
+    }
+}
+
+/// Two works swap the files of an edition neither has as its hub, so each work
+/// stays at its volume and only the edition's files change places. Neither work
+/// held the other's bytes, but the old bytes of each still stand in the library,
+/// so neither file is a repack: each edition takes the spreads of the file it
+/// now shows. One pass holds both a work written before the other and one
+/// written after it, and each file takes both seats.
+#[test]
+fn two_works_that_swap_files_take_each_files_own_spreads() {
+    const ON_1: [(u32, u32); 5] = [SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE];
+    const ON_3: [(u32, u32); 5] = [SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE];
+    for (sizes, before, after) in [
+        ([ON_1, ON_3], [vec![1], vec![3]], [vec![3], vec![1]]),
+        ([ON_3, ON_1], [vec![3], vec![1]], [vec![1], vec![3]]),
+    ] {
+        let one = crate::tests::tempdir("derive-cbz-spreads-works-one");
+        let two = crate::tests::tempdir("derive-cbz-spreads-works-two");
+        let volumes = ["X/X v01.cbz", "X/X v02.cbz"];
+        for (volume, seed) in volumes.iter().zip([0, 10]) {
+            write_sized(&one.path().join(volume), &[SINGLE; 6], seed);
+        }
+        let [first, second] = volumes.map(|volume| two.path().join(volume));
+        write_sized(&first, &sizes[0], 20);
+        write_sized(&second, &sizes[1], 30);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        scanned_root(&conn, one.path(), None);
+        let root = scanned_root(&conn, two.path(), Some("two"));
+        derive::derive(&conn).expect("derives");
+        let spreads = || [&first, &second].map(|file| spreads_at(&conn, file));
+        let works = || [&first, &second].map(|file| work_at(&conn, file));
+        assert_eq!(
+            (spreads(), works()),
+            (before, [(); 2].map(|()| Some(("rtl".to_string(), 2)))),
+            "the fixture: two works of two editions, each `two` flagged by its scan"
+        );
+        let aside = two.path().join("aside");
+        std::fs::rename(&first, &aside).expect("sets the first aside");
+        takes_the_place_of(&second, &first, 10);
+        takes_the_place_of(&aside, &second, 20);
+        scan::scan_root(&conn, &root).expect("walks the swap");
+
+        let report = derive::derive(&conn).expect("derives the swap");
+
+        let swapped = spreads();
+        let changes = conn.total_changes();
+        derive::derive(&conn).expect("derives again");
+        assert_eq!(
+            (
+                swapped,
+                report.dropped_page_flags,
+                conn.total_changes() - changes
+            ),
+            (after, 0, 0)
+        );
+    }
+}
+
+/// A file is written anew at its path while the one it was made from is kept as
+/// another volume. The old bytes still stand, so the new file is not the old one
+/// repacked where it stood: it takes the spread its own scan read, and the file
+/// kept takes its own with it.
+#[test]
+fn a_repack_whose_original_is_kept_takes_its_own_spreads() {
+    let one = crate::tests::tempdir("derive-cbz-spreads-kept-one");
+    let two = crate::tests::tempdir("derive-cbz-spreads-kept-two");
+    write_sized(&one.path().join("X/X v01.cbz"), &[SINGLE; 6], 0);
+    let file = two.path().join("X/X v01.cbz");
+    write_sized(&file, &[SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, one.path(), None);
+    let root = scanned_root(&conn, two.path(), Some("two"));
+    derive::derive(&conn).expect("derives");
+    let before = spreads_at(&conn, &file);
+    let kept = two.path().join("Y/Y v01.cbz");
+    std::fs::create_dir_all(two.path().join("Y")).expect("mkdir");
+    std::fs::rename(&file, &kept).expect("keeps the original");
+    let new = two.path().join("new");
+    write_sized(&new, &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE], 20);
+    takes_the_place_of(&new, &file, 10);
+    scan::scan_root(&conn, &root).expect("walks both");
+
+    let report = derive::derive(&conn).expect("derives both");
+
+    let after = [&file, &kept].map(|file| spreads_at(&conn, file));
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        (
+            before,
+            after,
+            report.dropped_page_flags,
+            conn.total_changes() - changes
+        ),
+        (vec![1], [vec![3], vec![1]], 0, 0)
+    );
+}
+
+/// One edition's file takes the place of another's in the same work, and the
+/// file that stood there is gone. Nothing of the old bytes is left to say the
+/// file moved, but the work held the new ones as its other edition's, so the
+/// file shows its own spread there.
+#[test]
+fn a_file_moved_from_another_edition_shows_its_own_spreads() {
+    let one = crate::tests::tempdir("derive-cbz-spreads-moved-one");
+    let two = crate::tests::tempdir("derive-cbz-spreads-moved-two");
+    let (first, second) = (
+        one.path().join("X/X v01.cbz"),
+        two.path().join("X/X v01.cbz"),
+    );
+    write_sized(&first, &[SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE], 0);
+    write_sized(&second, &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = [
+        scanned_root(&conn, one.path(), None),
+        scanned_root(&conn, two.path(), Some("two")),
+    ];
+    derive::derive(&conn).expect("derives");
+    let before = (work_at(&conn, &first), spreads_at(&conn, &first));
+    takes_the_place_of(&second, &first, 10);
+    for root in &roots {
+        scan::scan_root(&conn, root).expect("walks the move");
+    }
+
+    derive::derive(&conn).expect("derives the move");
+
+    let after = spreads_at(&conn, &first);
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        (before, after, conn.total_changes() - changes),
+        ((Some(("rtl".to_string(), 2)), vec![1]), vec![3], 0)
+    );
+}
+
+/// A spare of one part's page count takes that part's path. Its bytes were
+/// another copy's, so the part's spread goes, counted, the spare shows its own
+/// in its place, and the other part keeps the one it holds.
+#[test]
+fn a_spare_that_takes_a_parts_path_shows_its_own_spreads() {
+    let tree = crate::tests::tempdir("derive-cbz-spreads-spare-part");
+    let part = |n: u32| tree.path().join(format!("S/S v01 pt {n}.cbz"));
+    let spare = tree.path().join("S/S v01.cbz");
+    write_sized(&part(1), &[SINGLE, DOUBLE, SINGLE], 0);
+    write_sized(&part(2), &[SINGLE, SINGLE, DOUBLE], 10);
+    write_sized(&spare, &[SINGLE, SINGLE, DOUBLE], 20);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    let before = (
+        spreads_at(&conn, &part(2)),
+        spare_paths(&conn) == [spare.to_string_lossy()],
+    );
+    takes_the_place_of(&spare, &part(1), 10);
+    scan::scan_root(&conn, &root).expect("walks the move");
+
+    let report = derive::derive(&conn).expect("derives the move");
+
+    let after = spreads_at(&conn, &part(2));
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        before,
+        (vec![1, 5], true),
+        "the fixture: two parts and a spare"
+    );
+    assert_eq!(
+        (
+            after,
+            report.dropped_page_flags,
+            conn.total_changes() - changes
+        ),
+        (vec![2, 5], 1, 0)
+    );
+}
+
+/// An alignment from edition `from` to `to` of the runs given as a document
+/// spells them, `None` pairing its pages with none.
+fn aligned(
+    from: &str,
+    to: &str,
+    by: taiyaku_core::Source,
+    runs: &[(&str, Option<&str>)],
+) -> taiyaku_core::Alignment {
+    let span = |text: &str| taiyaku_core::SlotSpan::parse(text).expect("a span");
+    taiyaku_core::Alignment {
+        from: from.into(),
+        to: to.into(),
+        by,
+        solver: None,
+        quality: None,
+        runs: runs
+            .iter()
+            .map(|&(a, b)| taiyaku_core::RunEntry {
+                a: span(a),
+                b: b.map(span),
+                margin: None,
+                by: None,
+                note: None,
+            })
+            .collect(),
+    }
+}
+
+/// Stores `alignments` as all that `work` holds.
+fn align(conn: &Connection, work: i64, alignments: &[taiyaku_core::Alignment]) {
+    let mut doc = crate::project::sidecar(conn, work).expect("projects");
+    doc.alignments = alignments.to_vec();
+    crate::state::put_alignments(conn, work, &doc).expect("stores the alignments");
+}
+
+/// One work of a CBZ edition per entry of `editions`, its key and its pages'
+/// sizes, each in a directory of its own, holding no spread flag: how the scan
+/// that first reads the sizes leaves a library, for the next derive to flag.
+/// Answers the directories, the work and each edition's file.
+fn unflagged(
+    conn: &Connection,
+    editions: &[(&str, &[(u32, u32)])],
+) -> (Vec<crate::tests::TempDir>, i64, Vec<std::path::PathBuf>) {
+    let mut trees = Vec::new();
+    let mut files = Vec::new();
+    for (seed, (key, sizes)) in (0..).step_by(50).zip(editions) {
+        let tree = crate::tests::tempdir(&format!("derive-unflagged-{key}"));
+        let file = tree.path().join("X/X v01.cbz");
+        write_sized(&file, sizes, seed);
+        scanned_root(conn, tree.path(), Some(key));
+        trees.push(tree);
+        files.push(file);
+    }
+    derive::derive(conn).expect("derives the work");
+    conn.execute("DELETE FROM page_flag", [])
+        .expect("clears the flags");
+    (trees, the_work(conn), files)
+}
+
+/// A hand-made alignment that would not read under the flags the scan has for
+/// its two editions keeps them off both, and stands as it was. The work's third
+/// edition takes its own.
+#[test]
+fn flags_that_would_break_a_hand_alignment_are_withheld() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (_trees, work, files) = unflagged(
+        &conn,
+        &[
+            ("en", &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE]),
+            ("ja", &[SINGLE, SINGLE, DOUBLE, DOUBLE, SINGLE]),
+            ("fan", &[SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE]),
+        ],
+    );
+    let hand = [aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Hand,
+        &[("0-4", Some("0-4"))],
+    )];
+    align(&conn, work, &hand);
+
+    derive::derive(&conn).expect("derives the flags");
+
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        (
+            [0, 1, 2].map(|at: usize| spreads_at(&conn, &files[at])),
+            conn.total_changes() - changes
+        ),
+        ([vec![], vec![], vec![1]], 0)
+    );
+    assert_eq!(doc.alignments, hand);
+    assert!(doc.runs_of(&hand[0]).is_ok());
+}
+
+/// A pair whose flags are withheld takes no write on the next derive, and takes
+/// its flags on the one after its hand-made alignment is deleted.
+#[test]
+fn a_withheld_pair_takes_its_flags_once_its_hand_alignment_is_gone() {
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let (_trees, work, files) = unflagged(
+        &conn,
+        &[
+            ("en", &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE]),
+            ("ja", &[SINGLE, DOUBLE, SINGLE, DOUBLE, SINGLE]),
+        ],
+    );
+    let spreads = |conn: &Connection| [0, 1].map(|at: usize| spreads_at(conn, &files[at]));
+    let hand = aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Hand,
+        &[("0-4", Some("0-4"))],
+    );
+    align(&conn, work, &[hand]);
+    derive::derive(&conn).expect("derives with the alignment");
+    let withheld = spreads(&conn);
+
+    let (commits, settled) = commits_during(&mut conn, derive::derive);
+    settled.expect("derives again");
+    align(&conn, work, &[]);
+    derive::derive(&conn).expect("derives without the alignment");
+
+    assert_eq!(
+        (withheld, commits, spreads(&conn)),
+        ([vec![], vec![]], 0, [vec![2], vec![1, 3]])
+    );
+}
+
+/// A document's alignment by the solver, which no join wants, is cut where the
+/// scan flags a page of one side alone. That pair is unpaired and the rest of
+/// its run stays, without the margin measured over the whole of it; another run
+/// keeps its own, and the figures are counted again.
+#[test]
+fn a_documents_solver_alignment_is_cut_and_not_lost() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (trees, work, files) = unflagged(
+        &conn,
+        &[
+            (
+                "en",
+                &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE, SINGLE],
+            ),
+            ("ja", &[SINGLE; 6]),
+        ],
+    );
+    let mut doc = crate::project::sidecar(&conn, work).expect("projects");
+    let solver = Some(taiyaku_core::SolverInfo {
+        hash: "dhash-16".into(),
+        floor: 0.75,
+    });
+    let mut solved = aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Solver,
+        &[("0-3", Some("0-3")), ("4", None), ("5-6", Some("4-5"))],
+    );
+    solved.solver.clone_from(&solver);
+    solved.runs[0].margin = Some(0.25);
+    solved.runs[2].margin = Some(0.5);
+    doc.alignments = vec![solved];
+    assert_eq!(
+        crate::import::sidecar(&conn, &doc, &trees[0].path().join("taiyaku.json")),
+        Ok(work),
+        "the fixture: the document is the scanned work's"
+    );
+
+    derive::derive(&conn).expect("derives the flags");
+
+    let mut cut = aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Solver,
+        &[
+            ("0-1", Some("0-1")),
+            ("2", None),
+            ("3", Some("3")),
+            ("4", None),
+            ("5-6", Some("4-5")),
+        ],
+    );
+    cut.solver = solver;
+    cut.runs[4].margin = Some(0.5);
+    cut.quality = Some(taiyaku_core::Quality {
+        verdict: taiyaku_core::Verdict::Fragmented,
+        slots: 8,
+        paired: 5,
+        avg_run: 1.66667,
+    });
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    assert_eq!(
+        (spreads_at(&conn, &files[0]), &doc.alignments),
+        (vec![2], &vec![cut])
+    );
+    assert!(doc.runs_of(&doc.alignments[0]).is_ok());
+    assert_eq!(doc.quality_of("en", "ja"), doc.alignments[0].quality);
+}
+
+/// The page of `ja` each of `en`'s first `pages` pages pairs with in `doc`.
+fn partners(doc: &taiyaku_core::Sidecar, pages: u32) -> Vec<Option<u32>> {
+    (0..pages)
+        .map(|page| taiyaku_core::resolve(doc, "en", "ja", page).map(|slot| slot.page))
+        .collect()
+}
+
+/// Eight pages of each edition, of which the scan reads page 1 of `en` and page
+/// 5 of `ja` as spreads: a run over them all still covers nine slots on each
+/// side, and pairs `en`'s pages 2 to 4 with `ja`'s 3 to 5.
+const EVENED: [(&str, &[(u32, u32)]); 2] = [
+    (
+        "en",
+        &[
+            SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE, SINGLE, SINGLE, SINGLE,
+        ],
+    ),
+    (
+        "ja",
+        &[
+            SINGLE, SINGLE, SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE,
+        ],
+    ),
+];
+
+/// A hand-made alignment that would read under the scan's flags, but pair other
+/// pages, keeps them off both its editions as one that would not read does, and
+/// the next derive writes nothing.
+#[test]
+fn flags_that_would_shift_a_hand_alignment_are_withheld() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (_trees, work, files) = unflagged(&conn, &EVENED);
+    let through = [("0-7", Some("0-7"))];
+    let hand = [aligned("en", "ja", taiyaku_core::Source::Hand, &through)];
+    align(&conn, work, &hand);
+
+    derive::derive(&conn).expect("derives the flags");
+
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        (
+            [0, 1].map(|at: usize| spreads_at(&conn, &files[at])),
+            partners(&doc, 8),
+            conn.total_changes() - changes
+        ),
+        (
+            [vec![], vec![]],
+            (0..8).map(Some).collect::<Vec<Option<u32>>>(),
+            0
+        )
+    );
+    assert_eq!(doc.alignments, hand);
+}
+
+/// A document's solver alignment, which no join wants, is cut where the scan's
+/// flags would leave it reading but pair other pages: both flags are written,
+/// their two pages are unpaired, every other page pairs as it did, and the next
+/// derive writes nothing.
+#[test]
+fn a_documents_solver_alignment_the_flags_would_shift_is_cut() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (trees, work, files) = unflagged(&conn, &EVENED);
+    let mut doc = crate::project::sidecar(&conn, work).expect("projects");
+    let through = [("0-7", Some("0-7"))];
+    doc.alignments = vec![aligned("en", "ja", taiyaku_core::Source::Solver, &through)];
+    assert_eq!(
+        crate::import::sidecar(&conn, &doc, &trees[0].path().join("taiyaku.json")),
+        Ok(work),
+        "the fixture: the document is the scanned work's"
+    );
+
+    derive::derive(&conn).expect("derives the flags");
+
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(
+        (
+            [0, 1].map(|at: usize| spreads_at(&conn, &files[at])),
+            partners(&doc, 8),
+            conn.total_changes() - changes
+        ),
+        (
+            [vec![1], vec![5]],
+            vec![
+                Some(0),
+                None,
+                Some(2),
+                Some(3),
+                Some(4),
+                None,
+                Some(6),
+                Some(7)
+            ],
+            0
+        )
+    );
+    assert_eq!(doc.quality_of("en", "ja"), doc.alignments[0].quality);
+}
+
+/// An alignment that did not read before the flags is left as it is, as they
+/// are not what stopped it: sides of unequal page counts, a page past the end,
+/// and an edition the work does not hold.
+#[test]
+fn an_alignment_no_flag_stopped_is_left_as_it_is() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (_trees, work, files) = unflagged(
+        &conn,
+        &[
+            ("en", &[SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE]),
+            ("ja", &[SINGLE; 5]),
+        ],
+    );
+    let unread = [
+        ("ja", &[("0-4", Some("0-3"))][..]),
+        ("ja", &[("0-4", Some("0-4")), ("5-6", None)]),
+        ("gone", &[("0-4", Some("0-4"))]),
+    ]
+    .map(|(to, runs)| aligned("en", to, taiyaku_core::Source::Solver, runs));
+    align(&conn, work, &unread);
+
+    derive::derive(&conn).expect("derives the flags");
+
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    assert_eq!(
+        (spreads_at(&conn, &files[0]), doc.alignments),
+        (vec![2], unread.to_vec())
+    );
+}
+
+/// What picking another copy of `ja` leaves ([`picked_beside`]).
+struct Picked {
+    /// `ja`'s spreads, and the work's alignments, after the pick's derive.
+    spreads: Vec<i64>,
+    alignments: Vec<taiyaku_core::Alignment>,
+    /// How many alignments that derive dropped.
+    dropped: usize,
+    /// How many transactions the derive after it committed.
+    commits: usize,
+}
+
+/// `en`, four pages with a spread on page 1, and `ja`, which shows a copy of
+/// five single pages, with `alignment` between them. A person picks `ja`'s other
+/// copy, of five pages with a spread on page 3, and two derives follow.
+fn picked_beside(alignment: &taiyaku_core::Alignment) -> Picked {
+    let trees = ["en", "ja"].map(|key| crate::tests::tempdir(&format!("derive-picked-{key}")));
+    let shown = trees[1].path().join("X/X v01.cbz");
+    let picked = trees[1].path().join("X/X v01b.cbz");
+    write_sized(
+        &trees[0].path().join("X/X v01.cbz"),
+        &[SINGLE, DOUBLE, SINGLE, SINGLE],
+        0,
+    );
+    write_sized(&shown, &[SINGLE; 5], 50);
+    write_sized(&picked, &[SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE], 100);
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    scanned_root(&conn, trees[0].path(), Some("en"));
+    let root = scanned_root(&conn, trees[1].path(), Some("ja"));
+    derive::derive(&conn).expect("derives the work");
+    let work = the_work(&conn);
+    assert_eq!(
+        spare_paths(&conn),
+        [picked.to_string_lossy()],
+        "the fixture: the other copy is the spare"
+    );
+    align(&conn, work, std::slice::from_ref(alignment));
+    let digest = digest_at(&conn, root.id, "X/X v01b.cbz").expect("hashed");
+    crate::copies::put_pick(&conn, &digest, Some(1), &[]).expect("picks the other copy");
+
+    let report = derive::derive(&conn).expect("derives the pick");
+
+    let spreads = spreads_at(&conn, &picked);
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    assert_eq!(
+        spare_paths(&conn),
+        [shown.to_string_lossy()],
+        "the fixture: the picked copy shows"
+    );
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+    Picked {
+        spreads,
+        alignments: doc.alignments,
+        dropped: report.dropped_alignments,
+        commits,
+    }
+}
+
+/// A solver's alignment of a copy its edition no longer shows is dropped by the
+/// derive that shows the other, so it keeps no flag off that copy: the copy has
+/// its spread after that derive, and the next commits nothing.
+#[test]
+fn a_picked_copy_takes_its_flags_over_the_old_copys_solver_alignment() {
+    let solver = taiyaku_core::Source::Solver;
+
+    let picked = picked_beside(&aligned("en", "ja", solver, &[("0-3", Some("0-4"))]));
+
+    assert_eq!(
+        (
+            picked.spreads,
+            picked.alignments,
+            picked.dropped,
+            picked.commits
+        ),
+        (vec![3], vec![], 1, 0)
+    );
+}
+
+/// No derive drops an alignment a person made, or a solver's holding a run they
+/// corrected, when its edition shows another copy, so it still keeps that copy's
+/// flags off, stands as it was, and the next derive commits nothing.
+#[test]
+fn a_picked_copys_flags_are_withheld_for_an_alignment_a_person_answers_for() {
+    use taiyaku_core::Source::{Hand, Solver};
+    let through = [("0-3", Some("0-4"))];
+    let mut corrected = aligned("en", "ja", Solver, &through);
+    corrected.runs[0].by = Some(Hand);
+    for alignment in [aligned("en", "ja", Hand, &through), corrected] {
+        let picked = picked_beside(&alignment);
+
+        assert_eq!(
+            (
+                picked.spreads,
+                picked.alignments,
+                picked.dropped,
+                picked.commits
+            ),
+            (vec![], vec![alignment], 0, 0)
+        );
+    }
+}
+
+/// An edition of [`paged`]: its key, its files as digest and page count, and its
+/// spread pages.
+type Paged<'a> = (&'a str, &'a [(&'a str, u32)], &'a [u32]);
+
+/// A document of `editions` and no alignment.
+fn paged(editions: &[Paged<'_>]) -> taiyaku_core::Sidecar {
+    taiyaku_core::Sidecar {
+        taiyaku: taiyaku_core::VERSION,
+        work: taiyaku_core::Work {
+            title: "S".into(),
+            reading: taiyaku_core::Direction::RightToLeft,
+        },
+        editions: editions
+            .iter()
+            .map(|&(key, files, spreads)| {
+                let members = files
+                    .iter()
+                    .map(|&(sha256, pages)| taiyaku_core::Member {
+                        path: format!("{sha256}.cbz"),
+                        sha256: sha256.into(),
+                        pages,
+                    })
+                    .collect();
+                let edition = taiyaku_core::Edition {
+                    label: key.into(),
+                    members,
+                    spreads: spreads.to_vec(),
+                    credits: Vec::new(),
+                };
+                (key.to_string(), edition)
+            })
+            .collect(),
+        hub: "en".into(),
+        alignments: Vec::new(),
+    }
+}
+
+/// The spreads [`derive::spreads::wanted`] answers for edition `key` of `doc`.
+fn wanted_at(conn: &Connection, work: i64, doc: &taiyaku_core::Sidecar, key: &str) -> Vec<u32> {
+    derive::spreads::wanted(conn, work, doc)
+        .expect("reads the flags")
+        .remove(key)
+        .expect("the document names the edition")
+        .into_iter()
+        .collect()
+}
+
+/// `en` holds a spread on page 1, in its first file, and the scan reads one on
+/// page 6, in its second. An alignment whose pairs that page changes keeps the
+/// flag off where a person made it or corrected a run, and where the cut could
+/// not give its pairs back: one naming half a page, one whose run has more pages
+/// on one side, and one whose slots pair other pages than its ends do. `en` takes
+/// the flag where the cut can, where the alignment pairs as it did, and where it
+/// did not read before.
+#[test]
+fn flags_are_withheld_only_where_the_cut_cannot_keep_an_alignment() {
+    use taiyaku_core::Source::{Hand, Solver};
+    let mut corrected = aligned("en", "ja", Solver, &[("0-7", Some("0-7"))]);
+    corrected.runs[0].by = Some(Hand);
+    let through = &[("0-7", Some("0-7"))][..];
+    // The pages `ja` has, its spread where it holds one, the alignment, and
+    // whether `en` takes page 6.
+    let cases = [
+        (8, Some(1), aligned("en", "ja", Solver, through), true),
+        (
+            8,
+            None,
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[("0-1", Some("0-1")), ("2-7", Some("2-7"))],
+            ),
+            true,
+        ),
+        (8, Some(1), aligned("en", "ja", Hand, through), false),
+        (8, Some(1), corrected, false),
+        (
+            9,
+            None,
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[("0-1R", Some("0-1")), ("1L-7", Some("2-8"))],
+            ),
+            false,
+        ),
+        (
+            8,
+            Some(1),
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[("0-1L", Some("0-1L")), ("2-7", Some("2-7"))],
+            ),
+            true,
+        ),
+        (
+            8,
+            Some(1),
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[("0-1R", Some("0-1R")), ("1L-7", Some("1L-7"))],
+            ),
+            false,
+        ),
+        (
+            8,
+            Some(1),
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[("1R-1R", Some("1R-1R")), ("2-7", Some("2-7"))],
+            ),
+            false,
+        ),
+        (
+            8,
+            Some(1),
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[("1L-1L", Some("1L-1L")), ("2-7", Some("2-7"))],
+            ),
+            false,
+        ),
+        (
+            9,
+            None,
+            aligned(
+                "en",
+                "ja",
+                Solver,
+                &[
+                    ("0-0", Some("0-0")),
+                    ("1R-1L", Some("1-2")),
+                    ("2-7", Some("3-8")),
+                ],
+            ),
+            false,
+        ),
+        (
+            9,
+            None,
+            aligned("en", "ja", Solver, &[("0-7", Some("0-8"))]),
+            false,
+        ),
+        (8, Some(3), aligned("en", "ja", Solver, through), false),
+        (
+            8,
+            Some(1),
+            aligned("en", "ja", Hand, &[("0-5", Some("0-5"))]),
+            true,
+        ),
+        (8, None, aligned("en", "ja", Hand, through), true),
+    ];
+    for (pages, held, alignment, takes) in cases {
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let en = [("e1", 4), ("e2", 4)];
+        let ja = [("j1", pages)];
+        let held: Vec<u32> = held.into_iter().collect();
+        let work = crate::import::scanned(
+            &conn,
+            &paged(&[("en", &en, &[1]), ("ja", &ja, &held)]),
+            None,
+        )
+        .expect("imports the work");
+        align(&conn, work, std::slice::from_ref(&alignment));
+
+        let scanned = paged(&[("en", &en, &[6]), ("ja", &ja, &[])]);
+
+        assert_eq!(
+            wanted_at(&conn, work, &scanned, "en"),
+            if takes { vec![1, 6] } else { vec![1] },
+            "{pages} pages of ja, {held:?} a spread: {alignment:?}"
+        );
+    }
+}
+
+/// A solver alignment produced by `joins::solved` can end a paired run on a
+/// shared spread (`end.half = Some(last)`). When a later derive delivers a new
+/// spread on another run, that spread is written and the alignment is recut
+/// cleanly, while a genuine half-page alignment still withholds the new spread.
+#[test]
+fn a_solver_alignment_ending_on_a_shared_spread_is_recut_when_a_later_spread_arrives() {
+    use taiyaku_core::{Direction, Half, PageRange, Source};
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let en_tree = crate::tests::tempdir("derive-shared-spread-recut-en");
+    let ja_tree = crate::tests::tempdir("derive-shared-spread-recut-ja");
+    let e1 = en_tree.path().join("S/S v01 part 1.cbz");
+    let e2 = en_tree.path().join("S/S v01 part 2.cbz");
+    let j1 = ja_tree.path().join("S/S v01.cbz");
+    write_sized(&e1, &[SINGLE, DOUBLE, SINGLE, SINGLE], 0);
+    write_sized(&e2, &[SINGLE, SINGLE, DOUBLE, SINGLE], 10);
+    write_sized(
+        &j1,
+        &[
+            SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE, SINGLE, SINGLE, SINGLE,
+        ],
+        20,
+    );
+    let en_root = scanned_root(&conn, en_tree.path(), Some("en"));
+    scanned_root(&conn, ja_tree.path(), Some("ja"));
+    let late_layout: String = conn
+        .query_row(
+            "SELECT layout FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![en_root.id, "S/S v01 part 2.cbz"],
+            |r| r.get(0),
+        )
+        .expect("e2 layout scanned");
+    conn.execute(
+        "UPDATE scan_entry SET layout = NULL WHERE root_id = ?1 AND rel_path = ?2",
+        rusqlite::params![en_root.id, "S/S v01 part 2.cbz"],
+    )
+    .expect("clears e2 layout before first derive");
+    derive::derive(&conn).expect("initial derive");
+
+    let work = the_work(&conn);
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    assert_eq!(doc.editions["en"].spreads, vec![1]);
+    assert_eq!(doc.editions["ja"].spreads, vec![1]);
+
+    let solved = derive::joins::solved(
+        &[
+            (PageRange::new(0, 1), PageRange::new(0, 1)),
+            (PageRange::new(2, 7), PageRange::new(2, 7)),
+        ],
+        ("en", &doc.editions["en"]),
+        ("ja", &doc.editions["ja"]),
+        Direction::RightToLeft,
+        None,
+    );
+    assert_eq!(
+        solved.runs[0].a.end.half,
+        Some(Half::Left),
+        "fixture: joins::solved names the last half on the shared spread"
+    );
+    align(&conn, work, &[solved]);
+
+    conn.execute(
+        "UPDATE scan_entry SET layout = ?1 WHERE root_id = ?2 AND rel_path = ?3",
+        rusqlite::params![late_layout, en_root.id, "S/S v01 part 2.cbz"],
+    )
+    .expect("restores e2 layout");
+    derive::derive(&conn).expect("derives late spread");
+
+    let after = crate::project::sidecar(&conn, work).expect("projects after recut");
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derives again");
+    assert_eq!(after.editions["en"].spreads, vec![1, 6]);
+    assert_eq!(after.editions["ja"].spreads, vec![1]);
+    assert_eq!(after.alignments.len(), 1);
+    assert!(
+        after.runs_of(&after.alignments[0]).is_ok(),
+        "recut alignment reads: {:?}",
+        after.runs_of(&after.alignments[0])
+    );
+    assert_eq!(
+        partners(&after, 8),
+        vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            None,
+            Some(7),
+        ]
+    );
+    assert_eq!(after.quality_of("en", "ja"), after.alignments[0].quality);
+    assert_eq!(conn.total_changes() - changes, 0, "second derive is quiet");
+
+    // Control: a genuine half-page solver alignment still withholds the new spread.
+    let half_lib = Library::open_in_memory().expect("open");
+    let half_conn = half_lib.conn();
+    let en = [("e1", 4), ("e2", 4)];
+    let ja = [("j1", 9)];
+    let half_work = crate::import::scanned(
+        &half_conn,
+        &paged(&[("en", &en, &[1]), ("ja", &ja, &[])]),
+        None,
+    )
+    .expect("imports");
+    let half_aligned = aligned(
+        "en",
+        "ja",
+        Source::Solver,
+        &[("0-1R", Some("0-1")), ("1L-7", Some("2-8"))],
+    );
+    align(&half_conn, half_work, &[half_aligned]);
+    let scanned = paged(&[("en", &en, &[6]), ("ja", &ja, &[])]);
+    assert_eq!(wanted_at(&half_conn, half_work, &scanned, "en"), vec![1]);
+}
+
+/// An alignment that did not read holds no flag off: `en` holds a spread on page
+/// 1, and the one the scan reads on `ja`'s lets a hand-made alignment of the two
+/// read.
+#[test]
+fn flags_that_let_an_alignment_read_are_written() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let editions = |ja: &[u32]| paged(&[("en", &[("e", 5)], &[1]), ("ja", &[("j", 5)], ja)]);
+    let work = crate::import::scanned(&conn, &editions(&[]), None).expect("imports the work");
+    let through = [("0-4", Some("0-4"))];
+    let hand = aligned("en", "ja", taiyaku_core::Source::Hand, &through);
+    align(&conn, work, &[hand]);
+
+    assert_eq!(wanted_at(&conn, work, &editions(&[1]), "ja"), [1]);
+}
+
+/// A work is asked for its alignments only where the scan adds a flag to it, so
+/// a derive over a library holding all of its own reads none.
+#[test]
+fn a_work_due_no_flag_is_not_asked_for_its_alignments() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let held = paged(&[("en", &[("e", 5)], &[2]), ("ja", &[("j", 5)], &[])]);
+    let work = crate::import::scanned(&conn, &held, None).expect("imports the work");
+    let due = paged(&[("en", &[("e", 5)], &[2]), ("ja", &[("j", 5)], &[3])]);
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&asked);
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if let AuthAction::Read {
+            table_name: "alignment",
+            ..
+        } = context.action
+        {
+            seen.store(true, Ordering::SeqCst);
+        }
+        Authorization::Allow
+    }))
+    .expect("hooks");
+
+    let read = [&held, &due].map(|doc| {
+        asked.store(false, Ordering::SeqCst);
+        derive::spreads::wanted(&conn, work, doc).expect("reads the flags");
+        asked.load(Ordering::SeqCst)
+    });
+
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .expect("unhooks");
+    assert_eq!(read, [false, true]);
+}
+
+/// A solver's alignment the scan's flags leave for the cut is not cut where one
+/// of its editions shows another copy: the derive solves it again or drops it,
+/// so a cut would be written for nothing.
+#[test]
+fn an_alignment_of_a_copy_no_longer_shown_is_not_cut() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let en = ("en", &[("e", 4)][..], &[][..]);
+    let held = paged(&[en, ("ja", &[("j", 4)], &[])]);
+    let work = crate::import::scanned(&conn, &held, None).expect("imports the work");
+    let through = [("0-3", Some("0-3"))];
+    align(
+        &conn,
+        work,
+        &[aligned("en", "ja", taiyaku_core::Source::Solver, &through)],
+    );
+
+    let cuts = [&[][..], &["en".to_string()], &["ja".to_string()]].map(|changed| {
+        let mut scanned = paged(&[en, ("ja", &[("other", 4)], &[2])]);
+        let (_, cut) =
+            derive::spreads::settle(&conn, work, &mut scanned, changed).expect("settles the flags");
+        cut.len()
+    });
+
+    assert_eq!(cuts, [1, 0, 0]);
+}
+
+/// `en` and `ja` both join page 2, so the alignment between them reads with
+/// both flags and not with one. `fan` does not, and its alignment with `en`
+/// withholds `en`'s: `ja`'s is withheld with it.
+#[test]
+fn flags_withheld_for_one_alignment_are_withheld_for_the_next_it_breaks() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let editions = |two: &[u32]| {
+        paged(&[
+            ("en", &[("e", 5)], two),
+            ("fan", &[("f", 5)], &[]),
+            ("ja", &[("j", 5)], two),
+            ("raw", &[("r", 5)], two),
+        ])
+    };
+    let work = crate::import::scanned(&conn, &editions(&[]), None).expect("imports the work");
+    let hand = |from: &str, to: &str| {
+        aligned(
+            from,
+            to,
+            taiyaku_core::Source::Hand,
+            &[("0-4", Some("0-4"))],
+        )
+    };
+    align(&conn, work, &[hand("en", "ja"), hand("en", "fan")]);
+
+    let wanted = derive::spreads::wanted(&conn, work, &editions(&[2])).expect("reads the flags");
+
+    let flagged: Vec<&str> = wanted
+        .iter()
+        .filter(|(_, pages)| !pages.is_empty())
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(flagged, ["raw"], "{wanted:?}");
+}
+
+/// An alignment is read as the store holds its work: with `ja`, an edition the
+/// scan does not name and the work keeps, and in the work's own direction, left
+/// to right where the scan's document says right to left. It names the half read
+/// last there, and would read neither way in the other.
+#[test]
+fn an_alignment_with_an_edition_the_scan_does_not_name_withholds_the_flags() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let en = [("e1", 4), ("e2", 4)];
+    let held = paged(&[("en", &en, &[1]), ("ja", &[("j", 9)], &[])]);
+    let work = crate::import::scanned(&conn, &held, None).expect("imports the work");
+    conn.execute("UPDATE work SET reading = 'ltr'", [])
+        .expect("sets the direction");
+    let hand = aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Hand,
+        &[("0-1L", Some("0-1")), ("1R-7", Some("2-8"))],
+    );
+    align(&conn, work, &[hand]);
+
+    let scanned = paged(&[("en", &en, &[6])]);
+
+    assert_eq!(wanted_at(&conn, work, &scanned, "en"), [1]);
+}
+
+/// A hand-made alignment waits on the key of an edition its work has lost. The
+/// edition comes back with a spread the alignment does not read with, and is
+/// written with none, which the next derive finds as it wants it.
+#[test]
+fn an_edition_that_comes_back_to_a_hand_alignment_is_written_without_its_flags() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let en = ("en", &[("e", 5)][..], &[][..]);
+    let work = crate::import::scanned(&conn, &paged(&[en]), None).expect("imports the work");
+    let hand = aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Hand,
+        &[("0-4", Some("0-4"))],
+    );
+    align(&conn, work, &[hand]);
+    let scanned = paged(&[en, ("ja", &[("j", 5)], &[2])]);
+
+    let mut settled = scanned.clone();
+    let (dropped, cut) =
+        derive::spreads::settle(&conn, work, &mut settled, &[]).expect("settles the flags");
+    crate::import::scanned(&conn, &settled, None).expect("imports both");
+
+    let wanted = derive::spreads::wanted(&conn, work, &scanned).expect("reads the flags");
+    let doc = crate::project::sidecar(&conn, work).expect("projects");
+    assert_eq!(
+        (
+            dropped,
+            cut,
+            &doc.editions["ja"].spreads,
+            derive::spreads::differ(&conn, work, &wanted)
+        ),
+        (0, vec![], &Vec::new(), Ok(false))
+    );
+    assert!(doc.runs_of(&doc.alignments[0]).is_ok());
+}
+
+/// A file replaced at another page count takes its spread with it, and the one
+/// the scan read of the new file stands in for it. Withheld for a hand-made
+/// alignment, none does, and the old one is counted as lost.
+#[test]
+fn a_replaced_files_spread_is_counted_where_the_new_ones_is_withheld() {
+    for withheld in [false, true] {
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let ja = ("ja", &[("j", 5)][..], &[][..]);
+        let held = paged(&[("en", &[("old", 4)], &[1]), ja]);
+        let work = crate::import::scanned(&conn, &held, None).expect("imports the work");
+        if withheld {
+            let hand = aligned(
+                "en",
+                "ja",
+                taiyaku_core::Source::Hand,
+                &[("2-4", Some("2-4"))],
+            );
+            align(&conn, work, &[hand]);
+        }
+        let mut scanned = paged(&[("en", &[("new", 5)], &[3]), ja]);
+        scanned.editions.get_mut("en").expect("en is named").members[0].path = "old.cbz".into();
+
+        assert_eq!(
+            derive::spreads::settle(&conn, work, &mut scanned, &[]),
+            Ok((usize::from(withheld), vec![])),
+            "withheld: {withheld}"
+        );
+    }
+}
+
 /// Review Focus 5: two copies of one PDF volume whose bytes differ, one in
 /// each of two directories, are both measured through helpers as a CBZ's
 /// copies are: each digest has a height, and neither is left unmeasured. A
@@ -9160,6 +10967,102 @@ fn a_spread_flag_a_fold_writes_survives_the_next_derive() {
     );
     derive::derive(&conn).expect("the next derive");
     assert_eq!(spreads(&conn), vec![3], "and still there after a rescan");
+}
+
+/// A work flagged by no scan, whose two files a rule gives to a volume that
+/// holds another, folds into it with all that stood on it: the place and the
+/// note on page 2 onto that page's spread, and the hand-made alignment, whose
+/// two files hold the same spreads. The derive after has nothing to write.
+#[test]
+fn a_work_holding_no_flags_folds_onto_one_whose_files_have_spreads() {
+    let trees = ["en", "ja", "fan"]
+        .map(|key| crate::tests::tempdir(&format!("derive-fold-onto-spreads-{key}")));
+    let files = [
+        trees[0].path().join("X/X v01.cbz"),
+        trees[1].path().join("X/X v01.cbz"),
+        trees[2].path().join("Y/Y v01.cbz"),
+    ];
+    let wide = [SINGLE, DOUBLE, DOUBLE, SINGLE, SINGLE];
+    write_sized(&files[0], &wide, 0);
+    write_sized(&files[1], &wide, 50);
+    write_sized(&files[2], &[SINGLE; 5], 100);
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    for (tree, key) in trees.iter().zip(["en", "ja", "fan"]) {
+        scanned_root(&conn, tree.path(), Some(key));
+    }
+    derive::derive(&conn).expect("derives the two works");
+    conn.execute("DELETE FROM page_flag", [])
+        .expect("as a build that flags no archive leaves them");
+    let work_of = |conn: &Connection, file: &std::path::Path| -> i64 {
+        conn.query_row(
+            "SELECT e.work_id FROM edition e JOIN member m ON m.edition_id = e.id
+              WHERE m.path = ?1",
+            [file.to_string_lossy().into_owned()],
+            |r| r.get(0),
+        )
+        .expect("the file's work")
+    };
+    let (old, new) = (work_of(&conn, &files[0]), work_of(&conn, &files[2]));
+    crate::state::put_progress(
+        &conn,
+        old,
+        1,
+        &crate::Progress {
+            edition: "en".into(),
+            slot: 2,
+        },
+    )
+    .expect("a place on page 2");
+    seed_notes(&conn, old, 1, "ja", &["01JEXAMPLE0000000000000001"]);
+    let hand = aligned(
+        "en",
+        "ja",
+        taiyaku_core::Source::Hand,
+        &[("0-4", Some("0-4"))],
+    );
+    align(&conn, old, std::slice::from_ref(&hand));
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (99, 'prefix', 'X/', 'path', 'Y')",
+        [],
+    )
+    .expect("the rule that files X under Y");
+
+    let report = derive::derive(&conn).expect("derives the fold");
+
+    assert_ne!(old, new, "the fixture: two works");
+    assert_eq!(
+        (
+            report.emptied_works,
+            report.uncarried_alignments,
+            &report.unfoldable
+        ),
+        (1, 0, &Vec::new())
+    );
+    let place = crate::state::progress(&conn, new, 1).expect("reads the place")[0].slot;
+    let note = &crate::state::notes(&conn, new, 1)
+        .expect("reads the notes")
+        .notes[0];
+    let doc = crate::project::sidecar(&conn, new).expect("projects");
+    let page = |key: &str, slot: u32| doc.editions[key].slots(doc.work.reading)[slot as usize];
+    let first = taiyaku_core::Slot {
+        page: 2,
+        half: Some(taiyaku_core::Half::Right),
+    };
+    assert_eq!(
+        [0, 1, 2].map(|at: usize| spreads_at(&conn, &files[at])),
+        [vec![1, 2], vec![1, 2], vec![]]
+    );
+    assert_eq!(
+        (page("en", place), page("ja", note.slot), note.stale),
+        (first, first, false)
+    );
+    assert_eq!(doc.alignments, [hand]);
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+    assert_eq!((commits, conn.total_changes() - changes), (0, 0));
 }
 
 /// O89 end to end: two releases of one volume, told apart only by their
@@ -15490,24 +17393,8 @@ fn a_folder_counted_anew_keeps_its_work_and_position_as_a_changed_folder_does() 
 /// `seed` moves the pixels, so two files of one height list are two copies,
 /// not one file's bytes twice.
 pub(super) fn write_heights(path: &std::path::Path, heights: &[u32], seed: u32) {
-    use std::io::Write as _;
-    std::fs::create_dir_all(path.parent().expect("a directory above")).expect("mkdir");
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates the cbz"));
-    for (at, &height) in (0u32..).zip(heights) {
-        zip.start_file(
-            format!("{at:03}.png"),
-            zip::write::SimpleFileOptions::default(),
-        )
-        .expect("starts a page");
-        zip.write_all(&taiyaku_read::test_support::print_page(
-            4,
-            height,
-            [0; 4],
-            seed + at,
-        ))
-        .expect("writes a page");
-    }
-    zip.finish().expect("finishes the cbz");
+    let sizes: Vec<(u32, u32)> = heights.iter().map(|&height| (4, height)).collect();
+    write_sized(path, &sizes, seed);
 }
 
 /// Each `page_height` row as the `rel_path` of the file it measured and its

@@ -688,12 +688,13 @@ position carries an end observation, in which case it writes version 2:
 
 `end` is optional on each version 2 position. A comic observation restores
 its original page and half if they match exactly in the imported layout, even
-if the slot number changed. If the match is missing or approximate, import
-uses the recorded slot and drops the observation. An EPUB observation carries
-its original revision alongside the recorded slot. Import preserves the
-recorded time and still gives existing rows precedence over the file. Any
-unsupported progress version is refused; in-place export keeps files that
-declare a newer version.
+if the slot number changed. One of a whole page that the imported layout holds
+as a spread restores on the spread's second half. If the match is missing or
+approximate, import uses the recorded slot and drops the observation. An EPUB
+observation carries its original revision alongside the recorded slot. Import
+preserves the recorded time and still gives existing rows precedence over the
+file. Any unsupported progress version is refused; in-place export keeps files
+that declare a newer version.
 
 ## Previously open, now settled
 

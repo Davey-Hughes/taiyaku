@@ -311,7 +311,7 @@ fn seen_at(note: &Note, view: &View) -> Option<u32> {
 /// Each note of `incoming` placed by its `at`, which wins over its slot
 /// (O240). In order: an `at` equal to its held note's keeps the slot that
 /// note is sent at, compared first as a stale note's `nth` cannot be
-/// translated; one found exactly sets the slot, a page alone never does
+/// translated; one found in full sets the slot, a lost half's page never does
 /// (pre-deploy decision 6); one on an edition the account lacks is left to
 /// [`validate_against`]; an untouched echo is kept, as `validate_against`
 /// exempts an unmoved anchor, so one note never refuses every later write.
@@ -335,9 +335,12 @@ pub(crate) fn placed(
             }
             continue;
         }
-        if let Some(SlotOf::Exact(slot)) = view.slot_of_anchor(&note.edition, at) {
-            note.slot = slot;
-            continue;
+        match view.slot_of_anchor(&note.edition, at) {
+            Some(SlotOf::Exact(slot) | SlotOf::Widened(slot)) => {
+                note.slot = slot;
+                continue;
+            }
+            Some(SlotOf::PageOnly(_)) | None => {}
         }
         let lacked = !view.sidecar().editions.contains_key(&note.edition);
         if lacked || held.is_some_and(|held| untouched(note, held, view)) {

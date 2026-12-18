@@ -325,9 +325,9 @@ pub fn page_entries(table: &[Slot], at: usize, entries: u32) -> (u32, u32) {
 ///
 /// A page pair is kept where the runs pair every slot of each page with a
 /// slot of the other: both whole, or both split with their halves paired in
-/// reading order. A scan writes spread flags on no edition but a PDF's, a match
-/// pairs no PDF, and a run naming half a page is refused on an edition holding
-/// none, so any other page a paired slot touches is left unpaired, on both
+/// reading order. A scan sizes a page with its flat border and a match without,
+/// so an edition may hold no flag on a page split here, and a run naming half of
+/// it is refused: any other page a paired slot touches is left unpaired, on both
 /// sides. Kept pairs consecutive in entries on both sides form one run.
 #[must_use]
 pub fn page_runs(
