@@ -9,10 +9,28 @@ public enum StorageError: Error, Sendable {
 /// Owns the GRDB `DatabaseQueue` and runs schema migrations.
 public final class DatabaseManager: Sendable {
     public let dbQueue: DatabaseQueue
+    private let saveSequences = SaveSequenceTracker()
 
     private init(dbQueue: DatabaseQueue) throws {
         self.dbQueue = dbQueue
         try Self.migrator.migrate(dbQueue)
+    }
+
+    func nextSaveSequence(forVolumeID volumeID: String, diskMax: Int64) -> Int64 {
+        saveSequences.next(forVolumeID: volumeID, diskMax: diskMax)
+    }
+
+    private final class SaveSequenceTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var watermarks: [String: Int64] = [:]
+
+        func next(forVolumeID volumeID: String, diskMax: Int64) -> Int64 {
+            lock.lock()
+            defer { lock.unlock() }
+            let nextValue = max(watermarks[volumeID] ?? 0, diskMax) + 1
+            watermarks[volumeID] = nextValue
+            return nextValue
+        }
     }
 
     /// Creates an ephemeral in-memory database for unit tests.
@@ -357,6 +375,89 @@ public final class DatabaseManager: Sendable {
             try db.create(
                 index: "idx_direction_pending_edits_sourceID",
                 on: "direction_pending_edits",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
+        migrator.registerMigration("v10_checked_position_saves") { db in
+            let progressColumns = Set(try db.columns(in: "reading_progress").map(\.name))
+            if !progressColumns.contains("saveID") {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "saveID", .text)
+                }
+            }
+            if !progressColumns.contains("knewJSON") {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "knewJSON", .blob)
+                }
+            }
+            if !progressColumns.contains("mayHaveArrived") {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "mayHaveArrived", .boolean).notNull().defaults(to: false)
+                }
+            }
+            if !progressColumns.contains("atJSON") {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "atJSON", .blob)
+                }
+            }
+            if !progressColumns.contains("saveSeq") {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "saveSeq", .integer).notNull().defaults(to: 0)
+                }
+            }
+
+            try db.create(table: "position_known_saves", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("editionKey", .text).notNull()
+                t.column("saveID", .text).notNull()
+                t.column("isConfirmed", .boolean).notNull().defaults(to: false)
+                t.column("isOwn", .boolean).notNull().defaults(to: false)
+                t.column("seq", .integer).notNull().defaults(to: 0)
+                t.primaryKey(["volumeID", "editionKey", "saveID"])
+            }
+            try db.create(
+                index: "idx_position_known_saves_sourceID",
+                on: "position_known_saves",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_position_known_saves_volume_seq",
+                on: "position_known_saves",
+                columns: ["volumeID", "seq"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "pending_position_offers", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("refusedEditionKey", .text).notNull()
+                t.column("offeredEditionKey", .text).notNull()
+                t.column("offeredSaveID", .text).notNull()
+                t.column("offeredPositionJSON", .blob).notNull()
+                t.column("answerJSON", .blob).notNull()
+                t.primaryKey(["volumeID", "refusedEditionKey"])
+            }
+            try db.create(
+                index: "idx_pending_position_offers_sourceID",
+                on: "pending_position_offers",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "taiyaku_edition_layouts", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("editionKey", .text).notNull()
+                t.column("layoutJSON", .blob).notNull()
+                t.primaryKey(["volumeID", "editionKey"])
+            }
+            try db.create(
+                index: "idx_taiyaku_edition_layouts_sourceID",
+                on: "taiyaku_edition_layouts",
                 columns: ["sourceID"],
                 ifNotExists: true
             )

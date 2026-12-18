@@ -660,7 +660,8 @@ struct CredentialScopeTests {
         let oldServer = try RecordingHTTPServer { _ in
             _ = allowAnswer.wait(timeout: .now() + 10)
             allowAnswer.signal()
-            return (404, [:], Data())
+            // 503 leaves pending rows waiting (unlike a permanent 404, which clears needsSync).
+            return (503, [:], Data())
         }
         let newServer = try makeOpenServer()
         let (environment, source, directory, defaults) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)

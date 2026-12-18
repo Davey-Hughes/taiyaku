@@ -4,17 +4,23 @@ import Foundation
 /// An offer to go to the position another device left on the server, instead of moving the page unasked.
 public struct ServerPositionOffer {
     public let title: String
+    let drawnIdentity: String
     let onAccept: @MainActor () -> Void
     let onDismiss: @MainActor () -> Void
+    let onDrawn: (@MainActor () -> Void)?
 
     public init(
         position: ReadingProgress,
         onAccept: @escaping @MainActor () -> Void,
-        onDismiss: @escaping @MainActor () -> Void
+        onDismiss: @escaping @MainActor () -> Void,
+        onDrawn: (@MainActor () -> Void)? = nil
     ) {
-        self.title = Self.title(for: position)
+        let title = Self.title(for: position)
+        self.title = title
+        self.drawnIdentity = "\(position.volumeID)\0\(position.editionKey)\0\(position.pageIndex)\0\(position.isCompleted)\0\(position.updatedAt.timeIntervalSince1970)\0\(title)"
         self.onAccept = onAccept
         self.onDismiss = onDismiss
+        self.onDrawn = onDrawn
     }
 
     /// A book's pages depend on the screen and type size, so its offer names the share read, as its
@@ -88,7 +94,7 @@ struct ServerPositionOfferOverlay<Notice: View>: View {
         GeometryReader { stage in
             VStack(spacing: ServerPositionOfferRoom.gap) {
                 if let offer, !isInTopBar {
-                    pill(offer)
+                    pill(offer, notifyDrawn: true)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 notice
@@ -98,7 +104,7 @@ struct ServerPositionOfferOverlay<Notice: View>: View {
             .padding(.top, topInset)
             .background(alignment: .top) {
                 if let offer {
-                    pill(offer)
+                    pill(offer, notifyDrawn: false)
                         .hidden()
                         .background {
                             GeometryReader { proxy in
@@ -122,8 +128,8 @@ struct ServerPositionOfferOverlay<Notice: View>: View {
         }
     }
 
-    private func pill(_ offer: ServerPositionOffer) -> some View {
-        ServerPositionOfferPill(offer: offer, isOverMedia: isOverMedia)
+    private func pill(_ offer: ServerPositionOffer, notifyDrawn: Bool) -> some View {
+        ServerPositionOfferPill(offer: offer, isOverMedia: isOverMedia, notifyDrawn: notifyDrawn)
             .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
     }
 }
@@ -134,6 +140,7 @@ struct ServerPositionOfferPill: View {
 
     let offer: ServerPositionOffer
     let isOverMedia: Bool
+    var notifyDrawn: Bool = true
 
     var body: some View {
         HStack(spacing: 0) {
@@ -178,6 +185,10 @@ struct ServerPositionOfferPill: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilitySortPriority(1)
+        .task(id: offer.drawnIdentity) {
+            guard notifyDrawn else { return }
+            offer.onDrawn?()
+        }
     }
 }
 

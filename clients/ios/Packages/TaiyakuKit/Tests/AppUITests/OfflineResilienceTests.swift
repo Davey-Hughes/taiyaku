@@ -332,8 +332,13 @@ struct OfflineResilienceTests {
 
         await env.syncPendingProgress(for: source.id)
 
+        // Permanent 404 on vol-1 clears needsSync while preserving local progress; malformed 409 on vol-2 stays queued;
+        // vol-3..vol-5 still sync cleanly.
         let unsyncedIDs = Set(try env.progressStore.fetchUnsyncedProgress().map(\.volumeID))
-        #expect(unsyncedIDs == Set([volumes[0].id, volumes[1].id]))
+        #expect(unsyncedIDs == Set([volumes[1].id]))
+        #expect(try env.progressStore.fetchProgress(volumeID: volumes[0].id, editionKey: "jp") != nil)
+        let paths = requestedPaths.withLock { $0 }
+        #expect(paths.contains("PUT /api/works/vol-5/progress"))
     }
 
     @Test("One source's pending sync never delays another source's refresh")

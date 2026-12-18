@@ -270,6 +270,120 @@ extension ReaderOnScreenTests {
                 showNotice: { reader.onNotice?("End of book") }
             )
         }
+
+        @Test
+        func offerOnDrawnFiresOnceWhenPillAppears() async throws {
+            let editions = editions(.comic)
+            let volume = Volume(
+                id: "v1", sourceID: "s1", seriesID: "ser1", title: "Volume 1", editions: editions
+            )
+            let model = Model()
+            var drawnCount = 0
+            let view = Host(model: model) { offer in
+                MangaReaderView(
+                    volume: volume,
+                    editions: editions,
+                    initialPage: 9,
+                    serverPositionOffer: offer,
+                    providerFactory: { _ in StubProvider(pageCount: 1_200) }
+                )
+            }
+            let (window, hosting) = show(view, size: Self.portrait)
+            defer { window.isHidden = true }
+            try await settle(hosting)
+            #expect(drawnCount == 0)
+
+            model.offer = ServerPositionOffer(
+                position: ReadingProgress(volumeID: "v1", editionKey: "raw", pageIndex: 150, totalPages: 1_200),
+                onAccept: {},
+                onDismiss: {},
+                onDrawn: { drawnCount += 1 }
+            )
+            try await settle(hosting)
+            #expect(drawnCount == 1)
+        }
+
+        @Observable
+        final class BookSwitchModel {
+            var archive: EPUBArchive
+            var editionKey: String
+            var reconciledTarget: ReconciledReaderTarget?
+
+            init(archive: EPUBArchive, editionKey: String) {
+                self.archive = archive
+                self.editionKey = editionKey
+            }
+        }
+
+        private struct BookSwitchHost: View {
+            let volume: Volume
+            let editions: [Edition]
+            let model: BookSwitchModel
+            let onFirstContentReady: @MainActor () -> Void
+            let onProgress: @MainActor (ReadingProgress, TimeInterval) -> Void
+
+            var body: some View {
+                BookReaderView(
+                    volume: volume,
+                    archive: model.archive,
+                    editions: editions,
+                    activeEditionKey: model.editionKey,
+                    reconciledTarget: model.reconciledTarget,
+                    onProgressChange: onProgress,
+                    onFirstContentReady: onFirstContentReady
+                )
+            }
+        }
+
+        @Test
+        func bookSwitchArchiveWithFinishTargetSuppressesProgress() async throws {
+            let editions = editions(.epub)
+            let volume = Volume(
+                id: "v1", sourceID: "s1", seriesID: "ser1", title: "Book", mediaKind: .epub, editions: editions
+            )
+            let firstArchive = try ReaderTurnReportTests.archive()
+            let secondArchive = try ReaderTurnReportTests.archive()
+            let model = BookSwitchModel(archive: firstArchive, editionKey: "raw")
+            var emittedProgress: [ReadingProgress] = []
+            var isReady = false
+            let view = BookSwitchHost(
+                volume: volume,
+                editions: editions,
+                model: model,
+                onFirstContentReady: { isReady = true },
+                onProgress: { progress, _ in emittedProgress.append(progress) }
+            )
+            let (window, hosting) = show(view, size: Self.portrait)
+            defer { window.isHidden = true }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !isReady && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(isReady)
+            let reader = try #require(controller(BookReaderViewController.self, in: hosting))
+            defer { reader.cleanup() }
+            emittedProgress.removeAll()
+
+            // Switch archive and apply finish reconciledTarget in a single SwiftUI update.
+            model.reconciledTarget = ReconciledReaderTarget(
+                editionKey: "en",
+                pageIndex: 1_199,
+                landAtEnd: true,
+                bookProgress: 1.0
+            )
+            model.editionKey = "en"
+            model.archive = secondArchive
+            let switchDeadline = ContinuousClock.now + .seconds(5)
+            while !reader.isShowing(editionKey: "en", bookProgress: 1.0) && ContinuousClock.now < switchDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(250))
+
+            #expect(reader.isShowing(editionKey: "en", bookProgress: 1.0))
+            #expect(reader.currentSnapshot.activeEditionKey == "en")
+            #expect(reader.currentSnapshot.chapterIndex == max(0, secondArchive.spine.count - 1))
+            #expect(emittedProgress.isEmpty)
+        }
     }
 }
 #endif
