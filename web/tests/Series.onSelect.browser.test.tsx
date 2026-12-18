@@ -293,4 +293,34 @@ describe('the Series page’s on-select panel while its Title field is edited (O
       1000,
     )
   })
+
+  it('opens no volume from a cover pressed while entry waits on the editor’s save', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const save = deferred<metadata.PatchResult>()
+    vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
+    const { host, tiles, box } = await firstPanelOpen()
+    await real(() => userEvent.click(box))
+    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+
+    const select = host.querySelector('.select-entry') as HTMLButtonElement
+    await byHand(() => clickAt(select))
+    expect(select.getAttribute('aria-pressed')).toBe('true')
+    expect(host.querySelector('.select-row')).toBeNull()
+    // Select shows pressed, so no cover opens, though entry still waits.
+    expect(
+      tiles().map((tile) => tile.querySelector('a') !== null),
+      'links while entering',
+    ).toEqual(tiles().map(() => false))
+    const cover = tiles()[1].querySelector('.cover-box')
+    if (cover === null) throw new Error('no cover on the second volume')
+    await byHand(() => clickAt(cover))
+    // The Series route is the harness's only one: leaving it draws nothing.
+    expect(host.querySelector('.volumes'), 'still on the series').not.toBeNull()
+
+    await real(async () => {
+      save.resolve(stored(`${LONG_TITLE} (2)`))
+    })
+    expect(host.querySelector('.select-row')).not.toBeNull()
+    expect(select.getAttribute('aria-pressed')).toBe('true')
+  })
 })
