@@ -100,6 +100,9 @@ public struct SeriesDetailView: View {
             // SwiftUI cancels the refresh task when isHydratingRemote updates the view body.
             await Task { @MainActor in
                 await refreshRemoteIfNeeded(userInitiated: true)
+                if !isTaiyakuSource {
+                    environment.bumpCoverRefreshToken()
+                }
                 loadVolumes()
             }.value
         }

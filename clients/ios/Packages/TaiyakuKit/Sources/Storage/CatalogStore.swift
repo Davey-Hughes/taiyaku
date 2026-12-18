@@ -1321,7 +1321,6 @@ public struct CatalogStore: Sendable {
         let hydrated = try hydrateVolumes(
             selectedRows,
             includeEPUB: includeEPUB,
-            onlyIncompleteProgress: false,
             db: db
         )
         let volumeByID = Dictionary(uniqueKeysWithValues: hydrated.map { ($0.id, $0) })
@@ -1383,7 +1382,6 @@ public struct CatalogStore: Sendable {
         let volumes = try hydrateVolumes(
             volumeRows,
             includeEPUB: includeEPUB,
-            onlyIncompleteProgress: false,
             db: db
         )
 
@@ -1679,7 +1677,6 @@ public struct CatalogStore: Sendable {
             return try hydrateVolumes(
                 rows,
                 includeEPUB: includeEPUB,
-                onlyIncompleteProgress: false,
                 db: db
             )
         }
@@ -1704,7 +1701,6 @@ public struct CatalogStore: Sendable {
             return try hydrateVolumes(
                 rows,
                 includeEPUB: includeEPUB,
-                onlyIncompleteProgress: false,
                 db: db
             ).first
         }
@@ -1739,7 +1735,22 @@ public struct CatalogStore: Sendable {
     ) throws -> [Volume] {
         guard limit > 0 else { return [] }
         return try database.dbQueue.read { db in
-            var whereClauses = ["rp.isCompleted = 0"]
+            // Only the newest progress row per volume (matching fetchLatestProgressByVolume's
+            // updatedAt DESC, editionKey ASC tie-break) decides Continue Reading eligibility.
+            var whereClauses = [
+                "rp.isCompleted = 0",
+                """
+                NOT EXISTS (
+                    SELECT 1
+                    FROM reading_progress rp_newer
+                    WHERE rp_newer.volumeID = rp.volumeID
+                      AND (
+                          rp_newer.updatedAt > rp.updatedAt
+                          OR (rp_newer.updatedAt = rp.updatedAt AND rp_newer.editionKey < rp.editionKey)
+                      )
+                )
+                """,
+            ]
             var arguments: StatementArguments = []
 
             let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
@@ -1791,12 +1802,11 @@ public struct CatalogStore: Sendable {
                 db,
                 sql: """
                 SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author,
-                       MAX(rp.updatedAt) AS latestProgressAt
+                       rp.updatedAt AS latestProgressAt
                 FROM volumes v
                 INNER JOIN reading_progress rp ON rp.volumeID = v.id
                 \(libraryJoin)
                 WHERE \(whereClauses.joined(separator: " AND "))
-                GROUP BY v.id
                 ORDER BY latestProgressAt DESC, v.id ASC
                 LIMIT ?
                 """,
@@ -1805,7 +1815,6 @@ public struct CatalogStore: Sendable {
             return try hydrateVolumes(
                 rows,
                 includeEPUB: includeEPUB,
-                onlyIncompleteProgress: true,
                 db: db
             )
         }
@@ -1988,7 +1997,6 @@ public struct CatalogStore: Sendable {
     private func hydrateVolumes(
         _ volumeRows: [Row],
         includeEPUB: Bool,
-        onlyIncompleteProgress: Bool,
         db: Database
     ) throws -> [Volume] {
         guard !volumeRows.isEmpty else { return [] }
@@ -2012,7 +2020,6 @@ public struct CatalogStore: Sendable {
         )
         let progressByVolume = try Self.fetchLatestProgressByVolume(
             volumeIDs: volumeIDs,
-            onlyIncomplete: onlyIncompleteProgress,
             db: db
         )
 
@@ -2160,7 +2167,6 @@ public struct CatalogStore: Sendable {
 
             let progressByVolume = try fetchLatestProgressByVolume(
                 volumeIDs: targetVolumeIDs,
-                onlyIncomplete: false,
                 db: db
             )
             let isCompleted = targetVolumeIDs.contains { progressByVolume[$0]?.isCompleted == true }
@@ -2188,7 +2194,6 @@ public struct CatalogStore: Sendable {
 
         let progressByVolume = try fetchLatestProgressByVolume(
             volumeIDs: volumeIDs,
-            onlyIncomplete: false,
             db: db
         )
         let unreadCount = volumeIDs.filter { progressByVolume[$0]?.isCompleted != true }.count
@@ -2314,21 +2319,17 @@ public struct CatalogStore: Sendable {
 
     private static func fetchLatestProgressByVolume(
         volumeIDs: [String],
-        onlyIncomplete: Bool,
         db: Database
     ) throws -> [String: ReadingProgress] {
         guard !volumeIDs.isEmpty else { return [:] }
 
         let encodedVolumeIDs = try Self.encodeJSONIDList(volumeIDs)
-        var sql = """
+        let sql = """
         SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
         FROM reading_progress
         WHERE volumeID IN (SELECT value FROM json_each(?))
+        ORDER BY updatedAt DESC, editionKey ASC
         """
-        if onlyIncomplete {
-            sql += " AND isCompleted = 0"
-        }
-        sql += " ORDER BY updatedAt DESC, editionKey ASC"
 
         let rows = try Row.fetchAll(db, sql: sql, arguments: [encodedVolumeIDs])
         var result: [String: ReadingProgress] = [:]

@@ -224,6 +224,8 @@ public struct OPDSCatalogBrowserView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
     @State private var openingPublicationID: String?
+    @State private var openingTask: Task<Void, Never>?
+    @State private var openingAttemptID: UUID?
     @State private var statusBanner: String?
     @State private var loadGeneration: UInt64 = 0
     @State private var activeRefreshTask: Task<Void, Never>?
@@ -298,6 +300,9 @@ public struct OPDSCatalogBrowserView: View {
             }
             await loadFeed(for: activeFeedURL)
         }
+        .onDisappear {
+            cancelOpeningPublication()
+        }
     }
 
     @ToolbarContentBuilder
@@ -329,6 +334,7 @@ public struct OPDSCatalogBrowserView: View {
                         )
                         Button {
                             guard !isSelected else { return }
+                            cancelOpeningPublication()
                             activeFeedURL = tab.href
                         } label: {
                             Text(title)
@@ -539,7 +545,8 @@ public struct OPDSCatalogBrowserView: View {
                         authHeader: environment.authHeader(for: source),
                         sourceID: source.id,
                         title: title,
-                        cornerRadius: 4
+                        cornerRadius: 4,
+                        refreshToken: Int(truncatingIfNeeded: loadGeneration)
                     )
                     .frame(width: 32)
                 } else {
@@ -578,7 +585,8 @@ public struct OPDSCatalogBrowserView: View {
                 sourceID: source.id,
                 title: publication.title,
                 author: publication.primaryAuthor,
-                cornerRadius: 6
+                cornerRadius: 6,
+                refreshToken: Int(truncatingIfNeeded: loadGeneration)
             )
             .frame(width: 52)
 
@@ -653,7 +661,7 @@ public struct OPDSCatalogBrowserView: View {
             let isOpeningThis = openingPublicationID == publication.id
             Button {
                 guard openingPublicationID == nil else { return }
-                Task { await streamPublication(publication) }
+                startOpeningPublication(publication)
             } label: {
                 ZStack {
                     HStack(spacing: 5) {
@@ -711,6 +719,7 @@ public struct OPDSCatalogBrowserView: View {
         isLoadingMore = false
         errorMessage = nil
         if clearExisting {
+            cancelOpeningPublication()
             activeRefreshTask = nil
             activeRefreshURL = nil
             activeRefreshID = nil
@@ -796,13 +805,39 @@ public struct OPDSCatalogBrowserView: View {
         }
     }
 
-    private func streamPublication(_ publication: OPDSPublication) async {
+    private func startOpeningPublication(_ publication: OPDSPublication) {
+        cancelOpeningPublication()
+        let attemptID = UUID()
+        openingAttemptID = attemptID
         openingPublicationID = publication.id
-        defer { openingPublicationID = nil }
+        openingTask = Task { @MainActor in
+            await streamPublication(publication, attemptID: attemptID)
+        }
+    }
+
+    private func cancelOpeningPublication() {
+        openingTask?.cancel()
+        openingTask = nil
+        openingAttemptID = nil
+        openingPublicationID = nil
+    }
+
+    private func streamPublication(_ publication: OPDSPublication, attemptID: UUID) async {
+        defer {
+            if openingAttemptID == attemptID {
+                openingTask = nil
+                openingAttemptID = nil
+                openingPublicationID = nil
+            }
+        }
 
         do {
             try await environment.openOPDSPublication(publication, source: source)
         } catch {
+            guard !Task.isCancelled,
+                  !AppEnvironment.isCancellationError(error),
+                  openingAttemptID == attemptID
+            else { return }
             statusBanner = error.localizedDescription
         }
     }

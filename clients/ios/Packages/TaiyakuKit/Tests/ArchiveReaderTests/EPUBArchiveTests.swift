@@ -1333,6 +1333,77 @@ struct EPUBArchiveTests {
         #expect(emptyMeta.primaryAuthor == nil)
     }
 
+    @Test func testJapaneseDetectorDecodesLatin1WithoutUTF16GibberishAndPreservesUTF16BOM() async throws {
+        // Even-length Latin-1 bytes whose UTF-16BE pairs include Hiragana (0x30, 0x41 -> U+3041 'ぁ').
+        let repeatedPairs = String(repeating: "0A0B0C0D0E0F0G0H", count: 4)
+        let latin1HTML = "<html><head><link rel=\"stylesheet\" href=\"style.css\"/></head><body><p>Caf\u{00E9}  \(repeatedPairs)</p></body></html>"
+        var latin1Data = try #require(latin1HTML.data(using: .isoLatin1))
+        if latin1Data.count % 2 != 0 {
+            latin1Data.append(0x20)
+        }
+        #expect(String(data: latin1Data, encoding: .utf8) == nil)
+
+        let decoded = try #require(EPUBJapaneseDetector.decodeDocumentText(latin1Data))
+        #expect(decoded.contains("Café"))
+        #expect(!EPUBJapaneseDetector.isJapaneseText(decoded))
+
+        // Even-length Latin-1 CSS must decode cleanly so vertical writing-mode detection works.
+        var latin1CSS = try #require("/* Caf\u{00E9} */\nhtml { writing-mode: vertical-rl; }".data(using: .isoLatin1))
+        if latin1CSS.count % 2 != 0 {
+            latin1CSS.append(0x20)
+        }
+        #expect(String(data: latin1CSS, encoding: .utf8) == nil)
+
+        // Full EPUB archive with Latin-1 chapter + CSS and no dc:language.
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let latin1EPUBURL = tempDir.appendingPathComponent("latin1.epub")
+        try makeEPUB(
+            at: latin1EPUBURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Latin-1 Sample</dc:title>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="css1" href="style.css" media-type="text/css"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", latin1Data),
+                ("OEBPS/style.css", latin1CSS),
+            ]
+        )
+        let archive = try EPUBArchive(fileURL: latin1EPUBURL)
+        #expect(await archive.detectIsJapanese() == false)
+        #expect(await archive.detectPrefersVerticalWriting() == true)
+
+        // UTF-16BE and UTF-16LE with BOM still decode properly.
+        let japanese = "<p>吾輩は猫である</p>"
+        let utf16BE = Data([0xFE, 0xFF]) + (japanese.data(using: .utf16BigEndian) ?? Data())
+        let utf16LE = Data([0xFF, 0xFE]) + (japanese.data(using: .utf16LittleEndian) ?? Data())
+        #expect(EPUBJapaneseDetector.decodeDocumentText(utf16BE) == japanese)
+        #expect(EPUBJapaneseDetector.decodeDocumentText(utf16LE) == japanese)
+
+        // UTF-32LE BOM prefix [0xFF, 0xFE, 0x00, 0x00] must not be misread as UTF-16LE.
+        let utf32Prefix = Data([0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00])
+        #expect(EPUBJapaneseDetector.decodeDocumentText(utf32Prefix) == String(data: utf32Prefix, encoding: .isoLatin1))
+    }
+
     private func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-epub-tests-\(UUID().uuidString)", isDirectory: true)

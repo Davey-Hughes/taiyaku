@@ -2725,4 +2725,138 @@ struct StorageTests {
                 == [nil]
         )
     }
+
+    @Test func testContinueReadingUsesLatestEditionProgressAndTieBreak() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+
+        let source = Source(
+            id: "src-1",
+            kind: .taiyaku,
+            name: "Home Server",
+            baseURL: URL(string: "https://taiyaku.example.com")
+        )
+        try catalog.upsertSources([source])
+
+        let series = Series(
+            id: "ser-1",
+            sourceID: source.id,
+            title: "Multi-Edition Series",
+            volumeCount: 5,
+            unreadCount: 5,
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let volumes = (1...5).map { idx in
+            Volume(
+                id: "vol-\(idx)",
+                sourceID: source.id,
+                seriesID: series.id,
+                title: "Volume \(idx)",
+                volumeNumber: Double(idx),
+                mediaKind: .comic
+            )
+        }
+        let editions = volumes.flatMap { vol in
+            [
+                Edition(id: "\(vol.id):a", key: "a", label: "Edition A", pageCount: 100, isDefault: true, mediaKind: .comic, volumeID: vol.id),
+                Edition(id: "\(vol.id):b", key: "b", label: "Edition B", pageCount: 100, isDefault: false, mediaKind: .comic, volumeID: vol.id),
+            ]
+        }
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: volumes,
+            editions: editions
+        )
+
+        let lib = TaiyakuLibrary(
+            id: "src-1:lib:1",
+            sourceID: source.id,
+            remoteID: 1,
+            name: "Manga",
+            scanned: true,
+            sortOrder: 0
+        )
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [lib],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: lib.id,
+                    seriesID: series.id,
+                    sourceID: source.id,
+                    volumeCount: 5,
+                    editionCount: 10,
+                    unreadCount: 5,
+                    sortOrder: 0
+                ),
+            ],
+            volumeMemberships: volumes.map {
+                TaiyakuLibraryVolumeMembership(libraryID: lib.id, volumeID: $0.id, sourceID: source.id)
+            }
+        )
+
+        // vol-1: older incomplete ("a"), newer completed ("b") -> excluded.
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-1", editionKey: "a", pageIndex: 20, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 1_000))
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-1", editionKey: "b", pageIndex: 99, totalPages: 100, isCompleted: true, updatedAt: Date(timeIntervalSince1970: 2_000))
+        )
+
+        // vol-2: older completed ("a"), newer incomplete ("b") -> included with "b".
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-2", editionKey: "a", pageIndex: 99, totalPages: 100, isCompleted: true, updatedAt: Date(timeIntervalSince1970: 1_500))
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-2", editionKey: "b", pageIndex: 35, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 3_000))
+        )
+
+        // vol-3: equal timestamp tie-break where "a" is completed and "b" is incomplete -> excluded ("a" wins by editionKey ASC).
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-3", editionKey: "a", pageIndex: 99, totalPages: 100, isCompleted: true, updatedAt: Date(timeIntervalSince1970: 2_500))
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-3", editionKey: "b", pageIndex: 12, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 2_500))
+        )
+
+        // vol-4: equal timestamp tie-break where "a" is incomplete and "b" is completed -> included with "a".
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-4", editionKey: "a", pageIndex: 44, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 2_600))
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-4", editionKey: "b", pageIndex: 99, totalPages: 100, isCompleted: true, updatedAt: Date(timeIntervalSince1970: 2_600))
+        )
+
+        // vol-5: equal timestamp tie-break where both "a" and "b" are incomplete -> included once with "a".
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-5", editionKey: "a", pageIndex: 55, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 2_400))
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-5", editionKey: "b", pageIndex: 77, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 2_400))
+        )
+
+        let globalContinue = try catalog.fetchContinueReading(limit: 10)
+        #expect(globalContinue.map(\.id) == ["vol-2", "vol-4", "vol-5"])
+        #expect(globalContinue.map { $0.progress?.editionKey } == ["b", "a", "a"])
+        #expect(globalContinue.map { $0.progress?.pageIndex } == [35, 44, 55])
+
+        let libraryContinue = try catalog.fetchContinueReading(
+            limit: 10,
+            sourceID: source.id,
+            taiyakuLibraryID: lib.id
+        )
+        #expect(libraryContinue.map(\.id) == ["vol-2", "vol-4", "vol-5"])
+        #expect(libraryContinue.map { $0.progress?.editionKey } == ["b", "a", "a"])
+        #expect(libraryContinue.map { $0.progress?.pageIndex } == [35, 44, 55])
+
+        // Latest progress on volumes fetched directly matches the exact same tie-break.
+        let directVol1 = try #require(try catalog.fetchVolume(id: "vol-1"))
+        #expect(directVol1.progress?.editionKey == "b")
+        #expect(directVol1.progress?.isCompleted == true)
+        let directVol3 = try #require(try catalog.fetchVolume(id: "vol-3"))
+        #expect(directVol3.progress?.editionKey == "a")
+        #expect(directVol3.progress?.isCompleted == true)
+    }
 }

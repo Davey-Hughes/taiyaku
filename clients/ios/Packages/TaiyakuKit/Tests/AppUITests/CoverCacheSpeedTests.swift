@@ -105,6 +105,123 @@ struct CoverCacheSpeedTests {
         #expect(CoverImageSizing.decodeMaxPixelSize(forPointSize: .zero, displayScale: 3) == nil)
     }
 
+    @Test("sizedTaskIdentifier changes on refresh tokens without env/local collisions")
+    func testSizedTaskIdentifierSeparatesRefreshTokens() throws {
+        let url = try #require(URL(string: "https://taiyaku.example/api/works/w1/raw/pages/0/thumb?w=512"))
+        let base = CoverImageCacheKey.sizedTaskIdentifier(
+            url: url,
+            authHeader: nil,
+            sourceID: "src-1",
+            maxPixelSize: 512
+        )
+        let localOnly = CoverImageCacheKey.sizedTaskIdentifier(
+            url: url,
+            authHeader: nil,
+            sourceID: "src-1",
+            maxPixelSize: 512,
+            refreshToken: 1,
+            environmentRefreshToken: 0
+        )
+        let envOnly = CoverImageCacheKey.sizedTaskIdentifier(
+            url: url,
+            authHeader: nil,
+            sourceID: "src-1",
+            maxPixelSize: 512,
+            refreshToken: 0,
+            environmentRefreshToken: 1
+        )
+        let swappedA = CoverImageCacheKey.sizedTaskIdentifier(
+            url: url,
+            authHeader: nil,
+            sourceID: "src-1",
+            maxPixelSize: 512,
+            refreshToken: 1,
+            environmentRefreshToken: 2
+        )
+        let swappedB = CoverImageCacheKey.sizedTaskIdentifier(
+            url: url,
+            authHeader: nil,
+            sourceID: "src-1",
+            maxPixelSize: 512,
+            refreshToken: 2,
+            environmentRefreshToken: 1
+        )
+        let distinctIDs = Set([base, localOnly, envOnly, swappedA, swappedB])
+        #expect(distinctIDs.count == 5)
+    }
+
+    @MainActor
+    @Test("coverRefreshToken bumps on refresh and cache clear, but not reloadFromStore")
+    func testCoverRefreshTokenBumpsOnRefreshAndCacheClearButNotReloadFromStore() async throws {
+        let db = try DatabaseManager.inMemory()
+        let tempDir = try makeTempDirectory("cover-refresh-token")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dlStore = DownloadStore(database: db)
+        let dlManager = DownloadManager(downloadStore: dlStore, downloadsDirectory: tempDir.appendingPathComponent("dl", isDirectory: true))
+        let cache = CoverImageCache(diskDirectory: tempDir.appendingPathComponent("covers", isDirectory: true))
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: dlManager,
+            coverCache: cache,
+            localStorageDirectory: tempDir.appendingPathComponent("local", isDirectory: true),
+            epubCacheDirectory: tempDir.appendingPathComponent("epub", isDirectory: true),
+            userDefaults: defaults,
+            urlSession: makeStubSession()
+        )
+        await env.storedPathRewrite?.value
+
+        let localSource = Source(id: "src-local", kind: .local, name: "On Device", baseURL: nil)
+        let taiyakuSource = Source(
+            id: "src-taiyaku",
+            kind: .taiyaku,
+            name: "Taiyaku",
+            baseURL: URL(string: "https://missing-cover-refresh.invalid")
+        )
+        let series = Series(
+            id: "src-taiyaku:series:1",
+            sourceID: taiyakuSource.id,
+            title: "Series 1",
+            volumeCount: 1,
+            unreadCount: 1,
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        try env.catalogStore.upsertSources([localSource, taiyakuSource])
+        try env.catalogStore.upsertCatalog(sourceID: taiyakuSource.id, series: [series], volumes: [], editions: [])
+
+        #expect(env.coverRefreshToken == 0)
+
+        env.reloadFromStore()
+        #expect(env.coverRefreshToken == 0)
+
+        env.clearImageCache()
+        let afterClear = env.coverRefreshToken
+        #expect(afterClear == 1)
+
+        await env.refresh(scope: .source(sourceID: localSource.id))
+        let afterLocalRefresh = env.coverRefreshToken
+        #expect(afterLocalRefresh > afterClear)
+
+        await env.refresh(scope: .all)
+        let afterAllRefresh = env.coverRefreshToken
+        #expect(afterAllRefresh > afterLocalRefresh)
+
+        // Automatic hydration on navigation must not bump the token and cancel in-flight covers.
+        await env.refreshSeriesDetail(series: series, userInitiated: false)
+        #expect(env.coverRefreshToken == afterAllRefresh)
+
+        await env.refreshSeriesDetail(series: series, userInitiated: true)
+        let afterSeriesRefresh = env.coverRefreshToken
+        #expect(afterSeriesRefresh > afterAllRefresh)
+
+        env.reloadFromStore()
+        #expect(env.coverRefreshToken == afterSeriesRefresh)
+    }
+
     @Test("Taiyaku cover addresses carry contract width and OPDS URLs remain untouched")
     func testTaiyakuCoverRequestCarriesContractWidth() throws {
         let taiyakuURLs = [

@@ -410,6 +410,42 @@ extension ReaderOnScreenTests {
                 #expect(reports.first?.progress.bookLocator?.chapterProgress == left.chapterProgress)
             }
         }
+
+        @Test func scrollToTopUpdatesSnapshotAndReportsProgress() async throws {
+            let controller = try book(BookReaderPreferences(pageTransition: .slide, layoutMode: .scroll))
+            var reports: [Report] = []
+            var snapshots: [BookReaderSnapshot] = []
+            var isReady = false
+            controller.onProgressChange = { reports.append(Report(progress: $0, began: $1)) }
+            controller.onStateChange = { snapshots.append($0) }
+            controller.onFirstContentReady = { isReady = true }
+            let window = show(controller)
+            defer {
+                controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { isReady }
+            let scrollView = try #require(controller.view.subviews.compactMap { $0 as? WKWebView }.first).scrollView
+            try await wait { scrollView.contentSize.height > 2 * scrollView.bounds.height }
+
+            // Scroll well into the chapter and settle so HUD and progress move off the top.
+            controller.scrollViewWillBeginDragging(scrollView)
+            scrollView.contentOffset.y = 600
+            controller.scrollViewDidEndDragging(scrollView, willDecelerate: false)
+            #expect(controller.currentSnapshot.chapterProgress > 0)
+            #expect(reports.count == 1)
+
+            // Status-bar tap scrolls back to y == 0 and triggers scrollViewDidScrollToTop.
+            reports = []
+            snapshots = []
+            scrollView.contentOffset.y = 0
+            controller.scrollViewDidScrollToTop(scrollView)
+
+            #expect(controller.currentSnapshot.chapterProgress == 0)
+            #expect(snapshots.last?.chapterProgress == 0)
+            #expect(reports.count == 1)
+            #expect(reports.first?.progress.bookLocator?.chapterProgress == 0)
+        }
     }
 }
 #endif

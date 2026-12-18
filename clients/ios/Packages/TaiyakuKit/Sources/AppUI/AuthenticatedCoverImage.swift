@@ -267,17 +267,20 @@ public enum CoverImageCacheKey {
         "\(url?.absoluteString ?? "")|\(authFingerprint(for: authHeader))"
     }
 
-    /// Returns a SwiftUI `.task(id:)` identifier including rendered pixel size, source scope, and fallback URL.
+    /// Returns a SwiftUI `.task(id:)` identifier including rendered pixel size, source scope,
+    /// fallback URL, and cover refresh tokens.
     public static func sizedTaskIdentifier(
         url: URL?,
         fallbackURL: URL? = nil,
         authHeader: SourceAuthorization?,
         sourceID: String? = nil,
-        maxPixelSize: Int?
+        maxPixelSize: Int?,
+        refreshToken: Int = 0,
+        environmentRefreshToken: Int = 0
     ) -> String {
         let scope = sourceID ?? "shared"
         let sizeText = maxPixelSize.map(String.init) ?? "0"
-        return "\(url?.absoluteString ?? "")|\(fallbackURL?.absoluteString ?? "")|\(authFingerprint(for: authHeader))|\(scope)|\(sizeText)"
+        return "\(url?.absoluteString ?? "")|\(fallbackURL?.absoluteString ?? "")|\(authFingerprint(for: authHeader))|\(scope)|\(sizeText)|\(refreshToken)|\(environmentRefreshToken)"
     }
 
     fileprivate static func sha256Hex(_ text: String) -> String {
@@ -1135,6 +1138,7 @@ public struct AuthenticatedCoverImage: View {
     private let author: String?
     private let cornerRadius: CGFloat
     private let explicitCache: CoverImageCache?
+    private let refreshToken: Int
 
     @State private var loadedImage: UIImage?
     @State private var loadedKey: String?
@@ -1148,7 +1152,8 @@ public struct AuthenticatedCoverImage: View {
         title: String = "",
         author: String? = nil,
         cornerRadius: CGFloat = 8,
-        cache: CoverImageCache? = nil
+        cache: CoverImageCache? = nil,
+        refreshToken: Int = 0
     ) {
         self.url = url
         self.fallbackURL = fallbackURL
@@ -1158,6 +1163,7 @@ public struct AuthenticatedCoverImage: View {
         self.author = author
         self.cornerRadius = cornerRadius
         self.explicitCache = cache
+        self.refreshToken = refreshToken
     }
 
     private var resolvedCache: CoverImageCache {
@@ -1200,7 +1206,9 @@ public struct AuthenticatedCoverImage: View {
                 fallbackURL: fallbackURL,
                 authHeader: authHeader,
                 sourceID: sourceID,
-                maxPixelSize: decodeEdge
+                maxPixelSize: decodeEdge,
+                refreshToken: refreshToken,
+                environmentRefreshToken: appEnvironment?.coverRefreshToken ?? 0
             )
 
             ZStack {
