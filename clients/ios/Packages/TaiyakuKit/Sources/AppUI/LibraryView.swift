@@ -392,8 +392,6 @@ public struct LibraryView: View {
     @Environment(AppEnvironment.self) private var environment
 
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
-    @State private var mediaKindsBySeriesID: [String: Set<MediaKind>] = [:]
-    @State private var standaloneVolumesBySeriesID: [String: Volume] = [:]
     @State private var bookPickerRequest: BookPickerRequest?
     @State private var activeBookModalID: UUID?
 
@@ -531,7 +529,7 @@ public struct LibraryView: View {
             })
         }
         .task(id: environment.dataVersion) {
-            refreshCachedMetadata()
+            await environment.loadLibraryMetadataIfNeeded()
         }
     }
 
@@ -540,6 +538,7 @@ public struct LibraryView: View {
     private func buildSnapshot() -> BrowseSnapshot {
         let scopedSeries = environment.scopedSeries(for: activeScope)
         let scopedContinueReading = environment.scopedContinueReading(for: activeScope)
+        let mediaKindsBySeriesID = environment.cachedMediaKindsBySeriesID
         let showMediaChips = LibraryMediaClassifier.shouldShowMediaFilterChips(
             for: scopedSeries,
             mediaKindsBySeriesID: mediaKindsBySeriesID
@@ -758,6 +757,7 @@ public struct LibraryView: View {
                         ContinueReadingCard(
                             volume: volume,
                             coverURL: environment.preferredCoverURL(for: volume),
+                            fallbackCoverURL: environment.fallbackCoverURL(for: volume),
                             authHeader: environment.authHeader(for: volume.sourceID),
                             isOffline: volume.editions.contains {
                                 environment.isEditionAvailableOffline(volume: volume, edition: $0)
@@ -852,8 +852,11 @@ public struct LibraryView: View {
     @ViewBuilder
     private func libraryTile(_ item: Series, source: Source?) -> some View {
         if item.itemKind == .book {
-            let standaloneVolume = resolvedStandaloneVolume(for: item)
+            let standaloneVolume = environment.cachedStandaloneVolumesBySeriesID[item.id]
             let bookCoverURL = environment.standaloneBookTileCoverURL(
+                for: item, volume: standaloneVolume, scope: activeScope
+            )
+            let bookFallbackCoverURL = environment.standaloneBookTileFallbackCoverURL(
                 for: item, volume: standaloneVolume, scope: activeScope
             )
             Button {
@@ -862,6 +865,7 @@ public struct LibraryView: View {
                 SeriesGridTile(
                     series: item,
                     coverURL: bookCoverURL,
+                    fallbackCoverURL: bookFallbackCoverURL,
                     authHeader: environment.authHeader(for: item.sourceID),
                     source: source,
                     isOffline: isStandaloneBookOffline(standaloneVolume)
@@ -876,6 +880,7 @@ public struct LibraryView: View {
                 SeriesGridTile(
                     series: item,
                     coverURL: item.coverURL,
+                    fallbackCoverURL: nil,
                     authHeader: environment.authHeader(for: item.sourceID),
                     source: source,
                     isOffline: false
@@ -903,8 +908,11 @@ public struct LibraryView: View {
     // MARK: - Standalone Book Actions
 
     private func resolvedStandaloneVolume(for item: Series) -> Volume? {
-        if let cached = standaloneVolumesBySeriesID[item.id] {
+        if let cached = environment.cachedStandaloneVolumesBySeriesID[item.id] {
             return cached
+        }
+        guard environment.loadedLibraryMetadataVersion != environment.dataVersion else {
+            return nil
         }
         return loadStandaloneVolumeFromStore(for: item)
     }
@@ -973,7 +981,6 @@ public struct LibraryView: View {
                             editionKey: edition.key
                         )
                     }
-                    refreshCachedMetadata()
                 } label: {
                     Label("Remove Download", systemImage: "trash")
                 }
@@ -984,14 +991,12 @@ public struct LibraryView: View {
             if volume.progress?.isCompleted == true {
                 Button {
                     environment.markVolume(volume, completed: false)
-                    refreshCachedMetadata()
                 } label: {
                     Label("Mark as Unread", systemImage: "circle")
                 }
             } else {
                 Button {
                     environment.markVolume(volume, completed: true)
-                    refreshCachedMetadata()
                 } label: {
                     Label("Mark as Read", systemImage: "checkmark.circle")
                 }
@@ -1144,20 +1149,6 @@ public struct LibraryView: View {
         .disabled(environment.isRefreshing)
     }
 
-    private func refreshCachedMetadata() {
-        mediaKindsBySeriesID = LibraryMediaClassifier.loadMediaKindsBySeriesID(
-            for: environment.series,
-            catalogStore: environment.catalogStore
-        )
-        var bookVolumes: [String: Volume] = [:]
-        for item in environment.series where item.itemKind == .book {
-            if let volume = loadStandaloneVolumeFromStore(for: item) {
-                bookVolumes[item.id] = volume
-            }
-        }
-        standaloneVolumesBySeriesID = bookVolumes
-    }
-
     fileprivate static func icon(for kind: SourceKind) -> String {
         switch kind {
         case .taiyaku: return "books.vertical.fill"
@@ -1231,6 +1222,7 @@ private struct SourceSearchRow<Tile: View>: View {
 private struct ContinueReadingCard: View {
     let volume: Volume
     let coverURL: URL?
+    let fallbackCoverURL: URL?
     let authHeader: SourceAuthorization?
     let isOffline: Bool
     let onTap: () -> Void
@@ -1249,7 +1241,9 @@ private struct ContinueReadingCard: View {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
                         url: coverURL,
+                        fallbackURL: fallbackCoverURL,
                         authHeader: authHeader,
+                        sourceID: volume.sourceID,
                         title: volume.title,
                         author: volume.author,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
@@ -1357,6 +1351,7 @@ private struct FilterChip: View {
 private struct SeriesGridTile: View {
     let series: Series
     let coverURL: URL?
+    let fallbackCoverURL: URL?
     let authHeader: SourceAuthorization?
     let source: Source?
     let isOffline: Bool
@@ -1367,7 +1362,9 @@ private struct SeriesGridTile: View {
         VStack(alignment: .leading, spacing: 7) {
             AuthenticatedCoverImage(
                 url: coverURL ?? series.coverURL,
+                fallbackURL: fallbackCoverURL,
                 authHeader: authHeader,
+                sourceID: series.sourceID,
                 title: series.title,
                 author: series.author,
                 cornerRadius: TaiyakuTheme.cardCornerRadius

@@ -537,6 +537,7 @@ public struct OPDSCatalogBrowserView: View {
                     AuthenticatedCoverImage(
                         url: coverURL,
                         authHeader: environment.authHeader(for: source),
+                        sourceID: source.id,
                         title: title,
                         cornerRadius: 4
                     )
@@ -574,6 +575,7 @@ public struct OPDSCatalogBrowserView: View {
             AuthenticatedCoverImage(
                 url: publication.coverURL,
                 authHeader: environment.authHeader(for: source),
+                sourceID: source.id,
                 title: publication.title,
                 author: publication.primaryAuthor,
                 cornerRadius: 6

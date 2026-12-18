@@ -5,6 +5,7 @@ import DownloadEngine
 import Foundation
 import Observation
 import OPDSClient
+import os
 import ReaderEngine
 import Storage
 import TaiyakuAPI
@@ -472,6 +473,106 @@ enum ReaderHydrationPolicy {
     }
 }
 
+/// Races a local book's server preparation against a short opening window so a downloaded or
+/// cached book opens at its stored place without cancelling the in-flight server check.
+enum LocalBookOpeningRace {
+    /// Grace window before opening a local book while its server has not answered yet.
+    static let defaultGracePeriod: Duration = .milliseconds(1500)
+
+    enum InitialOutcome: Sendable {
+        case prepared(TaiyakuReaderPreparation)
+        case failed(Error)
+        case timedOut(pending: Task<TaiyakuReaderPreparation, Error>)
+    }
+
+    @MainActor
+    static func awaitInitialOutcome(
+        gracePeriod: Duration = defaultGracePeriod,
+        prepare: @escaping @MainActor () async throws -> TaiyakuReaderPreparation
+    ) async -> InitialOutcome {
+        let prepTask = Task { @MainActor in
+            try await prepare()
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
+                @Sendable func finish(_ outcome: InitialOutcome) {
+                    let shouldResume = resumed.withLock { already -> Bool in
+                        guard !already else { return false }
+                        already = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: outcome)
+                    }
+                }
+
+                let timerTask = Task {
+                    do {
+                        try await Task.sleep(for: gracePeriod)
+                        finish(.timedOut(pending: prepTask))
+                    } catch {
+                        // Cancelled once preparation finishes or the caller cancels.
+                    }
+                }
+
+                Task { @MainActor in
+                    let result = await prepTask.result
+                    timerTask.cancel()
+                    switch result {
+                    case .success(let prep):
+                        finish(.prepared(prep))
+                    case .failure(let error):
+                        finish(.failed(error))
+                    }
+                }
+            }
+        } onCancel: {
+            prepTask.cancel()
+        }
+    }
+
+    @MainActor
+    static func run(
+        gracePeriod: Duration = defaultGracePeriod,
+        prepare: @escaping @MainActor () async throws -> TaiyakuReaderPreparation,
+        onPrepared: @MainActor (TaiyakuReaderPreparation) async -> Void,
+        openLocal: @MainActor () async -> Bool,
+        onLatePrepared: @MainActor (TaiyakuReaderPreparation) async -> Void,
+        onOpenedWithoutAnswer: @MainActor () -> Void
+    ) async {
+        let outcome = await awaitInitialOutcome(gracePeriod: gracePeriod, prepare: prepare)
+
+        switch outcome {
+        case .prepared(let prep):
+            guard !Task.isCancelled else { return }
+            await onPrepared(prep)
+        case .failed:
+            guard !Task.isCancelled else { return }
+            if await openLocal() {
+                onOpenedWithoutAnswer()
+            }
+        case .timedOut(let pending):
+            defer { pending.cancel() }
+            guard !Task.isCancelled else { return }
+            await withTaskCancellationHandler {
+                guard await openLocal() else { return }
+                guard !Task.isCancelled else { return }
+                do {
+                    let prep = try await pending.value
+                    guard !Task.isCancelled else { return }
+                    await onLatePrepared(prep)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    onOpenedWithoutAnswer()
+                }
+            } onCancel: {
+                pending.cancel()
+            }
+        }
+    }
+}
+
 /// Pure-Swift staging state machine keeping the outgoing reader session visible on top while an
 /// incoming volume hydrates and renders its first page behind it, eliminating switch flashes.
 struct ReaderSessionHandoffState: Sendable {
@@ -739,6 +840,11 @@ public final class AppEnvironment {
         }
     }
     public private(set) var dataVersion: Int = 0
+    public private(set) var cachedMediaKindsBySeriesID: [String: Set<MediaKind>] = [:]
+    public private(set) var cachedStandaloneVolumesBySeriesID: [String: Volume] = [:]
+    public private(set) var loadedLibraryMetadataVersion: Int?
+    public private(set) var cachedDownloadMetadataByKey: [String: DownloadItemMetadata] = [:]
+    public private(set) var cachedDownloadMetadataVersion: Int = 0
     private var libraryMembershipVersion = 0
     private var librarySearchSourceVersion = 0
     var librarySearchText = "" {
@@ -1058,9 +1164,14 @@ public final class AppEnvironment {
     @ObservationIgnored private var rootAlertDismissTask: Task<Void, Never>?
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let customURLSession: URLSession?
+    private enum ProgressSyncOutcome: Sendable {
+        case done(adoptedServerPosition: Bool)
+        case unreachable
+    }
+
     @ObservationIgnored private var progressSyncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var progressSyncGeneration: [String: UInt64] = [:]
-    @ObservationIgnored private var pendingRowSends: [String: Task<Bool, Never>] = [:]
+    @ObservationIgnored private var pendingRowSends: [String: Task<ProgressSyncOutcome, Never>] = [:]
     @ObservationIgnored private var progressHolds: [String: ProgressHold] = [:]
     @ObservationIgnored private var turnBaselines: [String: TurnBaseline] = [:]
     @ObservationIgnored private var sentPositions: [String: SentPositions] = [:]
@@ -1087,9 +1198,16 @@ public final class AppEnvironment {
         let authorizationHeader: String?
     }
 
+    private struct ActivePendingSync {
+        let revision: Int?
+        let task: Task<Void, Never>
+    }
+
     @ObservationIgnored private var workDetailCache: [String: TaiyakuWorkDetail] = [:]
     @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
-    @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var activePendingProgressSyncTasks: [String: ActivePendingSync] = [:]
+    @ObservationIgnored private var activeForegroundActivationTask: Task<Void, Never>?
+    @ObservationIgnored internal var localBookPreparationGracePeriod: Duration = LocalBookOpeningRace.defaultGracePeriod
     /// The last edit of each source that is not saved yet, by source ID.
     @ObservationIgnored private var sourceEdits: [String: Task<Source, any Error>] = [:]
     @ObservationIgnored private var activeRefreshCount: Int = 0
@@ -1101,7 +1219,15 @@ public final class AppEnvironment {
     /// The OPDS sources whose refresh failed because the app was suspended during it.
     @ObservationIgnored private var interruptedOPDSRefreshes: Set<String> = []
     /// Counts the edits of each source. A new password leaves the stored source as it was.
-    @ObservationIgnored private var sourceRevisions: [String: Int] = [:]
+    @ObservationIgnored private let sourceRevisions = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+    @ObservationIgnored private let taiyakuCatalogWriteOrder = OSAllocatedUnfairLock<
+        (nextTicket: UInt64, latestCommitted: [String: UInt64])
+    >(initialState: (0, [:]))
+    @ObservationIgnored private var scopedSeriesCache: (dataVersion: Int, entries: [LibraryScope: [Series]]) = (-1, [:])
+    @ObservationIgnored private var scopedContinueReadingCache: (dataVersion: Int, entries: [LibraryScope: [Volume]]) = (-1, [:])
+    @ObservationIgnored private var activeLibraryMetadataTask: (dataVersion: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var loadedDownloadMetadataKey: (dataVersion: Int, volumeIDs: [String])?
+    @ObservationIgnored private var downloadMetadataLoadToken: UInt64 = 0
     @ObservationIgnored private var isInForeground = true
     @ObservationIgnored private var backgroundEntryCount = 0
     @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
@@ -1212,7 +1338,7 @@ public final class AppEnvironment {
 
     /// Number of downloads currently queued or actively transferring.
     public var activeDownloadCount: Int {
-        downloadManager.downloads.values.reduce(0) { count, record in
+        downloadManager.activeQueueRecords.reduce(0) { count, record in
             switch record.state {
             case .queued, .downloading:
                 return count + 1
@@ -1246,6 +1372,8 @@ public final class AppEnvironment {
             taiyakuLibraries = try catalogStore.fetchTaiyakuLibraries()
             series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)
             continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: true)
+            scopedSeriesCache = (dataVersion, [.all: series])
+            scopedContinueReadingCache = (dataVersion, [.all: continueReading])
             reconcileSelectedLibraryScope()
             directionCoordinator.reloadCache()
         } catch {
@@ -1308,54 +1436,149 @@ public final class AppEnvironment {
     }
 
     public func scopedSeries(for scope: LibraryScope) -> [Series] {
-        _ = dataVersion
+        let currentVersion = dataVersion
+        if scopedSeriesCache.dataVersion == currentVersion,
+           let cached = scopedSeriesCache.entries[scope]
+        {
+            return cached
+        }
+        let fetched: [Series]
         switch scope {
         case .all:
-            return (try? catalogStore.fetchSeries(
+            fetched = (try? catalogStore.fetchSeries(
                 sourceID: nil,
                 taiyakuLibraryID: nil,
                 includeEPUBOnly: true
             )) ?? series
         case .source(let sourceID):
-            return (try? catalogStore.fetchSeries(
+            fetched = (try? catalogStore.fetchSeries(
                 sourceID: sourceID,
                 taiyakuLibraryID: nil,
                 includeEPUBOnly: true
             )) ?? []
         case .taiyakuLibrary(let sourceID, let libraryID):
-            return (try? catalogStore.fetchSeries(
+            fetched = (try? catalogStore.fetchSeries(
                 sourceID: sourceID,
                 taiyakuLibraryID: libraryID,
                 includeEPUBOnly: true
             )) ?? []
         }
+        if scopedSeriesCache.dataVersion != currentVersion {
+            scopedSeriesCache = (currentVersion, [scope: fetched])
+        } else {
+            scopedSeriesCache.entries[scope] = fetched
+        }
+        return fetched
     }
 
     public func scopedContinueReading(for scope: LibraryScope) -> [Volume] {
-        _ = dataVersion
+        let currentVersion = dataVersion
+        if scopedContinueReadingCache.dataVersion == currentVersion,
+           let cached = scopedContinueReadingCache.entries[scope]
+        {
+            return cached
+        }
+        let fetched: [Volume]
         switch scope {
         case .all:
-            return (try? catalogStore.fetchContinueReading(
+            fetched = (try? catalogStore.fetchContinueReading(
                 limit: 20,
                 sourceID: nil,
                 taiyakuLibraryID: nil,
                 includeEPUB: true
             )) ?? continueReading
         case .source(let sourceID):
-            return (try? catalogStore.fetchContinueReading(
+            fetched = (try? catalogStore.fetchContinueReading(
                 limit: 20,
                 sourceID: sourceID,
                 taiyakuLibraryID: nil,
                 includeEPUB: true
             )) ?? []
         case .taiyakuLibrary(let sourceID, let libraryID):
-            return (try? catalogStore.fetchContinueReading(
+            fetched = (try? catalogStore.fetchContinueReading(
                 limit: 20,
                 sourceID: sourceID,
                 taiyakuLibraryID: libraryID,
                 includeEPUB: true
             )) ?? []
         }
+        if scopedContinueReadingCache.dataVersion != currentVersion {
+            scopedContinueReadingCache = (currentVersion, [scope: fetched])
+        } else {
+            scopedContinueReadingCache.entries[scope] = fetched
+        }
+        return fetched
+    }
+
+    /// Loads media-kind sets and standalone book volumes off the main actor when `dataVersion` has
+    /// changed since the last load. Returning to the library with an unchanged `dataVersion` does
+    /// no database work.
+    public func loadLibraryMetadataIfNeeded() async {
+        let targetVersion = dataVersion
+        guard loadedLibraryMetadataVersion != targetVersion else { return }
+        if let active = activeLibraryMetadataTask, active.dataVersion == targetVersion {
+            await active.task.value
+            return
+        }
+        let seriesSnapshot = series
+        let store = catalogStore
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if self?.activeLibraryMetadataTask?.dataVersion == targetVersion {
+                    self?.activeLibraryMetadataTask = nil
+                }
+            }
+            guard let loaded = try? await store.fetchLibraryMetadataAsync(
+                for: seriesSnapshot,
+                includeEPUB: true
+            ) else {
+                return
+            }
+            guard let self, self.dataVersion == targetVersion else { return }
+            self.cachedMediaKindsBySeriesID = loaded.mediaKindsBySeriesID
+            self.cachedStandaloneVolumesBySeriesID = loaded.standaloneVolumesBySeriesID
+            self.loadedLibraryMetadataVersion = targetVersion
+        }
+        activeLibraryMetadataTask = (targetVersion, task)
+        await task.value
+    }
+
+    /// Loads catalog labels for only the specified download `volumeIDs` off the main actor in a
+    /// fixed number of queries, skipping database work when neither `dataVersion` nor `volumeIDs`
+    /// has changed.
+    public func loadDownloadMetadataIfNeeded(forVolumeIDs volumeIDs: [String]) async {
+        downloadMetadataLoadToken &+= 1
+        let token = downloadMetadataLoadToken
+        let targetVersion = dataVersion
+        let sortedIDs = Array(Set(volumeIDs)).sorted()
+        if let loaded = loadedDownloadMetadataKey,
+           loaded.dataVersion == targetVersion,
+           loaded.volumeIDs == sortedIDs
+        {
+            return
+        }
+        guard !sortedIDs.isEmpty else {
+            if !cachedDownloadMetadataByKey.isEmpty {
+                cachedDownloadMetadataByKey = [:]
+                cachedDownloadMetadataVersion &+= 1
+            }
+            loadedDownloadMetadataKey = (targetVersion, sortedIDs)
+            return
+        }
+        let store = catalogStore
+        guard let fetched = try? await store.fetchVolumesWithSeriesAsync(
+            volumeIDs: sortedIDs,
+            includeEPUB: true
+        ) else {
+            return
+        }
+        guard !Task.isCancelled, dataVersion == targetVersion, downloadMetadataLoadToken == token else { return }
+        let rebuilt = DownloadsMetadataIndexBuilder.build(from: fetched)
+        if rebuilt != cachedDownloadMetadataByKey {
+            cachedDownloadMetadataByKey = rebuilt
+            cachedDownloadMetadataVersion &+= 1
+        }
+        loadedDownloadMetadataKey = (targetVersion, sortedIDs)
     }
 
     private func cachedAuth(for authRef: String) -> CachedSourceAuth? {
@@ -1439,22 +1662,62 @@ public final class AppEnvironment {
     }
 
     public func preferredCoverURL(for record: DownloadRecord, fallback: URL?) -> URL? {
-        downloadManager.thumbnailURL(
+        if let fallback, CoverImageSizing.isTaiyakuCustomCoverURL(fallback) {
+            return fallback
+        }
+        return downloadManager.thumbnailURL(
             sourceID: record.sourceID,
             volumeID: record.volumeID,
             editionKey: record.editionKey
         ) ?? fallback
     }
 
+    public func fallbackCoverURL(for record: DownloadRecord, remoteFallback: URL?) -> URL? {
+        let localThumb = downloadManager.thumbnailURL(
+            sourceID: record.sourceID,
+            volumeID: record.volumeID,
+            editionKey: record.editionKey
+        )
+        if let remoteFallback, CoverImageSizing.isTaiyakuCustomCoverURL(remoteFallback) {
+            return localThumb
+        }
+        return localThumb != nil ? remoteFallback : nil
+    }
+
     public func preferredCoverURL(for volume: Volume) -> URL? {
-        localCoverThumbnailURL(for: volume) ?? volume.coverURL
+        if let remoteURL = volume.coverURL, CoverImageSizing.isTaiyakuCustomCoverURL(remoteURL) {
+            return remoteURL
+        }
+        return localCoverThumbnailURL(for: volume) ?? volume.coverURL
+    }
+
+    public func fallbackCoverURL(for volume: Volume) -> URL? {
+        let localThumb = localCoverThumbnailURL(for: volume)
+        if let remoteURL = volume.coverURL, CoverImageSizing.isTaiyakuCustomCoverURL(remoteURL) {
+            return localThumb
+        }
+        return localThumb != nil ? volume.coverURL : nil
     }
 
     func standaloneBookTileCoverURL(for item: Series, volume: Volume?, scope: LibraryScope) -> URL? {
         if case .taiyakuLibrary = scope {
+            if let remoteURL = item.coverURL, CoverImageSizing.isTaiyakuCustomCoverURL(remoteURL) {
+                return remoteURL
+            }
             return volume.flatMap { localCoverThumbnailURL(for: $0) } ?? item.coverURL
         }
         return volume.flatMap { preferredCoverURL(for: $0) } ?? item.coverURL
+    }
+
+    func standaloneBookTileFallbackCoverURL(for item: Series, volume: Volume?, scope: LibraryScope) -> URL? {
+        let localThumb = volume.flatMap { localCoverThumbnailURL(for: $0) }
+        if case .taiyakuLibrary = scope {
+            if let remoteURL = item.coverURL, CoverImageSizing.isTaiyakuCustomCoverURL(remoteURL) {
+                return localThumb
+            }
+            return localThumb != nil ? item.coverURL : nil
+        }
+        return volume.flatMap { fallbackCoverURL(for: $0) }
     }
 
     func seriesDetailHeaderCoverURL(for series: Series, firstVolume: Volume?, taiyakuLibraryID: String?) -> URL? {
@@ -1465,6 +1728,16 @@ public final class AppEnvironment {
             }
             return preferredCoverURL(for: volume)
         }
+    }
+
+    func seriesDetailHeaderFallbackCoverURL(for series: Series, firstVolume: Volume?, taiyakuLibraryID: String?) -> URL? {
+        if series.coverURL != nil {
+            return firstVolume.flatMap { localCoverThumbnailURL(for: $0) }
+        }
+        if taiyakuLibraryID != nil {
+            return nil
+        }
+        return firstVolume.flatMap { fallbackCoverURL(for: $0) }
     }
 
     private func localCoverThumbnailURL(for volume: Volume) -> URL? {
@@ -1802,6 +2075,11 @@ public final class AppEnvironment {
             let previousURL = previous.baseURL.map(DirectionScope.normalizeServerURL)
             let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
             let urlOrKindChanged = previous.kind != kind || previousURL != updatedURL
+            if urlOrKindChanged {
+                coverCache.removeEntries(forSourceID: source.id)
+            } else if replaceCredentials && previousAuthHeader != authHeader(for: source) {
+                coverCache.removeEntries(forSourceID: source.id, authHeader: previousAuthHeader)
+            }
             if urlOrKindChanged || replaceCredentials {
                 // The choices for an OPDS library are never sent, and the next refresh tells whose they are.
                 let isSameOPDSLibrary = previous.kind == .opds && kind == .opds
@@ -1845,6 +2123,7 @@ public final class AppEnvironment {
         if let previousAuthHeader {
             AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         }
+        coverCache.removeEntries(forSourceID: source.id)
         clearWorkDetailCache(for: source.id)
         directionCoordinator.removeSource(sourceID: source.id)
         unshownPositions = unshownPositions.filter { !$0.hasPrefix("\(source.id):work:") }
@@ -1853,11 +2132,22 @@ public final class AppEnvironment {
 
     /// Keeps a refresh that began before a source is edited or deleted from writing to it afterwards.
     private func endWorkOnSource(id: String) {
-        sourceRevisions[id, default: 0] += 1
+        sourceRevisions.withLock { $0[id, default: 0] += 1 }
         activeOPDSRefreshes.removeValue(forKey: id)?.cancel()
         interruptedOPDSRefreshes.remove(id)
         if opdsRefreshRecords[id] != nil {
             opdsRefreshRecords[id] = nil
+        }
+    }
+
+    private func sourceRevision(for id: String) -> Int? {
+        sourceRevisions.withLock { $0[id] }
+    }
+
+    private func nextTaiyakuCatalogTicket() -> UInt64 {
+        taiyakuCatalogWriteOrder.withLock { state in
+            state.nextTicket &+= 1
+            return state.nextTicket
         }
     }
 
@@ -1974,7 +2264,10 @@ public final class AppEnvironment {
                 reloadFromStore()
                 return
             }
-            await refreshSourceReportingError(target)
+            // SwiftUI's .refreshable cancels its task when isRefreshing updates the view body.
+            await Task { @MainActor [weak self] in
+                await self?.refreshSourceReportingError(target)
+            }.value
         }
     }
 
@@ -1991,6 +2284,26 @@ public final class AppEnvironment {
         for source in taiyakuSources {
             await directionCoordinator.sync(source: source)
         }
+    }
+
+    /// Runs pending progress flushes and throttled foreground refreshes without letting one
+    /// unreachable source delay other sources, and coalesces repeated foreground activations.
+    public func handleForegroundActivation(now: Date = Date()) async {
+        if let existing = activeForegroundActivationTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activeForegroundActivationTask = nil }
+            guard let self else { return }
+            // Always run pending progress sync concurrently: per-source coalescing avoids double work
+            // during normal refreshes while ensuring an in-flight interrupted-OPDS refresh cannot skip it.
+            async let pendingSync: Void = self.syncPendingProgress()
+            async let foregroundRefresh: Void = self.refreshOnForegroundIfNeeded(now: now)
+            _ = await (pendingSync, foregroundRefresh)
+        }
+        activeForegroundActivationTask = task
+        await task.value
     }
 
     public func refreshOnForegroundIfNeeded(now: Date = Date()) async {
@@ -2130,8 +2443,36 @@ public final class AppEnvironment {
     }
 
     /// Hydrates volumes and editions for a Taiyaku series on demand via `GET /api/library/series/{id}`
-    /// (with optional `?library=N`), persisting them to SQLite and reloading UI state.
-    public func refreshSeriesDetail(series: Series, taiyakuLibraryID: String? = nil) async {
+    /// (with optional `?library=N`), persisting them to SQLite off the main actor and reloading UI state.
+    /// When `userInitiated` is `true` (pull-to-refresh), the refresh survives caller task cancellation
+    /// and reports errors even when cached volumes already exist.
+    public func refreshSeriesDetail(
+        series: Series,
+        taiyakuLibraryID: String? = nil,
+        userInitiated: Bool = false
+    ) async {
+        if userInitiated {
+            await Task { @MainActor [weak self] in
+                await self?.runRefreshSeriesDetail(
+                    series: series,
+                    taiyakuLibraryID: taiyakuLibraryID,
+                    reportErrorsWhenCached: true
+                )
+            }.value
+        } else {
+            await runRefreshSeriesDetail(
+                series: series,
+                taiyakuLibraryID: taiyakuLibraryID,
+                reportErrorsWhenCached: false
+            )
+        }
+    }
+
+    private func runRefreshSeriesDetail(
+        series: Series,
+        taiyakuLibraryID: String?,
+        reportErrorsWhenCached: Bool
+    ) async {
         guard let source = source(id: series.sourceID),
               source.kind == .taiyaku,
               let baseURL = source.baseURL,
@@ -2157,26 +2498,37 @@ public final class AppEnvironment {
             credentials: credentials(for: source)?.taiyakuCredentials,
             session: customURLSession
         )
-        let revision = sourceRevisions[source.id]
+        let revision = sourceRevision(for: source.id)
+        let revisionsLock = sourceRevisions
+        let sourceID = source.id
+        let isStillCurrent: @Sendable () -> Bool = {
+            revisionsLock.withLock { $0[sourceID] == revision }
+        }
 
         do {
             guard let hydrated = try await client.fetchSeriesVolumes(
                 sourceID: source.id,
                 remoteSeriesID: remoteSeriesID,
                 libraryRemoteID: resolvedLibraryRemoteID
-            ), sourceRevisions[source.id] == revision else {
+            ), isStillCurrent() else {
                 return
             }
-            try catalogStore.upsertSeriesDetail(
+            try await catalogStore.upsertSeriesDetailAsync(
                 sourceID: source.id,
                 series: hydrated.series,
                 volumes: hydrated.volumes,
                 editions: hydrated.editions,
-                taiyakuLibraryID: resolvedLibraryID
+                taiyakuLibraryID: resolvedLibraryID,
+                shouldWrite: isStillCurrent
             )
+            guard isStillCurrent() else { return }
             reloadFromStore(preservingLibraryMembership: true)
         } catch {
-            guard !Self.isCancellationError(error), sourceRevisions[source.id] == revision else { return }
+            guard !Self.isCancellationError(error), isStillCurrent() else { return }
+            if reportErrorsWhenCached {
+                lastErrorMessage = "\(source.name): \(error.localizedDescription)"
+                return
+            }
             let hasCachedVolumes = ((try? catalogStore.fetchVolumes(
                 seriesID: series.id,
                 taiyakuLibraryID: resolvedLibraryID,
@@ -2242,7 +2594,7 @@ public final class AppEnvironment {
         guard let source = try catalogStore.fetchSources().first(where: { $0.id == source.id }) else {
             throw CancellationError()
         }
-        let revision = sourceRevisions[source.id]
+        let revision = sourceRevision(for: source.id)
         do {
             try await fetchAndStoreCatalog(of: source, revision: revision, timestamp: timestamp)
         } catch {
@@ -2252,7 +2604,7 @@ public final class AppEnvironment {
     }
 
     private func checkUnchanged(_ source: Source, since revision: Int?) throws {
-        guard sourceRevisions[source.id] == revision else { throw CancellationError() }
+        guard sourceRevision(for: source.id) == revision else { throw CancellationError() }
     }
 
     private func fetchAndStoreCatalog(of source: Source, revision: Int?, timestamp: Date) async throws {
@@ -2263,6 +2615,28 @@ public final class AppEnvironment {
             await syncPendingProgress(for: source.id)
             // Also keeps the credential of the new address, which is the one stored now, from the old one.
             try checkUnchanged(source, since: revision)
+            let writeTicket = nextTaiyakuCatalogTicket()
+            let revisionsLock = sourceRevisions
+            let orderLock = taiyakuCatalogWriteOrder
+            let sourceID = source.id
+            let canWrite: @Sendable () -> Bool = {
+                guard revisionsLock.withLock({ $0[sourceID] == revision }) else {
+                    return false
+                }
+                return orderLock.withLock { $0.latestCommitted[sourceID, default: 0] < writeTicket }
+            }
+            let claimCommit: @Sendable () -> Bool = {
+                guard revisionsLock.withLock({ $0[sourceID] == revision }) else {
+                    return false
+                }
+                return orderLock.withLock { state in
+                    guard state.latestCommitted[sourceID, default: 0] < writeTicket else {
+                        return false
+                    }
+                    state.latestCommitted[sourceID] = writeTicket
+                    return true
+                }
+            }
             do {
                 let client = TaiyakuClient(
                     baseURL: baseURL,
@@ -2271,21 +2645,21 @@ public final class AppEnvironment {
                 )
                 let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
                 try checkUnchanged(source, since: revision)
-                try catalogStore.upsertCatalog(
+                try await catalogStore.upsertTaiyakuCatalog(
                     sourceID: source.id,
                     series: snapshot.series,
                     volumes: snapshot.volumes,
                     editions: snapshot.editions,
                     pruneMissing: true,
-                    pruneVolumesOnlyForSeriesIDs: snapshot.prunableVolumeSeriesIDs
-                )
-                try catalogStore.upsertTaiyakuLibraries(
-                    sourceID: source.id,
+                    pruneVolumesOnlyForSeriesIDs: snapshot.prunableVolumeSeriesIDs,
                     libraries: snapshot.libraries,
                     seriesMemberships: snapshot.librarySeries,
                     volumeMemberships: snapshot.libraryVolumes,
-                    pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs
+                    pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs,
+                    shouldWrite: canWrite,
+                    beforeCommit: claimCommit
                 )
+                try checkUnchanged(source, since: revision)
                 try refreshSavedDownloadDirectionContexts(for: source)
             } catch {
                 // Directions do not depend on the catalog, but after an edit they are for the refresh that follows it.
@@ -3250,67 +3624,86 @@ public final class AppEnvironment {
 
     /// Pushes unsynced local reading progress entries to their owning Taiyaku servers.
     ///
-    /// Concurrent callers await any in-flight flush before running a pass for their target
-    /// source so catalog refreshes never race ahead of an in-flight progress `PUT`.
+    /// Passes are isolated per source so an unreachable server never delays another source's
+    /// sync or refresh, and repeated concurrent callers for the same source share the in-flight pass.
     public func syncPendingProgress(for sourceID: String? = nil) async {
-        while let existing = activePendingProgressSyncTask {
-            await existing.value
+        if let sourceID {
+            await syncPendingProgressForSource(id: sourceID)
+            return
         }
+        let allSources = (try? catalogStore.fetchSources()) ?? sources
+        let taiyakuIDs = allSources.filter { $0.kind == .taiyaku }.map(\.id)
+        guard !taiyakuIDs.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for id in taiyakuIDs {
+                group.addTask {
+                    await self.syncPendingProgressForSource(id: id)
+                }
+            }
+        }
+    }
 
-        let task = Task { @MainActor [weak self] in
-            defer { self?.activePendingProgressSyncTask = nil }
-            await self?.runPendingProgressSync(for: sourceID)
+    private func syncPendingProgressForSource(id sourceID: String) async {
+        while let existing = activePendingProgressSyncTasks[sourceID] {
+            await existing.task.value
+            if existing.revision == sourceRevision(for: sourceID) {
+                return
+            }
         }
-        activePendingProgressSyncTask = task
+        let revision = sourceRevision(for: sourceID)
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activePendingProgressSyncTasks.removeValue(forKey: sourceID) }
+            await self?.runPendingProgressSync(forSourceID: sourceID)
+        }
+        activePendingProgressSyncTasks[sourceID] = ActivePendingSync(revision: revision, task: task)
         await task.value
     }
 
-    private func runPendingProgressSync(for sourceID: String?) async {
+    private func runPendingProgressSync(forSourceID sourceID: String) async {
         guard let unsynced = try? progressStore.fetchUnsyncedProgress(), !unsynced.isEmpty else {
             return
         }
 
         let allSources = (try? catalogStore.fetchSources()) ?? sources
-        let targetSources = allSources.filter {
-            $0.kind == .taiyaku && (sourceID == nil || $0.id == sourceID)
+        guard let source = allSources.first(where: { $0.id == sourceID && $0.kind == .taiyaku }) else {
+            return
         }
+        let sourceIDByVolumeID = (try? catalogStore.fetchSourceIDs(forVolumeIDs: unsynced.map(\.volumeID))) ?? [:]
+        let pendingForSource = unsynced.filter { entry in
+            sourceIDByVolumeID[entry.volumeID] == source.id
+                || entry.volumeID.hasPrefix("\(source.id):work:")
+        }
+        guard !pendingForSource.isEmpty else { return }
+
         var didAdoptServerPosition = false
-        for source in targetSources {
-            let sourceSeries = (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true)) ?? []
-            var sourceVolumeIDs = Set<String>()
-            for s in sourceSeries {
-                if let vols = try? catalogStore.fetchVolumes(seriesID: s.id, includeEPUB: true) {
-                    for v in vols {
-                        sourceVolumeIDs.insert(v.id)
-                    }
+        pendingLoop: for entry in pendingForSource {
+            guard !Task.isCancelled else { break }
+            let syncKey = "\(entry.volumeID)\0\(entry.editionKey)"
+            if progressSyncTasks[syncKey] != nil {
+                while let inFlight = progressSyncTasks[syncKey] {
+                    await inFlight.value
                 }
+                continue
             }
-            let pendingForSource = unsynced.filter { entry in
-                sourceVolumeIDs.contains(entry.volumeID)
-                    || entry.volumeID.hasPrefix("\(source.id):work:")
+            let expectedGeneration = progressSyncGeneration[syncKey] ?? 0
+            let send = Task {
+                await syncProgressEntry(
+                    entry,
+                    for: source,
+                    expectedGeneration: expectedGeneration,
+                    reconcilingFirst: true
+                )
             }
-            for entry in pendingForSource {
-                let syncKey = "\(entry.volumeID)\0\(entry.editionKey)"
-                if progressSyncTasks[syncKey] != nil {
-                    while let inFlight = progressSyncTasks[syncKey] {
-                        await inFlight.value
-                    }
-                    continue
-                }
-                let expectedGeneration = progressSyncGeneration[syncKey] ?? 0
-                let send = Task {
-                    await syncProgressEntry(
-                        entry,
-                        for: source,
-                        expectedGeneration: expectedGeneration,
-                        reconcilingFirst: true
-                    )
-                }
-                pendingRowSends[syncKey] = send
-                if await send.value {
+            pendingRowSends[syncKey] = send
+            let outcome = await send.value
+            pendingRowSends[syncKey] = nil
+            switch outcome {
+            case .done(let adopted):
+                if adopted {
                     didAdoptServerPosition = true
                 }
-                pendingRowSends[syncKey] = nil
+            case .unreachable:
+                break pendingLoop
             }
         }
         if didAdoptServerPosition {
@@ -3318,8 +3711,8 @@ public final class AppEnvironment {
         }
     }
 
-    /// Sends one position to its server, and returns `true` when the server's newer position
-    /// replaced the local one instead.
+    /// Sends one position to its server, reporting whether a newer server position replaced the
+    /// local one or whether the server could not be reached at the transport level.
     ///
     /// The server keeps whichever position arrives last. `reconcilingFirst` compares before sending, for
     /// a row that may have waited while another device read on: a pending one, or a turn saved while its
@@ -3331,8 +3724,10 @@ public final class AppEnvironment {
         for source: Source,
         expectedGeneration: UInt64,
         reconcilingFirst: Bool
-    ) async -> Bool {
-        guard !hasMoved(source), let baseURL = source.baseURL else { return false }
+    ) async -> ProgressSyncOutcome {
+        guard !hasMoved(source), let baseURL = source.baseURL else {
+            return .done(adoptedServerPosition: false)
+        }
         var progress = entry
         let syncKey = "\(progress.volumeID)\0\(progress.editionKey)"
         let slug = TaiyakuClient.workSlug(fromVolumeID: progress.volumeID, sourceID: source.id)
@@ -3342,31 +3737,47 @@ public final class AppEnvironment {
             session: customURLSession
         )
 
-        guard let detail = await workDetail(volumeID: progress.volumeID, slug: slug, source: source, client: client) else {
-            return false
+        let detail: TaiyakuWorkDetail
+        do {
+            guard let fetched = try await fetchWorkDetailCached(
+                volumeID: progress.volumeID,
+                slug: slug,
+                source: source,
+                client: client
+            ) else {
+                return .done(adoptedServerPosition: false)
+            }
+            detail = fetched
+        } catch {
+            return Self.isConnectionFailure(error) ? .unreachable : .done(adoptedServerPosition: false)
         }
 
         guard !Task.isCancelled,
               (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
         else {
-            return false
+            return .done(adoptedServerPosition: false)
         }
 
         if let sidecarEdition = detail.editions[progress.editionKey],
            sidecarEdition.totalPages == 0
         {
-            return false
+            return .done(adoptedServerPosition: false)
         }
 
         if reconcilingFirst {
-            guard let positions = try? await fetchPositions(of: progress.volumeID, slug: slug, client: client),
-                  !Task.isCancelled,
+            let positions: [TaiyakuPositionDTO]
+            do {
+                positions = try await fetchPositions(of: progress.volumeID, slug: slug, client: client)
+            } catch {
+                return Self.isConnectionFailure(error) ? .unreachable : .done(adoptedServerPosition: false)
+            }
+            guard !Task.isCancelled,
                   !hasMoved(source),
                   (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration,
                   // The caller's snapshot can predate a save that has since replaced or synced this row.
                   let current = pendingRow(volumeID: progress.volumeID, editionKey: progress.editionKey)
             else {
-                return false
+                return .done(adoptedServerPosition: false)
             }
             progress = current
 
@@ -3381,9 +3792,9 @@ public final class AppEnvironment {
                 case .localIsNewer:
                     progress = pendingRow(volumeID: current.volumeID, editionKey: current.editionKey) ?? current
                 case .samePlace, .conflict, .unknown:
-                    return false
+                    return .done(adoptedServerPosition: false)
                 case .serverIsNewer:
-                    return true
+                    return .done(adoptedServerPosition: true)
                 }
             }
         }
@@ -3414,7 +3825,7 @@ public final class AppEnvironment {
             guard !Task.isCancelled,
                   (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
             else {
-                return false
+                return .done(adoptedServerPosition: false)
             }
             unshownPositions.remove(syncKey)
 
@@ -3446,8 +3857,40 @@ public final class AppEnvironment {
             if let sent, !Self.mayHaveArrived(despite: error) {
                 sentPositions[syncKey]?.withdraw(sent)
             }
+            if Self.isConnectionFailure(error) {
+                return .unreachable
+            }
         }
-        return false
+        return .done(adoptedServerPosition: false)
+    }
+
+    /// Whether `error` indicates the server could not be reached at the transport level, as opposed
+    /// to an HTTP refusal (such as 404 or 409) for a single volume.
+    nonisolated static func isConnectionFailure(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .networkConnectionLost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .internationalRoamingOff,
+             .callIsActive,
+             .dataNotAllowed,
+             .cannotLoadFromNetwork,
+             .resourceUnavailable,
+             .secureConnectionFailed,
+             .serverCertificateHasBadDate,
+             .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid,
+             .clientCertificateRejected,
+             .clientCertificateRequired:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Whether the server may have carried out a request that failed with `error`.
@@ -3466,18 +3909,28 @@ public final class AppEnvironment {
         }
     }
 
+    private func fetchWorkDetailCached(
+        volumeID: String,
+        slug: String,
+        source: Source,
+        client: TaiyakuClient
+    ) async throws -> TaiyakuWorkDetail? {
+        if let cached = workDetailCache[volumeID] {
+            return cached
+        }
+        let fetched = try await client.fetchWorkDetail(slug: slug)
+        guard !hasMoved(source) else { return nil }
+        workDetailCache[volumeID] = fetched
+        return fetched
+    }
+
     private func workDetail(
         volumeID: String,
         slug: String,
         source: Source,
         client: TaiyakuClient
     ) async -> TaiyakuWorkDetail? {
-        if let cached = workDetailCache[volumeID] {
-            return cached
-        }
-        guard let fetched = try? await client.fetchWorkDetail(slug: slug), !hasMoved(source) else { return nil }
-        workDetailCache[volumeID] = fetched
-        return fetched
+        try? await fetchWorkDetailCached(volumeID: volumeID, slug: slug, source: source, client: client)
     }
 
     /// Reads the server's positions for a volume.
@@ -4777,10 +5230,14 @@ public final class AppEnvironment {
                 credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
                 session: customURLSession
             )
-            request = client.authorizedRequest(for: remoteURL)
+            request = client.authorizedRequest(
+                for: remoteURL,
+                timeoutInterval: TaiyakuClient.defaultFileTimeout
+            )
         } else {
             var built = URLRequest(url: remoteURL, authorization: auth)
             built.cachePolicy = .reloadIgnoringLocalCacheData
+            built.timeoutInterval = TaiyakuClient.defaultFileTimeout
             request = built
         }
 
@@ -6771,6 +7228,47 @@ private struct ReaderPresentationView: View {
             }
         }
 
+        let canOpenBookLocally = isBookSession && (activeEdition.map {
+            environment.isEditionAvailableOffline(volume: session.volume, edition: $0)
+                || environment.hasCachedEPUBFile(for: session.volume, edition: $0)
+        } ?? false)
+
+        if canOpenBookLocally {
+            let initialEditions = hydratedEditions
+            await LocalBookOpeningRace.run(
+                gracePeriod: environment.localBookPreparationGracePeriod,
+                prepare: {
+                    try await environment.prepareTaiyakuReader(
+                        for: session.volume,
+                        currentEditions: initialEditions,
+                        explicitEditionKey: session.explicitEditionKey,
+                        explicitPage: session.explicitPage,
+                        preferredMediaKind: session.preferredMediaKind
+                    )
+                },
+                onPrepared: { prep in
+                    await applyTaiyakuPreparation(prep)
+                },
+                openLocal: {
+                    await loadInitialBookArchive()
+                },
+                onLatePrepared: { prep in
+                    if let detail = prep.detail {
+                        workDetail = detail
+                    }
+                    if !prep.bookEditions.isEmpty {
+                        hydratedEditions = prep.bookEditions
+                    }
+                    // Book is already open at its stored place, so a late newer answer is offered rather than jumping.
+                    progressSession.opened(with: prep, followsServer: false)
+                },
+                onOpenedWithoutAnswer: {
+                    progressSession.openedWithoutAnswer()
+                }
+            )
+            return
+        }
+
         do {
             let prep = try await environment.prepareTaiyakuReader(
                 for: session.volume,
@@ -6780,72 +7278,7 @@ private struct ReaderPresentationView: View {
                 preferredMediaKind: session.preferredMediaKind
             )
             guard !Task.isCancelled else { return }
-
-            if let detail = prep.detail {
-                workDetail = detail
-            }
-
-            let targetIsBook = prep.isBookTarget
-            hydratedEditions = targetIsBook ? prep.bookEditions : prep.comicEditions
-
-            if hydratedEditions.isEmpty {
-                loadError = targetIsBook
-                    ? "This work has no readable EPUB editions."
-                    : "This work has no readable comic editions."
-                isAwaitingHydration = false
-                return
-            }
-
-            if !progressSession.hasMoved {
-                if targetIsBook {
-                    resolvedEditionKey = prep.resolvedEditionKey
-                    liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
-                    resolvedInitialPage = session.explicitPage ?? prep.resolvedPageIndex
-                    resolvedInitialLocator = session.landAtEnd
-                        ? nil
-                        : (session.explicitBookLocator ?? prep.resolvedBookLocator)
-                } else {
-                    let hydratedPageCount = prep.comicEditions
-                        .first(where: { $0.key == prep.resolvedEditionKey })?.pageCount ?? 0
-                    let editionChanged = prep.resolvedEditionKey != resolvedEditionKey
-                    let resolvedTargetPage: Int
-                    let needsJump: Bool
-                    if session.landAtEnd {
-                        resolvedTargetPage = hydratedPageCount > 0 ? hydratedPageCount - 1 : resolvedInitialPage
-                        needsJump = !isAwaitingHydration && editionChanged
-                    } else {
-                        resolvedTargetPage = session.explicitPage ?? prep.resolvedPageIndex
-                        needsJump = !isAwaitingHydration
-                            && (prep.didAdoptRemoteProgress
-                                || editionChanged
-                                || resolvedTargetPage != resolvedInitialPage)
-                    }
-                    resolvedEditionKey = prep.resolvedEditionKey
-                    liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
-                    resolvedInitialPage = resolvedTargetPage
-                    if needsJump, let targetEdition = prep.resolvedEditionKey {
-                        reconciledTarget = ReconciledReaderTarget(
-                            editionKey: targetEdition,
-                            pageIndex: resolvedTargetPage,
-                            landAtEnd: session.landAtEnd
-                        )
-                    }
-                }
-            }
-
-            // Settled only once the reader can be shown: an offer nobody saw must not replace the local place.
-            if targetIsBook {
-                if await loadInitialBookArchive() {
-                    progressSession.opened(with: prep)
-                }
-            } else {
-                showOpeningPlace()
-                runHandoffComicPreflightIfNeeded()
-                if loadError == nil {
-                    progressSession.opened(with: prep)
-                }
-                isAwaitingHydration = false
-            }
+            await applyTaiyakuPreparation(prep)
         } catch {
             guard !Task.isCancelled else { return }
             let currentActive = activeEdition
@@ -6871,6 +7304,74 @@ private struct ReaderPresentationView: View {
                 loadError = "Could not connect to server. \(error.localizedDescription)"
                 isAwaitingHydration = false
             }
+        }
+    }
+
+    private func applyTaiyakuPreparation(_ prep: TaiyakuReaderPreparation) async {
+        if let detail = prep.detail {
+            workDetail = detail
+        }
+
+        let targetIsBook = prep.isBookTarget
+        hydratedEditions = targetIsBook ? prep.bookEditions : prep.comicEditions
+
+        if hydratedEditions.isEmpty {
+            loadError = targetIsBook
+                ? "This work has no readable EPUB editions."
+                : "This work has no readable comic editions."
+            isAwaitingHydration = false
+            return
+        }
+
+        if !progressSession.hasMoved {
+            if targetIsBook {
+                resolvedEditionKey = prep.resolvedEditionKey
+                liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
+                resolvedInitialPage = session.explicitPage ?? prep.resolvedPageIndex
+                resolvedInitialLocator = session.landAtEnd
+                    ? nil
+                    : (session.explicitBookLocator ?? prep.resolvedBookLocator)
+            } else {
+                let hydratedPageCount = prep.comicEditions
+                    .first(where: { $0.key == prep.resolvedEditionKey })?.pageCount ?? 0
+                let editionChanged = prep.resolvedEditionKey != resolvedEditionKey
+                let resolvedTargetPage: Int
+                let needsJump: Bool
+                if session.landAtEnd {
+                    resolvedTargetPage = hydratedPageCount > 0 ? hydratedPageCount - 1 : resolvedInitialPage
+                    needsJump = !isAwaitingHydration && editionChanged
+                } else {
+                    resolvedTargetPage = session.explicitPage ?? prep.resolvedPageIndex
+                    needsJump = !isAwaitingHydration
+                        && (prep.didAdoptRemoteProgress
+                            || editionChanged
+                            || resolvedTargetPage != resolvedInitialPage)
+                }
+                resolvedEditionKey = prep.resolvedEditionKey
+                liveEditionKey = prep.resolvedEditionKey ?? activeEdition?.key
+                resolvedInitialPage = resolvedTargetPage
+                if needsJump, let targetEdition = prep.resolvedEditionKey {
+                    reconciledTarget = ReconciledReaderTarget(
+                        editionKey: targetEdition,
+                        pageIndex: resolvedTargetPage,
+                        landAtEnd: session.landAtEnd
+                    )
+                }
+            }
+        }
+
+        // Settled only once the reader can be shown: an offer nobody saw must not replace the local place.
+        if targetIsBook {
+            if await loadInitialBookArchive() {
+                progressSession.opened(with: prep)
+            }
+        } else {
+            showOpeningPlace()
+            runHandoffComicPreflightIfNeeded()
+            if loadError == nil {
+                progressSession.opened(with: prep)
+            }
+            isAwaitingHydration = false
         }
     }
 

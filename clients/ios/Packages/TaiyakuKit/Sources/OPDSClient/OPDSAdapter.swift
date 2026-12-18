@@ -5,10 +5,13 @@ import CoreModels
 
 /// Unified OPDS 2.0 and OPDS 1.2/PSE client supporting Komga, Stump, and arbitrary OPDS feeds.
 public struct OPDSAdapter: Sendable {
+    /// Request timeout for OPDS catalog feeds and publication manifests.
+    public static let defaultMetadataTimeout: TimeInterval = 12
+
     private static let acceptHeader =
         "application/opds+json, application/atom+xml;q=0.9, application/xml;q=0.8, */*;q=0.5"
     private static let maxChildCrawlConcurrency = 6
-    /// Two rounds of requests at once. A server that hangs costs a minute for each.
+    /// Two rounds of requests at once before giving up on an unresponsive server.
     private static let maxUnansweredInARow = 12
     /// A linked catalog can be a public one, whose server is not the person's to read from end to end.
     private static let maxRequestsToALinkedServer = 200
@@ -24,6 +27,7 @@ public struct OPDSAdapter: Sendable {
     private let maxPagesPerFeed: Int
     /// How long a crawl waits in all for servers that ask it to slow down.
     private let maxPauseInAll: TimeInterval
+    private let metadataTimeout: TimeInterval
     private let v2Parser = OPDS2Parser()
     private let v1Parser = OPDS1Parser()
 
@@ -34,13 +38,24 @@ public struct OPDSAdapter: Sendable {
         maxDepth: Int = 8,
         maxFeeds: Int = 20_000,
         maxPagesPerFeed: Int = 2_000,
-        maxPauseInAll: TimeInterval = 600
+        maxPauseInAll: TimeInterval = 600,
+        metadataTimeout: TimeInterval = OPDSAdapter.defaultMetadataTimeout
     ) {
         self.session = session
         self.maxDepth = maxDepth
         self.maxFeeds = maxFeeds
         self.maxPagesPerFeed = maxPagesPerFeed
         self.maxPauseInAll = maxPauseInAll
+        self.metadataTimeout = metadataTimeout
+    }
+
+    private func effectiveMetadataTimeout() -> TimeInterval {
+        guard let sessionTimeout = session?.configuration.timeoutIntervalForRequest,
+              sessionTimeout > 0
+        else {
+            return metadataTimeout
+        }
+        return min(metadataTimeout, sessionTimeout)
     }
 
     /// Detects OPDS 2.0 vs OPDS 1.2 from `Content-Type` with body-sniffing fallback, preferring OPDS 2.0.
@@ -112,6 +127,7 @@ public struct OPDSAdapter: Sendable {
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = effectiveMetadataTimeout()
         if !allowCookies {
             request.httpShouldHandleCookies = false
         }
@@ -167,6 +183,7 @@ public struct OPDSAdapter: Sendable {
     ) async throws -> OPDSPublication {
         var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = effectiveMetadataTimeout()
         request.setValue(
             "application/opds-publication+json, application/divina+json, application/webpub+json, application/json;q=0.8, */*;q=0.5",
             forHTTPHeaderField: "Accept"
@@ -1278,19 +1295,24 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         case pseTemplate(template: String, pageCount: Int, zeroBased: Bool)
     }
 
+    public static let defaultPageTimeout: TimeInterval = 30
+
     private let mode: Mode
     private let authHeader: SourceAuthorization?
     private let session: URLSession?
+    private let pageTimeout: TimeInterval
 
     /// Initializes a provider backed by an ordered list of OPDS 2.0 page image links.
     public init(
         pageLinks: [OPDSLink],
         authHeader: SourceAuthorization? = nil,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        pageTimeout: TimeInterval = OPDSRemotePageProvider.defaultPageTimeout
     ) {
         self.mode = .pageLinks(pageLinks)
         self.authHeader = authHeader
         self.session = session
+        self.pageTimeout = pageTimeout
     }
 
     /// Initializes a provider backed by an OPDS-PSE `pse:stream` URI template containing `{pageNumber}`.
@@ -1299,7 +1321,8 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         pageCount: Int,
         zeroBased: Bool = true,
         authHeader: SourceAuthorization? = nil,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        pageTimeout: TimeInterval = OPDSRemotePageProvider.defaultPageTimeout
     ) {
         self.mode = .pseTemplate(
             template: pseStreamTemplate,
@@ -1308,6 +1331,7 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         )
         self.authHeader = authHeader
         self.session = session
+        self.pageTimeout = pageTimeout
     }
 
     /// Initializes a provider from an `OPDSPublication`, preferring OPDS 2.0 `readingOrder`,
@@ -1316,10 +1340,16 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
     public init(
         publication: OPDSPublication,
         authHeader: SourceAuthorization? = nil,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        pageTimeout: TimeInterval = OPDSRemotePageProvider.defaultPageTimeout
     ) throws {
         if !publication.readingOrder.isEmpty {
-            self.init(pageLinks: publication.readingOrder, authHeader: authHeader, session: session)
+            self.init(
+                pageLinks: publication.readingOrder,
+                authHeader: authHeader,
+                session: session,
+                pageTimeout: pageTimeout
+            )
             return
         }
         if let pse = publication.pseStreamLink,
@@ -1332,7 +1362,8 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
                 pageCount: count,
                 zeroBased: zeroBased,
                 authHeader: authHeader,
-                session: session
+                session: session,
+                pageTimeout: pageTimeout
             )
             return
         }
@@ -1345,13 +1376,19 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         streamMetadata: OPDSStreamMetadata,
         fallbackPageCount: Int = 0,
         authHeader: SourceAuthorization? = nil,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        pageTimeout: TimeInterval = OPDSRemotePageProvider.defaultPageTimeout
     ) throws {
         if !streamMetadata.readingOrder.isEmpty {
             let links = streamMetadata.readingOrder.map { entry in
                 OPDSLink(href: entry.url, width: entry.width, height: entry.height)
             }
-            self.init(pageLinks: links, authHeader: authHeader, session: session)
+            self.init(
+                pageLinks: links,
+                authHeader: authHeader,
+                session: session,
+                pageTimeout: pageTimeout
+            )
             return
         }
         if let template = streamMetadata.pseStreamTemplate, !template.isEmpty {
@@ -1361,7 +1398,8 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
                 pageCount: count,
                 zeroBased: streamMetadata.pseZeroBased,
                 authHeader: authHeader,
-                session: session
+                session: session,
+                pageTimeout: pageTimeout
             )
             return
         }
@@ -1381,6 +1419,11 @@ public struct OPDSRemotePageProvider: PageProvider, Sendable {
         let url = try pageURL(at: index)
         var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let sessionTimeout = session?.configuration.timeoutIntervalForRequest, sessionTimeout > 0 {
+            request.timeoutInterval = min(pageTimeout, sessionTimeout)
+        } else {
+            request.timeoutInterval = pageTimeout
+        }
 
         let (data, response): (Data, URLResponse)
         if let session {

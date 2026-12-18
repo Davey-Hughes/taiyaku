@@ -589,6 +589,19 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     }
 }
 
+/// Per-download live transfer progress observed by a single active download row.
+@MainActor
+@Observable
+public final class DownloadProgress {
+    public internal(set) var bytesReceived: Int64
+    public internal(set) var totalBytes: Int64?
+
+    public init(bytesReceived: Int64 = 0, totalBytes: Int64? = nil) {
+        self.bytesReceived = bytesReceived
+        self.totalBytes = totalBytes
+    }
+}
+
 /// Manages queued and active comic and EPUB edition downloads with bounded concurrency,
 /// ZIP verification before atomic commit, and persistent state via `DownloadStore`.
 @MainActor
@@ -608,6 +621,12 @@ public final class DownloadManager {
     }
 
     public private(set) var downloads: [String: DownloadRecord] = [:]
+    /// Active, queued, paused, and failed downloads in display order. Byte-count ticks do not
+    /// mutate this list, so observers of the active queue do not re-evaluate on progress updates.
+    public private(set) var activeQueueRecords: [DownloadRecord] = []
+    /// Completed downloads keyed by download ID. Mutated only when the set of completed downloads
+    /// or a completed record's metadata changes.
+    public private(set) var completedDownloads: [String: DownloadRecord] = [:]
     public private(set) var activeIDs: [String] = []
     public private(set) var queuedIDs: [String] = []
     public let maxConcurrentDownloads: Int
@@ -620,6 +639,8 @@ public final class DownloadManager {
     @ObservationIgnored private let authHeaderProvider: (@Sendable (String) -> SourceAuthorization?)?
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var metadataByID: [String: DownloadMetadata] = [:]
+    @ObservationIgnored private var liveProgressByID: [String: DownloadProgress] = [:]
+    @ObservationIgnored private var activeRecordsByID: [String: DownloadRecord] = [:]
     @ObservationIgnored private var resumeDataByID: [String: Data] = [:]
     @ObservationIgnored private var generationByID: [String: UInt64] = [:]
     @ObservationIgnored private var activeAttemptByID: [String: UInt64] = [:]
@@ -661,6 +682,12 @@ public final class DownloadManager {
             }
             for record in fifoRecords {
                 self.downloads[record.id] = record
+                self.syncLiveProgress(for: record)
+                if record.state.isCompleted {
+                    self.completedDownloads[record.id] = record
+                } else if Self.isActiveQueueState(record.state) {
+                    self.activeRecordsByID[record.id] = Self.normalizedActiveQueueRecord(record)
+                }
                 if let remoteURL = record.remoteURL {
                     self.metadataByID[record.id] = DownloadMetadata(
                         sourceID: record.sourceID,
@@ -682,6 +709,7 @@ public final class DownloadManager {
                     break
                 }
             }
+            self.activeQueueRecords = Self.sortedActiveQueueRecords(from: self.activeRecordsByID)
         }
 
         self.transport.setEventHandler { [weak self] event in
@@ -790,11 +818,21 @@ public final class DownloadManager {
             .appendingPathComponent("\(baseName).thumb.jpg", isDirectory: false)
     }
 
+    /// Returns the observable live progress box for a single download without observing `downloads`.
+    public func liveProgress(for id: String) -> DownloadProgress {
+        if let existing = liveProgressByID[id] {
+            return existing
+        }
+        let created = DownloadProgress()
+        liveProgressByID[id] = created
+        return created
+    }
+
     /// Returns the local cover thumbnail `file://` URL if the completed download's sibling
     /// `.thumb.jpg` file exists on disk.
     public func thumbnailURL(sourceID: String, volumeID: String, editionKey: String) -> URL? {
         let id = Self.downloadID(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
-        guard let record = downloads[id],
+        guard let record = completedDownloads[id],
               case let .completed(localPath, _) = record.state
         else {
             return nil
@@ -820,8 +858,8 @@ public final class DownloadManager {
     /// Returns the first existing local cover thumbnail `file://` URL for `volumeID`,
     /// preferring `preferredEditionKey` when present.
     public func localThumbnailURL(forVolumeID volumeID: String, preferredEditionKey: String? = nil) -> URL? {
-        let completedRecords = downloads.values
-            .filter { $0.volumeID == volumeID && $0.state.isCompleted }
+        let completedRecords = completedDownloads.values
+            .filter { $0.volumeID == volumeID }
             .sorted { lhs, rhs in
                 if lhs.updatedAt != rhs.updatedAt {
                     return lhs.updatedAt > rhs.updatedAt
@@ -931,7 +969,7 @@ public final class DownloadManager {
             remoteURL: remoteURL,
             directionContext: resolvedDirectionContext
         )
-        downloads[id] = DownloadRecord(
+        storeDownloadRecord(DownloadRecord(
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey,
@@ -939,7 +977,7 @@ public final class DownloadManager {
             state: .queued,
             updatedAt: now(),
             directionContext: resolvedDirectionContext
-        )
+        ))
         queuedIDs.append(id)
 
         startNextQueuedIfPossible()
@@ -960,7 +998,7 @@ public final class DownloadManager {
             )
             if var record = downloads[id] {
                 record.directionContext = update.directionContext
-                downloads[id] = record
+                storeDownloadRecord(record)
             }
             if var meta = metadataByID[id] {
                 meta.directionContext = update.directionContext
@@ -1150,7 +1188,7 @@ public final class DownloadManager {
             editionKey: record.editionKey
         )
         record.remoteURL = remoteURL
-        downloads[id] = record
+        storeDownloadRecord(record)
         metadataByID[id]?.remoteURL = remoteURL
         resumeDataByID.removeValue(forKey: id)
         if record.state == .paused {
@@ -1269,7 +1307,7 @@ public final class DownloadManager {
         )
         let existingRemoteURL = downloads[id]?.remoteURL ?? metadataByID[id]?.remoteURL
         let existingDirectionContext = downloads[id]?.directionContext ?? metadataByID[id]?.directionContext
-        downloads[id] = DownloadRecord(
+        storeDownloadRecord(DownloadRecord(
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey,
@@ -1277,7 +1315,7 @@ public final class DownloadManager {
             state: .remote,
             updatedAt: now(),
             directionContext: existingDirectionContext
-        )
+        ))
 
         if wasActive {
             startNextQueuedIfPossible()
@@ -1435,7 +1473,7 @@ public final class DownloadManager {
 
             if shouldPublish {
                 lastProgressPublishAtByID[id] = currentTime
-                updateInMemoryState(state, for: record, timestamp: currentTime)
+                updateInMemoryState(state, for: record, timestamp: currentTime, isProgressTick: true)
             }
 
             if shouldPersist {
@@ -1701,12 +1739,113 @@ public final class DownloadManager {
     private func updateInMemoryState(
         _ state: DownloadState,
         for record: DownloadRecord,
-        timestamp: Date? = nil
+        timestamp: Date? = nil,
+        isProgressTick: Bool = false
     ) {
         var updated = record
         updated.state = state
         updated.updatedAt = timestamp ?? now()
-        downloads[record.id] = updated
+        storeDownloadRecord(updated, isProgressTick: isProgressTick)
+    }
+
+    private func storeDownloadRecord(_ record: DownloadRecord, isProgressTick: Bool = false) {
+        downloads[record.id] = record
+        syncLiveProgress(for: record)
+        guard !isProgressTick else { return }
+
+        if record.state.isCompleted {
+            if completedDownloads[record.id] != record {
+                completedDownloads[record.id] = record
+            }
+        } else if completedDownloads[record.id] != nil {
+            completedDownloads.removeValue(forKey: record.id)
+        }
+
+        let didChangeActive: Bool
+        if Self.isActiveQueueState(record.state) {
+            let normalized = Self.normalizedActiveQueueRecord(record)
+            if activeRecordsByID[record.id] != normalized {
+                activeRecordsByID[record.id] = normalized
+                didChangeActive = true
+            } else {
+                didChangeActive = false
+            }
+        } else if activeRecordsByID.removeValue(forKey: record.id) != nil {
+            didChangeActive = true
+        } else {
+            didChangeActive = false
+        }
+
+        if didChangeActive {
+            activeQueueRecords = Self.sortedActiveQueueRecords(from: activeRecordsByID)
+        }
+    }
+
+    private func syncLiveProgress(for record: DownloadRecord) {
+        let box = liveProgressByID[record.id] ?? {
+            let created = DownloadProgress()
+            liveProgressByID[record.id] = created
+            return created
+        }()
+        if case let .downloading(bytesReceived, totalBytes) = record.state {
+            if box.bytesReceived != bytesReceived {
+                box.bytesReceived = bytesReceived
+            }
+            if box.totalBytes != totalBytes {
+                box.totalBytes = totalBytes
+            }
+        } else {
+            if box.bytesReceived != 0 {
+                box.bytesReceived = 0
+            }
+            if box.totalBytes != nil {
+                box.totalBytes = nil
+            }
+        }
+    }
+
+    private static func isActiveQueueState(_ state: DownloadState) -> Bool {
+        switch state {
+        case .queued, .downloading, .paused, .failed:
+            return true
+        case .remote, .completed:
+            return false
+        }
+    }
+
+    private static func normalizedActiveQueueRecord(_ record: DownloadRecord) -> DownloadRecord {
+        guard case .downloading = record.state else { return record }
+        var copy = record
+        copy.state = .downloading(bytesReceived: 0, totalBytes: nil)
+        // Downloading rows sort by ID rather than timestamp, so fixing updatedAt keeps byte ticks
+        // from changing activeQueueRecords equality.
+        copy.updatedAt = .distantPast
+        return copy
+    }
+
+    private static func activeQueueSortRank(_ state: DownloadState) -> Int {
+        switch state {
+        case .downloading: return 0
+        case .queued: return 1
+        case .paused: return 2
+        case .failed: return 3
+        case .completed: return 4
+        case .remote: return 5
+        }
+    }
+
+    private static func sortedActiveQueueRecords(from recordsByID: [String: DownloadRecord]) -> [DownloadRecord] {
+        recordsByID.values.sorted { lhs, rhs in
+            let lhsRank = activeQueueSortRank(lhs.state)
+            let rhsRank = activeQueueSortRank(rhs.state)
+            if lhsRank != rhsRank {
+                return lhsRank < rhsRank
+            }
+            if lhsRank == 0 {
+                return lhs.id < rhs.id
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
     }
 
     private func persistState(

@@ -167,10 +167,13 @@ public actor PageThumbnailCache {
     }
 
     /// Decodes and caches a downsampled thumbnail off the main thread at `.utility` priority.
+    /// Reuses an image already held in `prefetchCache` when available, and otherwise fetches
+    /// `provider.thumbnailData(at:)` (small tile route on Taiyaku servers).
     public func thumbnail(
         for pageIndex: Int,
         editionKey: String,
-        provider: any PageProvider
+        provider: any PageProvider,
+        prefetchCache: PagePrefetchCache? = nil
     ) async throws -> UIImage {
         let key = PageCacheKey(editionKey: editionKey, pageIndex: pageIndex)
         if let cached = memoryCache.image(for: key) {
@@ -181,6 +184,26 @@ public actor PageThumbnailCache {
         let cache = memoryCache
         let gate = concurrencyGate
 
+        if let existingImage = prefetchCache?.cachedPage(editionKey: editionKey, pageIndex: pageIndex)
+            ?? prefetchCache?.cachedImage(editionKey: editionKey, pageIndex: pageIndex),
+           let cgImage = existingImage.cgImage
+        {
+            return try await coordinator.load(
+                key: key,
+                priority: .utility,
+                operation: {
+                    try Task.checkCancellation()
+                    let downsampled = PageImageDecoder.downsampleCGImage(cgImage, maxPixelSize: maxPixelSize) ?? cgImage
+                    try Task.checkCancellation()
+                    let image = UIImage(cgImage: downsampled)
+                    return image.preparingForDisplay() ?? image
+                },
+                onComplete: { completedKey, decoded in
+                    cache.setImage(decoded, for: completedKey)
+                }
+            )
+        }
+
         return try await coordinator.load(
             key: key,
             priority: .utility,
@@ -190,7 +213,7 @@ public actor PageThumbnailCache {
                     Task { await gate.release() }
                 }
                 try Task.checkCancellation()
-                let data = try await provider.pageData(at: pageIndex)
+                let data = try await provider.thumbnailData(at: pageIndex)
                 try Task.checkCancellation()
                 guard !data.isEmpty else {
                     throw PagePrefetchError.emptyData

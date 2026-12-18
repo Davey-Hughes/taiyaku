@@ -19,7 +19,7 @@ public struct SettingsView: View {
     }
 
     private var offlineBytes: Int64 {
-        environment.downloadManager.downloads.values.reduce(0) { total, record in
+        environment.downloadManager.completedDownloads.values.reduce(0) { total, record in
             if case let .completed(_, byteSize) = record.state {
                 return total + byteSize
             }

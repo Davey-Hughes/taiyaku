@@ -112,6 +112,17 @@ public struct CatalogStore: Sendable {
     /// in that set (preserving cached volumes and editions for untouched surviving series).
     /// For partial entries, `volumeAuthorUpdate` can preserve the saved author for the same
     /// volume ID unconditionally or only when the new entry has no author.
+    /// Hydrated volume with its parent series, for labelling rows in the Downloads screen.
+    public struct DownloadVolumeMetadata: Sendable, Equatable {
+        public let series: Series?
+        public let volume: Volume
+
+        public init(series: Series?, volume: Volume) {
+            self.series = series
+            self.volume = volume
+        }
+    }
+
     public func upsertCatalog(
         sourceID: String,
         series: [Series],
@@ -121,70 +132,157 @@ public struct CatalogStore: Sendable {
         pruneVolumesOnlyForSeriesIDs: Set<String>? = nil,
         volumeAuthorUpdate: VolumeAuthorUpdate = .replace
     ) throws {
+        try database.dbQueue.write { db in
+            try upsertCatalog(
+                sourceID: sourceID,
+                series: series,
+                volumes: volumes,
+                editions: editions,
+                pruneMissing: pruneMissing,
+                pruneVolumesOnlyForSeriesIDs: pruneVolumesOnlyForSeriesIDs,
+                volumeAuthorUpdate: volumeAuthorUpdate,
+                db: db
+            )
+        }
+    }
+
+    /// Writes a Taiyaku catalog snapshot and its library memberships off the caller's thread in one
+    /// atomic transaction. Throws `CancellationError` without committing when `shouldWrite` returns
+    /// `false` or `sourceID` is no longer present in `sources`.
+    public func upsertTaiyakuCatalog(
+        sourceID: String,
+        series: [Series],
+        volumes: [Volume],
+        editions: [Edition] = [],
+        pruneMissing: Bool = true,
+        pruneVolumesOnlyForSeriesIDs: Set<String>? = nil,
+        volumeAuthorUpdate: VolumeAuthorUpdate = .replace,
+        libraries: [TaiyakuLibrary],
+        seriesMemberships: [TaiyakuLibrarySeriesMembership],
+        volumeMemberships: [TaiyakuLibraryVolumeMembership],
+        pruneVolumeMembershipsForSeriesIDs: Set<String>? = nil,
+        shouldWrite: (@Sendable () -> Bool)? = nil,
+        beforeCommit: (@Sendable () -> Bool)? = nil
+    ) async throws {
+        try await database.dbQueue.write { db in
+            try Self.verifySourceWritable(sourceID: sourceID, shouldWrite: shouldWrite, db: db)
+            try upsertCatalog(
+                sourceID: sourceID,
+                series: series,
+                volumes: volumes,
+                editions: editions,
+                pruneMissing: pruneMissing,
+                pruneVolumesOnlyForSeriesIDs: pruneVolumesOnlyForSeriesIDs,
+                volumeAuthorUpdate: volumeAuthorUpdate,
+                db: db
+            )
+            try upsertTaiyakuLibraries(
+                sourceID: sourceID,
+                libraries: libraries,
+                seriesMemberships: seriesMemberships,
+                volumeMemberships: volumeMemberships,
+                pruneVolumeMembershipsForSeriesIDs: pruneVolumeMembershipsForSeriesIDs,
+                db: db
+            )
+            // Re-check before commit so an edit or delete that raced the write rolls back the transaction.
+            let finalCheck = beforeCommit ?? shouldWrite
+            if let finalCheck, !finalCheck() {
+                throw CancellationError()
+            }
+        }
+    }
+
+    private static func verifySourceWritable(
+        sourceID: String,
+        shouldWrite: (@Sendable () -> Bool)?,
+        db: Database
+    ) throws {
+        try Task.checkCancellation()
+        if let shouldWrite, !shouldWrite() {
+            throw CancellationError()
+        }
+        let exists = try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM sources WHERE id = ?",
+            arguments: [sourceID]
+        ) != nil
+        guard exists else {
+            throw CancellationError()
+        }
+    }
+
+    private func upsertCatalog(
+        sourceID: String,
+        series: [Series],
+        volumes: [Volume],
+        editions: [Edition],
+        pruneMissing: Bool,
+        pruneVolumesOnlyForSeriesIDs: Set<String>?,
+        volumeAuthorUpdate: VolumeAuthorUpdate,
+        db: Database
+    ) throws {
         let collectedEditions = Self.collectEditions(from: volumes, explicitEditions: editions)
         let encoder = JSONEncoder()
 
-        try database.dbQueue.write { db in
-            for item in series {
-                try upsertSeriesRow(item, sourceID: sourceID, db: db)
-            }
+        for item in series {
+            try upsertSeriesRow(item, sourceID: sourceID, db: db)
+        }
 
-            try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: volumeAuthorUpdate, db: db)
-            try upsertEditions(collectedEditions, encoder: encoder, db: db)
+        try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: volumeAuthorUpdate, db: db)
+        try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
-            if pruneMissing {
-                let keptEditionIDs = Set(collectedEditions.map { $0.edition.id })
-                let keptVolumeIDs = Set(volumes.map(\.id))
+        if pruneMissing {
+            let keptEditionIDs = Set(collectedEditions.map { $0.edition.id })
+            let keptVolumeIDs = Set(volumes.map(\.id))
 
-                let shouldPruneVolumesAndEditions = pruneVolumesOnlyForSeriesIDs.map { !$0.isEmpty } ?? true
-                if shouldPruneVolumesAndEditions {
-                    let existingEditionRows = try Row.fetchAll(
-                        db,
-                        sql: """
-                        SELECT e.id, v.seriesID
-                        FROM editions e
-                        INNER JOIN volumes v ON v.id = e.volumeID
-                        WHERE v.sourceID = ?
-                        """,
-                        arguments: [sourceID]
-                    )
-                    for row in existingEditionRows {
-                        let staleID: String = row["id"]
-                        let seriesID: String = row["seriesID"]
-                        if let prunable = pruneVolumesOnlyForSeriesIDs, !prunable.contains(seriesID) {
-                            continue
-                        }
-                        if !keptEditionIDs.contains(staleID) {
-                            try db.execute(sql: "DELETE FROM editions WHERE id = ?", arguments: [staleID])
-                        }
-                    }
-
-                    let existingVolumeRows = try Row.fetchAll(
-                        db,
-                        sql: "SELECT id, seriesID FROM volumes WHERE sourceID = ?",
-                        arguments: [sourceID]
-                    )
-                    for row in existingVolumeRows {
-                        let staleID: String = row["id"]
-                        let seriesID: String = row["seriesID"]
-                        if let prunable = pruneVolumesOnlyForSeriesIDs, !prunable.contains(seriesID) {
-                            continue
-                        }
-                        if !keptVolumeIDs.contains(staleID) {
-                            try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [staleID])
-                        }
-                    }
-                }
-
-                let keptSeriesIDs = Set(series.map(\.id))
-                let existingSeriesIDs = try String.fetchAll(
+            let shouldPruneVolumesAndEditions = pruneVolumesOnlyForSeriesIDs.map { !$0.isEmpty } ?? true
+            if shouldPruneVolumesAndEditions {
+                let existingEditionRows = try Row.fetchAll(
                     db,
-                    sql: "SELECT id FROM series WHERE sourceID = ?",
+                    sql: """
+                    SELECT e.id, v.seriesID
+                    FROM editions e
+                    INNER JOIN volumes v ON v.id = e.volumeID
+                    WHERE v.sourceID = ?
+                    """,
                     arguments: [sourceID]
                 )
-                for staleID in existingSeriesIDs where !keptSeriesIDs.contains(staleID) {
-                    try db.execute(sql: "DELETE FROM series WHERE id = ?", arguments: [staleID])
+                for row in existingEditionRows {
+                    let staleID: String = row["id"]
+                    let seriesID: String = row["seriesID"]
+                    if let prunable = pruneVolumesOnlyForSeriesIDs, !prunable.contains(seriesID) {
+                        continue
+                    }
+                    if !keptEditionIDs.contains(staleID) {
+                        try db.execute(sql: "DELETE FROM editions WHERE id = ?", arguments: [staleID])
+                    }
                 }
+
+                let existingVolumeRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT id, seriesID FROM volumes WHERE sourceID = ?",
+                    arguments: [sourceID]
+                )
+                for row in existingVolumeRows {
+                    let staleID: String = row["id"]
+                    let seriesID: String = row["seriesID"]
+                    if let prunable = pruneVolumesOnlyForSeriesIDs, !prunable.contains(seriesID) {
+                        continue
+                    }
+                    if !keptVolumeIDs.contains(staleID) {
+                        try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [staleID])
+                    }
+                }
+            }
+
+            let keptSeriesIDs = Set(series.map(\.id))
+            let existingSeriesIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM series WHERE sourceID = ?",
+                arguments: [sourceID]
+            )
+            for staleID in existingSeriesIDs where !keptSeriesIDs.contains(staleID) {
+                try db.execute(sql: "DELETE FROM series WHERE id = ?", arguments: [staleID])
             }
         }
     }
@@ -254,6 +352,7 @@ public struct CatalogStore: Sendable {
         )
         if !moved.seriesToDropDirections.isEmpty || !moved.seriesIDs.isEmpty {
             try await database.dbQueue.write { db in
+                try Task.checkCancellation()
                 for id in moved.seriesToDropDirections.sorted() {
                     try db.deleteDirection(ofSeries: id, sourceID: sourceID)
                 }
@@ -265,6 +364,7 @@ public struct CatalogStore: Sendable {
                         )
                     }
                 }
+                try Task.checkCancellation()
             }
             await seriesDidMove()
         }
@@ -283,6 +383,7 @@ public struct CatalogStore: Sendable {
                 volumeCount += max(1, itemVolumes.count)
             }
             let ids = try await database.dbQueue.write { [step] db in
+                try Task.checkCancellation()
                 var ids: [String] = []
                 for (item, volumes) in step {
                     var (item, volumes) = (item, volumes)
@@ -299,6 +400,7 @@ public struct CatalogStore: Sendable {
                     try addCrawled(item, volumes: volumes, sourceID: sourceID, isComplete: isComplete, db: db)
                     ids += volumes.map(\.id)
                 }
+                try Task.checkCancellation()
                 return ids
             }
             stored.volumeIDs.formUnion(ids)
@@ -678,119 +780,137 @@ public struct CatalogStore: Sendable {
         pruneVolumeMembershipsForSeriesIDs: Set<String>? = nil
     ) throws {
         try database.dbQueue.write { db in
-            let keptLibraryIDs = Set(libraries.map(\.id))
-            let existingLibraryIDs = try String.fetchAll(
-                db,
-                sql: "SELECT id FROM taiyaku_libraries WHERE sourceID = ?",
-                arguments: [sourceID]
+            try upsertTaiyakuLibraries(
+                sourceID: sourceID,
+                libraries: libraries,
+                seriesMemberships: seriesMemberships,
+                volumeMemberships: volumeMemberships,
+                pruneVolumeMembershipsForSeriesIDs: pruneVolumeMembershipsForSeriesIDs,
+                db: db
             )
-            for staleID in existingLibraryIDs where !keptLibraryIDs.contains(staleID) {
-                try db.execute(sql: "DELETE FROM taiyaku_libraries WHERE id = ?", arguments: [staleID])
-            }
+        }
+    }
 
-            for library in libraries {
-                try db.execute(
-                    sql: """
-                    INSERT INTO taiyaku_libraries (id, sourceID, remoteID, name, scanned, sortOrder)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        sourceID = excluded.sourceID,
-                        remoteID = excluded.remoteID,
-                        name = excluded.name,
-                        scanned = excluded.scanned,
-                        sortOrder = excluded.sortOrder
-                    """,
-                    arguments: [
-                        library.id,
-                        sourceID,
-                        library.remoteID,
-                        library.name,
-                        library.scanned,
-                        library.sortOrder,
-                    ]
-                )
-            }
+    private func upsertTaiyakuLibraries(
+        sourceID: String,
+        libraries: [TaiyakuLibrary],
+        seriesMemberships: [TaiyakuLibrarySeriesMembership],
+        volumeMemberships: [TaiyakuLibraryVolumeMembership],
+        pruneVolumeMembershipsForSeriesIDs: Set<String>?,
+        db: Database
+    ) throws {
+        let keptLibraryIDs = Set(libraries.map(\.id))
+        let existingLibraryIDs = try String.fetchAll(
+            db,
+            sql: "SELECT id FROM taiyaku_libraries WHERE sourceID = ?",
+            arguments: [sourceID]
+        )
+        for staleID in existingLibraryIDs where !keptLibraryIDs.contains(staleID) {
+            try db.execute(sql: "DELETE FROM taiyaku_libraries WHERE id = ?", arguments: [staleID])
+        }
 
+        for library in libraries {
             try db.execute(
-                sql: "DELETE FROM taiyaku_library_series WHERE sourceID = ?",
-                arguments: [sourceID]
-            )
-            for membership in seriesMemberships {
-                try db.execute(
-                    sql: """
-                    INSERT INTO taiyaku_library_series (
-                        libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(libraryID, seriesID) DO UPDATE SET
-                        sourceID = excluded.sourceID,
-                        coverURL = excluded.coverURL,
-                        volumeCount = excluded.volumeCount,
-                        editionCount = excluded.editionCount,
-                        unreadCount = excluded.unreadCount,
-                        sortOrder = excluded.sortOrder,
-                        author = excluded.author
-                    """,
-                    arguments: [
-                        membership.libraryID,
-                        membership.seriesID,
-                        sourceID,
-                        membership.coverURL?.absoluteString,
-                        membership.volumeCount,
-                        membership.editionCount,
-                        membership.unreadCount,
-                        membership.sortOrder,
-                        membership.author,
-                    ]
-                )
-            }
-
-            for membership in volumeMemberships {
-                try Self.upsertLibraryVolumeMembership(
-                    libraryID: membership.libraryID,
-                    volumeID: membership.volumeID,
-                    sourceID: sourceID,
-                    authorProjection: membership.authorProjection,
-                    db: db
-                )
-            }
-
-            let keptVolumePairs = Set(volumeMemberships.map { "\($0.libraryID)\0\($0.volumeID)" })
-            let existingVolumeMembershipRows = try Row.fetchAll(
-                db,
                 sql: """
-                SELECT lv.libraryID, lv.volumeID, v.seriesID, ls.seriesID AS memberSeriesID
-                FROM taiyaku_library_volumes lv
-                LEFT JOIN volumes v ON v.id = lv.volumeID
-                LEFT JOIN taiyaku_library_series ls
-                    ON ls.libraryID = lv.libraryID AND ls.seriesID = v.seriesID
-                WHERE lv.sourceID = ?
+                INSERT INTO taiyaku_libraries (id, sourceID, remoteID, name, scanned, sortOrder)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    remoteID = excluded.remoteID,
+                    name = excluded.name,
+                    scanned = excluded.scanned,
+                    sortOrder = excluded.sortOrder
                 """,
-                arguments: [sourceID]
+                arguments: [
+                    library.id,
+                    sourceID,
+                    library.remoteID,
+                    library.name,
+                    library.scanned,
+                    library.sortOrder,
+                ]
             )
-            for row in existingVolumeMembershipRows {
-                let libraryID: String = row["libraryID"]
-                let volumeID: String = row["volumeID"]
-                let seriesID: String? = row["seriesID"]
-                let memberSeriesID: String? = row["memberSeriesID"]
+        }
 
-                let shouldPrune: Bool
-                if let seriesID, memberSeriesID != nil {
-                    if let prunableSeriesIDs = pruneVolumeMembershipsForSeriesIDs {
-                        shouldPrune = prunableSeriesIDs.contains(seriesID)
-                    } else {
-                        shouldPrune = true
-                    }
+        try db.execute(
+            sql: "DELETE FROM taiyaku_library_series WHERE sourceID = ?",
+            arguments: [sourceID]
+        )
+        for membership in seriesMemberships {
+            try db.execute(
+                sql: """
+                INSERT INTO taiyaku_library_series (
+                    libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(libraryID, seriesID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    coverURL = excluded.coverURL,
+                    volumeCount = excluded.volumeCount,
+                    editionCount = excluded.editionCount,
+                    unreadCount = excluded.unreadCount,
+                    sortOrder = excluded.sortOrder,
+                    author = excluded.author
+                """,
+                arguments: [
+                    membership.libraryID,
+                    membership.seriesID,
+                    sourceID,
+                    membership.coverURL?.absoluteString,
+                    membership.volumeCount,
+                    membership.editionCount,
+                    membership.unreadCount,
+                    membership.sortOrder,
+                    membership.author,
+                ]
+            )
+        }
+
+        for membership in volumeMemberships {
+            try Self.upsertLibraryVolumeMembership(
+                libraryID: membership.libraryID,
+                volumeID: membership.volumeID,
+                sourceID: sourceID,
+                authorProjection: membership.authorProjection,
+                db: db
+            )
+        }
+
+        let keptVolumePairs = Set(volumeMemberships.map { "\($0.libraryID)\0\($0.volumeID)" })
+        let existingVolumeMembershipRows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT lv.libraryID, lv.volumeID, v.seriesID, ls.seriesID AS memberSeriesID
+            FROM taiyaku_library_volumes lv
+            LEFT JOIN volumes v ON v.id = lv.volumeID
+            LEFT JOIN taiyaku_library_series ls
+                ON ls.libraryID = lv.libraryID AND ls.seriesID = v.seriesID
+            WHERE lv.sourceID = ?
+            """,
+            arguments: [sourceID]
+        )
+        for row in existingVolumeMembershipRows {
+            let libraryID: String = row["libraryID"]
+            let volumeID: String = row["volumeID"]
+            let seriesID: String? = row["seriesID"]
+            let memberSeriesID: String? = row["memberSeriesID"]
+
+            let shouldPrune: Bool
+            if let seriesID, memberSeriesID != nil {
+                if let prunableSeriesIDs = pruneVolumeMembershipsForSeriesIDs {
+                    shouldPrune = prunableSeriesIDs.contains(seriesID)
                 } else {
                     shouldPrune = true
                 }
+            } else {
+                shouldPrune = true
+            }
 
-                if shouldPrune && !keptVolumePairs.contains("\(libraryID)\0\(volumeID)") {
-                    try db.execute(
-                        sql: "DELETE FROM taiyaku_library_volumes WHERE libraryID = ? AND volumeID = ?",
-                        arguments: [libraryID, volumeID]
-                    )
-                }
+            if shouldPrune && !keptVolumePairs.contains("\(libraryID)\0\(volumeID)") {
+                try db.execute(
+                    sql: "DELETE FROM taiyaku_library_volumes WHERE libraryID = ? AND volumeID = ?",
+                    arguments: [libraryID, volumeID]
+                )
             }
         }
     }
@@ -810,114 +930,157 @@ public struct CatalogStore: Sendable {
         editions: [Edition] = [],
         taiyakuLibraryID: String? = nil
     ) throws {
+        try database.dbQueue.write { db in
+            try upsertSeriesDetail(
+                sourceID: sourceID,
+                series: series,
+                volumes: volumes,
+                editions: editions,
+                taiyakuLibraryID: taiyakuLibraryID,
+                db: db
+            )
+        }
+    }
+
+    /// Off-main-actor variant of `upsertSeriesDetail` guarded against mid-write source edits or deletions.
+    public func upsertSeriesDetailAsync(
+        sourceID: String,
+        series: Series,
+        volumes: [Volume],
+        editions: [Edition] = [],
+        taiyakuLibraryID: String? = nil,
+        shouldWrite: (@Sendable () -> Bool)? = nil
+    ) async throws {
+        try await database.dbQueue.write { db in
+            try Self.verifySourceWritable(sourceID: sourceID, shouldWrite: shouldWrite, db: db)
+            try upsertSeriesDetail(
+                sourceID: sourceID,
+                series: series,
+                volumes: volumes,
+                editions: editions,
+                taiyakuLibraryID: taiyakuLibraryID,
+                db: db
+            )
+            if let shouldWrite, !shouldWrite() {
+                throw CancellationError()
+            }
+        }
+    }
+
+    private func upsertSeriesDetail(
+        sourceID: String,
+        series: Series,
+        volumes: [Volume],
+        editions: [Edition],
+        taiyakuLibraryID: String?,
+        db: Database
+    ) throws {
         let collectedEditions = Self.collectEditions(from: volumes, explicitEditions: editions)
         let encoder = JSONEncoder()
         let keptVolumeIDs = Set(volumes.map(\.id))
         let keptEditionIDs = Set(collectedEditions.map { $0.edition.id })
 
-        try database.dbQueue.write { db in
-            if let taiyakuLibraryID {
-                try db.execute(
-                    sql: """
-                    INSERT INTO series (
-                        id, sourceID, title, coverURL, volumeCount, unreadCount, updatedAt,
-                        itemKind, editionCount, standaloneVolumeID, author
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        title = excluded.title,
-                        coverURL = COALESCE(series.coverURL, excluded.coverURL),
-                        updatedAt = excluded.updatedAt,
-                        author = COALESCE(series.author, excluded.author)
-                    """,
-                    arguments: [
-                        series.id,
-                        sourceID,
-                        series.title,
-                        series.coverURL?.absoluteString,
-                        series.volumeCount,
-                        series.unreadCount,
-                        series.updatedAt.timeIntervalSince1970,
-                        series.itemKind.rawValue,
-                        series.editionCount,
-                        series.standaloneVolumeID,
-                        series.author,
-                    ]
+        if let taiyakuLibraryID {
+            try db.execute(
+                sql: """
+                INSERT INTO series (
+                    id, sourceID, title, coverURL, volumeCount, unreadCount, updatedAt,
+                    itemKind, editionCount, standaloneVolumeID, author
                 )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    coverURL = COALESCE(series.coverURL, excluded.coverURL),
+                    updatedAt = excluded.updatedAt,
+                    author = COALESCE(series.author, excluded.author)
+                """,
+                arguments: [
+                    series.id,
+                    sourceID,
+                    series.title,
+                    series.coverURL?.absoluteString,
+                    series.volumeCount,
+                    series.unreadCount,
+                    series.updatedAt.timeIntervalSince1970,
+                    series.itemKind.rawValue,
+                    series.editionCount,
+                    series.standaloneVolumeID,
+                    series.author,
+                ]
+            )
 
-                try db.execute(
-                    sql: """
-                    INSERT INTO taiyaku_library_series (
-                        libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-                    ON CONFLICT(libraryID, seriesID) DO UPDATE SET
-                        sourceID = excluded.sourceID,
-                        coverURL = excluded.coverURL,
-                        volumeCount = excluded.volumeCount,
-                        editionCount = excluded.editionCount,
-                        unreadCount = excluded.unreadCount,
-                        author = COALESCE(excluded.author, taiyaku_library_series.author)
-                    """,
-                    arguments: [
-                        taiyakuLibraryID,
-                        series.id,
-                        sourceID,
-                        series.coverURL?.absoluteString,
-                        series.volumeCount,
-                        series.editionCount,
-                        series.unreadCount,
-                        series.author,
-                    ]
+            try db.execute(
+                sql: """
+                INSERT INTO taiyaku_library_series (
+                    libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author
                 )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(libraryID, seriesID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    coverURL = excluded.coverURL,
+                    volumeCount = excluded.volumeCount,
+                    editionCount = excluded.editionCount,
+                    unreadCount = excluded.unreadCount,
+                    author = COALESCE(excluded.author, taiyaku_library_series.author)
+                """,
+                arguments: [
+                    taiyakuLibraryID,
+                    series.id,
+                    sourceID,
+                    series.coverURL?.absoluteString,
+                    series.volumeCount,
+                    series.editionCount,
+                    series.unreadCount,
+                    series.author,
+                ]
+            )
 
-                try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: .preserveExisting, db: db)
-                try upsertEditions(collectedEditions, encoder: encoder, db: db)
+            try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: .preserveExisting, db: db)
+            try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
-                try db.execute(
-                    sql: """
-                    DELETE FROM taiyaku_library_volumes
-                    WHERE libraryID = ?
-                      AND volumeID IN (SELECT id FROM volumes WHERE seriesID = ?)
-                    """,
-                    arguments: [taiyakuLibraryID, series.id]
+            try db.execute(
+                sql: """
+                DELETE FROM taiyaku_library_volumes
+                WHERE libraryID = ?
+                  AND volumeID IN (SELECT id FROM volumes WHERE seriesID = ?)
+                """,
+                arguments: [taiyakuLibraryID, series.id]
+            )
+            for volume in volumes {
+                try Self.upsertLibraryVolumeMembership(
+                    libraryID: taiyakuLibraryID,
+                    volumeID: volume.id,
+                    sourceID: sourceID,
+                    authorProjection: .init(volume.author),
+                    db: db
                 )
-                for volume in volumes {
-                    try Self.upsertLibraryVolumeMembership(
-                        libraryID: taiyakuLibraryID,
-                        volumeID: volume.id,
-                        sourceID: sourceID,
-                        authorProjection: .init(volume.author),
-                        db: db
-                    )
-                }
-            } else {
-                try upsertSeriesRow(series, sourceID: sourceID, db: db)
-                try upsertVolumes(volumes, sourceID: sourceID, db: db)
-                try upsertEditions(collectedEditions, encoder: encoder, db: db)
+            }
+        } else {
+            try upsertSeriesRow(series, sourceID: sourceID, db: db)
+            try upsertVolumes(volumes, sourceID: sourceID, db: db)
+            try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
-                let existingEditionIDs = try String.fetchAll(
-                    db,
-                    sql: """
-                    SELECT e.id
-                    FROM editions e
-                    INNER JOIN volumes v ON v.id = e.volumeID
-                    WHERE v.sourceID = ? AND v.seriesID = ?
-                    """,
-                    arguments: [sourceID, series.id]
-                )
-                for staleID in existingEditionIDs where !keptEditionIDs.contains(staleID) {
-                    try db.execute(sql: "DELETE FROM editions WHERE id = ?", arguments: [staleID])
-                }
+            let existingEditionIDs = try String.fetchAll(
+                db,
+                sql: """
+                SELECT e.id
+                FROM editions e
+                INNER JOIN volumes v ON v.id = e.volumeID
+                WHERE v.sourceID = ? AND v.seriesID = ?
+                """,
+                arguments: [sourceID, series.id]
+            )
+            for staleID in existingEditionIDs where !keptEditionIDs.contains(staleID) {
+                try db.execute(sql: "DELETE FROM editions WHERE id = ?", arguments: [staleID])
+            }
 
-                let existingVolumeIDs = try String.fetchAll(
-                    db,
-                    sql: "SELECT id FROM volumes WHERE sourceID = ? AND seriesID = ?",
-                    arguments: [sourceID, series.id]
-                )
-                for staleID in existingVolumeIDs where !keptVolumeIDs.contains(staleID) {
-                    try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [staleID])
-                }
+            let existingVolumeIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM volumes WHERE sourceID = ? AND seriesID = ?",
+                arguments: [sourceID, series.id]
+            )
+            for staleID in existingVolumeIDs where !keptVolumeIDs.contains(staleID) {
+                try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [staleID])
             }
         }
     }
@@ -1006,24 +1169,259 @@ public struct CatalogStore: Sendable {
     /// own `mediaKind` when a volume has no edition rows yet.
     public func fetchMediaKindsBySeriesID() throws -> [String: Set<MediaKind>] {
         try database.dbQueue.read { db in
+            try fetchMediaKindsBySeriesID(db: db)
+        }
+    }
+
+    private func fetchMediaKindsBySeriesID(db: Database) throws -> [String: Set<MediaKind>] {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT DISTINCT v.seriesID, COALESCE(e.mediaKind, v.mediaKind) AS mediaKind
+            FROM volumes v
+            LEFT JOIN editions e ON e.volumeID = v.id
+            """
+        )
+        var result: [String: Set<MediaKind>] = [:]
+        for row in rows {
+            let seriesID: String = row["seriesID"]
+            let rawKind: String = row["mediaKind"]
+            if let kind = MediaKind(rawValue: rawKind) {
+                result[seriesID, default: []].insert(kind)
+            }
+        }
+        return result
+    }
+
+    /// Maps each matching volume ID in `volumeIDs` to its `sourceID` in a single query.
+    public func fetchSourceIDs(forVolumeIDs volumeIDs: [String]) throws -> [String: String] {
+        let uniqueIDs = Array(Set(volumeIDs))
+        guard !uniqueIDs.isEmpty else { return [:] }
+        let encodedIDs = try Self.encodeJSONIDList(uniqueIDs)
+        return try database.dbQueue.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT DISTINCT v.seriesID, COALESCE(e.mediaKind, v.mediaKind) AS mediaKind
-                FROM volumes v
-                LEFT JOIN editions e ON e.volumeID = v.id
-                """
+                SELECT id, sourceID
+                FROM volumes
+                WHERE id IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [encodedIDs]
             )
-            var result: [String: Set<MediaKind>] = [:]
+            var result: [String: String] = [:]
+            result.reserveCapacity(rows.count)
             for row in rows {
-                let seriesID: String = row["seriesID"]
-                let rawKind: String = row["mediaKind"]
-                if let kind = MediaKind(rawValue: rawKind) {
-                    result[seriesID, default: []].insert(kind)
-                }
+                let id: String = row["id"]
+                let sourceID: String = row["sourceID"]
+                result[id] = sourceID
             }
             return result
         }
+    }
+
+    /// Hydrates the resolved standalone `Volume` for every `.book` entry in `series` in a fixed
+    /// number of queries, matching `standaloneVolumeID` first and falling back to the series's first
+    /// volume in catalog order.
+    public func fetchStandaloneVolumes(
+        for series: [Series],
+        includeEPUB: Bool = true
+    ) throws -> [String: Volume] {
+        let books = series.filter { $0.itemKind == .book }
+        guard !books.isEmpty else { return [:] }
+        return try database.dbQueue.read { db in
+            try fetchStandaloneVolumes(forBooks: books, includeEPUB: includeEPUB, db: db)
+        }
+    }
+
+    /// Loads media-kind sets and hydrated standalone book volumes off the caller's thread in one
+    /// read transaction with a fixed number of queries.
+    public func fetchLibraryMetadataAsync(
+        for series: [Series],
+        includeEPUB: Bool = true
+    ) async throws -> (mediaKindsBySeriesID: [String: Set<MediaKind>], standaloneVolumesBySeriesID: [String: Volume]) {
+        guard !series.isEmpty else { return ([:], [:]) }
+        let books = series.filter { $0.itemKind == .book }
+        return try await database.dbQueue.read { db in
+            let allKinds = try fetchMediaKindsBySeriesID(db: db)
+            var mediaKinds: [String: Set<MediaKind>] = [:]
+            mediaKinds.reserveCapacity(series.count)
+            for item in series {
+                mediaKinds[item.id] = allKinds[item.id] ?? []
+            }
+            let standalone = books.isEmpty
+                ? [:]
+                : try fetchStandaloneVolumes(forBooks: books, includeEPUB: includeEPUB, db: db)
+            return (mediaKinds, standalone)
+        }
+    }
+
+    private func fetchStandaloneVolumes(
+        forBooks books: [Series],
+        includeEPUB: Bool,
+        db: Database
+    ) throws -> [String: Volume] {
+        guard !books.isEmpty else { return [:] }
+        let explicitVolumeIDs = Array(Set(books.compactMap(\.standaloneVolumeID)))
+        let bookSeriesIDs = Array(Set(books.map(\.id)))
+        let encodedVolumeIDs = try Self.encodeJSONIDList(explicitVolumeIDs)
+        let encodedSeriesIDs = try Self.encodeJSONIDList(bookSeriesIDs)
+
+        var sql = """
+        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author
+        FROM volumes
+        WHERE (
+            id IN (SELECT value FROM json_each(?))
+            OR seriesID IN (SELECT value FROM json_each(?))
+        )
+        """
+        var arguments: StatementArguments = [encodedVolumeIDs, encodedSeriesIDs]
+        if !includeEPUB {
+            sql += " AND mediaKind != ?"
+            arguments += [MediaKind.epub.rawValue]
+        }
+        sql += " ORDER BY COALESCE(volumeNumber, 1e18) ASC, title ASC, id ASC"
+
+        let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
+        guard !rows.isEmpty else { return [:] }
+
+        var rowByVolumeID: [String: Row] = [:]
+        var firstRowBySeriesID: [String: Row] = [:]
+        rowByVolumeID.reserveCapacity(rows.count)
+        for row in rows {
+            let id: String = row["id"]
+            let seriesID: String = row["seriesID"]
+            rowByVolumeID[id] = row
+            if firstRowBySeriesID[seriesID] == nil {
+                firstRowBySeriesID[seriesID] = row
+            }
+        }
+
+        var selectedVolumeIDBySeriesID: [String: String] = [:]
+        var seenSelectedVolumeIDs: Set<String> = []
+        var selectedRows: [Row] = []
+        selectedVolumeIDBySeriesID.reserveCapacity(books.count)
+        selectedRows.reserveCapacity(books.count)
+
+        for book in books {
+            let chosenRow: Row?
+            if let volumeID = book.standaloneVolumeID, let direct = rowByVolumeID[volumeID] {
+                chosenRow = direct
+            } else {
+                chosenRow = firstRowBySeriesID[book.id]
+            }
+            if let chosenRow {
+                let chosenID: String = chosenRow["id"]
+                selectedVolumeIDBySeriesID[book.id] = chosenID
+                if seenSelectedVolumeIDs.insert(chosenID).inserted {
+                    selectedRows.append(chosenRow)
+                }
+            }
+        }
+
+        let hydrated = try hydrateVolumes(
+            selectedRows,
+            includeEPUB: includeEPUB,
+            onlyIncompleteProgress: false,
+            db: db
+        )
+        let volumeByID = Dictionary(uniqueKeysWithValues: hydrated.map { ($0.id, $0) })
+        var result: [String: Volume] = [:]
+        result.reserveCapacity(selectedVolumeIDBySeriesID.count)
+        for (seriesID, volumeID) in selectedVolumeIDBySeriesID {
+            if let volume = volumeByID[volumeID] {
+                result[seriesID] = volume
+            }
+        }
+        return result
+    }
+
+    /// Fetches hydrated volumes and their parent series for the specified `volumeIDs` in a fixed
+    /// number of queries.
+    public func fetchVolumesWithSeries(
+        volumeIDs: [String],
+        includeEPUB: Bool = true
+    ) throws -> [String: DownloadVolumeMetadata] {
+        let uniqueIDs = Array(Set(volumeIDs))
+        guard !uniqueIDs.isEmpty else { return [:] }
+        return try database.dbQueue.read { db in
+            try fetchVolumesWithSeries(uniqueVolumeIDs: uniqueIDs, includeEPUB: includeEPUB, db: db)
+        }
+    }
+
+    /// Off-main-actor variant of `fetchVolumesWithSeries`.
+    public func fetchVolumesWithSeriesAsync(
+        volumeIDs: [String],
+        includeEPUB: Bool = true
+    ) async throws -> [String: DownloadVolumeMetadata] {
+        let uniqueIDs = Array(Set(volumeIDs))
+        guard !uniqueIDs.isEmpty else { return [:] }
+        return try await database.dbQueue.read { db in
+            try fetchVolumesWithSeries(uniqueVolumeIDs: uniqueIDs, includeEPUB: includeEPUB, db: db)
+        }
+    }
+
+    private func fetchVolumesWithSeries(
+        uniqueVolumeIDs: [String],
+        includeEPUB: Bool,
+        db: Database
+    ) throws -> [String: DownloadVolumeMetadata] {
+        let encodedVolumeIDs = try Self.encodeJSONIDList(uniqueVolumeIDs)
+        var sql = """
+        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author
+        FROM volumes
+        WHERE id IN (SELECT value FROM json_each(?))
+        """
+        var arguments: StatementArguments = [encodedVolumeIDs]
+        if !includeEPUB {
+            sql += " AND mediaKind != ?"
+            arguments += [MediaKind.epub.rawValue]
+        }
+
+        let volumeRows = try Row.fetchAll(db, sql: sql, arguments: arguments)
+        guard !volumeRows.isEmpty else { return [:] }
+
+        let volumes = try hydrateVolumes(
+            volumeRows,
+            includeEPUB: includeEPUB,
+            onlyIncompleteProgress: false,
+            db: db
+        )
+
+        let seriesIDs = Array(Set(volumes.map(\.seriesID)))
+        var seriesByID: [String: Series] = [:]
+        if !seriesIDs.isEmpty {
+            let encodedSeriesIDs = try Self.encodeJSONIDList(seriesIDs)
+            let seriesRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, sourceID, title, coverURL, volumeCount, unreadCount, updatedAt,
+                       itemKind, editionCount, standaloneVolumeID, author
+                FROM series
+                WHERE id IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [encodedSeriesIDs]
+            )
+            seriesByID.reserveCapacity(seriesRows.count)
+            for row in seriesRows {
+                let decoded = try decodeSeries(from: row)
+                seriesByID[decoded.id] = decoded
+            }
+        }
+
+        var result: [String: DownloadVolumeMetadata] = [:]
+        result.reserveCapacity(volumes.count)
+        for volume in volumes {
+            result[volume.id] = DownloadVolumeMetadata(
+                series: seriesByID[volume.seriesID],
+                volume: volume
+            )
+        }
+        return result
+    }
+
+    private static func encodeJSONIDList(_ ids: [String]) throws -> String {
+        let data = try JSONEncoder().encode(ids)
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Fetches series optionally filtered by `sourceID` and/or `taiyakuLibraryID`,
@@ -1648,13 +2046,13 @@ public struct CatalogStore: Sendable {
     ) throws -> [String: [Edition]] {
         guard !volumeIDs.isEmpty else { return [:] }
 
-        let placeholders = Array(repeating: "?", count: volumeIDs.count).joined(separator: ", ")
+        let encodedVolumeIDs = try Self.encodeJSONIDList(volumeIDs)
         var editionSQL = """
         SELECT id, volumeID, editionKey, label, pageCount, isDefault, mediaKind, remoteURL, streamMetadata
         FROM editions
-        WHERE volumeID IN (\(placeholders))
+        WHERE volumeID IN (SELECT value FROM json_each(?))
         """
-        var editionArgs = StatementArguments(volumeIDs)
+        var editionArgs: StatementArguments = [encodedVolumeIDs]
         if !includeEPUB {
             editionSQL += " AND mediaKind != ?"
             editionArgs += [MediaKind.epub.rawValue]
@@ -1668,9 +2066,9 @@ public struct CatalogStore: Sendable {
             sql: """
             SELECT sourceID, volumeID, editionKey, stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason
             FROM downloads
-            WHERE volumeID IN (\(placeholders))
+            WHERE volumeID IN (SELECT value FROM json_each(?))
             """,
-            arguments: StatementArguments(volumeIDs)
+            arguments: [encodedVolumeIDs]
         )
 
         var downloadStateByFullKey: [String: DownloadState] = [:]
@@ -1921,18 +2319,18 @@ public struct CatalogStore: Sendable {
     ) throws -> [String: ReadingProgress] {
         guard !volumeIDs.isEmpty else { return [:] }
 
-        let placeholders = Array(repeating: "?", count: volumeIDs.count).joined(separator: ", ")
+        let encodedVolumeIDs = try Self.encodeJSONIDList(volumeIDs)
         var sql = """
         SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
         FROM reading_progress
-        WHERE volumeID IN (\(placeholders))
+        WHERE volumeID IN (SELECT value FROM json_each(?))
         """
         if onlyIncomplete {
             sql += " AND isCompleted = 0"
         }
         sql += " ORDER BY updatedAt DESC, editionKey ASC"
 
-        let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(volumeIDs))
+        let rows = try Row.fetchAll(db, sql: sql, arguments: [encodedVolumeIDs])
         var result: [String: ReadingProgress] = [:]
         for row in rows {
             let volumeID: String = row["volumeID"]
