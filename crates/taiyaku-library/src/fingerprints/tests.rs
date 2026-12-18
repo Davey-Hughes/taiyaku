@@ -647,6 +647,180 @@ fn a_digest_is_not_written_back_in_a_paused_directory() {
     );
 }
 
+/// An entry's digest, format, pages, title and layout.
+type Reading = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// `rel_path`'s reading, then the reading it holds (O320).
+fn readings_at(conn: &Connection, root_id: i64, rel_path: &str) -> (Reading, Reading) {
+    conn.query_row(
+        "SELECT sha256, format, pages, title, layout,
+                held_sha256, held_format, held_pages, held_title, held_layout
+           FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+        rusqlite::params![root_id, rel_path],
+        |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?),
+            ))
+        },
+    )
+    .unwrap_or_else(|e| panic!("{rel_path} has an entry: {e}"))
+}
+
+/// O898: a digest is taken again only where the entry still holds the one
+/// replaced, its size and mtime are the unit's and its directory is not
+/// paused. The one replaced is held with the reading it named, as a walk
+/// holds a reading it clears, and a reading held already stays. Six chapter
+/// archives, walked, each given the same digest.
+#[test]
+fn a_digest_is_taken_again_only_where_it_stands_unchanged_and_unpaused() {
+    let tree = crate::tests::tempdir("fingerprints-retake");
+    for n in 1..=6 {
+        write_archive(
+            &tree
+                .path()
+                .join("Kaguya")
+                .join(format!("Kaguya - c00{n}.cbz")),
+            2,
+        );
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned(&conn, tree.path());
+    let due = due_by_path(&conn, None);
+    let units: Vec<&Unit> = (1..=6)
+        .map(|n| {
+            due.get(&format!("Kaguya/Kaguya - c00{n}.cbz"))
+                .expect("due")
+        })
+        .collect();
+    for unit in &units {
+        assert!(
+            record_digest(&conn, unit, "held").expect("writes"),
+            "the fixture: {} holds a digest",
+            unit.rel_path
+        );
+    }
+    let nothing_held = (None, None, None, None, None);
+
+    let standing = units[0];
+    let (before, held) = readings_at(&conn, root.id, &standing.rel_path);
+    assert_eq!(held, nothing_held, "the fixture: nothing held");
+    assert_eq!(
+        (before.1.as_deref(), before.2),
+        (Some("zip"), Some(2)),
+        "the fixture: a zip of two pages"
+    );
+    assert!(
+        retake_digest(&conn, standing, "held", "its pages'").expect("writes"),
+        "standing, unchanged, unpaused"
+    );
+    assert_eq!(
+        readings_at(&conn, root.id, &standing.rel_path),
+        (
+            (
+                Some("its pages'".to_owned()),
+                before.1.clone(),
+                before.2,
+                before.3.clone(),
+                before.4.clone()
+            ),
+            (
+                Some("held".to_owned()),
+                before.1,
+                before.2,
+                before.3,
+                before.4
+            ),
+        ),
+        "the new digest, the reading held with the one it replaced"
+    );
+
+    let taken = units[1];
+    set_entry(&conn, root.id, &taken.rel_path, "sha256 = 'taken since'");
+    assert!(
+        !retake_digest(&conn, taken, "held", "its pages'").expect("asks"),
+        "taken since"
+    );
+    let (after, held) = readings_at(&conn, root.id, &taken.rel_path);
+    assert_eq!(
+        (after.0.as_deref(), held),
+        (Some("taken since"), nothing_held.clone()),
+        "a digest taken since stands"
+    );
+
+    for (unit, moved) in [
+        (units[2], "size = size + 1"),
+        (units[3], "mtime = mtime + 1"),
+    ] {
+        set_entry(&conn, root.id, &unit.rel_path, moved);
+        assert!(
+            !retake_digest(&conn, unit, "held", "its pages'").expect("asks"),
+            "{}: {moved}",
+            unit.rel_path
+        );
+        let (after, held) = readings_at(&conn, root.id, &unit.rel_path);
+        assert_eq!(
+            (after.0.as_deref(), held),
+            (Some("held"), nothing_held.clone()),
+            "{}: {moved}",
+            unit.rel_path
+        );
+    }
+
+    let holding = units[4];
+    set_entry(
+        &conn,
+        root.id,
+        &holding.rel_path,
+        "held_sha256 = 'older', held_format = 'rar', held_pages = 7,
+         held_title = 'an older title', held_layout = 'an older layout'",
+    );
+    assert!(
+        retake_digest(&conn, holding, "held", "its pages'").expect("writes"),
+        "a reading held already"
+    );
+    let (after, held) = readings_at(&conn, root.id, &holding.rel_path);
+    assert_eq!(
+        (after.0.as_deref(), held),
+        (
+            Some("its pages'"),
+            (
+                Some("older".to_owned()),
+                Some("rar".to_owned()),
+                Some(7),
+                Some("an older title".to_owned()),
+                Some("an older layout".to_owned())
+            )
+        ),
+        "the reading held already stays"
+    );
+
+    let paused = units[5];
+    scan::pause(&conn, std::slice::from_ref(&root)).expect("pauses");
+    assert!(
+        !retake_digest(&conn, paused, "held", "its pages'").expect("asks"),
+        "a paused directory's entry"
+    );
+    let (after, held) = readings_at(&conn, root.id, &paused.rel_path);
+    assert_eq!(
+        (after.0.as_deref(), held),
+        (Some("held"), nothing_held),
+        "is left as it was"
+    );
+    scan::unpause(&conn, std::slice::from_ref(&root)).expect("unpauses");
+    assert!(
+        retake_digest(&conn, paused, "held", "its pages'").expect("writes"),
+        "the same entry, unpaused"
+    );
+}
+
 #[test]
 fn stamp_of_matches_what_the_walk_recorded() {
     let tree = crate::tests::tempdir("fingerprints-stamp");

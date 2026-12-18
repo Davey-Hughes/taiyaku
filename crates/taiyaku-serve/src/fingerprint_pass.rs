@@ -23,7 +23,7 @@
 pub(crate) mod priority;
 mod read;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 #[cfg(test)]
 use std::path::Path;
@@ -38,7 +38,7 @@ use taiyaku_library::schedule;
 
 use crate::scan_jobs::{Job, JobEnded, panic_message};
 use crate::{ServeState, about, fingerprint};
-use read::{LargePages, Phase, Read};
+use read::{LargePages, NotIts, Phase, Read};
 
 /// How a pass runs.
 pub(crate) struct PassSettings {
@@ -270,10 +270,26 @@ pub struct Pass {
     /// download one per chunk its body sends.
     reader: AtomicU64,
     epoch: Instant,
-    /// The digests whose reads a cancel ended while the job lock was held, so
+    /// The digests whose reads a cancel ended while the job lock was held, or
+    /// whose records the store would not delete as their reads ended, so
     /// their records were left for a coordinator to delete once it finds the
-    /// lock free ([`drop_unclaimed_once_free`]; O638).
+    /// lock free ([`drop_unclaimed_once_free`]; O638, O899).
     unmark_later: Mutex<Vec<String>>,
+    /// By directory and path, the digest a folder's walk hashed every page
+    /// to where its entry held another, kept for a later pass's walk to
+    /// confirm (O898); a pass tries each unit once, so a walk that matches one
+    /// is a later pass's. Here, not in the store, since a restart that loses
+    /// one costs only a pass's delay; an entry gone or changed since is never
+    /// confirmed, as its stamp no longer matches.
+    candidates: Mutex<HashMap<(i64, String), Candidate>>,
+}
+
+/// A digest a folder's walk hashed every page to, and the digest, size and
+/// mtime its entry held as the walk read it: the folder as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    against: (String, i64, i64),
+    walked: String,
 }
 
 impl Default for Pass {
@@ -285,6 +301,7 @@ impl Default for Pass {
             reader: AtomicU64::new(0),
             epoch: Instant::now(),
             unmark_later: Mutex::default(),
+            candidates: Mutex::default(),
         }
     }
 }
@@ -522,9 +539,9 @@ fn coordinate(state: &Arc<ServeState>) {
 }
 
 /// Drop the rows no claimed unit holds once the job lock is free, as a row
-/// waits to be stored, and delete the read records a cancel left
-/// ([`Pass::unmark_later`]). A cancel of `job` ends the wait with nothing
-/// dropped or deleted: the next pass does what this one leaves.
+/// waits to be stored, and delete the read records a cancel or a refused
+/// delete left ([`Pass::unmark_later`]). A cancel of `job` ends the wait with
+/// nothing dropped or deleted: the next pass does what this one leaves.
 fn drop_unclaimed_once_free(state: &ServeState, poll: Duration, job: Option<&Job>) {
     while state.library_job.is_held() {
         if job.is_some_and(Job::cancelling) {
@@ -993,24 +1010,40 @@ impl Reading<'_> {
             read::read_unit(&unit, &digest, self.build, self.large, &mut between)
         }));
         let row = match read {
-            Ok(Read::Stored(row)) => row,
+            Ok(Read::Stored(row)) => {
+                // A folder's walk hashed it to the digest it holds, so a digest
+                // an earlier walk read instead was that walk's misread (O898).
+                if unit.folder {
+                    locked(&self.state.fingerprints.candidates)
+                        .remove(&(unit.root_id, unit.rel_path.clone()));
+                }
+                row
+            }
             Ok(Read::Gone | Read::Stopped) => return,
+            Ok(Read::NotItsDigest(NotIts::Hashed {
+                digest: walked,
+                newest,
+            })) => {
+                self.retake(&unit, &digest, &walked, newest);
+                return;
+            }
             // Every pass reads such a folder and stores nothing, until its own
             // mtime moves or what ended its read is mended (O347); said, or the
             // cost never shows.
-            Ok(Read::NotItsDigest(failed)) => {
-                let path = unit.path.display();
-                say(&match failed {
-                    Some(why) => format!(
-                        "{path}: it could not be read whole, so nothing is stored, and each \
-                         pass reads it again: {why}"
-                    ),
-                    None => format!(
-                        "{path}: its pages do not hash to the digest its scan took, as after a \
-                         page is rewritten in place, so nothing is stored, and each pass reads \
-                         it again until the folder's own mtime moves"
-                    ),
-                });
+            Ok(Read::NotItsDigest(NotIts::Ended(why))) => {
+                say(&format!(
+                    "{}: it could not be read whole, so nothing is stored, and each pass \
+                     reads it again: {why}",
+                    unit.path.display()
+                ));
+                return;
+            }
+            Ok(Read::NotItsDigest(NotIts::Changed)) => {
+                say(&format!(
+                    "{}: its pages do not hash to the digest its scan took, so nothing is \
+                     stored, and the next pass reads it again",
+                    unit.path.display()
+                ));
                 return;
             }
             // A file that moved as it was read may have panicked on bytes its
@@ -1136,6 +1169,77 @@ impl Reading<'_> {
         due.then_some(digest)
     }
 
+    /// A folder whose walk hashed every page to `walked`, not to `held`, its
+    /// entry's digest (O898). One walk cannot tell a bad read from a wrong held
+    /// digest, so `walked` replaces `held` only once a later pass's walk of the
+    /// folder as it was agrees ([`Pass::candidates`]); a walk to a third digest
+    /// takes its place, and one to `held` forgets it. A misread the page cache
+    /// serves two passes alike still swaps, and a third read of it stores a row
+    /// keeping it until the folder's mtime or `fingerprint::VERSION` moves, or
+    /// the build, where an undecodable page left the row partial or unreadable.
+    fn retake(&self, unit: &Unit, held: &str, walked: &str, newest: Option<i64>) {
+        let path = unit.path.display();
+        // Its digest was taken after a walk recorded the folder's mtime, so a
+        // page rewritten since is usually newer. The mtimes are whole seconds:
+        // a page rewritten with its time kept, as a copy that keeps times
+        // leaves it, or in the same second as the folder's last change, reads
+        // as unchanged.
+        let why = if newest > Some(unit.mtime) {
+            "pages rewritten since the scan"
+        } else {
+            "the scan's hash did not match unchanged pages"
+        };
+        let entry = (unit.root_id, unit.rel_path.clone());
+        let seen = Candidate {
+            against: (held.to_owned(), unit.size, unit.mtime),
+            walked: walked.to_owned(),
+        };
+        let candidates = &self.state.fingerprints.candidates;
+        let earlier = locked(candidates).insert(entry.clone(), seen.clone());
+        match earlier {
+            Some(earlier) if earlier == seen => {}
+            Some(earlier) if earlier.against == seen.against => {
+                say(&format!(
+                    "{path}: its pages hash to neither the digest its scan took nor the one an \
+                     earlier pass's read of them did, so nothing is stored or changed, and it \
+                     will retake on a later pass if it reads the same: {why}"
+                ));
+                return;
+            }
+            _ => {
+                say(&format!(
+                    "{path}: its pages do not hash to the digest its scan took, so nothing is \
+                     stored or changed, and it will retake on a later pass if it reads the \
+                     same: {why}"
+                ));
+                return;
+            }
+        }
+        // A cancel ends the wait for a library job, which may run long; the
+        // candidate stays, so the next pass's walk to the same digest takes it.
+        if !self.waited(|| self.state.library_job.is_held()) {
+            return;
+        }
+        let taken = self
+            .state
+            .library
+            .working()
+            .and_then(|conn| fingerprints::retake_digest(&conn, unit, held, walked));
+        locked(candidates).remove(&entry);
+        match taken {
+            Ok(true) => say(&format!(
+                "{path}: its pages do not hash to the digest its scan took, and two passes' \
+                 reads of them agree, so it takes theirs: {why}"
+            )),
+            Ok(false) => say(&format!(
+                "{path}: its pages do not hash to the digest its scan took, and two passes' \
+                 reads of them agree, but its entry has moved or its directory is paused \
+                 since, so nothing is changed: {why}"
+            )),
+            Err(why) => say(&why),
+        }
+    }
+
     /// Leave `unit` for the next listing to judge: it was found not due, or
     /// `record_digest` declined to write its digest, so no read of it was
     /// attempted. A directory covered again by then has it read, and a unit a
@@ -1151,7 +1255,8 @@ impl Reading<'_> {
 /// returns, once the job lock is free (O638). A cancel ends that wait, and
 /// with the lock still held leaves the record to the coordinator
 /// ([`Pass::unmark_later`]), since a write beside a library job waits on the
-/// store or fails: a death before then counts it once.
+/// store or fails: a death before then counts it once. A delete the store
+/// refuses is left to the coordinator too (O899).
 struct Marked<'r, 'a> {
     reading: &'r Reading<'a>,
     digest: String,
@@ -1159,7 +1264,9 @@ struct Marked<'r, 'a> {
 }
 
 impl Marked<'_, '_> {
-    /// Unmark the read, once.
+    /// Unmark the read, once. A delete the store refuses is left to the
+    /// coordinator, as a cancel's is, since a record that stays is counted as
+    /// a death by a start after a crash or kill (O899).
     fn end(&mut self) {
         if std::mem::replace(&mut self.ended, true) {
             return;
@@ -1172,6 +1279,8 @@ impl Marked<'_, '_> {
             .and_then(|conn| fingerprints::unmark_reading(&conn, &self.digest))
         {
             say(&why);
+            locked(&self.reading.state.fingerprints.unmark_later)
+                .push(std::mem::take(&mut self.digest));
         }
     }
 }

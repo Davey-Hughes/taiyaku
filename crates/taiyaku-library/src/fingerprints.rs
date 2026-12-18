@@ -367,6 +367,47 @@ pub fn record_digest(conn: &Connection, unit: &Unit, sha256: &str) -> Result<boo
     .map_err(|e| format!("recording the digest of {}: {e}", unit.rel_path))
 }
 
+/// Replace `held`, the digest `unit`'s entry holds, with `sha256`, the digest
+/// two reads of its pages agree on (O898), and say whether it was written.
+/// Only where the entry still holds `held`, its size and mtime are still the
+/// unit's, and its directory is not paused (O320, frozen), all asked in the
+/// one statement that writes. `held` is held as a walk holds the reading it
+/// clears, so a pause before the next derive still reads the works by the
+/// reading they were written from; a reading held already is the works'.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn retake_digest(
+    conn: &Connection,
+    unit: &Unit,
+    held: &str,
+    sha256: &str,
+) -> Result<bool, String> {
+    // Each right-hand side reads the row as it was before this statement.
+    conn.execute(
+        "UPDATE scan_entry
+            SET sha256 = ?3,
+                held_sha256 = COALESCE(held_sha256, sha256),
+                held_format = CASE WHEN held_sha256 IS NULL THEN format ELSE held_format END,
+                held_pages = CASE WHEN held_sha256 IS NULL THEN pages ELSE held_pages END,
+                held_title = CASE WHEN held_sha256 IS NULL THEN title ELSE held_title END,
+                held_layout = CASE WHEN held_sha256 IS NULL THEN layout ELSE held_layout END
+          WHERE root_id = ?1 AND rel_path = ?2 AND sha256 = ?4 AND size = ?5 AND mtime = ?6
+            AND EXISTS (SELECT 1 FROM root WHERE id = ?1 AND paused_at IS NULL)",
+        rusqlite::params![
+            unit.root_id,
+            unit.rel_path,
+            sha256,
+            held,
+            unit.size,
+            unit.mtime
+        ],
+    )
+    .map(|written| written > 0)
+    .map_err(|e| format!("taking the digest of {} again: {e}", unit.rel_path))
+}
+
 /// Store `row`, replacing any row its digest has.
 ///
 /// # Errors
