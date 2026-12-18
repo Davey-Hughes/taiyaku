@@ -42602,9 +42602,10 @@ gaps" as `O928`–`O930` in `docs/status.md`.
   defect where closing a `.settled` reader left `phase == .settled` (and
   `.closing` readers still handled `moved`), letting a trailing scroll
   callback after `close()` overwrite a finish or leak a progress hold on
-  edition mismatch; transitioning `.settled` and completed `.closing` gates to
-  `.closed` and ignoring `readerMoved` once closed fixed all 9 lost finishes
-  and 2 stale holds.
+  edition mismatch; transitioning `.settled` gates to `.closed` in `close()`
+  (with `.closing` finishing to `.closed` in `answered(_:)`/`keep(_:)`) and
+  ignoring `readerMoved` once closed fixed all 9 lost finishes and 2 stale
+  holds.
 
 ### What was checked
 
@@ -42730,3 +42731,128 @@ Both the server and `TaiyakuKit` now close `O915`
 - No physical iPhone or iPad run, and no live run against a copy of a personal
   library (the loopback run used generated scanned CBZ and EPUB fixtures).
 - `O928` remains open for the checked-position-saves offline clear race.
+
+## Hardening iOS checked position saves (2026-12-18)
+
+Follow-up hardening to `#492` on top of `#492` and `#493` (`e991e944`) fixed
+audit- and probe-discovered edge cases across `CoreModels/PositionSaves.swift`,
+`Storage` (`DatabaseManager`, `CatalogStore`, `ProgressStore`),
+`TaiyakuAPI/TaiyakuDTOs.swift`, `ReaderEngine/MangaReaderView.swift`, and
+`AppUI` (`AppRouter.swift`, `ReaderProgressSession.swift`).
+
+### What was fixed
+
+- **Account/source epoch isolation & complete source cleanup:** Bumped per-source
+  `sourceSessionEpoch` and cancelled per-source sync/read tasks in
+  `storeSource` (`urlOrKindChanged || (replaceCredentials && credentialsActuallyChanged)`) and `deleteSource`
+  (capturing `matchingSyncKeys` and `matchingMemoryVolumeIDs` before
+  `catalogStore.deleteSource`), rejecting stale in-flight `PUT`, `409`, `GET`,
+  `fetchTaiyakuWorkDetailThrowing`, and library-mark responses and gating
+  `runPendingProgressSync`'s `reloadFromStore()` on `lastAdoptedEpoch ==
+  sessionEpoch(for: sourceID)` across mid-pass credential edits; updated
+  `clearSyncMemory` and `clearWorkDetailCache` to match `:work:`, `:vol:`, and
+  catalog-mapped volume IDs and clear `unshownPositions`, `confirmedSends`,
+  `sentPositions`, `turnBaselines`, `latestPositionTimes`, and
+  `workDetailCache` on `deleteSource` and `storeSource` URL/kind/credential
+  changes; deleted `:work:`, `:vol:`, and download-backed `reading_progress` and
+  checked-save rows in `CatalogStore.deleteSource` before removing `downloads`
+  and in `ProgressStore.clearCheckedSaveState` via `SourceVolumeMatch`; fixed
+  offline `#473` fallback-slot `anchorOverride` handling in
+  `TaiyakuWorkDetail.progressPayload` so stale member anchors resolve to the
+  fallback slot's current member page instead of `404`.
+- **Multi-edition opening knowledge rule:** Both `ReaderProgressSession.opened(with:)`
+  (`follows == true`) and `recordOfferDrawn` now record only the opened
+  or offered edition's save id (plus same-edition on-screen positions when
+  `!follows`) instead of marking trailing older editions in `remotePositions`
+  or `answerPositions` known. Opening `"raw"` no longer suppresses future
+  conflict offers in unseen `"en"` (reconciling the checked-saves spec's rule
+  that only shown places become known and `ProgressFuzz` `seed=83`/`seed=532`
+  with server `saves::judge`, which refuses unknown current-edition saves,
+  cleared editions, an unknown newest finish in another edition, or overtaken
+  saves). Persisted `PendingPositionOffer.seqFloor` in migration
+  `v13_pending_offer_seq_floor` keeps drawn offers from overwriting later
+  confirmed saves.
+- **Reader offer lifecycle, cross-edition/media isolation & holds:** Deferred
+  held rows in `runPendingProgressSync` and `syncProgressEntry` via
+  `shouldDeferSyncForActiveHold` (allowing only non-finish or already-attempted
+  turns during `.unread` once `serverCheck == nil`) and skipped sending in
+  `syncProgressEntry` while `activeReaderSession(for:)?.offer != nil`; kept
+  `prepareTaiyakuReader` Loop 2 adopting unchanged unconfirmed rows via
+  `storedNeedsShownConfirmation` so re-opening re-offers `195F` cleanly
+  (`row10`, without modifying `ReaderPositionGate.open()`); kept
+  `prepareTaiyakuReader` from overwriting older waiting turns' opening edition
+  with a newly adopted finish in another edition (`pend12en`) and from
+  re-adopting already-known/ignored server positions; scoped
+  `activeReaderSession` (requiring `session.currentEditionKey == editionKey`
+  when `editionKey` is non-nil so unhydrated `.opening` sessions ignore
+  edition-specific `409`s), `persistedPendingOffer`, `overruleServerPosition`,
+  `clearPendingOffers`, and `completeVolumeForHandoff` by active edition/media
+  kind (while `markVolume` clears volume-wide with `editionKey: nil` and
+  `markVolumeLegacy` passes its target edition); fixed `.switchToComicMode`
+  `consumedReconciledToken` consumption via `MangaReaderMountPlan`; marked
+  active undrawn offers known on `completeVolumeForHandoff`; passed
+  `mayHaveArrived = true` when dismissing or closing/switching editions after
+  drifting to the last page under an active offer; kept `mayHaveArrived = true`
+  on retries of non-finish saves after ambiguous transport errors so
+  `withdrawUnconfirmedOwnSave` does not forget landed own saves; scoped
+  `laterOwn` and cross-edition own-save merging per edition for completed
+  turns (`isCompleted == true`); cancelled superseded queued sync tasks
+  (`excludingEdition: generationMatches ? progress.editionKey : nil`) when a
+  superseded live open-reader `409` opens `.offer` while preserving
+  `hasDrawnCurrentOffer` in `ReaderProgressSession.handleLiveRefusal` when
+  re-delivering the same active offer; and triggered
+  `release(sendingSaved: false)` or `checkServer()` on `.none` in
+  `ReaderProgressSession.deliverCheckedOffer` when returning from background on
+  a moved last-page turn.
+
+### What was checked
+
+- **`ProgressFuzz` (`0–600` × 4 sweeps = 2,400 seeds):** Dropped from **226
+  violations** on `#492` (`comic 0.0s`: 72, `comic mixed`: 75, `book 0.0s`: 42,
+  `book mixed`: 37) to **1 violation across 2,400 seeds** (`0/600` comic
+  `0.0s`, `0/600` comic mixed `[0.0, 2.0, 60.0, -300.0, -2.0]`, `0/600` book
+  `0.0s`, `1/600` book mixed on `seed=100`, where closing online before the 1ms
+  debounce fires -> background `409` persisting a cross-edition finish offer ->
+  server `clear` -> offline `502` open surfaces the pre-`clear` persisted offer
+  until reconnect; `0/599` across all other `book mixed` seeds).
+- **`YSeqSuite` (`0–600` × 9 combos = 5,400 sequences, pre-fix-wave hardening snapshot):**
+  Across `comic`, `spread`, and `book` at `0.0s`, `+60.0s`, and `-300.0s` clocks
+  (`600` each): **0 `FINISHGONE.*NOTHING`**, **0 `HELD`**, resolving `#492`'s
+  `row10 O195F E P Y P D120` and `pend12en O199F E P T120 L O0 R` regressions
+  (`TWICE`: `10` comic, `16` spread, `11` book; `FINISHGONE` total: `30` comic,
+  `22` spread, `30` book; `FG_untold`: `27` comic, `19` spread, `25` book).
+  (Both temporary probe harnesses were restored via `git checkout --` after
+  running.)
+- **Automated SwiftPM & iOS Simulator (after rebasing onto `654a2555`):**
+  - `swift test --package-path clients/ios/Packages/TaiyakuKit` (loopback
+    enabled): **1,268 tests across 78 suites passed** (`7` `TaiyakuDesignTests`
+    in `1` suite + `44` `TaiyakuAPITests` in `4` suites + `79` `StorageTests`
+    in `6` suites + `203` `ReaderEngineTests` in `19` suites + `48`
+    `OPDSClientTests` in `3` suites + `40` `DownloadEngineTests` in `1` suite +
+    `37` `CoreModelsTests` in `3` suites + `60` `ArchiveReaderTests` in `5`
+    suites + `750` `AppUITests` in `36` suites; `2` env-gated `LiveServer*`
+    tests skipped when `TAIYAKU_LIVE_SERVER_URL` is unset; `0` failures).
+  - `TAIYAKU_SKIP_LOOPBACK_TESTS=1 swift test --package-path clients/ios/Packages/TaiyakuKit`:
+    **1,268 tests reported across 78 suites** (`67` tests skipped — `65`
+    loopback + `2` env-gated `LiveServer*` — alongside `2` skipped suites
+    `SourceEditTests` and `CredentialScopeTests`; `0` failures).
+  - iOS Simulator (`iPhone 17 Pro`): `xcodegen` + `xcodebuild` app build
+    succeeded; `ReaderOnScreenTests` passed **17 tests in 3 suites** (`69.622s`),
+    and selected `AppUITests` (`AuthenticatedCoverImageTests`, `ProgressSyncTestsTask1Fixes`,
+    `ProgressSyncTestsTask2Fixes`, `ProgressSyncTests`, `ReadUnreadMarksTests`)
+    passed **195 tests in 5 suites** (`7.544s`, `** TEST SUCCEEDED **`).
+  - `~/Library/Preferences/taiyaku*` leak check: **0 new leaked plist files**
+    across post-rebase SwiftPM, CI SwiftPM, and Simulator runs (`238,127`
+    pre-existing `taiyaku.test.*` plists unchanged before and after).
+- **Live real-library check against `taiyaku serve` (`e991e944`, `#478` + `#492` + `#493`, pre-fix-wave):**
+  Ran `taiyaku serve` inside `bwrap` (`127.0.0.1:0`, `--ro-bind` on
+  `~/temp/manga-test`, copy DB SHA-256 unchanged `19f284ec...` before & after)
+  over SSH tunnel + toggleable local TCP relay (`75` server HTTP requests:
+  `42` `200`, `26` `204`, `7` `409`; `3.829s`): verified real comic
+  (`[Oshi no Ko] - v12`, 199 pages) and EPUB (`The Aeneid`, 11,298 blocks)
+  live `409` offer/accept (`0` `PUT`s) & dismiss resend (`204`) plus `#493`
+  `SeriesCard.finished` (`0->1`), `#493` `POST /api/library/marks` unread on
+  `Bisque Doll de Chu` dropping a closed waiting turn (`409 {"positions":[]}`)
+  and resending from an open reader (`204`), and `Go-Toubun no Hanayome - v14`
+  offline finish (`slot=197`, `knew` omitted -> `204`) + cross-edition `"color"`
+  finish offer accepted from `"ja"` (`page=216`, `0` `PUT`s).

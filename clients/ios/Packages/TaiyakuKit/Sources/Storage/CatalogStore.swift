@@ -88,46 +88,36 @@ public struct CatalogStore: Sendable {
 
     /// Deletes a source and all associated catalog, download, and reading progress records.
     public func deleteSource(id: String) throws {
+        let args = SourceVolumeMatch.arguments(forSourceID: id)
+        let volumeMatch = SourceVolumeMatch.volumePredicate
         try database.dbQueue.write { db in
+            // Clean up all volume- and source-scoped records before removing `downloads` and `sources`
+            // so pruned/OPDS downloaded volumeIDs remain visible to the subquery.
+            try db.execute(
+                sql: "DELETE FROM reading_progress WHERE \(volumeMatch)",
+                arguments: args
+            )
+            try db.execute(
+                sql: "DELETE FROM regroup_breakpoints WHERE \(volumeMatch)",
+                arguments: args
+            )
+            try db.execute(
+                sql: "DELETE FROM landscape_pages WHERE \(volumeMatch)",
+                arguments: args
+            )
+            for table in [
+                "position_known_saves",
+                "pending_position_offers",
+                "taiyaku_edition_layouts",
+                "pending_library_marks",
+            ] {
+                try db.execute(
+                    sql: "DELETE FROM \(table) WHERE sourceID = :sourceID OR \(volumeMatch)",
+                    arguments: args
+                )
+            }
             try db.execute(
                 sql: "DELETE FROM downloads WHERE sourceID = ?",
-                arguments: [id]
-            )
-            try db.execute(
-                sql: """
-                DELETE FROM reading_progress
-                WHERE volumeID IN (SELECT id FROM volumes WHERE sourceID = ?)
-                """,
-                arguments: [id]
-            )
-            try db.execute(
-                sql: """
-                DELETE FROM regroup_breakpoints
-                WHERE volumeID IN (SELECT id FROM volumes WHERE sourceID = ?)
-                """,
-                arguments: [id]
-            )
-            try db.execute(
-                sql: """
-                DELETE FROM landscape_pages
-                WHERE volumeID IN (SELECT id FROM volumes WHERE sourceID = ?)
-                """,
-                arguments: [id]
-            )
-            try db.execute(
-                sql: "DELETE FROM position_known_saves WHERE sourceID = ?",
-                arguments: [id]
-            )
-            try db.execute(
-                sql: "DELETE FROM pending_position_offers WHERE sourceID = ?",
-                arguments: [id]
-            )
-            try db.execute(
-                sql: "DELETE FROM taiyaku_edition_layouts WHERE sourceID = ?",
-                arguments: [id]
-            )
-            try db.execute(
-                sql: "DELETE FROM pending_library_marks WHERE sourceID = ?",
                 arguments: [id]
             )
             try db.execute(

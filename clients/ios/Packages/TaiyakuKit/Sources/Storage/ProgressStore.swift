@@ -2,6 +2,26 @@ import Foundation
 import CoreModels
 import GRDB
 
+/// Matches volume rows owned by a source across `volumes`, `downloads`, and literal ID prefixes.
+enum SourceVolumeMatch {
+    static let volumePredicate = """
+        (
+            volumeID IN (SELECT id FROM volumes WHERE sourceID = :sourceID)
+            OR volumeID IN (SELECT volumeID FROM downloads WHERE sourceID = :sourceID)
+            OR substr(volumeID, 1, length(:workPrefix)) = :workPrefix
+            OR substr(volumeID, 1, length(:volPrefix)) = :volPrefix
+        )
+        """
+
+    static func arguments(forSourceID sourceID: String) -> StatementArguments {
+        [
+            "sourceID": sourceID,
+            "workPrefix": "\(sourceID):work:",
+            "volPrefix": "\(sourceID):vol:",
+        ]
+    }
+}
+
 /// Stored reading progress row together with its sync flag and checked-save metadata.
 public struct StoredReadingProgress: Sendable, Equatable {
     public let progress: ReadingProgress
@@ -211,6 +231,58 @@ public struct ProgressStore: Sendable {
         }
     }
 
+    /// Merges a newly shown server `saveID` into an unsynced turn's `knewJSON`.
+    public func addKnownSaveToPendingTurn(
+        volumeID: String,
+        editionKey: String,
+        knownEditionKey: String,
+        knownSaveID: String
+    ) throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        try database.dbQueue.write { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT saveID, knewJSON
+                FROM reading_progress
+                WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
+                """,
+                arguments: [volumeID, editionKey]
+            ) else {
+                return
+            }
+            let saveID: String? = row["saveID"]
+            let knewData: Data? = row["knewJSON"]
+            // Preserve pre-upgrade rows (`saveID == nil && knewJSON == nil`) so they still upgrade on sync.
+            guard saveID != nil || knewData != nil else {
+                return
+            }
+            var knew: PositionSaveKnewMap
+            if let knewData, let decoded = try? decoder.decode(PositionSaveKnewMap.self, from: knewData) {
+                knew = decoded
+            } else {
+                knew = [:]
+            }
+            var ids = knew[knownEditionKey] ?? []
+            guard !ids.contains(knownSaveID) else { return }
+            ids.append(knownSaveID)
+            if ids.count > PositionSaveCheck.maxKnewIDs {
+                ids.removeFirst(ids.count - PositionSaveCheck.maxKnewIDs)
+            }
+            knew[knownEditionKey] = ids
+            let updatedData = try encoder.encode(knew)
+            try db.execute(
+                sql: """
+                UPDATE reading_progress
+                SET knewJSON = ?
+                WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
+                """,
+                arguments: [updatedData, volumeID, editionKey]
+            )
+        }
+    }
+
     /// Replaces pending turn metadata when `expectedSaveID` still matches the queued row.
     public func updatePendingTurnMetadata(
         volumeID: String,
@@ -322,6 +394,21 @@ public struct ProgressStore: Sendable {
             try Self.maxSequenceOnDisk(db, volumeID: volumeID)
         }
         return database.nextSaveSequence(forVolumeID: volumeID, diskMax: diskMax)
+    }
+
+    /// Returns the highest sequence number of confirmed known saves for `volumeID` (`0` if none).
+    public func maxConfirmedSaveSequence(volumeID: String) throws -> Int64 {
+        try database.dbQueue.read { db in
+            try Int64.fetchOne(
+                db,
+                sql: """
+                SELECT MAX(seq)
+                FROM position_known_saves
+                WHERE volumeID = ? AND isConfirmed = 1
+                """,
+                arguments: [volumeID]
+            ) ?? 0
+        }
     }
 
     /// Builds the bounded `knew` map for a turn on `volumeID` from persisted known saves.
@@ -469,35 +556,59 @@ public struct ProgressStore: Sendable {
         seqFloor: Int64
     ) throws {
         try database.dbQueue.write { db in
-            let existingConfirmedSeq = try Int64.fetchOne(
+            let existingConfirmed = try Row.fetchOne(
                 db,
                 sql: """
-                SELECT MAX(seq)
+                SELECT saveID, isOwn, seq
                 FROM position_known_saves
                 WHERE volumeID = ? AND editionKey = ? AND isConfirmed = 1
+                ORDER BY seq DESC
+                LIMIT 1
                 """,
                 arguments: [volumeID, editionKey]
             )
+            let existingConfirmedSeq: Int64? = existingConfirmed?["seq"]
+            let existingMatchingSave = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT isOwn, seq
+                FROM position_known_saves
+                WHERE volumeID = ? AND editionKey = ? AND saveID = ?
+                """,
+                arguments: [volumeID, editionKey, saveID]
+            )
+            let existingIsOwn: Bool = existingMatchingSave?["isOwn"] ?? false
+            let existingOwnSeq: Int64? = existingIsOwn ? (existingMatchingSave?["seq"] as Int64?) : nil
+
             if existingConfirmedSeq == nil || existingConfirmedSeq! <= seqFloor {
-                try db.execute(
-                    sql: """
-                    DELETE FROM position_known_saves
-                    WHERE volumeID = ? AND editionKey = ? AND isConfirmed = 1
-                    """,
-                    arguments: [volumeID, editionKey]
-                )
-                try db.execute(
-                    sql: """
-                    INSERT INTO position_known_saves (volumeID, sourceID, editionKey, saveID, isConfirmed, isOwn, seq)
-                    VALUES (?, ?, ?, ?, 1, 0, ?)
-                    ON CONFLICT(volumeID, editionKey, saveID) DO UPDATE SET
-                        sourceID = excluded.sourceID,
-                        isConfirmed = 1,
-                        isOwn = 0,
-                        seq = excluded.seq
-                    """,
-                    arguments: [volumeID, sourceID, editionKey, saveID, seqFloor]
-                )
+                let alreadySameConfirmedOwn =
+                    (existingConfirmed?["saveID"] as String?) == saveID && existingIsOwn
+                if !alreadySameConfirmedOwn {
+                    try db.execute(
+                        sql: """
+                        DELETE FROM position_known_saves
+                        WHERE volumeID = ? AND editionKey = ? AND isConfirmed = 1
+                        """,
+                        arguments: [volumeID, editionKey]
+                    )
+                    let resolvedIsOwn = existingIsOwn
+                    let resolvedSeq = existingOwnSeq ?? seqFloor
+                    try db.execute(
+                        sql: """
+                        INSERT INTO position_known_saves (volumeID, sourceID, editionKey, saveID, isConfirmed, isOwn, seq)
+                        VALUES (?, ?, ?, ?, 1, ?, ?)
+                        ON CONFLICT(volumeID, editionKey, saveID) DO UPDATE SET
+                            sourceID = excluded.sourceID,
+                            isConfirmed = 1,
+                            isOwn = MAX(position_known_saves.isOwn, excluded.isOwn),
+                            seq = CASE
+                                WHEN position_known_saves.isOwn = 1 THEN position_known_saves.seq
+                                ELSE excluded.seq
+                            END
+                        """,
+                        arguments: [volumeID, sourceID, editionKey, saveID, resolvedIsOwn, resolvedSeq]
+                    )
+                }
             }
             try db.execute(
                 sql: """
@@ -536,22 +647,40 @@ public struct ProgressStore: Sendable {
     }
 
     /// Queries the refusal classification context (`laterOwn`, `unconfirmedOwn`, `isNewest`) for a `409`.
+    ///
+    /// Pass `editionKey` for completed turns so a later own save in another edition does not suppress resending
+    /// a finished edition.
     public func fetchRefusalContext(
         volumeID: String,
         saveSeq: Int64,
-        excludingSaveID: String
+        excludingSaveID: String,
+        editionKey: String? = nil
     ) throws -> (laterOwn: [String], unconfirmedOwn: PositionSaveKnewMap, isNewest: Bool) {
         try database.dbQueue.read { db in
-            let laterOwn = try String.fetchAll(
-                db,
-                sql: """
-                SELECT DISTINCT saveID
-                FROM position_known_saves
-                WHERE volumeID = ? AND isOwn = 1 AND seq > ?
-                ORDER BY seq ASC, saveID ASC
-                """,
-                arguments: [volumeID, saveSeq]
-            )
+            let laterOwn: [String]
+            if let editionKey {
+                laterOwn = try String.fetchAll(
+                    db,
+                    sql: """
+                    SELECT DISTINCT saveID
+                    FROM position_known_saves
+                    WHERE volumeID = ? AND editionKey = ? AND isOwn = 1 AND seq > ?
+                    ORDER BY seq ASC, saveID ASC
+                    """,
+                    arguments: [volumeID, editionKey, saveSeq]
+                )
+            } else {
+                laterOwn = try String.fetchAll(
+                    db,
+                    sql: """
+                    SELECT DISTINCT saveID
+                    FROM position_known_saves
+                    WHERE volumeID = ? AND isOwn = 1 AND seq > ?
+                    ORDER BY seq ASC, saveID ASC
+                    """,
+                    arguments: [volumeID, saveSeq]
+                )
+            }
             let unconfirmedRows = try Row.fetchAll(
                 db,
                 sql: """
@@ -568,8 +697,90 @@ public struct ProgressStore: Sendable {
                 let id: String = row["saveID"]
                 unconfirmedOwn[edition, default: []].append(id)
             }
-            let maxOwnSeq = try Self.maxOwnSequenceOnDisk(db, volumeID: volumeID)
+            let maxOwnSeq = try Self.maxOwnSequenceOnDisk(db, volumeID: volumeID, editionKey: editionKey)
             return (laterOwn: laterOwn, unconfirmedOwn: unconfirmedOwn, isNewest: saveSeq >= maxOwnSeq)
+        }
+    }
+
+    /// Returns whether `saveID` is already confirmed known for `(volumeID, editionKey)`.
+    public func isSaveConfirmedKnown(volumeID: String, editionKey: String, saveID: String) throws -> Bool {
+        try database.dbQueue.read { db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                SELECT 1
+                FROM position_known_saves
+                WHERE volumeID = ? AND editionKey = ? AND saveID = ? AND isConfirmed = 1
+                LIMIT 1
+                """,
+                arguments: [volumeID, editionKey, saveID]
+            ) != nil
+        }
+    }
+
+    /// Returns whether `saveID` is confirmed known or an own save at or before `maxOwnSeq` for `(volumeID, editionKey)`.
+    public func isSaveKnownAtOrBeforeOwnSequence(
+        volumeID: String,
+        editionKey: String,
+        saveID: String,
+        maxOwnSeq: Int64
+    ) throws -> Bool {
+        try database.dbQueue.read { db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                SELECT 1
+                FROM position_known_saves
+                WHERE volumeID = ? AND editionKey = ? AND saveID = ?
+                  AND (isConfirmed = 1 OR (isOwn = 1 AND seq <= ?))
+                LIMIT 1
+                """,
+                arguments: [volumeID, editionKey, saveID, maxOwnSeq]
+            ) != nil
+        }
+    }
+
+    /// Returns all known saves written by this device (`isOwn = 1`) for `volumeID`, keyed by edition.
+    public func fetchOwnSavesByEdition(
+        volumeID: String,
+        seqAtMost: Int64? = nil,
+        excludingSaveID: String? = nil,
+        unboundedExceptEdition: String? = nil
+    ) throws -> PositionSaveKnewMap {
+        try database.dbQueue.read { db in
+            var clauses = ["volumeID = ?", "isOwn = 1"]
+            var args: [any DatabaseValueConvertible] = [volumeID]
+            if let seqAtMost {
+                if let unboundedExceptEdition {
+                    clauses.append("(seq <= ? OR editionKey != ?)")
+                    args.append(seqAtMost)
+                    args.append(unboundedExceptEdition)
+                } else {
+                    clauses.append("seq <= ?")
+                    args.append(seqAtMost)
+                }
+            }
+            if let excludingSaveID {
+                clauses.append("saveID != ?")
+                args.append(excludingSaveID)
+            }
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT editionKey, saveID
+                FROM position_known_saves
+                WHERE \(clauses.joined(separator: " AND "))
+                ORDER BY seq ASC, editionKey ASC, saveID ASC
+                """,
+                arguments: StatementArguments(args)
+            )
+            var byEdition: PositionSaveKnewMap = [:]
+            for row in rows {
+                let edition: String = row["editionKey"]
+                let id: String = row["saveID"]
+                byEdition[edition, default: []].append(id)
+            }
+            return byEdition
         }
     }
 
@@ -585,14 +796,15 @@ public struct ProgressStore: Sendable {
                 sql: """
                 INSERT INTO pending_position_offers (
                     volumeID, sourceID, refusedEditionKey, offeredEditionKey, offeredSaveID,
-                    offeredPositionJSON, answerJSON
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    offeredPositionJSON, answerJSON, seqFloor
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(volumeID, refusedEditionKey) DO UPDATE SET
                     sourceID = excluded.sourceID,
                     offeredEditionKey = excluded.offeredEditionKey,
                     offeredSaveID = excluded.offeredSaveID,
                     offeredPositionJSON = excluded.offeredPositionJSON,
-                    answerJSON = excluded.answerJSON
+                    answerJSON = excluded.answerJSON,
+                    seqFloor = excluded.seqFloor
                 """,
                 arguments: [
                     offer.volumeID,
@@ -602,6 +814,7 @@ public struct ProgressStore: Sendable {
                     offer.offeredSaveID,
                     positionJSON,
                     answerJSON,
+                    offer.seqFloor,
                 ]
             )
         }
@@ -613,7 +826,7 @@ public struct ProgressStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT volumeID, sourceID, refusedEditionKey, offeredSaveID, offeredPositionJSON, answerJSON
+                SELECT volumeID, sourceID, refusedEditionKey, offeredSaveID, offeredPositionJSON, answerJSON, seqFloor
                 FROM pending_position_offers
                 WHERE volumeID = ?
                 ORDER BY refusedEditionKey ASC
@@ -630,7 +843,8 @@ public struct ProgressStore: Sendable {
                     refusedEditionKey: row["refusedEditionKey"],
                     offeredPosition: try decoder.decode(ReadingProgress.self, from: positionData),
                     offeredSaveID: row["offeredSaveID"],
-                    answerPositions: try decoder.decode([PositionSaveAnswerEntry].self, from: answerData)
+                    answerPositions: try decoder.decode([PositionSaveAnswerEntry].self, from: answerData),
+                    seqFloor: row["seqFloor"]
                 )
             }
         }
@@ -652,6 +866,70 @@ public struct ProgressStore: Sendable {
                     sql: "DELETE FROM pending_position_offers WHERE volumeID = ?",
                     arguments: [volumeID]
                 )
+            }
+        }
+    }
+
+    /// Removes persisted waiting offers for `volumeID` refused in or offering `editionKey`.
+    public func clearPendingOffers(volumeID: String, targetingEditionKey editionKey: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM pending_position_offers
+                WHERE volumeID = ? AND (refusedEditionKey = ? OR offeredEditionKey = ?)
+                """,
+                arguments: [volumeID, editionKey, editionKey]
+            )
+        }
+    }
+
+    /// Removes persisted waiting offers matching `offeredEditionKey` and `offeredSaveID`.
+    public func clearPendingOffers(
+        volumeID: String,
+        offeredEditionKey: String,
+        offeredSaveID: String
+    ) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM pending_position_offers
+                WHERE volumeID = ? AND offeredEditionKey = ? AND offeredSaveID = ?
+                """,
+                arguments: [volumeID, offeredEditionKey, offeredSaveID]
+            )
+        }
+    }
+
+    /// Removes persisted waiting offers whose offered save is no longer present on the server.
+    public func pruneStalePendingOffers(
+        volumeID: String,
+        activeEditionSaves: [String: String],
+        unmappedEditions: Set<String>
+    ) throws {
+        try database.dbQueue.write { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT refusedEditionKey, offeredEditionKey, offeredSaveID
+                FROM pending_position_offers
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            )
+            for row in rows {
+                let refusedEditionKey: String = row["refusedEditionKey"]
+                let offeredEditionKey: String = row["offeredEditionKey"]
+                let offeredSaveID: String = row["offeredSaveID"]
+                guard !unmappedEditions.contains(offeredEditionKey) else { continue }
+                if activeEditionSaves[offeredEditionKey] != offeredSaveID {
+                    try db.execute(
+                        sql: """
+                        DELETE FROM pending_position_offers
+                        WHERE volumeID = ? AND refusedEditionKey = ?
+                        """,
+                        arguments: [volumeID, refusedEditionKey]
+                    )
+                }
             }
         }
     }
@@ -885,21 +1163,16 @@ public struct ProgressStore: Sendable {
     /// with fresh save ids so moved sources do not send stale server ids while keeping pending turns waiting.
     public func clearCheckedSaveState(forSourceID sourceID: String, resetPendingKnewToEmpty: Bool) throws {
         let emptyKnewData = Data("{}".utf8)
-        let likePattern = Self.escapedLikePrefix("\(sourceID):work:") + "%"
+        let args = SourceVolumeMatch.arguments(forSourceID: sourceID)
+        let volumeMatch = SourceVolumeMatch.volumePredicate
 
         try database.dbQueue.write { db in
-            try db.execute(
-                sql: "DELETE FROM position_known_saves WHERE sourceID = ?",
-                arguments: [sourceID]
-            )
-            try db.execute(
-                sql: "DELETE FROM pending_position_offers WHERE sourceID = ?",
-                arguments: [sourceID]
-            )
-            try db.execute(
-                sql: "DELETE FROM taiyaku_edition_layouts WHERE sourceID = ?",
-                arguments: [sourceID]
-            )
+            for table in ["position_known_saves", "pending_position_offers", "taiyaku_edition_layouts"] {
+                try db.execute(
+                    sql: "DELETE FROM \(table) WHERE sourceID = :sourceID OR \(volumeMatch)",
+                    arguments: args
+                )
+            }
 
             guard resetPendingKnewToEmpty else { return }
             let pendingRows = try Row.fetchAll(
@@ -907,13 +1180,9 @@ public struct ProgressStore: Sendable {
                 sql: """
                 SELECT volumeID, editionKey
                 FROM reading_progress
-                WHERE needsSync = 1
-                  AND (
-                      volumeID IN (SELECT id FROM volumes WHERE sourceID = ?)
-                      OR volumeID LIKE ? ESCAPE '\\'
-                  )
+                WHERE needsSync = 1 AND \(volumeMatch)
                 """,
-                arguments: [sourceID, likePattern]
+                arguments: args
             )
             for row in pendingRows {
                 let volumeID: String = row["volumeID"]
@@ -949,25 +1218,37 @@ public struct ProgressStore: Sendable {
         return max(maxKnown, maxProgress)
     }
 
-    private static func maxOwnSequenceOnDisk(_ db: Database, volumeID: String) throws -> Int64 {
-        let maxOwnKnown = try Int64.fetchOne(
-            db,
-            sql: "SELECT MAX(seq) FROM position_known_saves WHERE volumeID = ? AND isOwn = 1",
-            arguments: [volumeID]
-        ) ?? 0
-        let maxProgress = try Int64.fetchOne(
-            db,
-            sql: "SELECT MAX(saveSeq) FROM reading_progress WHERE volumeID = ?",
-            arguments: [volumeID]
-        ) ?? 0
+    private static func maxOwnSequenceOnDisk(
+        _ db: Database,
+        volumeID: String,
+        editionKey: String? = nil
+    ) throws -> Int64 {
+        let maxOwnKnown: Int64
+        let maxProgress: Int64
+        if let editionKey {
+            maxOwnKnown = try Int64.fetchOne(
+                db,
+                sql: "SELECT MAX(seq) FROM position_known_saves WHERE volumeID = ? AND editionKey = ? AND isOwn = 1",
+                arguments: [volumeID, editionKey]
+            ) ?? 0
+            maxProgress = try Int64.fetchOne(
+                db,
+                sql: "SELECT MAX(saveSeq) FROM reading_progress WHERE volumeID = ? AND editionKey = ?",
+                arguments: [volumeID, editionKey]
+            ) ?? 0
+        } else {
+            maxOwnKnown = try Int64.fetchOne(
+                db,
+                sql: "SELECT MAX(seq) FROM position_known_saves WHERE volumeID = ? AND isOwn = 1",
+                arguments: [volumeID]
+            ) ?? 0
+            maxProgress = try Int64.fetchOne(
+                db,
+                sql: "SELECT MAX(saveSeq) FROM reading_progress WHERE volumeID = ?",
+                arguments: [volumeID]
+            ) ?? 0
+        }
         return max(maxOwnKnown, maxProgress)
-    }
-
-    private static func escapedLikePrefix(_ prefix: String) -> String {
-        prefix
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
     }
 
     static func decodeProgress(from row: Row) -> ReadingProgress {
