@@ -177,6 +177,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let initialPreferences: ReaderPreferences
     let instantPageTurns: Bool
     let initialRegroupBreakpointsByEdition: [String: Set<Int>]
+    let initialLandscapePagesByEdition: [String: Set<Int>]
     let workDetail: TaiyakuWorkDetail?
     let reconciledTarget: ReconciledReaderTarget?
     let positionProbe: ReaderPositionProbe?
@@ -185,6 +186,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let bridge: ReaderControllerBridge
     let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
+    let onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)?
     let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
     let onInitialPageLoadFailure: (@MainActor (String) -> Void)?
     let onFirstContentReady: (@MainActor () -> Void)?
@@ -202,6 +204,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             landAtEnd: landAtEnd,
             preferences: initialPreferences,
             initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
+            initialLandscapePagesByEdition: initialLandscapePagesByEdition,
             workDetail: workDetail,
             providerFactory: providerFactory,
             editionMapper: editionMapper
@@ -231,6 +234,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
         }
         controller.onProgressChange = onProgressChange
         controller.onRegroupBreakpointsChange = onRegroupBreakpointsChange
+        controller.onLandscapePagesChange = onLandscapePagesChange
         controller.onReachVolumeBoundary = onReachVolumeBoundary
         controller.onInitialPageLoadFailure = onInitialPageLoadFailure
         controller.onFirstContentReady = onFirstContentReady
@@ -250,7 +254,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             providerFactory: providerFactory,
             editionMapper: editionMapper,
             onProgressChange: onProgressChange,
-            onRegroupBreakpointsChange: onRegroupBreakpointsChange
+            onRegroupBreakpointsChange: onRegroupBreakpointsChange,
+            onLandscapePagesChange: onLandscapePagesChange
         )
         if let reconciledTarget,
            context.coordinator.lastAppliedReconciledToken != reconciledTarget.token
@@ -290,6 +295,7 @@ public struct MangaReaderView: View {
     private let seededPreferences: ReaderPreferences
     private let directionScopeLabel: String
     private let initialRegroupBreakpointsByEdition: [String: Set<Int>]
+    private let initialLandscapePagesByEdition: [String: Set<Int>]
     private let workDetail: TaiyakuWorkDetail?
     private let reconciledTarget: ReconciledReaderTarget?
     private let serverPositionOffer: ServerPositionOffer?
@@ -301,6 +307,7 @@ public struct MangaReaderView: View {
     private let editionMapper: EditionPageMapper?
     private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     private let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
+    private let onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)?
     private let onDirectionChange: (@MainActor (ReadingDirection?) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
     private let onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)?
@@ -332,6 +339,7 @@ public struct MangaReaderView: View {
         directionScopeLabel: String = "This session only",
         initialInstantPageTurns: Bool? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
+        initialLandscapePagesByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
         reconciledTarget: ReconciledReaderTarget? = nil,
         serverPositionOffer: ServerPositionOffer? = nil,
@@ -343,6 +351,7 @@ public struct MangaReaderView: View {
         editionMapper: EditionPageMapper? = nil,
         onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)? = nil,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
+        onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)? = nil,
         onDirectionChange: (@MainActor (ReadingDirection?) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
         onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)? = nil,
@@ -374,6 +383,10 @@ public struct MangaReaderView: View {
             Set($0.filter { $0 >= 0 })
         }
         self.initialRegroupBreakpointsByEdition = sanitizedBreakpointsByEdition
+        let sanitizedLandscapeByEdition = initialLandscapePagesByEdition.mapValues {
+            Set($0.filter { $0 >= 0 })
+        }
+        self.initialLandscapePagesByEdition = sanitizedLandscapeByEdition
         self.workDetail = workDetail
         self.reconciledTarget = reconciledTarget
         self.serverPositionOffer = serverPositionOffer
@@ -385,6 +398,7 @@ public struct MangaReaderView: View {
         self.editionMapper = editionMapper
         self.onProgressChange = onProgressChange
         self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
+        self.onLandscapePagesChange = onLandscapePagesChange
         self.onDirectionChange = onDirectionChange
         self.onPreferencesChange = onPreferencesChange
         self.onInstantPageTurnsChanged = onInstantPageTurnsChanged
@@ -402,7 +416,12 @@ public struct MangaReaderView: View {
         let resolvedBreakpoints = sanitizedBreakpointsByEdition[resolvedEditionKey]
             ?? (seededPreferences.regroupPagesDefault ? [0] : [])
         let resolvedPageCount = resolvedEdition?.pageCount ?? 0
-        let initialLandscape = Set(workDetail?.editions[resolvedEditionKey]?.spreads ?? [])
+        let initialLandscape = SpreadLayoutCalculator.mergedLandscapePages(
+            for: resolvedEditionKey,
+            editions: editions,
+            persistedByEdition: sanitizedLandscapeByEdition,
+            workDetail: workDetail
+        )
         let initialSlots = SpreadLayoutCalculator.buildSlots(
             pageCount: resolvedPageCount,
             landscapePages: initialLandscape,
@@ -479,6 +498,7 @@ public struct MangaReaderView: View {
                 initialPreferences: seededPreferences,
                 instantPageTurns: instantPageTurns,
                 initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
+                initialLandscapePagesByEdition: initialLandscapePagesByEdition,
                 workDetail: workDetail,
                 reconciledTarget: reconciledTarget,
                 positionProbe: positionProbe,
@@ -487,6 +507,7 @@ public struct MangaReaderView: View {
                 bridge: bridge,
                 onProgressChange: onProgressChange,
                 onRegroupBreakpointsChange: onRegroupBreakpointsChange,
+                onLandscapePagesChange: onLandscapePagesChange,
                 onReachVolumeBoundary: { direction, anchor, interaction in
                     let targetHint = direction == .next ? nextVolumeHint : previousVolumeHint
                     endOfVolume.handleBoundaryAttempt(

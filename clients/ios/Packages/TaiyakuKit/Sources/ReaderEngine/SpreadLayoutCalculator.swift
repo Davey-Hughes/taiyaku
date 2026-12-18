@@ -390,6 +390,183 @@ public enum SpreadLayoutCalculator: Sendable {
     public static func isLandscape(width: Int, height: Int) -> Bool {
         width > height && height > 0
     }
+
+    /// Extracts zero-based landscape page indices (`width > height`) declared in an edition's
+    /// OPDS 2.0 `streamMetadata.readingOrder`.
+    public static func landscapePages(from edition: Edition) -> Set<Int> {
+        landscapePages(from: edition.streamMetadata?.readingOrder ?? [])
+    }
+
+    /// Extracts zero-based landscape page indices (`width > height`) from OPDS `readingOrder` entries.
+    public static func landscapePages(from readingOrder: [OPDSReadingOrderLink]) -> Set<Int> {
+        var indices: Set<Int> = []
+        for (index, link) in readingOrder.enumerated() {
+            if let width = link.width, let height = link.height,
+               isLandscape(width: width, height: height)
+            {
+                indices.insert(index)
+            }
+        }
+        return indices
+    }
+
+    /// Merges persisted landscape page indices, OPDS `streamMetadata.readingOrder` dimensions,
+    /// and Taiyaku sidecar `workDetail` spreads for `editionKey`.
+    public static func mergedLandscapePages(
+        for editionKey: String,
+        editions: [Edition],
+        persistedByEdition: [String: Set<Int>] = [:],
+        workDetail: TaiyakuWorkDetail? = nil
+    ) -> Set<Int> {
+        var merged: Set<Int> = []
+        if let persisted = persistedByEdition[editionKey] {
+            for page in persisted where page >= 0 {
+                merged.insert(page)
+            }
+        }
+        if let edition = editions.first(where: { $0.key == editionKey }) {
+            merged.formUnion(landscapePages(from: edition))
+        }
+        if let spreads = workDetail?.editions[editionKey]?.spreads {
+            for page in spreads where page >= 0 {
+                merged.insert(page)
+            }
+        }
+        return merged
+    }
+
+    /// Merges persisted, OPDS `readingOrder`, and Taiyaku `workDetail` landscape pages for every known edition.
+    public static func mergedLandscapePagesByEdition(
+        editions: [Edition],
+        persistedByEdition: [String: Set<Int>] = [:],
+        workDetail: TaiyakuWorkDetail? = nil
+    ) -> [String: Set<Int>] {
+        var keys = Set(persistedByEdition.keys)
+        for edition in editions {
+            keys.insert(edition.key)
+        }
+        if let workDetail {
+            for key in workDetail.editions.keys {
+                keys.insert(key)
+            }
+        }
+
+        var result: [String: Set<Int>] = [:]
+        for key in keys {
+            let pages = mergedLandscapePages(
+                for: key,
+                editions: editions,
+                persistedByEdition: persistedByEdition,
+                workDetail: workDetail
+            )
+            if !pages.isEmpty {
+                result[key] = pages
+            }
+        }
+        return result
+    }
+
+    /// Computes an incremental display-index diff around `anchorPage` when its containing slot
+    /// is identical in `oldSlots` and `newSlots`.
+    ///
+    /// Returns `nil` if the anchor slot itself changed (so the caller must reload the visible cell)
+    /// or when operating in `.vertical` mode.
+    public static func anchorPreservingDisplayDiff(
+        from oldSlots: [PageSlot],
+        to newSlots: [PageSlot],
+        anchorPage: Int,
+        direction: ReadingDirection,
+        mode: PageLayoutMode
+    ) -> AnchorPreservingSlotDiff? {
+        guard mode != .vertical,
+              !oldSlots.isEmpty,
+              !newSlots.isEmpty,
+              let oldSlotIdx = slotIndex(forPage: anchorPage, in: oldSlots),
+              let newSlotIdx = slotIndex(forPage: anchorPage, in: newSlots),
+              oldSlots[oldSlotIdx] == newSlots[newSlotIdx]
+        else {
+            return nil
+        }
+
+        let oldDisplay = displayIndex(
+            forSlot: oldSlotIdx,
+            slotCount: oldSlots.count,
+            direction: direction,
+            mode: mode
+        )
+        let newDisplay = displayIndex(
+            forSlot: newSlotIdx,
+            slotCount: newSlots.count,
+            direction: direction,
+            mode: mode
+        )
+
+        let isReversed = direction == .rtl
+        let oldDisplaySlots = isReversed ? Array(oldSlots.reversed()) : oldSlots
+        let newDisplaySlots = isReversed ? Array(newSlots.reversed()) : newSlots
+
+        var leftPrefix = 0
+        while leftPrefix < oldDisplay,
+              leftPrefix < newDisplay,
+              oldDisplaySlots[leftPrefix] == newDisplaySlots[leftPrefix]
+        {
+            leftPrefix += 1
+        }
+        var leftOldEnd = oldDisplay
+        var leftNewEnd = newDisplay
+        while leftOldEnd > leftPrefix,
+              leftNewEnd > leftPrefix,
+              oldDisplaySlots[leftOldEnd - 1] == newDisplaySlots[leftNewEnd - 1]
+        {
+            leftOldEnd -= 1
+            leftNewEnd -= 1
+        }
+
+        var rightOldStart = oldDisplay + 1
+        var rightNewStart = newDisplay + 1
+        while rightOldStart < oldSlots.count,
+              rightNewStart < newSlots.count,
+              oldDisplaySlots[rightOldStart] == newDisplaySlots[rightNewStart]
+        {
+            rightOldStart += 1
+            rightNewStart += 1
+        }
+        var rightOldEnd = oldSlots.count
+        var rightNewEnd = newSlots.count
+        while rightOldEnd > rightOldStart,
+              rightNewEnd > rightNewStart,
+              oldDisplaySlots[rightOldEnd - 1] == newDisplaySlots[rightNewEnd - 1]
+        {
+            rightOldEnd -= 1
+            rightNewEnd -= 1
+        }
+
+        let deleted = Array(leftPrefix..<leftOldEnd) + Array(rightOldStart..<rightOldEnd)
+        let inserted = Array(leftPrefix..<leftNewEnd) + Array(rightNewStart..<rightNewEnd)
+        return AnchorPreservingSlotDiff(
+            oldAnchorDisplayIndex: oldDisplay,
+            newAnchorDisplayIndex: newDisplay,
+            deletedDisplayIndices: deleted,
+            insertedDisplayIndices: inserted
+        )
+    }
+}
+
+/// Incremental display-index update around an unchanged anchor slot so horizontal `UICollectionView`
+/// updates can keep the visible cell mounted without resetting zoom or cancelling an active interaction.
+public struct AnchorPreservingSlotDiff: Sendable, Equatable {
+    public let oldAnchorDisplayIndex: Int
+    public let newAnchorDisplayIndex: Int
+    public let deletedDisplayIndices: [Int]
+    public let insertedDisplayIndices: [Int]
+
+    public var displayIndexDelta: Int {
+        newAnchorDisplayIndex - oldAnchorDisplayIndex
+    }
+
+    public var hasChanges: Bool {
+        !deletedDisplayIndices.isEmpty || !insertedDisplayIndices.isEmpty
+    }
 }
 
 /// Maps a 0-based page index from one edition key to the corresponding page index in another edition.

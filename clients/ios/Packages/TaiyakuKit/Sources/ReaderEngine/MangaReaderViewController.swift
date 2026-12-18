@@ -61,6 +61,14 @@ public struct CellLoadTaskTracker<Key: Hashable> {
         }
         entries.removeAll()
     }
+
+    /// Cancels and removes tracked tasks whose keys satisfy `predicate`.
+    public mutating func cancelAll(where predicate: (Key) -> Bool) {
+        let matchingKeys = entries.keys.filter(predicate)
+        for key in matchingKeys {
+            entries.removeValue(forKey: key)?.task.cancel()
+        }
+    }
 }
 
 /// Policy controlling whether programmatic page turns animate based on user preferences.
@@ -201,11 +209,30 @@ private enum VerticalHold {
     case page
 }
 
+/// Flow layout subclass that lets horizontal batch updates compensate `contentOffset` atomically
+/// so the preserved visible cell never leaves the viewport during an RTL slot count change.
+@MainActor
+private final class MangaReaderFlowLayout: UICollectionViewFlowLayout {
+    var pendingBatchUpdateContentOffset: CGPoint?
+
+    override func targetContentOffset(forProposedContentOffset proposedContentOffset: CGPoint) -> CGPoint {
+        if let target = pendingBatchUpdateContentOffset {
+            return target
+        }
+        return super.targetContentOffset(forProposedContentOffset: proposedContentOffset)
+    }
+}
+
 /// High-frame-rate UIKit manga reader supporting RTL/LTR horizontal paging, 2-page spreads
 /// with regroup offset, continuous vertical scroll, ±3 background prefetching, and
 /// decode-gated edition hot-swapping across mixed local/remote providers.
 @MainActor
 public final class MangaReaderViewController: UIViewController {
+    private struct PageRetryKey: Hashable {
+        let token: UUID
+        let pageIndex: Int
+    }
+
     private let volume: Volume
     private var editions: [Edition]
     private var workDetail: TaiyakuWorkDetail?
@@ -213,7 +240,7 @@ public final class MangaReaderViewController: UIViewController {
     private var editionMapper: EditionPageMapper
     private let prefetchCache: PagePrefetchCache
 
-    private let flowLayout = UICollectionViewFlowLayout()
+    private let flowLayout = MangaReaderFlowLayout()
     private lazy var collectionView: UICollectionView = {
         let view = UICollectionView(frame: .zero, collectionViewLayout: flowLayout)
         view.backgroundColor = .black
@@ -253,6 +280,7 @@ public final class MangaReaderViewController: UIViewController {
     private var isSwappingEdition = false
     private var swapTask: Task<Void, Never>?
     private var cellLoadTasks = CellLoadTaskTracker<IndexPath>()
+    private var pageRetryTasks = CellLoadTaskTracker<PageRetryKey>()
     private var lastLayoutSize: CGSize = .zero
     private var hasPerformedInitialScroll = false
     private var isAwaitingInitialScrollPosition = true
@@ -260,6 +288,11 @@ public final class MangaReaderViewController: UIViewController {
     private var hasReportedFirstContentReady = false
     private var settledInitialSlotPages: Set<Int> = []
     private var isProgrammaticScroll = false
+    private var isUserScrollSessionActive = false
+    private var isAnimatingHorizontalScroll = false
+    private var hasPendingDoubleSpreadRelayout = false
+    private var deferredDoubleSpreadRelayoutTask: Task<Void, Never>?
+    private var isPreservingZoomDuringSlotUpdate = false
     private var verticalHold: VerticalHold = .none
     /// Set while an animated jump or step is on its way, when the offset is not yet where the reader is.
     private var isAnimatingToVerticalPlace = false
@@ -315,6 +348,7 @@ public final class MangaReaderViewController: UIViewController {
     /// Reports the page on screen, with the system uptime at which the gesture that turned to it began.
     public var onProgressChange: ((_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     public var onRegroupBreakpointsChange: ((_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
+    public var onLandscapePagesChange: ((_ editionKey: String, _ landscapePages: Set<Int>) -> Void)?
     public var onToggleHUD: (() -> Void)?
     public var onNotice: ((String) -> Void)?
     public var onReachEndOfVolume: (@MainActor () -> Void)?
@@ -340,6 +374,7 @@ public final class MangaReaderViewController: UIViewController {
         landAtEnd: Bool = false,
         preferences: ReaderPreferences = .default,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
+        initialLandscapePagesByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
@@ -370,12 +405,11 @@ public final class MangaReaderViewController: UIViewController {
             Set($0.filter { $0 >= 0 })
         }
         self.instantPageTurns = preferences.instantPageTurns
-
-        if let workDetail {
-            for (key, sidecarEdition) in workDetail.editions where !sidecarEdition.spreads.isEmpty {
-                self.landscapePagesByEdition[key] = Set(sidecarEdition.spreads)
-            }
-        }
+        self.landscapePagesByEdition = SpreadLayoutCalculator.mergedLandscapePagesByEdition(
+            editions: editions,
+            persistedByEdition: initialLandscapePagesByEdition,
+            workDetail: workDetail
+        )
 
         let provider = providerFactory(selectedEdition)
         self.currentProvider = provider
@@ -540,6 +574,8 @@ public final class MangaReaderViewController: UIViewController {
         if boundsSize != lastLayoutSize {
             lastLayoutSize = boundsSize
             needsVerticalRelayout = false
+            isUserScrollSessionActive = false
+            isAnimatingHorizontalScroll = false
             isProgrammaticScroll = true
             defer { isProgrammaticScroll = false }
 
@@ -591,6 +627,7 @@ public final class MangaReaderViewController: UIViewController {
                 scrollVertically(to: place, animated: false)
             } else {
                 scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
+                flushPendingDoubleSpreadRelayoutIfNeeded()
             }
         } else if needsVerticalRelayout {
             needsVerticalRelayout = false
@@ -617,7 +654,8 @@ public final class MangaReaderViewController: UIViewController {
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper?,
         onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?,
-        onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil
+        onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
+        onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)? = nil
     ) {
         self.editions = editions
         self.workDetail = workDetail
@@ -628,17 +666,20 @@ public final class MangaReaderViewController: UIViewController {
         )
         self.onProgressChange = onProgressChange
         self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
+        self.onLandscapePagesChange = onLandscapePagesChange
 
         var activeLandscapeUpdated = false
-        if let workDetail {
-            for (key, sidecarEdition) in workDetail.editions where !sidecarEdition.spreads.isEmpty {
-                let existing = landscapePagesByEdition[key] ?? []
-                let merged = existing.union(sidecarEdition.spreads)
-                if merged.count != existing.count {
-                    landscapePagesByEdition[key] = merged
-                    if key == currentEdition.key {
-                        activeLandscapeUpdated = true
-                    }
+        let seededByEdition = SpreadLayoutCalculator.mergedLandscapePagesByEdition(
+            editions: editions,
+            workDetail: workDetail
+        )
+        for (key, seededPages) in seededByEdition {
+            let existing = landscapePagesByEdition[key] ?? []
+            let merged = existing.union(seededPages)
+            if merged.count != existing.count {
+                landscapePagesByEdition[key] = merged
+                if key == currentEdition.key {
+                    activeLandscapeUpdated = true
                 }
             }
         }
@@ -648,6 +689,7 @@ public final class MangaReaderViewController: UIViewController {
         }
 
         if currentProvider == nil, let resolvedProvider = providerFactory(currentEdition) {
+            clearPendingDoubleSpreadRelayout()
             currentProvider = resolvedProvider
             let total = resolvedProvider.pageCount
             if total > 0 {
@@ -665,8 +707,7 @@ public final class MangaReaderViewController: UIViewController {
             emitState()
         } else if activeLandscapeUpdated {
             if layoutMode == .doubleSpread {
-                rebuildSlots()
-                reloadKeepingCurrentPage()
+                handleDoubleSpreadLandscapeDiscovery()
             }
             emitState()
         }
@@ -692,6 +733,9 @@ public final class MangaReaderViewController: UIViewController {
             currentPageIndex = clamped
             pendingLandAtEnd = landAtEnd
         }
+        clearPendingDoubleSpreadRelayout()
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
         isCurrentPageUnsaved = false
         rebuildSlots()
         updateEmptyStateVisibility()
@@ -725,6 +769,9 @@ public final class MangaReaderViewController: UIViewController {
     /// closed. It loads nothing from then on.
     public func cancelAllWork() {
         latestPrefetchRequest = nil
+        clearPendingDoubleSpreadRelayout()
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
         swapTask?.cancel()
         swapTask = nil
         cancelCellLoadTasks()
@@ -739,6 +786,9 @@ public final class MangaReaderViewController: UIViewController {
 
     public func jumpToPage(_ pageIndex: Int, animated: Bool = false) {
         pendingLandAtEnd = false
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        flushPendingDoubleSpreadRelayoutIfNeeded()
         let total = activePageCount
         guard total > 0 else { return }
         let clamped = min(max(pageIndex, 0), total - 1)
@@ -781,6 +831,9 @@ public final class MangaReaderViewController: UIViewController {
         interaction: VolumeBoundaryInteraction = .tap
     ) {
         pendingLandAtEnd = false
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        flushPendingDoubleSpreadRelayoutIfNeeded()
         guard !slots.isEmpty else { return }
         let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
         if layoutMode == .vertical,
@@ -810,6 +863,9 @@ public final class MangaReaderViewController: UIViewController {
         interaction: VolumeBoundaryInteraction = .tap
     ) {
         pendingLandAtEnd = false
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        flushPendingDoubleSpreadRelayoutIfNeeded()
         guard !slots.isEmpty else { return }
         let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
         if layoutMode == .vertical,
@@ -829,6 +885,12 @@ public final class MangaReaderViewController: UIViewController {
     public func setReadingDirection(_ direction: ReadingDirection) {
         guard readingDirection != direction else { return }
         readingDirection = direction
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        if layoutMode == .doubleSpread, hasPendingDoubleSpreadRelayout {
+            clearPendingDoubleSpreadRelayout()
+            rebuildSlots()
+        }
         // A strip runs downwards in either direction. Laid out again, it would go back to the top of the
         // page, and would forget that the end of the volume has still to be settled.
         if layoutMode != .vertical {
@@ -840,6 +902,9 @@ public final class MangaReaderViewController: UIViewController {
     public func setLayoutMode(_ mode: PageLayoutMode) {
         guard layoutMode != mode else { return }
         layoutMode = mode
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        clearPendingDoubleSpreadRelayout()
         configureFlowLayout(for: mode)
         rebuildSlots()
         // A step that reaches the last pages before their heights are known leaves the finish for the end of the
@@ -862,6 +927,7 @@ public final class MangaReaderViewController: UIViewController {
         }
         regroupBreakpointsByEdition[editionKey] = cleaned
         if layoutMode == .doubleSpread {
+            clearPendingDoubleSpreadRelayout()
             rebuildSlots()
             reloadKeepingCurrentPage()
             prefetchAroundCurrentPage()
@@ -946,8 +1012,12 @@ public final class MangaReaderViewController: UIViewController {
         isSwappingEdition = true
         emitState()
 
-        let seededLandscape = landscapePagesByEdition[targetEdition.key, default: []]
-            .union(workDetail?.editions[targetEdition.key]?.spreads ?? [])
+        let seededLandscape = SpreadLayoutCalculator.mergedLandscapePages(
+            for: targetEdition.key,
+            editions: editions,
+            persistedByEdition: landscapePagesByEdition,
+            workDetail: workDetail
+        )
 
         swapTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1075,10 +1145,17 @@ public final class MangaReaderViewController: UIViewController {
         slots: [PageSlot],
         primaryAspectRatio: CGFloat?
     ) {
+        clearPendingDoubleSpreadRelayout()
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
         cancelCellLoadTasks()
+        let previousLandscape = landscapePagesByEdition[edition.key, default: []]
         currentEdition = edition
         currentProvider = provider
         landscapePagesByEdition[edition.key] = landscapePages
+        if landscapePages != previousLandscape {
+            onLandscapePagesChange?(edition.key, landscapePages)
+        }
         self.slots = slots
         currentPageIndex = targetPage
         isSwappingEdition = false
@@ -1131,6 +1208,8 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func reloadKeepingCurrentPage() {
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
         cancelCellLoadTasks()
         settledInitialSlotPages.removeAll()
         performProgrammaticScroll {
@@ -1189,13 +1268,19 @@ public final class MangaReaderViewController: UIViewController {
         case .single, .doubleSpread:
             verticalHold = .none
             isAnimatingToVerticalPlace = false
+            isAnimatingHorizontalScroll = false
             let pageWidth = collectionView.bounds.width
             guard pageWidth > 0 else { return }
             let targetOffset = CGPoint(x: CGFloat(displayIndex) * pageWidth, y: 0)
+            // UIKit reports no end for an animation that has nowhere to go.
+            let animates = animated && abs(collectionView.contentOffset.x - targetOffset.x) > 0.5
             performProgrammaticScroll {
-                collectionView.setContentOffset(targetOffset, animated: animated)
+                collectionView.setContentOffset(targetOffset, animated: animates)
             }
+            // Set last, because starting a scroll reports the end of the one it replaces.
+            isAnimatingHorizontalScroll = animates
         case .vertical:
+            isAnimatingHorizontalScroll = false
             scrollVertically(to: .start(item: displayIndex), animated: animated)
         }
     }
@@ -1759,12 +1844,168 @@ public final class MangaReaderViewController: UIViewController {
 
         if SpreadLayoutCalculator.isLandscape(width: width, height: height) {
             let inserted = landscapePagesByEdition[editionKey, default: []].insert(pageIndex).inserted
-            if inserted, editionKey == currentEdition.key {
-                if layoutMode == .doubleSpread {
-                    rebuildSlots()
-                    reloadKeepingCurrentPage()
+            if inserted {
+                let updatedPages = landscapePagesByEdition[editionKey] ?? []
+                onLandscapePagesChange?(editionKey, updatedPages)
+                if editionKey == currentEdition.key {
+                    if layoutMode == .doubleSpread {
+                        handleDoubleSpreadLandscapeDiscovery()
+                    }
+                    emitState()
                 }
-                emitState()
+            }
+        }
+    }
+
+    private var isHorizontalScrollInteractionActive: Bool {
+        collectionView.isTracking
+            || collectionView.isDragging
+            || collectionView.isDecelerating
+            || isUserScrollSessionActive
+            || isAnimatingHorizontalScroll
+    }
+
+    private func handleDoubleSpreadLandscapeDiscovery() {
+        guard layoutMode == .doubleSpread else { return }
+        if isHorizontalScrollInteractionActive {
+            scheduleDeferredDoubleSpreadRelayout()
+            return
+        }
+        applyDoubleSpreadLandscapeRelayout()
+    }
+
+    private func scheduleDeferredDoubleSpreadRelayout() {
+        hasPendingDoubleSpreadRelayout = true
+        guard deferredDoubleSpreadRelayoutTask == nil else { return }
+        deferredDoubleSpreadRelayoutTask = Task { @MainActor [weak self] in
+            defer { self?.deferredDoubleSpreadRelayoutTask = nil }
+            while let self, !Task.isCancelled, self.hasPendingDoubleSpreadRelayout {
+                if !self.isHorizontalScrollInteractionActive {
+                    self.flushPendingDoubleSpreadRelayoutIfNeeded()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        }
+    }
+
+    private func clearPendingDoubleSpreadRelayout() {
+        hasPendingDoubleSpreadRelayout = false
+        deferredDoubleSpreadRelayoutTask?.cancel()
+        deferredDoubleSpreadRelayoutTask = nil
+    }
+
+    private func flushPendingDoubleSpreadRelayoutIfNeeded() {
+        guard hasPendingDoubleSpreadRelayout, !isHorizontalScrollInteractionActive else { return }
+        clearPendingDoubleSpreadRelayout()
+        guard layoutMode == .doubleSpread else { return }
+        applyDoubleSpreadLandscapeRelayout()
+        emitState()
+    }
+
+    /// Applies a double-spread slot rebuild after discovering a landscape page. When the current
+    /// slot's pages did not change, updates surrounding items via `performBatchUpdates` with RTL
+    /// offset compensation so the visible cell keeps its zoom scale and scroll offset intact.
+    private func applyDoubleSpreadLandscapeRelayout() {
+        let oldSlots = slots
+        let newSlots = SpreadLayoutCalculator.buildSlots(
+            pageCount: activePageCount,
+            landscapePages: currentLandscapePages,
+            mode: layoutMode,
+            regroupBreakpoints: currentRegroupBreakpoints
+        )
+        guard newSlots != oldSlots else { return }
+
+        guard isViewLoaded,
+              hasPerformedInitialScroll,
+              currentProvider != nil,
+              collectionView.bounds.width > 0,
+              collectionView.numberOfItems(inSection: 0) == oldSlots.count,
+              let diff = SpreadLayoutCalculator.anchorPreservingDisplayDiff(
+                  from: oldSlots,
+                  to: newSlots,
+                  anchorPage: currentPageIndex,
+                  direction: readingDirection,
+                  mode: layoutMode
+              )
+        else {
+            slots = newSlots
+            if isViewLoaded {
+                reloadKeepingCurrentPage()
+            }
+            return
+        }
+
+        guard diff.hasChanges else {
+            slots = newSlots
+            return
+        }
+
+        let oldAnchorPath = IndexPath(item: diff.oldAnchorDisplayIndex, section: 0)
+        let newAnchorPath = IndexPath(item: diff.newAnchorDisplayIndex, section: 0)
+        let anchorCell = collectionView.cellForItem(at: oldAnchorPath) as? MangaPageCell
+        let savedZoomState = anchorCell?.currentZoomState
+        let activeLoadingAnchorPages = anchorCell?.pagesWithoutImage.filter {
+            anchorCell?.isLoading(forPage: $0) == true
+        } ?? []
+
+        let pageWidth = collectionView.bounds.width
+        let maxNewOffsetX = max(0, CGFloat(max(newSlots.count - 1, 0)) * pageWidth)
+        let compensatedOffsetX = min(
+            max(CGFloat(diff.newAnchorDisplayIndex) * pageWidth, 0),
+            maxNewOffsetX
+        )
+        let targetOffset = CGPoint(x: compensatedOffsetX, y: collectionView.contentOffset.y)
+
+        if oldAnchorPath == newAnchorPath {
+            cellLoadTasks.cancelAll { $0 != oldAnchorPath }
+        } else {
+            cellLoadTasks.cancelAll()
+        }
+
+        let deletes = diff.deletedDisplayIndices.map { IndexPath(item: $0, section: 0) }
+        let inserts = diff.insertedDisplayIndices.map { IndexPath(item: $0, section: 0) }
+
+        isPreservingZoomDuringSlotUpdate = true
+        flowLayout.pendingBatchUpdateContentOffset = targetOffset
+        defer {
+            flowLayout.pendingBatchUpdateContentOffset = nil
+            isPreservingZoomDuringSlotUpdate = false
+        }
+
+        performProgrammaticScroll {
+            UIView.performWithoutAnimation {
+                slots = newSlots
+                collectionView.performBatchUpdates({
+                    if !deletes.isEmpty {
+                        collectionView.deleteItems(at: deletes)
+                    }
+                    if !inserts.isEmpty {
+                        collectionView.insertItems(at: inserts)
+                    }
+                })
+                if abs(collectionView.contentOffset.x - targetOffset.x) > 0.5 {
+                    collectionView.contentOffset = targetOffset
+                }
+                collectionView.layoutIfNeeded()
+                if let savedZoomState,
+                   savedZoomState.zoomScale > 1.001,
+                   let refreshedCell = collectionView.cellForItem(at: newAnchorPath) as? MangaPageCell,
+                   abs(refreshedCell.currentZoomState.zoomScale - savedZoomState.zoomScale) > 0.001
+                       || abs(refreshedCell.currentZoomState.contentOffset.x - savedZoomState.contentOffset.x) > 0.5
+                       || abs(refreshedCell.currentZoomState.contentOffset.y - savedZoomState.contentOffset.y) > 0.5
+                {
+                    refreshedCell.restoreZoomState(savedZoomState)
+                }
+            }
+        }
+
+        if oldAnchorPath != newAnchorPath,
+           !activeLoadingAnchorPages.isEmpty,
+           let refreshedCell = collectionView.cellForItem(at: newAnchorPath) as? MangaPageCell
+        {
+            for page in activeLoadingAnchorPages where refreshedCell.image(forPage: page) == nil {
+                retryPage(page, in: refreshedCell)
             }
         }
     }
@@ -1832,6 +2073,7 @@ public final class MangaReaderViewController: UIViewController {
 
     private func cancelCellLoadTasks() {
         cellLoadTasks.cancelAll()
+        pageRetryTasks.cancelAll()
     }
 
     private func emitState() {
@@ -1917,6 +2159,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         if isAwaitingInitialScrollPosition && !slot.pageIndices.contains(currentPageIndex) {
             suppressedInitialIndexPaths.insert(indexPath)
             cell.onSingleTapPoint = nil
+            cell.onRetryPage = nil
             cell.configure(
                 slot: slot,
                 readingDirection: readingDirection,
@@ -1980,6 +2223,10 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             let anchor = cell.flatMap { self.normalizedAnchor(forPointInView: $0.convert(locationInCell, to: self.view)) }
             self.handleTap(normalizedX: normalizedX, anchor: anchor)
         }
+        cell.onRetryPage = { [weak self, weak cell] page in
+            guard let self, let cell else { return }
+            self.retryPage(page, in: cell)
+        }
 
         // Asked of the cell, not the cache: a page decoded since the cell was filled is in the cache, and
         // would be taken for one the cell shows.
@@ -2023,7 +2270,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                             self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
                             self?.notifyFirstContentReadyIfNeeded()
                         case .failure:
-                            cell?.showError("Unable to load page \(page + 1).", expectedToken: token)
+                            cell?.showError("Unable to load page \(page + 1).", forPage: page, expectedToken: token)
                             self?.settleEndOfVolume()
                             if let self,
                                let onInitialPageLoadFailure = self.onInitialPageLoadFailure,
@@ -2043,6 +2290,57 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             }
             cellLoadTasks.register(for: indexPath, token: token, task: loadTask)
         }
+    }
+
+    /// Reloads only `page` inside `cell` without disturbing a loaded sibling half or active zoom.
+    private func retryPage(_ page: Int, in cell: MangaPageCell) {
+        let cellToken = cell.configurationToken
+        guard cell.pages.contains(page),
+              cell.image(forPage: page) == nil,
+              !prefetchCache.isClosed,
+              let provider = currentProvider
+        else {
+            return
+        }
+
+        let editionKey = currentEdition.key
+        let cache = prefetchCache
+        let isCurrentSlot = cell.pages.contains(currentPageIndex)
+        let retryKey = PageRetryKey(token: cellToken, pageIndex: page)
+        let attemptToken = UUID()
+
+        cell.showLoading(forPage: page, expectedToken: cellToken)
+
+        let retryTask = Task { @MainActor [weak self, weak cell] in
+            defer {
+                self?.pageRetryTasks.completeIfMatching(for: retryKey, token: attemptToken)
+            }
+            let result = await Self.loadImage(
+                forPage: page,
+                editionKey: editionKey,
+                provider: provider,
+                cache: cache,
+                blocksPrefetches: isCurrentSlot
+            )
+            guard !Task.isCancelled else { return }
+            switch result {
+            case let .success(image):
+                self?.initialLoadTracker.markPageRendered()
+                self?.settledInitialSlotPages.insert(page)
+                cell?.applyImage(image, forPage: page, expectedToken: cellToken)
+                if let self, let cell, cell.configurationToken == cellToken,
+                   self.collectionView.visibleCells.contains(cell)
+                {
+                    self.showStripsAtHand(in: cell)
+                }
+                self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
+                self?.notifyFirstContentReadyIfNeeded()
+            case .failure:
+                cell?.showError("Unable to load page \(page + 1).", forPage: page, expectedToken: cellToken)
+                self?.settleEndOfVolume()
+            }
+        }
+        pageRetryTasks.register(for: retryKey, token: attemptToken, task: retryTask)
     }
 
     /// Loads a page for a cell on screen. A load can be cancelled while the cell still waits for it, so
@@ -2153,7 +2451,11 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
     ) {
         if let mangaCell = cell as? MangaPageCell {
             cellLoadTasks.cancelIfMatching(for: indexPath, token: mangaCell.configurationToken)
-            mangaCell.resetZoom(animated: false)
+            if !isPreservingZoomDuringSlotUpdate {
+                let token = mangaCell.configurationToken
+                pageRetryTasks.cancelAll { $0.token == token }
+                mangaCell.resetZoom(animated: false)
+            }
             for page in mangaCell.pages {
                 if let narrow = prefetchCache.cachedPage(editionKey: currentEdition.key, pageIndex: page) {
                     mangaCell.replaceImage(narrow, forPage: page)
@@ -2164,6 +2466,10 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
     }
 
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if scrollView === collectionView {
+            isUserScrollSessionActive = true
+            isAnimatingHorizontalScroll = false
+        }
         pendingLandAtEnd = false
         isAnimatingToVerticalPlace = false
         lastDragTouchPointInView = nil
@@ -2298,17 +2604,29 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         lastDragTouchPointInView = nil
         if !decelerate {
+            if scrollView === collectionView {
+                isUserScrollSessionActive = false
+            }
             updateSettledPageFromScroll()
+            flushPendingDoubleSpreadRelayoutIfNeeded()
         }
     }
 
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if scrollView === collectionView {
+            isUserScrollSessionActive = false
+        }
         updateSettledPageFromScroll()
+        flushPendingDoubleSpreadRelayoutIfNeeded()
     }
 
     public func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
         isAnimatingToVerticalPlace = false
+        if scrollView === collectionView {
+            isAnimatingHorizontalScroll = false
+        }
         updateSettledPageFromScroll()
+        flushPendingDoubleSpreadRelayoutIfNeeded()
     }
 }
 #endif

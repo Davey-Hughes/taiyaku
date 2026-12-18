@@ -400,6 +400,7 @@ public struct ReaderSession: Identifiable, Sendable {
     public let workDetail: TaiyakuWorkDetail?
     public let directPageProvider: (any PageProvider)?
     public let initialRegroupBreakpointsByEdition: [String: Set<Int>]
+    public let initialLandscapePagesByEdition: [String: Set<Int>]
     public let initialBookLocator: BookLocator?
     public let explicitBookLocator: BookLocator?
     public let preferredMediaKind: MediaKind?
@@ -419,6 +420,7 @@ public struct ReaderSession: Identifiable, Sendable {
         workDetail: TaiyakuWorkDetail? = nil,
         directPageProvider: (any PageProvider)? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
+        initialLandscapePagesByEdition: [String: Set<Int>] = [:],
         initialBookLocator: BookLocator? = nil,
         explicitBookLocator: BookLocator? = nil,
         preferredMediaKind: MediaKind? = nil,
@@ -437,6 +439,7 @@ public struct ReaderSession: Identifiable, Sendable {
         self.workDetail = workDetail
         self.directPageProvider = directPageProvider
         self.initialRegroupBreakpointsByEdition = initialRegroupBreakpointsByEdition
+        self.initialLandscapePagesByEdition = initialLandscapePagesByEdition
         self.initialBookLocator = initialBookLocator
         self.explicitBookLocator = explicitBookLocator
         self.preferredMediaKind = preferredMediaKind
@@ -3570,6 +3573,7 @@ public final class AppEnvironment {
             explicitPage: nil,
             source: resolvedSrc,
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: record.volumeID),
+            initialLandscapePagesByEdition: landscapePages(forVolumeID: record.volumeID),
             initialBookLocator: initialLocator,
             directionContext: directionContext,
             directionChoice: directionChoice
@@ -6090,6 +6094,7 @@ public final class AppEnvironment {
             explicitPage: resolvedExplicitPage,
             source: resolvedSrc,
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id),
+            initialLandscapePagesByEdition: landscapePages(forVolumeID: volume.id),
             initialBookLocator: initialBookLocator,
             explicitBookLocator: bookLocator,
             preferredMediaKind: preferredMediaKind,
@@ -6332,6 +6337,7 @@ public final class AppEnvironment {
             source: source,
             directPageProvider: provider,
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volumeID),
+            initialLandscapePagesByEdition: landscapePages(forVolumeID: volumeID),
             directionContext: directionContext,
             directionChoice: directionChoice
         )
@@ -7402,6 +7408,34 @@ public final class AppEnvironment {
     public func clearRegroupBreakpoints(volumeID: String, editionKey: String) {
         do {
             try readerLayoutStore.clearBreakpoints(volumeID: volumeID, editionKey: editionKey)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func landscapePages(forVolumeID volumeID: String) -> [String: Set<Int>] {
+        (try? readerLayoutStore.fetchAllLandscapePages(volumeID: volumeID)) ?? [:]
+    }
+
+    public func landscapePages(forVolumeID volumeID: String, editionKey: String) -> Set<Int>? {
+        try? readerLayoutStore.fetchLandscapePages(volumeID: volumeID, editionKey: editionKey)
+    }
+
+    public func saveLandscapePages(_ pages: Set<Int>, volumeID: String, editionKey: String) {
+        do {
+            try readerLayoutStore.saveLandscapePages(
+                pages,
+                volumeID: volumeID,
+                editionKey: editionKey
+            )
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func clearLandscapePages(volumeID: String, editionKey: String) {
+        do {
+            try readerLayoutStore.clearLandscapePages(volumeID: volumeID, editionKey: editionKey)
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -8646,6 +8680,7 @@ private struct ReaderPresentationView: View {
             directionScopeLabel: DirectionPresentation.scopeLabel(for: session.directionContext),
             initialInstantPageTurns: environment.preferences.instantPageTurns,
             initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
+            initialLandscapePagesByEdition: session.initialLandscapePagesByEdition,
             workDetail: workDetail,
             reconciledTarget: reconciledTarget,
             serverPositionOffer: serverPositionOffer,
@@ -8666,6 +8701,13 @@ private struct ReaderPresentationView: View {
             onRegroupBreakpointsChange: { editionKey, breakpoints in
                 environment.saveRegroupBreakpoints(
                     breakpoints,
+                    volumeID: session.volume.id,
+                    editionKey: editionKey
+                )
+            },
+            onLandscapePagesChange: { editionKey, pages in
+                environment.saveLandscapePages(
+                    pages,
                     volumeID: session.volume.id,
                     editionKey: editionKey
                 )
@@ -8771,6 +8813,7 @@ private struct ReaderPresentationView: View {
             workDetail: workDetail ?? basePrevious.workDetail,
             directPageProvider: session.directPageProvider ?? basePrevious.directPageProvider,
             initialRegroupBreakpointsByEdition: basePrevious.initialRegroupBreakpointsByEdition,
+            initialLandscapePagesByEdition: basePrevious.initialLandscapePagesByEdition,
             initialBookLocator: basePrevious.initialBookLocator,
             explicitBookLocator: basePrevious.explicitBookLocator,
             preferredMediaKind: basePrevious.preferredMediaKind,
@@ -8825,6 +8868,7 @@ private struct ReaderPresentationView: View {
             workDetail: workDetail ?? baseCurrent.workDetail,
             directPageProvider: session.directPageProvider ?? baseCurrent.directPageProvider,
             initialRegroupBreakpointsByEdition: baseCurrent.initialRegroupBreakpointsByEdition,
+            initialLandscapePagesByEdition: baseCurrent.initialLandscapePagesByEdition,
             initialBookLocator: baseCurrent.initialBookLocator,
             explicitBookLocator: baseCurrent.explicitBookLocator,
             preferredMediaKind: baseCurrent.preferredMediaKind,

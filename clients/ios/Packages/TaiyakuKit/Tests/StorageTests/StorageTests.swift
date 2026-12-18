@@ -2859,4 +2859,83 @@ struct StorageTests {
         #expect(directVol3.progress?.editionKey == "a")
         #expect(directVol3.progress?.isCompleted == true)
     }
+
+    @Test func testReaderLayoutStoreLandscapePagesCRUDAndSourceDeleteCleanup() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let store = ReaderLayoutStore(database: db)
+
+        let s1 = Source(id: "s1", kind: .opds, name: "OPDS")
+        let s2 = Source(id: "s2", kind: .local, name: "Local")
+        try catalog.upsertSources([s1, s2])
+        try catalog.upsertCatalog(
+            sourceID: "s1",
+            series: [Series(id: "ser1", sourceID: "s1", title: "Series 1")],
+            volumes: [Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "Vol 1")],
+            editions: [Edition(id: "v1:raw", key: "raw", label: "Raw", pageCount: 20, isDefault: true, volumeID: "v1")]
+        )
+        try catalog.upsertCatalog(
+            sourceID: "s2",
+            series: [Series(id: "ser2", sourceID: "s2", title: "Series 2")],
+            volumes: [Volume(id: "v2", sourceID: "s2", seriesID: "ser2", title: "Vol 2")],
+            editions: [Edition(id: "v2:default", key: "default", label: "Local", pageCount: 15, isDefault: true, volumeID: "v2")]
+        )
+
+        #expect(try store.fetchLandscapePages(volumeID: "v1", editionKey: "raw") == nil)
+        #expect(try store.fetchAllLandscapePages(volumeID: "v1").isEmpty)
+
+        // Negative indices are filtered out on save and multiple editions stay independent.
+        try store.saveLandscapePages([-2, 2, 7, 14], volumeID: "v1", editionKey: "raw")
+        try store.saveLandscapePages([3, 8], volumeID: "v1", editionKey: "en")
+        try store.saveLandscapePages([5], volumeID: "v2", editionKey: "default")
+        try store.saveBreakpoints([4], volumeID: "v1", editionKey: "raw")
+
+        #expect(try store.fetchLandscapePages(volumeID: "v1", editionKey: "raw") == [2, 7, 14])
+        #expect(try store.fetchLandscapePages(volumeID: "v1", editionKey: "en") == [3, 8])
+        #expect(try store.fetchAllLandscapePages(volumeID: "v1") == [
+            "raw": [2, 7, 14],
+            "en": [3, 8],
+        ])
+
+        // Updating overwrites cleanly, including explicit empty set.
+        try store.saveLandscapePages([2, 7, 14, 18], volumeID: "v1", editionKey: "raw")
+        #expect(try store.fetchLandscapePages(volumeID: "v1", editionKey: "raw") == [2, 7, 14, 18])
+
+        // Clearing one edition leaves the other edition intact.
+        try store.clearLandscapePages(volumeID: "v1", editionKey: "en")
+        #expect(try store.fetchLandscapePages(volumeID: "v1", editionKey: "en") == nil)
+        #expect(try store.fetchLandscapePages(volumeID: "v1", editionKey: "raw") == [2, 7, 14, 18])
+
+        // Deleting source s1 removes s1's landscape pages and regroup breakpoints, leaving s2 untouched.
+        try catalog.deleteSource(id: "s1")
+        #expect(try store.fetchAllLandscapePages(volumeID: "v1").isEmpty)
+        #expect(try store.fetchAllBreakpoints(volumeID: "v1").isEmpty)
+        #expect(try store.fetchLandscapePages(volumeID: "v2", editionKey: "default") == [5])
+
+        // Clearing by volumeID removes remaining records for v2.
+        try store.clearLandscapePages(volumeID: "v2")
+        #expect(try store.fetchAllLandscapePages(volumeID: "v2").isEmpty)
+    }
+
+    @Test func testV12LandscapePagesMigrationOnExistingDatabase() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v12-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("pre-v12.sqlite")
+
+        // Create a database migrated through v11, then drop landscape_pages and v12 marker to verify v12 applies cleanly.
+        do {
+            let db = try DatabaseManager.onDisk(url: dbURL)
+            try db.dbQueue.write { db in
+                try db.execute(sql: "DROP TABLE IF EXISTS landscape_pages")
+                try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v12_landscape_pages'")
+            }
+        }
+
+        let migrated = try DatabaseManager.onDisk(url: dbURL)
+        let store = ReaderLayoutStore(database: migrated)
+        try store.saveLandscapePages([1, 6], volumeID: "vol-migrated", editionKey: "default")
+        #expect(try store.fetchLandscapePages(volumeID: "vol-migrated", editionKey: "default") == [1, 6])
+    }
 }

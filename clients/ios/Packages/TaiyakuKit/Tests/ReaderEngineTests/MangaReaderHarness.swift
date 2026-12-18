@@ -13,6 +13,7 @@ final class StripProvider: PageProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var held: Set<Int>
     private var failure: (any Error)?
+    private var pageFailures: [Int: any Error] = [:]
     private var requests: [Int] = []
 
     @MainActor
@@ -48,6 +49,19 @@ final class StripProvider: PageProvider, @unchecked Sendable {
         lock.withLock { failure = error }
     }
 
+    /// Makes only `indices` fail with `error` (or clears their per-page failure when `error == nil`).
+    func fail(pages indices: Set<Int>, with error: (any Error)?) {
+        lock.withLock {
+            for index in indices {
+                if let error {
+                    pageFailures[index] = error
+                } else {
+                    pageFailures.removeValue(forKey: index)
+                }
+            }
+        }
+    }
+
     /// Every page asked for so far.
     var requestedPages: Set<Int> {
         Set(requestLog)
@@ -63,7 +77,7 @@ final class StripProvider: PageProvider, @unchecked Sendable {
         while lock.withLock({ held.contains(index) }) {
             try await Task.sleep(for: .milliseconds(5))
         }
-        if let failure = lock.withLock({ failure }) { throw failure }
+        if let failure = lock.withLock({ pageFailures[index] ?? failure }) { throw failure }
         return pages[index]
     }
 
@@ -104,6 +118,7 @@ final class Reader {
     private(set) var saved: [ReadingProgress] = []
     /// When the gesture behind each of them began.
     private(set) var savedBegan: [TimeInterval] = []
+    private(set) var savedLandscapePages: [(editionKey: String, pages: Set<Int>)] = []
     private(set) var boundaries: [VolumeBoundaryDirection] = []
 
     init(
@@ -112,6 +127,9 @@ final class Reader {
         initialPage: Int,
         heldPages: Set<Int> = [],
         heldOtherPages: Set<Int> = [],
+        failedPages: [Int: any Error] = [:],
+        initialLandscapePagesByEdition: [String: Set<Int>] = [:],
+        streamMetadata: OPDSStreamMetadata? = nil,
         cachedPages: ClosedRange<Int>? = nil,
         viewport: CGSize = CGSize(width: 393, height: 852),
         layoutMode: PageLayoutMode = .vertical,
@@ -120,11 +138,22 @@ final class Reader {
         server: PageServer? = nil,
         editionMapper: @escaping EditionPageMapper = { _, page, _ in page }
     ) async throws {
-        let raw = Edition(id: "v1:raw", key: "raw", label: "Raw", pageCount: pages.count, isDefault: true, volumeID: "v1")
+        let raw = Edition(
+            id: "v1:raw",
+            key: "raw",
+            label: "Raw",
+            pageCount: pages.count,
+            isDefault: true,
+            volumeID: "v1",
+            streamMetadata: streamMetadata
+        )
         let en = Edition(id: "v1:en", key: "en", label: "English", pageCount: otherEditionPages.count, isDefault: false, volumeID: "v1")
         let editions = otherEditionPages.isEmpty ? [raw] : [raw, en]
         let volume = Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "Vol 1", editions: editions)
         let rawProvider = StripProvider(sizes: pages, held: heldPages)
+        for (page, error) in failedPages {
+            rawProvider.fail(pages: [page], with: error)
+        }
         let enProvider = StripProvider(sizes: otherEditionPages, held: heldOtherPages)
 
         let remoteProvider = server?.provider()
@@ -143,6 +172,7 @@ final class Reader {
             initialEditionKey: "raw",
             initialPage: initialPage,
             preferences: ReaderPreferences(readingDirection: readingDirection, layoutMode: layoutMode),
+            initialLandscapePagesByEdition: initialLandscapePagesByEdition,
             providerFactory: { $0.key == "en" ? enProvider : remoteProvider ?? rawProvider },
             editionMapper: editionMapper,
             prefetchCache: cache
@@ -155,6 +185,9 @@ final class Reader {
         controller.onProgressChange = { [weak self] progress, began in
             self?.saved.append(progress)
             self?.savedBegan.append(began)
+        }
+        controller.onLandscapePagesChange = { [weak self] editionKey, pages in
+            self?.savedLandscapePages.append((editionKey, pages))
         }
         controller.onReachVolumeBoundary = { [weak self] direction, _, _ in self?.boundaries.append(direction) }
     }

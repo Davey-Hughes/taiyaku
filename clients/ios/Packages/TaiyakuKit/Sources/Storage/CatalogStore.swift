@@ -101,6 +101,20 @@ public struct CatalogStore: Sendable {
                 arguments: [id]
             )
             try db.execute(
+                sql: """
+                DELETE FROM regroup_breakpoints
+                WHERE volumeID IN (SELECT id FROM volumes WHERE sourceID = ?)
+                """,
+                arguments: [id]
+            )
+            try db.execute(
+                sql: """
+                DELETE FROM landscape_pages
+                WHERE volumeID IN (SELECT id FROM volumes WHERE sourceID = ?)
+                """,
+                arguments: [id]
+            )
+            try db.execute(
                 sql: "DELETE FROM position_known_saves WHERE sourceID = ?",
                 arguments: [id]
             )

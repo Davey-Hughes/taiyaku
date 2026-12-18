@@ -1,7 +1,8 @@
 import Foundation
 import GRDB
 
-/// Persists per-`(volumeID, editionKey)` double-spread regroup breakpoints in SQLite.
+/// Persists per-`(volumeID, editionKey)` double-spread layout state (regroup breakpoints
+/// and discovered landscape page indices) in SQLite.
 public struct ReaderLayoutStore: Sendable {
     private let database: DatabaseManager
 
@@ -25,7 +26,7 @@ public struct ReaderLayoutStore: Sendable {
                 arguments: [volumeID, editionKey]
             )
             guard let json else { return nil }
-            return try Self.decodeBreakpoints(from: json)
+            return try Self.decodePageIndices(from: json)
         }
     }
 
@@ -46,7 +47,7 @@ public struct ReaderLayoutStore: Sendable {
             for row in rows {
                 let editionKey: String = row["editionKey"]
                 let json: String = row["breakpointsJSON"]
-                result[editionKey] = try Self.decodeBreakpoints(from: json)
+                result[editionKey] = try Self.decodePageIndices(from: json)
             }
             return result
         }
@@ -59,7 +60,7 @@ public struct ReaderLayoutStore: Sendable {
         editionKey: String,
         updatedAt: Date = Date()
     ) throws {
-        let json = try Self.encodeBreakpoints(breakpoints)
+        let json = try Self.encodePageIndices(breakpoints)
         try database.dbQueue.write { db in
             let volumeID = try db.volumeID(openedAs: volumeID, editionKey: editionKey)
             try db.execute(
@@ -108,13 +109,127 @@ public struct ReaderLayoutStore: Sendable {
         }
     }
 
-    private static func encodeBreakpoints(_ breakpoints: Set<Int>) throws -> String {
-        let sorted = breakpoints.filter { $0 >= 0 }.sorted()
+    // MARK: - Landscape Pages
+
+    /// Fetches saved landscape page indices for a specific volume and edition.
+    ///
+    /// Returns `nil` when no landscape page record has been saved for `(volumeID, editionKey)`.
+    public func fetchLandscapePages(volumeID: String, editionKey: String) throws -> Set<Int>? {
+        try database.dbQueue.read { db in
+            let json: String? = try String.fetchOne(
+                db,
+                sql: """
+                SELECT pagesJSON
+                FROM landscape_pages
+                WHERE volumeID = ? AND editionKey = ?
+                """,
+                arguments: [volumeID, editionKey]
+            )
+            guard let json else { return nil }
+            return try Self.decodePageIndices(from: json)
+        }
+    }
+
+    /// Fetches all saved landscape page indices for `volumeID`, keyed by `editionKey`.
+    public func fetchAllLandscapePages(volumeID: String) throws -> [String: Set<Int>] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT editionKey, pagesJSON
+                FROM landscape_pages
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            )
+            var result: [String: Set<Int>] = [:]
+            result.reserveCapacity(rows.count)
+            for row in rows {
+                let editionKey: String = row["editionKey"]
+                let json: String = row["pagesJSON"]
+                result[editionKey] = try Self.decodePageIndices(from: json)
+            }
+            return result
+        }
+    }
+
+    /// Saves or updates discovered landscape page indices for `(volumeID, editionKey)`.
+    public func saveLandscapePages(
+        _ pages: Set<Int>,
+        volumeID: String,
+        editionKey: String,
+        updatedAt: Date = Date()
+    ) throws {
+        let json = try Self.encodePageIndices(pages)
+        try database.dbQueue.write { db in
+            let volumeID = try db.volumeID(openedAs: volumeID, editionKey: editionKey)
+            try db.execute(
+                sql: """
+                INSERT INTO landscape_pages (
+                    volumeID, editionKey, pagesJSON, updatedAt
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(volumeID, editionKey) DO UPDATE SET
+                    pagesJSON = excluded.pagesJSON,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [
+                    volumeID,
+                    editionKey,
+                    json,
+                    updatedAt.timeIntervalSince1970,
+                ]
+            )
+        }
+    }
+
+    /// Deletes the saved landscape page record for `(volumeID, editionKey)`.
+    public func clearLandscapePages(volumeID: String, editionKey: String) throws {
+        try database.dbQueue.write { db in
+            let volumeID = try db.volumeID(openedAs: volumeID, editionKey: editionKey)
+            try db.execute(
+                sql: """
+                DELETE FROM landscape_pages
+                WHERE volumeID = ? AND editionKey = ?
+                """,
+                arguments: [volumeID, editionKey]
+            )
+        }
+    }
+
+    /// Deletes all saved landscape page records for `volumeID`.
+    public func clearLandscapePages(volumeID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM landscape_pages
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            )
+        }
+    }
+
+    /// Deletes all saved reader layout records (regroup breakpoints and landscape pages) for `volumeID`.
+    public func clearAllLayoutState(volumeID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "DELETE FROM regroup_breakpoints WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+            try db.execute(
+                sql: "DELETE FROM landscape_pages WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+        }
+    }
+
+    private static func encodePageIndices(_ indices: Set<Int>) throws -> String {
+        let sorted = indices.filter { $0 >= 0 }.sorted()
         let data = try JSONEncoder().encode(sorted)
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func decodeBreakpoints(from json: String) throws -> Set<Int> {
+    private static func decodePageIndices(from json: String) throws -> Set<Int> {
         let data = Data(json.utf8)
         let decoded = try JSONDecoder().decode([Int].self, from: data)
         return Set(decoded.filter { $0 >= 0 })

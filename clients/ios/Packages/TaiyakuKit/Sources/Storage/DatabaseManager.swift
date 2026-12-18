@@ -491,6 +491,16 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v12_landscape_pages") { db in
+            try db.create(table: "landscape_pages", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).notNull()
+                t.column("editionKey", .text).notNull()
+                t.column("pagesJSON", .text).notNull()
+                t.column("updatedAt", .double).notNull()
+                t.primaryKey(["volumeID", "editionKey"])
+            }
+        }
+
         return migrator
     }
 }
