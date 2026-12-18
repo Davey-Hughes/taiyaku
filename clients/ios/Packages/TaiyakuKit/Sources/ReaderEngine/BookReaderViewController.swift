@@ -338,9 +338,12 @@ public final class BookReaderViewController: UIViewController {
     private var isChapterReady: Bool = false
     private var hasLoadedInitialChapter: Bool = false
     private var hasReportedFirstContentReady: Bool = false
-    private var lastAppliedMetrics: BookViewportMetrics?
+    private var resizeDebounceState = BookResizeDebounceState()
+    private var resizeDebounceWorkItem: DispatchWorkItem?
+    internal var resizeDebounceInterval: TimeInterval = 0.08
+    internal private(set) var liveStyleUpdateCount: Int = 0
     private var backStack: [BookLocator] = []
-    private var lastReportedProgress: ReadingProgress?
+    private var progressReportGate = BookProgressReportGate()
     private var turnClock = ReaderTurnClock()
     private let touchDownRecorder = TouchDownRecorder()
     private var suppressProgressEmit = false
@@ -361,6 +364,7 @@ public final class BookReaderViewController: UIViewController {
     private var pendingPostDragVerticalSyncFrom: Bool?
     private var layoutMetadataDetectionTask: Task<Void, Never>?
     private var scrubCoordinator = BookScrubCoordinator()
+    private var sameChapterScrubThrottleWorkItem: DispatchWorkItem?
     private var tapGesturePolicy = BookTapGesturePolicy()
     private var pageTapGesture: BookPageTapGestureRecognizer?
 
@@ -585,7 +589,7 @@ public final class BookReaderViewController: UIViewController {
 
         if !hasLoadedInitialChapter {
             hasLoadedInitialChapter = true
-            lastAppliedMetrics = metrics
+            resizeDebounceState.recordApplied(metrics)
             loadChapter(
                 index: currentChapterIndex,
                 targetProgress: pendingTargetProgress ?? 0.0,
@@ -597,17 +601,39 @@ public final class BookReaderViewController: UIViewController {
             return
         }
 
-        if let prev = lastAppliedMetrics,
-           (abs(prev.width - metrics.width) > 1.0
-            || abs(prev.height - metrics.height) > 1.0
-            || abs(prev.topInset - metrics.topInset) > 1.0
-            || abs(prev.bottomInset - metrics.bottomInset) > 1.0)
-        {
-            lastAppliedMetrics = metrics
-            invalidatePreloadedChapters()
-            applyLiveStyleUpdate(metrics: metrics)
-            scheduleAdjacentChapterPreloads()
+        let resizeDecision = resizeDebounceState.noteLayoutMetrics(metrics)
+        if resizeDecision.shouldCapturePlace {
+            rememberPlace()
         }
+        if resizeDecision.shouldScheduleDebounce {
+            scheduleDebouncedResizeStyleUpdate()
+        }
+    }
+
+    private func scheduleDebouncedResizeStyleUpdate() {
+        resizeDebounceWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.resizeDebounceWorkItem = nil
+            guard let metrics = self.resizeDebounceState.consumePendingFlush() else { return }
+            self.schemeHandler.update(metrics: metrics, isVertical: self.isVerticalMode)
+            self.invalidatePreloadedChapters()
+            self.applyLiveStyleUpdate(metrics: metrics)
+            self.scheduleAdjacentChapterPreloads()
+        }
+        resizeDebounceWorkItem = workItem
+        let delay = max(0.0, resizeDebounceInterval)
+        if delay == 0 {
+            workItem.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        }
+    }
+
+    private func cancelPendingResizeDebounce() {
+        resizeDebounceWorkItem?.cancel()
+        resizeDebounceWorkItem = nil
+        resizeDebounceState.cancelPending()
     }
 
     /// Gives the web views the size of the view. The place has to be noted before that: a web view of
@@ -663,6 +689,8 @@ public final class BookReaderViewController: UIViewController {
             } else if verticalChanged && !isChapterReady {
                 reloadCurrentChapterPreservingPendingTarget()
             } else {
+                cancelPendingResizeDebounce()
+                resizeDebounceState.recordApplied(metrics)
                 applyLiveStyleUpdate(metrics: metrics, wasVertical: wasVertical, withSnapshotReveal: verticalChanged)
                 scheduleAdjacentChapterPreloads()
             }
@@ -688,7 +716,7 @@ public final class BookReaderViewController: UIViewController {
         if let targetBookProgress, targetBookProgress.isFinite {
             resolvedFraction = min(max(targetBookProgress, 0.0), 1.0)
             // Going back to the place left behind later is a fresh turn, so do not deduplicate against it.
-            lastReportedProgress = nil
+            progressReportGate.reset()
         } else {
             resolvedFraction = archive.bookProgress(
                 chapterIndex: currentChapterIndex,
@@ -828,7 +856,7 @@ public final class BookReaderViewController: UIViewController {
         query: String,
         recordBackStack: Bool
     ) {
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         guard archive.spine.indices.contains(locator.spineIndex) else { return }
         let target = PendingSearchHighlight(
             query: query,
@@ -941,7 +969,8 @@ public final class BookReaderViewController: UIViewController {
     /// Goes to a position the server already holds, without reporting it back as a new turn.
     public func applyReconciledPosition(bookProgress: Double) {
         // Going back to the place left behind is a turn like any other, so it has to be reported again.
-        lastReportedProgress = nil
+        progressReportGate.reset()
+        resetScrubCoordinator()
         previewScrubToBookProgress(bookProgress)
     }
 
@@ -969,12 +998,14 @@ public final class BookReaderViewController: UIViewController {
     private func applyScrubAction(_ action: BookScrubAction) {
         switch action {
         case let .jumpInCurrentChapter(progress, emitProgress):
+            cancelPendingSameChapterScrubThrottle()
             jumpWithinCurrentChapter(
                 toProgress: progress,
                 animated: false,
                 emitProgress: emitProgress
             )
         case let .loadChapter(index, progress, emitProgressOnReady):
+            cancelPendingSameChapterScrubThrottle()
             loadChapter(
                 index: index,
                 targetProgress: progress,
@@ -985,8 +1016,36 @@ public final class BookReaderViewController: UIViewController {
                 preserveScrubQueue: true
             )
         case .deferUntilReady:
-            break
+            cancelPendingSameChapterScrubThrottle()
+        case let .throttleSameChapter(delay):
+            scheduleSameChapterScrubFlush(after: delay)
         }
+    }
+
+    private func scheduleSameChapterScrubFlush(after delay: TimeInterval) {
+        guard sameChapterScrubThrottleWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.sameChapterScrubThrottleWorkItem = nil
+            if let followUp = self.scrubCoordinator.flushThrottledPreview(
+                currentChapterIndex: self.currentChapterIndex,
+                isChapterReady: self.isChapterReady
+            ) {
+                self.applyScrubAction(followUp)
+            }
+        }
+        sameChapterScrubThrottleWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.0, delay), execute: workItem)
+    }
+
+    private func cancelPendingSameChapterScrubThrottle() {
+        sameChapterScrubThrottleWorkItem?.cancel()
+        sameChapterScrubThrottleWorkItem = nil
+    }
+
+    private func resetScrubCoordinator() {
+        cancelPendingSameChapterScrubThrottle()
+        scrubCoordinator.reset()
     }
 
     private func flushPendingScrubIfNeeded() {
@@ -1134,7 +1193,7 @@ public final class BookReaderViewController: UIViewController {
 
     /// Returns to the location saved before the last TOC or internal link jump.
     public func navigateBack() {
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         guard let previous = backStack.popLast() else { return }
         clearSearchHighlight()
         if previous.chapterIndex == currentChapterIndex, isChapterReady {
@@ -1157,7 +1216,8 @@ public final class BookReaderViewController: UIViewController {
         liveStyleGeneration &+= 1
         pendingPostDragVerticalSyncFrom = nil
         inFlightReadyTarget = nil
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
+        cancelPendingResizeDebounce()
         tapGesturePolicy.recordDragOrReset()
         layoutMetadataDetectionTask?.cancel()
         layoutMetadataDetectionTask = nil
@@ -1214,7 +1274,7 @@ public final class BookReaderViewController: UIViewController {
             height: Double(view.bounds.height),
             safeAreaTop: Double(safe.top),
             safeAreaBottom: Double(safe.bottom),
-            previous: lastAppliedMetrics
+            previous: resizeDebounceState.lastAppliedMetrics
         )
     }
 
@@ -1271,7 +1331,7 @@ public final class BookReaderViewController: UIViewController {
         }
 
         if !preserveScrubQueue {
-            scrubCoordinator.reset()
+            resetScrubCoordinator()
         }
         invalidatePreloadedChapters()
 
@@ -1322,7 +1382,8 @@ public final class BookReaderViewController: UIViewController {
         pendingTransitionDirection = transition
 
         let metrics = currentViewportMetrics()
-        lastAppliedMetrics = metrics
+        cancelPendingResizeDebounce()
+        resizeDebounceState.recordApplied(metrics)
         schemeHandler.update(preferences: preferences, metrics: metrics, isVertical: isVerticalMode)
 
         let spineItem = archive.spine[index]
@@ -1363,7 +1424,7 @@ public final class BookReaderViewController: UIViewController {
 
     private func moveToPage(_ targetPage: Int) {
         settleActiveBoundaryAnimationImmediately()
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         let clamped = min(max(targetPage, 0), max(0, currentPagesInChapter - 1))
         guard clamped != currentPageInChapter else { return }
         liveStyleGeneration &+= 1
@@ -1678,6 +1739,7 @@ public final class BookReaderViewController: UIViewController {
         wasVertical: Bool? = nil,
         withSnapshotReveal: Bool = false
     ) {
+        liveStyleUpdateCount += 1
         rememberPlace(wasVertical: wasVertical)
         let vertical = isVerticalMode
         let css = BookThemeCSSGenerator.makeCSS(preferences: preferences, metrics: metrics, isVertical: vertical)
@@ -1883,7 +1945,7 @@ public final class BookReaderViewController: UIViewController {
     }
 
     private func scrollToFragment(_ fragment: String) {
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         guard isChapterReady else {
             pendingTargetFragment = fragment
             pendingTargetProgress = nil
@@ -2466,15 +2528,16 @@ public final class BookReaderViewController: UIViewController {
             bookLocator: locator
         )
 
-        if let last = lastReportedProgress,
-           last.editionKey == progress.editionKey,
-           last.bookLocator?.chapterIndex == locator.chapterIndex,
-           abs((last.bookLocator?.chapterProgress ?? -1) - locator.chapterProgress) < 0.005,
-           last.isCompleted == progress.isCompleted
-        {
+        guard progressReportGate.shouldEmit(
+            editionKey: progress.editionKey,
+            chapterIndex: locator.chapterIndex,
+            chapterProgress: locator.chapterProgress,
+            isCompleted: progress.isCompleted,
+            layoutMode: preferences.layoutMode,
+            pageInChapter: currentPageInChapter
+        ) else {
             return
         }
-        lastReportedProgress = progress
         onProgressChange?(progress, turnClock.began)
     }
 
@@ -2507,7 +2570,7 @@ public final class BookReaderViewController: UIViewController {
         pendingSearchHighlight = nil
         inFlightReadyTarget = nil
         activeSearchHighlight = nil
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         pendingTransitionDirection = .none
         suppressProgressEmit = false
         isChapterReady = true
@@ -3033,7 +3096,7 @@ public final class BookReaderViewController: UIViewController {
         hadSearchHighlight: Bool
     ) {
         settleActiveBoundaryAnimationImmediately()
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         liveStyleGeneration &+= 1
         removeTransitionSnapshot()
 
@@ -3144,7 +3207,7 @@ public final class BookReaderViewController: UIViewController {
             settleActiveBoundaryAnimationImmediately()
             cancelActiveBoundarySwipeImmediately()
             beginTurn(at: touchDownRecorder.dragBegan(pan))
-            scrubCoordinator.reset()
+            resetScrubCoordinator()
             tapGesturePolicy.recordDragOrReset()
             liveStyleGeneration &+= 1
             removePageFlipSnapshot()
@@ -3715,7 +3778,7 @@ extension BookReaderViewController: UIScrollViewDelegate {
 
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard isActiveScrollModeScrollView(scrollView) else { return }
-        scrubCoordinator.reset()
+        resetScrubCoordinator()
         tapGesturePolicy.recordDragOrReset()
         liveStyleGeneration &+= 1
         removePageFlipSnapshot()

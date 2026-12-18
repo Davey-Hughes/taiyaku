@@ -271,6 +271,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ uiViewController: MangaReaderViewController, coordinator: Coordinator) {
+        uiViewController.recordSinglePageCompletionIfNeeded()
         uiViewController.cancelAllWork()
         coordinator.bridge?.clearThumbnailCache()
     }
@@ -651,6 +652,7 @@ public struct MangaReaderView: View {
         TaiyakuGlassGroup(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
+                    bridge.controller?.recordSinglePageCompletionIfNeeded()
                     if let onDismiss {
                         onDismiss()
                     } else {

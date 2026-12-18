@@ -875,5 +875,73 @@ struct MangaReaderTurnTests {
         #expect(reader.page == 25)
         #expect(showing(in: reader) == [25])
     }
+
+    // MARK: - One-page comics
+
+    @Test(arguments: [PageLayoutMode.single, .doubleSpread, .vertical])
+    func onePageComicRecordsCompletionOnForwardBoundaryAfterDisplay(mode: PageLayoutMode) async throws {
+        let reader = try await Reader(
+            pages: [Self.portrait],
+            initialPage: 0,
+            layoutMode: mode
+        )
+        try await reader.wait("page 0 displayed") { $0.display(of: 0) == .image }
+        #expect(reader.saved.isEmpty)
+
+        // Backward boundary does not mark completion.
+        reader.controller.beginTurn(at: 4)
+        reader.step(.backward)
+        #expect(reader.saved.isEmpty)
+
+        // Forward boundary records completion once with the turn's began uptime.
+        reader.controller.beginTurn(at: 7)
+        reader.step(.forward)
+        #expect(reader.saved.count == 1)
+        let saved = try #require(reader.saved.first)
+        #expect(saved.pageIndex == 0)
+        #expect(saved.totalPages == 1)
+        #expect(saved.isCompleted == true)
+        #expect(reader.savedBegan == [7])
+
+        // Dismissing afterwards does not emit a duplicate progress event.
+        reader.controller.recordSinglePageCompletionIfNeeded()
+        #expect(reader.saved.count == 1)
+    }
+
+    @Test(arguments: [PageLayoutMode.single, .doubleSpread, .vertical])
+    func onePageComicRecordsCompletionOnDismissAfterDisplay(mode: PageLayoutMode) async throws {
+        let reader = try await Reader(
+            pages: [Self.portrait],
+            initialPage: 0,
+            layoutMode: mode
+        )
+        try await reader.wait("page 0 displayed") { $0.display(of: 0) == .image }
+        #expect(reader.saved.isEmpty)
+
+        let before = now
+        reader.controller.recordSinglePageCompletionIfNeeded()
+        #expect(reader.saved.count == 1)
+        let saved = try #require(reader.saved.first)
+        #expect(saved.pageIndex == 0)
+        #expect(saved.totalPages == 1)
+        #expect(saved.isCompleted == true)
+        let began = try #require(reader.savedBegan.first)
+        #expect(began >= before)
+    }
+
+    @Test func onePageComicRecordsNoCompletionBeforePageDisplays() async throws {
+        let reader = try await Reader(
+            pages: [Self.portrait],
+            initialPage: 0,
+            heldPages: [0],
+            layoutMode: .single
+        )
+        #expect(reader.display(of: 0) == .spinner)
+
+        reader.controller.beginTurn(at: 5)
+        reader.step(.forward)
+        reader.controller.recordSinglePageCompletionIfNeeded()
+        #expect(reader.saved.isEmpty)
+    }
 }
 #endif
