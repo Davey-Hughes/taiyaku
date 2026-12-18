@@ -149,32 +149,106 @@ fn material_below_the_threshold_is_excluded_and_its_range_recorded() {
     assert_eq!(walked.excluded, vec![3, 5]);
 }
 
-/// A symlink pointing back at its own directory, which `path.is_dir()` follows
-/// (`MAX_DEPTH`'s doc says where that ends without the limit). This must come
-/// back as a named error mentioning the depth it gave up at, not a silent
-/// truncation.
+/// A symlink pointing back at its own directory must fail at the first revisit
+/// with a named symlink-cycle error rather than descending to `MAX_DEPTH` or
+/// silently truncating.
 #[test]
 #[cfg(unix)]
-fn a_symlink_cycle_errors_naming_the_depth_instead_of_a_truncated_ok() {
+fn a_symlink_cycle_errors_naming_the_cycle_instead_of_a_truncated_ok() {
     let root = TempDir::new("inventory-cycle");
     std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
 
     let mut walked = Walked::default();
     let error = totals(&root, &mut walked).unwrap_err();
     assert!(
-        error.contains(&MAX_DEPTH.to_string()),
-        "the depth ceiling should be named: {error}"
+        error.contains("symlink cycle"),
+        "the cycle should be named: {error}"
+    );
+    assert_eq!(
+        walked.dirs, 1,
+        "the cycle should fail on its first revisit before descending"
     );
 }
 
-/// The other side of the ceiling, which is the side that decides what the
-/// comparison is.
+/// A two-link-per-level symlink cycle beneath real directories hits `ELOOP`
+/// before `MAX_DEPTH`, and must fail with a named symlink-cycle error.
+#[test]
+#[cfg(unix)]
+fn a_two_link_cycle_beneath_real_directories_errors_naming_the_cycle() {
+    let root = TempDir::new("inventory-two-link-cycle");
+    let mut deepest = root.to_path_buf();
+    for level in 1..=11 {
+        deepest = deepest.join(format!("d{level:02}"));
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+    std::os::unix::fs::symlink(".", deepest.join(".hop")).unwrap();
+    std::os::unix::fs::symlink(".hop", deepest.join("loop")).unwrap();
+
+    let mut walked = Walked::default();
+    let error = totals(&root, &mut walked).unwrap_err();
+    assert!(
+        error.contains("symlink cycle"),
+        "the cycle should be named: {error}"
+    );
+    assert_eq!(
+        walked.dirs, 12,
+        "the two-link cycle should fail on its first revisit at d11"
+    );
+}
+
+/// Mutual symlinks (`a -> b`, `b -> a`) fail `metadata` with `ELOOP`, which
+/// must surface as a symlink-cycle error rather than being ignored as non-dirs.
+#[test]
+#[cfg(unix)]
+fn a_direct_symlink_loop_errors_naming_the_cycle() {
+    let root = TempDir::new("inventory-direct-loop");
+    std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("a", root.join("b")).unwrap();
+
+    let mut walked = Walked::default();
+    let error = totals(&root, &mut walked).unwrap_err();
+    assert!(
+        error.contains("symlink cycle"),
+        "the cycle should be named: {error}"
+    );
+}
+
+/// A non-cyclic sibling symlink is walked normally once the ancestor stack
+/// pops after finishing the first branch.
+#[test]
+#[cfg(unix)]
+fn a_non_cyclic_sibling_symlink_is_walked_without_cycle_error() {
+    let root = TempDir::new("inventory-sibling-link");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a/000.jpg"), b"x").unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::os::unix::fs::symlink("../a", root.join("b/link")).unwrap();
+
+    let mut walked = Walked::default();
+    let measured = totals(&root, &mut walked).unwrap();
+    assert_eq!(measured.pages, 2);
+}
+
+/// A dangling symlink returns `NotFound` from `metadata` and must not fail as
+/// a symlink cycle.
+#[test]
+#[cfg(unix)]
+fn a_dangling_symlink_does_not_error_as_a_cycle() {
+    let root = TempDir::new("inventory-dangling");
+    std::os::unix::fs::symlink("missing", root.join("broken")).unwrap();
+    std::fs::write(root.join("000.jpg"), b"x").unwrap();
+
+    let mut walked = Walked::default();
+    let measured = totals(&root, &mut walked).unwrap();
+    assert_eq!(measured.pages, 1);
+}
+
+/// The inclusive side of the `MAX_DEPTH` ceiling.
 ///
-/// Both cycle tests nest far past the limit, where `>`, `>=` and `==` all
-/// refuse alike. What separates them is a tree that reaches exactly
-/// `MAX_DEPTH` and has to be walked in full: a ceiling one level low turns
-/// a legal release tree into a named error about a symlink cycle that is
-/// not there, and the error would be believed.
+/// `a_directory_nested_past_the_limit_errors_naming_the_depth` nests past
+/// `MAX_DEPTH`, where `>`, `>=` and `==` all refuse alike; this test pins
+/// the exact `MAX_DEPTH` boundary so a directory nested to the ceiling is
+/// walked in full rather than refused.
 #[test]
 fn a_directory_nested_exactly_to_the_limit_is_walked_rather_than_refused() {
     let root = TempDir::new("inventory-at-limit");
@@ -198,9 +272,8 @@ fn a_directory_nested_exactly_to_the_limit_is_walked_rather_than_refused() {
     );
 }
 
-/// The same failure without relying on a real symlink, for a ceiling that
-/// stays meaningful if the depth limit ever changes: a directory nested
-/// past `MAX_DEPTH` errors rather than being silently walked in full.
+/// A non-cyclic directory tree nested past `MAX_DEPTH` errors naming the
+/// depth ceiling rather than being walked without bound.
 #[test]
 fn a_directory_nested_past_the_limit_errors_naming_the_depth() {
     let root = TempDir::new("inventory-deep");

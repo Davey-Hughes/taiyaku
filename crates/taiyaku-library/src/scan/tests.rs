@@ -479,7 +479,7 @@ fn a_refused_empty_scan_records_the_refusal_rather_than_nothing() {
 }
 
 #[test]
-fn a_symlink_cycle_is_an_error_naming_the_depth_rather_than_a_silent_truncation() {
+fn a_symlink_cycle_is_an_error_naming_the_cycle_rather_than_a_silent_truncation() {
     let tree = crate::tests::tempdir("cycle");
     let deep = tree.path().join("a");
     std::fs::create_dir_all(&deep).expect("mkdir");
@@ -489,17 +489,14 @@ fn a_symlink_cycle_is_an_error_naming_the_depth_rather_than_a_silent_truncation(
     let root = add_root(&conn, tree.path()).expect("add");
 
     let message = scan_root(&conn, &root).expect_err("a cycle is an error");
-    assert!(
-        message.contains("nested past 32 directories deep"),
-        "{message}"
-    );
+    assert!(message.contains("symlink cycle back to"), "{message}");
 }
 
 /// `scan_root`'s own doc comment calls this "the one case this function tries
 /// hardest not to leave silent": an `Err` must still land
 /// `last_scan_status = "failed"` on the root row, not `"ok"` and not nothing.
 /// Root-safe like the fixture it borrows —
-/// `a_symlink_cycle_is_an_error_naming_the_depth_rather_than_a_silent_truncation`,
+/// `a_symlink_cycle_is_an_error_naming_the_cycle_rather_than_a_silent_truncation`,
 /// above — a symlink cycle is an error `CAP_DAC_OVERRIDE` cannot bypass the
 /// way a permission trick can, so this proves something under CI's own root
 /// account too.
@@ -527,6 +524,115 @@ fn a_failed_scan_records_failed_rather_than_ok_or_nothing() {
         Some("failed"),
         "an `Err` from scan_root must record \"failed\" — not \"ok\", and not a null column"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_two_link_cycle_beneath_real_directories_fails_the_scan_naming_the_cycle() {
+    let tree = crate::tests::tempdir("two-link-cycle");
+    let mut deepest = tree.path().to_path_buf();
+    for level in 1..=11 {
+        deepest = deepest.join(format!("d{level:02}"));
+    }
+    std::fs::create_dir_all(&deepest).expect("mkdir");
+    std::os::unix::fs::symlink(".", deepest.join(".hop")).expect("hop symlink");
+    std::os::unix::fs::symlink(".hop", deepest.join("loop")).expect("loop symlink");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    let message = scan_root(&conn, &root).expect_err("a two-link cycle is an error");
+    assert!(message.contains("symlink cycle back to"), "{message}");
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT last_scan_status FROM root WHERE id = ?1",
+            [root.id],
+            |r| r.get(0),
+        )
+        .expect("reads the root row back");
+    assert_eq!(status.as_deref(), Some("failed"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_direct_symlink_loop_fails_the_scan_naming_the_cycle() {
+    let tree = crate::tests::tempdir("direct-loop");
+    std::os::unix::fs::symlink("b", tree.path().join("a")).expect("a -> b");
+    std::os::unix::fs::symlink("a", tree.path().join("b")).expect("b -> a");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    let message = scan_root(&conn, &root).expect_err("a direct symlink loop is an error");
+    assert!(message.contains("symlink cycle"), "{message}");
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT last_scan_status FROM root WHERE id = ?1",
+            [root.id],
+            |r| r.get(0),
+        )
+        .expect("reads the root row back");
+    assert_eq!(status.as_deref(), Some("failed"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_non_cyclic_sibling_symlink_scans_without_cycle_error() {
+    let tree = crate::tests::tempdir("sibling-link");
+    write_pages(&tree.path().join("a"), 1);
+    std::fs::create_dir_all(tree.path().join("b")).expect("mkdir b");
+    std::os::unix::fs::symlink("../a", tree.path().join("b").join("link")).expect("symlink");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    let report = scan_root(&conn, &root).expect("sibling symlink scans");
+    assert!(report.dirs >= 3, "dirs: {}", report.dirs);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_dangling_symlink_does_not_fail_the_scan_as_a_cycle() {
+    let tree = crate::tests::tempdir("dangling-link");
+    std::os::unix::fs::symlink("missing", tree.path().join("broken")).expect("dangling");
+    write_pages(&tree.path().join("vol"), 1);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    let report = scan_root(&conn, &root).expect("dangling symlink does not fail");
+    assert!(report.refused.is_none());
+}
+
+#[test]
+fn a_scan_walks_a_real_tree_at_the_limit_and_refuses_it_one_level_deeper() {
+    let tree = crate::tests::tempdir("depth-limit");
+    let mut deepest = tree.path().to_path_buf();
+    for level in 0..MAX_DEPTH {
+        deepest = deepest.join(format!("d{level}"));
+    }
+    std::fs::create_dir_all(&deepest).expect("mkdir 32");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    let report = scan_root(&conn, &root).expect("32 levels is at the ceiling, not past it");
+    assert_eq!(report.dirs, MAX_DEPTH as usize + 1);
+
+    std::fs::create_dir_all(deepest.join("d32")).expect("mkdir 33");
+    let message = scan_root(&conn, &root).expect_err("33 levels is past the ceiling");
+    assert!(
+        message.contains("nested past 32 directories deep"),
+        "{message}"
+    );
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT last_scan_status FROM root WHERE id = ?1",
+            [root.id],
+            |r| r.get(0),
+        )
+        .expect("reads the root row back");
+    assert_eq!(status.as_deref(), Some("failed"));
 }
 
 #[test]

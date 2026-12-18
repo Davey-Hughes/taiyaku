@@ -2680,8 +2680,8 @@ impl ScanReport {
 /// applied), `"refused"` (§8.1 — nothing was applied, and this call still says
 /// so rather than leaving the column to read as "never scanned"), or
 /// `"failed"` (an `Err` below — a permission refusal on the root's own
-/// directory, a symlink cycle past [`MAX_DEPTH`], or a database statement
-/// failing outright). `taiyaku-serve`'s scan job adds `"waiting"`,
+/// directory, a symlink cycle, a tree past [`MAX_DEPTH`], or a database
+/// statement failing outright). `taiyaku-serve`'s scan job adds `"waiting"`,
 /// `"deriving"` and `"cancelled"`, and its start `"interrupted"`, through the
 /// functions beside this one (O51, O186; `cancelled`, O313). The write is a
 /// separate statement, after the scan's own transaction has committed or
@@ -2690,7 +2690,7 @@ impl ScanReport {
 /// # Errors
 ///
 /// Returns an error if the *root's own* directory cannot be listed at all, or
-/// if a symlink cycle nests past [`MAX_DEPTH`] directories, or if a database
+/// if a symlink cycle or tree past [`MAX_DEPTH`] is met, or if a database
 /// statement fails, which includes `record` finding an entry classified as
 /// new with nothing resolved for it: unreachable given how this function
 /// builds `resolved`, but a `Result`-returning path rather than a panic if
@@ -4598,28 +4598,14 @@ fn take_over(
 
 // --- measure: the tree, gathered with no side effects -----------------------
 
-/// Recursion ceiling for `measure`, far past any real library root — a volume
-/// split into chapter subdirectories, the deepest nesting `docs/sidecar.md`
-/// records, is two levels — and there purely to turn a symlink cycle into a
-/// named error rather than an `Ok` with the cycle cut short.
+/// Hard recursion ceiling for `measure`, far past any real library root — a
+/// volume split into chapter subdirectories, the deepest nesting
+/// `docs/sidecar.md` records, is two levels.
 ///
-/// `child_path.is_dir()` follows symlinks, so a link back to an ancestor sends
-/// the walk back down into that ancestor at every level. The precise fix is a
-/// cycle guard: canonicalize each directory and refuse to revisit one already
-/// on the path down. That costs a syscall per directory, not worth paying on
-/// every scan for something this rare — a depth limit is free, but names the
-/// cycle only past `MAX_DEPTH` levels down rather than at its first revisit.
-///
-/// **Lower than "far above a real tree" alone would suggest.** A
-/// self-referential symlink does not recurse forever on this platform:
-/// Linux caps symlink resolution at 40 hops per lookup (`ELOOP`), and
-/// `Path::is_dir()` swallows that error and answers `false` rather than
-/// propagating it — so past roughly 40 levels the walk does not crash, it
-/// silently treats the cyclic subtree as childless and returns `Ok`, which is
-/// the "silent truncation" this limit exists to rule out. The ceiling has to
-/// fire before that happens, not after, so it sits at 32 — comfortably past any
-/// real library root and comfortably short of where the OS starts lying about
-/// `is_dir`.
+/// The active ancestor stack catches symlink cycles at their first revisit,
+/// and `std::fs::metadata` surfaces `ELOOP` instead of letting `Path::is_dir()`
+/// swallow it; this limit stays as the bound on non-cyclic directory depth
+/// (O791).
 const MAX_DEPTH: u32 = 32;
 
 /// One entry's facts, gathered before anything is recorded, plus its
@@ -4642,8 +4628,8 @@ struct Measured {
 
 /// Why one call to [`measure_dir`] did not produce a [`Measured`].
 ///
-/// Two different failures, and they are not treated alike — see
-/// [`measure_dir`]'s own doc comment for which is which and why.
+/// These failures are not treated alike — see [`measure_dir`]'s own doc comment
+/// for which is which and why.
 enum MeasureError {
     /// `read_dir` or `metadata` refused this directory. Caught by the caller
     /// for any directory below the root and turned into one more line in
@@ -4651,17 +4637,76 @@ enum MeasureError {
     /// it is the root's own directory that refused, since there is nothing
     /// above the root to skip to and continue the walk from.
     Unreadable(String),
-    /// [`MAX_DEPTH`] exceeded. Always propagated, never caught and skipped —
-    /// see that constant's own doc comment for why silently truncating a
-    /// symlink cycle is exactly the failure this must not become.
+    /// [`MAX_DEPTH`] exceeded. Always propagated, never caught and skipped.
     TooDeep(String),
+    /// A symlink cycle (either revisiting an active ancestor or hitting
+    /// `ELOOP`). Always propagated, never caught and skipped.
+    Cycle(String),
 }
 
 impl MeasureError {
     fn into_message(self) -> String {
         match self {
-            Self::Unreadable(message) | Self::TooDeep(message) => message,
+            Self::Unreadable(message) | Self::TooDeep(message) | Self::Cycle(message) => message,
         }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirId(u64, u64);
+
+#[cfg(not(unix))]
+#[derive(Clone, PartialEq, Eq)]
+struct DirId(PathBuf);
+
+fn dir_metadata_and_id(path: &Path) -> Result<(std::fs::Metadata, DirId), std::io::Error> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        DirId(meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let id = DirId(std::fs::canonicalize(path)?);
+    Ok((meta, id))
+}
+
+// `ErrorKind::FilesystemLoop` is unstable (`io_error_more`) on MSRV 1.92.
+fn is_symlink_loop(err: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(1921)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        windows,
+    )))]
+    {
+        let _ = err;
+        false
     }
 }
 
@@ -4685,6 +4730,9 @@ struct Walk {
     /// need not match [`ScanReport::files`], and a library of loose images
     /// must not read as stalled while it lists.
     files: u64,
+    /// Active ancestor directories on the current path down, for symlink
+    /// cycle detection.
+    ancestors: Vec<(DirId, PathBuf)>,
 }
 
 impl Walk {
@@ -4706,10 +4754,10 @@ impl Walk {
 ///
 /// # Errors
 ///
-/// Returns an error if `path` itself cannot be listed, or if a symlink cycle
-/// nests past [`MAX_DEPTH`] directories anywhere beneath it — see
-/// [`MeasureError`] for why the second one is not caught and skipped the way
-/// the first is when it happens below the top.
+/// Returns an error if `path` itself cannot be listed, if a symlink cycle is
+/// encountered, or if a tree nests past [`MAX_DEPTH`] directories anywhere
+/// beneath it — see [`MeasureError`] for why cycle and depth failures are not
+/// caught and skipped the way an unreadable subdirectory is.
 ///
 /// A directory in `nested`, which holds canonical paths, is not descended
 /// into: see [`measure_dir`]. Each file found is reported to `watch`.
@@ -4758,7 +4806,7 @@ fn measure_dir(
 ) -> Result<Measured, MeasureError> {
     if depth > MAX_DEPTH {
         return Err(MeasureError::TooDeep(format!(
-            "{}: nested past {MAX_DEPTH} directories deep; a symlink cycle is the likely cause",
+            "{}: nested past {MAX_DEPTH} directories deep",
             path.display()
         )));
     }
@@ -4767,8 +4815,20 @@ fn measure_dir(
     // resulting mtime move — stat first, and that race fails safe: the
     // recorded mtime already reflects the change `read_dir` did not see, so
     // the next scan does not mistake this directory for unchanged.
-    let meta = std::fs::metadata(path)
-        .map_err(|e| MeasureError::Unreadable(format!("{}: {e}", path.display())))?;
+    let (meta, id) = dir_metadata_and_id(path).map_err(|e| {
+        if is_symlink_loop(&e) {
+            MeasureError::Cycle(format!("{}: symlink cycle", path.display()))
+        } else {
+            MeasureError::Unreadable(format!("{}: {e}", path.display()))
+        }
+    })?;
+    if let Some((_, ancestor)) = walk.ancestors.iter().find(|(seen, _)| *seen == id) {
+        return Err(MeasureError::Cycle(format!(
+            "{}: symlink cycle back to {}",
+            path.display(),
+            ancestor.display()
+        )));
+    }
     let entries = std::fs::read_dir(path)
         .map_err(|e| MeasureError::Unreadable(format!("{}: {e}", path.display())))?;
 
@@ -4787,7 +4847,16 @@ fn measure_dir(
             continue;
         }
         let child_rel = join_rel(&rel_path, &name);
-        let is_dir = child_path.is_dir();
+        let is_dir = match std::fs::metadata(&child_path) {
+            Ok(child_meta) => child_meta.is_dir(),
+            Err(e) if is_symlink_loop(&e) => {
+                return Err(MeasureError::Cycle(format!(
+                    "{}: symlink cycle",
+                    child_path.display()
+                )));
+            }
+            Err(_) => false,
+        };
         // **Before `entry_count`, and before the page/file split.**
         // `dir_state.entry_count` exists to say whether a directory changed;
         // an excluded file arriving or leaving is not a change this library
@@ -4843,6 +4912,7 @@ fn measure_dir(
     dir_entries.sort();
     file_entries.sort();
 
+    walk.ancestors.push((id, path.to_path_buf()));
     let mut pages = here;
     let mut listed_whole = true;
     let mut children = Vec::new();
@@ -4870,14 +4940,13 @@ fn measure_dir(
                 listed_whole = false;
                 walk.unreadable.push(message);
             }
-            // A cycle's depth is a property of the whole path down to it, not
-            // of this one directory — caught here it would look like an
-            // ordinary permission refusal and be silently skipped, which is
-            // exactly the silent truncation `MAX_DEPTH`'s own doc comment
-            // says this must not become.
-            Err(err @ MeasureError::TooDeep(_)) => return Err(err),
+            // Cycle and depth failures belong to the walk as a whole rather
+            // than this one directory — caught here they would be silently
+            // skipped like an ordinary permission refusal.
+            Err(err @ (MeasureError::TooDeep(_) | MeasureError::Cycle(_))) => return Err(err),
         }
     }
+    walk.ancestors.pop();
     for (child_rel, child_path) in file_entries {
         if let Some(file) = measure_file(&child_path, child_rel) {
             children.push(file);
