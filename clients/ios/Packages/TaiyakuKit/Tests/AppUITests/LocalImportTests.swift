@@ -23,7 +23,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
 
         let report = try await env.importLocalArchives(files)
 
@@ -45,7 +46,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.importLocalArchives(files)
         let volumeID = try #require(env.series.first { $0.title == "a" }?.standaloneVolumeID)
         try env.progressStore.saveProgress(ReadingProgress(volumeID: volumeID, editionKey: "default", pageIndex: 1, totalPages: 2))
@@ -82,7 +84,8 @@ struct LocalImportTests {
         let comic = temp.appendingPathComponent("comic.cbz"), book = temp.appendingPathComponent("book.epub")
         try makeComic(at: comic, pages: 2)
         try makeBook(at: book, title: "Kokoro")
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.importLocalArchives([comic, book])
 
         let renamedComic = temp.appendingPathComponent("comic 2.cbz"), renamedBook = temp.appendingPathComponent("book 2.epub")
@@ -106,7 +109,8 @@ struct LocalImportTests {
         try makeArchive(at: first, entries: [("001.png", Self.png)])
         try makeArchive(at: second, entries: [("001.png", changed)])
         #expect(try Data(contentsOf: first).count == Data(contentsOf: second).count)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
 
         let report = try await env.importLocalArchives([first, second])
 
@@ -131,7 +135,8 @@ struct LocalImportTests {
         broken.replaceSubrange(hole, with: Data(count: hole.count))
         try FileManager.default.createDirectory(at: damaged.deletingLastPathComponent(), withIntermediateDirectories: true)
         try broken.write(to: damaged)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         #expect(try await env.importLocalArchives([damaged]).importedCount == 1)
 
         let report = try await env.importLocalArchives([repaired])
@@ -156,7 +161,8 @@ struct LocalImportTests {
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try Array(makeFiles(in: temp).prefix(3))
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: files[2].path)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.database.dbQueue.write { db in
             try db.execute(sql: "CREATE TRIGGER refuse BEFORE INSERT ON volumes BEGIN SELECT RAISE(ABORT, 'full'); END")
         }
@@ -177,7 +183,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try Array(makeFiles(in: temp).prefix(2))
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.database.dbQueue.write { db in
             try db.execute(sql: "CREATE TRIGGER refuse BEFORE INSERT ON sources BEGIN SELECT RAISE(ABORT, 'full'); END")
         }
@@ -194,7 +201,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try Array(makeFiles(in: temp).prefix(1))
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.database.dbQueue.write { db in
             try db.execute(sql: "CREATE TRIGGER refuse BEFORE INSERT ON volumes BEGIN SELECT RAISE(ABORT, 'full'); END")
         }
@@ -235,7 +243,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
 
         let importing = Task {
             withUnsafeCurrentTask { $0?.cancel() }
@@ -252,7 +261,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
 
         let first = Task { try await env.importLocalArchives(files) }
         // Both tasks run on the main actor, so this one begins when the first import waits for the disk.
@@ -278,7 +288,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.database.dbQueue.write { db in
             try db.execute(sql: "CREATE TRIGGER refuse BEFORE INSERT ON sources BEGIN SELECT RAISE(ABORT, 'full'); END")
         }
@@ -385,7 +396,8 @@ struct LocalImportTests {
     func fullDatabase() async throws {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.database.dbQueue.writeWithoutTransaction { db in
             let pages = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
             try db.execute(sql: "PRAGMA max_page_count = \(pages)")
@@ -417,7 +429,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp).filter { names.contains($0.lastPathComponent) }
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         let report = try await env.importLocalArchives(files)
         #expect(env.localImportReport == report)
 
@@ -434,7 +447,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try Array(makeFiles(in: temp).prefix(3))
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.importLocalArchives(files)
         if isSecondImport {
             #expect(try await env.importLocalArchives(files).importedCount == 0)
@@ -454,7 +468,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.importLocalArchives([files[0], files[3]])
         let first = try #require(env.series.first { $0.title == "a" }?.standaloneVolumeID)
         let last = try #require(env.series.first { $0.title == "d" }?.standaloneVolumeID)
@@ -479,7 +494,8 @@ struct LocalImportTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let files = try makeFiles(in: temp)
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         try await env.importLocalArchives(files)
         try await env.importLocalArchives([])
         #expect(env.localImportReport != nil)
@@ -545,7 +561,8 @@ struct LocalImportTests {
     func rootAlertHeading() throws {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
-        let env = try makeEnvironment(in: temp)
+        let (env, defaults) = try makeEnvironment(in: temp)
+        defer { defaults.cleanup() }
         env.presentRootAlert(title: "Some Files Were Not Imported", message: "Not imported:")
         #expect(env.lastErrorMessage == "Not imported:")
         #expect(env.rootAlertTitle == "Some Files Were Not Imported")
@@ -570,14 +587,16 @@ struct LocalImportTests {
     }
 
     @MainActor
-    private func makeEnvironment(in temp: URL) throws -> AppEnvironment {
-        AppEnvironment(
+    private func makeEnvironment(in temp: URL) throws -> (env: AppEnvironment, defaults: EphemeralUserDefaults) {
+        let defaults = EphemeralUserDefaults()
+        let env = AppEnvironment(
             database: try DatabaseManager.inMemory(),
             downloadManager: nil,
             localStorageDirectory: temp.appendingPathComponent("LocalLibrary", isDirectory: true),
             epubCacheDirectory: temp.appendingPathComponent("EPUBCache", isDirectory: true),
-            userDefaults: UserDefaults(suiteName: "taiyaku.local-import")!
+            userDefaults: defaults.defaults
         )
+        return (env, defaults)
     }
 
     private func importedDirectories(in temp: URL) throws -> [String] {
