@@ -39584,7 +39584,9 @@ What made a book item positioned or a layer on main, and what replaced it:
     sizes from 22 to 38 px. A float that may not be split makes its line move
     itself, so WebKit now sets a numbered compared line whole on the next
     page, where main cut the line and drew its number whole there. An
-    unnumbered compared line is still cut in WebKit, as on main (O876). The
+    unnumbered compared line is still cut in WebKit, as on main (O876). *O876
+    has since closed — see "Compared rows at a page break: O876 (2026-12-17)".*
+    The
     rule is kept to cells: on every number, it left a WebKit interlinear
     translation over its own sentence's words, since a line that moves on
     its own leaves the translation, a block inside its paragraph, where it
@@ -39708,7 +39710,8 @@ What made a book item positioned or a layer on main, and what replaced it:
   break.
 - **Not in this PR.** O645's fix and any change to the gutter, O849, O850 and
   the peek's opacity. On main as here, WebKit still cuts an unnumbered
-  compared line across a page break; O876 tracks it.
+  compared line across a page break; O876 tracks it. *O876 has since closed —
+  see "Compared rows at a page break: O876 (2026-12-17)".*
 
 ## The reader link's hover dwell (2026-12-07)
 
@@ -42292,3 +42295,277 @@ using release builds with the container image's feature flags
   runs above):** a standalone script running the same rule over all `3,337`
   local zips of the test library flagged `6,506` of `215,199` pages across
   `1,303` archives in `129 s` on local disk.
+
+## Compared rows at a page break: O876 (2026-12-17)
+
+The PR closes O876 and narrows O849 in place; `status.md` has both rows. The
+plan is `docs/superpowers/plans/2026-12-13-o876-webkit-compared-breaks.md`.
+Evidence is under `~/.local/state/agents/taiyaku/o876-webkit-compared-break/`
+(`S` below), not committed. Browsers tested: Playwright 1.62.1 (WebKit r2336,
+"26.5"; Chromium 151.0.7922.34; Firefox 153.0).
+
+### The rule (candidate R) and why
+
+`web/src/styles/book.css` replaces main's unconditional
+`.book-cell [data-line]::before { break-inside: avoid }` with two halves:
+
+- **Side by side (above `40rem`).**
+  `.book-flow > .book-row:not([data-pinned]) > .book-cell:not(:empty)::before` adds a
+  zero-height box (`content: ""; display: flow-root; break-after: avoid;`)
+  before each non-pinned cell's content. Because a `flow-root` box is not
+  self-collapsing, WebKit clears `atBeforeSideOfBlock` before the cell's first
+  paragraph or picture, so the cell moves its own opening content past a page
+  break rather than passing the request to `RenderGrid`. `break-after: avoid`
+  keeps Chromium from breaking between the empty `::before` box and the first
+  child, which otherwise leaves a zero-height row fragment on the page before
+  and puts `row.getClientRects()[0]` on the wrong page (removing
+  `break-after: avoid` fails 5 Chromium tests in `bookPlace.browser.test.tsx`:
+  `goes from the place the contents went to, compared and paged` and all 4
+  `keeps each page's first character read through a panel` figured-row cases,
+  `S/logs/t4-rebase-bookPlace-full.log`; restoring it passes all 5,
+  `S/logs/t4-hyp1-bookPlace-6.log`).
+- **Pinned rows side by side (Option A).** Because a pinned row draws a 2 px
+  start border on its first cell, the `::before` box excludes `[data-pinned]`
+  so Chromium draws no bare border at a page's foot. Outside the phone media
+  block, `.book-flow > .book-row[data-pinned] > .book-cell [data-line]::before`
+  keeps `break-inside: avoid` (owner ruling #3, `S/rulings.md`), so pinned
+  numbered lines stay whole in WebKit side by side (keeping main's 6–16 px bare
+  pin stub rather than cutting lines); inside `@media (max-width: 40rem)` it is
+  reset to `break-inside: auto`.
+- **Stacked on a phone (`@media (max-width: 40rem)`).**
+  `.book-flow > .book-row` becomes `display: block` and `.book-row > .book-cell`
+  becomes `display: flow-root`, with both the box
+  (`.book-flow > .book-row:not([data-pinned]) > .book-cell:not(:empty)::before { content: none }`)
+  and the pinned number rule (`break-inside: auto`) turned off. With no grid on
+  a phone, the block flow honours the pagination strut and moves a row or a
+  later cell whole with its rule, and WebKit's grid pre-placement defect never
+  applies; `flow-root` on the cell preserves margin and float containment that
+  grid items had.
+
+### Root cause in WebKit
+
+Read in WebKit at `343e13bf22dca9d0ec227801419aab0f9001a32f` (the
+`BASE_REVISION` in Playwright 1.62.1's `browser_patches/webkit/UPSTREAM_CONFIG.sh`;
+the build tested is r2336, "26.5"; full trace in `S/reports/investigation.md`
+§2):
+
+1. **The first line asks its block to move**
+   (`RenderBlockFlow::computeLineAdjustmentForPagination`): when an opening
+   line does not fit what remains of the page and has no `floatMinimumBottom`,
+   `avoidFirstLinePageBreak` is true, so the paragraph sets its own
+   `paginationStrut` instead of moving the line.
+2. **The cell passes the request up**
+   (`RenderBlockFlow::adjustBlockChildForPagination`): while
+   `atBeforeSideOfBlock` is true (border and padding do not clear it; only a
+   non-self-collapsing child or clearance does), the cell takes the child's
+   strut as its own and clears the child's.
+3. **`RenderGrid` never reads `paginationStrut`**: `RenderGrid::layoutGrid` and
+   `layoutGridItems` place items from track positions and never read
+   `paginationStrut()`, so the request is dropped and the opening line stays
+   across the break.
+4. **Second defect (phone only)**: `RenderGrid::layoutGridItems` lays each grid
+   item out (`layoutIfNeeded`) before placing it
+   (`setLogicalPositionForGridItem`) and never calls
+   `markForPaginationRelayoutIfNeeded`, so a stacked later cell computes page
+   breaks from its previous layout position until a later layout.
+
+**Why a numbered line moved and an unnumbered one did not.** A float with
+`break-inside: avoid` gives the line that placed it a `floatMinimumBottom`
+(`LayoutIntegrationPagination.cpp`), which makes `avoidFirstLinePageBreak`
+false in `computeLineAdjustmentForPagination`. The line therefore takes a strut
+of its own inside the paragraph and moves itself without `RenderGrid` acting.
+An unnumbered line has no such float, hits step 1, and stays cut.
+
+### Reproduction and candidate fixes
+
+In the investigation's mounted-reader rig
+(`S/evidence/investigation/o876Probe.engines.browser.test.tsx`, 7 cases on
+`long({ length: 1200, paired: true, short: true })`), Chromium 151 and Firefox
+153 cut no opening line in any case under any variant
+(`S/evidence/investigation/summary-rig-chromium.json`,
+`S/evidence/investigation/summary-rig-firefox.json`), while WebKit on main cut
+unnumbered opening lines on pages 2–8 at 24 px (row tops 6.203 px apart), pages
+2–10 at 28 px (16.172 px apart), 12 lines on pages 2, 5 and 8 at 28 px
+unnumbered, and pages 2, 4, 6, 8 and 10 at 40 px phone `en` numbered
+(`S/evidence/investigation/summary-rig-webkit.json`). Offset sweeps and the
+picture probe are in `S/evidence/investigation/summary-reader2-webkit.json`,
+`S/evidence/investigation/summary-reader3-webkit.json`,
+`S/evidence/investigation/summary-probe-long.json`, and
+`S/evidence/investigation/summary-probe-fig-pixels.json`.
+
+Candidates tested in `S/reports/investigation.md` §4 (rig and pixel summaries
+in `S/evidence/investigation/summary-rig-*.json`,
+`S/evidence/investigation/summary-final-css.json`, and
+`S/evidence/investigation/pixdiff-final-*.json`):
+
+| Candidate | WebKit, O876 cases | Rows aligned | Chromium / Firefox | Cost (WebKit unless named) |
+| --- | --- | --- | --- | --- |
+| (a) 1 px padding or border at cell top | Not a fix (cuts remain at 28 px, 40 px, and 18 px phone) | No (4.17–5.17 px apart at 28 px) | Every shot differs; lines shift up to 13–20 px | 1 px per row |
+| (b) `break-inside: avoid` on `.book-flow > .book-row` | 0 in all 7 | Yes | Phone 40 px shifts in Chromium and Firefox (40 → 50 pages) | Phone 40 px 40 → 50 pages, gap 44.06 → 191.92 px; tall rows still cut (30/960 lines) |
+| (c) unsplittable zero-width float on unnumbered opening lines | 0 in all 7 | Yes | Identical | Phone 40 px 40 → 42 pages; 1-layout phone cut (661/10000); opening picture still cut (30/210) |
+| (d) flex rows instead of grid | 0 in all 7 (WebKit treats flex row as unsplittable) | Yes | Firefox long-paragraph layout changes (+1937 px) | As (b): phone 40 px 40 → 50 pages, gap 191.92 px; tall rows still cut (30/960) |
+| (e) non-collapsing box before cell content (`1px/-1px` or zero-height `flow-root`) | 0 in all 7 | Yes | Desktop identical; phone draws bare rule at foot (`S/evidence/investigation/zoom/chromium-e_strut-phone-40-en-p10.png`, `S/evidence/investigation/zoom/firefox-h_e_block-phone-40-en-p1.png`) | Phone 40 px 40 → 42 pages; 1-layout phone cut; fixes opening picture (`S/evidence/investigation/zoom/fig-base.png` vs `S/evidence/investigation/zoom/fig-e2.png`) |
+| (g) block rows on a phone (`display: block` rows, `flow-root` cells at `max-width: 40rem`) | Phone 0 (3 cases); desktop still cut | — | Chromium identical; Firefox 2 px at 1 level | None measured (phone pages unchanged: 10, 40) |
+| (c) or (e) with (g) | 0 in all 7 | Yes | Identical for (c)+(g) | WebKit phone draws bare 2×23 px rule at foot (`S/evidence/investigation/zoom/webkit-g-vs-h_c_block-phone-40-en-p3.png`) |
+| **R**: (e) `flow-root` side by side + (g) on a phone + number `break-inside: avoid` dropped | **0 in all 7; 0 rows apart** | **Yes** | Chromium identical on all 66 investigation shots; Firefox identical except 2 px at 1 level on 5 phone shots | 28 px unnumbered 9 → 10 pages; phone 40 px gap 44.06 → 33.73 px; removes main's bare phone stub (`S/evidence/investigation/zoom/webkit-rc-vs-keep-phone-40-fr-p1.png`) |
+
+### Pinned rows (Task 1) and the selector
+
+Measured on all 8 pinned cases (desktop 24/28 px `en`/`none`; phone 18/40 px
+`en`/`fr`, 12 pages walked, `S/pinned/summary.json`,
+`S/pinned/bare-pixels.json`, `S/pinned/pixdiff-main-vs-R.json`, crops in
+`S/pinned/crops/`, logs `S/logs/pinned-main.log` and `S/logs/pinned-R.log`):
+
+- **Side by side under unconditional R:** a pinned first cell drew a bare start
+  border at every page foot in **Chromium** (20 px at 24 px on pages 1–7, 30 px
+  at 28 px on pages 1–9; 40 or 60 px diff per non-last page) and in **WebKit**
+  (6 px at 24 px on pages 1–7, 16 px at 28 px on pages 1–9). **Firefox** drew
+  none (identical on all 80 shots).
+- **On a phone under R:** no engine painted a bare rule (0 px painted in every
+  case; WebKit's hit test reported hit-only fragments of at most 1 px with 0 px
+  painted).
+- **On main in WebKit:** pinned numbered rows side by side already drew the
+  same 6 px (24 px, pages 1–7) and 16 px (28 px, pages 1–9) bare pin stubs, and
+  phone pinned rows drew 1–26 px bare rules.
+
+That measurement set the selector `.book-flow > .book-row:not([data-pinned]) > .book-cell:not(:empty)::before`
+so Chromium gains no bare rule on pinned rows, and led to Option A (owner
+ruling #3): keeping `.book-flow > .book-row[data-pinned] > .book-cell [data-line]::before { break-inside: avoid }`
+side by side (reset to `break-inside: auto` on a phone) so pinned numbered
+lines stay whole in WebKit with main's stub rather than cutting lines.
+
+### Tests
+
+- `web/tests/bookComparedBreaks.engines.browser.test.tsx` (Chromium, WebKit,
+  Firefox; shared helpers moved to `web/tests/support/pageBreaks.ts` and shared
+  with `bookComparedNumbers.engines.browser.test.tsx`):
+  - **Side by side (1440×900, 5 cases):** 24 px `en`, 24 px `fr`, 28 px `en`,
+    28 px `none`, and 28 px `en` with three editions (`en`, `fr`, `de`), each
+    asserting every cell's opening line sits whole on one page and every row's
+    cells open on the same page within 0.5 px.
+  - **Pictures opening a cell (1440×900, 2 cases):** 28 px and 18 px, a 200 px
+    picture every 9th `fr` block, asserting via per-box `getClientRects()` that
+    each picture renders at its full `offsetHeight` whole on one page (row
+    level is not asserted: a picture moves alone while the other cell may keep
+    its first line on the earlier page). Main's split picture rects and shots
+    are in `S/logs/breaks-t3-diag-rects-webkit.log` and
+    `S/evidence/t3/{webkit,chromium}-18-every-9-120-px-p{2,3}.png`.
+  - **Stacked on a phone (390×844, 5 cases):** 18 px `en` and `fr` (cut guards),
+    and 40 px `en`, `fr`, and `fr` pinned (opening line whole on one page, plus
+    no bare rule of 1 px or more at a page foot, with per-page `ruleX`
+    verification).
+  - **Main's 40 px `fr` phone behaviour differs by mount:** the investigation
+    rig (`S/evidence/investigation/summary-final-css.json`,
+    `S/evidence/investigation/zoom/webkit-rc-vs-keep-phone-40-fr-p1.png`) and
+    Task 1's pinned rig (`S/pinned/summary.json`) saw main WebKit move the
+    numbered `fr` line and draw a bare rule with no cut, whereas Task 2's test
+    mount (`S/logs/breaks-main.junit.xml`, `S/logs/breaks-main-40-try1.log`,
+    `S/logs/breaks-main-40-try2.log`) saw main WebKit cut the numbered `fr`
+    line and draw no bare rule (matching item 4's layout-order sensitivity).
+    Restoring `.book-cell [data-line]::before { break-inside: avoid }` on top
+    of R reproduced the 23 px bare rule and failed both 40 px `fr` rule tests
+    (`S/logs/breaks-R-keepavoid-check.log`).
+  - On main's CSS in WebKit, 16 of 22 tests fail (`S/logs/breaks-t3-main.junit.xml`,
+    44 passed, 6 skipped across all 3 engines). On the branch, 60 passed and 6
+    skipped across all 3 engines (`S/logs/fix-wave-bookComparedBreaks.log`).
+    Hand-defect verification D1–D9 is in `S/logs/t4-defects.json`.
+- `web/tests/bookStyles.browser.test.tsx` (Chromium): under
+  `book.css on editions compared on a phone`, `keeps an empty cell empty with
+  no opening box` (an empty cell matches `:empty`, skips the side-by-side
+  `::before` box via `:not(:empty)` with `content: none`, and draws no rule on
+  a phone) and `keeps a stacked cell's last end margin inside it` (`flow-root`
+  keeps the last paragraph's end margin inside the cell); both pass on main
+  and fail under hand defects D6, D9, and removing `:not(:empty)`
+  (`S/logs/t4-defects.json`, `S/logs/review-fix-defect-notempty.log`,
+  `S/logs/review-fix-bookStyles.log`).
+- `web/tests/bookPlace.browser.test.tsx` (Chromium): scoped its test-only
+  `sized` rule `.book-figure { break-before: column }` to
+  `.book-text[data-paged]:not([data-compared]) .book-figure`, because no
+  production stylesheet sets `break-before` on `.book-figure`, a forced break
+  inside a compared cell overrides `break-after: avoid` and splits the cell
+  after `::before`, and the fixture's 620 px figure already moves its whole
+  compared row (`S/logs/t4-hyp2-bookPlace-full.log`, 523/523 passed).
+
+### Parity (Task 5)
+
+68 shots per engine — 66 standard (48 paged, 2 scrolled, 16 pinned) plus 2
+`long-word-phone-40` — main at merge base against the branch
+(`S/parity/json/parity.json`, diff sheets `S/parity/diffs/`, logs
+`S/logs/parity-{main,branch,compare}.log`):
+
+- **Chromium:** 64/66 standard shots exact 0-px match; 2 shots
+  (`paged-phone-40-en-p2`, `paged-phone-40-both-p2`) differ by 1 pixel at 1/255
+  channel level (`28` vs `29` at `(349, 197)`, glyph anti-aliasing edge);
+  desktop pinned 8/8 exact; scrolled 2/2 exact.
+- **Firefox:** 52/66 standard shots exact 0-px match; desktop pinned 8/8 exact;
+  scrolled 2/2 exact; 14/16 phone-40 shots differ because `#436` turned
+  `data-indent` on by default, causing `short: true` paragraphs to wrap onto 2
+  lines at 40 px on a 390 px phone: on main (grid) Firefox moved each 2-line
+  cell whole, whereas on the branch (`display: block` / `flow-root`) Firefox
+  cleanly fragments the 2-line cells across breaks with no line cut and no bare
+  rule.
+- **WebKit:** 55/66 standard shots exact 0-px match; all 11 nonzero standard
+  shots are main-defect fixes (desktop 18 px `en` p2–p4 aligning `fr` level
+  with `en`; desktop 18 px `none` p2–p4 moving straddling rows whole; phone
+  18 px `none` p2–p4 snapping page tops to `y = 40`; phone 40 px `none` p2
+  moving row 3 whole; `pinned-phone-40-en-p4` removing main's 2×6 px bare pin
+  stub); desktop pinned 8/8 exact; scrolled 2/2 exact.
+- **`long-word-phone-40` (2/2 nonzero in all 3 engines):** with `'x'.repeat(45)`
+  (unbreakable under `#436`'s `hyphens: auto`), on main (grid) the long word
+  widens row 2's `1fr` track so neighbouring cells in that row also widen and
+  spill past page 1's right edge onto page 2; on the branch (block),
+  neighbouring cells wrap cleanly inside the column width and only the
+  45-letter word itself overflows.
+
+### Tall rows in the reader (Task 6)
+
+Full-book walk (`reachedEnd = true` on all 14 runs) of `(i)`
+`long({ length: 12000, paired: true })` (21 normal rows), `(ii)` side by side
+at 1440×900 with blocks 10–12 expanded to 4,147 (`en`) / 4,259 (`fr`) chars,
+and `(iii)` stacked at 390×844, 18 px with the same tall blocks
+(`S/tall-rows/{firefox,chromium,webkit}/{main,branch}/*.json`, screenshots in
+`S/tall-rows/`, logs `S/logs/tall-rows-{main,branch}.log`):
+
+- **Side by side `(i)` in Firefox (18 px, 11 pages; 28 px, 21 pages):** 0 lines
+  past foot and 0 never shown on both main and branch.
+- **Side by side `(ii)` in Firefox:** reproduces identically on main and branch
+  (unfragmented grid rows) — **186** lines past foot and never shown across
+  blocks 10–12 at 18 px (pages 6–8, 31 per cell) and **381** lines at 28 px
+  (pages 11–13, 64 `en` + 63 `fr` per row).
+- **Stacked phone `(iii)` at 390×844, 18 px:** fixes O849's recorded stacked
+  iPhone case completely in **Firefox** (**468** lines past foot and never
+  shown on main, pages 21–26 of 42 → **0** on branch, 43 pages, tall rows
+  fragmenting cleanly across 8–9 pages each), leaves **Chromium** at **0** on
+  both arms (43 pages), and removes all **7** stacked straddles in **WebKit**
+  (main: 1 past foot on page 43 + 6 above top on pages 33–37 and 43, 6 never
+  shown → **0** on branch, 45 pages).
+
+### What looks different and what is not measured
+
+- **What looks different:** in WebKit, opening lines move whole past page
+  breaks, side-by-side rows start level, the phone's bare rule is gone, and a
+  picture opening a cell goes whole while its row may split (the other cell
+  keeping its first line on the earlier page); at 28 px with neither edition
+  numbered the book is 10 pages in WebKit where main's was 9
+  (`S/evidence/investigation/summary-final-css.json`, `S/pinned/summary.json`);
+  in Firefox on a phone, multi-line cells and tall rows now fragment across
+  breaks instead of moving whole or clipping at the foot. No `/book` change, no
+  dependency change and no cache version change.
+- **Not measured:** right-to-left text, and three or more columns outside the
+  tests (`bookComparedBreaks.engines.browser.test.tsx` tests a 3-column desktop
+  case; parity and tall-row rigs are 2-column).
+
+### Rulings (`S/rulings.md`)
+
+1. **2026-12-13 (owner):** adopt candidate R, measure pinned rows first and
+   exclude them if they draw a bare border in any engine, and check Firefox's
+   tall-row overflow in the reader.
+2. **2026-12-13 (owner):** subagent-driven execution.
+3. **2026-12-17 (owner, Option A):** keep
+   `.book-flow > .book-row[data-pinned] > .book-cell [data-line]::before { break-inside: avoid }`
+   outside the phone media block so side-by-side pinned numbered lines stay
+   whole in WebKit (keeping main's 6–16 px bare pin stub rather than cutting
+   lines), reset to `break-inside: auto` on a phone.
+4. **2026-12-17 (owner):** narrow O849 in place in `docs/status.md` (keep O849
+   open for side-by-side grid rows taller than a page; note that O876 fixed
+   stacked phone rows via `display: block`; no new O-number).

@@ -148,8 +148,8 @@ export function chapters({
  * with it block by block and sentence by sentence, to read interlinear or
  * compared. A paragraph runs on over pages, or with `short` is a few
  * words, so that compared a row of it and its counterpart is shorter than a
- * page at the largest text on the narrowest phone: Firefox breaks no row
- * across pages, so a longer one there runs on below its page unseen.
+ * page even at large text: side by side, Firefox breaks no grid row across
+ * pages, so a taller one runs on below its page unseen (O849).
  */
 export function long({
   language = 'en',
