@@ -495,6 +495,7 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
     public let offeredPosition: ReadingProgress
     public let offeredSaveID: String
     public let answerPositions: [PositionSaveAnswerEntry]
+    public let seqFloor: Int64
 
     public init(
         volumeID: String,
@@ -502,7 +503,8 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
         refusedEditionKey: String,
         offeredPosition: ReadingProgress,
         offeredSaveID: String,
-        answerPositions: [PositionSaveAnswerEntry]
+        answerPositions: [PositionSaveAnswerEntry],
+        seqFloor: Int64 = 0
     ) {
         self.volumeID = volumeID
         self.sourceID = sourceID
@@ -510,5 +512,27 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
         self.offeredPosition = offeredPosition
         self.offeredSaveID = offeredSaveID
         self.answerPositions = answerPositions
+        self.seqFloor = seqFloor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case volumeID
+        case sourceID
+        case refusedEditionKey
+        case offeredPosition
+        case offeredSaveID
+        case answerPositions
+        case seqFloor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.volumeID = try container.decode(String.self, forKey: .volumeID)
+        self.sourceID = try container.decode(String.self, forKey: .sourceID)
+        self.refusedEditionKey = try container.decode(String.self, forKey: .refusedEditionKey)
+        self.offeredPosition = try container.decode(ReadingProgress.self, forKey: .offeredPosition)
+        self.offeredSaveID = try container.decode(String.self, forKey: .offeredSaveID)
+        self.answerPositions = try container.decode([PositionSaveAnswerEntry].self, forKey: .answerPositions)
+        self.seqFloor = try container.decodeIfPresent(Int64.self, forKey: .seqFloor) ?? 0
     }
 }

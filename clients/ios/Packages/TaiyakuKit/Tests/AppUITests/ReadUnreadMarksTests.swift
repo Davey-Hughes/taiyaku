@@ -1168,6 +1168,66 @@ struct ReadUnreadMarksTests {
         #expect(afterURL.serverReadState == nil)
         #expect(afterURL.remoteWorkID == nil)
     }
+
+    @Test("In-flight library mark response from previous account on same URL is dropped on credential swap")
+    func testInFlightLibraryMarkDroppedOnCredentialSwap() async throws {
+        let server = LibraryMarksServerStub()
+        let defaults = EphemeralUserDefaults(prefix: "taiyaku.marks.epoch")
+        defer { defaults.cleanup() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: defaults.defaults,
+            urlSession: URLSession(configuration: config),
+            progressSyncDebounceInterval: .milliseconds(1)
+        )
+        await env.storedPathRewrite?.value
+        let source = Source(
+            id: "taiyaku-1",
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://\(server.host)")!
+        )
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+        let (_, volume) = try seedSeriesAndVolume(in: env, source: source, remoteWorkID: 77, serverReadState: .unread)
+
+        let (markStarted, markStartedCont) = AsyncStream<Void>.makeStream()
+        let allowMarkReply = DispatchSemaphore(value: 0)
+        server.setMarkStatus(404)
+        server.setBeforeMarkResponse { _ in
+            markStartedCont.yield()
+            _ = allowMarkReply.wait(timeout: .now() + 5)
+        }
+
+        env.markVolume(volume, completed: true)
+        var iter = markStarted.makeAsyncIterator()
+        _ = await iter.next()
+
+        // Switch credentials on the same baseURL while Account A's 404 mark response is in flight.
+        _ = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: source.name,
+            baseURL: source.baseURL,
+            sourceCredentials: .basic(username: "bob", password: "pwB"),
+            replaceCredentials: true
+        )
+        allowMarkReply.signal()
+        await env.waitForPendingProgressSyncs()
+
+        // Account A's 404 must not mark the source as legacy-marks or send a fallback PUT for Account B.
+        #expect(server.puts.isEmpty)
+        server.setBeforeMarkResponse(nil)
+        server.setMarkStatus(204)
+        server.resetLogs()
+        try env.catalogStore.setServerReadState(.unread, forVolumeID: volume.id)
+        env.markVolume(volume, completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(server.marks.count == 1)
+        #expect(server.puts.isEmpty)
+    }
 }
 
 @Suite("Live server read/unread marks", .serialized)

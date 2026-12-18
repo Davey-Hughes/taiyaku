@@ -710,6 +710,8 @@ public struct TaiyakuReaderPreparation: Sendable {
     public let usesCheckedSaves: Bool
     /// Persisted/detected conflict offers keyed by the edition whose waiting turn conflicted.
     public let pendingOffersByEdition: [String: PendingPositionOffer]
+    /// Highest confirmed save sequence observed when reading server positions for this preparation.
+    public let observationSeqFloor: Int64
 
     public var didAdoptRemoteProgress: Bool {
         !adoptedProgress.isEmpty
@@ -753,7 +755,8 @@ public struct TaiyakuReaderPreparation: Sendable {
         unmappedEditionKeys: Set<String>,
         remotePositions: [TaiyakuPositionDTO] = [],
         usesCheckedSaves: Bool = false,
-        pendingOffersByEdition: [String: PendingPositionOffer] = [:]
+        pendingOffersByEdition: [String: PendingPositionOffer] = [:],
+        observationSeqFloor: Int64 = 0
     ) {
         self.detail = detail
         self.comicEditions = comicEditions
@@ -769,6 +772,7 @@ public struct TaiyakuReaderPreparation: Sendable {
         self.remotePositions = remotePositions
         self.usesCheckedSaves = usesCheckedSaves
         self.pendingOffersByEdition = pendingOffersByEdition
+        self.observationSeqFloor = observationSeqFloor
     }
 }
 
@@ -1297,6 +1301,8 @@ public final class AppEnvironment {
     @ObservationIgnored private var interruptedOPDSRefreshes: Set<String> = []
     /// Counts the edits of each source. A new password leaves the stored source as it was.
     @ObservationIgnored private let sourceRevisions = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+    /// Bumped when a source is deleted or changes URL, kind, or credentials so in-flight responses drop.
+    @ObservationIgnored private var sourceSessionEpoch: [String: UInt64] = [:]
     @ObservationIgnored private let taiyakuCatalogWriteOrder = OSAllocatedUnfairLock<
         (nextTicket: UInt64, latestCommitted: [String: UInt64])
     >(initialState: (0, [:]))
@@ -2192,6 +2198,8 @@ public final class AppEnvironment {
                 )
             }
             if urlOrKindChanged || (replaceCredentials && credentialsActuallyChanged) {
+                sourceSessionEpoch[source.id, default: 0] &+= 1
+                cancelProgressSyncTasks(forSourceID: source.id)
                 // The choices for an OPDS library are never sent, and the next refresh tells whose they are.
                 let isSameOPDSLibrary = previous.kind == .opds && kind == .opds
                 let sameBasicUsername: Bool
@@ -2234,8 +2242,12 @@ public final class AppEnvironment {
             }
         }
         let previousAuthHeader = authHeader(for: source)
+        let matchingSyncKeys = progressSyncKeys(forSourceID: source.id)
+        let matchingMemoryVolumeIDs = syncMemoryVolumeIDs(forSourceID: source.id)
         // Until this succeeds the source stays, and needs its refresh and its password.
         try catalogStore.deleteSource(id: source.id)
+        sourceSessionEpoch[source.id, default: 0] &+= 1
+        cancelProgressSyncTasks(matchingKeys: matchingSyncKeys)
         endWorkOnSource(id: source.id)
         formerAddresses[source.id] = nil
         clearServerMove(ofSourceID: source.id)
@@ -2248,14 +2260,13 @@ public final class AppEnvironment {
         }
         coverCache.removeEntries(forSourceID: source.id)
         removeEPUBCache(forSourceID: source.id)
-        clearWorkDetailCache(for: source.id)
+        clearWorkDetailCache(for: source.id, knownVolumeIDs: matchingMemoryVolumeIDs)
         oldServerSources.remove(source.id)
         checkedSaveSources.remove(source.id)
         legacyMarksSources.remove(source.id)
-        clearSyncMemory(forSourceID: source.id)
+        clearSyncMemory(forSourceID: source.id, knownVolumeIDs: matchingMemoryVolumeIDs)
         try? progressStore.clearCheckedSaveState(forSourceID: source.id, resetPendingKnewToEmpty: false)
         directionCoordinator.removeSource(sourceID: source.id)
-        unshownPositions = unshownPositions.filter { !$0.hasPrefix("\(source.id):work:") }
         reloadFromStore()
     }
 
@@ -2278,6 +2289,73 @@ public final class AppEnvironment {
 
     private func sourceRevision(for id: String) -> Int? {
         sourceRevisions.withLock { $0[id] }
+    }
+
+    private func sessionEpoch(for sourceID: String) -> UInt64 {
+        sourceSessionEpoch[sourceID] ?? 0
+    }
+
+    private func volumeID(fromSyncKey key: String) -> String? {
+        key.split(separator: "\0", maxSplits: 1).first.map(String.init)
+    }
+
+    private func matchingVolumeIDs(forSourceID sourceID: String, from candidateVolumeIDs: [String]) -> Set<String> {
+        let unique = Set(candidateVolumeIDs)
+        guard !unique.isEmpty else { return [] }
+        let workPrefix = "\(sourceID):work:"
+        let volPrefix = "\(sourceID):vol:"
+        var matched: Set<String> = []
+        var unprefixed: [String] = []
+        for volumeID in unique {
+            if volumeID.hasPrefix(workPrefix) || volumeID.hasPrefix(volPrefix) {
+                matched.insert(volumeID)
+            } else {
+                unprefixed.append(volumeID)
+            }
+        }
+        if !unprefixed.isEmpty,
+           let sourceIDByVolumeID = try? catalogStore.fetchSourceIDs(forVolumeIDs: unprefixed)
+        {
+            for volumeID in unprefixed where sourceIDByVolumeID[volumeID] == sourceID {
+                matched.insert(volumeID)
+            }
+        }
+        return matched
+    }
+
+    private func syncMemoryVolumeIDs(forSourceID sourceID: String) -> Set<String> {
+        var candidates: [String] = []
+        candidates.append(contentsOf: sentPositions.keys.compactMap(volumeID(fromSyncKey:)))
+        candidates.append(contentsOf: turnBaselines.keys.compactMap(volumeID(fromSyncKey:)))
+        candidates.append(contentsOf: latestPositionTimes.keys.compactMap(volumeID(fromSyncKey:)))
+        candidates.append(contentsOf: unshownPositions.compactMap(volumeID(fromSyncKey:)))
+        candidates.append(contentsOf: confirmedSends.keys)
+        candidates.append(contentsOf: workDetailCache.keys)
+        return matchingVolumeIDs(forSourceID: sourceID, from: candidates)
+    }
+
+    private func progressSyncKeys(forSourceID sourceID: String) -> Set<String> {
+        let allKeys = Set(progressSyncTasks.keys).union(pendingRowSends.keys)
+        guard !allKeys.isEmpty else { return [] }
+        let matchedVolumeIDs = matchingVolumeIDs(
+            forSourceID: sourceID,
+            from: allKeys.compactMap(volumeID(fromSyncKey:))
+        )
+        return Set(allKeys.filter { key in
+            volumeID(fromSyncKey: key).map(matchedVolumeIDs.contains) ?? false
+        })
+    }
+
+    private func cancelProgressSyncTasks(matchingKeys keys: Set<String>) {
+        for key in keys {
+            progressSyncTasks.removeValue(forKey: key)?.cancel()
+            pendingRowSends[key]?.cancel()
+            progressSyncGeneration[key] = (progressSyncGeneration[key] ?? 0) &+ 1
+        }
+    }
+
+    private func cancelProgressSyncTasks(forSourceID sourceID: String) {
+        cancelProgressSyncTasks(matchingKeys: progressSyncKeys(forSourceID: sourceID))
     }
 
     private func nextTaiyakuCatalogTicket() -> UInt64 {
@@ -2720,9 +2798,15 @@ public final class AppEnvironment {
         isRefreshing = activeRefreshCount > 0
     }
 
-    private func clearWorkDetailCache(for sourceID: String) {
+    private func clearWorkDetailCache(for sourceID: String, knownVolumeIDs: Set<String> = []) {
+        let matchedVolumeIDs = knownVolumeIDs.union(
+            matchingVolumeIDs(forSourceID: sourceID, from: Array(workDetailCache.keys))
+        )
         let workPrefix = "\(sourceID):work:"
-        workDetailCache = workDetailCache.filter { !$0.key.hasPrefix(workPrefix) }
+        let volPrefix = "\(sourceID):vol:"
+        workDetailCache = workDetailCache.filter { key, _ in
+            !matchedVolumeIDs.contains(key) && !key.hasPrefix(workPrefix) && !key.hasPrefix(volPrefix)
+        }
     }
 
     /// Refreshes a single source and surfaces any sync failure: an OPDS source's in `refreshNotices`,
@@ -3616,7 +3700,8 @@ public final class AppEnvironment {
         sourceID: String? = nil,
         seriesID: String? = nil,
         refreshUI: Bool = false,
-        debounceSync: Bool = true
+        debounceSync: Bool = true,
+        mayHaveArrived: Bool = false
     ) {
         let resolvedSourceID = sourceID
         let source = resolvedSourceID.flatMap { self.source(id: $0) }
@@ -3632,7 +3717,7 @@ public final class AppEnvironment {
             metadata = PendingProgressSaveMetadata(
                 saveID: saveID,
                 turnKnew: turnKnew,
-                mayHaveArrived: false,
+                mayHaveArrived: mayHaveArrived,
                 anchor: anchor,
                 saveSeq: saveSeq
             )
@@ -3718,6 +3803,12 @@ public final class AppEnvironment {
         totalPages: Int,
         finalChapterIndex: Int?
     ) {
+        // Record an active offer as seen before clearing so moving on settles the offer across editions.
+        activeReaderSession(
+            for: volume.id,
+            editionKey: editionKey,
+            mediaKind: mediaKind
+        )?.clearOfferForCompletion(editionKey: editionKey, markingDrawn: true)
         // Finishing settles the volume: no position another device left can be further on.
         overruleServerPosition(volumeID: volume.id, editionKey: editionKey)
 
@@ -3784,6 +3875,7 @@ public final class AppEnvironment {
         progressSyncTasks[syncKey]?.cancel()
         let generation = (progressSyncGeneration[syncKey] ?? 0) &+ 1
         progressSyncGeneration[syncKey] = generation
+        let expectedEpoch = sessionEpoch(for: source.id)
 
         let delay = debounce ? progressSyncDebounceInterval : .zero
 
@@ -3795,7 +3887,8 @@ public final class AppEnvironment {
             _ = await self?.pendingRowSends[syncKey]?.value
             guard let self,
                   !Task.isCancelled,
-                  self.progressSyncGeneration[syncKey] == generation
+                  self.progressSyncGeneration[syncKey] == generation,
+                  self.sessionEpoch(for: source.id) == expectedEpoch
             else {
                 return
             }
@@ -3804,6 +3897,7 @@ public final class AppEnvironment {
                 progress,
                 for: source,
                 expectedGeneration: generation,
+                expectedEpoch: expectedEpoch,
                 // A send scheduled before the app left the foreground can wake long after another device read on.
                 reconcilingFirst: reconcilingFirst
                     || self.progressHolds[progress.volumeID] != nil
@@ -3839,6 +3933,7 @@ public final class AppEnvironment {
         }
 
         cancelAllVolumeProgressWork(volumeID: volume.id, extraEditions: volume.editions + resolvedVolume.editions)
+        activeReaderSession(for: volume.id)?.clearOfferForCompletion(editionKey: nil)
         libraryMarkTasks[volume.id]?.cancel()
         let generation = (libraryMarkGeneration[volume.id] ?? 0) &+ 1
         libraryMarkGeneration[volume.id] = generation
@@ -3868,6 +3963,7 @@ public final class AppEnvironment {
         reloadFromStore()
 
         let revision = sourceRevision(for: source.id)
+        let expectedEpoch = sessionEpoch(for: source.id)
         let volumePrefix = "\(volume.id)\0"
         libraryMarkTasks[volume.id] = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -3887,7 +3983,8 @@ public final class AppEnvironment {
             }
             guard !Task.isCancelled,
                   self.libraryMarkGeneration[volume.id] == generation,
-                  self.sourceRevision(for: source.id) == revision
+                  self.sourceRevision(for: source.id) == revision,
+                  self.sessionEpoch(for: source.id) == expectedEpoch
             else {
                 return
             }
@@ -3897,7 +3994,8 @@ public final class AppEnvironment {
                 source: source,
                 isUserTap: true,
                 expectedGeneration: generation,
-                revision: revision
+                revision: revision,
+                expectedEpoch: expectedEpoch
             )
         }
     }
@@ -3913,6 +4011,7 @@ public final class AppEnvironment {
         let editionKey = targetEdition?.key ?? "default"
         // A reader that closed a moment ago may still be comparing positions, and must not undo the mark.
         overruleServerPosition(volumeID: volume.id, editionKey: editionKey)
+        activeReaderSession(for: volume.id, editionKey: editionKey)?.clearOfferForCompletion(editionKey: editionKey)
 
         let isBook = (targetEdition?.mediaKind ?? volume.mediaKind) == .epub
         let knownTotalPages = targetEdition?.pageCount ?? volume.progress?.totalPages ?? 0
@@ -3981,6 +4080,7 @@ public final class AppEnvironment {
     }
 
     private func runPendingLibraryMarkFlush(forSourceID sourceID: String, revision: Int?) async {
+        let expectedEpoch = sessionEpoch(for: sourceID)
         while true {
             let activeVolumeIDs = libraryMarkSourceByVolume.compactMap { $0.value == sourceID ? $0.key : nil }
             let markTasks = activeVolumeIDs.compactMap { libraryMarkTasks[$0] }
@@ -3996,7 +4096,11 @@ public final class AppEnvironment {
             }
         }
 
-        guard sourceRevision(for: sourceID) == revision else { return }
+        guard sourceRevision(for: sourceID) == revision,
+              sessionEpoch(for: sourceID) == expectedEpoch
+        else {
+            return
+        }
         let allSources = (try? catalogStore.fetchSources()) ?? sources
         guard let source = allSources.first(where: { $0.id == sourceID && $0.kind == .taiyaku }),
               !hasMoved(source),
@@ -4014,6 +4118,7 @@ public final class AppEnvironment {
         for queued in pendingMarks {
             guard !Task.isCancelled,
                   sourceRevision(for: sourceID) == revision,
+                  sessionEpoch(for: sourceID) == expectedEpoch,
                   !hasMoved(source)
             else {
                 break
@@ -4038,7 +4143,8 @@ public final class AppEnvironment {
                 source: source,
                 isUserTap: false,
                 expectedGeneration: nil,
-                revision: revision
+                revision: revision,
+                expectedEpoch: expectedEpoch
             )
             if outcome == .unreachable {
                 break
@@ -4053,10 +4159,12 @@ public final class AppEnvironment {
         isUserTap: Bool,
         expectedGeneration: UInt64?,
         revision: Int?,
+        expectedEpoch: UInt64,
         didRetryConflict: Bool = false
     ) async -> LibraryMarkSendOutcome {
         guard !hasMoved(source),
               sourceRevision(for: source.id) == revision,
+              sessionEpoch(for: source.id) == expectedEpoch,
               let baseURL = source.baseURL
         else {
             return .completed
@@ -4095,7 +4203,9 @@ public final class AppEnvironment {
         inFlightLibraryMarkSends[mark.volumeID] = InFlightLibraryMarkSend(id: sendID, task: sendTask)
         await sendTask.value
 
-        guard sourceRevision(for: source.id) == revision else {
+        guard sourceRevision(for: source.id) == revision,
+              sessionEpoch(for: source.id) == expectedEpoch
+        else {
             return .completed
         }
 
@@ -4135,6 +4245,7 @@ public final class AppEnvironment {
                     isUserTap: true,
                     expectedGeneration: expectedGeneration,
                     revision: revision,
+                    expectedEpoch: expectedEpoch,
                     didRetryConflict: true
                 )
             }
@@ -4150,7 +4261,13 @@ public final class AppEnvironment {
                         ? "\(source.name): Could not update read status."
                         : "\(source.name): \(detail)"
                 }
-                await refreshAfterDroppedMark(volumeID: mark.volumeID, volume: volume, source: source, revision: revision)
+                await refreshAfterDroppedMark(
+                    volumeID: mark.volumeID,
+                    volume: volume,
+                    source: source,
+                    revision: revision,
+                    expectedEpoch: expectedEpoch
+                )
             }
             return .completed
 
@@ -4170,7 +4287,13 @@ public final class AppEnvironment {
                         ? "\(source.name): Could not update read status."
                         : "\(source.name): \(detail)"
                 }
-                await refreshAfterDroppedMark(volumeID: mark.volumeID, volume: volume, source: source, revision: revision)
+                await refreshAfterDroppedMark(
+                    volumeID: mark.volumeID,
+                    volume: volume,
+                    source: source,
+                    revision: revision,
+                    expectedEpoch: expectedEpoch
+                )
             }
             return .completed
 
@@ -4186,9 +4309,14 @@ public final class AppEnvironment {
         volumeID: String,
         volume: Volume?,
         source: Source,
-        revision: Int?
+        revision: Int?,
+        expectedEpoch: UInt64
     ) async {
-        guard sourceRevision(for: source.id) == revision else { return }
+        guard sourceRevision(for: source.id) == revision,
+              sessionEpoch(for: source.id) == expectedEpoch
+        else {
+            return
+        }
         let resolvedVolume = volume ?? (try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
         if let resolvedVolume,
            let matchedSeries = (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true))?
@@ -4209,7 +4337,9 @@ public final class AppEnvironment {
                 timestamp: Date(),
                 syncPendingFirst: false
             )
-            if sourceRevision(for: source.id) == revision {
+            if sourceRevision(for: source.id) == revision,
+               sessionEpoch(for: source.id) == expectedEpoch
+            {
                 reloadFromStore()
             }
         }
@@ -4262,31 +4392,74 @@ public final class AppEnvironment {
         await task.value
     }
 
+    private func shouldDeferSyncForActiveHold(
+        volumeID: String,
+        isCompleted: Bool,
+        mayHaveArrived: Bool
+    ) -> Bool {
+        guard progressHolds[volumeID] != nil else { return false }
+        guard let openSession = activeReaderSession(for: volumeID),
+              openSession.isUnreadHold,
+              openSession.serverCheck == nil
+        else {
+            return true
+        }
+        // An unattempted finish omits `knew`; hold it during `.unread` until `checkServer` settles.
+        return isCompleted && !mayHaveArrived
+    }
+
     private func runPendingProgressSync(forSourceID sourceID: String) async {
+        // Capture the source's address before any awaits so a move or deletion stops this pass,
+        // while a credential update on the same address continues remaining rows with the new epoch.
+        let startingSource = ((try? catalogStore.fetchSources()) ?? sources)
+            .first(where: { $0.id == sourceID && $0.kind == .taiyaku })
+
         // Flush queued read/unread marks before checking unsynced turns so mark-only queues still send
         // and unread clears land before any subsequent page-turn PUT.
         await flushPendingLibraryMarks(forSourceID: sourceID)
+        guard !Task.isCancelled else { return }
+
+        guard let startingSource,
+              let initialSource = ((try? catalogStore.fetchSources()) ?? sources)
+                  .first(where: { $0.id == sourceID && $0.kind == .taiyaku }),
+              !hasMoved(startingSource)
+        else {
+            return
+        }
 
         guard let unsynced = try? progressStore.fetchUnsyncedStoredProgress(), !unsynced.isEmpty else {
             return
         }
 
-        let allSources = (try? catalogStore.fetchSources()) ?? sources
-        guard let source = allSources.first(where: { $0.id == sourceID && $0.kind == .taiyaku }) else {
-            return
-        }
         let sourceIDByVolumeID = (try? catalogStore.fetchSourceIDs(forVolumeIDs: unsynced.map(\.progress.volumeID))) ?? [:]
         let pendingForSource = unsynced.filter { stored in
-            sourceIDByVolumeID[stored.progress.volumeID] == source.id
-                || stored.progress.volumeID.hasPrefix("\(source.id):work:")
+            sourceIDByVolumeID[stored.progress.volumeID] == initialSource.id
+                || stored.progress.volumeID.hasPrefix("\(initialSource.id):work:")
         }
         guard !pendingForSource.isEmpty else { return }
 
-        var didAdoptServerPosition = false
+        var lastAdoptedEpoch: UInt64?
         pendingLoop: for stored in pendingForSource {
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled,
+                  !hasMoved(initialSource),
+                  let currentSource = ((try? catalogStore.fetchSources()) ?? sources)
+                      .first(where: { $0.id == sourceID && $0.kind == .taiyaku })
+            else {
+                break
+            }
             let entry = stored.progress
             if (try? catalogStore.hasPendingLibraryMark(volumeID: entry.volumeID)) == true {
+                continue
+            }
+            let currentStored = (try? progressStore.fetchUnsyncedStoredProgress(
+                volumeID: entry.volumeID,
+                editionKey: entry.editionKey
+            )) ?? stored
+            if shouldDeferSyncForActiveHold(
+                volumeID: entry.volumeID,
+                isCompleted: currentStored.progress.isCompleted,
+                mayHaveArrived: currentStored.metadata.mayHaveArrived
+            ) {
                 continue
             }
             let syncKey = "\(entry.volumeID)\0\(entry.editionKey)"
@@ -4294,41 +4467,47 @@ public final class AppEnvironment {
                 while let inFlight = progressSyncTasks[syncKey] {
                     await inFlight.value
                 }
+                guard !Task.isCancelled, !hasMoved(initialSource) else { break }
                 continue
             }
             if activeReaderSession(for: entry.volumeID)?.offer != nil {
                 continue
             }
-            if !oldServerSources.contains(source.id),
-               !stored.metadata.isPreUpgrade,
-               !(entry.isCompleted && !stored.metadata.mayHaveArrived),
+            if !oldServerSources.contains(currentSource.id),
+               !currentStored.metadata.isPreUpgrade,
+               !(currentStored.progress.isCompleted && !currentStored.metadata.mayHaveArrived),
                let offers = try? progressStore.fetchPendingOffers(volumeID: entry.volumeID),
                offers.contains(where: { $0.refusedEditionKey == entry.editionKey })
             {
                 continue
             }
+            let rowEpoch = sessionEpoch(for: sourceID)
             let expectedGeneration = progressSyncGeneration[syncKey] ?? 0
             let send = Task {
                 await syncProgressEntry(
-                    entry,
-                    for: source,
+                    currentStored.progress,
+                    for: currentSource,
                     expectedGeneration: expectedGeneration,
+                    expectedEpoch: rowEpoch,
                     reconcilingFirst: true
                 )
             }
             pendingRowSends[syncKey] = send
             let outcome = await send.value
             pendingRowSends[syncKey] = nil
+            if hasMoved(initialSource) || self.source(id: sourceID) == nil {
+                break
+            }
             switch outcome {
             case .done(let adopted):
-                if adopted {
-                    didAdoptServerPosition = true
+                if adopted && sessionEpoch(for: sourceID) == rowEpoch {
+                    lastAdoptedEpoch = rowEpoch
                 }
             case .unreachable:
                 break pendingLoop
             }
         }
-        if didAdoptServerPosition {
+        if let lastAdoptedEpoch, !hasMoved(initialSource), sessionEpoch(for: sourceID) == lastAdoptedEpoch {
             reloadFromStore()
         }
     }
@@ -4344,10 +4523,14 @@ public final class AppEnvironment {
         _ entry: ReadingProgress,
         for source: Source,
         expectedGeneration: UInt64,
+        expectedEpoch: UInt64,
         reconcilingFirst: Bool,
         resendCount: Int = 0
     ) async -> ProgressSyncOutcome {
-        guard !hasMoved(source), let baseURL = source.baseURL else {
+        guard !hasMoved(source),
+              sessionEpoch(for: source.id) == expectedEpoch,
+              let baseURL = source.baseURL
+        else {
             return .done(adoptedServerPosition: false)
         }
         let syncKey = "\(entry.volumeID)\0\(entry.editionKey)"
@@ -4360,19 +4543,28 @@ public final class AppEnvironment {
         // clears server editions first; hold the PUT if the mark still cannot flush.
         while let markTask = libraryMarkTasks[entry.volumeID] {
             await markTask.value
-            guard !Task.isCancelled, (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration else {
+            guard !Task.isCancelled,
+                  sessionEpoch(for: source.id) == expectedEpoch,
+                  (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
+            else {
                 return .done(adoptedServerPosition: false)
             }
         }
         while let markSend = inFlightLibraryMarkSends[entry.volumeID] {
             await markSend.task.value
-            guard !Task.isCancelled, (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration else {
+            guard !Task.isCancelled,
+                  sessionEpoch(for: source.id) == expectedEpoch,
+                  (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
+            else {
                 return .done(adoptedServerPosition: false)
             }
         }
         if (try? catalogStore.hasPendingLibraryMark(volumeID: entry.volumeID)) == true {
             await flushPendingLibraryMarks(forSourceID: source.id)
-            guard !Task.isCancelled, (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration else {
+            guard !Task.isCancelled,
+                  sessionEpoch(for: source.id) == expectedEpoch,
+                  (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
+            else {
                 return .done(adoptedServerPosition: false)
             }
             if (try? catalogStore.hasPendingLibraryMark(volumeID: entry.volumeID)) == true {
@@ -4387,6 +4579,13 @@ public final class AppEnvironment {
         }
         var progress = initialStored.progress
         var metadata = initialStored.metadata
+        if shouldDeferSyncForActiveHold(
+            volumeID: progress.volumeID,
+            isCompleted: progress.isCompleted,
+            mayHaveArrived: metadata.mayHaveArrived
+        ) || activeReaderSession(for: progress.volumeID)?.offer != nil {
+            return .done(adoptedServerPosition: false)
+        }
         let slug = TaiyakuClient.workSlug(fromVolumeID: progress.volumeID, sourceID: source.id)
         let initialAuthHeader = authHeader(for: source)
         let client = TaiyakuClient(
@@ -4395,19 +4594,23 @@ public final class AppEnvironment {
             session: customURLSession
         )
 
-        let detailWasCached = workDetailCache[progress.volumeID] != nil
+        var detailWasCached = workDetailCache[progress.volumeID] != nil
         var detail: TaiyakuWorkDetail
         do {
             guard let fetched = try await fetchWorkDetailCached(
                 volumeID: progress.volumeID,
                 slug: slug,
                 source: source,
-                client: client
+                client: client,
+                expectedEpoch: expectedEpoch
             ) else {
                 return .done(adoptedServerPosition: false)
             }
             detail = fetched
         } catch {
+            guard sessionEpoch(for: source.id) == expectedEpoch else {
+                return .done(adoptedServerPosition: false)
+            }
             if Self.isPermanentNotFound(error), !hasMoved(source), authHeader(for: source) == initialAuthHeader {
                 clearNeedsSyncForPermanentFailure(progress)
                 return .done(adoptedServerPosition: false)
@@ -4416,6 +4619,7 @@ public final class AppEnvironment {
         }
 
         guard !Task.isCancelled,
+              sessionEpoch(for: source.id) == expectedEpoch,
               (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
         else {
             return .done(adoptedServerPosition: false)
@@ -4425,15 +4629,22 @@ public final class AppEnvironment {
         let skipPrePutReconcile = checkedSaveSources.contains(source.id) && !metadata.isPreUpgrade
 
         if !skipPrePutReconcile && reconcilingFirst {
+            let preFetchConfirmedSeq = (try? progressStore.maxConfirmedSaveSequence(volumeID: progress.volumeID)) ?? 0
             let positions: [TaiyakuPositionDTO]
             do {
                 positions = try await fetchPositions(of: progress.volumeID, slug: slug, client: client)
             } catch {
+                guard sessionEpoch(for: source.id) == expectedEpoch else {
+                    return .done(adoptedServerPosition: false)
+                }
                 if Self.isPermanentNotFound(error), !hasMoved(source), authHeader(for: source) == initialAuthHeader {
                     clearNeedsSyncForPermanentFailure(progress)
                     return .done(adoptedServerPosition: false)
                 }
                 return Self.isConnectionFailure(error) ? .unreachable : .done(adoptedServerPosition: false)
+            }
+            guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+                return .done(adoptedServerPosition: false)
             }
             if positions.contains(where: { $0.save == nil }) {
                 oldServerSources.insert(source.id)
@@ -4443,7 +4654,6 @@ public final class AppEnvironment {
                 oldServerSources.remove(source.id)
             }
             guard !Task.isCancelled,
-                  !hasMoved(source),
                   (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration,
                   // The caller's snapshot can predate a save that has since replaced or synced this row.
                   let currentStored = try? progressStore.fetchUnsyncedStoredProgress(
@@ -4472,13 +4682,12 @@ public final class AppEnvironment {
                 switch outcome {
                 case .localIsNewer:
                     if let serverSave = position.save, !oldServerSources.contains(source.id) {
-                        let seqFloor = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? 0
                         try? progressStore.recordServerPositionKnown(
                             volumeID: progress.volumeID,
                             sourceID: source.id,
                             editionKey: position.edition,
                             saveID: serverSave,
-                            seqFloor: seqFloor
+                            seqFloor: preFetchConfirmedSeq
                         )
                     }
                     if let refreshed = try? progressStore.fetchUnsyncedStoredProgress(
@@ -4494,13 +4703,12 @@ public final class AppEnvironment {
                     }
                 case .samePlace:
                     if let serverSave = position.save, !oldServerSources.contains(source.id) {
-                        let seqFloor = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? 0
                         try? progressStore.recordServerPositionKnown(
                             volumeID: progress.volumeID,
                             sourceID: source.id,
                             editionKey: position.edition,
                             saveID: serverSave,
-                            seqFloor: seqFloor
+                            seqFloor: preFetchConfirmedSeq
                         )
                     }
                     return .done(adoptedServerPosition: false)
@@ -4515,7 +4723,8 @@ public final class AppEnvironment {
                             refusedEditionKey: progress.editionKey,
                             offeredPosition: remote,
                             offeredSaveID: serverSave,
-                            answerPositions: answerEntries
+                            answerPositions: answerEntries,
+                            seqFloor: preFetchConfirmedSeq
                         ))
                     }
                     return .done(adoptedServerPosition: false)
@@ -4531,6 +4740,7 @@ public final class AppEnvironment {
         } else if useCheckedSaves {
             guard !Task.isCancelled,
                   !hasMoved(source),
+                  sessionEpoch(for: source.id) == expectedEpoch,
                   (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration,
                   let currentStored = try? progressStore.fetchUnsyncedStoredProgress(
                       volumeID: progress.volumeID,
@@ -4546,18 +4756,23 @@ public final class AppEnvironment {
         // Re-verify once against a fresh work detail if the cached sidecar lacks this edition or reports 0 pages.
         if detail.editions[progress.editionKey] == nil || detail.editions[progress.editionKey]?.totalPages == 0 {
             if detailWasCached {
+                detailWasCached = false
                 workDetailCache.removeValue(forKey: progress.volumeID)
                 do {
                     guard let fresh = try await fetchWorkDetailCached(
                         volumeID: progress.volumeID,
                         slug: slug,
                         source: source,
-                        client: client
+                        client: client,
+                        expectedEpoch: expectedEpoch
                     ) else {
                         return .done(adoptedServerPosition: false)
                     }
                     detail = fresh
                 } catch {
+                    guard sessionEpoch(for: source.id) == expectedEpoch else {
+                        return .done(adoptedServerPosition: false)
+                    }
                     if Self.isPermanentNotFound(error), !hasMoved(source), authHeader(for: source) == initialAuthHeader {
                         clearNeedsSyncForPermanentFailure(progress)
                         return .done(adoptedServerPosition: false)
@@ -4565,12 +4780,29 @@ public final class AppEnvironment {
                     return Self.isConnectionFailure(error) ? .unreachable : .done(adoptedServerPosition: false)
                 }
             }
+            guard sessionEpoch(for: source.id) == expectedEpoch else {
+                return .done(adoptedServerPosition: false)
+            }
             if detail.editions[progress.editionKey] == nil || detail.editions[progress.editionKey]?.totalPages == 0 {
                 if !hasMoved(source), authHeader(for: source) == initialAuthHeader {
                     clearNeedsSyncForPermanentFailure(progress)
                 }
                 return .done(adoptedServerPosition: false)
             }
+        }
+
+        guard !Task.isCancelled,
+              !hasMoved(source),
+              sessionEpoch(for: source.id) == expectedEpoch,
+              (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration,
+              !shouldDeferSyncForActiveHold(
+                  volumeID: progress.volumeID,
+                  isCompleted: progress.isCompleted,
+                  mayHaveArrived: metadata.mayHaveArrived
+              ),
+              activeReaderSession(for: progress.volumeID)?.offer == nil
+        else {
+            return .done(adoptedServerPosition: false)
         }
 
         let isOldServer = oldServerSources.contains(source.id)
@@ -4588,11 +4820,12 @@ public final class AppEnvironment {
             save: saveToSend,
             knew: knewToSend
         ) else {
-            if !hasMoved(source) {
+            if !hasMoved(source), sessionEpoch(for: source.id) == expectedEpoch {
                 clearNeedsSyncForPermanentFailure(progress)
             }
             return .done(adoptedServerPosition: false)
         }
+        let prePutConfirmedSeq = (try? progressStore.maxConfirmedSaveSequence(volumeID: progress.volumeID)) ?? 0
         let sent = SentPosition(slot: payload.slot, isFinished: payload.end != nil)
         sentPositions[syncKey, default: SentPositions()].send(sent)
         if let saveID = saveToSend, !isOldServer {
@@ -4614,8 +4847,10 @@ public final class AppEnvironment {
                 save: saveToSend,
                 knew: knewToSend
             )
-            // The source's server does not have it yet, so the row goes on waiting.
-            guard !hasMoved(source) else { throw CancellationError() }
+            // Drop responses from a deleted source or previous credential session before mutating store state.
+            guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+                return .done(adoptedServerPosition: false)
+            }
 
             switch putResult {
             case .saved:
@@ -4631,9 +4866,9 @@ public final class AppEnvironment {
                         seq: metadata.saveSeq
                     )
                 }
-                try? progressStore.clearPendingOffer(
+                try? progressStore.clearPendingOffers(
                     volumeID: progress.volumeID,
-                    refusedEditionKey: progress.editionKey
+                    targetingEditionKey: progress.editionKey
                 )
                 guard !Task.isCancelled,
                       (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
@@ -4687,13 +4922,26 @@ public final class AppEnvironment {
                         )
                     }
                 }
-                if answer.contains(where: { $0.save == nil }) {
-                    oldServerSources.insert(source.id)
-                    checkedSaveSources.remove(source.id)
+                guard sessionEpoch(for: source.id) == expectedEpoch,
+                      !hasMoved(source)
+                else {
                     return .done(adoptedServerPosition: false)
                 }
-                checkedSaveSources.insert(source.id)
-                oldServerSources.remove(source.id)
+                let generationMatches = (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
+                guard !Task.isCancelled || !generationMatches else {
+                    return .done(adoptedServerPosition: false)
+                }
+                if answer.contains(where: { $0.save == nil }) {
+                    if !Task.isCancelled && generationMatches {
+                        oldServerSources.insert(source.id)
+                        checkedSaveSources.remove(source.id)
+                    }
+                    return .done(adoptedServerPosition: false)
+                }
+                if !Task.isCancelled && generationMatches {
+                    checkedSaveSources.insert(source.id)
+                    oldServerSources.remove(source.id)
+                }
                 return await handleCheckedSaveConflict(
                     answer: answer,
                     progress: progress,
@@ -4702,25 +4950,49 @@ public final class AppEnvironment {
                     detail: detail,
                     source: source,
                     expectedGeneration: expectedGeneration,
+                    expectedEpoch: expectedEpoch,
+                    observationSeqFloor: prePutConfirmedSeq,
                     resendCount: resendCount
                 )
             }
         } catch {
+            guard sessionEpoch(for: source.id) == expectedEpoch else {
+                return .done(adoptedServerPosition: false)
+            }
             let mayHaveArrived = Self.mayHaveArrived(despite: error)
             if !mayHaveArrived {
-                sentPositions[syncKey]?.withdraw(sent)
-                if let saveID = saveToSend, !isOldServer {
-                    try? progressStore.withdrawUnconfirmedOwnSave(
-                        volumeID: progress.volumeID,
-                        editionKey: progress.editionKey,
-                        saveID: saveID
-                    )
+                // Keep `saveID` in `unconfirmed_own` when an earlier attempt may have reached the server.
+                if !metadata.mayHaveArrived {
+                    sentPositions[syncKey]?.withdraw(sent)
+                    if let saveID = saveToSend, !isOldServer {
+                        try? progressStore.withdrawUnconfirmedOwnSave(
+                            volumeID: progress.volumeID,
+                            editionKey: progress.editionKey,
+                            saveID: saveID
+                        )
+                    }
                 }
-            } else if progress.isCompleted, let saveID = saveToSend {
+            } else if let saveID = saveToSend, !isOldServer {
                 try? progressStore.markMayHaveArrived(
                     volumeID: progress.volumeID,
                     editionKey: progress.editionKey,
                     saveID: saveID
+                )
+            }
+            if Self.isPermanentNotFound(error),
+               detailWasCached,
+               resendCount == 0,
+               !hasMoved(source),
+               authHeader(for: source) == initialAuthHeader
+            {
+                workDetailCache.removeValue(forKey: progress.volumeID)
+                return await syncProgressEntry(
+                    progress,
+                    for: source,
+                    expectedGeneration: expectedGeneration,
+                    expectedEpoch: expectedEpoch,
+                    reconcilingFirst: false,
+                    resendCount: resendCount + 1
                 )
             }
             if Self.isPermanentNotFound(error) || Self.isUnmappedPositionError(error),
@@ -4745,23 +5017,83 @@ public final class AppEnvironment {
         detail: TaiyakuWorkDetail,
         source: Source,
         expectedGeneration: UInt64,
+        expectedEpoch: UInt64,
+        observationSeqFloor: Int64,
         resendCount: Int
     ) async -> ProgressSyncOutcome {
-        let context = (try? progressStore.fetchRefusalContext(
+        let key = syncKey(progress.volumeID, progress.editionKey)
+        guard sessionEpoch(for: source.id) == expectedEpoch,
+              !hasMoved(source),
+              (try? catalogStore.hasPendingLibraryMark(volumeID: progress.volumeID)) != true
+        else {
+            return .done(adoptedServerPosition: false)
+        }
+        let generationMatches = (progressSyncGeneration[key] ?? 0) == expectedGeneration
+        guard !Task.isCancelled || !generationMatches else {
+            return .done(adoptedServerPosition: false)
+        }
+        let evaluatedProgress: ReadingProgress
+        let evaluatedSaveID: String
+        let evaluatedMetadata: PendingProgressSaveMetadata
+        if generationMatches {
+            evaluatedProgress = progress
+            evaluatedSaveID = saveID
+            evaluatedMetadata = metadata
+        } else if let currentStored = try? progressStore.fetchUnsyncedStoredProgress(
             volumeID: progress.volumeID,
-            saveSeq: metadata.saveSeq,
-            excludingSaveID: saveID
+            editionKey: progress.editionKey
+        ),
+                  !(currentStored.progress.isCompleted && !currentStored.metadata.mayHaveArrived),
+                  let currentSaveID = currentStored.metadata.saveID
+        {
+            evaluatedProgress = currentStored.progress
+            evaluatedSaveID = currentSaveID
+            evaluatedMetadata = currentStored.metadata
+        } else {
+            return .done(adoptedServerPosition: false)
+        }
+
+        let volumeEditions = (try? catalogStore.fetchVolume(id: evaluatedProgress.volumeID, includeEPUB: true))?.editions ?? []
+        let refusedMediaKind = editionMediaKind(
+            for: evaluatedProgress.editionKey,
+            detail: detail,
+            fallbackEditions: volumeEditions
+        )
+        let openSession = activeReaderSession(
+            for: evaluatedProgress.volumeID,
+            editionKey: evaluatedProgress.editionKey,
+            mediaKind: refusedMediaKind
+        )
+        if Task.isCancelled {
+            guard !generationMatches,
+                  let openSession,
+                  openSession.offer == nil
+            else {
+                return .done(adoptedServerPosition: false)
+            }
+        }
+        let context = (try? progressStore.fetchRefusalContext(
+            volumeID: evaluatedProgress.volumeID,
+            saveSeq: evaluatedMetadata.saveSeq,
+            excludingSaveID: evaluatedSaveID,
+            editionKey: evaluatedProgress.isCompleted ? evaluatedProgress.editionKey : nil
         )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
 
-        let openSession = activeReaderSession(for: progress.volumeID)
-        let volumeEditions = (try? catalogStore.fetchVolume(id: progress.volumeID, includeEPUB: true))?.editions ?? []
+        let effectiveKnew = mergingOwnSaves(
+            into: evaluatedMetadata.turnKnew,
+            matching: answer,
+            volumeID: evaluatedProgress.volumeID,
+            seqAtMost: evaluatedMetadata.saveSeq,
+            excludingSaveID: evaluatedSaveID,
+            unboundedExceptEdition: evaluatedProgress.isCompleted ? evaluatedProgress.editionKey : nil
+        )
         let refusalPositions: [PositionSaveRefusalPosition] = answer.compactMap { pos in
             guard let posSave = pos.save else { return nil }
             let mapped = mappedReadingProgress(
                 from: pos,
                 detail: detail,
                 editions: volumeEditions,
-                volumeID: progress.volumeID
+                volumeID: evaluatedProgress.volumeID
             )
             let onScreen = openSession.flatMap { session in
                 mapped.map { session.isPositionOnScreen($0) }
@@ -4777,9 +5109,9 @@ public final class AppEnvironment {
         let refusalCase = PositionSaveRefusalCase(
             answer: refusalPositions,
             save: PositionSaveRefusalSave(
-                edition: progress.editionKey,
-                id: saveID,
-                knew: metadata.turnKnew ?? [:]
+                edition: evaluatedProgress.editionKey,
+                id: evaluatedSaveID,
+                knew: effectiveKnew
             ),
             laterOwn: context.laterOwn,
             unconfirmedOwn: context.unconfirmedOwn,
@@ -4787,7 +5119,14 @@ public final class AppEnvironment {
             isNewest: context.isNewest
         )
 
-        switch PositionSaveCheck.classifyRefusal(refusalCase) {
+        let refusalAction = PositionSaveCheck.classifyRefusal(refusalCase)
+        if !generationMatches {
+            guard case .offer = refusalAction else {
+                return .done(adoptedServerPosition: false)
+            }
+        }
+
+        switch refusalAction {
         case .ignore:
             try? progressStore.markSynced(
                 volumeID: progress.volumeID,
@@ -4797,7 +5136,7 @@ public final class AppEnvironment {
             return .done(adoptedServerPosition: false)
 
         case .acceptOnScreen(let edition, let serverSave):
-            let seqFloor = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? metadata.saveSeq
+            let seqFloor = max(observationSeqFloor, metadata.saveSeq)
             try? progressStore.recordServerPositionKnown(
                 volumeID: progress.volumeID,
                 sourceID: source.id,
@@ -4837,10 +5176,14 @@ public final class AppEnvironment {
                 refusedEditionKey: progress.editionKey,
                 offeredPosition: offeredProgress,
                 offeredSaveID: serverSave,
-                answerPositions: answerEntries
+                answerPositions: answerEntries,
+                seqFloor: observationSeqFloor
             )
             try? progressStore.savePendingOffer(pendingOffer)
-            cancelVolumeProgressSyncTasks(volumeID: progress.volumeID, excludingEdition: progress.editionKey)
+            cancelVolumeProgressSyncTasks(
+                volumeID: progress.volumeID,
+                excludingEdition: generationMatches ? progress.editionKey : nil
+            )
             if let openSession {
                 openSession.handleLiveRefusal(offer: pendingOffer)
             }
@@ -4867,7 +5210,7 @@ public final class AppEnvironment {
                 newSaveID: newSaveID,
                 newKnew: newKnew,
                 newSeq: newSeq,
-                mayHaveArrived: metadata.mayHaveArrived || progress.isCompleted
+                mayHaveArrived: progress.isCompleted
             )) ?? false
             guard updated else {
                 return .done(adoptedServerPosition: false)
@@ -4876,6 +5219,7 @@ public final class AppEnvironment {
                 progress,
                 for: source,
                 expectedGeneration: expectedGeneration,
+                expectedEpoch: expectedEpoch,
                 reconcilingFirst: false,
                 resendCount: resendCount + 1
             )
@@ -4968,11 +5312,23 @@ public final class AppEnvironment {
         try? progressStore.saveEditionLayouts(layouts, volumeID: volumeID, sourceID: sourceID)
     }
 
-    private func clearSyncMemory(forSourceID sourceID: String) {
-        let prefix = "\(sourceID):work:"
-        sentPositions = sentPositions.filter { !$0.key.hasPrefix(prefix) }
-        turnBaselines = turnBaselines.filter { !$0.key.hasPrefix(prefix) }
-        latestPositionTimes = latestPositionTimes.filter { !$0.key.hasPrefix(prefix) }
+    private func clearSyncMemory(forSourceID sourceID: String, knownVolumeIDs: Set<String> = []) {
+        let matchedVolumeIDs = knownVolumeIDs.union(syncMemoryVolumeIDs(forSourceID: sourceID))
+        let workPrefix = "\(sourceID):work:"
+        let volPrefix = "\(sourceID):vol:"
+        func matchesVolume(_ volumeID: String) -> Bool {
+            matchedVolumeIDs.contains(volumeID)
+                || volumeID.hasPrefix(workPrefix)
+                || volumeID.hasPrefix(volPrefix)
+        }
+        func matchesSyncKey(_ key: String) -> Bool {
+            volumeID(fromSyncKey: key).map(matchesVolume) ?? false
+        }
+        sentPositions = sentPositions.filter { !matchesSyncKey($0.key) }
+        turnBaselines = turnBaselines.filter { !matchesSyncKey($0.key) }
+        latestPositionTimes = latestPositionTimes.filter { !matchesSyncKey($0.key) }
+        unshownPositions = unshownPositions.filter { !matchesSyncKey($0) }
+        confirmedSends = confirmedSends.filter { !matchesVolume($0.key) }
     }
 
     private func cancelVolumeProgressSyncTasks(volumeID: String, excludingEdition: String? = nil) {
@@ -5084,13 +5440,16 @@ public final class AppEnvironment {
         volumeID: String,
         slug: String,
         source: Source,
-        client: TaiyakuClient
+        client: TaiyakuClient,
+        expectedEpoch: UInt64? = nil
     ) async throws -> TaiyakuWorkDetail? {
+        let epoch = expectedEpoch ?? sessionEpoch(for: source.id)
+        guard sessionEpoch(for: source.id) == epoch, !hasMoved(source) else { return nil }
         if let cached = workDetailCache[volumeID] {
             return cached
         }
         let fetched = try await client.fetchWorkDetail(slug: slug)
-        guard !hasMoved(source) else { return nil }
+        guard sessionEpoch(for: source.id) == epoch, !hasMoved(source) else { return nil }
         workDetailCache[volumeID] = fetched
         persistEditionLayouts(from: fetched, volumeID: volumeID, sourceID: source.id)
         return fetched
@@ -5100,9 +5459,16 @@ public final class AppEnvironment {
         volumeID: String,
         slug: String,
         source: Source,
-        client: TaiyakuClient
+        client: TaiyakuClient,
+        expectedEpoch: UInt64? = nil
     ) async -> TaiyakuWorkDetail? {
-        try? await fetchWorkDetailCached(volumeID: volumeID, slug: slug, source: source, client: client)
+        try? await fetchWorkDetailCached(
+            volumeID: volumeID,
+            slug: slug,
+            source: source,
+            client: client,
+            expectedEpoch: expectedEpoch
+        )
     }
 
     /// Reads the server's positions for a volume.
@@ -5324,6 +5690,7 @@ public final class AppEnvironment {
     private struct ProgressHold {
         let owner: UUID
         var settled: [String: ReadingProgress]
+        let seqFloor: Int64
     }
 
     /// The row behind a turn that outlived its hold, such as one left by a reader that closed while the
@@ -5352,9 +5719,11 @@ public final class AppEnvironment {
         guard progressHolds[volumeID]?.owner != owner else { return }
         endHold(of: volumeID)
         let rows = (try? progressStore.fetchProgress(volumeID: volumeID)) ?? []
+        let seqFloor = (try? progressStore.maxConfirmedSaveSequence(volumeID: volumeID)) ?? 0
         progressHolds[volumeID] = ProgressHold(
             owner: owner,
-            settled: rows.reduce(into: [:]) { $0[$1.editionKey] = settledRow(for: $1) }
+            settled: rows.reduce(into: [:]) { $0[$1.editionKey] = settledRow(for: $1) },
+            seqFloor: seqFloor
         )
     }
 
@@ -5385,10 +5754,55 @@ public final class AppEnvironment {
         endHold(of: volumeID)
         turnBaselines[syncKey(volumeID, editionKey)] = nil
         markShown(volumeID: volumeID, editionKey: editionKey)
-        try? progressStore.clearPendingOffer(volumeID: volumeID)
+        try? progressStore.clearPendingOffer(volumeID: volumeID, refusedEditionKey: editionKey)
     }
 
     // MARK: - Checked-save Reader Session Helpers
+
+    func mediaKind(forVolumeID volumeID: String, editionKey: String) -> MediaKind? {
+        (try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true))?
+            .editions
+            .first(where: { $0.key == editionKey })?
+            .mediaKind
+    }
+
+    private func editionMediaKind(
+        for editionKey: String,
+        detail: TaiyakuWorkDetail,
+        fallbackEditions: [Edition]
+    ) -> MediaKind? {
+        detail.editions[editionKey].map { $0.isBook ? .epub : .comic }
+            ?? fallbackEditions.first(where: { $0.key == editionKey })?.mediaKind
+    }
+
+    /// Merges matching own saves from `position_known_saves` up to `seqAtMost` so debounced saves sent
+    /// immediately after an earlier turn do not misclassify own saves as foreign on `409`.
+    private func mergingOwnSaves(
+        into knew: PositionSaveKnewMap?,
+        matching positions: [TaiyakuPositionDTO],
+        volumeID: String,
+        seqAtMost: Int64,
+        excludingSaveID: String,
+        unboundedExceptEdition: String? = nil
+    ) -> PositionSaveKnewMap {
+        let ownSavesByEdition = (try? progressStore.fetchOwnSavesByEdition(
+            volumeID: volumeID,
+            seqAtMost: seqAtMost,
+            excludingSaveID: excludingSaveID,
+            unboundedExceptEdition: unboundedExceptEdition
+        )) ?? [:]
+        var merged = knew ?? [:]
+        for pos in positions {
+            guard let posSave = pos.save,
+                  ownSavesByEdition[pos.edition]?.contains(posSave) == true,
+                  !(merged[pos.edition]?.contains(posSave) ?? false)
+            else {
+                continue
+            }
+            merged[pos.edition, default: []].append(posSave)
+        }
+        return merged
+    }
 
     func registerActiveReader(_ session: ReaderProgressSession, volumeID: String, owner: UUID) {
         activeReaderSessions[volumeID] = ActiveReaderRegistration(owner: owner, session: session)
@@ -5400,22 +5814,54 @@ public final class AppEnvironment {
         }
     }
 
-    private func activeReaderSession(for volumeID: String) -> ReaderProgressSession? {
+    private func activeReaderSession(
+        for volumeID: String,
+        editionKey: String? = nil,
+        mediaKind: MediaKind? = nil
+    ) -> ReaderProgressSession? {
         guard let registration = activeReaderSessions[volumeID], let session = registration.session else {
             activeReaderSessions.removeValue(forKey: volumeID)
             return nil
         }
-        return session.isClosed ? nil : session
-    }
-
-    func persistedPendingOffer(for volumeID: String, editionKey: String?) -> PendingPositionOffer? {
-        guard let offers = try? progressStore.fetchPendingOffers(volumeID: volumeID), !offers.isEmpty else {
+        guard !session.isClosed else { return nil }
+        if let mediaKind, session.currentMediaKind != mediaKind {
             return nil
         }
-        if let editionKey, let match = offers.first(where: { $0.refusedEditionKey == editionKey }) {
-            return match
+        if let editionKey, session.currentEditionKey != editionKey {
+            return nil
         }
-        return offers.first
+        return session
+    }
+
+    func persistedPendingOffer(
+        for volumeID: String,
+        editionKey: String?,
+        mediaKind: MediaKind? = nil
+    ) -> PendingPositionOffer? {
+        guard let editionKey,
+              let offers = try? progressStore.fetchPendingOffers(volumeID: volumeID),
+              !offers.isEmpty,
+              let match = offers.first(where: { $0.refusedEditionKey == editionKey })
+        else {
+            return nil
+        }
+        if let mediaKind,
+           !match.offeredPosition.isCompleted,
+           let offeredKind = self.mediaKind(forVolumeID: volumeID, editionKey: match.offeredPosition.editionKey),
+           offeredKind != mediaKind
+        {
+            return nil
+        }
+        return match
+    }
+
+    func isPendingOfferStillActive(_ offer: PendingPositionOffer) -> Bool {
+        guard let offers = try? progressStore.fetchPendingOffers(volumeID: offer.volumeID) else {
+            return false
+        }
+        return offers.contains {
+            $0.refusedEditionKey == offer.refusedEditionKey && $0.offeredSaveID == offer.offeredSaveID
+        }
     }
 
     func persistCheckedOffer(_ offer: PendingPositionOffer) {
@@ -5423,23 +5869,20 @@ public final class AppEnvironment {
     }
 
     func recordOfferDrawn(_ offer: PendingPositionOffer) {
-        let seqFloor = (try? progressStore.nextSaveSequence(volumeID: offer.volumeID)) ?? 0
-        let entriesToRecord: [PositionSaveAnswerEntry]
-        if let index = offer.answerPositions.firstIndex(where: {
-            $0.edition == offer.offeredPosition.editionKey && $0.saveID == offer.offeredSaveID
-        }) {
-            entriesToRecord = Array(offer.answerPositions[index...])
-        } else {
-            entriesToRecord = [
-                PositionSaveAnswerEntry(edition: offer.offeredPosition.editionKey, saveID: offer.offeredSaveID)
-            ]
-        }
-        for entry in entriesToRecord {
-            try? progressStore.recordServerPositionKnown(
+        let seqFloor = offer.seqFloor
+        try? progressStore.recordServerPositionKnown(
+            volumeID: offer.volumeID,
+            sourceID: offer.sourceID,
+            editionKey: offer.offeredPosition.editionKey,
+            saveID: offer.offeredSaveID,
+            seqFloor: seqFloor
+        )
+        if !offer.answerPositions.isEmpty,
+           !offer.answerPositions.contains(where: { $0.edition == offer.refusedEditionKey })
+        {
+            try? progressStore.dropKnownEditions(
                 volumeID: offer.volumeID,
-                sourceID: offer.sourceID,
-                editionKey: entry.edition,
-                saveID: entry.saveID,
+                editions: [offer.refusedEditionKey],
                 seqFloor: seqFloor
             )
         }
@@ -5448,10 +5891,10 @@ public final class AppEnvironment {
     func recordOpenedServerPositions(
         _ positions: [TaiyakuPositionDTO],
         volumeID: String,
-        sourceID: String
+        sourceID: String,
+        seqFloor: Int64
     ) {
         guard !positions.isEmpty else { return }
-        let seqFloor = (try? progressStore.nextSaveSequence(volumeID: volumeID)) ?? 0
         for position in positions {
             guard let saveID = position.save else { continue }
             try? progressStore.recordServerPositionKnown(
@@ -5494,22 +5937,69 @@ public final class AppEnvironment {
         try? progressStore.clearPendingOffer(volumeID: volumeID, refusedEditionKey: refusedEditionKey)
     }
 
+    func recordKnownSaveAndMergeIntoPendingTurn(_ offer: PendingPositionOffer) {
+        recordOfferDrawn(offer)
+        try? progressStore.addKnownSaveToPendingTurn(
+            volumeID: offer.volumeID,
+            editionKey: offer.refusedEditionKey,
+            knownEditionKey: offer.offeredPosition.editionKey,
+            knownSaveID: offer.offeredSaveID
+        )
+    }
+
     /// Records that a reader knows what the server holds for an edition.
     func markShown(volumeID: String, editionKey: String) {
         unshownPositions.remove(syncKey(volumeID, editionKey))
     }
 
+    private func storedNeedsShownConfirmation(
+        volumeID: String,
+        editionKey: String,
+        stored: StoredReadingProgress
+    ) -> Bool {
+        if unshownPositions.contains(syncKey(volumeID, editionKey)) {
+            return true
+        }
+        guard !stored.needsSync,
+              stored.metadata.turnKnew == nil,
+              stored.metadata.saveSeq == 0,
+              let saveID = stored.metadata.saveID
+        else {
+            return false
+        }
+        let isKnown = (try? progressStore.isSaveConfirmedKnown(
+            volumeID: volumeID,
+            editionKey: editionKey,
+            saveID: saveID
+        )) ?? true
+        return !isKnown
+    }
+
     /// Records that a reader has left the stored position of an edition, so that it was on screen, whether or
     /// not the server has answered since. It was not if the reader opened at a place of its own, or if the
     /// position was stored later: the reader's hold is not settled on it then.
-    func markSettledPlaceShown(volumeID: String, editionKey: String, owner: UUID) {
-        guard unshownPositions.contains(syncKey(volumeID, editionKey)),
-              let hold = progressHolds[volumeID], hold.owner == owner,
+    func markSettledPlaceShown(volumeID: String, sourceID: String, editionKey: String, owner: UUID) {
+        guard let hold = progressHolds[volumeID], hold.owner == owner,
               let settled = hold.settled[editionKey],
-              let row = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: editionKey),
-              row.updatedAt == settled.updatedAt
+              let stored = try? progressStore.fetchStoredProgress(volumeID: volumeID, editionKey: editionKey),
+              stored.progress.updatedAt == settled.updatedAt,
+              storedNeedsShownConfirmation(volumeID: volumeID, editionKey: editionKey, stored: stored)
         else {
             return
+        }
+        if !stored.needsSync, let saveID = stored.metadata.saveID {
+            try? progressStore.recordServerPositionKnown(
+                volumeID: volumeID,
+                sourceID: sourceID,
+                editionKey: editionKey,
+                saveID: saveID,
+                seqFloor: hold.seqFloor
+            )
+            try? progressStore.clearPendingOffers(
+                volumeID: volumeID,
+                offeredEditionKey: editionKey,
+                offeredSaveID: saveID
+            )
         }
         markShown(volumeID: volumeID, editionKey: editionKey)
     }
@@ -5517,14 +6007,18 @@ public final class AppEnvironment {
     /// Takes a stored position nobody has been shown as settled on only if a reader opens at it. One stored
     /// after the reader's page was chosen is compared with nothing, so that it is still offered.
     func settleHold(openingAt place: ReadingProgress, owner: UUID) {
-        guard unshownPositions.contains(syncKey(place.volumeID, place.editionKey)),
-              progressHolds[place.volumeID]?.owner == owner,
+        guard progressHolds[place.volumeID]?.owner == owner,
               // A turn saved over the position is not the position.
               pendingRow(volumeID: place.volumeID, editionKey: place.editionKey) == nil,
-              let row = try? progressStore.fetchProgress(volumeID: place.volumeID, editionKey: place.editionKey)
+              let stored = try? progressStore.fetchStoredProgress(
+                  volumeID: place.volumeID,
+                  editionKey: place.editionKey
+              ),
+              storedNeedsShownConfirmation(volumeID: place.volumeID, editionKey: place.editionKey, stored: stored)
         else {
             return
         }
+        let row = stored.progress
         // A finished volume opens at its first page.
         let isShown = place.pageIndex == (row.isCompleted ? 0 : row.pageIndex)
         progressHolds[place.volumeID]?.settled[place.editionKey] = isShown ? row : nil
@@ -5535,7 +6029,13 @@ public final class AppEnvironment {
     func compareAfresh(volumeID: String, owner: UUID) {
         guard let hold = progressHolds[volumeID], hold.owner == owner else { return }
         progressHolds[volumeID]?.settled = hold.settled.filter { editionKey, _ in
-            !unshownPositions.contains(syncKey(volumeID, editionKey))
+            if unshownPositions.contains(syncKey(volumeID, editionKey)) {
+                return false
+            }
+            if let stored = try? progressStore.fetchStoredProgress(volumeID: volumeID, editionKey: editionKey) {
+                return !storedNeedsShownConfirmation(volumeID: volumeID, editionKey: editionKey, stored: stored)
+            }
+            return true
         }
     }
 
@@ -5569,15 +6069,25 @@ public final class AppEnvironment {
         guard let source = source(id: volume.sourceID), let baseURL = source.baseURL else {
             return ServerReading(answer: .unknown)
         }
+        let expectedEpoch = sessionEpoch(for: source.id)
+        let observationSeqFloor = (try? progressStore.maxConfirmedSaveSequence(volumeID: volume.id)) ?? 0
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
             session: customURLSession
         )
-        let detail = await workDetail(volumeID: volume.id, slug: slug, source: source, client: client)
+        let detail = await workDetail(
+            volumeID: volume.id,
+            slug: slug,
+            source: source,
+            client: client,
+            expectedEpoch: expectedEpoch
+        )
+        guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else { return nil }
         let positions = try? await fetchPositions(of: volume.id, slug: slug, client: client)
 
+        guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else { return nil }
         guard let hold = progressHolds[volume.id], hold.owner == owner else { return nil }
         guard let detail, let positions else { return ServerReading(answer: .unknown) }
 
@@ -5597,15 +6107,38 @@ public final class AppEnvironment {
             let waiting = try? progressStore.fetchUnsyncedStoredProgress(volumeID: volume.id, editionKey: editionKey)
             let knownMap: PositionSaveKnewMap
             let ownSaveID: String?
+            let laterOwnSet: Set<String>
+            let ownSavesMap: PositionSaveKnewMap
             if let waiting, !waiting.metadata.isPreUpgrade {
                 knownMap = waiting.metadata.turnKnew ?? [:]
                 ownSaveID = waiting.metadata.saveID
+                if let waitSaveID = waiting.metadata.saveID {
+                    let context = (try? progressStore.fetchRefusalContext(
+                        volumeID: volume.id,
+                        saveSeq: waiting.metadata.saveSeq,
+                        excludingSaveID: waitSaveID
+                    )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
+                    laterOwnSet = Set(context.laterOwn)
+                    ownSavesMap = (try? progressStore.fetchOwnSavesByEdition(
+                        volumeID: volume.id,
+                        seqAtMost: waiting.metadata.saveSeq,
+                        excludingSaveID: waitSaveID
+                    )) ?? [:]
+                } else {
+                    laterOwnSet = []
+                    ownSavesMap = [:]
+                }
             } else {
                 knownMap = (try? progressStore.buildTurnKnew(volumeID: volume.id)) ?? [:]
                 ownSaveID = nil
+                laterOwnSet = []
+                ownSavesMap = (try? progressStore.fetchOwnSavesByEdition(volumeID: volume.id)) ?? [:]
             }
             func isKnown(_ edition: String, _ save: String) -> Bool {
-                save == ownSaveID || (knownMap[edition]?.contains(save) ?? false)
+                save == ownSaveID
+                    || laterOwnSet.contains(save)
+                    || (knownMap[edition]?.contains(save) ?? false)
+                    || (ownSavesMap[edition]?.contains(save) ?? false)
             }
             let answerEntries = positions.compactMap { pos in
                 pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
@@ -5623,7 +6156,8 @@ public final class AppEnvironment {
                     refusedEditionKey: editionKey,
                     offeredPosition: mappedNewest,
                     offeredSaveID: newestSave,
-                    answerPositions: answerEntries
+                    answerPositions: answerEntries,
+                    seqFloor: observationSeqFloor
                 )
                 return ServerReading(answer: .conflicting(mappedNewest), pendingOffer: offer)
             }
@@ -5641,7 +6175,8 @@ public final class AppEnvironment {
                         refusedEditionKey: editionKey,
                         offeredPosition: mappedThis,
                         offeredSaveID: thisSave,
-                        answerPositions: answerEntries
+                        answerPositions: answerEntries,
+                        seqFloor: observationSeqFloor
                     )
                     return ServerReading(answer: waiting != nil ? .conflicting(mappedThis) : .newer(mappedThis), pendingOffer: offer)
                 }
@@ -7097,6 +7632,7 @@ public final class AppEnvironment {
         else {
             throw AppEnvironmentError.missingSource
         }
+        let expectedEpoch = sessionEpoch(for: source.id)
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
@@ -7104,6 +7640,9 @@ public final class AppEnvironment {
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
         let detail = try await client.fetchWorkDetail(slug: slug)
+        guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+            throw CancellationError()
+        }
         workDetailCache[volume.id] = detail
         persistEditionLayouts(from: detail, volumeID: volume.id, sourceID: source.id)
         return detail
@@ -7156,6 +7695,7 @@ public final class AppEnvironment {
             throw AppEnvironmentError.missingSource
         }
 
+        let expectedEpoch = sessionEpoch(for: source.id)
         let client = TaiyakuClient(
             baseURL: baseURL,
             credentials: credentials(for: source)?.taiyakuCredentials,
@@ -7165,9 +7705,13 @@ public final class AppEnvironment {
 
         if (try? catalogStore.hasPendingLibraryMark(volumeID: volume.id)) == true {
             await flushPendingLibraryMarks(forSourceID: source.id)
+            guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+                throw CancellationError()
+            }
         }
 
         let sends = confirmedSends[volume.id]
+        var observationSeqFloor = (try? progressStore.maxConfirmedSaveSequence(volumeID: volume.id)) ?? 0
         async let detailTask = client.fetchWorkDetail(slug: slug)
         async let positionsTask = fetchPositions(of: volume.id, slug: slug, client: client)
 
@@ -7175,10 +7719,18 @@ public final class AppEnvironment {
         var detailFetchError: Error?
         do {
             let fetched = try await detailTask
+            guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+                _ = try? await positionsTask
+                throw CancellationError()
+            }
             workDetailCache[volume.id] = fetched
             persistEditionLayouts(from: fetched, volumeID: volume.id, sourceID: source.id)
             detail = fetched
         } catch {
+            if sessionEpoch(for: source.id) != expectedEpoch || hasMoved(source) {
+                _ = try? await positionsTask
+                throw CancellationError()
+            }
             detail = workDetailCache[volume.id]
             detailFetchError = error
         }
@@ -7187,11 +7739,21 @@ public final class AppEnvironment {
         var progressFetchError: Error?
         do {
             remotePositions = try await positionsTask
+            guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+                throw CancellationError()
+            }
             // A send can also land after the positions were read, while the detail was still on its way.
             if confirmedSends[volume.id] != sends {
+                observationSeqFloor = (try? progressStore.maxConfirmedSaveSequence(volumeID: volume.id)) ?? observationSeqFloor
                 remotePositions = try await fetchPositions(of: volume.id, slug: slug, client: client)
+                guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
+                    throw CancellationError()
+                }
             }
         } catch {
+            if Self.isCancellationError(error) || sessionEpoch(for: source.id) != expectedEpoch || hasMoved(source) {
+                throw CancellationError()
+            }
             remotePositions = []
             progressFetchError = error
         }
@@ -7319,6 +7881,7 @@ public final class AppEnvironment {
         var conflictingProgress: [String: ReadingProgress] = [:]
         var pendingOffersByEdition: [String: PendingPositionOffer] = [:]
         var unmappedEditionKeys: Set<String> = []
+        var waitingEditions: Set<String> = []
 
         if progressFetchError == nil {
             if remotePositions.contains(where: { $0.save == nil }) {
@@ -7353,7 +7916,6 @@ public final class AppEnvironment {
                 }
                 let unsyncedForVolume = ((try? progressStore.fetchUnsyncedStoredProgress()) ?? [])
                     .filter { $0.progress.volumeID == volume.id }
-                var waitingEditions: Set<String> = []
 
                 for stored in unsyncedForVolume {
                     let edKey = stored.progress.editionKey
@@ -7372,23 +7934,21 @@ public final class AppEnvironment {
                             case .unknown:
                                 unmappedEditionKeys.insert(edKey)
                             case .samePlace:
-                                let seqFloor = (try? progressStore.nextSaveSequence(volumeID: volume.id)) ?? 0
                                 try? progressStore.recordServerPositionKnown(
                                     volumeID: volume.id,
                                     sourceID: source.id,
                                     editionKey: edKey,
                                     saveID: serverSave,
-                                    seqFloor: seqFloor
+                                    seqFloor: observationSeqFloor
                                 )
                                 waitingEditions.remove(edKey)
                             case .localIsNewer:
-                                let seqFloor = (try? progressStore.nextSaveSequence(volumeID: volume.id)) ?? 0
                                 try? progressStore.recordServerPositionKnown(
                                     volumeID: volume.id,
                                     sourceID: source.id,
                                     editionKey: edKey,
                                     saveID: serverSave,
-                                    seqFloor: seqFloor
+                                    seqFloor: observationSeqFloor
                                 )
                                 _ = upgradePreUpgradeRow(stored.progress)
                             case .serverIsNewer(let remote):
@@ -7402,7 +7962,8 @@ public final class AppEnvironment {
                                     refusedEditionKey: edKey,
                                     offeredPosition: remote,
                                     offeredSaveID: serverSave,
-                                    answerPositions: answerEntries
+                                    answerPositions: answerEntries,
+                                    seqFloor: observationSeqFloor
                                 )
                             }
                         } else {
@@ -7422,7 +7983,7 @@ public final class AppEnvironment {
                             saveID: saveID,
                             seq: stored.metadata.saveSeq
                         )
-                        try? progressStore.clearPendingOffer(volumeID: volume.id, refusedEditionKey: edKey)
+                        try? progressStore.clearPendingOffers(volumeID: volume.id, targetingEditionKey: edKey)
                         try? progressStore.markSynced(
                             volumeID: volume.id,
                             editionKey: edKey,
@@ -7454,7 +8015,8 @@ public final class AppEnvironment {
                         let context = (try? progressStore.fetchRefusalContext(
                             volumeID: volume.id,
                             saveSeq: stored.metadata.saveSeq,
-                            excludingSaveID: saveID
+                            excludingSaveID: saveID,
+                            editionKey: stored.progress.isCompleted ? edKey : nil
                         )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
                         let refusalPositions: [PositionSaveRefusalPosition] = remotePositions.compactMap { pos in
                             pos.save.map {
@@ -7466,12 +8028,30 @@ public final class AppEnvironment {
                                 )
                             }
                         }
+                        let effectiveKnew = mergingOwnSaves(
+                            into: knew,
+                            matching: remotePositions,
+                            volumeID: volume.id,
+                            seqAtMost: stored.metadata.saveSeq,
+                            excludingSaveID: saveID,
+                            unboundedExceptEdition: stored.progress.isCompleted ? edKey : nil
+                        )
+                        let edMediaKind = editionMediaKind(
+                            for: edKey,
+                            detail: detail,
+                            fallbackEditions: allPreparedEditions
+                        )
+                        let isOpenLiveTurn = activeReaderSession(
+                            for: volume.id,
+                            editionKey: edKey,
+                            mediaKind: edMediaKind
+                        )?.hasMoved == true
                         let action = PositionSaveCheck.classifyRefusal(PositionSaveRefusalCase(
                             answer: refusalPositions,
-                            save: PositionSaveRefusalSave(edition: edKey, id: saveID, knew: knew),
+                            save: PositionSaveRefusalSave(edition: edKey, id: saveID, knew: effectiveKnew),
                             laterOwn: context.laterOwn,
                             unconfirmedOwn: context.unconfirmedOwn,
-                            openReader: false,
+                            openReader: isOpenLiveTurn,
                             isNewest: context.isNewest
                         ))
                         switch action {
@@ -7499,7 +8079,8 @@ public final class AppEnvironment {
                                     refusedEditionKey: edKey,
                                     offeredPosition: remote,
                                     offeredSaveID: offeredSave,
-                                    answerPositions: answerEntries
+                                    answerPositions: answerEntries,
+                                    seqFloor: observationSeqFloor
                                 )
                             }
                         case .drop:
@@ -7544,7 +8125,7 @@ public final class AppEnvironment {
                                 newSaveID: newSaveID,
                                 newKnew: newKnew,
                                 newSeq: newSeq,
-                                mayHaveArrived: stored.metadata.mayHaveArrived
+                                mayHaveArrived: stored.progress.isCompleted && stored.metadata.mayHaveArrived
                             )
                             try? progressStore.clearPendingOffer(volumeID: volume.id, refusedEditionKey: edKey)
                         case .acceptOnScreen:
@@ -7555,16 +8136,36 @@ public final class AppEnvironment {
                     }
                 }
 
+                let activeEditionSaves = Dictionary(
+                    remotePositions.compactMap { pos in pos.save.map { (pos.edition, $0) } },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                try? progressStore.pruneStalePendingOffers(
+                    volumeID: volume.id,
+                    activeEditionSaves: activeEditionSaves,
+                    unmappedEditions: unmappedEditionKeys
+                )
+
                 // Adopt remote positions for editions without waiting turns without marking them known until shown.
                 for position in remotePositions {
                     guard detail.editions[position.edition] != nil else { continue }
                     guard !waitingEditions.contains(position.edition) else { continue }
+                    if explicitEditionKey != position.edition,
+                       pendingOffersByEdition.values.contains(where: {
+                           $0.offeredPosition.editionKey == position.edition
+                               && $0.offeredPosition.isCompleted
+                               && (targetKeys.isEmpty || targetKeys.contains($0.refusedEditionKey))
+                       })
+                    {
+                        continue
+                    }
                     guard let remote = mappedReadingProgress(
                         from: position,
                         detail: detail,
                         editions: allPreparedEditions,
                         volumeID: volume.id
                     ) else { continue }
+                    let editionSyncKey = syncKey(volume.id, position.edition)
                     let localStored = try? progressStore.fetchStoredProgress(
                         volumeID: volume.id,
                         editionKey: position.edition
@@ -7573,8 +8174,44 @@ public final class AppEnvironment {
                        localStored.metadata.saveID == position.save
                            || names(position, samePlaceAs: localStored.progress, detail: detail)
                     {
+                        if !localStored.needsSync {
+                            let stillUnshown: Bool
+                            if unshownPositions.contains(editionSyncKey) {
+                                stillUnshown = true
+                            } else if localStored.metadata.turnKnew == nil,
+                                      localStored.metadata.saveSeq == 0,
+                                      let serverSave = position.save
+                            {
+                                stillUnshown = !((try? progressStore.isSaveConfirmedKnown(
+                                    volumeID: volume.id,
+                                    editionKey: position.edition,
+                                    saveID: serverSave
+                                )) ?? true)
+                            } else {
+                                stillUnshown = false
+                            }
+                            if stillUnshown {
+                                adoptedProgress[position.edition] = remote
+                            }
+                        }
                         continue
                     }
+                    // Preserve a synced local turn that already moved past a known or earlier own server write.
+                    if let localStored,
+                       !localStored.needsSync,
+                       localStored.metadata.saveSeq > 0,
+                       let serverSave = position.save,
+                       persistedPendingOffer(for: volume.id, editionKey: position.edition)?.offeredSaveID != serverSave,
+                       (try? progressStore.isSaveKnownAtOrBeforeOwnSequence(
+                           volumeID: volume.id,
+                           editionKey: position.edition,
+                           saveID: serverSave,
+                           maxOwnSeq: localStored.metadata.saveSeq
+                       )) == true
+                    {
+                        continue
+                    }
+                    unshownPositions.insert(editionSyncKey)
                     try? progressStore.saveProgress(
                         remote,
                         needsSync: false,
@@ -7664,6 +8301,10 @@ public final class AppEnvironment {
         let resolvedEditionKey: String?
         if let explicitEditionKey, targetKeys.isEmpty || targetKeys.contains(explicitEditionKey) {
             resolvedEditionKey = explicitEditionKey
+        } else if let offerEditionKey = validMerged.first(where: { pendingOffersByEdition[$0.editionKey] != nil })?.editionKey {
+            resolvedEditionKey = offerEditionKey
+        } else if let waitingEditionKey = validMerged.first(where: { waitingEditions.contains($0.editionKey) })?.editionKey {
+            resolvedEditionKey = waitingEditionKey
         } else {
             resolvedEditionKey = validMerged.first?.editionKey
                 ?? targetEditions.first(where: \.isDefault)?.key
@@ -7721,7 +8362,8 @@ public final class AppEnvironment {
             unmappedEditionKeys: unmappedEditionKeys,
             remotePositions: hasPendingLibraryMark ? [] : remotePositions,
             usesCheckedSaves: usesCheckedSaves,
-            pendingOffersByEdition: pendingOffersByEdition
+            pendingOffersByEdition: pendingOffersByEdition,
+            observationSeqFloor: observationSeqFloor
         )
     }
 
@@ -9348,6 +9990,7 @@ private struct ReaderPresentationView: View {
         case .switchToBookMode(let edition, let target):
             editionSwitchTask?.cancel()
             activeSwitchID = nil
+            reconciledTarget = nil
             var bookEditions = allEditions.filter { $0.mediaKind == .epub }
             if !bookEditions.contains(where: { $0.key == edition.key }) {
                 bookEditions.append(edition)
