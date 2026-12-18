@@ -339,29 +339,10 @@ describe('proposal processing in the shell', () => {
           ? new Promise<Response>(() => {})
           : fromFeed(input, init),
       )
+      let go!: ReturnType<typeof useNavigate>
       const Navigation = () => {
-        const navigate = useNavigate()
-        return (
-          <>
-            <button
-              type="button"
-              id="to-library"
-              onClick={() => void navigate('/')}
-            >
-              Library
-            </button>
-            <button
-              type="button"
-              id="to-reader"
-              onClick={() => void navigate('/read/reading-now')}
-            >
-              Read
-            </button>
-            <button type="button" id="back" onClick={() => void navigate(-1)}>
-              Back
-            </button>
-          </>
-        )
+        go = useNavigate()
+        return null
       }
       const draw = (admin: boolean) => (
         <MemoryRouter initialEntries={['/proposals']}>
@@ -383,20 +364,54 @@ describe('proposal processing in the shell', () => {
         </MemoryRouter>
       )
       const host = mount(draw(true))
+      host.style.height = '100%'
       const selector = '.proposal-status-line'
       const visible = () =>
         host.querySelector(selector)?.checkVisibility({
           checkVisibilityCSS: true,
         }) === true
-      const click = (selector: string) =>
-        flush(() => need<HTMLButtonElement>(host, selector).click())
+      const navigateTo = (to: string | number) =>
+        flush(() => {
+          if (typeof to === 'number') void go(to)
+          else void go(to)
+        })
       const stateButton = '.proposal-states button'
       await settleUntil(
         'inbox controls',
         () => !!host.querySelector(stateButton),
         3000,
       )
+      const expectedMainTop =
+        width === 390
+          ? need(host, '.phone-bar').getBoundingClientRect().bottom
+          : 0
       const top = need(host, stateButton).getBoundingClientRect().top
+      expect(visible()).toBe(false)
+      expect(
+        need(host, '.proposal-status').getBoundingClientRect().height,
+      ).toBe(0)
+      expect(need(host, 'main').getBoundingClientRect().top).toBe(
+        expectedMainTop,
+      )
+
+      await navigateTo('/')
+      await settleUntil(
+        'idle library controls',
+        () => !!host.querySelector('.library-chips'),
+        3000,
+      )
+      expect(
+        need(host, '.proposal-status').getBoundingClientRect().height,
+      ).toBe(0)
+      expect(need(host, 'main').getBoundingClientRect().top).toBe(
+        expectedMainTop,
+      )
+      await navigateTo(-1)
+      await settleUntil(
+        'inbox before pending',
+        () => !!host.querySelector(stateButton),
+        3000,
+      )
 
       server.answer({ ...scans, proposal_update: pending, jobs: [matchPass()] })
       await flush(() => document.dispatchEvent(new Event('visibilitychange')))
@@ -406,6 +421,10 @@ describe('proposal processing in the shell', () => {
         'Matching editions',
       )
       expect(need(host, stateButton).getBoundingClientRect().top).toBe(top)
+      const statusBox = need(host, '.proposal-status').getBoundingClientRect()
+      expect(
+        Math.abs(statusBox.bottom - window.innerHeight),
+      ).toBeLessThanOrEqual(1)
       const controls =
         width === 390
           ? [stateButton, '.phone-bar .menu-button', '.phone-bar .search']
@@ -413,20 +432,29 @@ describe('proposal processing in the shell', () => {
       for (const control of controls) {
         expect(
           overlapOf(
-            areaOf(need(host, '.proposal-status').getBoundingClientRect()),
+            areaOf(statusBox),
             areaOf(need(host, control).getBoundingClientRect()),
           ),
         ).toBe(0)
       }
+      if (width === 390) {
+        expect(need(host, '.proposal-status').hasAttribute('inert')).toBe(false)
+        await flush(() =>
+          need<HTMLButtonElement>(host, '.phone-bar .menu-button').click(),
+        )
+        expect(need(host, '.proposal-status').hasAttribute('inert')).toBe(true)
+        await flush(() => need<HTMLButtonElement>(host, '.menu-close').click())
+        expect(need(host, '.proposal-status').hasAttribute('inert')).toBe(false)
+      }
 
-      await click('#to-library')
+      await navigateTo('/')
       await settleUntil(
         'library controls',
         () => !!host.querySelector('.library-chips'),
         3000,
       )
       expect(visible()).toBe(true)
-      await click('#to-reader')
+      await navigateTo('/read/reading-now')
       expect(need(host, '.reader-route').checkVisibility()).toBe(true)
       expect(visible()).toBe(false)
       const readingPolls = server.polls()
@@ -439,8 +467,8 @@ describe('proposal processing in the shell', () => {
         () => server.polls() > readingPolls,
         3000,
       )
-      await click('#back')
-      await click('#back')
+      await navigateTo(-1)
+      await navigateTo(-1)
       await settleUntil(
         'inbox again',
         () => !!host.querySelector(stateButton),
@@ -449,6 +477,15 @@ describe('proposal processing in the shell', () => {
       expect(need(host, selector).textContent).toContain(
         'Applying edition changes…',
       )
+
+      server.answer(scans)
+      await flush(() => document.dispatchEvent(new Event('visibilitychange')))
+      await settleUntil('proposal status idle again', () => !visible(), 3000)
+      expect(
+        need(host, '.proposal-status').getBoundingClientRect().height,
+      ).toBe(0)
+      expect(need(host, stateButton).getBoundingClientRect().top).toBe(top)
+
       rerender(draw(false))
       expect(visible()).toBe(false)
       expect(host.querySelector('.proposal-status')).toBeNull()

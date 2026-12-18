@@ -217,7 +217,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   // **The drawer — spec 2026-09-17 §7.1.** In the phone layout the sidebar
   // column is off-canvas and ☰ slides it in; elsewhere ☰ is not drawn, so this
-  // never becomes true there. While it is open the bar and `<main>` are `inert`,
+  // never becomes true there. While it is open the bar, `<main>` and status are `inert`,
   // which is what keeps focus and taps inside the column: a browser skips an
   // inert subtree for both. A native `<dialog>` would have done the same, but
   // this column is also the permanent sidebar outside the phone layout, so its
@@ -465,13 +465,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   onClick={closeMenu}
                 />
               )}
-              {admin && <ProposalStatus />}
               <main id="content" ref={mainRef} inert={menuOpen}>
                 {failure !== undefined && <p role="alert">{failure}</p>}
                 <PreparedLibraryReads value={prepared}>
                   {children}
                 </PreparedLibraryReads>
               </main>
+              {admin && <ProposalStatus inert={menuOpen} />}
               {!menuOpen && switchLoading}
             </div>
           </StatusContext.Provider>
