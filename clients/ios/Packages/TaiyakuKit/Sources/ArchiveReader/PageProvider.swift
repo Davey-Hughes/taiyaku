@@ -8,6 +8,8 @@ public protocol PageProvider: Sendable {
     func pageData(at index: Int) async throws -> Data
     /// The page as it is stored. A long strip fitted by its height is left too narrow to read.
     func originalPageData(at index: Int) async throws -> Data
+    /// A small thumbnail image for filmstrip previews, defaulting to `pageData(at:)`.
+    func thumbnailData(at index: Int) async throws -> Data
     func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)?
 }
 
@@ -15,6 +17,10 @@ extension PageProvider {
     public var fittedLongEdge: Int? { nil }
 
     public func originalPageData(at index: Int) async throws -> Data {
+        try await pageData(at: index)
+    }
+
+    public func thumbnailData(at index: Int) async throws -> Data {
         try await pageData(at: index)
     }
 }

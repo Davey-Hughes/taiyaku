@@ -407,7 +407,7 @@ final class ReaderProgressSession {
         settleOnOpeningPlace()
     }
 
-    func opened(with preparation: TaiyakuReaderPreparation) {
+    func opened(with preparation: TaiyakuReaderPreparation, followsServer: Bool = true) {
         guard gate.phase == .opening else { return }
         let editionKey = gate.place?.editionKey ?? preparation.resolvedEditionKey
         guard preparation.didReadServerPosition(in: editionKey) else { return settleOpening(.unknown) }
@@ -417,11 +417,11 @@ final class ReaderProgressSession {
             owner: holdOwner
         )
         if let server = editionKey.flatMap({ preparation.conflictingProgress[$0] }) {
-            settleOpening(.conflicting(server))
+            settleOpening(.conflicting(server), followsServer: followsServer)
         } else if let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }) {
-            settleOpening(.newer(server))
+            settleOpening(.newer(server), followsServer: followsServer)
         } else {
-            settleOpening(.notNewer)
+            settleOpening(.notNewer, followsServer: followsServer)
         }
     }
 
@@ -550,15 +550,21 @@ final class ReaderProgressSession {
         }
     }
 
-    private func settleOpening(_ answer: ReaderPositionGate.ServerAnswer) {
+    private func settleOpening(
+        _ answer: ReaderPositionGate.ServerAnswer,
+        followsServer: Bool = true
+    ) {
         let hasReturnedSinceAsking = gate.isOutOfDate && !leftForeground
-        settle(answer)
+        settle(answer, followsServer: followsServer)
         if hasReturnedSinceAsking {
             checkServer()
         }
     }
 
-    private func settle(_ answer: ReaderPositionGate.ServerAnswer) {
+    private func settle(
+        _ answer: ReaderPositionGate.ServerAnswer,
+        followsServer: Bool = true
+    ) {
         var isOnScreen = false
         switch answer {
         case .newer(let server), .conflicting(let server):
@@ -572,7 +578,7 @@ final class ReaderProgressSession {
         perform(gate.answered(
             answer,
             isOnScreen: isOnScreen,
-            followsServer: !opensAtOwnPlace && !hasBeenScrolled()
+            followsServer: followsServer && !opensAtOwnPlace && !hasBeenScrolled()
         ))
         if gate.phase == .closed {
             release(sendingSaved: false)

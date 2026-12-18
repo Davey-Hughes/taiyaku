@@ -89,8 +89,17 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
 
 /// HTTP client for a native `taiyaku serve` instance.
 public struct TaiyakuClient: Sendable {
+    /// Request timeout for catalogue, work detail, progress, key, and reading-direction JSON endpoints.
+    public static let defaultMetadataTimeout: TimeInterval = 12
+    /// Request timeout for streamed comic pages, full-resolution strips, and filmstrip thumbnails.
+    public static let defaultPageTimeout: TimeInterval = 30
+    /// Per-request idle timeout for full archive / EPUB file downloads.
+    public static let defaultFileTimeout: TimeInterval = 60
+
     public let baseURL: URL
     public let credentials: TaiyakuCredentials?
+    public let metadataTimeout: TimeInterval
+    public let pageTimeout: TimeInterval
     private let session: URLSession?
     private let sessions: AuthenticatedSessionPool
 
@@ -99,12 +108,16 @@ public struct TaiyakuClient: Sendable {
         baseURL: URL,
         credentials: TaiyakuCredentials? = nil,
         session: URLSession? = nil,
-        sessions: AuthenticatedSessionPool = .shared
+        sessions: AuthenticatedSessionPool = .shared,
+        metadataTimeout: TimeInterval = TaiyakuClient.defaultMetadataTimeout,
+        pageTimeout: TimeInterval = TaiyakuClient.defaultPageTimeout
     ) {
         self.baseURL = baseURL
         self.credentials = credentials
         self.session = session
         self.sessions = sessions
+        self.metadataTimeout = metadataTimeout
+        self.pageTimeout = pageTimeout
     }
 
     /// A gate in front of the server may need its cookie back on every request, also when the server itself
@@ -119,11 +132,31 @@ public struct TaiyakuClient: Sendable {
 
     /// Builds a `URLRequest` with no stale HTTP cache and, when `url` is on this server, the
     /// configured `Authorization: Basic` header.
-    public func authorizedRequest(for url: URL, method: String = "GET") -> URLRequest {
+    public func authorizedRequest(
+        for url: URL,
+        method: String = "GET",
+        timeoutInterval: TimeInterval? = nil
+    ) -> URLRequest {
         var request = URLRequest(url: url, authorization: authorization)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let timeoutInterval {
+            request.timeoutInterval = effectiveTimeout(timeoutInterval)
+        }
         return request
+    }
+
+    func metadataRequest(for url: URL, method: String = "GET") -> URLRequest {
+        authorizedRequest(for: url, method: method, timeoutInterval: metadataTimeout)
+    }
+
+    private func effectiveTimeout(_ base: TimeInterval) -> TimeInterval {
+        guard let sessionTimeout = session?.configuration.timeoutIntervalForRequest,
+              sessionTimeout > 0
+        else {
+            return base
+        }
+        return min(base, sessionTimeout)
     }
 
     /// Page image URL (`/api/works/{work}/{edition}/pages/{index}` with optional `?w=`).
@@ -133,6 +166,17 @@ public struct TaiyakuClient: Sendable {
         let queryItems: [URLQueryItem] = longEdge.map { [URLQueryItem(name: "w", value: String($0))] } ?? []
         return buildEndpointURL(
             encodedPath: "/api/works/\(encodedWork)/\(encodedEdition)/pages/\(index)",
+            queryItems: queryItems
+        )
+    }
+
+    /// Filmstrip thumbnail URL (`/api/works/{work}/{edition}/pages/{index}/thumb` with optional `?w=`).
+    public func thumbnailURL(work: String, edition: String, index: Int, longEdge: Int? = 320) -> URL {
+        let encodedWork = Self.percentEncodePathSegment(work)
+        let encodedEdition = Self.percentEncodePathSegment(edition)
+        let queryItems: [URLQueryItem] = longEdge.map { [URLQueryItem(name: "w", value: String($0))] } ?? []
+        return buildEndpointURL(
+            encodedPath: "/api/works/\(encodedWork)/\(encodedEdition)/pages/\(index)/thumb",
             queryItems: queryItems
         )
     }
@@ -197,7 +241,7 @@ public struct TaiyakuClient: Sendable {
     /// Fetches `GET /api/library/status`, returning `nil` on `404`.
     public func fetchLibraryStatus() async throws -> TaiyakuLibraryStatusDTO? {
         let url = buildEndpointURL(encodedPath: "/api/library/status")
-        let (data, response) = try await performRawRequest(authorizedRequest(for: url))
+        let (data, response) = try await performRawRequest(metadataRequest(for: url))
         if response.statusCode == 404 {
             return nil
         }
@@ -222,7 +266,7 @@ public struct TaiyakuClient: Sendable {
 
     private func fetchGrid(path: String, queryItems: [URLQueryItem]) async throws -> TaiyakuLibraryGridDTO? {
         let url = buildEndpointURL(encodedPath: path, queryItems: queryItems)
-        let (data, response) = try await performRawRequest(authorizedRequest(for: url))
+        let (data, response) = try await performRawRequest(metadataRequest(for: url))
         if response.statusCode == 404 {
             return nil
         }
@@ -234,7 +278,7 @@ public struct TaiyakuClient: Sendable {
     public func fetchSeriesDetail(id: Int, libraryID: Int? = nil) async throws -> TaiyakuSeriesDetailDTO? {
         let queryItems = libraryID.map { [URLQueryItem(name: "library", value: String($0))] } ?? []
         let url = buildEndpointURL(encodedPath: "/api/library/series/\(id)", queryItems: queryItems)
-        let (data, response) = try await performRawRequest(authorizedRequest(for: url))
+        let (data, response) = try await performRawRequest(metadataRequest(for: url))
         if response.statusCode == 404 {
             return nil
         }
@@ -315,7 +359,7 @@ public struct TaiyakuClient: Sendable {
     public func fetchWorkDetail(slug: String) async throws -> TaiyakuWorkDetail {
         let encodedSlug = Self.percentEncodePathSegment(slug)
         let url = buildEndpointURL(encodedPath: "/api/works/\(encodedSlug)")
-        let (data, _) = try await performDataRequest(authorizedRequest(for: url))
+        let (data, _) = try await performDataRequest(metadataRequest(for: url))
         return try JSONDecoder().decode(TaiyakuWorkDetail.self, from: data)
     }
 
@@ -323,7 +367,7 @@ public struct TaiyakuClient: Sendable {
     public func fetchPositions(work: String) async throws -> [TaiyakuPositionDTO] {
         let encodedWork = Self.percentEncodePathSegment(work)
         let url = buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/progress")
-        let request = authorizedRequest(for: url)
+        let request = metadataRequest(for: url)
         let (data, httpResponse) = try await performRawRequest(request)
 
         if httpResponse.statusCode == 204 {
@@ -416,7 +460,7 @@ public struct TaiyakuClient: Sendable {
     ) async throws {
         let encodedWork = Self.percentEncodePathSegment(work)
         let url = buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/progress")
-        var request = authorizedRequest(for: url, method: "PUT")
+        var request = metadataRequest(for: url, method: "PUT")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
             TaiyakuPutProgressRequestDTO(edition: edition, slot: slot, at: at, end: end)
@@ -482,7 +526,23 @@ public struct TaiyakuClient: Sendable {
         longEdge: Int? = nil
     ) async throws -> Data {
         let url = pageURL(work: work, edition: edition, index: index, longEdge: longEdge)
-        let (data, _) = try await performDataRequest(authorizedRequest(for: url))
+        let (data, _) = try await performDataRequest(
+            authorizedRequest(for: url, timeoutInterval: pageTimeout)
+        )
+        return data
+    }
+
+    /// Fetches a small filmstrip thumbnail from `/api/works/{work}/{edition}/pages/{index}/thumb`.
+    public func fetchThumbnailData(
+        work: String,
+        edition: String,
+        index: Int,
+        longEdge: Int? = 320
+    ) async throws -> Data {
+        let url = thumbnailURL(work: work, edition: edition, index: index, longEdge: longEdge)
+        let (data, _) = try await performDataRequest(
+            authorizedRequest(for: url, timeoutInterval: pageTimeout)
+        )
         return data
     }
 
@@ -493,7 +553,7 @@ public struct TaiyakuClient: Sendable {
             throw TaiyakuAPIError.httpStatus(400, "Key name cannot be empty")
         }
         let url = buildEndpointURL(encodedPath: "/api/keys")
-        var request = authorizedRequest(for: url, method: "POST")
+        var request = metadataRequest(for: url, method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(CreateAPIKeyRequest(name: trimmedName))
         let (data, _) = try await performDataRequest(request)
@@ -520,7 +580,7 @@ public struct TaiyakuClient: Sendable {
 
     private func fetchWorkSummaries() async throws -> [TaiyakuWorkSummaryDTO] {
         let url = buildEndpointURL(encodedPath: "/api/works")
-        let (data, _) = try await performDataRequest(authorizedRequest(for: url))
+        let (data, _) = try await performDataRequest(metadataRequest(for: url))
         return try JSONDecoder().decode([TaiyakuWorkSummaryDTO].self, from: data)
     }
 
@@ -1147,6 +1207,18 @@ public struct TaiyakuRemotePageProvider: PageProvider, Sendable {
 
     public func originalPageData(at index: Int) async throws -> Data {
         try await fetchPage(at: index, longEdge: nil)
+    }
+
+    public func thumbnailData(at index: Int) async throws -> Data {
+        guard index >= 0 && index < pageCount else {
+            throw TaiyakuAPIError.pageOutOfBounds(index: index, pageCount: pageCount)
+        }
+        return try await client.fetchThumbnailData(
+            work: work,
+            edition: edition,
+            index: index,
+            longEdge: 320
+        )
     }
 
     private func fetchPage(at index: Int, longEdge: Int?) async throws -> Data {

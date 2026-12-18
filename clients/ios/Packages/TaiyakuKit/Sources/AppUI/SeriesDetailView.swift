@@ -97,8 +97,11 @@ public struct SeriesDetailView: View {
         }
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
-            await refreshRemoteIfNeeded()
-            loadVolumes()
+            // SwiftUI cancels the refresh task when isHydratingRemote updates the view body.
+            await Task { @MainActor in
+                await refreshRemoteIfNeeded(userInitiated: true)
+                loadVolumes()
+            }.value
         }
         .navigationTitle(liveSeries.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -250,7 +253,11 @@ public struct SeriesDetailView: View {
                 url: environment.seriesDetailHeaderCoverURL(
                     for: liveSeries, firstVolume: volumes.first, taiyakuLibraryID: taiyakuLibraryID
                 ),
+                fallbackURL: environment.seriesDetailHeaderFallbackCoverURL(
+                    for: liveSeries, firstVolume: volumes.first, taiyakuLibraryID: taiyakuLibraryID
+                ),
                 authHeader: environment.authHeader(for: series.sourceID),
+                sourceID: series.sourceID,
                 title: liveSeries.title,
                 author: liveSeries.author ?? volumes.compactMap(\.author).first,
                 cornerRadius: TaiyakuTheme.heroCornerRadius
@@ -479,7 +486,9 @@ public struct SeriesDetailView: View {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
                         url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
+                        fallbackURL: environment.fallbackCoverURL(for: volume),
                         authHeader: environment.authHeader(for: volume.sourceID),
+                        sourceID: volume.sourceID,
                         title: volume.title,
                         author: volume.author,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
@@ -563,7 +572,9 @@ public struct SeriesDetailView: View {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
                         url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
+                        fallbackURL: environment.fallbackCoverURL(for: volume),
                         authHeader: environment.authHeader(for: volume.sourceID),
+                        sourceID: volume.sourceID,
                         title: volume.title,
                         author: volume.author,
                         cornerRadius: 6
@@ -932,13 +943,14 @@ public struct SeriesDetailView: View {
         loadVolumes()
     }
 
-    private func refreshRemoteIfNeeded() async {
+    private func refreshRemoteIfNeeded(userInitiated: Bool = false) async {
         guard isTaiyakuSource else { return }
         isHydratingRemote = true
         defer { isHydratingRemote = false }
         await environment.refreshSeriesDetail(
             series: liveSeries,
-            taiyakuLibraryID: taiyakuLibraryID
+            taiyakuLibraryID: taiyakuLibraryID,
+            userInitiated: userInitiated
         )
     }
 

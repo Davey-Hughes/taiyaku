@@ -453,6 +453,7 @@ struct ReaderFilmstripView: View {
     let layoutMode: PageLayoutMode
     let pageProvider: (any PageProvider)?
     let thumbnailCache: PageThumbnailCache
+    var prefetchCache: PagePrefetchCache? = nil
     /// `began` is the system uptime at which the finger went down on the card.
     let onSelectSlot: (_ slot: PageSlot, _ began: TimeInterval) -> Void
     let onRegroupAction: (FilmstripRegroupActionKind) -> Void
@@ -498,6 +499,7 @@ struct ReaderFilmstripView: View {
                             editionKey: editionKey,
                             pageProvider: pageProvider,
                             thumbnailCache: thumbnailCache,
+                            prefetchCache: prefetchCache,
                             onSelect: { began in onSelectSlot(slot, began) },
                             onRegroupAction: onRegroupAction
                         )
@@ -575,6 +577,7 @@ private struct FilmstripSlotCard: View {
     let editionKey: String
     let pageProvider: (any PageProvider)?
     let thumbnailCache: PageThumbnailCache
+    let prefetchCache: PagePrefetchCache?
     let onSelect: (_ began: TimeInterval) -> Void
     let onRegroupAction: (FilmstripRegroupActionKind) -> Void
 
@@ -663,7 +666,8 @@ private struct FilmstripSlotCard: View {
                     editionKey: editionKey,
                     pageIndex: page,
                     pageProvider: pageProvider,
-                    thumbnailCache: thumbnailCache
+                    thumbnailCache: thumbnailCache,
+                    prefetchCache: prefetchCache
                 )
             }
 
@@ -674,7 +678,8 @@ private struct FilmstripSlotCard: View {
                         editionKey: editionKey,
                         pageIndex: presentation.visualPagesLeftToRight[0],
                         pageProvider: pageProvider,
-                        thumbnailCache: thumbnailCache
+                        thumbnailCache: thumbnailCache,
+                        prefetchCache: prefetchCache
                     )
                     .frame(width: metrics.singlePortraitWidth, height: metrics.thumbHeight)
 
@@ -686,7 +691,8 @@ private struct FilmstripSlotCard: View {
                         editionKey: editionKey,
                         pageIndex: presentation.visualPagesLeftToRight[1],
                         pageProvider: pageProvider,
-                        thumbnailCache: thumbnailCache
+                        thumbnailCache: thumbnailCache,
+                        prefetchCache: prefetchCache
                     )
                     .frame(width: metrics.singlePortraitWidth, height: metrics.thumbHeight)
                 }
@@ -876,6 +882,7 @@ private struct FilmstripPageThumbnailView: View {
     let pageIndex: Int
     let pageProvider: (any PageProvider)?
     let thumbnailCache: PageThumbnailCache
+    let prefetchCache: PagePrefetchCache?
 
     @State private var image: UIImage?
 
@@ -891,12 +898,14 @@ private struct FilmstripPageThumbnailView: View {
         editionKey: String,
         pageIndex: Int,
         pageProvider: (any PageProvider)?,
-        thumbnailCache: PageThumbnailCache
+        thumbnailCache: PageThumbnailCache,
+        prefetchCache: PagePrefetchCache? = nil
     ) {
         self.editionKey = editionKey
         self.pageIndex = pageIndex
         self.pageProvider = pageProvider
         self.thumbnailCache = thumbnailCache
+        self.prefetchCache = prefetchCache
         _image = State(initialValue: thumbnailCache.cachedThumbnail(editionKey: editionKey, pageIndex: pageIndex))
     }
 
@@ -925,7 +934,8 @@ private struct FilmstripPageThumbnailView: View {
                 let decoded = try await thumbnailCache.thumbnail(
                     for: pageIndex,
                     editionKey: editionKey,
-                    provider: pageProvider
+                    provider: pageProvider,
+                    prefetchCache: prefetchCache
                 )
                 guard !Task.isCancelled else { return }
                 image = decoded

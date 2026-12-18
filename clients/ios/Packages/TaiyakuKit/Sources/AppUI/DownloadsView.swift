@@ -1,7 +1,180 @@
-#if canImport(UIKit)
 import CoreModels
 import DownloadEngine
+import Foundation
 import Storage
+
+/// Resolved catalog metadata for a download entry in the Downloads screen.
+public struct DownloadItemMetadata: Sendable, Equatable {
+    public let series: Series?
+    public let volume: Volume
+    public let editionLabel: String
+
+    public init(series: Series?, volume: Volume, editionLabel: String) {
+        self.series = series
+        self.volume = volume
+        self.editionLabel = editionLabel
+    }
+}
+
+/// One completed download item inside a `DownloadedSeriesGroup`.
+public struct DownloadedSeriesGroupItem: Sendable, Equatable, Identifiable {
+    public var id: String { record.id }
+    public let record: DownloadRecord
+    public let byteSize: Int64
+    public let metadata: DownloadItemMetadata?
+
+    public init(record: DownloadRecord, byteSize: Int64, metadata: DownloadItemMetadata?) {
+        self.record = record
+        self.byteSize = byteSize
+        self.metadata = metadata
+    }
+}
+
+/// Completed downloads grouped under a parent series (or "Other Downloads" when unlinked).
+public struct DownloadedSeriesGroup: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let seriesTitle: String
+    public let totalBytes: Int64
+    public let items: [DownloadedSeriesGroupItem]
+
+    public init(
+        id: String,
+        seriesTitle: String,
+        totalBytes: Int64,
+        items: [DownloadedSeriesGroupItem]
+    ) {
+        self.id = id
+        self.seriesTitle = seriesTitle
+        self.totalBytes = totalBytes
+        self.items = items
+    }
+}
+
+/// Builds the lookup table mapping download keys to catalog metadata from a targeted batch query.
+public enum DownloadsMetadataIndexBuilder: Sendable {
+    public static func build(
+        from volumesByID: [String: CatalogStore.DownloadVolumeMetadata]
+    ) -> [String: DownloadItemMetadata] {
+        var index: [String: DownloadItemMetadata] = [:]
+        index.reserveCapacity(volumesByID.count * 2)
+        for entry in volumesByID.values {
+            let volume = entry.volume
+            let series = entry.series
+            let fallbackMeta = DownloadItemMetadata(
+                series: series,
+                volume: volume,
+                editionLabel: volume.editions.first?.label ?? "Default"
+            )
+            index["\(volume.sourceID)|\(volume.id)"] = fallbackMeta
+            for edition in volume.editions {
+                index["\(volume.sourceID)|\(volume.id)|\(edition.key)"] = DownloadItemMetadata(
+                    series: series,
+                    volume: volume,
+                    editionLabel: edition.label
+                )
+            }
+        }
+        return index
+    }
+
+    public static func metadata(
+        for record: DownloadRecord,
+        in index: [String: DownloadItemMetadata]
+    ) -> DownloadItemMetadata? {
+        index["\(record.sourceID)|\(record.volumeID)|\(record.editionKey)"]
+            ?? index["\(record.sourceID)|\(record.volumeID)"]
+    }
+}
+
+/// Groups completed download records by series in display order.
+public enum DownloadedSeriesGrouper: Sendable {
+    public static func group(
+        completedDownloads: [String: DownloadRecord],
+        metadataByKey: [String: DownloadItemMetadata]
+    ) -> [DownloadedSeriesGroup] {
+        let completed: [(DownloadRecord, Int64)] = completedDownloads.values.compactMap { record in
+            if case let .completed(_, byteSize) = record.state {
+                return (record, byteSize)
+            }
+            return nil
+        }
+
+        var grouped: [String: (title: String, items: [DownloadedSeriesGroupItem])] = [:]
+        for (record, byteSize) in completed {
+            let meta = DownloadsMetadataIndexBuilder.metadata(for: record, in: metadataByKey)
+            let groupID = meta?.series?.id ?? "ungrouped:\(record.sourceID)"
+            let groupTitle = meta?.series?.title ?? "Other Downloads"
+            var entry = grouped[groupID] ?? (title: groupTitle, items: [])
+            entry.items.append(DownloadedSeriesGroupItem(record: record, byteSize: byteSize, metadata: meta))
+            grouped[groupID] = entry
+        }
+
+        return grouped.map { key, value in
+            let sortedItems = value.items.sorted { lhs, rhs in
+                let lNum = lhs.metadata?.volume.volumeNumber ?? Double.greatestFiniteMagnitude
+                let rNum = rhs.metadata?.volume.volumeNumber ?? Double.greatestFiniteMagnitude
+                if lNum != rNum {
+                    return lNum < rNum
+                }
+                let lTitle = lhs.metadata?.volume.title ?? lhs.record.volumeID
+                let rTitle = rhs.metadata?.volume.title ?? rhs.record.volumeID
+                let titleOrder = lTitle.localizedStandardCompare(rTitle)
+                if titleOrder != .orderedSame {
+                    return titleOrder == .orderedAscending
+                }
+                return lhs.record.id < rhs.record.id
+            }
+            let total = sortedItems.reduce(Int64(0)) { $0 + $1.byteSize }
+            return DownloadedSeriesGroup(
+                id: key,
+                seriesTitle: value.title,
+                totalBytes: total,
+                items: sortedItems
+            )
+        }
+        .sorted { lhs, rhs in
+            let titleOrder = lhs.seriesTitle.localizedStandardCompare(rhs.seriesTitle)
+            if titleOrder != .orderedSame {
+                return titleOrder == .orderedAscending
+            }
+            return lhs.id < rhs.id
+        }
+    }
+}
+
+/// Caches grouped completed downloads so progress updates on active transfers do not rebuild them.
+@MainActor
+public final class DownloadedGroupsCache {
+    private var lastCompletedDownloads: [String: DownloadRecord]?
+    private var lastMetadataVersion: Int?
+    private var cachedGroups: [DownloadedSeriesGroup] = []
+    public private(set) var rebuildCount: Int = 0
+
+    public init() {}
+
+    public func groups(
+        for completedDownloads: [String: DownloadRecord],
+        metadataByKey: [String: DownloadItemMetadata],
+        metadataVersion: Int
+    ) -> [DownloadedSeriesGroup] {
+        if lastCompletedDownloads == completedDownloads,
+           lastMetadataVersion == metadataVersion
+        {
+            return cachedGroups
+        }
+        let rebuilt = DownloadedSeriesGrouper.group(
+            completedDownloads: completedDownloads,
+            metadataByKey: metadataByKey
+        )
+        lastCompletedDownloads = completedDownloads
+        lastMetadataVersion = metadataVersion
+        cachedGroups = rebuilt
+        rebuildCount += 1
+        return rebuilt
+    }
+}
+
+#if canImport(UIKit)
 import SwiftUI
 import TaiyakuDesign
 
@@ -9,17 +182,9 @@ import TaiyakuDesign
 /// volumes grouped by Series with byte-size accounting and swipe-to-delete.
 @MainActor
 public struct DownloadsView: View {
-    private struct VolumeMetadata {
-        let series: Series?
-        let volume: Volume
-        let editionLabel: String
-    }
-
-    private struct DownloadedSeriesGroup: Identifiable {
-        let id: String
-        let seriesTitle: String
-        let totalBytes: Int64
-        let items: [(record: DownloadRecord, byteSize: Int64, metadata: VolumeMetadata?)]
+    private struct MetadataLoadKey: Equatable {
+        let dataVersion: Int
+        let volumeIDs: [String]
     }
 
     private enum DeleteConfirmation {
@@ -57,9 +222,8 @@ public struct DownloadsView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    @State private var metadataByKey: [String: VolumeMetadata] = [:]
+    @State private var groupsCache = DownloadedGroupsCache()
     @State private var isSelectingDownloads = false
     @State private var selectedDownloadIDs: Set<String> = []
     @State private var pendingDeleteConfirmation: DeleteConfirmation?
@@ -68,11 +232,32 @@ public struct DownloadsView: View {
     public init() {}
 
     public var body: some View {
+        let activeRecords = environment.downloadManager.activeQueueRecords
+        let completedDownloads = environment.downloadManager.completedDownloads
+        let metadataByKey = environment.cachedDownloadMetadataByKey
+        let downloadedGroups = groupsCache.groups(
+            for: completedDownloads,
+            metadataByKey: metadataByKey,
+            metadataVersion: environment.cachedDownloadMetadataVersion
+        )
+        let allCompletedIDs = downloadedGroups.flatMap { $0.items.map(\.record.id) }
+        let allSelected = !allCompletedIDs.isEmpty && selectedDownloadIDs.count == allCompletedIDs.count
+        let totalOfflineBytes = downloadedGroups.reduce(Int64(0)) { $0 + $1.totalBytes }
+        let metadataLoadKey = MetadataLoadKey(
+            dataVersion: environment.dataVersion,
+            volumeIDs: Array(Set(activeRecords.map(\.volumeID) + completedDownloads.values.map(\.volumeID))).sorted()
+        )
+
         Group {
             if activeRecords.isEmpty && downloadedGroups.isEmpty {
                 emptyStateView
             } else {
-                downloadsList
+                downloadsList(
+                    activeRecords: activeRecords,
+                    downloadedGroups: downloadedGroups,
+                    totalOfflineBytes: totalOfflineBytes,
+                    metadataByKey: metadataByKey
+                )
             }
         }
         .navigationTitle("Downloads")
@@ -80,11 +265,11 @@ public struct DownloadsView: View {
             if !downloadedGroups.isEmpty {
                 if isSelectingDownloads {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(allDownloadsSelected ? "Deselect All" : "Select All") {
-                            if allDownloadsSelected {
+                        Button(allSelected ? "Deselect All" : "Select All") {
+                            if allSelected {
                                 selectedDownloadIDs.removeAll()
                             } else {
-                                selectedDownloadIDs = Set(allCompletedDownloadIDs)
+                                selectedDownloadIDs = Set(allCompletedIDs)
                             }
                         }
                     }
@@ -170,104 +355,74 @@ public struct DownloadsView: View {
             activeModalID: $deleteAlertModalID,
             environment: environment
         )
-        .onChange(of: allCompletedDownloadIDs) { _, newIDs in
+        .onChange(of: allCompletedIDs) { _, newIDs in
             let valid = Set(newIDs)
             selectedDownloadIDs.formIntersection(valid)
             if valid.isEmpty {
                 isSelectingDownloads = false
             }
         }
-        .task(id: environment.dataVersion) {
-            rebuildMetadataIndex()
+        .task(id: metadataLoadKey) {
+            await environment.loadDownloadMetadataIfNeeded(forVolumeIDs: metadataLoadKey.volumeIDs)
         }
-    }
-
-    // MARK: - Derived Collections
-
-    private var activeRecords: [DownloadRecord] {
-        environment.downloadManager.downloads.values
-            .filter { record in
-                switch record.state {
-                case .queued, .downloading, .paused, .failed:
-                    return true
-                case .remote, .completed:
-                    return false
-                }
-            }
-            .sorted { lhs, rhs in
-                let lhsRank = stateSortRank(lhs.state)
-                let rhsRank = stateSortRank(rhs.state)
-                if lhsRank != rhsRank {
-                    return lhsRank < rhsRank
-                }
-                if lhsRank == 0 {
-                    return lhs.id < rhs.id
-                }
-                return lhs.updatedAt > rhs.updatedAt
-            }
-    }
-
-    private var downloadedGroups: [DownloadedSeriesGroup] {
-        let completed: [(DownloadRecord, Int64)] = environment.downloadManager.downloads.values.compactMap { record in
-            if case let .completed(_, byteSize) = record.state {
-                return (record, byteSize)
-            }
-            return nil
-        }
-
-        var grouped: [String: (title: String, items: [(record: DownloadRecord, byteSize: Int64, metadata: VolumeMetadata?)])] = [:]
-        for (record, byteSize) in completed {
-            let meta = metadata(for: record)
-            let groupID = meta?.series?.id ?? "ungrouped:\(record.sourceID)"
-            let groupTitle = meta?.series?.title ?? "Other Downloads"
-            var entry = grouped[groupID] ?? (title: groupTitle, items: [])
-            entry.items.append((record: record, byteSize: byteSize, metadata: meta))
-            grouped[groupID] = entry
-        }
-
-        return grouped.map { key, value in
-            let sortedItems = value.items.sorted { lhs, rhs in
-                let lNum = lhs.metadata?.volume.volumeNumber ?? Double.greatestFiniteMagnitude
-                let rNum = rhs.metadata?.volume.volumeNumber ?? Double.greatestFiniteMagnitude
-                if lNum != rNum {
-                    return lNum < rNum
-                }
-                let lTitle = lhs.metadata?.volume.title ?? lhs.record.volumeID
-                let rTitle = rhs.metadata?.volume.title ?? rhs.record.volumeID
-                return lTitle.localizedStandardCompare(rTitle) == .orderedAscending
-            }
-            let total = sortedItems.reduce(Int64(0)) { $0 + $1.byteSize }
-            return DownloadedSeriesGroup(
-                id: key,
-                seriesTitle: value.title,
-                totalBytes: total,
-                items: sortedItems
-            )
-        }
-        .sorted { $0.seriesTitle.localizedStandardCompare($1.seriesTitle) == .orderedAscending }
-    }
-
-    private var totalOfflineBytes: Int64 {
-        downloadedGroups.reduce(0) { $0 + $1.totalBytes }
-    }
-
-    private var allCompletedDownloadIDs: [String] {
-        downloadedGroups.flatMap { $0.items.map(\.record.id) }
-    }
-
-    private var allDownloadsSelected: Bool {
-        let allIDs = allCompletedDownloadIDs
-        return !allIDs.isEmpty && selectedDownloadIDs.count == allIDs.count
     }
 
     // MARK: - List Content
 
-    private var downloadsList: some View {
+    private func downloadsList(
+        activeRecords: [DownloadRecord],
+        downloadedGroups: [DownloadedSeriesGroup],
+        totalOfflineBytes: Int64,
+        metadataByKey: [String: DownloadItemMetadata]
+    ) -> some View {
         List {
             if !activeRecords.isEmpty {
                 Section {
                     ForEach(activeRecords) { record in
-                        activeDownloadRow(record)
+                        let meta = DownloadsMetadataIndexBuilder.metadata(for: record, in: metadataByKey)
+                        let remoteFallback = meta?.volume.coverURL ?? meta?.series?.coverURL
+                        ActiveDownloadRow(
+                            record: record,
+                            metadata: meta,
+                            progress: environment.downloadManager.liveProgress(for: record.id),
+                            coverURL: environment.preferredCoverURL(
+                                for: record,
+                                fallback: remoteFallback
+                            ),
+                            fallbackCoverURL: environment.fallbackCoverURL(
+                                for: record,
+                                remoteFallback: remoteFallback
+                            ),
+                            authHeader: environment.authHeader(for: record.sourceID),
+                            onPause: {
+                                do {
+                                    try environment.downloadManager.pause(id: record.id)
+                                } catch {
+                                    environment.lastErrorMessage = error.localizedDescription
+                                }
+                            },
+                            onResume: {
+                                do {
+                                    try environment.resumeDownload(record: record)
+                                } catch {
+                                    environment.lastErrorMessage = error.localizedDescription
+                                }
+                            },
+                            onRetry: {
+                                do {
+                                    try environment.retryDownload(record: record)
+                                } catch {
+                                    environment.lastErrorMessage = error.localizedDescription
+                                }
+                            },
+                            onCancel: {
+                                do {
+                                    try environment.downloadManager.cancel(id: record.id)
+                                } catch {
+                                    environment.lastErrorMessage = error.localizedDescription
+                                }
+                            }
+                        )
                     }
                 } header: {
                     HStack {
@@ -293,7 +448,7 @@ public struct DownloadsView: View {
 
                 ForEach(downloadedGroups) { group in
                     Section {
-                        ForEach(group.items, id: \.record.id) { item in
+                        ForEach(group.items) { item in
                             downloadedRow(record: item.record, byteSize: item.byteSize, metadata: item.metadata)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                     if !isSelectingDownloads {
@@ -335,225 +490,22 @@ public struct DownloadsView: View {
         .listStyle(.insetGrouped)
     }
 
-    // MARK: - Active Row
-
-    private func activeDownloadRow(_ record: DownloadRecord) -> some View {
-        let meta = metadata(for: record)
-        let title = meta?.volume.title ?? record.volumeID
-        let editionLabel = meta?.editionLabel ?? record.editionKey
-        let coverURL = environment.preferredCoverURL(
-            for: record,
-            fallback: meta?.volume.coverURL ?? meta?.series?.coverURL
-        )
-
-        // Between the cover and the buttons, words of this size break every few letters.
-        let isStateBelow = dynamicTypeSize.isAccessibilitySize
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 12) {
-                AuthenticatedCoverImage(
-                    url: coverURL,
-                    authHeader: environment.authHeader(for: record.sourceID),
-                    title: title,
-                    author: meta?.volume.author,
-                    cornerRadius: 5
-                )
-                .frame(width: 40)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(2)
-                            // A list starts the line at the lowest text, which can be the state below the cover.
-                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-                        HStack(spacing: 6) {
-                            if let seriesTitle = meta?.series?.title, seriesTitle != title {
-                                Text(seriesTitle)
-                                    .lineLimit(1)
-                                Text("·")
-                            }
-                            Text(editionLabel)
-                                .lineLimit(1)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-
-                    if !isStateBelow {
-                        activeProgressView(for: record.state)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                activeControlButtons(for: record)
-            }
-
-            if isStateBelow {
-                activeProgressView(for: record.state)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    @ViewBuilder
-    private func activeProgressView(for state: DownloadState) -> some View {
-        switch state {
-        case .queued:
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Waiting in queue…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-        case let .downloading(bytesReceived, totalBytes):
-            VStack(alignment: .leading, spacing: 4) {
-                if let totalBytes, totalBytes > 0 {
-                    ProgressView(
-                        value: min(max(Double(bytesReceived), 0), Double(totalBytes)),
-                        total: Double(totalBytes)
-                    )
-                    .tint(TaiyakuTheme.accent)
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .tint(TaiyakuTheme.accent)
-                }
-
-                HStack(spacing: 4) {
-                    if let totalBytes, totalBytes > 0 {
-                        let ratio = min(max(Double(bytesReceived) / Double(totalBytes), 0), 1)
-                        let percent = Int((ratio * 100).rounded())
-                        Text("\(TaiyakuFormatters.byteCount(bytesReceived)) / \(TaiyakuFormatters.byteCount(totalBytes))")
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 4)
-                        Text("\(percent)%")
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize()
-                    } else {
-                        Text("\(TaiyakuFormatters.byteCount(bytesReceived)) downloaded")
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .transaction { $0.animation = nil }
-            }
-            .transaction { $0.animation = nil }
-
-        case .paused:
-            HStack(spacing: 6) {
-                Image(systemName: "pause.circle")
-                    .accessibilityHidden(true)
-                Text("Paused")
-            }
-            .font(.caption)
-            .foregroundStyle(.orange)
-            .accessibilityElement(children: .combine)
-
-        case .failed(let reason):
-            DownloadFailureLabel(reason: reason)
-
-        case .remote, .completed:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
-    private func activeControlButtons(for record: DownloadRecord) -> some View {
-        HStack(spacing: 10) {
-            switch record.state {
-            case .downloading, .queued:
-                Button {
-                    do {
-                        try environment.downloadManager.pause(id: record.id)
-                    } catch {
-                        environment.lastErrorMessage = error.localizedDescription
-                    }
-                } label: {
-                    Image(systemName: "pause.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.circle)
-                .controlSize(.small)
-                .accessibilityLabel("Pause Download")
-
-            case .paused:
-                Button {
-                    do {
-                        try environment.resumeDownload(record: record)
-                    } catch {
-                        environment.lastErrorMessage = error.localizedDescription
-                    }
-                } label: {
-                    Image(systemName: "play.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.circle)
-                .controlSize(.small)
-                .accessibilityLabel("Resume Download")
-
-            case .failed:
-                Button {
-                    do {
-                        try environment.retryDownload(record: record)
-                    } catch {
-                        environment.lastErrorMessage = error.localizedDescription
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.circle)
-                .controlSize(.small)
-                .accessibilityLabel("Retry Download")
-
-            case .remote, .completed:
-                EmptyView()
-            }
-
-            Button(role: .destructive) {
-                do {
-                    try environment.downloadManager.cancel(id: record.id)
-                } catch {
-                    environment.lastErrorMessage = error.localizedDescription
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 20, height: 20)
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.circle)
-            .controlSize(.small)
-            .accessibilityLabel("Cancel Download")
-        }
-    }
-
     // MARK: - Downloaded Row
 
     private func downloadedRow(
         record: DownloadRecord,
         byteSize: Int64,
-        metadata: VolumeMetadata?
+        metadata: DownloadItemMetadata?
     ) -> some View {
         let isSelected = selectedDownloadIDs.contains(record.id)
+        let remoteFallback = metadata?.volume.coverURL ?? metadata?.series?.coverURL
         let coverURL = environment.preferredCoverURL(
             for: record,
-            fallback: metadata?.volume.coverURL ?? metadata?.series?.coverURL
+            fallback: remoteFallback
+        )
+        let fallbackCoverURL = environment.fallbackCoverURL(
+            for: record,
+            remoteFallback: remoteFallback
         )
 
         return Button {
@@ -576,7 +528,9 @@ public struct DownloadsView: View {
 
                 AuthenticatedCoverImage(
                     url: coverURL,
+                    fallbackURL: fallbackCoverURL,
                     authHeader: environment.authHeader(for: record.sourceID),
+                    sourceID: record.sourceID,
                     title: metadata?.volume.title ?? record.volumeID,
                     author: metadata?.volume.author,
                     cornerRadius: 5
@@ -654,44 +608,208 @@ public struct DownloadsView: View {
             environment.lastErrorMessage = error.localizedDescription
         }
     }
+}
 
-    private func metadata(for record: DownloadRecord) -> VolumeMetadata? {
-        metadataByKey["\(record.sourceID)|\(record.volumeID)|\(record.editionKey)"]
-            ?? metadataByKey["\(record.sourceID)|\(record.volumeID)"]
-    }
+/// Active download row whose live transfer progress is isolated to a child view observing only
+/// that download's `DownloadProgress` instance.
+@MainActor
+private struct ActiveDownloadRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    private func rebuildMetadataIndex() {
-        var index: [String: VolumeMetadata] = [:]
-        let allSeries = (try? environment.catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)) ?? []
-        for series in allSeries {
-            let volumes = (try? environment.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true)) ?? []
-            for volume in volumes {
-                let fallbackMeta = VolumeMetadata(
-                    series: series,
-                    volume: volume,
-                    editionLabel: volume.editions.first?.label ?? "Default"
+    let record: DownloadRecord
+    let metadata: DownloadItemMetadata?
+    let progress: DownloadProgress
+    let coverURL: URL?
+    let fallbackCoverURL: URL?
+    let authHeader: SourceAuthorization?
+    let onPause: () -> Void
+    let onResume: () -> Void
+    let onRetry: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        let title = metadata?.volume.title ?? record.volumeID
+        let editionLabel = metadata?.editionLabel ?? record.editionKey
+        // Between the cover and the buttons, words of this size break every few letters.
+        let isStateBelow = dynamicTypeSize.isAccessibilitySize
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                AuthenticatedCoverImage(
+                    url: coverURL,
+                    fallbackURL: fallbackCoverURL,
+                    authHeader: authHeader,
+                    sourceID: record.sourceID,
+                    title: title,
+                    author: metadata?.volume.author,
+                    cornerRadius: 5
                 )
-                index["\(volume.sourceID)|\(volume.id)"] = fallbackMeta
-                for edition in volume.editions {
-                    index["\(volume.sourceID)|\(volume.id)|\(edition.key)"] = VolumeMetadata(
-                        series: series,
-                        volume: volume,
-                        editionLabel: edition.label
-                    )
+                .frame(width: 40)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                            // A list starts the line at the lowest text, which can be the state below the cover.
+                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                        HStack(spacing: 6) {
+                            if let seriesTitle = metadata?.series?.title, seriesTitle != title {
+                                Text(seriesTitle)
+                                    .lineLimit(1)
+                                Text("·")
+                            }
+                            Text(editionLabel)
+                                .lineLimit(1)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    if !isStateBelow {
+                        ActiveDownloadProgressView(state: record.state, progress: progress)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                activeControlButtons
+            }
+
+            if isStateBelow {
+                ActiveDownloadProgressView(state: record.state, progress: progress)
             }
         }
-        metadataByKey = index
+        .padding(.vertical, 4)
     }
 
-    private func stateSortRank(_ state: DownloadState) -> Int {
+    @ViewBuilder
+    private var activeControlButtons: some View {
+        HStack(spacing: 10) {
+            switch record.state {
+            case .downloading, .queued:
+                Button(action: onPause) {
+                    Image(systemName: "pause.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .accessibilityLabel("Pause Download")
+
+            case .paused:
+                Button(action: onResume) {
+                    Image(systemName: "play.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .accessibilityLabel("Resume Download")
+
+            case .failed:
+                Button(action: onRetry) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .accessibilityLabel("Retry Download")
+
+            case .remote, .completed:
+                EmptyView()
+            }
+
+            Button(role: .destructive, action: onCancel) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.circle)
+            .controlSize(.small)
+            .accessibilityLabel("Cancel Download")
+        }
+    }
+}
+
+/// Renders transfer progress for one active download, reading only its own `DownloadProgress`.
+@MainActor
+private struct ActiveDownloadProgressView: View {
+    let state: DownloadState
+    let progress: DownloadProgress
+
+    var body: some View {
         switch state {
-        case .downloading: return 0
-        case .queued: return 1
-        case .paused: return 2
-        case .failed: return 3
-        case .completed: return 4
-        case .remote: return 5
+        case .queued:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Waiting in queue…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .downloading:
+            let bytesReceived = progress.bytesReceived
+            let totalBytes = progress.totalBytes
+            VStack(alignment: .leading, spacing: 4) {
+                if let totalBytes, totalBytes > 0 {
+                    ProgressView(
+                        value: min(max(Double(bytesReceived), 0), Double(totalBytes)),
+                        total: Double(totalBytes)
+                    )
+                    .tint(TaiyakuTheme.accent)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(TaiyakuTheme.accent)
+                }
+
+                HStack(spacing: 4) {
+                    if let totalBytes, totalBytes > 0 {
+                        let ratio = min(max(Double(bytesReceived) / Double(totalBytes), 0), 1)
+                        let percent = Int((ratio * 100).rounded())
+                        Text("\(TaiyakuFormatters.byteCount(bytesReceived)) / \(TaiyakuFormatters.byteCount(totalBytes))")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 4)
+                        Text("\(percent)%")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else {
+                        Text("\(TaiyakuFormatters.byteCount(bytesReceived)) downloaded")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .transaction { $0.animation = nil }
+            }
+            .transaction { $0.animation = nil }
+
+        case .paused:
+            HStack(spacing: 6) {
+                Image(systemName: "pause.circle")
+                    .accessibilityHidden(true)
+                Text("Paused")
+            }
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .accessibilityElement(children: .combine)
+
+        case .failed(let reason):
+            DownloadFailureLabel(reason: reason)
+
+        case .remote, .completed:
+            EmptyView()
         }
     }
 }

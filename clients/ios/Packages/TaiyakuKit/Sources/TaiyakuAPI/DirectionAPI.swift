@@ -60,7 +60,7 @@ extension TaiyakuClient {
     /// Verifies the authenticated account via `GET /api/me` and returns its `user_id`.
     public func fetchDirectionUserID() async throws -> Int {
         let url = buildEndpointURL(encodedPath: "/api/me")
-        var request = authorizedRequest(for: url, method: "GET")
+        var request = metadataRequest(for: url, method: "GET")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await performDirectionRequest(request)
 
@@ -90,7 +90,7 @@ extension TaiyakuClient {
     /// `GET /api/me/reading-direction`.
     public func fetchDirections() async throws -> DirectionSnapshot {
         let url = buildEndpointURL(encodedPath: "/api/me/reading-direction")
-        var request = authorizedRequest(for: url, method: "GET")
+        var request = metadataRequest(for: url, method: "GET")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await performDirectionRequest(request)
 
@@ -136,7 +136,7 @@ extension TaiyakuClient {
         }
 
         let url = buildEndpointURL(encodedPath: "/api/me/reading-direction")
-        var request = authorizedRequest(for: url, method: "PUT")
+        var request = metadataRequest(for: url, method: "PUT")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = body

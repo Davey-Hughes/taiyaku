@@ -74,14 +74,50 @@ public struct PageDecodeConfig: Sendable, Hashable {
         return max(maxPixelSize, min(Int(decodedWidth * ratio), Self.maxTextureSize))
     }
 
+    /// Estimated maximum count of full-size decoded 2:3 pages that fit in `memoryBudgetBytes`.
+    public var maxResidentPages: Int {
+        let pageBytes = max(1, maxPixelSize * maxPixelSize * 2 / 3 * 4)
+        return max(1, memoryBudgetBytes / pageBytes)
+    }
+
+    /// Bounds extra prefetch hints (such as `UICollectionViewDataSourcePrefetching`) to the
+    /// remaining RAM page capacity beyond `windowPages` and `priorityPages`.
+    public func boundedAdditionalPages(
+        _ additionalPages: [Int],
+        windowPages: [Int],
+        priorityPages: [Int],
+        pageCount: Int
+    ) -> [Int] {
+        var reserved = Set(windowPages)
+        reserved.formUnion(priorityPages)
+        let remainingCapacity = max(0, maxResidentPages - reserved.count)
+        guard remainingCapacity > 0 else { return [] }
+        var result: [Int] = []
+        result.reserveCapacity(min(remainingCapacity, additionalPages.count))
+        var seen = reserved
+        for page in additionalPages {
+            guard page >= 0, page < pageCount else { continue }
+            guard seen.insert(page).inserted else { continue }
+            result.append(page)
+            if result.count >= remainingCapacity {
+                break
+            }
+        }
+        return result
+    }
+
     /// Creates a decode configuration sized to the user's `ReaderPreferences` cache budget.
     public init(preferences: ReaderPreferences, maxPixelSize: Int = 2560) {
         let ramBudgetMB = min(max(preferences.imageCacheLimitMB / 2, 32), 256)
+        let memoryBudgetBytes = ramBudgetMB * 1024 * 1024
+        let pageBytes = max(1, maxPixelSize * maxPixelSize * 2 / 3 * 4)
+        let fitPages = max(1, memoryBudgetBytes / pageBytes)
+        let radius = min(3, max(1, (fitPages - 1) / 2))
         self.init(
             maxPixelSize: maxPixelSize,
-            memoryBudgetBytes: ramBudgetMB * 1024 * 1024,
+            memoryBudgetBytes: memoryBudgetBytes,
             countLimit: 40,
-            prefetchRadius: 3
+            prefetchRadius: radius
         )
     }
 }
@@ -172,26 +208,62 @@ public actor PageLoadCoordinator<Value: Sendable> {
         let id: UUID
         let task: Task<Value, Error>
         var waiters: [UUID: CheckedContinuation<Value, Error>]
+        /// Active on-demand waiters that requested blocking background prefetches.
+        var blockingWaiterIDs: Set<UUID>
         /// Whether the prefetch window wants the page, so that it goes on loading without a waiter.
         var isPrefetch: Bool
+        /// Whether this running load occupies a background prefetch concurrency slot.
+        var occupiesPrefetchSlot: Bool
+        /// Whether background prefetches wait for this priority or on-demand load to finish.
+        var blocksBackgroundPrefetches: Bool
     }
 
-    private var inFlight: [PageCacheKey: InFlightEntry] = [:]
+    private struct PendingPrefetch {
+        let key: PageCacheKey
+        let priority: TaskPriority
+        let blocksBackgroundPrefetches: Bool
+        let shouldSkip: (@Sendable () -> Bool)?
+        let operation: @Sendable () async throws -> Value
+        let onComplete: (@Sendable (PageCacheKey, Value) -> Void)?
+    }
 
-    public init() {}
+    public let maxConcurrentPrefetches: Int
+    private var inFlight: [PageCacheKey: InFlightEntry] = [:]
+    private var pendingPrefetches: [PendingPrefetch] = []
+    private var latestPrefetchEpoch: UInt64 = 0
+    private var prefetchAnchorPage: Int?
+
+    public init(maxConcurrentPrefetches: Int = 2) {
+        self.maxConcurrentPrefetches = max(1, maxConcurrentPrefetches)
+    }
 
     /// Keys currently in flight (either on-demand or background prefetch).
     public var inFlightKeys: Set<PageCacheKey> {
         Set(inFlight.keys)
     }
 
-    /// Loads `key` on demand, coalescing with any active load or promoting an active prefetch.
+    /// Keys queued for background prefetch behind visible loads or the concurrency limit.
+    public var pendingPrefetchKeys: [PageCacheKey] {
+        pendingPrefetches.map(\.key)
+    }
+
+    private var hasBlockingLoad: Bool {
+        inFlight.values.contains { $0.blocksBackgroundPrefetches }
+    }
+
+    private var activePrefetchCount: Int {
+        inFlight.values.count { $0.occupiesPrefetchSlot }
+    }
+
+    /// Loads `key` on demand, coalescing with any active load or promoting an active/queued prefetch.
     ///
-    /// Cancelling the caller's task immediately resumes it with `CancellationError`, and cancels
-    /// the underlying detached work if no other waiters remain and no prefetch wants the page.
+    /// On-demand loads never wait behind background prefetches. When `blocksBackgroundPrefetches` is
+    /// `true` (default, for the page currently being read), queued background prefetches wait for this
+    /// load to finish before starting.
     public func load(
         key: PageCacheKey,
         priority: TaskPriority = .userInitiated,
+        blocksBackgroundPrefetches: Bool = true,
         operation: @escaping @Sendable () async throws -> Value,
         onComplete: (@Sendable (PageCacheKey, Value) -> Void)? = nil
     ) async throws -> Value {
@@ -204,6 +276,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
                     waiterID: waiterID,
                     key: key,
                     priority: priority,
+                    blocksBackgroundPrefetches: blocksBackgroundPrefetches,
                     continuation: continuation,
                     operation: operation,
                     onComplete: onComplete
@@ -216,7 +289,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
         }
     }
 
-    /// Starts a background prefetch task for `key`, or adopts the load already in flight.
+    /// Queues a background prefetch task for `key`, or adopts the load already in flight.
     public func startPrefetch(
         key: PageCacheKey,
         priority: TaskPriority = .utility,
@@ -227,39 +300,99 @@ public actor PageLoadCoordinator<Value: Sendable> {
             inFlight[key]?.isPrefetch = true
             return
         }
+        if pendingPrefetches.contains(where: { $0.key == key }) {
+            return
+        }
+        pendingPrefetches.append(PendingPrefetch(
+            key: key,
+            priority: priority,
+            blocksBackgroundPrefetches: false,
+            shouldSkip: nil,
+            operation: operation,
+            onComplete: onComplete
+        ))
+        drainPendingPrefetches()
+    }
 
-        let entryID = UUID()
-        let task = Task.detached(priority: priority) { [weak self] () throws -> Value in
-            do {
-                try Task.checkCancellation()
-                let value = try await operation()
-                try Task.checkCancellation()
-                onComplete?(key, value)
-                await self?.finish(key: key, entryID: entryID, result: .success(value))
-                return value
-            } catch {
-                await self?.finish(key: key, entryID: entryID, result: .failure(error))
-                throw error
+    /// Atomically replaces the desired prefetch window in one actor turn so overlapping turns never cancel
+    /// loads that a newer window counts on. Priority pages run first; background prefetches wait for them
+    /// and any on-demand loads, then run at most `maxConcurrentPrefetches` at a time.
+    public func updatePrefetches(
+        epoch: UInt64,
+        anchorPage: Int? = nil,
+        keepKeys: Set<PageCacheKey>,
+        desiredKeys: [PageCacheKey],
+        priorityKeys: Set<PageCacheKey> = [],
+        priority: TaskPriority = .utility,
+        shouldSkip: @escaping @Sendable (PageCacheKey) -> Bool = { _ in false },
+        makeOperation: @Sendable (PageCacheKey) -> @Sendable () async throws -> Value,
+        onComplete: (@Sendable (PageCacheKey, Value) -> Void)? = nil
+    ) {
+        guard epoch >= latestPrefetchEpoch else { return }
+        latestPrefetchEpoch = epoch
+        prefetchAnchorPage = anchorPage
+
+        for (key, entry) in Array(inFlight) {
+            if entry.task.isCancelled {
+                inFlight.removeValue(forKey: key)
+                continue
+            }
+            if entry.isPrefetch && !keepKeys.contains(key) {
+                if entry.waiters.isEmpty {
+                    entry.task.cancel()
+                    inFlight.removeValue(forKey: key)
+                } else {
+                    inFlight[key]?.isPrefetch = false
+                }
             }
         }
 
-        inFlight[key] = InFlightEntry(
-            id: entryID,
-            task: task,
-            waiters: [:],
-            isPrefetch: true
-        )
+        for key in keepKeys {
+            guard var entry = inFlight[key], !entry.task.isCancelled else { continue }
+            entry.isPrefetch = true
+            if priorityKeys.contains(key) || !entry.blockingWaiterIDs.isEmpty {
+                entry.blocksBackgroundPrefetches = true
+                entry.occupiesPrefetchSlot = false
+            } else {
+                entry.blocksBackgroundPrefetches = false
+                entry.occupiesPrefetchSlot = entry.waiters.isEmpty
+            }
+            inFlight[key] = entry
+        }
+
+        var nextQueue: [PendingPrefetch] = []
+        var seen = Set<PageCacheKey>()
+        let orderedKeys = desiredKeys.filter { priorityKeys.contains($0) }
+            + desiredKeys.filter { !priorityKeys.contains($0) }
+        for key in orderedKeys {
+            guard seen.insert(key).inserted else { continue }
+            guard inFlight[key] == nil, !shouldSkip(key) else { continue }
+            let isPriority = priorityKeys.contains(key)
+            nextQueue.append(PendingPrefetch(
+                key: key,
+                priority: isPriority ? .userInitiated : priority,
+                blocksBackgroundPrefetches: isPriority,
+                shouldSkip: { shouldSkip(key) },
+                operation: makeOperation(key),
+                onComplete: onComplete
+            ))
+        }
+        pendingPrefetches = nextQueue
+        drainPendingPrefetches()
     }
 
     /// Keeps the loads in flight for `keys` going when their last waiter leaves.
     public func adoptAsPrefetches(keys: Set<PageCacheKey>) {
         for key in keys {
-            inFlight[key]?.isPrefetch = true
+            if let existing = inFlight[key], !existing.task.isCancelled {
+                inFlight[key]?.isPrefetch = true
+            }
         }
     }
 
     /// Cancels the prefetches matching `keys`. One with active waiters goes on until they leave.
     public func cancelPrefetches(keys: Set<PageCacheKey>) {
+        pendingPrefetches.removeAll { keys.contains($0.key) }
         for key in keys {
             guard let entry = inFlight[key], entry.isPrefetch else {
                 continue
@@ -271,15 +404,18 @@ public actor PageLoadCoordinator<Value: Sendable> {
                 inFlight[key]?.isPrefetch = false
             }
         }
+        drainPendingPrefetches()
     }
 
     /// Cancels all background prefetches.
     public func cancelAllPrefetches() {
+        pendingPrefetches.removeAll()
         cancelPrefetches(keys: Set(inFlight.keys))
     }
 
     /// Cancels every in-flight task (both on-demand and prefetch) and unblocks all waiters.
     public func cancelAll() {
+        pendingPrefetches.removeAll()
         let entries = Array(inFlight.values)
         inFlight.removeAll()
         for entry in entries {
@@ -293,6 +429,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
     /// Cancels every in-flight task scoped to `editionKey` and unblocks its waiters without
     /// disrupting loads for any other edition.
     public func cancelAll(forEdition editionKey: String) {
+        pendingPrefetches.removeAll { $0.key.editionKey == editionKey }
         let matchingKeys = inFlight.keys.filter { $0.editionKey == editionKey }
         for key in matchingKeys {
             guard let entry = inFlight.removeValue(forKey: key) else { continue }
@@ -301,12 +438,14 @@ public actor PageLoadCoordinator<Value: Sendable> {
                 continuation.resume(throwing: CancellationError())
             }
         }
+        drainPendingPrefetches()
     }
 
     private func registerWaiter(
         waiterID: UUID,
         key: PageCacheKey,
         priority: TaskPriority,
+        blocksBackgroundPrefetches: Bool,
         continuation: CheckedContinuation<Value, Error>,
         operation: @escaping @Sendable () async throws -> Value,
         onComplete: (@Sendable (PageCacheKey, Value) -> Void)?
@@ -318,10 +457,44 @@ public actor PageLoadCoordinator<Value: Sendable> {
 
         if var existing = inFlight[key], !existing.task.isCancelled {
             existing.waiters[waiterID] = continuation
+            if blocksBackgroundPrefetches {
+                existing.blockingWaiterIDs.insert(waiterID)
+                existing.occupiesPrefetchSlot = false
+                existing.blocksBackgroundPrefetches = true
+            }
             inFlight[key] = existing
             return
         }
 
+        let wasQueuedAsPrefetch = pendingPrefetches.contains { $0.key == key }
+        if wasQueuedAsPrefetch {
+            pendingPrefetches.removeAll { $0.key == key }
+        }
+
+        startTask(
+            key: key,
+            priority: priority,
+            waiters: [waiterID: continuation],
+            blockingWaiterIDs: blocksBackgroundPrefetches ? [waiterID] : [],
+            isPrefetch: wasQueuedAsPrefetch,
+            occupiesPrefetchSlot: !blocksBackgroundPrefetches && wasQueuedAsPrefetch,
+            blocksBackgroundPrefetches: blocksBackgroundPrefetches,
+            operation: operation,
+            onComplete: onComplete
+        )
+    }
+
+    private func startTask(
+        key: PageCacheKey,
+        priority: TaskPriority,
+        waiters: [UUID: CheckedContinuation<Value, Error>],
+        blockingWaiterIDs: Set<UUID>,
+        isPrefetch: Bool,
+        occupiesPrefetchSlot: Bool,
+        blocksBackgroundPrefetches: Bool,
+        operation: @escaping @Sendable () async throws -> Value,
+        onComplete: (@Sendable (PageCacheKey, Value) -> Void)?
+    ) {
         let entryID = UUID()
         let task = Task.detached(priority: priority) { [weak self] () throws -> Value in
             do {
@@ -340,9 +513,77 @@ public actor PageLoadCoordinator<Value: Sendable> {
         inFlight[key] = InFlightEntry(
             id: entryID,
             task: task,
-            waiters: [waiterID: continuation],
-            isPrefetch: false
+            waiters: waiters,
+            blockingWaiterIDs: blockingWaiterIDs,
+            isPrefetch: isPrefetch,
+            occupiesPrefetchSlot: occupiesPrefetchSlot,
+            blocksBackgroundPrefetches: blocksBackgroundPrefetches
         )
+    }
+
+    private func drainPendingPrefetches() {
+        var index = 0
+        while index < pendingPrefetches.count {
+            let item = pendingPrefetches[index]
+            if inFlight[item.key] != nil || item.shouldSkip?() == true {
+                pendingPrefetches.remove(at: index)
+                continue
+            }
+            if item.blocksBackgroundPrefetches {
+                pendingPrefetches.remove(at: index)
+                startTask(
+                    key: item.key,
+                    priority: item.priority,
+                    waiters: [:],
+                    blockingWaiterIDs: [],
+                    isPrefetch: true,
+                    occupiesPrefetchSlot: false,
+                    blocksBackgroundPrefetches: true,
+                    operation: item.operation,
+                    onComplete: item.onComplete
+                )
+                continue
+            }
+            index += 1
+        }
+
+        while !hasBlockingLoad && activePrefetchCount < maxConcurrentPrefetches && !pendingPrefetches.isEmpty {
+            let nextIndex = nextBackgroundPrefetchIndex()
+            let item = pendingPrefetches.remove(at: nextIndex)
+            if inFlight[item.key] != nil || item.shouldSkip?() == true {
+                continue
+            }
+            startTask(
+                key: item.key,
+                priority: item.priority,
+                waiters: [:],
+                blockingWaiterIDs: [],
+                isPrefetch: true,
+                occupiesPrefetchSlot: true,
+                blocksBackgroundPrefetches: false,
+                operation: item.operation,
+                onComplete: item.onComplete
+            )
+        }
+    }
+
+    /// Balances background prefetch slots between pages ahead of and behind `prefetchAnchorPage` so a slow
+    /// request in one direction cannot occupy every prefetch slot while the other side waits.
+    private func nextBackgroundPrefetchIndex() -> Int {
+        guard let anchor = prefetchAnchorPage else { return 0 }
+        var activeDirections = Set<Int>()
+        for (key, entry) in inFlight where entry.occupiesPrefetchSlot {
+            let dir = key.pageIndex > anchor ? 1 : (key.pageIndex < anchor ? -1 : 0)
+            if dir != 0 { activeDirections.insert(dir) }
+        }
+        guard activeDirections.count == 1 else { return 0 }
+        if let balancedIndex = pendingPrefetches.firstIndex(where: { item in
+            let dir = item.key.pageIndex > anchor ? 1 : (item.key.pageIndex < anchor ? -1 : 0)
+            return dir != 0 && !activeDirections.contains(dir)
+        }) {
+            return balancedIndex
+        }
+        return 0
     }
 
     private func cancelWaiter(waiterID: UUID, key: PageCacheKey) {
@@ -351,14 +592,22 @@ public actor PageLoadCoordinator<Value: Sendable> {
         else {
             return
         }
+        entry.blockingWaiterIDs.remove(waiterID)
         continuation.resume(throwing: CancellationError())
 
-        if entry.waiters.isEmpty && !entry.isPrefetch {
-            entry.task.cancel()
-            inFlight.removeValue(forKey: key)
+        if entry.waiters.isEmpty {
+            if !entry.isPrefetch {
+                entry.task.cancel()
+                inFlight.removeValue(forKey: key)
+            } else {
+                entry.blocksBackgroundPrefetches = false
+                entry.occupiesPrefetchSlot = true
+                inFlight[key] = entry
+            }
         } else {
             inFlight[key] = entry
         }
+        drainPendingPrefetches()
     }
 
     private func finish(key: PageCacheKey, entryID: UUID, result: Result<Value, Error>) {
@@ -369,6 +618,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
         for continuation in entry.waiters.values {
             continuation.resume(with: result)
         }
+        drainPendingPrefetches()
     }
 }
 
@@ -432,6 +682,39 @@ public enum PageImageDecoder: Sendable {
         let size = probeDimensions(from: data)
         let longEdge = size.map { config.decodedLongEdge(width: $0.width, height: $0.height) }
         return decodeCGImage(from: data, maxPixelSize: longEdge ?? config.maxPixelSize)
+    }
+
+    /// Downsamples an already-decoded `CGImage` so its longest edge is at most `maxPixelSize` without upscaling.
+    public static func downsampleCGImage(_ image: CGImage, maxPixelSize: Int) -> CGImage? {
+        let limit = max(1, maxPixelSize)
+        let longEdge = max(image.width, image.height)
+        guard longEdge > limit else { return image }
+        let scale = Double(limit) / Double(longEdge)
+        let targetWidth = max(1, Int((Double(image.width) * scale).rounded()))
+        let targetHeight = max(1, Int((Double(image.height) * scale).rounded()))
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let isGray = colorSpace.model == .monochrome
+        let bitmapInfo: UInt32 = isGray
+            ? CGImageAlphaInfo.none.rawValue
+            : CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let fallbackSpace = CGColorSpace(name: isGray ? CGColorSpace.genericGrayGamma2_2 : CGColorSpace.sRGB)
+        for space in [colorSpace, fallbackSpace].compactMap({ $0 }) {
+            guard let context = CGContext(
+                data: nil,
+                width: targetWidth,
+                height: targetHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: (targetWidth * (isGray ? 1 : 4) + 15) & ~15,
+                space: space,
+                bitmapInfo: bitmapInfo
+            ) else { continue }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            if let resized = context.makeImage() {
+                return resized
+            }
+        }
+        return image
     }
 
     /// Reads image pixel dimensions without full decode, applying EXIF orientation swaps.
@@ -572,6 +855,46 @@ private final class DecodedImageMemoryCache: @unchecked Sendable {
         if cache.totalCostLimit != max(1, limit) { cache.totalCostLimit = max(1, limit) }
     }
 
+    /// Evicts cached pages outside `keepKeys` (furthest from `centerPage` first) only when the budget
+    /// lacks headroom for the incoming window pages, so `NSCache` does not drop a page inside the window.
+    func evictStalePagesIfNeeded(
+        keeping keepKeys: Set<PageCacheKey>,
+        centerPage: Int,
+        incomingPageCount: Int
+    ) {
+        guard incomingPageCount > 0 else { return }
+        let toRemove: [PageCacheKey] = lock.withLock {
+            let heldStrips = strips.values.reduce(0) { $0 + $1.cost }
+            let effectiveLimit = max(1, budget - heldStrips)
+            var liveEntries: [(key: PageCacheKey, cost: Int)] = []
+            var currentCost = 0
+            var maxCost = 0
+            for (key, cost) in costs {
+                if cache.object(forKey: key.storageKey as NSString) != nil {
+                    liveEntries.append((key: key, cost: cost))
+                    currentCost += cost
+                    maxCost = max(maxCost, cost)
+                }
+            }
+            guard maxCost > 0 else { return [] }
+            let needed = incomingPageCount * maxCost
+            guard currentCost + needed > effectiveLimit else { return [] }
+            let outside = liveEntries
+                .filter { !keepKeys.contains($0.key) }
+                .sorted { abs($0.key.pageIndex - centerPage) > abs($1.key.pageIndex - centerPage) }
+            var removed: [PageCacheKey] = []
+            for entry in outside {
+                guard currentCost + needed > effectiveLimit else { break }
+                removed.append(entry.key)
+                currentCost -= entry.cost
+            }
+            return removed
+        }
+        for key in toRemove {
+            cache.removeObject(forKey: key.storageKey as NSString)
+        }
+    }
+
     func removeAll() {
         cache.removeAllObjects()
         lock.withLock { strips.removeAll() }
@@ -661,6 +984,8 @@ public actor PagePrefetchCache {
     private var runningStep: RunningStep?
     /// Set while originals cannot be had. Only pages on screen are asked for then.
     private var isOriginalFetchFailing = false
+    /// Monotonic epoch ordering `prefetch` calls atomically inside `coordinator`.
+    private var prefetchEpoch: UInt64 = 0
     /// Set from outside the actor, so that whatever already waits for its turn here finds it.
     private let closed = OSAllocatedUnfairLock(initialState: false)
 
@@ -705,7 +1030,8 @@ public actor PagePrefetchCache {
         for pageIndex: Int,
         editionKey: String,
         provider: any PageProvider,
-        priority: TaskPriority = .userInitiated
+        priority: TaskPriority = .userInitiated,
+        blocksPrefetches: Bool = true
     ) async throws -> UIImage {
         let key = PageCacheKey(editionKey: editionKey, pageIndex: pageIndex)
         if let cached = memoryCache.image(for: key) {
@@ -718,6 +1044,7 @@ public actor PagePrefetchCache {
         return try await coordinator.load(
             key: key,
             priority: priority,
+            blocksBackgroundPrefetches: blocksPrefetches,
             operation: loadOperation(for: key, provider: provider),
             onComplete: { completedKey, decoded in
                 cache.setPageImage(decoded, for: completedKey)
@@ -729,56 +1056,81 @@ public actor PagePrefetchCache {
     /// Schedules background prefetching anchored around `centerPage ± radius` and cancels stale prefetch tasks.
     ///
     /// Pass `additionalPages` (e.g. from `UICollectionViewDataSourcePrefetching`) to warm extra
-    /// pages without shifting the `centerPage ± radius` cancellation window.
+    /// pages without shifting the `centerPage ± radius` cancellation window. `priorityPages` names
+    /// the visible slot's pages (defaulting to `[centerPage]`) that load ahead of background neighbors.
     public func prefetch(
         around centerPage: Int,
         pageCount: Int,
         editionKey: String,
         provider: any PageProvider,
         additionalPages: [Int] = [],
-        radius: Int? = nil
+        radius: Int? = nil,
+        priorityPages: [Int]? = nil
     ) async {
+        guard !isClosed, pageCount > 0 else { return }
         let effectiveRadius = radius ?? config.prefetchRadius
         let windowIndices = SpreadLayoutCalculator.prefetchIndices(
             around: centerPage,
             pageCount: pageCount,
             radius: effectiveRadius
         )
-        let candidatePages = Set(windowIndices).union(additionalPages.filter { $0 >= 0 && $0 < pageCount })
-        let cachedInWindow = Set(
-            candidatePages
-                .map { PageCacheKey(editionKey: editionKey, pageIndex: $0) }
-                .filter { memoryCache.image(for: $0) != nil }
+        let resolvedPriorityPages = (priorityPages ?? [centerPage]).filter { $0 >= 0 && $0 < pageCount }
+        let validAdditional = config.boundedAdditionalPages(
+            additionalPages,
+            windowPages: windowIndices,
+            priorityPages: resolvedPriorityPages,
+            pageCount: pageCount
         )
+        var keepKeys = Set(windowIndices.map { PageCacheKey(editionKey: editionKey, pageIndex: $0) })
+        for page in validAdditional + resolvedPriorityPages {
+            keepKeys.insert(PageCacheKey(editionKey: editionKey, pageIndex: page))
+        }
 
-        let inFlight = await coordinator.inFlightKeys
-        let plan = PagePrefetchPlan.compute(
+        let priorityOrder = SpreadLayoutCalculator.prefetchPriorityOrder(
             around: centerPage,
             pageCount: pageCount,
-            editionKey: editionKey,
-            inFlight: inFlight,
-            cached: cachedInWindow,
-            additionalPages: additionalPages,
             radius: effectiveRadius
         )
+        var seen = Set<PageCacheKey>()
+        var desiredKeys: [PageCacheKey] = []
+        for page in resolvedPriorityPages + priorityOrder + validAdditional {
+            let key = PageCacheKey(editionKey: editionKey, pageIndex: page)
+            guard seen.insert(key).inserted else { continue }
+            guard memoryCache.image(for: key) == nil else { continue }
+            desiredKeys.append(key)
+        }
+        let priorityKeySet = Set(resolvedPriorityPages.map { PageCacheKey(editionKey: editionKey, pageIndex: $0) })
 
-        await coordinator.cancelPrefetches(keys: plan.toCancel)
-        await coordinator.adoptAsPrefetches(keys: inFlight.subtracting(plan.toCancel))
+        memoryCache.evictStalePagesIfNeeded(
+            keeping: keepKeys,
+            centerPage: centerPage,
+            incomingPageCount: desiredKeys.count
+        )
 
+        prefetchEpoch &+= 1
+        let epoch = prefetchEpoch
         let cache = memoryCache
         let onDimensions = dimensionsHandler
 
-        for key in plan.toFetch {
-            await coordinator.startPrefetch(
-                key: key,
-                priority: .utility,
-                operation: loadOperation(for: key, provider: provider),
-                onComplete: { completedKey, decoded in
-                    cache.setPageImage(decoded, for: completedKey)
-                    Self.notifyDimensions(decoded, key: completedKey, handler: onDimensions)
-                }
-            )
-        }
+        await coordinator.updatePrefetches(
+            epoch: epoch,
+            anchorPage: centerPage,
+            keepKeys: keepKeys,
+            desiredKeys: desiredKeys,
+            priorityKeys: priorityKeySet,
+            priority: .utility,
+            shouldSkip: { [weak self] key in
+                guard let self, !self.isClosed else { return true }
+                return cache.image(for: key) != nil
+            },
+            makeOperation: { key in
+                self.loadOperation(for: key, provider: provider)
+            },
+            onComplete: { completedKey, decoded in
+                cache.setPageImage(decoded, for: completedKey)
+                Self.notifyDimensions(decoded, key: completedKey, handler: onDimensions)
+            }
+        )
     }
 
     /// Cancels all background prefetch tasks without interrupting visible on-demand loads or purging RAM.

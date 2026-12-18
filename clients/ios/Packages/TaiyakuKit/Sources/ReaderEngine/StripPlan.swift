@@ -93,9 +93,10 @@ struct StripPlan: Sendable, Equatable {
         }
         let window = SpreadLayoutCalculator.prefetchIndices(around: readerPage, pageCount: pageCount, radius: radius)
         let ahead = window.filter { $0 > readerPage && !pagesOnScreen.contains($0) }
-        // Twice the window, so that a reader going back and forth finds the strips at its edges again.
+        // Twice the window (at least three pages when prefetching), so going back and forth keeps encoded originals at the edge.
+        let farRadius = radius > 0 ? max(2 * radius, 3) : 0
         let others = SpreadLayoutCalculator
-            .prefetchPriorityOrder(around: readerPage, pageCount: pageCount, radius: 2 * radius)
+            .prefetchPriorityOrder(around: readerPage, pageCount: pageCount, radius: farRadius)
             .filter { !pagesOnScreen.contains($0) }
         let kept = keep(
             pagesOnScreen: pagesOnScreen,

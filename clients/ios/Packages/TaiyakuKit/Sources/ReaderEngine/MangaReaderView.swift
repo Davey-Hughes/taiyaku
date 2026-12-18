@@ -769,6 +769,7 @@ public struct MangaReaderView: View {
                     layoutMode: bridge.snapshot.layoutMode,
                     pageProvider: bridge.controller?.activePageProvider,
                     thumbnailCache: bridge.thumbnailCache,
+                    prefetchCache: bridge.controller?.activePrefetchCache,
                     onSelectSlot: { slot, began in
                         bridge.isScrubbing = false
                         bridge.controller?.beginTurn(at: began)
