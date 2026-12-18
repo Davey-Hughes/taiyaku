@@ -86,14 +86,14 @@ const book = {
   ],
 }
 
-// The figure drawn with no image loaded. Paged, it starts a page and is too
-// tall to leave room there for block 6's first line, so a place taken from
-// the words after it would be the next page. Scrolled across, it is as wide
-// as the column, so a panel's set-in that narrows the column draws it
-// shorter, as a wide picture is; scrolled down, it keeps a size of its own.
+// The figure drawn with no image loaded. Paged, it starts a page and leaves
+// no room for block 6's first line (`break-before` stays off compared cells,
+// where `.book-cell::before` precedes the figure and 620 px already moves
+// the row). Scrolled across, it fills the column so a panel's set-in draws
+// it shorter; scrolled down, it keeps a size of its own.
 const sized = document.createElement('style')
 sized.textContent = `
-  .book-text[data-paged] .book-figure { break-before: column }
+  .book-text[data-paged]:not([data-compared]) .book-figure { break-before: column }
   .book-text[data-paged]:not([data-vertical]) .book-figure img { width: 300px; height: 620px }
   .book-text:not([data-paged], [data-vertical]) .book-figure img { width: 100%; aspect-ratio: 1 / 2 }
   .book-text[data-vertical] .book-figure img { width: 500px; height: 300px }
