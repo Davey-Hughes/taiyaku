@@ -5,6 +5,7 @@ import type { CharacterCard } from '../src/book'
 import { readingArea } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
+import { withoutAct as outsideAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
 import { channels, tokenColour } from './support/colour'
@@ -12,6 +13,7 @@ import { apart, drawn, pixelAt } from './support/drawn'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
+import { watchFrames } from './support/steady'
 import { swipeBetween, tapAt } from './support/touch'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -236,17 +238,6 @@ async function openBook({
 const POINTERS = ['mouse', 'touch'] as const
 type Pointer = (typeof POINTERS)[number]
 
-/** Real inputs land outside `act`, as a reader's do. */
-async function outsideAct(send: () => Promise<void>) {
-  const global = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-  global.IS_REACT_ACT_ENVIRONMENT = false
-  try {
-    await send()
-  } finally {
-    global.IS_REACT_ACT_ENVIRONMENT = true
-  }
-}
-
 const moveTo = (x: number, y: number) => outsideAct(() => mouse.moveTo(x, y))
 
 /**
@@ -421,27 +412,6 @@ function shownInPanel(box: DOMRect) {
 }
 
 /**
- * What each frame draws from here on, read as the frame begins: `read`'s
- * answer for it. `stop` ends the watch.
- */
-function eachFrame<T>(read: () => T) {
-  const seen: T[] = []
-  let on = true
-  const tick = () => {
-    if (!on) return
-    seen.push(read())
-    requestAnimationFrame(tick)
-  }
-  requestAnimationFrame(tick)
-  return {
-    seen,
-    stop: () => {
-      on = false
-    },
-  }
-}
-
-/**
  * The ground drawn behind the first of `words` in block `n`: a pixel
  * in the corner of its line's box, above and before the glyph's ink.
  */
@@ -481,11 +451,14 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
         return cast(text)
       },
     })
-    const frames = eachFrame(() => ({
-      panel: panelEl() !== null,
-      card: cardEls().length > 0,
-      entry: entryEl()?.getBoundingClientRect().top,
-    }))
+    const frames = watchFrames(
+      () => ({
+        panel: panelEl() !== null,
+        card: cardEls().length > 0,
+        entry: entryEl()?.getBoundingClientRect().top,
+      }),
+      { timing: 'raf' },
+    )
     await pressNow(pointer, middle(wordsIn(host, 0, 'Ned').getClientRects()[0]))
     // Answered as soon as the panel is up, well inside the wait.
     await settleUntil('the panel', () => panelEl() !== null, 4000)
@@ -656,10 +629,13 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
     const mark = `${FAR}:Ned`
     expect(shown()).toBe(false)
     expect(marks('book-mention')).not.toContain(mark)
-    const frames = eachFrame(() => ({
-      shown: shown(),
-      marked: marks('book-mention').includes(mark),
-    }))
+    const frames = watchFrames(
+      () => ({
+        shown: shown(),
+        marked: marks('book-mention').includes(mark),
+      }),
+      { timing: 'raf' },
+    )
     const box = text.getBoundingClientRect()
     const x = box.left + box.width / 2
     for (let n = 0; n < 40 && !shown(); n++) {
@@ -1015,10 +991,13 @@ describe('the marks under an open look-up', () => {
     const first = shown()
     expect(first).toContain('0')
     expect(marked()).toContain('0')
-    const frames = eachFrame(() => {
-      const have = marked()
-      return shown().filter((block) => !have.includes(block))
-    })
+    const frames = watchFrames(
+      () => {
+        const have = marked()
+        return shown().filter((block) => !have.includes(block))
+      },
+      { timing: 'raf' },
+    )
     for (let n = 0; n < 6; n++) {
       key('PageDown')
       await wait(150)

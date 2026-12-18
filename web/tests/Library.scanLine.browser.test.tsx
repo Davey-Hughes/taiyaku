@@ -27,8 +27,9 @@ import { deferred } from './support/async'
 import { byHand, clickAt, until } from './support/byHand'
 import { need } from './support/continuePanel'
 import { seriesCard } from './support/continueRow'
-import { beforeUnmount, mount } from './support/mount'
+import { mount } from './support/mount'
 import { serveFeed } from './support/scanFeed'
+import { watchFrames } from './support/steady'
 
 vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
@@ -116,24 +117,24 @@ const runsOf = (frames: Frame[]) =>
  * runs.
  */
 function framesFrom(host: Element) {
-  const frames: Frame[] = []
-  let first: ReturnType<typeof reading> | undefined
-  let sampling = true
-  const sample = () => {
-    if (!sampling) return
+  const watched = watchFrames(() => {
     const frame = frameOf(host)
-    if (frames.length > 0 || frame !== 'no cards') {
-      if (frames.length === 0) first = reading(host)
-      frames.push(frame)
+    return {
+      frame,
+      reading: frame !== 'no cards' ? reading(host) : undefined,
     }
-    requestAnimationFrame(sample)
+  })
+  const drawn = () => {
+    const start = watched.seen.findIndex((s) => s.frame !== 'no cards')
+    return start === -1 ? [] : watched.seen.slice(start)
   }
-  requestAnimationFrame(sample)
-  const stop = () => {
-    sampling = false
+  return {
+    get frames() {
+      return drawn().map((s) => s.frame)
+    },
+    first: () => drawn()[0]?.reading,
+    stop: watched.stop,
   }
-  beforeUnmount(stop)
-  return { frames, first: () => first, stop }
 }
 
 /**

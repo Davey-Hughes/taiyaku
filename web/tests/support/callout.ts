@@ -1,5 +1,6 @@
 import { act } from 'react'
 import { expect } from 'vitest'
+import { withoutAct } from './act'
 import { tokenColour } from './colour'
 import { lengthOf } from './length'
 import { mouse } from './mouse'
@@ -343,7 +344,6 @@ export function liesOver(said: Element, other: Element) {
  * person: a status region emptied and filled again is read out again.
  */
 export async function changesOf(region: Element, run: () => Promise<unknown>) {
-  const global = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
   const records: MutationRecord[] = []
   const observer = new MutationObserver((seen) => {
     records.push(...seen)
@@ -353,14 +353,14 @@ export async function changesOf(region: Element, run: () => Promise<unknown>) {
     subtree: true,
     characterData: true,
   })
-  global.IS_REACT_ACT_ENVIRONMENT = false
   try {
-    await run()
-    for (let frame = 0; frame < 2; frame++) {
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-    }
+    await withoutAct(async () => {
+      await run()
+      for (let frame = 0; frame < 2; frame++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+      }
+    })
   } finally {
-    global.IS_REACT_ACT_ENVIRONMENT = true
     observer.disconnect()
   }
   return records.length
@@ -415,17 +415,13 @@ export async function pressOn(el: Element | null, ms = 120) {
  * topmost there takes it, as it would a person's.
  */
 export async function pressAt(x: number, y: number) {
-  const global = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-  global.IS_REACT_ACT_ENVIRONMENT = false
-  try {
+  await withoutAct(async () => {
     await mouse.moveTo(x, y)
     await mouse.press()
     await new Promise((resolve) => requestAnimationFrame(resolve))
     await mouse.release()
     await new Promise((resolve) => requestAnimationFrame(resolve))
-  } finally {
-    global.IS_REACT_ACT_ENVIRONMENT = true
-  }
+  })
 }
 
 /**

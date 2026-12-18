@@ -13,6 +13,7 @@ import * as library from '../src/library'
 import { LibraryPage } from '../src/LibraryPage'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { Shell } from '../src/Shell.tsx'
+import { withoutAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
 import {
   type Channels,
@@ -27,6 +28,7 @@ import { press, submit, typeInto } from './support/input'
 import { boxOf, expectKept } from './support/kept'
 import { feedJob, serveFeed } from './support/scanFeed'
 import { mount, rerender } from './support/mount'
+import { watchFrames } from './support/steady'
 import {
   holdTheClockAsPressed,
   pass,
@@ -1418,8 +1420,7 @@ describe('the Libraries screen in the real Shell', () => {
     // clicks made as the app makes them, outside `act`: the page is new,
     // and the column is as wide as the words it says.
     const libraryPage = () => host.querySelector('.library-page')
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       const until = async (done: () => boolean) => {
         const by = performance.now() + 2000
         while (!done() && performance.now() < by) {
@@ -1441,9 +1442,7 @@ describe('the Libraries screen in the real Shell', () => {
           lastScanSaid(host).every((one) => one === '2026-10-01 10:00:00 UTC'),
       )
       await new Promise((resolve) => setTimeout(resolve, 120))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     expect(lastScanSaid(host)).toEqual(
       MANGA.dirs.map(() => '2026-10-01 10:00:00 UTC'),
     )
@@ -2368,33 +2367,19 @@ describe('Rename… over the title’s place, in the real Shell', () => {
     await fill(nameBox(host) as Element, 'Manga 2')
     const [save, cancel] = saveAndCancel(host)
     // What each frame shows, and each state the DOM is put in between.
-    const drawn = new Set<string>()
-    const record = () =>
-      drawn.add(`${save.textContent} ${save.disabled} ${cancel.disabled}`)
-    const watch = new MutationObserver(record)
-    for (const el of [save, cancel]) {
-      watch.observe(el, {
-        attributes: true,
-        childList: true,
-        characterData: true,
-        subtree: true,
-      })
-    }
-    let frames = 0
-    let sampling = true
-    const frame = () => {
-      frames += 1
-      record()
-      if (sampling) requestAnimationFrame(frame)
-    }
-    requestAnimationFrame(frame)
+    const state = () =>
+      `${save.textContent} ${save.disabled} ${cancel.disabled}`
+    const drawn = watchDrawn(state)
+    const frames = watchFrames(state)
     await click(save)
     await settle(WAIT_DRAWN_AFTER_MS + 100)
-    sampling = false
-    watch.disconnect()
+    frames.stop()
+    drawn.stop()
     expect(nameBox(host)).toBeNull()
-    expect(frames).toBeGreaterThan(5)
-    expect([...drawn]).toEqual(['Save false false'])
+    expect(frames.seen.length).toBeGreaterThan(5)
+    expect([...new Set([...drawn.seen, ...frames.seen])]).toEqual([
+      'Save false false',
+    ])
   })
 
   for (const [width, height] of SIZES) {

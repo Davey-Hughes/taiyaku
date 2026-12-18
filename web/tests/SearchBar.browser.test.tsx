@@ -15,6 +15,7 @@ import { PHONE_LAYOUT } from '../src/phoneLayout'
 import { SEARCH_BOX_ID } from '../src/searchHits'
 import { Series } from '../src/Series'
 import { Shell } from '../src/Shell.tsx'
+import { withoutAct } from './support/act'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 
@@ -227,13 +228,10 @@ describe('the search box, typed into fast — O223', () => {
     // update and the router's transition as it does for a user's keys. The
     // flag is off for that stretch so React does not report those updates
     // as unwrapped.
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       await typeFast('oshinoko')
       await new Promise((resolve) => setTimeout(resolve, 400))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     expect(box.value).toBe('oshinoko')
     expect(urlQuery(host)).toBe('oshinoko')
   })

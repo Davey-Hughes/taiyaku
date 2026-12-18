@@ -29,6 +29,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BENEATH, BENEATH_ADDRESS, CAME_FROM } from '../src/back'
 import type { SeriesCard, WorkCard, WorkDetail } from '../src/library'
 import { ABOUT } from './support/about'
+import { withoutAct } from './support/act'
 import { deferred, settleUntil } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
 import { mount, rerender } from './support/mount'
@@ -485,18 +486,14 @@ describe('a comic opened while its chunk loads', () => {
     chunks.app.open()
     await import('../src/App')
     const host = await at(['/series/7'])
-    const actEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
     let reader: Element | null = null
-    try {
+    await withoutAct(async () => {
       need<HTMLAnchorElement>(host, '.volumes a[href="/read/v1"]').click()
       await outsideAct('page 1', () => pages(host).length > 0)
       reader = host.querySelector('.reader-route > main.reader')
       await outsideAct('the work read', () => ports.work.mock.calls.length > 0)
       await new Promise((resolve) => setTimeout(resolve, 300))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = actEnvironment
-    }
+    })
     expect([
       ports.getSidecarWithEtag.mock.calls.length,
       reader !== null &&

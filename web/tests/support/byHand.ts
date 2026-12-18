@@ -1,6 +1,9 @@
 // Shared by the browser tests that drive the page with the real mouse
 // outside `act`, as the app meets its inputs.
+import { withoutAct } from './act'
 import { mouse } from './mouse'
+
+export { withoutAct }
 
 /**
  * Real inputs, and the page's answer to them, as the app meets them:
@@ -9,16 +12,14 @@ import { mouse } from './mouse'
  * Two frames let the last update's effects run before `act` is the rule
  * again.
  */
-export async function byHand(run: () => Promise<unknown>) {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
-  try {
-    await run()
+export async function byHand<T>(run: () => T | Promise<T>): Promise<T> {
+  return withoutAct(async () => {
+    const value = await run()
     for (let frame = 0; frame < 2; frame++) {
       await new Promise((resolve) => requestAnimationFrame(resolve))
     }
-  } finally {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  }
+    return value
+  })
 }
 
 /**

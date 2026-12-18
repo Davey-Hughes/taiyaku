@@ -12,6 +12,7 @@ import { expect, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import type { Book } from '../../src/book'
 import { BookReader } from '../../src/BookReader'
+import { withoutAct } from './act'
 import { pageImages } from './botchan'
 import { mount } from './mount'
 import { facing } from './spreads'
@@ -141,16 +142,12 @@ export async function typed(key: string) {
 
 /** `input` sent for real, outside `act` as a reader's is, then a few frames for what it changed. */
 export async function forReal(input: () => Promise<unknown>) {
-  const global = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-  global.IS_REACT_ACT_ENVIRONMENT = false
-  try {
+  await withoutAct(async () => {
     await input()
     for (let i = 0; i < 5; i++) {
       await new Promise((done) => requestAnimationFrame(done))
     }
-  } finally {
-    global.IS_REACT_ACT_ENVIRONMENT = true
-  }
+  })
   await settled()
 }
 
