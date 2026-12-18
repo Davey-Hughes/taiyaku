@@ -237,11 +237,28 @@ public actor EPUBArchive {
         }
 
         // 3. Resolve cover image path (EPUB 3 cover-image property -> EPUB 2 meta[name=cover] -> filename heuristic).
+        var manifestMediaTypeByPath: [String: String] = [:]
+        var manifestMediaTypeByLowerPath: [String: String] = [:]
+        for item in opf.manifest {
+            let resolved = Self.resolveRelativePath(item.href, relativeTo: opfPath).path
+            if let entry = Self.lookupEntry(path: resolved, byPath: byPath, byLowerPath: byLowerPath) {
+                let normalized = Self.normalizePath(entry.path)
+                manifestMediaTypeByPath[normalized] = item.mediaType
+                let lower = normalized.lowercased()
+                if manifestMediaTypeByLowerPath[lower] == nil {
+                    manifestMediaTypeByLowerPath[lower] = item.mediaType
+                }
+            }
+        }
+
         var resolvedCoverPath: String?
         if let epub3Cover = opf.manifest.first(where: { $0.properties.contains("cover-image") }) {
             let path = Self.resolveRelativePath(epub3Cover.href, relativeTo: opfPath).path
             if let entry = Self.lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) {
-                resolvedCoverPath = Self.normalizePath(entry.path)
+                let normalized = Self.normalizePath(entry.path)
+                if Self.isImageMediaType(epub3Cover.mediaType, path: normalized) {
+                    resolvedCoverPath = normalized
+                }
             }
         }
         if resolvedCoverPath == nil,
@@ -250,7 +267,36 @@ public actor EPUBArchive {
         {
             let path = Self.resolveRelativePath(coverItem.href, relativeTo: opfPath).path
             if let entry = Self.lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) {
-                resolvedCoverPath = Self.normalizePath(entry.path)
+                let normalized = Self.normalizePath(entry.path)
+                if Self.isImageMediaType(coverItem.mediaType, path: normalized) {
+                    resolvedCoverPath = normalized
+                } else if Self.isHTMLMediaType(coverItem.mediaType, path: normalized),
+                          let htmlData = try? Self.extractEntry(
+                              path: normalized,
+                              archive: archive,
+                              byPath: byPath,
+                              byLowerPath: byLowerPath
+                          )
+                {
+                    for href in CoverHTMLImageExtractor.extractImageHrefs(from: htmlData) {
+                        let candidate = Self.resolveRelativePath(href, relativeTo: normalized).path
+                        guard let imageEntry = Self.lookupEntry(
+                            path: candidate,
+                            byPath: byPath,
+                            byLowerPath: byLowerPath
+                        ) else {
+                            continue
+                        }
+                        let normalizedImage = Self.normalizePath(imageEntry.path)
+                        let manifestMediaType = manifestMediaTypeByPath[normalizedImage]
+                            ?? manifestMediaTypeByLowerPath[normalizedImage.lowercased()]
+                            ?? ""
+                        if Self.isImageMediaType(manifestMediaType, path: normalizedImage) {
+                            resolvedCoverPath = normalizedImage
+                            break
+                        }
+                    }
+                }
             }
         }
         if resolvedCoverPath == nil,
@@ -599,7 +645,12 @@ public actor EPUBArchive {
         for index in 0..<spine.count {
             let start = cumulativeWeights[index]
             let end = cumulativeWeights[index + 1]
-            if target <= end || index == spine.count - 1 {
+            // Compare in normalized space with strict `<` so exact chapter-start boundaries
+            // produced by `bookProgress(chapterIndex: k, chapterProgress: 0)` land on `(k, 0.0)`.
+            if clamped < end / totalWeight || index == spine.count - 1 {
+                if clamped <= start / totalWeight {
+                    return (index, 0.0)
+                }
                 let span = max(end - start, 1.0)
                 let fraction = Self.finiteClamp((target - start) / span, min: 0.0, max: 1.0, fallback: 0.0)
                 return (index, fraction)
@@ -642,6 +693,25 @@ public actor EPUBArchive {
     }
 
     // MARK: - Path & Extraction Helpers
+
+    private nonisolated static func normalizedMediaType(_ raw: String) -> String {
+        raw.split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+    }
+
+    private nonisolated static func isImageMediaType(_ mediaType: String, path: String) -> Bool {
+        let base = normalizedMediaType(mediaType)
+        let effective = base.isEmpty ? mimeType(forPath: path).lowercased() : base
+        return effective.hasPrefix("image/")
+    }
+
+    private nonisolated static func isHTMLMediaType(_ mediaType: String, path: String) -> Bool {
+        let base = normalizedMediaType(mediaType)
+        let effective = base.isEmpty ? mimeType(forPath: path).lowercased() : base
+        return effective == "application/xhtml+xml" || effective == "text/html"
+    }
 
     private nonisolated static func resolveRelativePath(
         _ href: String,
@@ -1041,13 +1111,21 @@ private final class EPUB3NavTOCParser: NSObject, XMLParserDelegate {
     private var currentHref: String?
     private var currentTitle = ""
     private var insideAnchor = false
+    private var didFail = false
 
     static func parse(data: Data) -> [RawTOCEntry] {
         let delegate = EPUB3NavTOCParser()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        parser.parse()
+        let succeeded = parser.parse()
+        guard succeeded, !delegate.didFail, parser.parserError == nil else {
+            return []
+        }
         return delegate.entries
+    }
+
+    func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
+        didFail = true
     }
 
     func parser(
@@ -1139,13 +1217,21 @@ private final class EPUB2NCXParser: NSObject, XMLParserDelegate {
     private var insideNavLabel = false
     private var insideText = false
     private var textBuffer = ""
+    private var didFail = false
 
     static func parse(data: Data) -> [RawTOCEntry] {
         let delegate = EPUB2NCXParser()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        parser.parse()
+        let succeeded = parser.parse()
+        guard succeeded, !delegate.didFail, parser.parserError == nil else {
+            return []
+        }
         return delegate.entries.compactMap { $0 }
+    }
+
+    func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
+        didFail = true
     }
 
     func parser(
@@ -1217,6 +1303,144 @@ private final class EPUB2NCXParser: NSObject, XMLParserDelegate {
         default:
             break
         }
+    }
+}
+
+private final class CoverHTMLImageExtractor: NSObject, XMLParserDelegate {
+    private var hrefs: [String] = []
+    private var didFail = false
+
+    static func extractImageHrefs(from data: Data) -> [String] {
+        let delegate = CoverHTMLImageExtractor()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        let succeeded = parser.parse()
+        if succeeded, !delegate.didFail, parser.parserError == nil, !delegate.hrefs.isEmpty {
+            return delegate.hrefs
+        }
+        guard let html = EPUBJapaneseDetector.decodeDocumentText(data) else {
+            return delegate.hrefs
+        }
+        let fallback = extractImageHrefsFallback(from: html)
+        return fallback.isEmpty ? delegate.hrefs : fallback
+    }
+
+    func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
+        didFail = true
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = localName(of: elementName)
+        switch local {
+        case "img":
+            if let raw = attributeValue(named: "src", in: attributeDict),
+               let cleaned = Self.sanitizeLocalHref(raw)
+            {
+                hrefs.append(cleaned)
+            }
+        case "image":
+            if let raw = attributeValue(named: "href", in: attributeDict),
+               let cleaned = Self.sanitizeLocalHref(raw)
+            {
+                hrefs.append(cleaned)
+            }
+        default:
+            break
+        }
+    }
+
+    private func attributeValue(named targetLocalName: String, in attributes: [String: String]) -> String? {
+        for (key, value) in attributes where localName(of: key) == targetLocalName {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func sanitizeLocalHref(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://")
+            || lower.hasPrefix("https://")
+            || lower.hasPrefix("data:")
+            || lower.hasPrefix("javascript:")
+            || lower.hasPrefix("mailto:")
+        {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static let commentRegex = try? NSRegularExpression(pattern: "<!--[\\s\\S]*?-->")
+    private static let imageTagRegex = try? NSRegularExpression(
+        pattern: "<(?:[a-zA-Z0-9_-]+:)?(img|image)\\b([^>]*)>",
+        options: [.caseInsensitive]
+    )
+    private static let attrRegex = try? NSRegularExpression(
+        pattern: "(?:^|[\\s/])([a-zA-Z0-9_:-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))",
+        options: []
+    )
+
+    private static func extractImageHrefsFallback(from html: String) -> [String] {
+        let stripped: String
+        if let commentRegex {
+            let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            stripped = commentRegex.stringByReplacingMatches(in: html, range: fullRange, withTemplate: "")
+        } else {
+            stripped = html
+        }
+        guard let imageTagRegex, let attrRegex else { return [] }
+        var results: [String] = []
+        let nsStripped = stripped as NSString
+        let fullRange = NSRange(location: 0, length: nsStripped.length)
+        for match in imageTagRegex.matches(in: stripped, range: fullRange) {
+            guard match.numberOfRanges >= 3 else { continue }
+            let tagName = nsStripped.substring(with: match.range(at: 1)).lowercased()
+            let attrsText = nsStripped.substring(with: match.range(at: 2))
+            let targetAttr = tagName == "img" ? "src" : "href"
+            let nsAttrs = attrsText as NSString
+            let attrMatches = attrRegex.matches(in: attrsText, range: NSRange(location: 0, length: nsAttrs.length))
+            for attrMatch in attrMatches {
+                guard attrMatch.numberOfRanges >= 5 else { continue }
+                let attrName = nsAttrs.substring(with: attrMatch.range(at: 1))
+                guard localName(of: attrName) == targetAttr else { continue }
+                let valueRange: NSRange
+                if attrMatch.range(at: 2).location != NSNotFound {
+                    valueRange = attrMatch.range(at: 2)
+                } else if attrMatch.range(at: 3).location != NSNotFound {
+                    valueRange = attrMatch.range(at: 3)
+                } else if attrMatch.range(at: 4).location != NSNotFound {
+                    valueRange = attrMatch.range(at: 4)
+                } else {
+                    continue
+                }
+                let rawValue = unescapeBasicXMLEntities(nsAttrs.substring(with: valueRange))
+                if let cleaned = sanitizeLocalHref(rawValue) {
+                    results.append(cleaned)
+                    break
+                }
+            }
+        }
+        return results
+    }
+
+    private static func unescapeBasicXMLEntities(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
     }
 }
 

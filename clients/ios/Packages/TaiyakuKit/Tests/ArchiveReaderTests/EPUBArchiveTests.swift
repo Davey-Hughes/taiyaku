@@ -1404,6 +1404,327 @@ struct EPUBArchiveTests {
         #expect(EPUBJapaneseDetector.decodeDocumentText(utf32Prefix) == String(data: utf32Prefix, encoding: .isoLatin1))
     }
 
+    @Test func testEPUB2MetaCoverPointingToHTMLCoverExtractsImageOrFallsBack() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01])
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x02, 0x03])
+        let containerXML = Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>
+        """.utf8)
+
+        // 1. XHTML cover document containing <img src="../Images/art.png"> (not named "cover").
+        let imgCoverURL = tempDir.appendingPathComponent("html-img-cover.epub")
+        try makeEPUB(
+            at: imgCoverURL,
+            entries: [
+                ("META-INF/container.xml", containerXML),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>HTML Cover Img</dc:title>
+                    <dc:identifier id="uid">urn:uuid:html-img</dc:identifier>
+                    <meta name="cover" content="cover-page"/>
+                  </metadata>
+                  <manifest>
+                    <item id="cover-page" href="Text/cover.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="art" href="Images/art.png" media-type="image/png"/>
+                    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/Text/cover.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                  <body><div><img src="../Images/art.png" alt="Cover"/></div></body>
+                </html>
+                """.utf8)),
+                ("OEBPS/Images/art.png", pngBytes),
+                ("OEBPS/Text/ch1.xhtml", Data("<html><body><p>Body</p></body></html>".utf8)),
+            ]
+        )
+        let imgCoverEPUB = try EPUBArchive(fileURL: imgCoverURL)
+        #expect(imgCoverEPUB.coverImagePath == "OEBPS/Images/art.png")
+        #expect(try await imgCoverEPUB.coverImageData() == pngBytes)
+
+        // 2. HTML cover document with loose HTML4 <meta> + SVG <image xlink:href="...">.
+        let svgCoverURL = tempDir.appendingPathComponent("html-svg-cover.epub")
+        try makeEPUB(
+            at: svgCoverURL,
+            entries: [
+                ("META-INF/container.xml", containerXML),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>HTML Cover SVG</dc:title>
+                    <dc:identifier id="uid">urn:uuid:html-svg</dc:identifier>
+                    <meta name="cover" content="cover-page"/>
+                  </metadata>
+                  <manifest>
+                    <item id="cover-page" href="cover.html" media-type="text/html"/>
+                    <item id="poster" href="media/poster.jpg" media-type="image/jpeg"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/cover.html", Data("""
+                <html>
+                  <head><meta charset="utf-8"><title>Cover</title></head>
+                  <body>
+                    <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+                      <image width="600" height="800" xlink:href="media/poster.jpg"/>
+                    </svg>
+                  </body>
+                </html>
+                """.utf8)),
+                ("OEBPS/media/poster.jpg", jpegBytes),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>Body</p></body></html>".utf8)),
+            ]
+        )
+        let svgCoverEPUB = try EPUBArchive(fileURL: svgCoverURL)
+        #expect(svgCoverEPUB.coverImagePath == "OEBPS/media/poster.jpg")
+        #expect(try await svgCoverEPUB.coverImageData() == jpegBytes)
+
+        // 3. HTML cover with no embedded image falls through to image manifest heuristic.
+        let fallbackCoverURL = tempDir.appendingPathComponent("html-fallback-cover.epub")
+        try makeEPUB(
+            at: fallbackCoverURL,
+            entries: [
+                ("META-INF/container.xml", containerXML),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>HTML Cover Fallback</dc:title>
+                    <dc:identifier id="uid">urn:uuid:html-fallback</dc:identifier>
+                    <meta name="cover" content="cover-page"/>
+                  </metadata>
+                  <manifest>
+                    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="img-cover" href="cover-art.jpg" media-type="image/jpeg"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/cover.xhtml", Data("<html><body><h1>Text-only title page</h1></body></html>".utf8)),
+                ("OEBPS/cover-art.jpg", jpegBytes),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>Body</p></body></html>".utf8)),
+            ]
+        )
+        let fallbackCoverEPUB = try EPUBArchive(fileURL: fallbackCoverURL)
+        #expect(fallbackCoverEPUB.coverImagePath == "OEBPS/cover-art.jpg")
+        #expect(try await fallbackCoverEPUB.coverImageData() == jpegBytes)
+
+        // 4. HTML cover with no image anywhere returns nil rather than XHTML bytes.
+        let noImageCoverURL = tempDir.appendingPathComponent("html-no-image-cover.epub")
+        try makeEPUB(
+            at: noImageCoverURL,
+            entries: [
+                ("META-INF/container.xml", containerXML),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>HTML Cover None</dc:title>
+                    <dc:identifier id="uid">urn:uuid:html-none</dc:identifier>
+                    <meta name="cover" content="cover-page"/>
+                  </metadata>
+                  <manifest>
+                    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/cover.xhtml", Data("<html><body><h1>Title only</h1></body></html>".utf8)),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>Body</p></body></html>".utf8)),
+            ]
+        )
+        let noImageCoverEPUB = try EPUBArchive(fileURL: noImageCoverURL)
+        #expect(noImageCoverEPUB.coverImagePath == nil)
+        #expect(try await noImageCoverEPUB.coverImageData() == nil)
+    }
+
+    @Test func testMalformedTOCXMLDiscardsPartialEntriesAndFallsBackCleanly() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let containerXML = Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>
+        """.utf8)
+
+        // 1. Malformed EPUB 3 nav (valid first entry then XML error) falls back to complete EPUB 2 NCX.
+        let navFallbackURL = tempDir.appendingPathComponent("malformed-nav-ncx-fallback.epub")
+        try makeEPUB(
+            at: navFallbackURL,
+            entries: [
+                ("META-INF/container.xml", containerXML),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Nav Fallback</dc:title>
+                    <dc:identifier id="uid">urn:uuid:nav-fallback</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine toc="ncx">
+                    <itemref idref="ch1"/>
+                    <itemref idref="ch2"/>
+                    <itemref idref="ch3"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/nav.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                  <body>
+                    <nav epub:type="toc">
+                      <ol>
+                        <li><a href="ch1.xhtml">Truncated Nav Only</a></li>
+                        <li><a href="ch2.xhtml">Unclosed &amp
+                """.utf8)),
+                ("OEBPS/toc.ncx", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                  <navMap>
+                    <navPoint id="np-1" playOrder="1"><navLabel><text>NCX One</text></navLabel><content src="ch1.xhtml"/></navPoint>
+                    <navPoint id="np-2" playOrder="2"><navLabel><text>NCX Two</text></navLabel><content src="ch2.xhtml"/></navPoint>
+                    <navPoint id="np-3" playOrder="3"><navLabel><text>NCX Three</text></navLabel><content src="ch3.xhtml"/></navPoint>
+                  </navMap>
+                </ncx>
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>1</p></body></html>".utf8)),
+                ("OEBPS/ch2.xhtml", Data("<html><body><p>2</p></body></html>".utf8)),
+                ("OEBPS/ch3.xhtml", Data("<html><body><p>3</p></body></html>".utf8)),
+            ]
+        )
+        let navFallbackEPUB = try EPUBArchive(fileURL: navFallbackURL)
+        #expect(navFallbackEPUB.tableOfContents.map(\.title) == ["NCX One", "NCX Two", "NCX Three"])
+
+        // 2. Malformed EPUB 2 NCX (valid first entry then XML error) falls back to full spine TOC.
+        let ncxFallbackURL = tempDir.appendingPathComponent("malformed-ncx-spine-fallback.epub")
+        try makeEPUB(
+            at: ncxFallbackURL,
+            entries: [
+                ("META-INF/container.xml", containerXML),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>NCX Fallback</dc:title>
+                    <dc:identifier id="uid">urn:uuid:ncx-fallback</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine toc="ncx">
+                    <itemref idref="ch1"/>
+                    <itemref idref="ch2"/>
+                    <itemref idref="ch3"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/toc.ncx", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                  <navMap>
+                    <navPoint id="np-1" playOrder="1"><navLabel><text>Truncated NCX Only</text></navLabel><content src="ch1.xhtml"/></navPoint>
+                    <navPoint id="np-2" playOrder="2"><navLabel><text>Broken &amp
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>1</p></body></html>".utf8)),
+                ("OEBPS/ch2.xhtml", Data("<html><body><p>2</p></body></html>".utf8)),
+                ("OEBPS/ch3.xhtml", Data("<html><body><p>3</p></body></html>".utf8)),
+            ]
+        )
+        let ncxFallbackEPUB = try EPUBArchive(fileURL: ncxFallbackURL)
+        #expect(ncxFallbackEPUB.tableOfContents.map(\.title) == ["Chapter 1", "Chapter 2", "Chapter 3"])
+        #expect(ncxFallbackEPUB.tableOfContents.map(\.spineIndex) == [0, 1, 2])
+    }
+
+    @Test func testLocationForBookProgressMapsExactChapterStartsToChapterStart() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let epubURL = tempDir.appendingPathComponent("chapter-boundaries.epub")
+        try makeEPUB(
+            at: epubURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Boundary Test</dc:title>
+                    <dc:identifier id="uid">urn:uuid:boundary-test</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="ch0" href="ch0.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch0"/>
+                    <itemref idref="ch1"/>
+                    <itemref idref="ch2"/>
+                    <itemref idref="ch3"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                // Distinct prime-ish lengths so cumulative weights exercise IEEE 754 division rounding.
+                ("OEBPS/ch0.xhtml", Data(("<html><body><p>" + String(repeating: "a", count: 31) + "</p></body></html>").utf8)),
+                ("OEBPS/ch1.xhtml", Data(("<html><body><p>" + String(repeating: "b", count: 97) + "</p></body></html>").utf8)),
+                ("OEBPS/ch2.xhtml", Data(("<html><body><p>" + String(repeating: "c", count: 173) + "</p></body></html>").utf8)),
+                ("OEBPS/ch3.xhtml", Data(("<html><body><p>" + String(repeating: "d", count: 67) + "</p></body></html>").utf8)),
+            ]
+        )
+
+        let epub = try EPUBArchive(fileURL: epubURL)
+        #expect(epub.spine.count == 4)
+        for k in 0..<epub.spine.count {
+            let startProgress = epub.bookProgress(chapterIndex: k, chapterProgress: 0.0)
+            let loc = epub.location(forBookProgress: startProgress)
+            #expect(loc.chapterIndex == k, "Chapter \(k) start mapped to chapter \(loc.chapterIndex)")
+            #expect(loc.chapterProgress == 0.0, "Chapter \(k) start mapped to progress \(loc.chapterProgress)")
+        }
+
+        let endLoc = epub.location(forBookProgress: 1.0)
+        #expect(endLoc.chapterIndex == epub.spine.count - 1)
+        #expect(endLoc.chapterProgress == 1.0)
+    }
+
     private func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-epub-tests-\(UUID().uuidString)", isDirectory: true)

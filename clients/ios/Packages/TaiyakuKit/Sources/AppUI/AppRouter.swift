@@ -812,8 +812,11 @@ public final class AppEnvironment {
     public let downloadManager: DownloadManager
     public let credentials: any CredentialProvider
     public let coverCache: CoverImageCache
+    public static let defaultEPUBCacheLimitBytes: Int64 = 512 * 1024 * 1024
+
     public let localStorageDirectory: URL
     public let epubCacheDirectory: URL
+    public let epubCacheLimitBytes: Int64
 
     public var selectedDestination: SidebarDestination = .library(.all) {
         didSet {
@@ -1315,6 +1318,7 @@ public final class AppEnvironment {
         coverCache: CoverImageCache = .shared,
         localStorageDirectory: URL? = nil,
         epubCacheDirectory: URL? = nil,
+        epubCacheLimitBytes: Int64 = AppEnvironment.defaultEPUBCacheLimitBytes,
         userDefaults: UserDefaults = .standard,
         urlSession: URLSession? = nil,
         progressSyncDebounceInterval: Duration = .milliseconds(450)
@@ -1364,6 +1368,7 @@ public final class AppEnvironment {
         self.coverCache = coverCache
         self.localStorageDirectory = localDirectory
         self.epubCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
+        self.epubCacheLimitBytes = max(0, epubCacheLimitBytes)
         self.userDefaults = userDefaults
         self.unshownPositions = Set(userDefaults.stringArray(forKey: Self.unshownPositionsDefaultsKey) ?? [])
         self.customURLSession = urlSession
@@ -2163,6 +2168,7 @@ public final class AppEnvironment {
                 previousCredentials != updatedCredentials || previousAuthHeader != updatedAuthHeader
             if urlOrKindChanged {
                 coverCache.removeEntries(forSourceID: source.id)
+                removeEPUBCache(forSourceID: source.id)
             } else if replaceCredentials && previousAuthHeader != updatedAuthHeader {
                 coverCache.removeEntries(forSourceID: source.id, authHeader: previousAuthHeader)
                 if previousAuthHeader?.headerValue == nil {
@@ -2241,6 +2247,7 @@ public final class AppEnvironment {
             AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         }
         coverCache.removeEntries(forSourceID: source.id)
+        removeEPUBCache(forSourceID: source.id)
         clearWorkDetailCache(for: source.id)
         oldServerSources.remove(source.id)
         checkedSaveSources.remove(source.id)
@@ -2266,6 +2273,7 @@ public final class AppEnvironment {
             libraryMarkGeneration[volumeID] = (libraryMarkGeneration[volumeID] ?? 0) &+ 1
             libraryMarkSourceByVolume.removeValue(forKey: volumeID)
         }
+        cancelInFlightEPUBCacheTasks(forSourceID: id)
     }
 
     private func sourceRevision(for id: String) -> Int? {
@@ -6466,7 +6474,36 @@ public final class AppEnvironment {
         reloadFromStore()
     }
 
-    /// Deterministic cache filename `<sha256>.epub` under `epubCacheDirectory` for a remote EPUB edition.
+    private struct EPUBCacheMetadata: Codable, Sendable, Equatable {
+        let sha256: String
+        let remoteURL: String
+        let etag: String?
+        let lastModified: String?
+        let byteSize: Int64
+    }
+
+    private enum EPUBCacheInspection: Sendable {
+        case hit
+        case missing
+        case needsFreshDownload(offlineFallbackAllowed: Bool)
+        case needsRevalidation(meta: EPUBCacheMetadata)
+    }
+
+    /// Deterministic directory name `sha256("source:\(sourceID)")` isolating cached EPUBs per source.
+    public nonisolated static func epubCacheSourceDirectoryName(forSourceID sourceID: String) -> String {
+        let digest = SHA256.hash(data: Data("source:\(sourceID)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Per-source EPUB cache directory `<Caches>/EPUBCache/<sha256("source:\(sourceID)")>`.
+    public func epubCacheDirectory(forSourceID sourceID: String) -> URL {
+        epubCacheDirectory.appendingPathComponent(
+            Self.epubCacheSourceDirectoryName(forSourceID: sourceID),
+            isDirectory: true
+        )
+    }
+
+    /// Deterministic cache filename `<sha256>.epub` under a source's EPUB cache directory.
     public nonisolated static func epubCacheFilename(
         sourceID: String,
         volumeID: String,
@@ -6478,12 +6515,16 @@ public final class AppEnvironment {
         return "\(hex).epub"
     }
 
-    /// Deterministic local cache URL under `<Caches>/EPUBCache` for an EPUB edition.
+    /// Deterministic local cache URL under `<Caches>/EPUBCache/<sourceHash>/<key>.epub` for an EPUB edition.
     public func cachedEPUBURL(for volume: Volume, edition: Edition) -> URL {
-        epubCacheDirectory.appendingPathComponent(
+        epubCacheDirectory(forSourceID: volume.sourceID).appendingPathComponent(
             Self.epubCacheFilename(sourceID: volume.sourceID, volumeID: volume.id, editionKey: edition.key),
             isDirectory: false
         )
+    }
+
+    private nonisolated static func epubCacheMetaURL(for epubURL: URL) -> URL {
+        epubURL.deletingPathExtension().appendingPathExtension("meta")
     }
 
     /// Returns `true` when a valid cached EPUB archive already exists on disk for `(volume, edition)`.
@@ -6501,10 +6542,40 @@ public final class AppEnvironment {
         return inFlightEPUBCacheTasks[key]?.activeWaiterCount ?? 0
     }
 
+    private func expectedEPUBSHA256(
+        for volume: Volume,
+        edition: Edition,
+        source: Source?
+    ) -> String? {
+        guard source?.kind == .taiyaku else { return nil }
+        if let detail = workDetailCache[volume.id],
+           let sidecarEdition = detail.editions[edition.key],
+           sidecarEdition.members.count == 1
+        {
+            let hash = sidecarEdition.members[0].sha256
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !hash.isEmpty {
+                return hash
+            }
+        }
+        if let layout = try? progressStore.fetchEditionLayout(volumeID: volume.id, editionKey: edition.key),
+           layout.members.count == 1
+        {
+            let hash = layout.members[0].sha256
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !hash.isEmpty {
+                return hash
+            }
+        }
+        return nil
+    }
+
     /// Resolves a local file URL for an EPUB edition, preferring:
     /// 1) completed offline downloads from `DownloadManager`,
     /// 2) local file imports (`remoteURL.isFileURL`),
-    /// 3) `<Caches>/EPUBCache/<sha256>.epub` populated atomically via `authorizedRequest` and validated with `EPUBArchive.isEPUBArchive`.
+    /// 3) `<Caches>/EPUBCache/<sourceHash>/<key>.epub` validated against expected SHA-256 / ETag / remote URL.
     public func resolveLocalEPUBFile(for volume: Volume, edition: Edition) async throws -> URL {
         try await resolveLocalEPUBFile(for: volume, edition: edition, source: nil)
     }
@@ -6537,21 +6608,44 @@ public final class AppEnvironment {
 
         try Task.checkCancellation()
         let cacheURL = cachedEPUBURL(for: volume, edition: edition)
-        let isValidCached = await Task.detached(priority: .userInitiated) {
+        let metaURL = Self.epubCacheMetaURL(for: cacheURL)
+        let resolvedRemoteURL = resolvedRemoteDownloadURL(for: volume, edition: edition, source: resolvedSource)
+        let expectedSHA256 = expectedEPUBSHA256(for: volume, edition: edition, source: resolvedSource)
+        let remoteURLString = resolvedRemoteURL?.absoluteString
+
+        let inspection = await Task.detached(priority: .userInitiated) { () -> EPUBCacheInspection in
             let fm = FileManager.default
-            guard fm.fileExists(atPath: cacheURL.path) else { return false }
-            if EPUBArchive.isEPUBArchive(at: cacheURL) {
-                return true
+            guard fm.fileExists(atPath: cacheURL.path) else {
+                try? fm.removeItem(at: metaURL)
+                return .missing
             }
-            try? fm.removeItem(at: cacheURL)
-            return false
+            guard EPUBArchive.isEPUBArchive(at: cacheURL) else {
+                try? fm.removeItem(at: cacheURL)
+                try? fm.removeItem(at: metaURL)
+                return .missing
+            }
+            let meta = Self.readEPUBCacheMetadata(at: metaURL)
+            if let expectedSHA256 {
+                let cachedSHA256 = meta?.sha256.lowercased() ?? Self.sha256Hex(ofFileAt: cacheURL)
+                if cachedSHA256 != expectedSHA256 {
+                    return .needsFreshDownload(offlineFallbackAllowed: false)
+                }
+            }
+            if let meta, let remoteURLString, meta.remoteURL != remoteURLString {
+                return .needsFreshDownload(offlineFallbackAllowed: true)
+            }
+            if let meta, remoteURLString != nil, (meta.etag != nil || meta.lastModified != nil) {
+                return .needsRevalidation(meta: meta)
+            }
+            Self.touchEPUBCacheEntry(at: cacheURL, metaURL: metaURL)
+            return .hit
         }.value
         try Task.checkCancellation()
-        if isValidCached {
+        if case .hit = inspection {
             return cacheURL
         }
 
-        guard let remoteURL = resolvedRemoteDownloadURL(for: volume, edition: edition, source: resolvedSource),
+        guard let remoteURL = resolvedRemoteURL,
               let scheme = remoteURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https"
         else {
@@ -6569,7 +6663,7 @@ public final class AppEnvironment {
             return try await existingDownload.awaitResult(waiterID: waiterID)
         }
 
-        let request: URLRequest
+        var request: URLRequest
         let explicitSession = customURLSession
         let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
         let isOPDS = resolvedSource?.kind == .opds
@@ -6593,8 +6687,39 @@ public final class AppEnvironment {
             request = built
         }
 
+        let revalidationMeta: EPUBCacheMetadata?
+        let offlineFallbackAllowed: Bool
+        switch inspection {
+        case .hit:
+            return cacheURL
+        case .missing:
+            revalidationMeta = nil
+            offlineFallbackAllowed = false
+        case .needsFreshDownload(let allowFallback):
+            revalidationMeta = nil
+            offlineFallbackAllowed = allowFallback
+        case .needsRevalidation(let meta):
+            revalidationMeta = meta
+            offlineFallbackAllowed = true
+            if let etag = meta.etag, !etag.isEmpty {
+                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            if let lastModified = meta.lastModified, !lastModified.isEmpty {
+                request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+            }
+        }
+
         let cacheDirectory = epubCacheDirectory
+        let cacheLimitBytes = epubCacheLimitBytes
+        let sourceID = volume.sourceID
+        let initialRevision = sourceRevision(for: sourceID)
+        let revisionsLock = sourceRevisions
+        let isSourceStillValid: @Sendable () -> Bool = {
+            revisionsLock.withLock { $0[sourceID] } == initialRevision
+        }
+        let finalRequest = request
         let download = InFlightEPUBCacheDownload(
+            sourceID: sourceID,
             onComplete: { [weak self] finished in
                 if self?.inFlightEPUBCacheTasks[cacheKey] === finished {
                     self?.inFlightEPUBCacheTasks.removeValue(forKey: cacheKey)
@@ -6602,21 +6727,45 @@ public final class AppEnvironment {
             },
             operation: {
                 let (tempURL, response): (URL, URLResponse)
-                if let explicitSession {
-                    (tempURL, response) = try await explicitSession.download(for: request, authorization: auth)
-                } else {
-                    (tempURL, response) = try await AuthenticatedSessionPool.shared.download(
-                        for: request,
-                        authHeader: auth
-                    )
+                do {
+                    if let explicitSession {
+                        (tempURL, response) = try await explicitSession.download(for: finalRequest, authorization: auth)
+                    } else {
+                        (tempURL, response) = try await AuthenticatedSessionPool.shared.download(
+                            for: finalRequest,
+                            authHeader: auth
+                        )
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    if let urlError = error as? URLError, urlError.code == .cancelled {
+                        throw CancellationError()
+                    }
+                    if offlineFallbackAllowed,
+                       error is URLError,
+                       isSourceStillValid(),
+                       FileManager.default.fileExists(atPath: cacheURL.path)
+                    {
+                        Self.touchEPUBCacheEntry(at: cacheURL, metaURL: metaURL)
+                        return cacheURL
+                    }
+                    throw error
                 }
                 return try await Self.persistValidatedEPUBDownload(
                     tempURL: tempURL,
                     response: response,
                     remoteURL: remoteURL,
-                    cacheDirectory: cacheDirectory,
+                    cacheRootDirectory: cacheDirectory,
                     cacheURL: cacheURL,
-                    isOPDS: isOPDS
+                    metaURL: metaURL,
+                    revalidationMeta: revalidationMeta,
+                    cacheLimitBytes: cacheLimitBytes,
+                    isOPDS: isOPDS,
+                    isSourceStillValid: isSourceStillValid
                 )
             }
         )
@@ -6629,9 +6778,13 @@ public final class AppEnvironment {
         tempURL: URL,
         response: URLResponse,
         remoteURL: URL,
-        cacheDirectory: URL,
+        cacheRootDirectory: URL,
         cacheURL: URL,
-        isOPDS: Bool
+        metaURL: URL,
+        revalidationMeta: EPUBCacheMetadata?,
+        cacheLimitBytes: Int64,
+        isOPDS: Bool,
+        isSourceStillValid: @escaping @Sendable () -> Bool
     ) async throws -> URL {
         let persistenceTask = Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -6646,9 +6799,27 @@ public final class AppEnvironment {
             }
 
             try Task.checkCancellation()
+            guard isSourceStillValid() else {
+                throw CancellationError()
+            }
 
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw isOPDS ? OPDSError.invalidResponse : TaiyakuAPIError.invalidResponse
+            }
+            if httpResponse.statusCode == 304,
+               let existingMeta = revalidationMeta,
+               fm.fileExists(atPath: cacheURL.path)
+            {
+                let updatedMeta = EPUBCacheMetadata(
+                    sha256: existingMeta.sha256,
+                    remoteURL: remoteURL.absoluteString,
+                    etag: httpResponse.value(forHTTPHeaderField: "ETag") ?? existingMeta.etag,
+                    lastModified: httpResponse.value(forHTTPHeaderField: "Last-Modified") ?? existingMeta.lastModified,
+                    byteSize: existingMeta.byteSize
+                )
+                Self.writeEPUBCacheMetadata(updatedMeta, to: metaURL)
+                Self.touchEPUBCacheEntry(at: cacheURL, metaURL: metaURL)
+                return cacheURL
             }
             if httpResponse.statusCode == 401 {
                 throw isOPDS ? OPDSError.unauthorized : TaiyakuAPIError.unauthorized
@@ -6666,9 +6837,16 @@ public final class AppEnvironment {
                 throw AppEnvironmentError.unsupportedLocalArchive(remoteURL.lastPathComponent)
             }
 
+            let fileSHA256 = Self.sha256Hex(ofFileAt: tempURL) ?? ""
+            let fileByteSize = Self.fileByteSize(at: tempURL)
+
             try Task.checkCancellation()
-            try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-            let siblingTemp = cacheDirectory.appendingPathComponent(
+            guard isSourceStillValid() else {
+                throw CancellationError()
+            }
+            let sourceCacheDirectory = cacheURL.deletingLastPathComponent()
+            try fm.createDirectory(at: sourceCacheDirectory, withIntermediateDirectories: true)
+            let siblingTemp = sourceCacheDirectory.appendingPathComponent(
                 ".\(UUID().uuidString).epub.tmp",
                 isDirectory: false
             )
@@ -6680,17 +6858,162 @@ public final class AppEnvironment {
             }
 
             try Task.checkCancellation()
+            guard isSourceStillValid() else {
+                throw CancellationError()
+            }
             if fm.fileExists(atPath: cacheURL.path) {
                 _ = try fm.replaceItemAt(cacheURL, withItemAt: siblingTemp)
             } else {
                 try fm.moveItem(at: siblingTemp, to: cacheURL)
             }
+
+            let meta = EPUBCacheMetadata(
+                sha256: fileSHA256,
+                remoteURL: remoteURL.absoluteString,
+                etag: httpResponse.value(forHTTPHeaderField: "ETag"),
+                lastModified: httpResponse.value(forHTTPHeaderField: "Last-Modified"),
+                byteSize: fileByteSize
+            )
+            Self.writeEPUBCacheMetadata(meta, to: metaURL)
+            Self.touchEPUBCacheEntry(at: cacheURL, metaURL: metaURL)
+            Self.enforceEPUBCacheLimit(
+                in: cacheRootDirectory,
+                limitBytes: cacheLimitBytes,
+                protectedURL: cacheURL
+            )
             return cacheURL
         }
         return try await withTaskCancellationHandler {
             try await persistenceTask.value
         } onCancel: {
             persistenceTask.cancel()
+        }
+    }
+
+    private nonisolated static func readEPUBCacheMetadata(at url: URL) -> EPUBCacheMetadata? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(EPUBCacheMetadata.self, from: data)
+    }
+
+    private nonisolated static func writeEPUBCacheMetadata(_ meta: EPUBCacheMetadata, to url: URL) {
+        guard let data = try? JSONEncoder().encode(meta) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private nonisolated static func touchEPUBCacheEntry(at epubURL: URL, metaURL: URL) {
+        let now = Date()
+        let fm = FileManager.default
+        try? fm.setAttributes([.modificationDate: now], ofItemAtPath: epubURL.path)
+        if fm.fileExists(atPath: metaURL.path) {
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: metaURL.path)
+        }
+    }
+
+    private nonisolated static func fileByteSize(at url: URL) -> Int64 {
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            return Int64(size)
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber
+        {
+            return size.int64Value
+        }
+        return 0
+    }
+
+    private nonisolated static func sha256Hex(ofFileAt url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk: Data
+            do {
+                guard let read = try handle.read(upToCount: 64 * 1024), !read.isEmpty else {
+                    break
+                }
+                chunk = read
+            } catch {
+                return nil
+            }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func enforceEPUBCacheLimit(
+        in cacheRootDirectory: URL,
+        limitBytes: Int64,
+        protectedURL: URL?
+    ) {
+        struct Entry {
+            let epubURL: URL
+            let metaURL: URL
+            let modificationDate: Date
+            let totalBytes: Int64
+        }
+
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: cacheRootDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        var entries: [Entry] = []
+        for case let fileURL as URL in enumerator {
+            guard fileURL.pathExtension.lowercased() == "epub" else { continue }
+            let values = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+            )
+            guard values?.isRegularFile == true else { continue }
+            let metaURL = epubCacheMetaURL(for: fileURL)
+            let epubSize = Int64(values?.fileSize ?? 0)
+            let metaSize = fm.fileExists(atPath: metaURL.path) ? fileByteSize(at: metaURL) : 0
+            entries.append(
+                Entry(
+                    epubURL: fileURL,
+                    metaURL: metaURL,
+                    modificationDate: values?.contentModificationDate ?? .distantPast,
+                    totalBytes: epubSize + metaSize
+                )
+            )
+        }
+
+        var currentTotal = entries.reduce(Int64(0)) { $0 + $1.totalBytes }
+        guard currentTotal > limitBytes else { return }
+
+        let protectedPath = protectedURL?.standardizedFileURL.path
+        entries.sort { $0.modificationDate < $1.modificationDate }
+
+        for entry in entries {
+            guard currentTotal > limitBytes else { break }
+            if let protectedPath, entry.epubURL.standardizedFileURL.path == protectedPath {
+                continue
+            }
+            try? fm.removeItem(at: entry.epubURL)
+            if fm.fileExists(atPath: entry.metaURL.path) {
+                try? fm.removeItem(at: entry.metaURL)
+            }
+            currentTotal -= entry.totalBytes
+        }
+    }
+
+    private func cancelInFlightEPUBCacheTasks(forSourceID sourceID: String) {
+        let matchingKeys = inFlightEPUBCacheTasks.compactMap { key, download in
+            download.sourceID == sourceID ? key : nil
+        }
+        for key in matchingKeys {
+            inFlightEPUBCacheTasks.removeValue(forKey: key)?.cancel()
+        }
+    }
+
+    private func removeEPUBCache(forSourceID sourceID: String) {
+        cancelInFlightEPUBCacheTasks(forSourceID: sourceID)
+        let sourceDir = epubCacheDirectory(forSourceID: sourceID)
+        if FileManager.default.fileExists(atPath: sourceDir.path) {
+            try? FileManager.default.removeItem(at: sourceDir)
         }
     }
 
@@ -7472,12 +7795,30 @@ public final class AppEnvironment {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: epubCacheDirectory,
-            includingPropertiesForKeys: nil
+            includingPropertiesForKeys: [.isDirectoryKey]
         ) else {
             return
         }
-        for url in entries where url.pathExtension.lowercased() == "epub" {
-            try? fm.removeItem(at: url)
+        for url in entries {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+            if isDir {
+                if let children = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                    for child in children {
+                        let ext = child.pathExtension.lowercased()
+                        if ext == "epub" || ext == "meta" {
+                            try? fm.removeItem(at: child)
+                        }
+                    }
+                }
+                if let remaining = try? fm.contentsOfDirectory(atPath: url.path), remaining.isEmpty {
+                    try? fm.removeItem(at: url)
+                }
+            } else {
+                let ext = url.pathExtension.lowercased()
+                if ext == "epub" || ext == "meta" {
+                    try? fm.removeItem(at: url)
+                }
+            }
         }
     }
 
@@ -7500,6 +7841,7 @@ public final class AppEnvironment {
 final class InFlightEPUBCacheDownload: @unchecked Sendable {
     private let lock = NSLock()
     private let task: Task<URL, Error>
+    let sourceID: String
     /// The place of the caller that starts the download. It is taken from the start, because the download
     /// can end before that caller gets to wait, and its file or its error is still that caller's.
     let starterID = UUID()
@@ -7511,9 +7853,11 @@ final class InFlightEPUBCacheDownload: @unchecked Sendable {
     private var onComplete: (@MainActor @Sendable (InFlightEPUBCacheDownload) -> Void)?
 
     init(
+        sourceID: String = "",
         onComplete: @escaping @MainActor @Sendable (InFlightEPUBCacheDownload) -> Void,
         operation: @escaping @Sendable () async throws -> URL
     ) {
+        self.sourceID = sourceID
         self.onComplete = onComplete
         self.task = Task<URL, Error> {
             try await operation()
@@ -7527,6 +7871,29 @@ final class InFlightEPUBCacheDownload: @unchecked Sendable {
                 outcome = .failure(error)
             }
             self?.finish(with: outcome)
+        }
+    }
+
+    func cancel() {
+        let (activeWaiters, completionCallback) = lock.withLock {
+            () -> ([CheckedContinuation<URL, Error>], (@MainActor @Sendable (InFlightEPUBCacheDownload) -> Void)?) in
+            guard result == nil else { return ([], nil) }
+            isAbandoned = true
+            result = .failure(CancellationError())
+            let list = Array(waiters.values)
+            waiters.removeAll()
+            let callback = onComplete
+            onComplete = nil
+            return (list, callback)
+        }
+        task.cancel()
+        for continuation in activeWaiters {
+            continuation.resume(throwing: CancellationError())
+        }
+        if let completionCallback {
+            Task { @MainActor in
+                completionCallback(self)
+            }
         }
     }
 

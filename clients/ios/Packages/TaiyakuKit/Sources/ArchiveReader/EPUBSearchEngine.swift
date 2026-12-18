@@ -240,7 +240,15 @@ public actor EPUBSearchSession {
                 continue
             }
 
-            let chapter = try await loadChapter(for: spineItem)
+            let chapter: CachedChapter
+            do {
+                chapter = try await loadChapter(for: spineItem)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                continue
+            }
             let foldedText = chapter.folded.folded
             guard !foldedText.isEmpty else {
                 continue
