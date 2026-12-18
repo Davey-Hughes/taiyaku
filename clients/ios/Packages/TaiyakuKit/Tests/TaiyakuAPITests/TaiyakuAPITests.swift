@@ -2782,6 +2782,387 @@ struct TaiyakuAPITests {
     private enum TestImageError: Error {
         case failed
     }
+
+    @Test func testSeriesAndWorkCardsDecodeOptionalFinishedAndMapUnfinishedCounts() async throws {
+        let newServerGlobalGrid = """
+        {
+          "series": [
+            {
+              "id": 10,
+              "title": "Main Series",
+              "works": 10,
+              "editions": 2,
+              "aligned": 1,
+              "added": 100,
+              "unread": 4,
+              "finished": 3
+            },
+            {
+              "id": 11,
+              "title": "Clamped Series",
+              "works": 2,
+              "editions": 1,
+              "aligned": 0,
+              "added": 99,
+              "unread": 0,
+              "finished": 5
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 101,
+              "slug": "unfiled-finished",
+              "title": "Unfiled Finished",
+              "aligned": false,
+              "pages": 120,
+              "opens": "raw",
+              "unread": false,
+              "finished": true,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0 }]
+            },
+            {
+              "id": 102,
+              "slug": "unfiled-progress",
+              "title": "Unfiled Progress",
+              "aligned": false,
+              "pages": 120,
+              "opens": "raw",
+              "unread": false,
+              "finished": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0 }]
+            },
+            {
+              "id": 103,
+              "slug": "unfiled-unread",
+              "title": "Unfiled Unread",
+              "aligned": false,
+              "pages": 120,
+              "opens": "raw",
+              "unread": true,
+              "finished": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0 }]
+            }
+          ]
+        }
+        """
+
+        let newServerLib1Grid = """
+        {
+          "series": [
+            {
+              "id": 10,
+              "title": "Main Series",
+              "works": 10,
+              "editions": 2,
+              "aligned": 1,
+              "added": 100,
+              "unread": 4,
+              "finished": 3
+            },
+            {
+              "id": 12,
+              "title": "Lib-Only Series",
+              "works": 6,
+              "editions": 1,
+              "aligned": 0,
+              "added": 98,
+              "unread": 1,
+              "finished": 2
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 101,
+              "slug": "unfiled-finished",
+              "title": "Unfiled Finished",
+              "aligned": false,
+              "pages": 120,
+              "opens": "raw",
+              "unread": false,
+              "finished": true,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0 }]
+            },
+            {
+              "id": 104,
+              "slug": "lib-only-progress",
+              "title": "Lib Only Progress",
+              "aligned": false,
+              "pages": 90,
+              "opens": "raw",
+              "unread": false,
+              "finished": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 90, "missing": 0 }]
+            }
+          ]
+        }
+        """
+
+        let newServerSeriesDetail = """
+        {
+          "series": {
+            "id": 10,
+            "title": "Main Series",
+            "works": 10,
+            "editions": 2,
+            "aligned": 1,
+            "added": 100,
+            "unread": 4,
+            "finished": 3
+          },
+          "works": [
+            {
+              "id": 201,
+              "slug": "main-1",
+              "title": "Main 1",
+              "volume": 1,
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": false,
+              "finished": true,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 100, "missing": 0 }]
+            },
+            {
+              "id": 202,
+              "slug": "main-2",
+              "title": "Main 2",
+              "volume": 2,
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": false,
+              "finished": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 100, "missing": 0 }]
+            },
+            {
+              "id": 203,
+              "slug": "main-3",
+              "title": "Main 3",
+              "volume": 3,
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": true,
+              "finished": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 100, "missing": 0 }]
+            }
+          ]
+        }
+        """
+
+        let oldServerGlobalGrid = """
+        {
+          "series": [
+            {
+              "id": 30,
+              "title": "Legacy Series",
+              "works": 8,
+              "editions": 1,
+              "aligned": 0,
+              "added": 50,
+              "unread": 5
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 301,
+              "slug": "legacy-started",
+              "title": "Legacy Started",
+              "aligned": false,
+              "pages": 80,
+              "opens": "raw",
+              "unread": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 80, "missing": 0 }]
+            },
+            {
+              "id": 302,
+              "slug": "legacy-unread",
+              "title": "Legacy Unread",
+              "aligned": false,
+              "pages": 80,
+              "opens": "raw",
+              "unread": true,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 80, "missing": 0 }]
+            }
+          ]
+        }
+        """
+
+        let useLegacy = LockedBox(false)
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let jsonHeaders = ["Content-Type": "application/json"]
+            if url.path == "/api/library/status" {
+                let body = useLegacy.get()
+                    ? #"{"libraries":[],"restricted":false}"#
+                    : #"{"libraries":[{"id":1,"name":"Manga","scanned":true}],"restricted":false}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: jsonHeaders)!, Data(body.utf8))
+            }
+            if url.path == "/api/library/series" {
+                if useLegacy.get() {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: jsonHeaders)!, Data(oldServerGlobalGrid.utf8))
+                }
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                if query?.first(where: { $0.name == "library" })?.value == "1" {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: jsonHeaders)!, Data(newServerLib1Grid.utf8))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: jsonHeaders)!, Data(newServerGlobalGrid.utf8))
+            }
+            if url.path == "/api/library/series/10" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: jsonHeaders)!, Data(newServerSeriesDetail.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src-new")
+
+        let seriesByID = Dictionary(uniqueKeysWithValues: snapshot.series.map { ($0.id, $0) })
+        let volumesByID = Dictionary(uniqueKeysWithValues: snapshot.volumes.map { ($0.id, $0) })
+        let membershipBySeriesID = Dictionary(uniqueKeysWithValues: snapshot.librarySeries.map { ($0.seriesID, $0) })
+
+        #expect(seriesByID["src-new:series:10"]?.unreadCount == 7)
+        #expect(membershipBySeriesID["src-new:series:10"]?.unreadCount == 7)
+        #expect(seriesByID["src-new:series:11"]?.unreadCount == 0)
+        #expect(seriesByID["src-new:series:12"]?.unreadCount == 4)
+        #expect(membershipBySeriesID["src-new:series:12"]?.unreadCount == 4)
+
+        #expect(seriesByID["src-new:unfiled:unfiled-finished"]?.unreadCount == 0)
+        #expect(membershipBySeriesID["src-new:unfiled:unfiled-finished"]?.unreadCount == 0)
+        #expect(volumesByID["src-new:work:unfiled-finished"]?.remoteWorkID == 101)
+        #expect(volumesByID["src-new:work:unfiled-finished"]?.serverReadState == .finished)
+
+        #expect(seriesByID["src-new:unfiled:unfiled-progress"]?.unreadCount == 1)
+        #expect(volumesByID["src-new:work:unfiled-progress"]?.remoteWorkID == 102)
+        #expect(volumesByID["src-new:work:unfiled-progress"]?.serverReadState == .inProgress)
+
+        #expect(seriesByID["src-new:unfiled:unfiled-unread"]?.unreadCount == 1)
+        #expect(volumesByID["src-new:work:unfiled-unread"]?.remoteWorkID == 103)
+        #expect(volumesByID["src-new:work:unfiled-unread"]?.serverReadState == .unread)
+
+        #expect(seriesByID["src-new:unfiled:lib-only-progress"]?.unreadCount == 1)
+        #expect(membershipBySeriesID["src-new:unfiled:lib-only-progress"]?.unreadCount == 1)
+        #expect(volumesByID["src-new:work:lib-only-progress"]?.remoteWorkID == 104)
+        #expect(volumesByID["src-new:work:lib-only-progress"]?.serverReadState == .inProgress)
+
+        let hydrated = try #require(try await client.fetchSeriesVolumes(sourceID: "src-new", remoteSeriesID: 10))
+        #expect(hydrated.series.unreadCount == 7)
+        let detailVolumesByID = Dictionary(uniqueKeysWithValues: hydrated.volumes.map { ($0.id, $0) })
+        #expect(detailVolumesByID["src-new:work:main-1"]?.remoteWorkID == 201)
+        #expect(detailVolumesByID["src-new:work:main-1"]?.serverReadState == .finished)
+        #expect(detailVolumesByID["src-new:work:main-2"]?.remoteWorkID == 202)
+        #expect(detailVolumesByID["src-new:work:main-2"]?.serverReadState == .inProgress)
+        #expect(detailVolumesByID["src-new:work:main-3"]?.remoteWorkID == 203)
+        #expect(detailVolumesByID["src-new:work:main-3"]?.serverReadState == .unread)
+
+        // Old server without `finished` decodes cleanly and preserves legacy fallback.
+        useLegacy.set(true)
+        let legacyGridDTO = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: Data(oldServerGlobalGrid.utf8))
+        #expect(legacyGridDTO.series.first?.finished == nil)
+        #expect(legacyGridDTO.unfiled.first?.finished == nil)
+
+        let legacySnapshot = try await client.fetchCatalogSnapshot(sourceID: "src-old")
+        let legacySeriesByID = Dictionary(uniqueKeysWithValues: legacySnapshot.series.map { ($0.id, $0) })
+        let legacyVolumesByID = Dictionary(uniqueKeysWithValues: legacySnapshot.volumes.map { ($0.id, $0) })
+
+        #expect(legacySeriesByID["src-old:series:30"]?.unreadCount == 5)
+        #expect(legacySeriesByID["src-old:unfiled:legacy-started"]?.unreadCount == 0)
+        #expect(legacyVolumesByID["src-old:work:legacy-started"]?.remoteWorkID == 301)
+        #expect(legacyVolumesByID["src-old:work:legacy-started"]?.serverReadState == nil)
+        #expect(legacySeriesByID["src-old:unfiled:legacy-unread"]?.unreadCount == 1)
+        #expect(legacyVolumesByID["src-old:work:legacy-unread"]?.remoteWorkID == 302)
+        #expect(legacyVolumesByID["src-old:work:legacy-unread"]?.serverReadState == .unread)
+    }
+
+    @Test func testPostLibraryMarksWireContractAndStatusMapping() async throws {
+        let nextResponse = LockedBox<(Int, String, Data)>((204, "text/plain", Data()))
+        let capturedRequests = LockedBox<[(method: String?, path: String, contentType: String?, auth: String?, body: Data?)]>([])
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            capturedRequests.withLock {
+                $0.append((
+                    method: request.httpMethod,
+                    path: url.path,
+                    contentType: request.value(forHTTPHeaderField: "Content-Type"),
+                    auth: request.value(forHTTPHeaderField: "Authorization"),
+                    body: self.readBody(from: request)
+                ))
+            }
+            let (status, contentType, body) = nextResponse.get()
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: nil,
+                headerFields: ["Content-Type": contentType]
+            )!
+            return (response, body)
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)")!,
+            credentials: .apiKey("tyk_marks_secret"),
+            session: session
+        )
+
+        // 204 -> .applied, exact wire keys ["action", "works", "series"] with series: [] and Basic auth.
+        nextResponse.set((204, "text/plain", Data()))
+        let applied = try await client.postLibraryMarks(action: .read, works: [42, 99])
+        #expect(applied == .applied)
+
+        let first = try #require(capturedRequests.get().first)
+        #expect(first.method == "POST")
+        #expect(first.path == "/api/library/marks")
+        #expect(first.contentType?.contains("application/json") == true)
+        #expect(first.auth?.hasPrefix("Basic ") == true)
+        let firstBody = try #require(first.body)
+        let firstJSON = try #require(JSONSerialization.jsonObject(with: firstBody) as? [String: Any])
+        #expect(Set(firstJSON.keys) == ["action", "works", "series"])
+        #expect(firstJSON["action"] as? String == "read")
+        #expect((firstJSON["works"] as? [NSNumber])?.map(\.int64Value) == [42, 99])
+        #expect((firstJSON["series"] as? [NSNumber])?.map(\.int64Value) == [])
+
+        // Unread action encodes "unread" and forwards explicit series IDs when supplied.
+        let appliedUnread = try await client.postLibraryMarks(action: .unread, works: [7], series: [3])
+        #expect(appliedUnread == .applied)
+        let secondBody = try #require(capturedRequests.get().last?.body)
+        let secondJSON = try #require(JSONSerialization.jsonObject(with: secondBody) as? [String: Any])
+        #expect(secondJSON["action"] as? String == "unread")
+        #expect((secondJSON["works"] as? [NSNumber])?.map(\.int64Value) == [7])
+        #expect((secondJSON["series"] as? [NSNumber])?.map(\.int64Value) == [3])
+
+        // 404 -> .notSupported
+        nextResponse.set((404, "text/plain", Data("Not Found".utf8)))
+        #expect(try await client.postLibraryMarks(action: .read, works: [42]) == .notSupported)
+
+        // 409 -> .conflict(body)
+        nextResponse.set((409, "text/plain", Data("Selection changed".utf8)))
+        #expect(try await client.postLibraryMarks(action: .read, works: [42]) == .conflict("Selection changed"))
+
+        // 400 -> .invalid(body)
+        nextResponse.set((400, "text/plain", Data("Invalid selection.".utf8)))
+        #expect(try await client.postLibraryMarks(action: .unread, works: []) == .invalid("Invalid selection."))
+
+        // 401 -> .unauthorized
+        nextResponse.set((401, "text/plain", Data("Unauthorized".utf8)))
+        await #expect(throws: TaiyakuAPIError.unauthorized) {
+            try await client.postLibraryMarks(action: .read, works: [42])
+        }
+
+        // 500 -> .httpStatus(500, body)
+        nextResponse.set((500, "text/plain", Data("boom".utf8)))
+        await #expect(throws: TaiyakuAPIError.httpStatus(500, "boom")) {
+            try await client.postLibraryMarks(action: .read, works: [42])
+        }
+
+        // 200 HTML redirect from a reverse proxy must NOT be treated as applied.
+        nextResponse.set((200, "text/html", Data("<html>Sign in</html>".utf8)))
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.postLibraryMarks(action: .read, works: [42])
+        }
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {

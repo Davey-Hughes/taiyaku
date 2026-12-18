@@ -14,6 +14,14 @@ You can leave out spaces and common punctuation (`oshinoko` finds `[Oshi no Ko]`
 
 Local imports, OPDS and offline Taiyaku search use titles and authors already cached in the app. In a selected Taiyaku library, cached volumes are searchable only if the app knows they belong to that library. Older servers supplement cached results with up to 20 series and 20 standalone books and may return a shared series when the matching volume is outside the selected library. OPDS search does not query the remote catalog.
 
+## Read and unread marks
+
+For Taiyaku sources, read and unread marks sync with the web library through `POST /api/library/marks` and the server's finished counts on series and work cards:
+
+- Marking a volume **Read** or **Unread** updates series badges, checkmarks, Continue Reading and **Download Unread** immediately, queues the mark while offline (collapsing rapid toggles to the latest action), and flushes queued marks before any pending page-turn `PUT` or catalog/series refresh.
+- Volumes marked **Read** on the web show as completed and are skipped by **Download Unread** after a library or series refresh without opening each reader. Volumes marked **Unread** on the web clear synced local progress across all editions while leaving unsynced offline turns for conflict resolution.
+- In-progress volumes offer both **Mark as Read** and **Mark as Unread**. On older Taiyaku servers without `/api/library/marks`, the app falls back to legacy progress updates. On OPDS and local sources, **Mark as Unread** clears all local reading progress for the volume.
+
 ## Refreshing an OPDS source
 
 A refresh reads the whole catalog, list by list, because OPDS has no way to ask for what changed.

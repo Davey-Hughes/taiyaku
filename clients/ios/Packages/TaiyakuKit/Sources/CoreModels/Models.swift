@@ -314,6 +314,42 @@ public struct ReadingProgress: Sendable, Hashable, Codable {
     }
 }
 
+/// Server-reported read state for a remote Taiyaku work.
+public enum ServerReadState: String, Sendable, Hashable, Codable, CaseIterable {
+    case unread
+    case inProgress
+    case finished
+}
+
+/// Wire action accepted by `POST /api/library/marks`.
+public enum LibraryMarkAction: String, Sendable, Hashable, Codable, CaseIterable {
+    case read
+    case unread
+}
+
+/// Queued last-write-wins mark waiting to flush to `POST /api/library/marks`.
+public struct PendingLibraryMark: Sendable, Hashable, Codable {
+    public var volumeID: String
+    public var sourceID: String
+    public var remoteWorkID: Int64
+    public var action: LibraryMarkAction
+    public var updatedAt: Date
+
+    public init(
+        volumeID: String,
+        sourceID: String,
+        remoteWorkID: Int64,
+        action: LibraryMarkAction,
+        updatedAt: Date = Date()
+    ) {
+        self.volumeID = volumeID
+        self.sourceID = sourceID
+        self.remoteWorkID = remoteWorkID
+        self.action = action
+        self.updatedAt = updatedAt
+    }
+}
+
 /// Normalized volume/work within a series.
 public struct Volume: Identifiable, Sendable, Hashable, Codable {
     /// What a feed's book is called when the feed gives it no title.
@@ -329,6 +365,8 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
     public var editions: [Edition]
     public var progress: ReadingProgress?
     public var author: String?
+    public var remoteWorkID: Int64?
+    public var serverReadState: ServerReadState?
 
     public init(
         id: String,
@@ -340,7 +378,9 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
         mediaKind: MediaKind = .comic,
         editions: [Edition] = [],
         progress: ReadingProgress? = nil,
-        author: String? = nil
+        author: String? = nil,
+        remoteWorkID: Int64? = nil,
+        serverReadState: ServerReadState? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -352,5 +392,22 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
         self.editions = editions
         self.progress = progress
         self.author = author
+        self.remoteWorkID = remoteWorkID
+        self.serverReadState = serverReadState
+    }
+
+    /// Canonical finished check: local progress overrides server card state when present.
+    public var isFinished: Bool {
+        progress?.isCompleted ?? (serverReadState == .finished)
+    }
+
+    /// Whether the volume has started reading and is not finished.
+    public var isInProgress: Bool {
+        progress.map { !$0.isCompleted } ?? (serverReadState == .inProgress)
+    }
+
+    /// Whether "Mark as Unread" is meaningful for this volume.
+    public var canMarkUnread: Bool {
+        isFinished || progress != nil || serverReadState == .inProgress
     }
 }

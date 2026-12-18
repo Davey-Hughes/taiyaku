@@ -372,7 +372,7 @@ public struct SeriesDetailView: View {
         Button {
             environment.openReader(volume: volume)
         } label: {
-            Label(volume.progress != nil ? "Continue" : "Read", systemImage: "book.fill")
+            Label(volume.isInProgress ? "Continue" : "Read", systemImage: "book.fill")
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
                 .fixedSize(horizontal: !expanded, vertical: false)
@@ -529,7 +529,7 @@ public struct SeriesDetailView: View {
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if volume.progress?.isCompleted == true {
+                    if volume.isFinished {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white, TaiyakuTheme.accent)
@@ -541,7 +541,7 @@ public struct SeriesDetailView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(volumeTitle(volume))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(volume.progress?.isCompleted == true ? .secondary : .primary)
+                        .foregroundStyle(volume.isFinished ? .secondary : .primary)
                         .lineLimit(2, reservesSpace: true)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -589,7 +589,7 @@ public struct SeriesDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(volume.title)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(volume.progress?.isCompleted == true ? .secondary : .primary)
+                        .foregroundStyle(volume.isFinished ? .secondary : .primary)
                         .lineLimit(2)
 
                     HStack(spacing: 8) {
@@ -623,7 +623,7 @@ public struct SeriesDetailView: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 8) {
-                    if volume.progress?.isCompleted == true {
+                    if volume.isFinished {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(TaiyakuTheme.accent)
                             .font(.subheadline)
@@ -642,7 +642,7 @@ public struct SeriesDetailView: View {
 
     @ViewBuilder
     private func volumeProgressBar(for volume: Volume, editions: [Edition]) -> some View {
-        if let progress = volume.progress, !progress.isCompleted {
+        if !volume.isFinished, let progress = volume.progress {
             let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions)
             let fraction = VolumeProgressFormatter.progressFraction(for: progress, isBook: isBook)
             if fraction > 0 {
@@ -697,7 +697,7 @@ public struct SeriesDetailView: View {
         Button {
             environment.openReader(volume: volume)
         } label: {
-            Label(volume.progress != nil ? "Continue Reading" : "Read", systemImage: "book.fill")
+            Label(volume.isInProgress ? "Continue Reading" : "Read", systemImage: "book.fill")
         }
 
         if editions.count > 1 {
@@ -735,19 +735,20 @@ public struct SeriesDetailView: View {
 
         Divider()
 
-        if volume.progress?.isCompleted == true {
-            Button {
-                environment.markVolume(volume, completed: false)
-                loadVolumes()
-            } label: {
-                Label("Mark as Unread", systemImage: "circle")
-            }
-        } else {
+        if !volume.isFinished {
             Button {
                 environment.markVolume(volume, completed: true)
                 loadVolumes()
             } label: {
                 Label("Mark as Read", systemImage: "checkmark.circle")
+            }
+        }
+        if volume.canMarkUnread {
+            Button {
+                environment.markVolume(volume, completed: false)
+                loadVolumes()
+            } label: {
+                Label("Mark as Unread", systemImage: "circle")
             }
         }
     }
@@ -964,7 +965,7 @@ public struct SeriesDetailView: View {
     }
 
     private var unreadVolumes: [Volume] {
-        volumes.filter { $0.progress?.isCompleted != true }
+        SeriesVolumeSelector.unreadVolumes(in: volumes)
     }
 
     private var downloadedVolumeCount: Int {
@@ -976,10 +977,7 @@ public struct SeriesDetailView: View {
     }
 
     private var nextReadableVolume: Volume? {
-        if let inProgress = volumes.first(where: { $0.progress != nil && $0.progress?.isCompleted == false }) {
-            return inProgress
-        }
-        return unreadVolumes.first ?? volumes.first
+        SeriesVolumeSelector.nextReadableVolume(in: volumes)
     }
 
     private var canDownloadRemote: Bool {

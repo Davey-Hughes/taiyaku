@@ -194,6 +194,11 @@ export interface WorkCard {
    */
   unread: boolean
   /**
+   * Whether this reader's newest position on the work proves the end of that
+   * edition under the account's grant.
+   */
+  finished?: boolean
+  /**
    * Whether this work holds a custom cover of its own. Sent to an
    * administrator by `work()` alone, and absent everywhere else.
    */
@@ -224,6 +229,8 @@ export interface SeriesCard {
   added: number
   /** Works with no position for this reader. */
   unread: number
+  /** Works in this series whose newest position is finished for this reader. */
+  finished?: number
   /**
    * The cover address of the edition the series' cover is taken from, as
    * `EditionCard.cover`. `null`: no edition of the series is visible to this

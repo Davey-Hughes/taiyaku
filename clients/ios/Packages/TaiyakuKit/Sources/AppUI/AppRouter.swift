@@ -1218,6 +1218,23 @@ public final class AppEnvironment {
     @ObservationIgnored private var oldServerSources: Set<String> = []
     /// Sources confirmed to return `save` ids on positions (or `409`), so pre-PUT `GET` checks can be skipped.
     @ObservationIgnored private var checkedSaveSources: Set<String> = []
+    /// Sources that returned `404` on `POST /api/library/marks`, keeping legacy `PUT /api/works/{slug}/progress`.
+    @ObservationIgnored private var legacyMarksSources: Set<String> = []
+    @ObservationIgnored private var libraryMarkTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var libraryMarkGeneration: [String: UInt64] = [:]
+    @ObservationIgnored private var libraryMarkSourceByVolume: [String: String] = [:]
+
+    private enum LibraryMarkSendOutcome: Sendable {
+        case completed
+        case unreachable
+    }
+
+    private struct InFlightLibraryMarkSend {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    @ObservationIgnored private var inFlightLibraryMarkSends: [String: InFlightLibraryMarkSend] = [:]
 
     private struct ActiveReaderRegistration {
         let owner: UUID
@@ -1256,6 +1273,7 @@ public final class AppEnvironment {
     @ObservationIgnored private var workDetailCache: [String: TaiyakuWorkDetail] = [:]
     @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
     @ObservationIgnored private var activePendingProgressSyncTasks: [String: ActivePendingSync] = [:]
+    @ObservationIgnored private var activePendingMarkFlushTasks: [String: ActivePendingSync] = [:]
     @ObservationIgnored private var activeForegroundActivationTask: Task<Void, Never>?
     @ObservationIgnored internal var localBookPreparationGracePeriod: Duration = LocalBookOpeningRace.defaultGracePeriod
     /// The last edit of each source that is not saved yet, by source ID.
@@ -2130,11 +2148,17 @@ public final class AppEnvironment {
             } else if replaceCredentials && previousAuthHeader != authHeader(for: source) {
                 coverCache.removeEntries(forSourceID: source.id, authHeader: previousAuthHeader)
             }
+            legacyMarksSources.remove(source.id)
             if urlOrKindChanged || (replaceCredentials && previousAuthHeader != authHeader(for: source)) {
                 oldServerSources.remove(source.id)
                 checkedSaveSources.remove(source.id)
                 clearWorkDetailCache(for: source.id)
                 clearSyncMemory(forSourceID: source.id)
+                try? catalogStore.clearPendingLibraryMarks(sourceID: source.id)
+                try? catalogStore.clearServerReadState(
+                    forSourceID: source.id,
+                    clearRemoteWorkIDs: urlOrKindChanged
+                )
                 try? progressStore.clearCheckedSaveState(
                     forSourceID: source.id,
                     resetPendingKnewToEmpty: true
@@ -2187,6 +2211,7 @@ public final class AppEnvironment {
         clearWorkDetailCache(for: source.id)
         oldServerSources.remove(source.id)
         checkedSaveSources.remove(source.id)
+        legacyMarksSources.remove(source.id)
         clearSyncMemory(forSourceID: source.id)
         try? progressStore.clearCheckedSaveState(forSourceID: source.id, resetPendingKnewToEmpty: false)
         directionCoordinator.removeSource(sourceID: source.id)
@@ -2201,6 +2226,12 @@ public final class AppEnvironment {
         interruptedOPDSRefreshes.remove(id)
         if opdsRefreshRecords[id] != nil {
             opdsRefreshRecords[id] = nil
+        }
+        let affectedVolumeIDs = libraryMarkSourceByVolume.compactMap { $0.value == id ? $0.key : nil }
+        for volumeID in affectedVolumeIDs {
+            libraryMarkTasks.removeValue(forKey: volumeID)?.cancel()
+            libraryMarkGeneration[volumeID] = (libraryMarkGeneration[volumeID] ?? 0) &+ 1
+            libraryMarkSourceByVolume.removeValue(forKey: volumeID)
         }
     }
 
@@ -2552,7 +2583,8 @@ public final class AppEnvironment {
     private func runRefreshSeriesDetail(
         series: Series,
         taiyakuLibraryID: String?,
-        reportErrorsWhenCached: Bool
+        reportErrorsWhenCached: Bool,
+        flushPendingMarks: Bool = true
     ) async {
         guard let source = source(id: series.sourceID),
               source.kind == .taiyaku,
@@ -2587,6 +2619,10 @@ public final class AppEnvironment {
         }
 
         do {
+            if flushPendingMarks {
+                await flushPendingLibraryMarks(forSourceID: source.id)
+                guard isStillCurrent() else { return }
+            }
             guard let hydrated = try await client.fetchSeriesVolumes(
                 sourceID: source.id,
                 remoteSeriesID: remoteSeriesID,
@@ -2603,6 +2639,16 @@ public final class AppEnvironment {
                 shouldWrite: isStillCurrent
             )
             guard isStillCurrent() else { return }
+            let delta = (try? progressStore.reconcileServerReadStates(
+                hydrated.volumes.map { ($0.id, $0.serverReadState) }
+            )) ?? ProgressStore.ReconciledProgressDelta()
+            removeUnshownPositions(for: delta.deletedEditions)
+            let pendingSeriesIDs = (try? catalogStore.fetchSeriesIDsWithPendingLibraryMarks(sourceID: source.id)) ?? []
+            let unsyncedVolumeIDs = Set(((try? progressStore.fetchUnsyncedStoredProgress()) ?? []).map(\.progress.volumeID))
+            let hydratedVolumeIDs = Set(hydrated.volumes.map(\.id))
+            if pendingSeriesIDs.contains(series.id) || !unsyncedVolumeIDs.isDisjoint(with: hydratedVolumeIDs) {
+                recalculateUnreadCount(forSeriesID: series.id)
+            }
             reloadFromStore(preservingLibraryMembership: true)
         } catch {
             guard !Self.isCancellationError(error), isStillCurrent() else { return }
@@ -2688,12 +2734,19 @@ public final class AppEnvironment {
         guard sourceRevision(for: source.id) == revision else { throw CancellationError() }
     }
 
-    private func fetchAndStoreCatalog(of source: Source, revision: Int?, timestamp: Date) async throws {
+    private func fetchAndStoreCatalog(
+        of source: Source,
+        revision: Int?,
+        timestamp: Date,
+        syncPendingFirst: Bool = true
+    ) async throws {
         switch source.kind {
         case .taiyaku:
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
             clearWorkDetailCache(for: source.id)
-            await syncPendingProgress(for: source.id)
+            if syncPendingFirst {
+                await syncPendingProgress(for: source.id)
+            }
             // Also keeps the credential of the new address, which is the one stored now, from the old one.
             try checkUnchanged(source, since: revision)
             let writeTicket = nextTaiyakuCatalogTicket()
@@ -2741,6 +2794,18 @@ public final class AppEnvironment {
                     beforeCommit: claimCommit
                 )
                 try checkUnchanged(source, since: revision)
+                let delta = (try? progressStore.reconcileServerReadStates(
+                    snapshot.volumes.map { ($0.id, $0.serverReadState) }
+                )) ?? ProgressStore.ReconciledProgressDelta()
+                removeUnshownPositions(for: delta.deletedEditions)
+                var seriesToRecalculate = (try? catalogStore.fetchSeriesIDsWithPendingLibraryMarks(sourceID: source.id)) ?? []
+                let unsyncedVolumeIDs = Set(((try? progressStore.fetchUnsyncedStoredProgress()) ?? []).map(\.progress.volumeID))
+                for volume in snapshot.volumes where unsyncedVolumeIDs.contains(volume.id) {
+                    seriesToRecalculate.insert(volume.seriesID)
+                }
+                for pendingSeriesID in seriesToRecalculate {
+                    recalculateUnreadCount(forSeriesID: pendingSeriesID)
+                }
                 try refreshSavedDownloadDirectionContexts(for: source)
             } catch {
                 // Directions do not depend on the catalog, but after an edit they are for the refresh that follows it.
@@ -3531,6 +3596,15 @@ public final class AppEnvironment {
 
         do {
             try progressStore.saveProgress(progress, needsSync: needsSync, metadata: metadata)
+            if needsSync {
+                try? catalogStore.setServerReadState(
+                    progress.isCompleted ? .finished : .inProgress,
+                    forVolumeID: progress.volumeID
+                )
+                // A newer local turn supersedes a queued Read mark, while keeping any queued Unread mark
+                // so prior server editions are cleared before this turn's PUT lands.
+                _ = try? catalogStore.deletePendingLibraryMark(volumeID: progress.volumeID, onlyAction: .read)
+            }
             if refreshUI {
                 if let seriesID {
                     recalculateUnreadCount(forSeriesID: seriesID)
@@ -3638,11 +3712,21 @@ public final class AppEnvironment {
         recordSeriesProgressChange(seriesID: seriesID)
     }
 
-    /// Waits for all currently scheduled remote progress sync tasks to finish (useful in tests).
+    /// Waits for all currently scheduled remote progress sync and library mark tasks to finish (useful in tests).
     public func waitForPendingProgressSyncs() async {
-        let tasks = Array(progressSyncTasks.values)
-        for task in tasks {
-            await task.value
+        while !libraryMarkTasks.isEmpty || !inFlightLibraryMarkSends.isEmpty || !progressSyncTasks.isEmpty {
+            let markTasks = Array(libraryMarkTasks.values)
+            for task in markTasks {
+                await task.value
+            }
+            let inFlightMarkTasks = Array(inFlightLibraryMarkSends.values.map(\.task))
+            for task in inFlightMarkTasks {
+                await task.value
+            }
+            let progressTasks = Array(progressSyncTasks.values)
+            for task in progressTasks {
+                await task.value
+            }
         }
     }
 
@@ -3689,6 +3773,92 @@ public final class AppEnvironment {
     }
 
     public func markVolume(_ volume: Volume, completed: Bool) {
+        guard let source = source(id: volume.sourceID), source.kind == .taiyaku else {
+            if completed {
+                markVolumeLegacy(volume, completed: true)
+            } else {
+                try? progressStore.deleteAllProgress(volumeID: volume.id)
+                recalculateUnreadCount(forSeriesID: volume.seriesID)
+                reloadFromStore()
+            }
+            return
+        }
+
+        let resolvedVolume = (try? catalogStore.fetchVolume(id: volume.id, includeEPUB: true)) ?? volume
+        let remoteWorkID = volume.remoteWorkID ?? resolvedVolume.remoteWorkID
+        guard let remoteWorkID,
+              !legacyMarksSources.contains(source.id),
+              source.baseURL != nil
+        else {
+            markVolumeLegacy(volume, completed: completed)
+            return
+        }
+
+        cancelAllVolumeProgressWork(volumeID: volume.id, extraEditions: volume.editions + resolvedVolume.editions)
+        libraryMarkTasks[volume.id]?.cancel()
+        let generation = (libraryMarkGeneration[volume.id] ?? 0) &+ 1
+        libraryMarkGeneration[volume.id] = generation
+        libraryMarkSourceByVolume[volume.id] = source.id
+
+        try? progressStore.deleteAllProgress(volumeID: volume.id)
+        try? progressStore.clearCheckedSaveState(forVolumeID: volume.id)
+        try? catalogStore.setServerReadState(completed ? .finished : .unread, forVolumeID: volume.id)
+
+        let existingMark = try? catalogStore.fetchPendingLibraryMark(volumeID: volume.id)
+        let now = Date()
+        let markUpdatedAt: Date
+        if let existingMark, existingMark.updatedAt >= now {
+            markUpdatedAt = existingMark.updatedAt.addingTimeInterval(0.001)
+        } else {
+            markUpdatedAt = now
+        }
+        let mark = PendingLibraryMark(
+            volumeID: volume.id,
+            sourceID: source.id,
+            remoteWorkID: remoteWorkID,
+            action: completed ? .read : .unread,
+            updatedAt: markUpdatedAt
+        )
+        try? catalogStore.upsertPendingLibraryMark(mark)
+        recalculateUnreadCount(forSeriesID: volume.seriesID)
+        reloadFromStore()
+
+        let revision = sourceRevision(for: source.id)
+        let volumePrefix = "\(volume.id)\0"
+        libraryMarkTasks[volume.id] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.libraryMarkGeneration[volume.id] == generation {
+                    self.libraryMarkTasks.removeValue(forKey: volume.id)
+                    self.libraryMarkSourceByVolume.removeValue(forKey: volume.id)
+                }
+            }
+            let inFlightPuts = self.pendingRowSends.compactMap { $0.key.hasPrefix(volumePrefix) ? $0.value : nil }
+            for send in inFlightPuts {
+                _ = await send.value
+            }
+            // Wait for any earlier mark POST on this volume to finish so the newer action lands last.
+            while let priorSend = self.inFlightLibraryMarkSends[volume.id] {
+                await priorSend.task.value
+            }
+            guard !Task.isCancelled,
+                  self.libraryMarkGeneration[volume.id] == generation,
+                  self.sourceRevision(for: source.id) == revision
+            else {
+                return
+            }
+            _ = await self.sendLibraryMark(
+                mark,
+                volume: resolvedVolume,
+                source: source,
+                isUserTap: true,
+                expectedGeneration: generation,
+                revision: revision
+            )
+        }
+    }
+
+    private func markVolumeLegacy(_ volume: Volume, completed: Bool) {
         let eligibleEditions = volume.editions.filter { $0.mediaKind == .comic || $0.mediaKind == .epub }
         let preferredKindEditions = eligibleEditions.filter { $0.mediaKind == volume.mediaKind }
         let candidateEditions = preferredKindEditions.isEmpty ? eligibleEditions : preferredKindEditions
@@ -3723,6 +3893,288 @@ public final class AppEnvironment {
             refreshUI: true,
             debounceSync: false
         )
+    }
+
+    private func cancelAllVolumeProgressWork(volumeID: String, extraEditions: [Edition]) {
+        let prefix = "\(volumeID)\0"
+        var editionKeys = Set(extraEditions.map(\.key))
+        if let stored = try? progressStore.fetchProgress(volumeID: volumeID) {
+            editionKeys.formUnion(stored.map(\.editionKey))
+        }
+        for key in progressSyncTasks.keys where key.hasPrefix(prefix) {
+            progressSyncTasks.removeValue(forKey: key)?.cancel()
+            progressSyncGeneration[key] = (progressSyncGeneration[key] ?? 0) &+ 1
+        }
+        for key in pendingRowSends.keys where key.hasPrefix(prefix) {
+            progressSyncGeneration[key] = (progressSyncGeneration[key] ?? 0) &+ 1
+        }
+        for editionKey in editionKeys {
+            let key = syncKey(volumeID, editionKey)
+            progressSyncGeneration[key] = (progressSyncGeneration[key] ?? 0) &+ 1
+        }
+        endHold(of: volumeID)
+        turnBaselines = turnBaselines.filter { !$0.key.hasPrefix(prefix) }
+        sentPositions = sentPositions.filter { !$0.key.hasPrefix(prefix) }
+        latestPositionTimes = latestPositionTimes.filter { !$0.key.hasPrefix(prefix) }
+        unshownPositions = unshownPositions.filter { !$0.hasPrefix(prefix) }
+    }
+
+    /// Flushes queued `/api/library/marks` requests for `sourceID` in deterministic order.
+    public func flushPendingLibraryMarks(forSourceID sourceID: String) async {
+        while let existing = activePendingMarkFlushTasks[sourceID] {
+            await existing.task.value
+            if existing.revision == sourceRevision(for: sourceID) {
+                return
+            }
+        }
+        let revision = sourceRevision(for: sourceID)
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activePendingMarkFlushTasks.removeValue(forKey: sourceID) }
+            await self?.runPendingLibraryMarkFlush(forSourceID: sourceID, revision: revision)
+        }
+        activePendingMarkFlushTasks[sourceID] = ActivePendingSync(revision: revision, task: task)
+        await task.value
+    }
+
+    private func runPendingLibraryMarkFlush(forSourceID sourceID: String, revision: Int?) async {
+        while true {
+            let activeVolumeIDs = libraryMarkSourceByVolume.compactMap { $0.value == sourceID ? $0.key : nil }
+            let markTasks = activeVolumeIDs.compactMap { libraryMarkTasks[$0] }
+            let sendTasks = activeVolumeIDs.compactMap { inFlightLibraryMarkSends[$0]?.task }
+            if markTasks.isEmpty && sendTasks.isEmpty {
+                break
+            }
+            for task in markTasks {
+                await task.value
+            }
+            for task in sendTasks {
+                await task.value
+            }
+        }
+
+        guard sourceRevision(for: sourceID) == revision else { return }
+        let allSources = (try? catalogStore.fetchSources()) ?? sources
+        guard let source = allSources.first(where: { $0.id == sourceID && $0.kind == .taiyaku }),
+              !hasMoved(source),
+              source.baseURL != nil
+        else {
+            return
+        }
+
+        guard let pendingMarks = try? catalogStore.fetchPendingLibraryMarks(sourceID: sourceID),
+              !pendingMarks.isEmpty
+        else {
+            return
+        }
+
+        for queued in pendingMarks {
+            guard !Task.isCancelled,
+                  sourceRevision(for: sourceID) == revision,
+                  !hasMoved(source)
+            else {
+                break
+            }
+            guard let current = try? catalogStore.fetchPendingLibraryMark(volumeID: queued.volumeID) else {
+                continue
+            }
+            if legacyMarksSources.contains(source.id) {
+                let deleted = (try? catalogStore.deletePendingLibraryMark(
+                    volumeID: current.volumeID,
+                    ifUpdatedAtAtMost: current.updatedAt,
+                    onlyAction: current.action
+                )) ?? false
+                if deleted, let vol = try? catalogStore.fetchVolume(id: current.volumeID, includeEPUB: true) {
+                    markVolumeLegacy(vol, completed: current.action == .read)
+                }
+                continue
+            }
+            let outcome = await sendLibraryMark(
+                current,
+                volume: nil,
+                source: source,
+                isUserTap: false,
+                expectedGeneration: nil,
+                revision: revision
+            )
+            if outcome == .unreachable {
+                break
+            }
+        }
+    }
+
+    private func sendLibraryMark(
+        _ mark: PendingLibraryMark,
+        volume: Volume?,
+        source: Source,
+        isUserTap: Bool,
+        expectedGeneration: UInt64?,
+        revision: Int?,
+        didRetryConflict: Bool = false
+    ) async -> LibraryMarkSendOutcome {
+        guard !hasMoved(source),
+              sourceRevision(for: source.id) == revision,
+              let baseURL = source.baseURL
+        else {
+            return .completed
+        }
+        if let expectedGeneration, libraryMarkGeneration[mark.volumeID] != expectedGeneration {
+            return .completed
+        }
+
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: source)?.taiyakuCredentials,
+            session: customURLSession
+        )
+
+        // Run the HTTP call in an uncancelled child task tracked in `inFlightLibraryMarkSends` so a
+        // superseding tap waits for the wire request to finish rather than overtaking it on the server.
+        let sendID = UUID()
+        var sendResult: Result<TaiyakuPostLibraryMarksResult, Error> = .failure(CancellationError())
+        let sendTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.inFlightLibraryMarkSends[mark.volumeID]?.id == sendID {
+                    self?.inFlightLibraryMarkSends.removeValue(forKey: mark.volumeID)
+                }
+            }
+            do {
+                let result = try await client.postLibraryMarks(
+                    action: mark.action,
+                    works: [mark.remoteWorkID],
+                    series: []
+                )
+                sendResult = .success(result)
+            } catch {
+                sendResult = .failure(error)
+            }
+        }
+        inFlightLibraryMarkSends[mark.volumeID] = InFlightLibraryMarkSend(id: sendID, task: sendTask)
+        await sendTask.value
+
+        guard sourceRevision(for: source.id) == revision else {
+            return .completed
+        }
+
+        switch sendResult {
+        case .success(.applied):
+            _ = try? catalogStore.deletePendingLibraryMark(
+                volumeID: mark.volumeID,
+                ifUpdatedAtAtMost: mark.updatedAt,
+                onlyAction: mark.action
+            )
+            return .completed
+
+        case .success(.notSupported):
+            legacyMarksSources.insert(source.id)
+            let deleted = (try? catalogStore.deletePendingLibraryMark(
+                volumeID: mark.volumeID,
+                ifUpdatedAtAtMost: mark.updatedAt,
+                onlyAction: mark.action
+            )) ?? false
+            let isCurrentTap = expectedGeneration == nil || libraryMarkGeneration[mark.volumeID] == expectedGeneration
+            if deleted, isCurrentTap,
+               let targetVolume = volume ?? (try? catalogStore.fetchVolume(id: mark.volumeID, includeEPUB: true))
+            {
+                markVolumeLegacy(targetVolume, completed: mark.action == .read)
+            }
+            return .completed
+
+        case .success(.conflict(let body)):
+            if let expectedGeneration, libraryMarkGeneration[mark.volumeID] != expectedGeneration {
+                return .completed
+            }
+            if isUserTap && !didRetryConflict && !Task.isCancelled {
+                return await sendLibraryMark(
+                    mark,
+                    volume: volume,
+                    source: source,
+                    isUserTap: true,
+                    expectedGeneration: expectedGeneration,
+                    revision: revision,
+                    didRetryConflict: true
+                )
+            }
+            let deleted = (try? catalogStore.deletePendingLibraryMark(
+                volumeID: mark.volumeID,
+                ifUpdatedAtAtMost: mark.updatedAt,
+                onlyAction: mark.action
+            )) ?? false
+            if deleted {
+                if isUserTap {
+                    let detail = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    lastErrorMessage = detail.isEmpty
+                        ? "\(source.name): Could not update read status."
+                        : "\(source.name): \(detail)"
+                }
+                await refreshAfterDroppedMark(volumeID: mark.volumeID, volume: volume, source: source, revision: revision)
+            }
+            return .completed
+
+        case .success(.invalid(let body)):
+            if let expectedGeneration, libraryMarkGeneration[mark.volumeID] != expectedGeneration {
+                return .completed
+            }
+            let deleted = (try? catalogStore.deletePendingLibraryMark(
+                volumeID: mark.volumeID,
+                ifUpdatedAtAtMost: mark.updatedAt,
+                onlyAction: mark.action
+            )) ?? false
+            if deleted {
+                if isUserTap {
+                    let detail = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    lastErrorMessage = detail.isEmpty
+                        ? "\(source.name): Could not update read status."
+                        : "\(source.name): \(detail)"
+                }
+                await refreshAfterDroppedMark(volumeID: mark.volumeID, volume: volume, source: source, revision: revision)
+            }
+            return .completed
+
+        case .failure(let error):
+            if Self.isCancellationError(error) {
+                return .completed
+            }
+            return .unreachable
+        }
+    }
+
+    private func refreshAfterDroppedMark(
+        volumeID: String,
+        volume: Volume?,
+        source: Source,
+        revision: Int?
+    ) async {
+        guard sourceRevision(for: source.id) == revision else { return }
+        let resolvedVolume = volume ?? (try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
+        if let resolvedVolume,
+           let matchedSeries = (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true))?
+               .first(where: { $0.id == resolvedVolume.seriesID }),
+           matchedSeries.itemKind == .series,
+           TaiyakuClient.remoteSeriesID(fromSeriesID: matchedSeries.id, sourceID: source.id) != nil
+        {
+            await runRefreshSeriesDetail(
+                series: matchedSeries,
+                taiyakuLibraryID: nil,
+                reportErrorsWhenCached: false,
+                flushPendingMarks: false
+            )
+        } else {
+            try? await fetchAndStoreCatalog(
+                of: source,
+                revision: revision,
+                timestamp: Date(),
+                syncPendingFirst: false
+            )
+            if sourceRevision(for: source.id) == revision {
+                reloadFromStore()
+            }
+        }
+    }
+
+    private func removeUnshownPositions(for deletedEditions: [(volumeID: String, editionKey: String)]) {
+        guard !deletedEditions.isEmpty else { return }
+        let keys = Set(deletedEditions.map { syncKey($0.volumeID, $0.editionKey) })
+        unshownPositions.subtract(keys)
     }
 
     private func recalculateUnreadCount(forSeriesID seriesID: String) {
@@ -3767,6 +4219,10 @@ public final class AppEnvironment {
     }
 
     private func runPendingProgressSync(forSourceID sourceID: String) async {
+        // Flush queued read/unread marks before checking unsynced turns so mark-only queues still send
+        // and unread clears land before any subsequent page-turn PUT.
+        await flushPendingLibraryMarks(forSourceID: sourceID)
+
         guard let unsynced = try? progressStore.fetchUnsyncedStoredProgress(), !unsynced.isEmpty else {
             return
         }
@@ -3786,6 +4242,9 @@ public final class AppEnvironment {
         pendingLoop: for stored in pendingForSource {
             guard !Task.isCancelled else { break }
             let entry = stored.progress
+            if (try? catalogStore.hasPendingLibraryMark(volumeID: entry.volumeID)) == true {
+                continue
+            }
             let syncKey = "\(entry.volumeID)\0\(entry.editionKey)"
             if progressSyncTasks[syncKey] != nil {
                 while let inFlight = progressSyncTasks[syncKey] {
@@ -3848,6 +4307,34 @@ public final class AppEnvironment {
             return .done(adoptedServerPosition: false)
         }
         let syncKey = "\(entry.volumeID)\0\(entry.editionKey)"
+        guard !Task.isCancelled,
+              (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration
+        else {
+            return .done(adoptedServerPosition: false)
+        }
+        // Flush any in-flight or queued library mark for this volume before PUT so an unread mark
+        // clears server editions first; hold the PUT if the mark still cannot flush.
+        while let markTask = libraryMarkTasks[entry.volumeID] {
+            await markTask.value
+            guard !Task.isCancelled, (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration else {
+                return .done(adoptedServerPosition: false)
+            }
+        }
+        while let markSend = inFlightLibraryMarkSends[entry.volumeID] {
+            await markSend.task.value
+            guard !Task.isCancelled, (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration else {
+                return .done(adoptedServerPosition: false)
+            }
+        }
+        if (try? catalogStore.hasPendingLibraryMark(volumeID: entry.volumeID)) == true {
+            await flushPendingLibraryMarks(forSourceID: source.id)
+            guard !Task.isCancelled, (progressSyncGeneration[syncKey] ?? 0) == expectedGeneration else {
+                return .done(adoptedServerPosition: false)
+            }
+            if (try? catalogStore.hasPendingLibraryMark(volumeID: entry.volumeID)) == true {
+                return .unreachable
+            }
+        }
         guard let initialStored = try? progressStore.fetchUnsyncedStoredProgress(
             volumeID: entry.volumeID,
             editionKey: entry.editionKey
@@ -4373,6 +4860,14 @@ public final class AppEnvironment {
                     editionKey: progress.editionKey,
                     ifSaveID: saveID
                 )) ?? false
+                if answer.isEmpty,
+                   ((try? progressStore.fetchProgress(volumeID: progress.volumeID)) ?? []).isEmpty
+                {
+                    try? catalogStore.setServerReadState(.unread, forVolumeID: progress.volumeID)
+                    if let vol = try? catalogStore.fetchVolume(id: progress.volumeID, includeEPUB: true) {
+                        recalculateUnreadCount(forSeriesID: vol.seriesID)
+                    }
+                }
                 return .done(adoptedServerPosition: deleted)
             }
             try? progressStore.markSynced(
@@ -6304,6 +6799,10 @@ public final class AppEnvironment {
         )
         let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: source.id)
 
+        if (try? catalogStore.hasPendingLibraryMark(volumeID: volume.id)) == true {
+            await flushPendingLibraryMarks(forSourceID: source.id)
+        }
+
         let sends = confirmedSends[volume.id]
         async let detailTask = client.fetchWorkDetail(slug: slug)
         async let positionsTask = fetchPositions(of: volume.id, slug: slug, client: client)
@@ -6475,7 +6974,11 @@ public final class AppEnvironment {
             usesCheckedSaves = !oldServerSources.contains(source.id)
         }
 
-        if let detail, progressFetchError == nil {
+        // Skip server position reconciliation while a local mark is still queued so a
+        // failed mark flush cannot re-adopt a stale position or raise a bogus O916 offer.
+        let hasPendingLibraryMark = (try? catalogStore.hasPendingLibraryMark(volumeID: volume.id)) == true
+
+        if let detail, progressFetchError == nil, !hasPendingLibraryMark {
             if usesCheckedSaves {
                 for position in remotePositions where detail.editions[position.edition] == nil {
                     unmappedEditionKeys.insert(position.edition)
@@ -6740,6 +7243,56 @@ public final class AppEnvironment {
                     }
                 }
             }
+
+            if remotePositions.isEmpty {
+                let delta = (try? progressStore.reconcileServerReadStates([(volume.id, .unread)]))
+                    ?? ProgressStore.ReconciledProgressDelta()
+                removeUnshownPositions(for: delta.deletedEditions)
+                try? catalogStore.setServerReadState(.unread, forVolumeID: volume.id)
+                recalculateUnreadCount(forSeriesID: volume.seriesID)
+            } else {
+                let prunedEditions = (try? progressStore.pruneSyncedEditions(
+                    volumeID: volume.id,
+                    inSidecarEditions: Set(detail.editions.keys),
+                    absentFromRemoteEditions: Set(remotePositions.map(\.edition))
+                )) ?? []
+                removeUnshownPositions(for: prunedEditions.map { (volumeID: volume.id, editionKey: $0) })
+                let newestFinished: Bool
+                if let newest = remotePositions.first {
+                    let localMatchesNewestCompleted: Bool
+                    if newest.end == nil,
+                       let localStored = try? progressStore.fetchStoredProgress(
+                           volumeID: volume.id,
+                           editionKey: newest.edition
+                       ),
+                       localStored.progress.isCompleted
+                    {
+                        let sameSave = newest.save != nil && localStored.metadata.saveID == newest.save
+                        let samePlace = names(newest, samePlaceAs: localStored.progress, detail: detail)
+                        let sameSlotOnOldServer = !usesCheckedSaves
+                            && !localStored.needsSync
+                            && detail.progressPayload(
+                                editionKey: localStored.progress.editionKey,
+                                pageIndex: localStored.progress.pageIndex,
+                                isCompleted: localStored.progress.isCompleted,
+                                bookProgress: localStored.progress.bookLocator?.bookProgress
+                            )?.slot == newest.slot
+                        localMatchesNewestCompleted = sameSave || samePlace || sameSlotOnOldServer
+                    } else {
+                        localMatchesNewestCompleted = false
+                    }
+                    newestFinished = newest.end != nil
+                        || adoptedProgress[newest.edition]?.isCompleted == true
+                        || localMatchesNewestCompleted
+                } else {
+                    newestFinished = false
+                }
+                try? catalogStore.setServerReadState(
+                    newestFinished ? .finished : .inProgress,
+                    forVolumeID: volume.id
+                )
+                recalculateUnreadCount(forSeriesID: volume.seriesID)
+            }
         }
 
         let merged = (try? progressStore.fetchProgress(volumeID: volume.id)) ?? []
@@ -6800,9 +7353,9 @@ public final class AppEnvironment {
             resolvedBookLocator: resolvedBookLocator,
             adoptedProgress: adoptedProgress,
             conflictingProgress: conflictingProgress,
-            didReadServerPositions: detail != nil && progressFetchError == nil,
+            didReadServerPositions: detail != nil && progressFetchError == nil && !hasPendingLibraryMark,
             unmappedEditionKeys: unmappedEditionKeys,
-            remotePositions: remotePositions,
+            remotePositions: hasPendingLibraryMark ? [] : remotePositions,
             usesCheckedSaves: usesCheckedSaves,
             pendingOffersByEdition: pendingOffersByEdition
         )

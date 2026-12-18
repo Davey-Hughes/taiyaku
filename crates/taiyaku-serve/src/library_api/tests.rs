@@ -3053,6 +3053,7 @@ fn a_work_card_carries_the_end_of_its_range() {
         pages: 2,
         opens: "en".into(),
         unread: true,
+        finished: false,
         author: None,
         custom_cover_sha256: None,
     };
@@ -3091,6 +3092,7 @@ fn a_cover_with_no_page_zero_is_null() {
         cover_work: None,
         added: 7,
         unread: 1,
+        finished: 0,
         cover,
         author: None,
         custom_cover_sha256: None,
@@ -3135,6 +3137,7 @@ fn a_cover_with_no_page_zero_is_null() {
         pages: 2,
         opens: "en".into(),
         unread: true,
+        finished: false,
         author: None,
         custom_cover_sha256: None,
     };
@@ -5415,4 +5418,148 @@ async fn custom_cover_cascade_and_admin_visibility() {
             "non-admin on {path} must omit custom_cover: {json}"
         );
     }
+}
+
+#[tokio::test]
+async fn card_endpoints_report_finished_across_progress_and_marks_round_trip() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let (_, state, _fixture, [first, next]) = two_volumes_with_book(Some("One block."));
+    let reader = marks_reader(&state, "finished reader", None);
+    let (first_id, comic_series) = mark_work(&state, &first);
+    let (next_id, _) = mark_work(&state, &next);
+    let series_path = format!("/api/library/series/{comic_series}");
+    let first_work_path = format!("/api/library/works/{first}");
+    let next_work_path = format!("/api/library/works/{next}");
+
+    let series_row = |grid: &serde_json::Value| -> serde_json::Value {
+        grid["series"]
+            .as_array()
+            .expect("series array")
+            .iter()
+            .find(|s| s["id"] == comic_series)
+            .cloned()
+            .expect("comic series in list")
+    };
+    let work_in_series = |detail: &serde_json::Value, slug: &str| -> serde_json::Value {
+        detail["works"]
+            .as_array()
+            .expect("works array")
+            .iter()
+            .find(|w| w["slug"] == slug)
+            .cloned()
+            .expect("work in series")
+    };
+
+    // Initial unstarted state across grid, series detail, work detail, search, and home.
+    let grid = get_json(&reader, "/api/library/series").await;
+    assert_eq!(series_row(&grid)["unread"], 2);
+    assert_eq!(series_row(&grid)["finished"], 0);
+    let detail = get_json(&reader, &series_path).await;
+    assert_eq!(detail["series"]["unread"], 2);
+    assert_eq!(detail["series"]["finished"], 0);
+    assert_eq!(work_in_series(&detail, &first)["unread"], true);
+    assert_eq!(work_in_series(&detail, &first)["finished"], false);
+    let work_json = get_json(&reader, &first_work_path).await;
+    assert_eq!(work_json["unread"], true);
+    assert_eq!(work_json["finished"], false);
+    let search = get_json(&reader, "/api/library/search?q=Series").await;
+    assert_eq!(series_row(&search)["finished"], 0);
+    let home = get_json(&reader, "/api/library/home").await;
+    assert_eq!(card_on(&home, "added", &first)["finished"], false);
+
+    // Mid-read progress on `first`: unread flips false, finished stays false.
+    put_position(&reader, &first, "raw", 1).await;
+    let detail = get_json(&reader, &series_path).await;
+    assert_eq!(detail["series"]["unread"], 1);
+    assert_eq!(detail["series"]["finished"], 0);
+    assert_eq!(work_in_series(&detail, &first)["unread"], false);
+    assert_eq!(work_in_series(&detail, &first)["finished"], false);
+    let home = get_json(&reader, "/api/library/home").await;
+    assert_eq!(card_on(&home, "continuing", &first)["finished"], false);
+
+    // Mark `first` read via POST /api/library/marks -> unread: false, finished: true.
+    assert_eq!(
+        post_marks(
+            &reader,
+            "",
+            json!({"action": "read", "works": [first_id], "series": []})
+        )
+        .await,
+        (StatusCode::NO_CONTENT, String::new())
+    );
+    let detail = get_json(&reader, &series_path).await;
+    assert_eq!(detail["series"]["unread"], 1);
+    assert_eq!(detail["series"]["finished"], 1);
+    assert_eq!(work_in_series(&detail, &first)["unread"], false);
+    assert_eq!(work_in_series(&detail, &first)["finished"], true);
+    assert_eq!(get_json(&reader, &first_work_path).await["finished"], true);
+    let grid = get_json(&reader, "/api/library/series").await;
+    assert_eq!(series_row(&grid)["unread"], 1);
+    assert_eq!(series_row(&grid)["finished"], 1);
+    let search = get_json(&reader, "/api/library/search?q=Series").await;
+    assert_eq!(series_row(&search)["finished"], 1);
+    let home = get_json(&reader, "/api/library/home").await;
+    assert_eq!(card_on(&home, "read", &first)["finished"], true);
+
+    // Finish `next` via PUT /api/works/{next}/progress with a comic end observation.
+    let next_sidecar = {
+        let conn = state.library.conn();
+        taiyaku_library::project::sidecar(&conn, next_id).expect("projects next")
+    };
+    let next_end_slot = u32::try_from(
+        next_sidecar.editions["en"]
+            .slots(next_sidecar.work.reading)
+            .len()
+            - 1,
+    )
+    .expect("slot");
+    let next_end = next_sidecar.editions["en"]
+        .member_page(next_end_slot, next_sidecar.work.reading)
+        .expect("end page");
+    put_comic_end(&reader, &next, "en", next_end_slot, &next_end).await;
+    let detail = get_json(&reader, &series_path).await;
+    assert_eq!(detail["series"]["unread"], 0);
+    assert_eq!(detail["series"]["finished"], 2);
+    assert_eq!(work_in_series(&detail, &next)["unread"], false);
+    assert_eq!(work_in_series(&detail, &next)["finished"], true);
+    assert_eq!(get_json(&reader, &next_work_path).await["finished"], true);
+
+    // Multi-edition supersede: a newer mid-read save on `first`'s other edition
+    // (`en`) must clear `finished` even though `raw` retains its end observation.
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE progress SET updated = '2026-12-17 08:00:00' WHERE work_id = ?1",
+            [first_id],
+        )
+        .expect("backdates finished raw");
+    put_position(&reader, &first, "en", 0).await;
+    let detail = get_json(&reader, &series_path).await;
+    assert_eq!(detail["series"]["unread"], 0);
+    assert_eq!(detail["series"]["finished"], 1);
+    assert_eq!(work_in_series(&detail, &first)["unread"], false);
+    assert_eq!(work_in_series(&detail, &first)["finished"], false);
+    assert_eq!(get_json(&reader, &first_work_path).await["finished"], false);
+
+    // Mark `next` unread via POST /api/library/marks -> unread increments, finished decrements.
+    assert_eq!(
+        post_marks(
+            &reader,
+            "",
+            json!({"action": "unread", "works": [next_id], "series": []})
+        )
+        .await,
+        (StatusCode::NO_CONTENT, String::new())
+    );
+    let detail = get_json(&reader, &series_path).await;
+    assert_eq!(detail["series"]["unread"], 1);
+    assert_eq!(detail["series"]["finished"], 0);
+    assert_eq!(work_in_series(&detail, &next)["unread"], true);
+    assert_eq!(work_in_series(&detail, &next)["finished"], false);
+    let grid = get_json(&reader, "/api/library/series").await;
+    assert_eq!(series_row(&grid)["unread"], 1);
+    assert_eq!(series_row(&grid)["finished"], 0);
 }

@@ -174,6 +174,11 @@ pub struct SeriesCard {
     /// `unread > 0` was the alternative and leaves a 14-volume series in the
     /// chip forever after volume 1.
     pub unread: i64,
+    /// Present works in this series (under the listing's library scope) whose
+    /// newest position proves the end of that edition under the account's
+    /// grant (`finished::finished`). Always `0 <= finished <= works` and
+    /// `finished + unread <= works`.
+    pub finished: i64,
     /// The work and edition this series' cover is drawn from, chosen as
     /// [`cover_work`] chooses it for the access the listing reads, which a
     /// `library` narrows; `None` when no edition of the series holds a member
@@ -253,6 +258,9 @@ pub struct WorkCard {
     /// **any** edition: [`SeriesCard::unread`]'s question asked of one work,
     /// so the `Unread` chip can ask it of a work in no series.
     pub unread: bool,
+    /// Whether the calling reader's newest position on this work proves the
+    /// end of that edition under the account's grant (`finished::finished`).
+    pub finished: bool,
     /// The primary author of the `opens` edition (falling back to the first
     /// edition with an author), when known.
     pub author: Option<String>,
@@ -832,10 +840,12 @@ pub fn series(
     user_id: i64,
     library: Option<i64>,
 ) -> Result<Vec<SeriesCard>, String> {
+    let _snapshot =
+        crate::one_snapshot(conn).map_err(|e| format!("starting a read of series: {e}"))?;
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(Vec::new());
     };
-    series_cards(conn, &listed, access, user_id, None)
+    series_cards(conn, &listed, access, user_id, None, None)
 }
 
 /// [`series`] over the directories `access` lists, each cover versioned as
@@ -845,12 +855,15 @@ pub fn series(
 /// `Vol 1.5` comes before `Vol 1.10` in the grid and search results.
 /// Stable sorting lets the query decide ties (`Cover` and `cover`, `v02` and `v2`).
 /// `hits` optionally restricts the listing to a JSON array of matching ids.
+/// `precomputed_done` lets callers sharing a snapshot skip a second
+/// [`crate::finished::finished`] pass.
 fn series_cards(
     conn: &Connection,
     access: &Access,
     account: &Access,
     user_id: i64,
     hits: Option<&str>,
+    precomputed_done: Option<&HashSet<i64>>,
 ) -> Result<Vec<SeriesCard>, String> {
     let aligned = aligned_clause(access, account);
     let editions = listed_editions(access);
@@ -935,6 +948,7 @@ fn series_cards(
                 cover_work: row.get(5)?,
                 added: row.get(6)?,
                 unread: row.get(7)?,
+                finished: 0,
                 cover: cover_at(row, 8)?,
                 author: row.get(15)?,
                 custom_cover_sha256: row.get(16)?,
@@ -944,8 +958,63 @@ fn series_cards(
     let mut cards = rows
         .collect::<rusqlite::Result<Vec<SeriesCard>>>()
         .map_err(|e| format!("reading series: {e}"))?;
+    if !cards.is_empty() {
+        let finished_counts = if let Some(done) = precomputed_done {
+            finished_by_series(conn, access, done)?
+        } else {
+            let newest = crate::finished::newest_positions(conn, user_id)?;
+            let done = crate::finished::finished(conn, account, &newest)?;
+            finished_by_series(conn, access, &done)?
+        };
+        for card in &mut cards {
+            card.finished = finished_counts.get(&card.id).copied().unwrap_or(0);
+        }
+    }
     cards.sort_by(|a, b| taiyaku_read::digit_run_cmp(&a.title, &b.title));
     Ok(cards)
+}
+
+/// Counts visible non-missing works in `done` per series under `access`.
+///
+/// Uses one `json_each(?)` grouped query (skipped when `done` is empty) so
+/// `series` stays O(1) in statements (O85) and stays under SQLite's parameter
+/// limit.
+fn finished_by_series(
+    conn: &Connection,
+    access: &Access,
+    done: &HashSet<i64>,
+) -> Result<HashMap<i64, i64>, String> {
+    if done.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let editions = listed_editions(access);
+    let ids: Vec<i64> = done.iter().copied().collect();
+    let wanted =
+        serde_json::to_string(&ids).map_err(|e| format!("encoding finished work ids: {e}"))?;
+    let sql = format!(
+        "SELECT w.series_id, COUNT(DISTINCT w.id)
+           FROM work w
+           {editions}
+          WHERE w.series_id IS NOT NULL
+            AND {PRESENT_WORK}
+            AND w.id IN (SELECT value FROM json_each(?))
+          GROUP BY w.series_id"
+    );
+    let mut params: Vec<&dyn rusqlite::ToSql> = access
+        .bound()
+        .iter()
+        .map(|r| r as &dyn rusqlite::ToSql)
+        .collect();
+    params.push(&wanted);
+    let mut stmt =
+        prepare(conn, &sql).map_err(|e| format!("preparing the finished series counts: {e}"))?;
+    let rows = stmt
+        .query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("counting finished works per series: {e}"))?;
+    rows.collect::<rusqlite::Result<HashMap<i64, i64>>>()
+        .map_err(|e| format!("reading finished works per series: {e}"))
 }
 
 /// Every edition of every work in `work_ids`, keyed by work id, in key order.
@@ -1395,43 +1464,55 @@ type WorkRow = (
     bool,
 );
 
-/// The works matching `predicate`, with only the editions this caller may see.
+/// Precomputed newest positions and finished work IDs from one snapshot,
+/// avoiding redundant progress and layout queries in `home` and `search`.
+#[derive(Clone, Copy)]
+struct KnownPositions<'a> {
+    newest: &'a HashMap<i64, Newest>,
+    done: &'a HashSet<i64>,
+}
+
+/// SQL filter and ordering fragments for [`works_of`], always literal SQL.
+#[derive(Clone, Copy)]
+struct WorkQuery<'a> {
+    predicate: &'a str,
+    extra: &'a [&'a dyn rusqlite::ToSql],
+    order: &'a str,
+}
+
+/// The works matching `query.predicate`, with only the editions this caller may see.
 ///
-/// **Separate queries, not one join.** A work joined to its editions returns
-/// one row per edition, and rebuilding the nesting from a flat result is where
-/// counts go wrong.
-///
-/// `predicate` and `order` are SQL fragments over `w`, made of literals and
-/// never of caller text. Their parameters bind **after** the roots, in text
-/// order. `account` is the caller's grant, which the edition cards' counts and
-/// page 0 are read through when `access` lists one library of it.
+/// Separate queries avoid duplicating work rows per edition. `query.extra`
+/// binds after the root placeholders, in text order; `account` is the full
+/// grant used for edition counts, page 0, and `finished` when `access` narrows
+/// to one library.
 fn works_of(
     conn: &Connection,
     access: &Access,
     account: &Access,
     user_id: i64,
-    predicate: &str,
-    extra: &[&dyn rusqlite::ToSql],
-    order: &str,
+    query: WorkQuery<'_>,
+    known: Option<KnownPositions<'_>>,
 ) -> Result<Vec<WorkCard>, String> {
     let aligned = aligned_clause(access, account);
     let listed = listed_editions(access);
     // Placeholders bind in text order, all anonymous: `aligned`'s
     // [`pair_bound`] in the `SELECT` list, then the edition join's roots,
-    // then `extra`. See the module header.
+    // then `query.extra`. See the module header.
     let sql = format!(
         "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub,
                          w.custom_cover_sha256, {aligned}
            FROM work w
            {listed}
-          WHERE {predicate}
-          ORDER BY {order}"
+          WHERE {}
+          ORDER BY {}",
+        query.predicate, query.order
     );
     let paired: Vec<i64> = pair_bound(access, account).collect();
     let mut params: Vec<&dyn rusqlite::ToSql> =
         paired.iter().map(|r| r as &dyn rusqlite::ToSql).collect();
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
-    params.extend_from_slice(extra);
+    params.extend_from_slice(query.extra);
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the work listing: {e}"))?;
     let rows: Vec<WorkRow> = stmt
@@ -1455,7 +1536,15 @@ fn works_of(
     // statements for any number of works.
     let ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
     let mut editions = editions_by_work(conn, access, account, &ids)?;
-    let positions = opens_by_work(conn, user_id, &ids)?;
+    let owned_positions;
+    let owned_done;
+    let (positions, done) = if let Some(known) = known {
+        (known.newest, known.done)
+    } else {
+        owned_positions = crate::finished::newest_positions_for(conn, user_id, &ids)?;
+        owned_done = crate::finished::finished(conn, account, &owned_positions)?;
+        (&owned_positions, &owned_done)
+    };
 
     Ok(rows
         .into_iter()
@@ -1463,8 +1552,15 @@ fn works_of(
             |(id, slug, title, volume, volume_end, hub, custom_cover_sha256, aligned)| {
                 let editions = editions.remove(&id).unwrap_or_default();
                 let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
-                let unread = !positions.contains_key(&id);
-                let opened = opening_edition(&editions, &hub, positions.get(&id), |e| &e.key);
+                let position = positions.get(&id);
+                let unread = position.is_none();
+                let finished = done.contains(&id);
+                let opened = opening_edition(
+                    &editions,
+                    &hub,
+                    position.map(|at| at.edition.as_str()),
+                    |e| &e.key,
+                );
                 let author = opened
                     .and_then(|e| e.author.clone())
                     .or_else(|| editions.iter().find_map(|e| e.author.clone()));
@@ -1480,6 +1576,7 @@ fn works_of(
                     pages,
                     opens,
                     unread,
+                    finished,
                     author,
                     custom_cover_sha256,
                 }
@@ -1494,61 +1591,31 @@ fn works_of(
 fn opening_edition<'a, T>(
     editions: &'a [T],
     hub: &str,
-    newest: Option<&String>,
+    newest: Option<&str>,
     key: impl Fn(&T) -> &str,
 ) -> Option<&'a T> {
     let find = |wanted: &str| editions.iter().find(|e| key(e) == wanted);
     newest
-        .and_then(|edition| find(edition))
+        .and_then(find)
         .or_else(|| find(hub))
         .or_else(|| editions.first())
 }
 
 /// The edition each of `work_ids` holds this reader's **newest** position in.
 ///
-/// **One statement for the whole set**, like [`editions_by_work`] beside it and
-/// for O85's reason. A work with no position at all has no key here, and the
-/// caller reads that absence as "the hub".
-///
-/// **Newest, and ties broken by edition key.** `api.ts::getProgress` answers
-/// every edition's position newest-first and the reader resumes into the head,
-/// so the newest is the one that opens. `ORDER BY … updated DESC, edition`
-/// makes the head deterministic where two positions share a timestamp —
-/// `progress` has second granularity and two editions touched in the same
-/// second is reachable, at which point "whichever SQLite returned first" is a
-/// listing that disagrees with itself between calls.
-///
-/// Placeholders bind in text order: `user_id`, then `work_ids`.
+/// Shares [`crate::finished::newest_positions_for`] so the opening edition and
+/// finished status read one `ORDER BY` (`updated DESC, edition`).
 fn opens_by_work(
     conn: &Connection,
     user_id: i64,
     work_ids: &[i64],
 ) -> Result<HashMap<i64, String>, String> {
-    if work_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let wanted = serde_json::to_string(work_ids).map_err(|e| format!("encoding work ids: {e}"))?;
-    let sql = "SELECT p.work_id, p.edition
-           FROM progress p
-          WHERE p.user_id = ? AND p.work_id IN (SELECT value FROM json_each(?))
-          ORDER BY p.work_id, p.updated DESC, p.edition";
-
-    let mut stmt =
-        prepare(conn, sql).map_err(|e| format!("preparing the position listing: {e}"))?;
-    let rows = stmt
-        .query_map(rusqlite::params![user_id, wanted], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("listing positions: {e}"))?
-        .collect::<rusqlite::Result<Vec<(i64, String)>>>()
-        .map_err(|e| format!("reading positions: {e}"))?;
-
-    // The first row per work is its newest, the `ORDER BY` having said so.
-    let mut out: HashMap<i64, String> = HashMap::new();
-    for (work_id, edition) in rows {
-        out.entry(work_id).or_insert(edition);
-    }
-    Ok(out)
+    Ok(
+        crate::finished::newest_positions_for(conn, user_id, work_ids)?
+            .into_iter()
+            .map(|(work_id, at)| (work_id, at.edition))
+            .collect(),
+    )
 }
 
 /// One series and its works, or `None` if this caller cannot see it.
@@ -1570,24 +1637,42 @@ pub fn one_series(
     id: i64,
     library: Option<i64>,
 ) -> Result<Option<(SeriesCard, Vec<WorkCard>)>, String> {
+    let _snapshot =
+        crate::one_snapshot(conn).map_err(|e| format!("starting a read of a series: {e}"))?;
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(None);
     };
-    let Some(card) = series_cards(conn, &listed, access, user_id, None)?
-        .into_iter()
-        .find(|c| c.id == id)
-    else {
+    let series_id = format!("[{id}]");
+    let empty_done = HashSet::new();
+    let Some(mut card) = series_cards(
+        conn,
+        &listed,
+        access,
+        user_id,
+        Some(&series_id),
+        Some(&empty_done),
+    )?
+    .into_iter()
+    .next() else {
         return Ok(None);
     };
+    let predicate = format!("w.series_id = ? AND {PRESENT_WORK}");
     let works = works_of(
         conn,
         &listed,
         access,
         user_id,
-        &format!("w.series_id = ? AND {PRESENT_WORK}"),
-        &[&id],
-        SERIES_ORDER,
+        WorkQuery {
+            predicate: &predicate,
+            extra: &[&id],
+            order: SERIES_ORDER,
+        },
+        None,
     )?;
+    // Derive the series card's finished count from the same snapshot's work
+    // cards so `card.finished == works.iter().filter(|w| w.finished).count()`
+    // holds without scanning progress for other series.
+    card.finished = i64::try_from(works.iter().filter(|w| w.finished).count()).unwrap_or(i64::MAX);
     Ok(Some((card, works)))
 }
 
@@ -1727,7 +1812,12 @@ pub(crate) fn opening_editions(
     Ok(by_work
         .into_iter()
         .filter_map(|(work, (hub, editions))| {
-            let edition = opening_edition(&editions, &hub, positions.get(&work), |e| &e.key)?;
+            let edition = opening_edition(
+                &editions,
+                &hub,
+                positions.get(&work).map(String::as_str),
+                |e| &e.key,
+            )?;
             Some((work, edition.clone()))
         })
         .collect())
@@ -1762,9 +1852,12 @@ pub fn work(
         access,
         access,
         user_id,
-        "w.slug = ?",
-        &[&slug],
-        "w.id",
+        WorkQuery {
+            predicate: "w.slug = ?",
+            extra: &[&slug],
+            order: "w.id",
+        },
+        None,
     )?
     .into_iter()
     .next() else {
@@ -1828,7 +1921,7 @@ pub fn unfiled(
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(Vec::new());
     };
-    unfiled_cards(conn, &listed, access, user_id, None)
+    unfiled_cards(conn, &listed, access, user_id, None, None)
 }
 
 /// [`unfiled`] over the directories `access` lists, as [`series_cards`] is
@@ -1840,6 +1933,7 @@ fn unfiled_cards(
     account: &Access,
     user_id: i64,
     hits: Option<&str>,
+    known: Option<KnownPositions<'_>>,
 ) -> Result<Vec<WorkCard>, String> {
     let ids = [&hits as &dyn rusqlite::ToSql];
     let (filter, params): (_, &[_]) = if hits.is_some() {
@@ -1847,14 +1941,18 @@ fn unfiled_cards(
     } else {
         ("", &[])
     };
+    let predicate = format!("w.series_id IS NULL AND w.missing_since IS NULL{filter}");
     let mut cards = works_of(
         conn,
         access,
         account,
         user_id,
-        &format!("w.series_id IS NULL AND w.missing_since IS NULL{filter}"),
-        params,
-        "w.title COLLATE NOCASE, w.id",
+        WorkQuery {
+            predicate: &predicate,
+            extra: params,
+            order: "w.title COLLATE NOCASE, w.id",
+        },
+        known,
     )?;
     cards.sort_by(|a, b| taiyaku_read::digit_run_cmp(&a.title, &b.title));
     Ok(cards)
@@ -1911,22 +2009,27 @@ pub fn home(
     let newest = crate::finished::newest_positions(conn, user_id)?;
     let done = crate::finished::finished(conn, access, &newest)?;
     let nexts = crate::next_volume::next_volumes(conn, access, &newest, &done)?;
+    let known = KnownPositions {
+        newest: &newest,
+        done: &done,
+    };
     let positioned = works_of(
         conn,
         &listed,
         access,
         user_id,
-        "w.id IN (SELECT work_id FROM progress WHERE user_id = ?)
+        WorkQuery {
+            predicate: "w.id IN (SELECT work_id FROM progress WHERE user_id = ?)
          AND w.missing_since IS NULL",
-        &[&user_id, &user_id],
-        "(SELECT MAX(datetime(updated)) FROM progress p
+            extra: &[&user_id, &user_id],
+            order: "(SELECT MAX(datetime(updated)) FROM progress p
            WHERE p.work_id = w.id AND p.user_id = ?) DESC",
+        },
+        Some(known),
     )?;
-    let (read, continuing): (Vec<WorkCard>, Vec<WorkCard>) = positioned
-        .into_iter()
-        .partition(|card| done.contains(&card.id));
-    let continuing =
-        with_next_volumes(conn, &listed, access, user_id, &newest, continuing, &nexts)?;
+    let (read, continuing): (Vec<WorkCard>, Vec<WorkCard>) =
+        positioned.into_iter().partition(|card| card.finished);
+    let continuing = with_next_volumes(conn, &listed, access, user_id, known, continuing, &nexts)?;
     // **`LIMIT` in the SQL, not `.take()` afterwards.** It keeps the rows read
     // proportional to what the route returns rather than to the size of
     // the library.
@@ -1935,9 +2038,12 @@ pub fn home(
         &listed,
         access,
         user_id,
-        "w.missing_since IS NULL",
-        &[],
-        "w.id DESC LIMIT 20",
+        WorkQuery {
+            predicate: "w.missing_since IS NULL",
+            extra: &[],
+            order: "w.id DESC LIMIT 20",
+        },
+        Some(known),
     )?;
 
     let cap = usize::try_from(LIST_CAP).unwrap_or(usize::MAX);
@@ -1962,7 +2068,7 @@ fn with_next_volumes(
     listed: &Access,
     account: &Access,
     user_id: i64,
-    newest: &HashMap<i64, Newest>,
+    known: KnownPositions<'_>,
     continuing: Vec<WorkCard>,
     nexts: &[Next],
 ) -> Result<Vec<WorkCard>, String> {
@@ -1974,14 +2080,18 @@ fn with_next_volumes(
     } else {
         let extra: Vec<&dyn rusqlite::ToSql> =
             ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let predicate = format!("w.id IN ({}) AND w.missing_since IS NULL", holes(ids.len()));
         works_of(
             conn,
             listed,
             account,
             user_id,
-            &format!("w.id IN ({}) AND w.missing_since IS NULL", holes(ids.len())),
-            &extra,
-            "w.id",
+            WorkQuery {
+                predicate: &predicate,
+                extra: &extra,
+                order: "w.id",
+            },
+            Some(known),
         )?
     };
     let since: HashMap<i64, &str> = nexts
@@ -1991,7 +2101,7 @@ fn with_next_volumes(
     let grown: Vec<(i64, Option<String>)> = continuing
         .iter()
         .filter_map(|card| {
-            let at = newest.get(&card.id)?;
+            let at = known.newest.get(&card.id)?;
             at.end()
                 .is_some()
                 .then(|| (card.id, Some(at.edition.clone())))
@@ -2001,7 +2111,10 @@ fn with_next_volumes(
     let mut merged: Vec<(&str, WorkCard)> = continuing
         .into_iter()
         .map(|card| {
-            let read_at = newest.get(&card.id).map_or("", |at| at.read_at.as_str());
+            let read_at = known
+                .newest
+                .get(&card.id)
+                .map_or("", |at| at.read_at.as_str());
             let arrival = arrivals.get(&card.id).map_or("", String::as_str);
             (read_at.max(arrival), card)
         })

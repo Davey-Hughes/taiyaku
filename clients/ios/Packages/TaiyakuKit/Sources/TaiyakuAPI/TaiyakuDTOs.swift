@@ -47,6 +47,7 @@ public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
     public let aligned: Int
     public let added: Int
     public let unread: Int
+    public let finished: Int?
     public let cover: String?
     public let author: String?
 
@@ -58,6 +59,7 @@ public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
         aligned: Int,
         added: Int,
         unread: Int,
+        finished: Int? = nil,
         cover: String? = nil,
         author: String? = nil
     ) {
@@ -68,6 +70,7 @@ public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
         self.aligned = aligned
         self.added = added
         self.unread = unread
+        self.finished = finished
         self.cover = cover
         self.author = author
     }
@@ -127,6 +130,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
     public let pages: Int
     public let opens: String
     public let unread: Bool
+    public let finished: Bool?
     public let editions: [TaiyakuEditionCardDTO]
     public let author: String?
 
@@ -140,6 +144,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         case pages
         case opens
         case unread
+        case finished
         case editions
         case author
     }
@@ -154,6 +159,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         pages: Int,
         opens: String,
         unread: Bool,
+        finished: Bool? = nil,
         editions: [TaiyakuEditionCardDTO],
         author: String? = nil
     ) {
@@ -166,6 +172,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         self.pages = pages
         self.opens = opens
         self.unread = unread
+        self.finished = finished
         self.editions = editions
         self.author = author
     }
@@ -717,4 +724,30 @@ public struct TaiyakuPutProgressRequestDTO: Codable, Sendable, Equatable {
         self.save = save
         self.knew = knew
     }
+}
+
+/// Request body sent to `POST /api/library/marks`.
+/// Server uses `#[serde(deny_unknown_fields)]` and requires all three fields.
+public struct TaiyakuLibraryMarksRequestDTO: Codable, Sendable, Equatable {
+    public let action: LibraryMarkAction
+    public let works: [Int64]
+    public let series: [Int64]
+
+    public init(
+        action: LibraryMarkAction,
+        works: [Int64],
+        series: [Int64] = []
+    ) {
+        self.action = action
+        self.works = works
+        self.series = series
+    }
+}
+
+/// Outcome of `POST /api/library/marks`.
+public enum TaiyakuPostLibraryMarksResult: Sendable, Equatable {
+    case applied
+    case notSupported
+    case conflict(String)
+    case invalid(String)
 }

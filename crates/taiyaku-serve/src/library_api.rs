@@ -104,6 +104,7 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
         // `unreadable` asks about this edition rather than about all of them.
         "opens": w.opens,
         "unread": w.unread,
+        "finished": w.finished,
         "editions": editions,
     });
     if let Some(author) = &w.author {
@@ -246,6 +247,7 @@ fn series_json(s: &browse::SeriesCard) -> serde_json::Value {
         "aligned": s.aligned,
         "added": s.added,
         "unread": s.unread,
+        "finished": s.finished,
         // `null` draws the missing-cover box, with no request: no edition of
         // the series is visible, or the one its cover is drawn from has no page.
         "cover": s
@@ -336,6 +338,8 @@ pub(crate) fn grid_body(
     principal: &Principal,
     library: Option<i64>,
 ) -> Result<serde_json::Value, (&'static str, String)> {
+    let _snapshot = taiyaku_library::one_snapshot(conn)
+        .map_err(|why| ("the series listing", why.to_string()))?;
     let series = browse::series(conn, &principal.access, principal.user_id, library)
         .map_err(|why| ("the series listing", why))?;
     // Imported works sit under no directory and a narrowed grid excludes them.

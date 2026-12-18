@@ -463,6 +463,34 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v11_read_unread_marks") { db in
+            let volumeColumns = Set(try db.columns(in: "volumes").map(\.name))
+            if !volumeColumns.contains("remoteWorkID") {
+                try db.alter(table: "volumes") { t in
+                    t.add(column: "remoteWorkID", .integer)
+                }
+            }
+            if !volumeColumns.contains("serverReadState") {
+                try db.alter(table: "volumes") { t in
+                    t.add(column: "serverReadState", .text)
+                }
+            }
+
+            try db.create(table: "pending_library_marks", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).primaryKey().notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("remoteWorkID", .integer).notNull()
+                t.column("action", .text).notNull()
+                t.column("updatedAt", .double).notNull()
+            }
+            try db.create(
+                index: "idx_pending_library_marks_sourceID",
+                on: "pending_library_marks",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }
