@@ -297,6 +297,7 @@ struct DirectionIdentityAppUITests {
                 userDefaults: defaults,
                 urlSession: urlSession
             )
+            await env.storedPathRewrite?.value
 
             let recordID = DownloadManager.downloadID(sourceID: sourceID, volumeID: volumeID, editionKey: "default")
             let v7Record = try #require(manager.record(for: recordID))
@@ -375,6 +376,7 @@ struct DirectionIdentityAppUITests {
                 userDefaults: defaults,
                 urlSession: urlSession
             )
+            await env.storedPathRewrite?.value
 
             DirectionIdentityURLProtocol.register(
                 urlString: "https://\(host)/api/library/status",
@@ -471,6 +473,7 @@ struct DirectionIdentityAppUITests {
             userDefaults: defaults,
             urlSession: urlSession
         )
+        await env.storedPathRewrite?.value
         let identity = DirectionIdentity(catalogStore: env.catalogStore)
 
         // 1. Grouped publication: direct stream and download agree on the same series target.
@@ -669,6 +672,7 @@ struct DirectionIdentityAppUITests {
             localStorageDirectory: tempDir.appendingPathComponent("LocalStorage", isDirectory: true),
             userDefaults: defaults
         )
+        await env.storedPathRewrite?.value
 
         let importReport = try await env.importLocalArchives([grouped1, grouped2, solo1, solo2])
         #expect(importReport.importedCount == 4)
@@ -809,13 +813,14 @@ struct DirectionIdentityAppUITests {
         #expect(identity.context(for: uncatalogedVol, source: tykSource, download: matchingDownload) == DirectionContext(target: .series(99), libraries: [.library(3)]))
     }
 
-    @Test @MainActor func directionOnlineOpenDoesNotScanDownloads() throws {
+    @Test @MainActor func directionOnlineOpenDoesNotScanDownloads() async throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.dir.online-no-scan.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
+        await env.storedPathRewrite?.value
         let source = Source(
             id: "tyk-online",
             kind: .taiyaku,

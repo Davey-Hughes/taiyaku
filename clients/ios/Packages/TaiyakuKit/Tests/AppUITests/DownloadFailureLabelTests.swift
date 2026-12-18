@@ -25,8 +25,11 @@ struct DownloadFailureLabelTests {
         let address = try #require(URL(string: "http://books.home.example:18721/opds"))
         let server = try #require(WebOrigin(address))
         let reason = ForeignServerRefusal(cause: .link, server: server, statusCode: 401).localizedDescription
-        let window = try showDownloads([.failed(reason: reason)], textSize: .accessibility5)
-        defer { window.isHidden = true }
+        let (window, defaults) = try showDownloads([.failed(reason: reason)], textSize: .accessibility5)
+        defer {
+            window.isHidden = true
+            defaults.cleanup()
+        }
         var listHeight: CGFloat = 0
         for _ in 0..<500 where listHeight < 300 {
             window.layoutIfNeeded()
@@ -50,11 +53,14 @@ struct DownloadFailureLabelTests {
 
     /// Where the lines between three downloads start, once they have stopped moving.
     private func lineStarts(textSize: DynamicTypeSize) async throws -> [CGFloat] {
-        let window = try showDownloads(
+        let (window, defaults) = try showDownloads(
             [.downloading(bytesReceived: 45, totalBytes: 100), .paused, .failed(reason: "HTTP error 500")],
             textSize: textSize
         )
-        defer { window.isHidden = true }
+        defer {
+            window.isHidden = true
+            defaults.cleanup()
+        }
         var starts: [CGFloat] = []
         var unchanged = 0
         for _ in 0..<500 where unchanged < 20 {
@@ -67,7 +73,10 @@ struct DownloadFailureLabelTests {
         return starts
     }
 
-    private func showDownloads(_ states: [DownloadState], textSize: DynamicTypeSize) throws -> UIWindow {
+    private func showDownloads(
+        _ states: [DownloadState],
+        textSize: DynamicTypeSize
+    ) throws -> (window: UIWindow, defaults: EphemeralUserDefaults) {
         let address = try #require(URL(string: "http://books.home.example:18721/opds"))
         let database = try DatabaseManager.inMemory()
         try CatalogStore(database: database).upsertSources([Source(id: "s", kind: .opds, name: "Server", baseURL: address)])
@@ -76,10 +85,11 @@ struct DownloadFailureLabelTests {
             try store.enqueue(sourceID: "s", volumeID: "v\(index)", editionKey: "default", remoteURL: address)
             try store.updateState(sourceID: "s", volumeID: "v\(index)", editionKey: "default", state: state)
         }
+        let defaults = EphemeralUserDefaults()
         let environment = AppEnvironment(
             database: database,
             downloadManager: DownloadManager(downloadStore: store, transport: StillTransport()),
-            userDefaults: try #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"))
+            userDefaults: defaults.defaults
         )
         // Taller than a phone: a list makes only the rows and lines that fit.
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 1600))
@@ -87,7 +97,7 @@ struct DownloadFailureLabelTests {
             rootView: DownloadsView().environment(environment).environment(\.dynamicTypeSize, textSize)
         )
         window.makeKeyAndVisible()
-        return window
+        return (window, defaults)
     }
 
     private static func list(in view: UIView) -> UIScrollView? {

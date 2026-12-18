@@ -430,7 +430,7 @@ private struct Library {
     private(set) var environment: AppEnvironment
     let source: Source
     private let directory: URL
-    private let defaults: UserDefaults
+    private let defaults: EphemeralUserDefaults
 
     var manager: DownloadManager { environment.downloadManager }
 
@@ -446,13 +446,13 @@ private struct Library {
             stagingDirectory: directory,
             configurationOverride: .ephemeral
         ))
-        defaults = try #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"))
+        defaults = EphemeralUserDefaults()
         environment = Self.launch(
             database: database,
             credentials: credentials,
             transport: transport,
             directory: directory,
-            defaults: defaults,
+            defaults: defaults.defaults,
             maxConcurrentDownloads: maxConcurrentDownloads
         )
         source = try await environment.saveSource(
@@ -470,7 +470,7 @@ private struct Library {
             credentials: credentials,
             transport: transport,
             directory: directory,
-            defaults: defaults,
+            defaults: defaults.defaults,
             maxConcurrentDownloads: manager.maxConcurrentDownloads
         )
     }
@@ -512,6 +512,7 @@ private struct Library {
     func close() {
         server.close()
         otherServer.close()
+        defaults.cleanup()
         try? FileManager.default.removeItem(at: directory)
     }
 

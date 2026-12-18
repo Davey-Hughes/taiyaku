@@ -171,16 +171,15 @@ private final class OfflineStubURLProtocol: URLProtocol, @unchecked Sendable {
 @Suite("Offline resilience and unreachable servers", .serialized, .timeLimit(.minutes(2)))
 @MainActor
 struct OfflineResilienceTests {
-    private static func makeEnvironment(session: URLSession) throws -> (env: AppEnvironment, suiteName: String) {
+    private static func makeEnvironment(session: URLSession) throws -> (env: AppEnvironment, defaults: EphemeralUserDefaults) {
         let db = try DatabaseManager.inMemory()
-        let suiteName = "taiyaku.offline.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = EphemeralUserDefaults(prefix: "taiyaku.offline")
         let env = AppEnvironment(
             database: db,
-            userDefaults: defaults,
+            userDefaults: defaults.defaults,
             urlSession: session
         )
-        return (env, suiteName)
+        return (env, defaults)
     }
 
     private static func seedPendingVolumes(
@@ -270,7 +269,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let deadSource = Source(
             id: "dead-blackhole",
             kind: .taiyaku,
@@ -325,7 +325,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let source = Source(id: "refusal-src", kind: .taiyaku, name: "Refusal Server", baseURL: URL(string: "https://\(host)")!)
         let volumes = try Self.seedPendingVolumes(count: 5, in: env, source: source)
 
@@ -375,7 +376,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let deadSource = Source(id: "src-dead", kind: .taiyaku, name: "Dead", baseURL: URL(string: "https://\(deadHost)")!)
         let healthySource = Source(id: "src-healthy", kind: .taiyaku, name: "Healthy", baseURL: URL(string: "https://\(healthyHost)")!)
         _ = try Self.seedPendingVolumes(count: 3, in: env, source: deadSource)
@@ -450,7 +452,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let deadSource = Source(id: "src-coalesce", kind: .taiyaku, name: "Coalesce Dead", baseURL: URL(string: "https://\(host)")!)
         _ = try Self.seedPendingVolumes(count: 3, in: env, source: deadSource)
 
@@ -539,7 +542,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let deadSource = Source(id: "fg-dead", kind: .taiyaku, name: "Dead", baseURL: URL(string: "https://\(deadHost)")!)
         let healthyTaiyaku = Source(id: "fg-healthy", kind: .taiyaku, name: "Healthy", baseURL: URL(string: "https://\(healthyTaiyakuHost)")!)
         let healthyOPDS = Source(id: "fg-opds", kind: .opds, name: "Healthy OPDS", baseURL: URL(string: "https://\(healthyOPDSHost)/opds")!)
@@ -642,7 +646,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let source = Source(id: "order-src", kind: .taiyaku, name: "Order", baseURL: URL(string: "https://\(host)")!)
         let volumes = try Self.seedPendingVolumes(count: 1, in: env, source: source)
         let vol = volumes[0]
@@ -738,7 +743,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let source = Source(id: "book-src", kind: .taiyaku, name: "Books", baseURL: URL(string: "https://\(host)")!)
         try env.catalogStore.upsertSources([source])
 
@@ -889,7 +895,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let source = Source(id: "book-src-2", kind: .taiyaku, name: "Books 2", baseURL: URL(string: "https://\(host)")!)
         try env.catalogStore.upsertSources([source])
 
@@ -964,7 +971,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let source = Source(id: "bh-book", kind: .taiyaku, name: "Hanging Book Server", baseURL: server.baseURL)
         try env.catalogStore.upsertSources([source])
         let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "novel-bh")
@@ -1165,7 +1173,8 @@ struct OfflineResilienceTests {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let (env, _) = try Self.makeEnvironment(session: session)
+        let (env, defaults) = try Self.makeEnvironment(session: session)
+        defer { defaults.cleanup() }
         let opdsSource = Source(id: "opds-src", kind: .opds, name: "OPDS", baseURL: URL(string: "https://\(opdsHost)/opds")!)
         let tykSource = Source(id: "tyk-src", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(tykHost)")!)
         try env.catalogStore.upsertSources([opdsSource, tykSource])

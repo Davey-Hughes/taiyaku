@@ -55,10 +55,11 @@ struct CredentialScopeTests {
         source: URL,
         kind: SourceKind = .opds,
         database: DatabaseManager? = nil
-    ) async throws -> (environment: AppEnvironment, source: Source, directory: URL) {
+    ) async throws -> (environment: AppEnvironment, source: Source, directory: URL, defaults: EphemeralUserDefaults) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-credential-scope-\(UUID().uuidString)", isDirectory: true)
         let database = try database ?? DatabaseManager.inMemory()
+        let defaults = EphemeralUserDefaults()
         let environment = AppEnvironment(
             database: database,
             downloadManager: DownloadManager(
@@ -72,7 +73,7 @@ struct CredentialScopeTests {
             ),
             localStorageDirectory: directory.appendingPathComponent("Local", isDirectory: true),
             epubCacheDirectory: directory.appendingPathComponent("EPUB", isDirectory: true),
-            userDefaults: try #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"))
+            userDefaults: defaults.defaults
         )
         let saved = try await environment.saveSource(
             kind: kind,
@@ -80,7 +81,7 @@ struct CredentialScopeTests {
             baseURL: source,
             sourceCredentials: .basic(username: "reader", password: "hunter2")
         )
-        return (environment, saved, directory)
+        return (environment, saved, directory, defaults)
     }
 
     private func makeBook(sourceID: String, remoteURL: URL) -> (Volume, Edition) {
@@ -200,8 +201,11 @@ struct CredentialScopeTests {
         let client = TaiyakuClient(baseURL: source.url("", host: host), credentials: Self.secret)
         _ = try await client.mintAPIKey(name: "iPad")
 
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds", host: host))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds", host: host))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let stored = try #require(try CatalogStore(database: environment.database).fetchSources().first { $0.id == saved.id })
         let auth = SourceAuthorization(headerValue: Self.header, sourceURL: stored.baseURL)
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: auth) }
@@ -249,8 +253,11 @@ struct CredentialScopeTests {
     @MainActor
     func refusalByLinkedServer(status: Int) async throws {
         let other = try makeOpenServer(status: status)
-        let (environment, source, directory) = try await makeEnvironment(source: URL(string: "http://127.0.0.1:9/opds")!)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: URL(string: "http://127.0.0.1:9/opds")!)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let (volume, edition) = makeBook(sourceID: source.id, remoteURL: other.url("/book.epub"))
 
         do {
@@ -312,8 +319,11 @@ struct CredentialScopeTests {
             {"metadata":{"title":"Catalog"},"navigation":[\((navigation + new).joined(separator: ","))]\(others)}
             """.utf8))
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: authorization(for: source.url("/opds"))) }
 
         await environment.refreshSourceReportingError(saved)
@@ -371,8 +381,11 @@ struct CredentialScopeTests {
                 """.utf8))
             }
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: authorization(for: source.url("/opds"))) }
 
         await environment.refreshSourceReportingError(saved)
@@ -398,8 +411,11 @@ struct CredentialScopeTests {
                 """.utf8))
             }
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: authorization(for: source.url("/opds"))) }
 
         await environment.refreshSourceReportingError(saved)
@@ -457,8 +473,11 @@ struct CredentialScopeTests {
                 ? (302, ["Location": away], Data())
                 : (200, ["Content-Type": "image/png"], Data("png".utf8))
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url(""), kind: .taiyaku)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         defer { try? environment.deleteSource(saved) }
         let (volume, _) = makeBook(sourceID: saved.id, remoteURL: source.url("/unused"))
         let pages = try #require(environment.makePageProvider(for: volume, edition: Edition(
@@ -512,8 +531,11 @@ struct CredentialScopeTests {
     @MainActor
     func taiyakuBehindAGate(needsSignIn: Bool) async throws {
         let gate = try makeGate(needsSignIn: needsSignIn)
-        let (environment, saved, directory) = try await makeEnvironment(source: gate.url(""), kind: .taiyaku)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: gate.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         var source = saved
         if !needsSignIn {
             source = try await environment.saveSource(
@@ -588,8 +610,11 @@ struct CredentialScopeTests {
     @MainActor
     func cookiesEndWithTheSource(kind: SourceKind, change: SourceChange) async throws {
         let server = try makeSourceServer()
-        let (environment, source, directory) = try await makeEnvironment(source: server.url("/opds"), kind: kind)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: server.url("/opds"), kind: kind)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let auth = try #require(environment.authHeader(for: source))
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: auth) }
         func ask() async throws -> String? {
@@ -638,8 +663,11 @@ struct CredentialScopeTests {
             return (404, [:], Data())
         }
         let newServer = try makeOpenServer()
-        let (environment, source, directory) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         for name in ["a", "b"] {
             try environment.progressStore.saveProgress(
                 ReadingProgress(volumeID: "\(source.id):work:\(name)", editionKey: "raw", pageIndex: 3, totalPages: 9),
@@ -699,8 +727,11 @@ struct CredentialScopeTests {
             return (200, Self.feedType, Self.bookFeed)
         }
         let newServer = try makeOpenServer()
-        let (environment, source, directory) = try await makeEnvironment(source: oldServer.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: oldServer.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
 
         let refresh = Task { await environment.refreshSourceReportingError(source) }
         // The root, the first list, and as many others as it asks for at once.
@@ -739,8 +770,11 @@ struct CredentialScopeTests {
     @MainActor
     func refreshOfASourceThatHasMoved(kind: SourceKind, newAddress: String) async throws {
         let oldServer = try makeOpenServer()
-        let (environment, source, directory) = try await makeEnvironment(source: oldServer.url("/opds"), kind: kind)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: oldServer.url("/opds"), kind: kind)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         _ = try await environment.saveSource(
             existingID: source.id,
             kind: kind,
@@ -792,8 +826,11 @@ struct CredentialScopeTests {
             headers["Set-Cookie"] = "SESSION=source; Path=/"
             return (status, headers, body)
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url(""), kind: .taiyaku)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         defer { try? environment.deleteSource(saved) }
         let directions = environment.directionCoordinator
         directions.autoSyncOnEdit = false
@@ -829,8 +866,11 @@ struct CredentialScopeTests {
         let (old, new) = (DirectionServer(), DirectionServer())
         let oldServer = try RecordingHTTPServer { ($0.path.hasPrefix("/new") ? new : old).reply(to: $0) }
         let newServer = try RecordingHTTPServer { new.reply(to: $0) }
-        let (environment, source, directory) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let directions = environment.directionCoordinator
         directions.autoSyncOnEdit = false
         await directions.sync(source: source)
@@ -904,8 +944,11 @@ struct CredentialScopeTests {
         let (old, new) = (DirectionServer(catalogStatus: catalogStatus), DirectionServer())
         let oldServer = try RecordingHTTPServer { old.reply(to: $0) }
         let newServer = try RecordingHTTPServer { new.reply(to: $0) }
-        let (environment, source, directory) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, source, directory, defaults) = try await makeEnvironment(source: oldServer.url(""), kind: .taiyaku)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
 
         old.hold("GET /api/works")
         let refresh = Task { await environment.refreshSourceReportingError(source) }
@@ -938,10 +981,13 @@ struct CredentialScopeTests {
         let oldServer = try RecordingHTTPServer { old.reply(to: $0) }
         let newServer = try RecordingHTTPServer { new.reply(to: $0) }
         let database = try DatabaseManager.inMemory()
-        let (environment, source, directory) = try await makeEnvironment(
+        let (environment, source, directory, defaults) = try await makeEnvironment(
             source: oldServer.url(""), kind: .taiyaku, database: database
         )
-        defer { try? FileManager.default.removeItem(at: directory) }
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         defer { try? environment.deleteSource(source) }
         let directions = environment.directionCoordinator
         directions.autoSyncOnEdit = false
@@ -1096,8 +1142,11 @@ struct CredentialScopeTests {
             let source = try RecordingHTTPServer { _ in
                 (302, ["Location": other.url("/login").absoluteString], Data())
             }
-            let (environment, _, directory) = try await makeEnvironment(source: source.url(""), kind: kind)
-            defer { try? FileManager.default.removeItem(at: directory) }
+            let (environment, _, directory, defaults) = try await makeEnvironment(source: source.url(""), kind: kind)
+            defer {
+                defaults.cleanup()
+                try? FileManager.default.removeItem(at: directory)
+            }
             do {
                 _ = try await environment.testConnection(
                     kind: kind,
@@ -1123,8 +1172,11 @@ struct CredentialScopeTests {
         let other = try makeOpenServer(status: status)
         let address = other.url("/moved").absoluteString
         let source = try RecordingHTTPServer { _ in (302, ["Location": address], Data()) }
-        let (environment, _, directory) = try await makeEnvironment(source: source.url(""), kind: kind)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, _, directory, defaults) = try await makeEnvironment(source: source.url(""), kind: kind)
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         do {
             _ = try await environment.testConnection(kind: kind, baseURL: source.url(""), sourceCredentials: nil)
             Issue.record("The connection test passed")
@@ -1166,8 +1218,11 @@ struct CredentialScopeTests {
     func downloadThroughRedirects(hops: Int) async throws {
         let archive = try makeArchive()
         let source = try makeSourceServer { _ in (200, ["Content-Type": "application/zip"], archive) }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         var address = source.url("/book.epub")
         for _ in 0..<hops {
             address = source.redirecting(302, to: address.absoluteString, refusingWithout: Self.header)
@@ -1188,8 +1243,11 @@ struct CredentialScopeTests {
     func downloadRedirectedAway() async throws {
         let other = try makeOpenServer(status: 403)
         let source = try makeSourceServer()
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let address = source.redirecting(302, to: other.url("/book.epub").absoluteString)
         let (volume, edition) = makeBook(sourceID: saved.id, remoteURL: address)
 
@@ -1219,8 +1277,11 @@ struct CredentialScopeTests {
                 ? (302, ["Location": "/dl/book.epub"], Data())
                 : (200, ["Content-Type": "application/zip"], archive)
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let (volume, edition) = makeBook(sourceID: saved.id, remoteURL: source.url("/dl.cbz"))
 
         try environment.enqueueDownload(volume: volume, editions: [edition])
@@ -1238,8 +1299,11 @@ struct CredentialScopeTests {
     func downloadEndsOnAnotherSignInPage() async throws {
         let other = try makeOpenServer(headers: ["Content-Type": "text/html; charset=utf-8"])
         let source = try makeSourceServer()
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let address = source.redirecting(302, to: other.url("/login").absoluteString)
         let (volume, edition) = makeBook(sourceID: saved.id, remoteURL: address)
 
@@ -1264,8 +1328,11 @@ struct CredentialScopeTests {
             }
             return (200, ["Content-Type": "text/html"], Data("<html>Sign in</html>".utf8))
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let (volume, edition) = makeBook(sourceID: saved.id, remoteURL: source.url("/1"))
 
         try environment.enqueueDownload(volume: volume, editions: [edition])
@@ -1286,8 +1353,11 @@ struct CredentialScopeTests {
                 ? (200, ["Content-Type": "text/html"], archive)
                 : (401, [:], Data())
         }
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let (volume, edition) = makeBook(sourceID: saved.id, remoteURL: source.url("/book.epub"))
 
         try environment.enqueueDownload(volume: volume, editions: [edition])
@@ -1304,8 +1374,11 @@ struct CredentialScopeTests {
     func downloadRedirectedAwayAndBack() async throws {
         let other = try makeOpenServer()
         let source = try makeSourceServer()
-        let (environment, saved, directory) = try await makeEnvironment(source: source.url("/opds"))
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url("/opds"))
+        defer {
+            defaults.cleanup()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let back = other.redirecting(302, to: source.url("/book.epub").absoluteString)
         let (volume, edition) = makeBook(
             sourceID: saved.id,

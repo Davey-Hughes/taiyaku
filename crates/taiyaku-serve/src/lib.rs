@@ -772,7 +772,8 @@ pub async fn serve(
         }
     };
     let listener = listen(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-    eprintln!("taiyaku serve listening on http://{addr}");
+    let bound = axum::serve::Listener::local_addr(&listener).map_err(|e| format!("{addr}: {e}"))?;
+    eprintln!("taiyaku serve listening on http://{bound}");
     proposal_apply::startup(&state);
 
     // O8: after the bind, deliberately — including the order of these two

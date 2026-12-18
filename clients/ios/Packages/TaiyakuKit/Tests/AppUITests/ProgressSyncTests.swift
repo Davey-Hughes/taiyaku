@@ -229,7 +229,8 @@ extension ReaderPositionGate {
 struct ProgressSyncTests {
     let server: ProgressServerStub
     private let database: DatabaseManager
-    private let userDefaults: UserDefaults
+    private let ephemeralDefaults: EphemeralUserDefaults
+    private var userDefaults: UserDefaults { ephemeralDefaults.defaults }
     let env: AppEnvironment
     private let source: Source
 
@@ -240,19 +241,19 @@ struct ProgressSyncTests {
         try self.init(
             server: ProgressServerStub(),
             database: DatabaseManager.inMemory(),
-            userDefaults: #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"))
+            ephemeralDefaults: EphemeralUserDefaults()
         )
     }
 
-    private init(server: ProgressServerStub, database: DatabaseManager, userDefaults: UserDefaults) throws {
+    private init(server: ProgressServerStub, database: DatabaseManager, ephemeralDefaults: EphemeralUserDefaults) throws {
         self.server = server
         self.database = database
-        self.userDefaults = userDefaults
+        self.ephemeralDefaults = ephemeralDefaults
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
         env = AppEnvironment(
             database: database,
-            userDefaults: userDefaults,
+            userDefaults: ephemeralDefaults.defaults,
             urlSession: URLSession(configuration: config),
             progressSyncDebounceInterval: .milliseconds(1)
         )
@@ -262,7 +263,7 @@ struct ProgressSyncTests {
 
     /// The same device after iOS has ended the app, which leaves only what was saved.
     private func relaunched() throws -> ProgressSyncTests {
-        try ProgressSyncTests(server: server, database: database, userDefaults: userDefaults)
+        try ProgressSyncTests(server: server, database: database, ephemeralDefaults: ephemeralDefaults)
     }
 
     func addVolume(

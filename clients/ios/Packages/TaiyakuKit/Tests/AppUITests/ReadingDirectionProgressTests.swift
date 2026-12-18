@@ -158,15 +158,17 @@ struct ReadingDirectionProgressTests {
         let env: AppEnvironment
         let source: Source
         let volume: Volume
+        let defaults: EphemeralUserDefaults
     }
 
     /// A device that last read page 10, which the server has.
     private func device(on server: ReaderServerStub) throws -> Device {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
+        let defaults = EphemeralUserDefaults()
         let env = try AppEnvironment(
             database: DatabaseManager.inMemory(),
-            userDefaults: #require(UserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")),
+            userDefaults: defaults.defaults,
             urlSession: URLSession(configuration: config),
             progressSyncDebounceInterval: .milliseconds(1)
         )
@@ -192,7 +194,7 @@ struct ReadingDirectionProgressTests {
         )
         env.reloadFromStore()
         try env.progressStore.saveProgress(place(10, in: volume, at: localTime), needsSync: false)
-        return Device(env: env, source: source, volume: volume)
+        return Device(env: env, source: source, volume: volume, defaults: defaults)
     }
 
     private func place(_ page: Int, in volume: Volume, at date: Date = Date()) -> ReadingProgress {
@@ -213,6 +215,7 @@ struct ReadingDirectionProgressTests {
     private func testChoosingBeforeThePositionIsKnown(directions: ReaderServerStub.Directions) async throws {
         let server = ReaderServerStub(directions: directions)
         let device = try device(on: server)
+        defer { device.defaults.cleanup() }
         let env = device.env
         server.leave(slot: 150, at: localTime.addingTimeInterval(3_600))
         let answer = server.hold("/api/works/vol-1/progress")
@@ -248,6 +251,7 @@ struct ReadingDirectionProgressTests {
     func testDirectionThatHangsHoldsNoPageBack() async throws {
         let server = ReaderServerStub()
         let device = try device(on: server)
+        defer { device.defaults.cleanup() }
         let env = device.env
         let answer = server.hold("/api/me")
 
@@ -271,6 +275,7 @@ struct ReadingDirectionProgressTests {
     func testComingBackOnlineSendsBothOnce() async throws {
         let server = ReaderServerStub()
         let device = try device(on: server)
+        defer { device.defaults.cleanup() }
         let env = device.env
         server.setOffline(true)
 
