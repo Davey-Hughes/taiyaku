@@ -128,13 +128,22 @@ public final class AuthenticatedSessionPool: @unchecked Sendable {
     public func data(
         for request: URLRequest,
         authHeader: SourceAuthorization?,
-        allowCookies: Bool = true
+        allowCookies: Bool = true,
+        rejectForeignRedirect: Bool = false
     ) async throws -> (Data, URLResponse) {
         guard allowCookies, let managed = managedSession(for: authHeader, reaching: request.url) else {
-            return try await cookieLessSession.data(for: request, authorization: authHeader)
+            return try await cookieLessSession.data(
+                for: request,
+                authorization: authHeader,
+                rejectForeignRedirect: rejectForeignRedirect
+            )
         }
         defer { withExtendedLifetime(managed) {} }
-        return try await managed.session.data(for: request, authorization: authHeader)
+        return try await managed.session.data(
+            for: request,
+            authorization: authHeader,
+            rejectForeignRedirect: rejectForeignRedirect
+        )
     }
 
     /// Executes a `download(for:)` request while retaining the credential-scoped `ManagedSession`.

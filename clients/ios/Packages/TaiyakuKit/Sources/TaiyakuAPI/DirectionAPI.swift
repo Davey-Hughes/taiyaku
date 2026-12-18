@@ -158,7 +158,16 @@ extension TaiyakuClient {
 
     private func performDirectionRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
-            return try await performRawRequest(request)
+            // A 404 or 204 from another server would falsely mark the source unsupported, discard
+            // a frozen write, or acknowledge an unsaved choice.
+            let (data, response) = try await performRawRequest(request, rejectForeignRedirect: true)
+            guard let authorization,
+                  let finalURL = response.url,
+                  authorization.covers(finalURL)
+            else {
+                throw DirectionAPIError.invalidResponse
+            }
+            return (data, response)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError {
