@@ -42569,3 +42569,86 @@ and `(iii)` stacked at 390×844, 18 px with the same tall blocks
 4. **2026-12-17 (owner):** narrow O849 in place in `docs/status.md` (keep O849
    open for side-by-side grid rows taller than a page; note that O876 fixed
    stacked phone rows via `display: block`; no new O-number).
+
+## Checked position saves in the iOS client (O916, 2026-12-18)
+
+`TaiyakuKit` now adopts `#478`'s server-checked position saves
+(`docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`,
+"Clients" and "iOS"), closing `O916` and accounting for the spec's "Known
+gaps" as `O928`–`O930` in `docs/status.md`.
+
+### What was built
+
+- `CoreModels/PositionSaves.swift` adds 22-character base64url `save` id
+  generation, 64-id `knew` building/eviction (oldest unconfirmed own ids
+  first), offline `#473` `MemberPageAnchor` / `PersistedEditionLayout`
+  mapping, and the 5-row client refusal classifier verified against all 18
+  cases in `docs/contracts/position-saves.json` (`PositionSaveContractTests`).
+- `TaiyakuClient.putProgress` decodes `save` on positions, sends `save`/`knew`,
+  and returns `.saved` (`204`) or `.conflict([TaiyakuPositionDTO])` (`409`).
+- SQLite migration `v10_checked_position_saves` adds per-turn metadata columns
+  (`saveID`, `knewJSON`, `mayHaveArrived`, `atJSON`, `saveSeq`) on
+  `reading_progress` plus `position_known_saves`, `pending_position_offers`,
+  and `taiyaku_edition_layouts`, all wiped on `deleteSource` and source
+  URL/credential change.
+- `AppEnvironment`, `ReaderProgressSession`, `ServerPositionOffer`,
+  `BookReaderView`, and `ReaderPresentationView` wire live and queued checked
+  saves, `onDrawn` offer knowledge timing, offline relaunch offers,
+  first-send finish without `knew` + `mayHaveArrived` retry with `turnKnew`,
+  cross-edition and cross-media-kind finish acceptance with `0` `PUT`s,
+  old-server (`save == nil`) and pre-upgrade row fallbacks, and permanent
+  `404`/empty-edition `needsSync` cleanup.
+- The 3,000-sequence randomized probe caught a `ReaderPositionGate.close()`
+  defect where closing a `.settled` reader left `phase == .settled` (and
+  `.closing` readers still handled `moved`), letting a trailing scroll
+  callback after `close()` overwrite a finish or leak a progress hold on
+  edition mismatch; transitioning `.settled` and completed `.closing` gates to
+  `.closed` and ignoring `readerMoved` once closed fixed all 9 lost finishes
+  and 2 stale holds.
+
+### What was checked
+
+- **Deterministic randomized multi-device probe (`CheckedPositionSaveProbeTests`):**
+  Ran 3,000 seeded multi-device sequences (`TAIYAKU_PROBE_COUNT=500` across
+  books & comics at equal, `+60s`, and `-60s` server clocks, covering online/offline
+  toggles, unanswered `PUT`s, background syncs, foreground/background switches,
+  trailing closed-reader scrolls, web mark-unread clears, and cold relaunches;
+  `5,564` `PUT`s, `1,338` `409` refusals; retained log in
+  `${XDG_STATE_HOME:-$HOME/.local/state}/agents/taiyaku/o916-ios-position-saves/probe-results.txt`):
+  - Comics `0s`: 500 sequences, 914 `PUT`s, 246 `409`s, **0 lost finishes**, **0 stale holds**.
+  - Comics `+60s`: 500 sequences, 938 `PUT`s, 250 `409`s, **0 lost finishes**, **0 stale holds**.
+  - Comics `-60s`: 500 sequences, 918 `PUT`s, 218 `409`s, **0 lost finishes**, **0 stale holds**.
+  - Books `0s`: 500 sequences, 895 `PUT`s, 203 `409`s, **0 lost finishes**, **0 stale holds**.
+  - Books `+60s`: 500 sequences, 970 `PUT`s, 225 `409`s, **0 lost finishes**, **0 stale holds**.
+  - Books `-60s`: 500 sequences, 929 `PUT`s, 196 `409`s, **0 lost finishes**, **0 stale holds**.
+  - Hand-mutated control (`checkedSaves: false`, 600 sequences) caught lost
+    finishes immediately across comics (`-60s`: 4) and books (`0s`: 2, `+60s`:
+    3, `-60s`: 3). Default `swift test` runs 600 sequences (100 per bucket)
+    plus the 7-test PR 1 gap checklist (`CheckedPositionSaveGapChecklistTests`).
+- **Live loopback check against real `taiyaku serve` (`LiveServerCheckedSaveTests`):**
+  Built `taiyaku-cli` from this branch and drove `AppEnvironment` +
+  `ReaderProgressSession` + an independent second `TaiyakuClient` over
+  `127.0.0.1` against a scratch scanned library containing a 2-edition CBZ
+  (`live-comic-demo-v01`) and scanned EPUBs (`live-book-raw`,
+  `live-book-english`): verified comic `409` offer (`Continue from page 13`),
+  `0`-`PUT` accept, dismiss with `knew` -> `204`, cross-edition comic finish
+  (`Finished on another device. Go to the last page`), book `409` offer and
+  dismiss -> `204`, background `409` persisted offer surviving cold offline
+  relaunch, and web `POST /api/library/marks` (`unread`) dropping an iOS
+  waiting turn cleanly on `409 {"positions":[]}`.
+- **Automated SwiftPM & Simulator suites:** Full `swift test` on macOS passed
+  1,160 tests across 71 suites in all `TaiyakuKit` targets (0 failures, 0
+  `~/Library/Preferences/taiyaku*.plist` leaks); iOS Simulator
+  `ReaderOnScreenTests` passed 14/14 on `iPhone 17 Pro`, including
+  `offerOnDrawnFiresOnceWhenPillAppears()` and
+  `bookSwitchArchiveWithFinishTargetSuppressesProgress()`.
+
+### What was not
+
+- No physical iPhone or iPad run, and no live two-device run against a copy of
+  a user's personal real library (`TAIYAKU_CORPUS` was unset locally; the live
+  `taiyaku serve` check used generated scanned CBZ and EPUB fixtures instead).
+- Multi-edition EPUB finish acceptance was verified in unit and UIKit
+  Simulator tests (`CrossEditionOfferTests`, `ReaderOnScreenTests`) rather
+  than in the live `taiyaku serve` loopback fixture.
+- Documented spec Known gaps remain open as `O928`–`O930` in `docs/status.md`.

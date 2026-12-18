@@ -115,6 +115,15 @@ The app intentionally uses no paid-account entitlements (no iCloud Keychain sync
 
 Note: Apps signed with a free Personal Team expire after 7 days; reconnect and press **⌘R** in Xcode to re-sign without losing your local database, Keychain credentials, or downloaded volumes.
 
+## Reading progress sync
+
+When synced with a Taiyaku server that returns `save` ids on positions, every progress save carries a random `save` id and the server save ids the reader has already seen (`knew`):
+
+- **Another device read on or finished:** If another device saved a place this reader has not seen — or finished another edition of the same volume — the server refuses the write (`409`) and returns its current positions. An open reader shows `"Continue from page N"`, `"Continue from N%"`, or `"Finished on another device. Go to the last page"`. Accepting moves there (switching edition or comic/book reader mode for a cross-edition finish) without sending a `PUT`; dismissing or turning after the offer appears sends the local place carrying the offered id in `knew`.
+- **Offline turns and relaunches:** Save ids, `knew` maps, waiting conflict offers, and comic edition layouts persist in the local store. A conflict that arrives in the background or closes unseen stays on disk and is offered the next time the volume opens, even offline after a relaunch. Downloaded comics opened offline capture member-page anchors (`at`) from their stored edition layouts so queued turns land on the right page even if chapters are renumbered on the server.
+- **Finishes, clears, and removed works:** Finishing a volume or choosing **Mark as read** omits `knew` on its first send; if a send fails after it may have reached the server, retries carry the turn's `knew`. When a volume is marked unread on the web, a waiting turn with no reader open is dropped instead of restoring the old place, while an open reader resends with an empty `knew`. Permanently missing (`404`) or emptied works clear their pending sync flag while keeping local progress.
+- **Source changes and older servers:** Deleting a Taiyaku source or changing its address or sign-in clears stored known save ids and pending offers. Older Taiyaku servers whose positions omit `save` ids continue using timestamp comparison without sending `knew`.
+
 ## Reading Direction
 
 Comic reading direction resolves in three levels without waiting on the network:

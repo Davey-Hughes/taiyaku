@@ -54,6 +54,30 @@ public enum MangaReaderPreferencesIsolation: Sendable {
     }
 }
 
+/// Identifies a remote-reconciled edition and page jump to apply once without emitting progress.
+public struct ReconciledReaderTarget: Equatable, Sendable {
+    public let token: UUID
+    public let editionKey: String
+    public let pageIndex: Int
+    public let landAtEnd: Bool
+    /// Where to go in a book, which has no fixed pages.
+    public let bookProgress: Double?
+
+    public init(
+        token: UUID = UUID(),
+        editionKey: String,
+        pageIndex: Int,
+        landAtEnd: Bool = false,
+        bookProgress: Double? = nil
+    ) {
+        self.token = token
+        self.editionKey = editionKey
+        self.pageIndex = pageIndex
+        self.landAtEnd = landAtEnd
+        self.bookProgress = bookProgress
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
 import Observation
@@ -135,30 +159,6 @@ private final class ReaderControllerBridge {
         withAnimation(.easeInOut(duration: 0.2)) {
             noticeMessage = nil
         }
-    }
-}
-
-/// Identifies a remote-reconciled edition and page jump to apply once without emitting progress.
-public struct ReconciledReaderTarget: Equatable, Sendable {
-    public let token: UUID
-    public let editionKey: String
-    public let pageIndex: Int
-    public let landAtEnd: Bool
-    /// Where to go in a book, which has no fixed pages.
-    public let bookProgress: Double?
-
-    public init(
-        token: UUID = UUID(),
-        editionKey: String,
-        pageIndex: Int,
-        landAtEnd: Bool = false,
-        bookProgress: Double? = nil
-    ) {
-        self.token = token
-        self.editionKey = editionKey
-        self.pageIndex = pageIndex
-        self.landAtEnd = landAtEnd
-        self.bookProgress = bookProgress
     }
 }
 

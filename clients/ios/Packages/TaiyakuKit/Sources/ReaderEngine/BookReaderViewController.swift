@@ -673,18 +673,28 @@ public final class BookReaderViewController: UIViewController {
         }
     }
 
-    /// Swaps to another loaded EPUB edition while preserving proportional book progress.
+    /// Swaps to another loaded EPUB edition, preserving proportional book progress unless `targetBookProgress`
+    /// is specified (for example when accepting a cross-edition server offer).
     public func switchArchive(
         _ newArchive: EPUBArchive,
         editionKey: String,
-        editions updatedEditions: [Edition]
+        editions updatedEditions: [Edition],
+        targetBookProgress: Double? = nil,
+        suppressProgressOnReady: Bool = false
     ) {
         clearSearchHighlight()
         invalidatePreloadedChapters()
-        let currentBookFraction = archive.bookProgress(
-            chapterIndex: currentChapterIndex,
-            chapterProgress: currentChapterProgress
-        )
+        let resolvedFraction: Double
+        if let targetBookProgress, targetBookProgress.isFinite {
+            resolvedFraction = min(max(targetBookProgress, 0.0), 1.0)
+            // Going back to the place left behind later is a fresh turn, so do not deduplicate against it.
+            lastReportedProgress = nil
+        } else {
+            resolvedFraction = archive.bookProgress(
+                chapterIndex: currentChapterIndex,
+                chapterProgress: currentChapterProgress
+            )
+        }
         self.archive = newArchive
         self.editions = updatedEditions
         self.activeEditionKey = editionKey
@@ -698,14 +708,15 @@ public final class BookReaderViewController: UIViewController {
         self.isDocumentRTL = false
         self.configureScrollViewMode()
 
-        let mapped = newArchive.location(forBookProgress: currentBookFraction)
+        let mapped = newArchive.location(forBookProgress: resolvedFraction)
         schemeHandler.update(archive: newArchive, isVertical: isVerticalMode)
         loadChapter(
             index: mapped.chapterIndex,
             targetProgress: mapped.chapterProgress,
             fragment: nil,
             transition: .none,
-            recordBackStack: false
+            recordBackStack: false,
+            suppressProgressOnReady: suppressProgressOnReady
         )
         resolveBookLayoutMetadataIfNeeded()
     }

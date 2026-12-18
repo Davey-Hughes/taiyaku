@@ -17,28 +17,49 @@ final class ProgressServerStub: @unchecked Sendable {
     struct Put {
         let slug: String
         let body: TaiyakuPutProgressRequestDTO
+        let status: Int
     }
 
-    private struct Position {
+    struct Overwrite: Sendable {
+        let slug: String
+        let edition: String
+        let oldSlot: Int
+        let oldFinish: Bool
+        let newSlot: Int
+        let newFinish: Bool
+        let eclipsedOtherEditionFinish: String?
+    }
+
+    struct StoredPosition: Equatable, Sendable {
         let slot: Int
         let updated: String
         let isCompleted: Bool
+        let save: String?
+        let order: Int
     }
 
     let host = "taiyaku-progress-\(UUID().uuidString.lowercased()).local"
+    let checkedSaves: Bool
 
     private let lock = NSLock()
-    private var positions: [String: [String: Position]] = [:]
+    private var positions: [String: [String: StoredPosition]] = [:]
+    private var nextOrder = 1
     private var failingRoutes: Set<String> = []
+    private var statusByRoute: [String: Int] = [:]
+    private var preFlightErrors: [String: URLError.Code] = [:]
     private var unansweredRoutes: [String: LostAnswer] = [:]
+    private var nextPutOvertakenSlugs: Set<String> = []
+    private var customSidecarBySlug: [String: String] = [:]
     private var recordedPuts: [Put] = []
+    private var recordedOverwrites: [Overwrite] = []
     private var listsFrench = false
     private var clock: @Sendable () -> Date = { Date() }
     private var onRequest: (@Sendable (String) -> Void)?
     private var onPositionsRead: (@Sendable () -> Void)?
     private var neighbour: (path: String, server: ProgressServerStub)?
 
-    init() {
+    init(checkedSaves: Bool = false) {
+        self.checkedSaves = checkedSaves
         AppUITestURLProtocol.register(host: host) { [weak self] request in
             guard let self else { throw URLError(.cancelled) }
             return try self.answer(request)
@@ -53,18 +74,92 @@ final class ProgressServerStub: @unchecked Sendable {
         lock.withLock { recordedPuts }
     }
 
-    func hold(slug: String, edition: String = "raw", slot: Int, updated: Date, isCompleted: Bool = false) {
-        hold(slug: slug, edition: edition, slot: slot, stamp: Self.stamp(updated), isCompleted: isCompleted)
+    var overwrites: [Overwrite] {
+        lock.withLock { recordedOverwrites }
     }
 
-    func hold(slug: String, edition: String = "raw", slot: Int, stamp: String, isCompleted: Bool = false) {
+    func storedPosition(slug: String, edition: String = "raw") -> StoredPosition? {
+        lock.withLock { positions[slug]?[edition] }
+    }
+
+    @discardableResult
+    func hold(
+        slug: String,
+        edition: String = "raw",
+        slot: Int,
+        updated: Date,
+        isCompleted: Bool = false,
+        save: String? = nil
+    ) -> String? {
+        hold(slug: slug, edition: edition, slot: slot, stamp: Self.stamp(updated), isCompleted: isCompleted, save: save)
+    }
+
+    @discardableResult
+    func hold(
+        slug: String,
+        edition: String = "raw",
+        slot: Int,
+        stamp: String,
+        isCompleted: Bool = false,
+        save: String? = nil
+    ) -> String? {
         lock.withLock {
-            positions[slug, default: [:]][edition] = Position(slot: slot, updated: stamp, isCompleted: isCompleted)
+            let resolvedSave: String? = checkedSaves ? (save ?? PositionSaveID.generate()) : save
+            let order = nextOrder
+            nextOrder += 1
+            positions[slug, default: [:]][edition] = StoredPosition(
+                slot: slot,
+                updated: stamp,
+                isCompleted: isCompleted,
+                save: resolvedSave,
+                order: order
+            )
+            return resolvedSave
+        }
+    }
+
+    func clear(slug: String, edition: String? = nil) {
+        lock.withLock {
+            if let edition {
+                positions[slug]?[edition] = nil
+                if positions[slug]?.isEmpty == true {
+                    positions[slug] = nil
+                }
+            } else {
+                positions[slug] = nil
+            }
+            nextOrder += 1
         }
     }
 
     func setFailing(_ routes: Set<String>) {
         lock.withLock { failingRoutes = routes }
+    }
+
+    func setStatus(_ status: Int, for routes: Set<String>) {
+        lock.withLock {
+            for route in routes {
+                statusByRoute[route] = status
+            }
+        }
+    }
+
+    func clearStatuses() {
+        lock.withLock { statusByRoute.removeAll() }
+    }
+
+    /// Transport failures that happen before the request reaches the server.
+    func setPreFlightErrors(_ errors: [String: URLError.Code]) {
+        lock.withLock { preFlightErrors = errors }
+    }
+
+    /// Marks the next `PUT` to `slug` as overtaken by a concurrent write or mark.
+    func setNextPutOvertaken(slug: String) {
+        lock.withLock { _ = nextPutOvertakenSlugs.insert(slug) }
+    }
+
+    func setCustomSidecar(_ json: String?, forSlug slug: String) {
+        lock.withLock { customSidecarBySlug[slug] = json }
     }
 
     /// Requests that are carried out, but whose answer never reaches the device.
@@ -95,6 +190,19 @@ final class ProgressServerStub: @unchecked Sendable {
         lock.withLock { neighbour = (path, server) }
     }
 
+    private func encodePositionsJSON(_ entries: [(edition: String, position: StoredPosition)]) -> String {
+        let items = entries.map { edition, position in
+            let end = position.isCompleted
+                ? #", "end": { "kind": "comic", "at": { "sha256": "comic", "nth": 0, "page": \#(position.slot) } }"#
+                : ""
+            let saveField = position.save.map { #", "save": "\#($0)""# } ?? ""
+            return """
+            { "edition": "\(edition)", "slot": \(position.slot), "updated": "\(position.updated)"\(end)\(saveField) }
+            """
+        }
+        return #"{ "positions": [\#(items.joined(separator: ","))] }"#
+    }
+
     private func answer(_ request: URLRequest, below base: String = "") throws -> (HTTPURLResponse, Data) {
         let url = try #require(request.url)
         if let neighbour = lock.withLock({ neighbour }), url.path.hasPrefix(neighbour.path + "/") {
@@ -110,12 +218,21 @@ final class ProgressServerStub: @unchecked Sendable {
         let slug = parts[2]
 
         lock.withLock { onRequest }?(route)
+        if let preFlight = lock.withLock({ preFlightErrors[route] }) {
+            throw URLError(preFlight)
+        }
+        if let explicitStatus = lock.withLock({ statusByRoute[route] }) {
+            return respond(url, explicitStatus)
+        }
         if lock.withLock({ failingRoutes.contains(route) }) {
             return respond(url, 503)
         }
 
         switch (method, parts.count == 4 ? parts[3] : "") {
         case ("GET", ""):
+            if let custom = lock.withLock({ customSidecarBySlug[slug] }) {
+                return respond(url, 200, custom)
+            }
             let french = #""fr": { "label": "Fr", "members": [{ "path": "fr.cbz", "sha256": "fr", "pages": 200 }], "spreads": [] },"#
             return respond(url, 200, Self.sidecar.replacingOccurrences(
                 of: #""editions": {"#,
@@ -124,28 +241,107 @@ final class ProgressServerStub: @unchecked Sendable {
         case ("GET", "progress"):
             let held = lock.withLock { positions[slug] }
             lock.withLock { onPositionsRead }?()
-            guard let held else {
+            guard let held, !held.isEmpty else {
                 return respond(url, 204)
             }
-            let entries = held.map { edition, position in
-                let end = position.isCompleted
-                    ? #", "end": { "kind": "comic", "at": { "sha256": "comic", "nth": 0, "page": \#(position.slot) } }"#
-                    : ""
-                return """
-                { "edition": "\(edition)", "slot": \(position.slot), "updated": "\(position.updated)"\(end) }
-                """
-            }
-            return respond(url, 200, #"{ "positions": [\#(entries.joined(separator: ","))] }"#)
+            let ordered = held.map { (edition: $0.key, position: $0.value) }
+                .sorted { $0.position.order > $1.position.order }
+            return respond(url, 200, encodePositionsJSON(ordered))
         case ("PUT", "progress"):
             let data = try #require(AppUITestURLProtocol.readBody(from: request))
             let body = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: data)
-            lock.withLock {
-                recordedPuts.append(Put(slug: slug, body: body))
-                positions[slug, default: [:]][body.edition] = Position(
+            let outcome: (status: Int, json: String) = lock.withLock {
+                let held = positions[slug] ?? [:]
+                let ordered = held.map { (edition: $0.key, position: $0.value) }
+                    .sorted { $0.position.order > $1.position.order }
+                if checkedSaves {
+                    let thisPos = held[body.edition]
+                    let newest = ordered.first
+                    let overtaken = nextPutOvertakenSlugs.remove(slug) != nil
+                    // Row 1: retry of a save that already landed.
+                    if let thisPos, let putSave = body.save, thisPos.save == putSave {
+                        recordedPuts.append(Put(slug: slug, body: body, status: 204))
+                        return (204, "")
+                    }
+                    if let knew = body.knew {
+                        func knows(_ edition: String, _ id: String) -> Bool {
+                            knew[edition]?.contains(id) ?? false
+                        }
+                        // Row 2: this edition's position is unknown.
+                        if let thisPos, let thisSave = thisPos.save, !knows(body.edition, thisSave) {
+                            recordedPuts.append(Put(slug: slug, body: body, status: 409))
+                            return (409, encodePositionsJSON(ordered))
+                        }
+                        // Row 3: cleared in this edition or everywhere.
+                        let clearedThis = thisPos == nil && !(knew[body.edition]?.isEmpty ?? true)
+                        let clearedAll = ordered.isEmpty && knew.values.contains { !$0.isEmpty }
+                        if clearedThis || clearedAll {
+                            recordedPuts.append(Put(slug: slug, body: body, status: 409))
+                            return (409, encodePositionsJSON(ordered))
+                        }
+                        // Row 4: newest position is an unknown finish in another edition.
+                        if let newest,
+                           newest.edition != body.edition,
+                           newest.position.isCompleted,
+                           let newestSave = newest.position.save,
+                           !knows(newest.edition, newestSave)
+                        {
+                            recordedPuts.append(Put(slug: slug, body: body, status: 409))
+                            return (409, encodePositionsJSON(ordered))
+                        }
+                        // Row 5: overtaken by a later write or mark.
+                        if overtaken {
+                            let newestKnown = newest.flatMap { n in n.position.save.map { knows(n.edition, $0) } } ?? false
+                            if ordered.isEmpty || !newestKnown {
+                                recordedPuts.append(Put(slug: slug, body: body, status: 409))
+                                return (409, encodePositionsJSON(ordered))
+                            }
+                        }
+                    } else if body.save != nil && overtaken {
+                        recordedPuts.append(Put(slug: slug, body: body, status: 409))
+                        return (409, encodePositionsJSON(ordered))
+                    }
+                }
+                let order = nextOrder
+                nextOrder += 1
+                let resolvedSave: String? = checkedSaves ? (body.save ?? PositionSaveID.generate()) : nil
+                recordedPuts.append(Put(slug: slug, body: body, status: 204))
+                let previous = held[body.edition]
+                let newestFinish = ordered.first.flatMap { entry -> String? in
+                    entry.edition != body.edition && entry.position.isCompleted ? entry.edition : nil
+                }
+                if let previous {
+                    recordedOverwrites.append(Overwrite(
+                        slug: slug,
+                        edition: body.edition,
+                        oldSlot: previous.slot,
+                        oldFinish: previous.isCompleted,
+                        newSlot: body.slot,
+                        newFinish: body.end != nil,
+                        eclipsedOtherEditionFinish: newestFinish
+                    ))
+                } else if let newestFinish {
+                    recordedOverwrites.append(Overwrite(
+                        slug: slug,
+                        edition: body.edition,
+                        oldSlot: ordered.first?.position.slot ?? 0,
+                        oldFinish: false,
+                        newSlot: body.slot,
+                        newFinish: body.end != nil,
+                        eclipsedOtherEditionFinish: newestFinish
+                    ))
+                }
+                positions[slug, default: [:]][body.edition] = StoredPosition(
                     slot: body.slot,
                     updated: Self.stamp(clock()),
-                    isCompleted: body.end != nil
+                    isCompleted: body.end != nil,
+                    save: resolvedSave,
+                    order: order
                 )
+                return (204, "")
+            }
+            if outcome.status == 409 {
+                return respond(url, 409, outcome.json)
             }
             switch lock.withLock({ unansweredRoutes[route] }) {
             case .failure(let code):
@@ -3945,5 +4141,817 @@ struct ReaderPositionGateTests {
         var gate = ReaderPositionGate(readsServer: false)
         #expect(gate.moved(to: at(11)) == .saveAndSend(at(11)))
         #expect(gate.moved(to: at(11, edition: "en")) == .saveAndSend(at(11, edition: "en")))
+    }
+
+    @Test("A live 409 refusal transitions a settled gate to offering, or stays settled when on screen")
+    func testLiveRefusalOnSettledGate() {
+        var offering = ReaderPositionGate(readsServer: true)
+        offering.show(at(10))
+        #expect(offering.answered(.notNewer, isOnScreen: false) == .sendSaved)
+        #expect(offering.phase == .settled)
+        _ = offering.moved(to: at(11), began: 100)
+        #expect(offering.refused(.conflicting(at(150)), isOnScreen: false, uptime: 101) == .keepServer(at(150)))
+        #expect(offering.phase == .offering(at(150)))
+        #expect(offering.offer == at(150))
+
+        let exact = BookLocator(chapterIndex: 5, chapterProgress: 0.25, bookProgress: 0.5)
+        var localBook = at(100, edition: "novel")
+        localBook.bookLocator = exact
+        var serverBook = at(100, edition: "novel")
+        serverBook.bookLocator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.5)
+        var onScreen = ReaderPositionGate(readsServer: true)
+        onScreen.show(localBook)
+        _ = onScreen.answered(.notNewer, isOnScreen: false)
+        let action = onScreen.refused(.conflicting(serverBook), isOnScreen: true, uptime: 101)
+        var expected = serverBook
+        expected.bookLocator = exact
+        #expect(action == .keepServer(expected))
+        #expect(onScreen.phase == .settled)
+        #expect(onScreen.offer == nil)
+    }
+}
+
+@Suite("Checked position saves", .serialized)
+@MainActor
+final class CheckedPositionSaveTests {
+    let server: ProgressServerStub
+    private let database: DatabaseManager
+    private let suiteName: String
+    private let userDefaults: UserDefaults
+    let env: AppEnvironment
+    let source: Source
+    let localTime = Date(timeIntervalSince1970: 1_797_000_000.6)
+
+    init(checkedSaves: Bool = true) async throws {
+        let suiteName = "taiyaku.checked.test.\(UUID().uuidString)"
+        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let database = try DatabaseManager.inMemory()
+        let server = ProgressServerStub(checkedSaves: checkedSaves)
+        self.server = server
+        self.database = database
+        self.suiteName = suiteName
+        self.userDefaults = userDefaults
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        self.env = AppEnvironment(
+            database: database,
+            userDefaults: userDefaults,
+            urlSession: URLSession(configuration: config),
+            progressSyncDebounceInterval: .milliseconds(1)
+        )
+        await env.storedPathRewrite?.value
+        self.source = Source(id: "home", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(server.host)")!)
+        try env.catalogStore.upsertSources([source])
+    }
+
+    private init(server: ProgressServerStub, database: DatabaseManager, suiteName: String, userDefaults: UserDefaults) async throws {
+        self.server = server
+        self.database = database
+        self.suiteName = suiteName
+        self.userDefaults = userDefaults
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        self.env = AppEnvironment(
+            database: database,
+            userDefaults: userDefaults,
+            urlSession: URLSession(configuration: config),
+            progressSyncDebounceInterval: .milliseconds(1)
+        )
+        await env.storedPathRewrite?.value
+        self.source = Source(id: "home", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(server.host)")!)
+        try env.catalogStore.upsertSources([source])
+    }
+
+    private func cleanup() {
+        userDefaults.removePersistentDomain(forName: suiteName)
+    }
+
+    private func relaunched() async throws -> CheckedPositionSaveTests {
+        try await CheckedPositionSaveTests(server: server, database: database, suiteName: suiteName, userDefaults: userDefaults)
+    }
+
+    private func addVolume(
+        _ slug: String,
+        edition key: String = "raw",
+        mediaKind: MediaKind = .comic,
+        otherComics: [String] = [],
+        withNovel: Bool = false,
+        pageCount: Int = 200
+    ) throws -> Volume {
+        let id = TaiyakuClient.volumeID(sourceID: source.id, slug: slug)
+        func makeEdition(_ key: String, _ mediaKind: MediaKind, isDefault: Bool) -> Edition {
+            Edition(
+                id: TaiyakuClient.editionID(sourceID: source.id, slug: slug, key: key),
+                key: key,
+                label: key,
+                pageCount: pageCount,
+                isDefault: isDefault,
+                mediaKind: mediaKind,
+                volumeID: id
+            )
+        }
+        let editions = [makeEdition(key, mediaKind, isDefault: true)]
+            + otherComics.map { makeEdition($0, .comic, isDefault: false) }
+            + (withNovel ? [makeEdition("novel", .epub, isDefault: false)] : [])
+        let series = Series(id: "home:series:\(slug)", sourceID: source.id, title: slug, volumeCount: 1, unreadCount: 1)
+        let volume = Volume(
+            id: id,
+            sourceID: source.id,
+            seriesID: series.id,
+            title: slug,
+            mediaKind: mediaKind,
+            editions: editions
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: [volume],
+            editions: editions,
+            pruneMissing: false
+        )
+        env.reloadFromStore()
+        return volume
+    }
+
+    private func turn(
+        _ volume: Volume,
+        edition: String? = nil,
+        to page: Int,
+        isCompleted: Bool = false,
+        locator: BookLocator? = nil
+    ) -> ReadingProgress {
+        ReadingProgress(
+            volumeID: volume.id,
+            editionKey: edition ?? volume.editions[0].key,
+            pageIndex: page,
+            totalPages: 200,
+            isCompleted: isCompleted,
+            updatedAt: Date(),
+            bookLocator: locator
+        )
+    }
+
+    private func openReader(
+        _ volume: Volume,
+        edition: String? = nil,
+        at page: Int? = nil,
+        locator: BookLocator? = nil,
+        isShowing: @escaping @MainActor (ReadingProgress) -> Bool = { _ in false }
+    ) async throws -> ReaderProgressSession {
+        let session = env.makeReaderSession(volume: volume, editionKey: edition)
+        let reader = ReaderProgressSession(environment: env, session: session, isShowing: isShowing)
+        reader.open()
+        let prepared = try await env.prepareTaiyakuReader(
+            for: volume,
+            currentEditions: session.editions,
+            explicitEditionKey: session.explicitEditionKey,
+            preferredMediaKind: session.preferredMediaKind
+        )
+        let shownPage = page ?? prepared.resolvedPageIndex
+        let shownEdition = edition ?? prepared.resolvedEditionKey ?? volume.editions[0].key
+        let shownLocator = locator ?? prepared.resolvedBookLocator
+        reader.show(turn(volume, edition: shownEdition, to: shownPage, locator: shownLocator))
+        reader.opened(with: prepared)
+        await env.waitForPendingProgressSyncs()
+        return reader
+    }
+
+    private func settleSyncs(_ reader: ReaderProgressSession) async {
+        while let check = reader.serverCheck {
+            await check.value
+        }
+        await env.waitForPendingProgressSyncs()
+        await env.syncPendingProgress()
+    }
+
+    @Test("Opening seeds known saves, turns send save and knew, and 204 updates confirmed id")
+    func testCheckedSaveSendsSaveIDAndKnewAndUpdatesOn204() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-1", otherComics: ["en"])
+        // Seed an older position in "en" and a newer opening position in "raw".
+        server.hold(slug: "vol-1", edition: "en", slot: 5, updated: localTime.addingTimeInterval(-60), save: "e1")
+        server.hold(slug: "vol-1", edition: "raw", slot: 10, updated: localTime, save: "w1")
+
+        let reader = try await openReader(volume, edition: "raw", at: 10)
+        // Opening at "raw" seeds "raw" (w1) and older "en" (e1).
+        let seeded = try env.progressStore.buildTurnKnew(volumeID: volume.id)
+        #expect(seeded["raw"] == ["w1"])
+        #expect(seeded["en"] == ["e1"])
+
+        reader.readerMoved(to: turn(volume, edition: "raw", to: 11))
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.count == 1)
+        let firstSave = try #require(server.puts[0].body.save)
+        #expect(PositionSaveID.isValid(firstSave))
+        #expect(server.puts[0].body.knew == ["raw": ["w1"], "en": ["e1"]])
+        #expect(server.puts[0].status == 204)
+
+        reader.readerMoved(to: turn(volume, edition: "raw", to: 12))
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.count == 2)
+        let secondSave = try #require(server.puts[1].body.save)
+        #expect(secondSave != firstSave)
+        #expect(server.puts[1].body.knew == ["raw": [firstSave], "en": ["e1"]])
+        #expect(server.puts[1].status == 204)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+        reader.close()
+    }
+
+    @Test("Live 409 while settled offers other device position and marks known only after markOfferDrawn")
+    func testLive409WhileSettledOffersOtherDevicePosition() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-1")
+        server.hold(slug: "vol-1", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let reader = try await openReader(volume, edition: "raw", at: 10)
+
+        // Another device writes w2 while this reader stays settled.
+        server.hold(slug: "vol-1", edition: "raw", slot: 150, updated: localTime.addingTimeInterval(60), save: "w2")
+
+        reader.readerMoved(to: turn(volume, edition: "raw", to: 11))
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.count == 1)
+        #expect(server.puts[0].status == 409)
+        #expect(server.storedPosition(slug: "vol-1", edition: "raw")?.save == "w2")
+        #expect(reader.offer?.pageIndex == 150)
+
+        // Before markOfferDrawn(), w2 must NOT be in position_known_saves.
+        let beforeDrawn = try env.progressStore.buildTurnKnew(volumeID: volume.id)
+        #expect(beforeDrawn["raw"]?.contains("w2") != true)
+
+        // Once the offer pill is drawn, w2 becomes known.
+        reader.markOfferDrawn()
+        let afterDrawn = try env.progressStore.buildTurnKnew(volumeID: volume.id)
+        #expect(afterDrawn["raw"] == ["w2"])
+
+        // Dismissing sends PUT carrying w2 in knew and succeeds with 204.
+        reader.dismissOffer()
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.count == 2)
+        #expect(server.puts[1].status == 204)
+        #expect(server.puts[1].body.knew?["raw"] == ["w2"])
+        #expect(server.storedPosition(slug: "vol-1", edition: "raw")?.slot == 11)
+        #expect(reader.offer == nil)
+        reader.close()
+    }
+
+    @Test("Live 409 already on screen marks known silently and preserves exact bookLocator")
+    func testLive409AcceptOnScreenMarksKnownSilentlyPreservingBookLocator() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("novel-1", edition: "novel", mediaKind: .epub)
+        server.hold(slug: "novel-1", edition: "novel", slot: 10, updated: localTime, save: "w1")
+        let exact = BookLocator(chapterIndex: 5, chapterProgress: 0.35, bookProgress: 100.0 / 199.0)
+
+        let reader = try await openReader(
+            volume,
+            edition: "novel",
+            at: 10,
+            isShowing: { $0.editionKey == "novel" && $0.pageIndex == 100 }
+        )
+        // Another device saves slot 100 (same screen as our next turn).
+        server.hold(slug: "novel-1", edition: "novel", slot: 100, updated: localTime.addingTimeInterval(60), save: "w2")
+
+        reader.readerMoved(to: turn(volume, edition: "novel", to: 100, locator: exact))
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.count == 1)
+        #expect(server.puts[0].status == 409)
+        #expect(reader.offer == nil)
+        #expect(try env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "novel")?.bookLocator == exact)
+        #expect(try env.progressStore.buildTurnKnew(volumeID: volume.id)["novel"] == ["w2"])
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // Next turn carries w2 in knew and succeeds with 204.
+        let nextLocator = BookLocator(chapterIndex: 5, chapterProgress: 0.45, bookProgress: 105.0 / 199.0)
+        reader.readerMoved(to: turn(volume, edition: "novel", to: 105, locator: nextLocator))
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.count == 2)
+        #expect(server.puts[1].status == 204)
+        #expect(server.puts[1].body.knew?["novel"] == ["w2"])
+        reader.close()
+    }
+
+    @Test("Equal and disagreeing clocks still refuse unknown other-device saves with 409", arguments: [TimeInterval(0), -60])
+    func testEqualClockAndDisagreeingClockConflict(serverClockOffset: TimeInterval) async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-1")
+        server.setClock { Date().addingTimeInterval(serverClockOffset) }
+        server.hold(slug: "vol-1", edition: "raw", slot: 10, updated: Date().addingTimeInterval(serverClockOffset), save: "w1")
+
+        let reader = try await openReader(volume, edition: "raw", at: 10)
+        // Another device saves w2 stamped equal to or 60s behind local clock.
+        server.hold(slug: "vol-1", edition: "raw", slot: 150, updated: Date().addingTimeInterval(serverClockOffset), save: "w2")
+
+        reader.readerMoved(to: turn(volume, edition: "raw", to: 11))
+        await env.waitForPendingProgressSyncs()
+
+        #expect(server.puts.last?.status == 409)
+        #expect(server.storedPosition(slug: "vol-1", edition: "raw")?.save == "w2")
+        #expect(reader.offer?.pageIndex == 150)
+        reader.close()
+    }
+
+    @Test("Concurrent same-knew race ignores superseded own save and resends when only unconfirmedOwn vanished")
+    func testConcurrentSameKnewRace() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-1", otherComics: ["en"])
+        // Part 1: unanswered p1 in unconfirmed_own, then p2 sent while closed against empty server -> 409 [] -> resend!
+        server.setPreFlightErrors([:])
+        // Simulate p1 sent (recorded in unconfirmed_own) but server dropped it (nothing stored).
+        let seq1 = try env.progressStore.nextSaveSequence(volumeID: volume.id)
+        try env.progressStore.recordOwnSaveSent(
+            volumeID: volume.id,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: "p1-lost",
+            seq: seq1
+        )
+        // Save p2 offline (knew lists only unconfirmed p1-lost) with no reader open.
+        env.saveProgress(
+            turn(volume, edition: "raw", to: 25),
+            sourceID: source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+
+        // First PUT had knew: {raw: [p1-lost]} -> 409 [], classified as .resend(dropEditions: ["raw"]) -> resent with knew: {} -> 204!
+        #expect(server.puts.count == 2)
+        #expect(server.puts[0].status == 409)
+        #expect(server.puts[0].body.knew == ["raw": ["p1-lost"]])
+        #expect(server.puts[1].status == 204)
+        #expect(server.puts[1].body.knew == [:])
+        #expect(server.storedPosition(slug: "vol-1", edition: "raw")?.slot == 25)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // Part 2: earlier own save pOld refused with answer containing later own save pNew -> .ignore (no offer, pNew stands).
+        let seqOld = try env.progressStore.nextSaveSequence(volumeID: volume.id)
+        let seqNew = try env.progressStore.nextSaveSequence(volumeID: volume.id)
+        let pNewID = "p-newer-own"
+        try env.progressStore.recordOwnSaveConfirmed(
+            volumeID: volume.id,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: pNewID,
+            seq: seqNew
+        )
+        server.hold(slug: "vol-1", edition: "raw", slot: 60, updated: Date(), save: pNewID)
+        try env.progressStore.saveProgress(
+            turn(volume, edition: "raw", to: 30),
+            needsSync: true,
+            metadata: PendingProgressSaveMetadata(
+                saveID: "p-older-own",
+                turnKnew: ["raw": ["stale-w"]],
+                mayHaveArrived: false,
+                anchor: nil,
+                saveSeq: seqOld
+            )
+        )
+        await env.syncPendingProgress()
+
+        #expect(server.puts.last?.status == 409)
+        #expect(server.storedPosition(slug: "vol-1", edition: "raw")?.save == pNewID)
+        #expect(try env.progressStore.fetchPendingOffers(volumeID: volume.id).isEmpty)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+    }
+
+    @Test("Background 409 persists offer across cold offline relaunch")
+    func testBackground409PersistsOfferAcrossOfflineRelaunch() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-1")
+        server.hold(slug: "vol-1", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let initial = try await openReader(volume, edition: "raw", at: 10)
+        initial.close()
+
+        // Go offline, turn a page, close reader.
+        server.setPreFlightErrors([
+            "GET /api/works/vol-1": .notConnectedToInternet,
+            "GET /api/works/vol-1/progress": .notConnectedToInternet,
+            "PUT /api/works/vol-1/progress": .notConnectedToInternet,
+        ])
+        env.saveProgress(
+            turn(volume, edition: "raw", to: 11),
+            sourceID: source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+
+        // Another device advances to page 150 while offline; phone reconnects in background.
+        server.hold(slug: "vol-1", edition: "raw", slot: 150, updated: localTime.addingTimeInterval(60), save: "w2")
+        server.setPreFlightErrors([:])
+        await env.syncPendingProgress()
+
+        #expect(server.puts.last?.status == 409)
+        #expect(server.storedPosition(slug: "vol-1", edition: "raw")?.save == "w2")
+        let persistedOffers = try env.progressStore.fetchPendingOffers(volumeID: volume.id)
+        #expect(persistedOffers.count == 1)
+        #expect(persistedOffers[0].offeredPosition.pageIndex == 150)
+        // Waiting turn stays on disk, and w2 is NOT yet known because offer has not been drawn.
+        #expect(try env.progressStore.fetchUnsyncedProgress().map(\.pageIndex) == [11])
+        #expect(try env.progressStore.buildTurnKnew(volumeID: volume.id)["raw"]?.contains("w2") != true)
+
+        // A second background sync does not keep hammering PUT while the offer is waiting.
+        let putCountBefore = server.puts.count
+        await env.syncPendingProgress()
+        #expect(server.puts.count == putCountBefore)
+
+        // Cold relaunch with server offline: opening the volume surfaces the persisted offer!
+        let nextLaunch = try await relaunched()
+        server.setPreFlightErrors([
+            "GET /api/works/vol-1": .notConnectedToInternet,
+            "GET /api/works/vol-1/progress": .notConnectedToInternet,
+            "PUT /api/works/vol-1/progress": .notConnectedToInternet,
+        ])
+        let session = nextLaunch.env.makeReaderSession(volume: volume)
+        let reader = ReaderProgressSession(environment: nextLaunch.env, session: session)
+        reader.open()
+        reader.show(turn(volume, edition: "raw", to: 11))
+        reader.openedWithoutAnswer()
+
+        #expect(reader.offer?.pageIndex == 150)
+        // Unseen close keeps the offer persisted for the next open.
+        reader.close()
+        #expect(try nextLaunch.env.progressStore.fetchPendingOffers(volumeID: volume.id).count == 1)
+        await nextLaunch.env.storedPathRewrite?.value
+    }
+
+    @Test("Cleared on web drops waiting turn when closed, resends in open reader, and resends if only unconfirmedOwn")
+    func testClearedOnWebDropsWaitingTurnButResendsInOpenReader() async throws {
+        defer { cleanup() }
+        // Case 1: waiting turn (reader closed) with confirmed w1 -> cleared on server -> 409 [] -> dropped.
+        let volClosed = try addVolume("vol-closed")
+        server.hold(slug: "vol-closed", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let r1 = try await openReader(volClosed, edition: "raw", at: 10)
+        r1.close()
+
+        server.setPreFlightErrors(["PUT /api/works/vol-closed/progress": .notConnectedToInternet])
+        env.saveProgress(
+            turn(volClosed, edition: "raw", to: 12),
+            sourceID: source.id,
+            seriesID: volClosed.seriesID,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+
+        server.clear(slug: "vol-closed")
+        server.setPreFlightErrors([:])
+        await env.syncPendingProgress()
+
+        let closedPuts = server.puts.filter { $0.slug == "vol-closed" }
+        #expect(closedPuts.count == 1)
+        #expect(closedPuts[0].status == 409)
+        #expect(server.storedPosition(slug: "vol-closed", edition: "raw") == nil)
+        #expect(try env.progressStore.fetchProgress(volumeID: volClosed.id, editionKey: "raw") == nil)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // Case 2: open reader with confirmed w1 -> cleared on server -> 409 [] -> resends with knew: {} -> 204!
+        let volOpen = try addVolume("vol-open")
+        server.hold(slug: "vol-open", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let r2 = try await openReader(volOpen, edition: "raw", at: 10)
+        server.clear(slug: "vol-open")
+
+        r2.readerMoved(to: turn(volOpen, edition: "raw", to: 15))
+        await env.waitForPendingProgressSyncs()
+
+        let openPuts = server.puts.filter { $0.slug == "vol-open" }
+        #expect(openPuts.count == 2)
+        #expect(openPuts[0].status == 409)
+        #expect(openPuts[0].body.knew == ["raw": ["w1"]])
+        #expect(openPuts[1].status == 204)
+        #expect(openPuts[1].body.knew == [:])
+        #expect(server.storedPosition(slug: "vol-open", edition: "raw")?.slot == 15)
+        r2.close()
+    }
+
+    @Test("Finish omits knew on first send, keeps omitting after notConnectedToInternet, and carries turnKnew after networkConnectionLost")
+    func testFinishOmitsKnewOnFirstSendThenCarriesTurnKnewOnRetryAfterMayHaveArrived() async throws {
+        defer { cleanup() }
+        // Part 1: offline finish failing with notConnectedToInternet keeps mayHaveArrived = false,
+        // so first real send omits knew and replaces newer unknown server place (decision 4).
+        let volOffline = try addVolume("vol-finish-offline")
+        server.hold(slug: "vol-finish-offline", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let r1 = try await openReader(volOffline, edition: "raw", at: 10)
+        r1.close()
+
+        server.setPreFlightErrors(["PUT /api/works/vol-finish-offline/progress": .notConnectedToInternet])
+        env.markVolume(volOffline, completed: true)
+        await env.waitForPendingProgressSyncs()
+
+        let storedAfterNotConn = try #require(
+            try env.progressStore.fetchUnsyncedStoredProgress(volumeID: volOffline.id, editionKey: "raw")
+        )
+        #expect(storedAfterNotConn.metadata.mayHaveArrived == false)
+
+        // Another device moves to page 50 while offline.
+        server.hold(slug: "vol-finish-offline", edition: "raw", slot: 50, updated: localTime.addingTimeInterval(30), save: "w2")
+        server.setPreFlightErrors([:])
+        await env.syncPendingProgress()
+
+        let offlineFinishPuts = server.puts.filter { $0.slug == "vol-finish-offline" }
+        #expect(offlineFinishPuts.count == 1)
+        #expect(offlineFinishPuts[0].body.knew == nil)
+        #expect(offlineFinishPuts[0].body.save != nil)
+        #expect(offlineFinishPuts[0].status == 204)
+        #expect(server.storedPosition(slug: "vol-finish-offline", edition: "raw")?.isCompleted == true)
+
+        // Part 2: finish failing with networkConnectionLost flips mayHaveArrived = true on disk;
+        // after relaunch, retry carries turnKnew, gets 409 against another device's later w3, and persists offer.
+        let volUncertain = try addVolume("vol-finish-uncertain")
+        server.hold(slug: "vol-finish-uncertain", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let r2 = try await openReader(volUncertain, edition: "raw", at: 10)
+        r2.close()
+
+        server.setUnanswered(["PUT /api/works/vol-finish-uncertain/progress"], by: .failure(.networkConnectionLost))
+        env.markVolume(volUncertain, completed: true)
+        await env.waitForPendingProgressSyncs()
+
+        let storedAfterLost = try #require(
+            try env.progressStore.fetchUnsyncedStoredProgress(volumeID: volUncertain.id, editionKey: "raw")
+        )
+        #expect(storedAfterLost.metadata.mayHaveArrived == true)
+        #expect(storedAfterLost.metadata.turnKnew == ["raw": ["w1"]])
+
+        // Another device starts rereading (w3) after the finish landed.
+        server.setUnanswered([])
+        server.hold(slug: "vol-finish-uncertain", edition: "raw", slot: 5, updated: localTime.addingTimeInterval(120), save: "w3")
+
+        let nextLaunch = try await relaunched()
+        await nextLaunch.env.syncPendingProgress()
+
+        let uncertainPuts = server.puts.filter { $0.slug == "vol-finish-uncertain" }
+        #expect(uncertainPuts.count == 2)
+        #expect(uncertainPuts[0].body.knew == nil)
+        #expect(uncertainPuts[1].body.knew == ["raw": ["w1"]])
+        #expect(uncertainPuts[1].status == 409)
+        #expect(server.storedPosition(slug: "vol-finish-uncertain", edition: "raw")?.save == "w3")
+        #expect(try nextLaunch.env.progressStore.fetchPendingOffers(volumeID: volUncertain.id).first?.offeredPosition.pageIndex == 5)
+        await nextLaunch.env.storedPathRewrite?.value
+    }
+
+    @Test("Pre-upgrade row uses PR 1 comparison once, preserves exact bookLocator, then records server save id known")
+    func testPreUpgradeRowUsesPR1ComparisonOnceThenBecomesKnown() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("novel-pre", edition: "novel", mediaKind: .epub)
+        let exact = BookLocator(chapterIndex: 5, chapterProgress: 0.4, bookProgress: 100.0 / 199.0)
+        // Seed a pre-upgrade row (metadata == nil -> saveID == nil && turnKnew == nil).
+        try env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: volume.id,
+                editionKey: "novel",
+                pageIndex: 100,
+                totalPages: 200,
+                isCompleted: false,
+                updatedAt: localTime,
+                bookLocator: exact
+            ),
+            needsSync: true
+        )
+        server.hold(slug: "novel-pre", edition: "novel", slot: 100, updated: localTime.addingTimeInterval(1), save: "w1")
+
+        await env.syncPendingProgress()
+
+        #expect(server.puts.isEmpty)
+        #expect(try env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "novel")?.bookLocator == exact)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(try env.progressStore.buildTurnKnew(volumeID: volume.id)["novel"] == ["w1"])
+    }
+
+    @Test("Old server returning positions without save ids falls back to PR 1 and omits knew")
+    func testOldServerFallsBackToPR1AndOmitsKnew() async throws {
+        let oldHarness = try await CheckedPositionSaveTests(checkedSaves: false)
+        defer { oldHarness.cleanup() }
+        let volume = try oldHarness.addVolume("vol-old")
+        oldHarness.server.hold(slug: "vol-old", edition: "raw", slot: 10, updated: localTime.addingTimeInterval(-60))
+
+        let reader = try await oldHarness.openReader(volume, edition: "raw", at: 10)
+        reader.readerMoved(to: oldHarness.turn(volume, edition: "raw", to: 15))
+        await oldHarness.env.waitForPendingProgressSyncs()
+
+        #expect(oldHarness.server.puts.count == 1)
+        #expect(oldHarness.server.puts[0].body.knew == nil)
+        #expect(oldHarness.server.storedPosition(slug: "vol-old", edition: "raw")?.slot == 15)
+        reader.close()
+    }
+
+    @Test("Offline downloaded comic captures member-page anchor and survives renumbered chapters")
+    func testOfflineDownloadedComicCapturesAnchorAndSurvivesRenumberedChapters() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-chapters")
+        let initialSidecar = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Work", "reading": "rtl" },
+          "editions": {
+            "raw": {
+              "label": "Raw",
+              "members": [
+                { "path": "ch2.cbz", "sha256": "ch2", "pages": 20 }
+              ],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+        server.setCustomSidecar(initialSidecar, forSlug: "vol-chapters")
+        // Initial detail fetch persists taiyaku_edition_layouts.
+        _ = try await env.fetchTaiyakuWorkDetailThrowing(for: volume)
+
+        // Cold relaunch (empty workDetailCache) while offline.
+        let offlineLaunch = try await relaunched()
+        server.setPreFlightErrors([
+            "GET /api/works/vol-chapters": .notConnectedToInternet,
+            "GET /api/works/vol-chapters/progress": .notConnectedToInternet,
+            "PUT /api/works/vol-chapters/progress": .notConnectedToInternet,
+        ])
+        offlineLaunch.env.saveProgress(
+            ReadingProgress(
+                volumeID: volume.id,
+                editionKey: "raw",
+                pageIndex: 5,
+                totalPages: 20,
+                isCompleted: false,
+                updatedAt: Date()
+            ),
+            sourceID: source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await offlineLaunch.env.waitForPendingProgressSyncs()
+
+        let queued = try #require(
+            try offlineLaunch.env.progressStore.fetchUnsyncedStoredProgress(volumeID: volume.id, editionKey: "raw")
+        )
+        #expect(queued.metadata.anchor == MemberPageAnchor(sha256: "ch2", nth: 0, page: 5, half: nil))
+
+        // Server inserts a 10-page chapter 1 before chapter 2, then phone reconnects.
+        let renumberedSidecar = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Work", "reading": "rtl" },
+          "editions": {
+            "raw": {
+              "label": "Raw",
+              "members": [
+                { "path": "ch1.cbz", "sha256": "ch1", "pages": 10 },
+                { "path": "ch2.cbz", "sha256": "ch2", "pages": 20 }
+              ],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+        server.setCustomSidecar(renumberedSidecar, forSlug: "vol-chapters")
+        server.setPreFlightErrors([:])
+        await offlineLaunch.env.syncPendingProgress()
+
+        let put = try #require(server.puts.last)
+        #expect(put.status == 204)
+        #expect(put.body.at == TaiyakuMemberPageDTO(sha256: "ch2", nth: 0, page: 5, half: nil))
+        #expect(put.body.slot == 15)
+        await offlineLaunch.env.storedPathRewrite?.value
+    }
+
+    @Test("Permanent 404, missing edition, and empty edition clear needsSync while preserving local progress; 503 keeps waiting")
+    func testPermanent404AndEmptiedEditionClearNeedsSyncPreservingLocalProgress() async throws {
+        defer { cleanup() }
+        // 1. 404 on GET /api/works/vol-404-detail
+        let vDetail = try addVolume("vol-404-detail")
+        server.setStatus(404, for: ["GET /api/works/vol-404-detail"])
+        env.saveProgress(turn(vDetail, to: 12), sourceID: source.id, seriesID: vDetail.seriesID, debounceSync: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.progressStore.fetchProgress(volumeID: vDetail.id, editionKey: "raw")?.pageIndex == 12)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // 2. 404 on PUT /api/works/vol-404-put
+        let vPut = try addVolume("vol-404-put")
+        server.setStatus(404, for: ["PUT /api/works/vol-404-put/progress"])
+        env.saveProgress(turn(vPut, to: 22), sourceID: source.id, seriesID: vPut.seriesID, debounceSync: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.progressStore.fetchProgress(volumeID: vPut.id, editionKey: "raw")?.pageIndex == 22)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // 3. 404 on GET /api/works/vol-404-progress (pre-upgrade row triggers GET /progress)
+        let vGetProg = try addVolume("vol-404-progress")
+        server.setStatus(404, for: ["GET /api/works/vol-404-progress/progress"])
+        try env.progressStore.saveProgress(turn(vGetProg, to: 32), needsSync: true)
+        await env.syncPendingProgress()
+        #expect(try env.progressStore.fetchProgress(volumeID: vGetProg.id, editionKey: "raw")?.pageIndex == 32)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // 4. Missing edition after fresh detail fetch
+        let vMissingEd = try addVolume("vol-missing-ed", edition: "gone")
+        env.saveProgress(turn(vMissingEd, edition: "gone", to: 42), sourceID: source.id, seriesID: vMissingEd.seriesID, debounceSync: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.progressStore.fetchProgress(volumeID: vMissingEd.id, editionKey: "gone")?.pageIndex == 42)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // 5. Empty edition (totalPages == 0)
+        let vEmptyEd = try addVolume("vol-empty-ed")
+        server.setCustomSidecar(
+            """
+            {
+              "taiyaku": 1,
+              "work": { "title": "Work", "reading": "rtl" },
+              "editions": {
+                "raw": { "label": "Raw", "members": [], "spreads": [] }
+              },
+              "hub": "raw",
+              "alignments": []
+            }
+            """,
+            forSlug: "vol-empty-ed"
+        )
+        env.saveProgress(turn(vEmptyEd, to: 52), sourceID: source.id, seriesID: vEmptyEd.seriesID, debounceSync: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.progressStore.fetchProgress(volumeID: vEmptyEd.id, editionKey: "raw")?.pageIndex == 52)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // Subsequent syncPendingProgress makes 0 requests for all 5 cleared volumes.
+        let routes = RouteLog()
+        server.setOnRequest { routes.append($0) }
+        await env.syncPendingProgress()
+        #expect(routes.routes.isEmpty)
+
+        // 6. 503 on PUT keeps needsSync = 1.
+        let v503 = try addVolume("vol-503")
+        server.setFailing(["PUT /api/works/vol-503/progress"])
+        env.saveProgress(turn(v503, to: 62), sourceID: source.id, seriesID: v503.seriesID, debounceSync: false)
+        await env.waitForPendingProgressSyncs()
+        #expect(try env.progressStore.fetchUnsyncedProgress().map(\.volumeID) == [v503.id])
+
+        // 7. Source URL / credential change wipes persisted known saves and pending offers.
+        try env.progressStore.recordServerPositionKnown(
+            volumeID: v503.id,
+            sourceID: source.id,
+            editionKey: "raw",
+            saveID: "old-known",
+            seqFloor: 1
+        )
+        _ = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: source.name,
+            baseURL: source.baseURL,
+            sourceCredentials: .apiKey("new-key")
+        )
+        #expect(try env.progressStore.buildTurnKnew(volumeID: v503.id).isEmpty)
+        let resetPending = try #require(try env.progressStore.fetchUnsyncedStoredProgress(volumeID: v503.id, editionKey: "raw"))
+        #expect(resetPending.metadata.turnKnew == [:])
+    }
+
+    @Test("Cold relaunch direct open on a web-cleared volume drops waiting turn without resending")
+    func testColdRelaunchDirectOpenOnWebClearedVolumeDropsWaitingTurn() async throws {
+        defer { cleanup() }
+        let volume = try addVolume("vol-relaunch-clear")
+        server.hold(slug: "vol-relaunch-clear", edition: "raw", slot: 10, updated: localTime, save: "w1")
+        let initial = try await openReader(volume, edition: "raw", at: 10)
+        initial.close()
+
+        // Queue a waiting turn offline that carries confirmed w1 in turnKnew.
+        server.setPreFlightErrors(["PUT /api/works/vol-relaunch-clear/progress": .notConnectedToInternet])
+        env.saveProgress(
+            turn(volume, edition: "raw", to: 12),
+            sourceID: source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+        let putsBefore = server.puts.count
+
+        // Web marks the volume unread (GET /progress now answers 204 empty).
+        server.clear(slug: "vol-relaunch-clear")
+        server.setPreFlightErrors([:])
+
+        // Cold relaunch (fresh AppEnvironment with empty checkedSaveSources) opens the volume directly.
+        let nextLaunch = try await relaunched()
+        let freshVolume = try #require(try nextLaunch.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true))
+        let session = nextLaunch.env.makeReaderSession(volume: freshVolume, editionKey: "raw")
+        let reader = ReaderProgressSession(environment: nextLaunch.env, session: session)
+        reader.open()
+        let prepared = try await nextLaunch.env.prepareTaiyakuReader(
+            for: freshVolume,
+            currentEditions: session.editions,
+            explicitEditionKey: session.explicitEditionKey,
+            preferredMediaKind: session.preferredMediaKind
+        )
+        reader.show(turn(freshVolume, edition: "raw", to: prepared.resolvedPageIndex))
+        reader.opened(with: prepared)
+        await nextLaunch.env.waitForPendingProgressSyncs()
+
+        #expect(prepared.resolvedPageIndex == 0)
+        #expect(try nextLaunch.env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "raw") == nil)
+        #expect(try nextLaunch.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(server.puts.count == putsBefore)
+        #expect(server.storedPosition(slug: "vol-relaunch-clear", edition: "raw") == nil)
+        reader.close()
     }
 }

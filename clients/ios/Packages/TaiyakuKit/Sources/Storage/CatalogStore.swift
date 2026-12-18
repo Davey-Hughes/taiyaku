@@ -95,6 +95,18 @@ public struct CatalogStore: Sendable {
                 arguments: [id]
             )
             try db.execute(
+                sql: "DELETE FROM position_known_saves WHERE sourceID = ?",
+                arguments: [id]
+            )
+            try db.execute(
+                sql: "DELETE FROM pending_position_offers WHERE sourceID = ?",
+                arguments: [id]
+            )
+            try db.execute(
+                sql: "DELETE FROM taiyaku_edition_layouts WHERE sourceID = ?",
+                arguments: [id]
+            )
+            try db.execute(
                 sql: "DELETE FROM sources WHERE id = ?",
                 arguments: [id]
             )
