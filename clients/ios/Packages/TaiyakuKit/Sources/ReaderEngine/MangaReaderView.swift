@@ -78,6 +78,36 @@ public struct ReconciledReaderTarget: Equatable, Sendable {
     }
 }
 
+/// Resolves initial comic-reader arguments and consumes any initial reconciled target token on mount.
+public struct MangaReaderMountPlan: Equatable, Sendable {
+    public let editionKey: String?
+    public let pageIndex: Int
+    public let landAtEnd: Bool
+    public let consumedReconciledToken: UUID?
+
+    public static func resolve(
+        initialEditionKey: String?,
+        initialPage: Int,
+        landAtEnd: Bool,
+        reconciledTarget: ReconciledReaderTarget?
+    ) -> MangaReaderMountPlan {
+        MangaReaderMountPlan(
+            editionKey: reconciledTarget?.editionKey ?? initialEditionKey,
+            pageIndex: reconciledTarget?.pageIndex ?? initialPage,
+            landAtEnd: reconciledTarget?.landAtEnd ?? landAtEnd,
+            consumedReconciledToken: reconciledTarget?.token
+        )
+    }
+
+    public static func shouldApplyUpdate(
+        reconciledTarget: ReconciledReaderTarget?,
+        lastAppliedToken: UUID?
+    ) -> Bool {
+        guard let reconciledTarget else { return false }
+        return lastAppliedToken != reconciledTarget.token
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
 import Observation
@@ -196,12 +226,18 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> MangaReaderViewController {
-        let controller = MangaReaderViewController(
-            volume: volume,
-            editions: editions,
+        let mountPlan = MangaReaderMountPlan.resolve(
             initialEditionKey: initialEditionKey,
             initialPage: initialPage,
             landAtEnd: landAtEnd,
+            reconciledTarget: reconciledTarget
+        )
+        let controller = MangaReaderViewController(
+            volume: volume,
+            editions: editions,
+            initialEditionKey: mountPlan.editionKey,
+            initialPage: mountPlan.pageIndex,
+            landAtEnd: mountPlan.landAtEnd,
             preferences: initialPreferences,
             initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
             initialLandscapePagesByEdition: initialLandscapePagesByEdition,
@@ -213,6 +249,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
         controller.instantPageTurns = instantPageTurns
         controller.isActiveSession = isActiveSession
 
+        context.coordinator.lastAppliedReconciledToken = mountPlan.consumedReconciledToken
         context.coordinator.bridge = bridge
         bridge.controller = controller
         bridge.update(from: controller.currentSnapshot)
@@ -258,7 +295,10 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             onLandscapePagesChange: onLandscapePagesChange
         )
         if let reconciledTarget,
-           context.coordinator.lastAppliedReconciledToken != reconciledTarget.token
+           MangaReaderMountPlan.shouldApplyUpdate(
+               reconciledTarget: reconciledTarget,
+               lastAppliedToken: context.coordinator.lastAppliedReconciledToken
+           )
         {
             context.coordinator.lastAppliedReconciledToken = reconciledTarget.token
             uiViewController.applyReconciledPosition(
@@ -410,7 +450,13 @@ public struct MangaReaderView: View {
         self.onHUDVisibilityChange = onHUDVisibilityChange
         self.onDismiss = onDismiss
 
-        let resolvedEdition = editions.first(where: { $0.key == initialEditionKey })
+        let mountPlan = MangaReaderMountPlan.resolve(
+            initialEditionKey: initialEditionKey,
+            initialPage: initialPage,
+            landAtEnd: landAtEnd,
+            reconciledTarget: reconciledTarget
+        )
+        let resolvedEdition = editions.first(where: { $0.key == mountPlan.editionKey })
             ?? editions.first(where: { $0.isDefault })
             ?? editions.first
         let resolvedEditionKey = resolvedEdition?.key ?? "default"
@@ -430,9 +476,9 @@ public struct MangaReaderView: View {
             regroupBreakpoints: resolvedBreakpoints
         )
 
-        let resolvedInitialPage = (landAtEnd && resolvedPageCount > 0)
+        let resolvedInitialPage = (mountPlan.landAtEnd && resolvedPageCount > 0)
             ? resolvedPageCount - 1
-            : max(0, initialPage)
+            : max(0, mountPlan.pageIndex)
         let initialSnapshot = ReaderSnapshot(
             editionKey: resolvedEditionKey,
             editionLabel: resolvedEdition?.label ?? volume.title,

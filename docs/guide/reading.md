@@ -160,15 +160,18 @@ bookmark where you were reading. If you scroll the text, turn a page, or go
 to a different place with the panel open, the reader keeps and saves your
 new position even if the font is still loading.
 
-If another device or browser tab saved a newer place in this edition or
-finished the volume while the reader is open, your next save keeps that place
-on the server and shows a banner (`Continue from page …`, `Continue from …%`, or
-`Finished on another device. Go to the last page`). While the banner is open,
-nothing is saved; choose it to go there without overwriting the server (opening
-that edition's last page when finished in another edition), or close it, turn a
-page, or start a fresh scroll in scroll mode to stay where you are and save
-your place instead. When a volume is marked unread elsewhere, turning a page
-resends your current place automatically.
+If another device or browser tab saved a place you have not seen in this
+edition or finished another edition of the volume while the reader is open,
+your next save keeps the server's position and shows the banner on the web or
+offer pill in the iOS app (`Continue from page …`, `Continue from …%`, or
+`Finished on another device. Go to the last page`). While the offer is open,
+nothing is saved; choose it to go there without overwriting the server
+(switching editions — and comic or book mode on iOS when a volume holds both —
+to open the finished edition's last page), or close it, turn a page, start a
+fresh scroll in scroll mode, or move to the next volume to stay where you are
+and save your place instead. When a volume is marked unread elsewhere, an open
+reader resends its current place automatically on the next save, whereas an
+offline waiting turn in a closed iOS reader is dropped when it reconnects.
 
 In the series header, an administrator can open **Cover** and choose
 **Upload cover** or **Replace cover** to set artwork for the series.

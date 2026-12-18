@@ -1813,6 +1813,63 @@ struct TaiyakuAPITests {
         #expect(endPayload.knew == nil)
     }
 
+    @Test func testProgressPayloadFallbackSlotOmitsStaleAnchorOverride() throws {
+        let initialEdition = TaiyakuSidecarEdition(
+            label: "Raw",
+            members: [
+                TaiyakuMember(path: "ch1.cbz", sha256: "ch1-old", pages: 10),
+                TaiyakuMember(path: "ch2.cbz", sha256: "ch2-old", pages: 10),
+            ]
+        )
+        let capturedMid = try #require(initialEdition.memberPage(forSlot: 14, reading: .rtl))
+        let capturedEnd = try #require(initialEdition.memberPage(forSlot: 19, reading: .rtl))
+
+        // Server repacks chapter 2 with a new digest so the stored anchor no longer resolves.
+        let repackedDetail = TaiyakuWorkDetail(
+            work: TaiyakuWorkInfo(title: "Test", reading: .rtl),
+            editions: [
+                "raw": TaiyakuSidecarEdition(
+                    label: "Raw",
+                    members: [
+                        TaiyakuMember(path: "ch1.cbz", sha256: "ch1-old", pages: 10),
+                        TaiyakuMember(path: "ch2.cbz", sha256: "ch2-new", pages: 10),
+                    ]
+                ),
+            ],
+            hub: "raw"
+        )
+
+        let midPayload = try #require(
+            repackedDetail.progressPayload(
+                editionKey: "raw",
+                pageIndex: 14,
+                isCompleted: false,
+                anchorOverride: capturedMid,
+                save: "p1",
+                knew: ["raw": ["w1"]]
+            )
+        )
+        let expectedMid = TaiyakuMemberPageDTO(sha256: "ch2-new", nth: 0, page: 4, half: nil)
+        #expect(midPayload.slot == 14)
+        #expect(midPayload.at == expectedMid)
+        #expect(midPayload.end == nil)
+
+        let endPayload = try #require(
+            repackedDetail.progressPayload(
+                editionKey: "raw",
+                pageIndex: 19,
+                isCompleted: true,
+                anchorOverride: capturedEnd,
+                save: "p2",
+                knew: nil
+            )
+        )
+        let expectedEnd = TaiyakuMemberPageDTO(sha256: "ch2-new", nth: 0, page: 9, half: nil)
+        #expect(endPayload.slot == 19)
+        #expect(endPayload.at == expectedEnd)
+        #expect(endPayload.end == TaiyakuEndObservationDTO(kind: "comic", at: expectedEnd))
+    }
+
     @Test func testPercentEncodedURLsAndRemotePageProvider() async throws {
         let pngData = try makePNGData(width: 16, height: 24)
         let (session, host, cleanup) = makeMockSession { request in

@@ -49,6 +49,7 @@ final class ProgressServerStub: @unchecked Sendable {
     private var preFlightErrors: [String: URLError.Code] = [:]
     private var unansweredRoutes: [String: LostAnswer] = [:]
     private var nextPutOvertakenSlugs: Set<String> = []
+    private var rejectStalePutAnchor = false
     private var customSidecarBySlug: [String: String] = [:]
     private var recordedPuts: [Put] = []
     private var recordedOverwrites: [Overwrite] = []
@@ -158,6 +159,11 @@ final class ProgressServerStub: @unchecked Sendable {
         lock.withLock { _ = nextPutOvertakenSlugs.insert(slug) }
     }
 
+    /// Rejects any `PUT` carrying an `at` anchor that does not resolve in the current sidecar with HTTP 404.
+    func setRejectStalePutAnchor(_ reject: Bool) {
+        lock.withLock { rejectStalePutAnchor = reject }
+    }
+
     func setCustomSidecar(_ json: String?, forSlug slug: String) {
         lock.withLock { customSidecarBySlug[slug] = json }
     }
@@ -251,6 +257,15 @@ final class ProgressServerStub: @unchecked Sendable {
             let data = try #require(AppUITestURLProtocol.readBody(from: request))
             let body = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: data)
             let outcome: (status: Int, json: String) = lock.withLock {
+                if rejectStalePutAnchor, let at = body.at {
+                    let sidecarJSON = customSidecarBySlug[slug] ?? Self.sidecar
+                    if let detail = try? JSONDecoder().decode(TaiyakuWorkDetail.self, from: Data(sidecarJSON.utf8)),
+                       detail.editions[body.edition]?.slotIndex(forAnchor: at, reading: detail.work.reading) == nil
+                    {
+                        recordedPuts.append(Put(slug: slug, body: body, status: 404))
+                        return (404, "")
+                    }
+                }
                 let held = positions[slug] ?? [:]
                 let ordered = held.map { (edition: $0.key, position: $0.value) }
                     .sorted { $0.position.order > $1.position.order }
@@ -339,6 +354,9 @@ final class ProgressServerStub: @unchecked Sendable {
                     order: order
                 )
                 return (204, "")
+            }
+            if outcome.status == 404 {
+                return respond(url, 404)
             }
             if outcome.status == 409 {
                 return respond(url, 409, outcome.json)
@@ -4333,10 +4351,10 @@ final class CheckedPositionSaveTests {
         server.hold(slug: "vol-1", edition: "raw", slot: 10, updated: localTime, save: "w1")
 
         let reader = try await openReader(volume, edition: "raw", at: 10)
-        // Opening at "raw" seeds "raw" (w1) and older "en" (e1).
+        // Opening at "raw" seeds "raw" (w1) without marking unseen "en" (e1) known.
         let seeded = try env.progressStore.buildTurnKnew(volumeID: volume.id)
         #expect(seeded["raw"] == ["w1"])
-        #expect(seeded["en"] == ["e1"])
+        #expect(seeded["en"] == nil)
 
         reader.readerMoved(to: turn(volume, edition: "raw", to: 11))
         await env.waitForPendingProgressSyncs()
@@ -4344,7 +4362,7 @@ final class CheckedPositionSaveTests {
         #expect(server.puts.count == 1)
         let firstSave = try #require(server.puts[0].body.save)
         #expect(PositionSaveID.isValid(firstSave))
-        #expect(server.puts[0].body.knew == ["raw": ["w1"], "en": ["e1"]])
+        #expect(server.puts[0].body.knew == ["raw": ["w1"]])
         #expect(server.puts[0].status == 204)
 
         reader.readerMoved(to: turn(volume, edition: "raw", to: 12))
@@ -4353,7 +4371,7 @@ final class CheckedPositionSaveTests {
         #expect(server.puts.count == 2)
         let secondSave = try #require(server.puts[1].body.save)
         #expect(secondSave != firstSave)
-        #expect(server.puts[1].body.knew == ["raw": [firstSave], "en": ["e1"]])
+        #expect(server.puts[1].body.knew == ["raw": [firstSave]])
         #expect(server.puts[1].status == 204)
         #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
         reader.close()

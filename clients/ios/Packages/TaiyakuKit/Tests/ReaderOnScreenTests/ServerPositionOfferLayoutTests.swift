@@ -384,6 +384,129 @@ extension ReaderOnScreenTests {
             #expect(reader.currentSnapshot.chapterIndex == max(0, secondArchive.spine.count - 1))
             #expect(emittedProgress.isEmpty)
         }
+
+        @Observable
+        final class ComicMountModel {
+            var latestReported: ReadingProgress?
+            var showHUDToggleCount = 0
+        }
+
+        private struct ComicMountHost: View {
+            let volume: Volume
+            let editions: [Edition]
+            let reconciledTarget: ReconciledReaderTarget
+            let model: ComicMountModel
+            let onProgress: @MainActor (ReadingProgress, TimeInterval) -> Void
+
+            var body: some View {
+                let _ = model.showHUDToggleCount
+                let _ = model.latestReported
+                MangaReaderView(
+                    volume: volume,
+                    editions: editions,
+                    initialEditionKey: reconciledTarget.editionKey,
+                    initialPage: reconciledTarget.pageIndex,
+                    landAtEnd: false,
+                    reconciledTarget: reconciledTarget,
+                    providerFactory: { _ in StubProvider(pageCount: 20) },
+                    onProgressChange: onProgress
+                )
+            }
+        }
+
+        @Test
+        func mangaFirstMountConsumesReconciledTargetWithoutSnapBack() async throws {
+            let comicEd = Edition(
+                id: "v1:raw", key: "raw", label: "Raw", pageCount: 20, isDefault: true, mediaKind: .comic, volumeID: "v1"
+            )
+            let volume = Volume(
+                id: "v1", sourceID: "s1", seriesID: "ser1", title: "Mixed", mediaKind: .comic, editions: [comicEd]
+            )
+            // Case A: stepping back before SwiftUI's first updateUIViewController pass must not snap back to page 19.
+            do {
+                let target = ReconciledReaderTarget(
+                    editionKey: "raw",
+                    pageIndex: 19,
+                    landAtEnd: true,
+                    bookProgress: nil
+                )
+                let model = ComicMountModel()
+                var emittedProgress: [ReadingProgress] = []
+                let view = ComicMountHost(
+                    volume: volume,
+                    editions: [comicEd],
+                    reconciledTarget: target,
+                    model: model,
+                    onProgress: { progress, _ in
+                        emittedProgress.append(progress)
+                        model.latestReported = progress
+                    }
+                )
+                let (window, hosting) = show(view, size: Self.portrait)
+                defer { window.isHidden = true }
+                hosting.view.setNeedsLayout()
+                hosting.view.layoutIfNeeded()
+                CATransaction.flush()
+
+                let reader = try #require(controller(MangaReaderViewController.self, in: hosting))
+                #expect(reader.currentSnapshot.currentPageIndex == 19)
+                #expect(emittedProgress.isEmpty)
+
+                // Step back immediately after mount before updateUIViewController runs.
+                reader.beginTurn()
+                reader.stepBackward(animated: false)
+                #expect(reader.currentSnapshot.currentPageIndex == 18)
+                model.showHUDToggleCount += 1
+                try await settle(hosting)
+
+                #expect(emittedProgress.count == 1)
+                #expect(emittedProgress[0].pageIndex == 18)
+                #expect(reader.currentSnapshot.currentPageIndex == 18)
+            }
+
+            // Case B: switching from EPUB (session.landAtEnd == false) to a comic edition whose pageCount was 0
+            // (target.pageIndex == 0, target.landAtEnd == true) must mount on the comic's last page immediately.
+            do {
+                let unhydratedEd = Edition(
+                    id: "v1:raw", key: "raw", label: "Raw", pageCount: 0, isDefault: true, mediaKind: .comic, volumeID: "v1"
+                )
+                let target = ReconciledReaderTarget(
+                    editionKey: "raw",
+                    pageIndex: 0,
+                    landAtEnd: true,
+                    bookProgress: nil
+                )
+                let model = ComicMountModel()
+                var emittedProgress: [ReadingProgress] = []
+                let view = ComicMountHost(
+                    volume: volume,
+                    editions: [unhydratedEd],
+                    reconciledTarget: target,
+                    model: model,
+                    onProgress: { progress, _ in
+                        emittedProgress.append(progress)
+                        model.latestReported = progress
+                    }
+                )
+                let (window, hosting) = show(view, size: Self.portrait)
+                defer { window.isHidden = true }
+                hosting.view.setNeedsLayout()
+                hosting.view.layoutIfNeeded()
+                CATransaction.flush()
+
+                let reader = try #require(controller(MangaReaderViewController.self, in: hosting))
+                #expect(reader.currentSnapshot.currentPageIndex == 19)
+                #expect(emittedProgress.isEmpty)
+
+                reader.beginTurn()
+                reader.stepBackward(animated: false)
+                model.showHUDToggleCount += 1
+                try await settle(hosting)
+
+                #expect(emittedProgress.count == 1)
+                #expect(reader.currentSnapshot.currentPageIndex == 18)
+            }
+        }
     }
 }
 #endif

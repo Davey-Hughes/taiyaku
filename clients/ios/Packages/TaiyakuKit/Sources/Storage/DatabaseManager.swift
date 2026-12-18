@@ -501,6 +501,15 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v13_pending_offer_seq_floor") { db in
+            let offerColumns = Set(try db.columns(in: "pending_position_offers").map(\.name))
+            if !offerColumns.contains("seqFloor") {
+                try db.alter(table: "pending_position_offers") { t in
+                    t.add(column: "seqFloor", .integer).notNull().defaults(to: 0)
+                }
+            }
+        }
+
         return migrator
     }
 }

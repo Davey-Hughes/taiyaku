@@ -276,7 +276,8 @@ struct PositionSaveStorageTests {
             answerPositions: [
                 PositionSaveAnswerEntry(edition: "en", saveID: "w2"),
                 PositionSaveAnswerEntry(edition: "raw", saveID: "w1"),
-            ]
+            ],
+            seqFloor: 42
         )
 
         do {
@@ -492,5 +493,184 @@ struct PositionSaveStorageTests {
         #expect(untouchedB.metadata.saveID == "orig-save-b")
         #expect(untouchedB.metadata.turnKnew == ["raw": ["old-b"]])
         #expect(untouchedB.metadata.mayHaveArrived == true)
+    }
+
+    @Test func testDeleteSourceAndClearCheckedSaveStateCleanAllOrphansWithoutWildcardLeak() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progress = ProgressStore(database: db)
+        let downloads = DownloadStore(database: db)
+
+        // Underscore in src_a would match srcXa under an unescaped SQL LIKE pattern.
+        let srcA = Source(id: "src_a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
+        let srcXA = Source(id: "srcXa", kind: .taiyaku, name: "XA", baseURL: URL(string: "https://xa.example")!)
+        try catalog.upsertSources([srcA, srcXA])
+
+        let seriesA = Series(id: "src_a:series:1", sourceID: srcA.id, title: "Series A")
+        let liveA = Volume(id: "src_a:work:live", sourceID: srcA.id, seriesID: seriesA.id, title: "Live A", remoteWorkID: 1)
+        let seriesXA = Series(id: "srcXa:series:1", sourceID: srcXA.id, title: "Series XA")
+        let liveXA = Volume(id: "srcXa:work:live", sourceID: srcXA.id, seriesID: seriesXA.id, title: "Live XA", remoteWorkID: 2)
+        try catalog.upsertCatalog(sourceID: srcA.id, series: [seriesA], volumes: [liveA])
+        try catalog.upsertCatalog(sourceID: srcXA.id, series: [seriesXA], volumes: [liveXA])
+
+        let srcAVolumes = [
+            "src_a:work:live",
+            "src_a:work:pruned",
+            "src_a:vol:pruned",
+            "opds-legacy-hash-a",
+        ]
+        let srcXAVolumes = [
+            "srcXa:work:live",
+            "srcXa:work:pruned",
+            "srcXa:vol:pruned",
+            "opds-legacy-hash-xa",
+        ]
+
+        try downloads.enqueue(
+            sourceID: srcA.id,
+            volumeID: "opds-legacy-hash-a",
+            editionKey: "default",
+            remoteURL: URL(string: "https://a.example/file.cbz")
+        )
+        try downloads.enqueue(
+            sourceID: srcXA.id,
+            volumeID: "opds-legacy-hash-xa",
+            editionKey: "default",
+            remoteURL: URL(string: "https://xa.example/file.cbz")
+        )
+
+        let layout = PersistedEditionLayout(isRTL: true, members: [PersistedEditionMember(sha256: "s", pages: 10)])
+        for (sourceID, volIDs) in [(srcA.id, srcAVolumes), (srcXA.id, srcXAVolumes)] {
+            for (index, volID) in volIDs.enumerated() {
+                try progress.saveProgress(
+                    ReadingProgress(volumeID: volID, editionKey: "raw", pageIndex: index + 1, totalPages: 10),
+                    needsSync: true,
+                    metadata: PendingProgressSaveMetadata(
+                        saveID: "orig-\(sourceID)-\(index)",
+                        turnKnew: ["raw": ["old-\(sourceID)-\(index)"]],
+                        mayHaveArrived: true,
+                        saveSeq: Int64(index + 1)
+                    )
+                )
+                try progress.recordServerPositionKnown(
+                    volumeID: volID,
+                    sourceID: sourceID,
+                    editionKey: "raw",
+                    saveID: "known-\(sourceID)-\(index)",
+                    seqFloor: 0
+                )
+                try progress.savePendingOffer(
+                    PendingPositionOffer(
+                        volumeID: volID,
+                        sourceID: sourceID,
+                        refusedEditionKey: "raw",
+                        offeredPosition: ReadingProgress(volumeID: volID, editionKey: "raw", pageIndex: 5, totalPages: 10),
+                        offeredSaveID: "offer-\(sourceID)-\(index)",
+                        answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "offer-\(sourceID)-\(index)")]
+                    )
+                )
+                try progress.saveEditionLayouts(["raw": layout], volumeID: volID, sourceID: sourceID)
+                try catalog.upsertPendingLibraryMark(
+                    PendingLibraryMark(
+                        volumeID: volID,
+                        sourceID: sourceID,
+                        remoteWorkID: Int64(100 + index),
+                        action: .read,
+                        updatedAt: Date()
+                    )
+                )
+            }
+        }
+
+        // Credential/URL swap cleanup resets all pending rows for src_a (including :vol: and downloads-backed rows)
+        // without leaking across underscore wildcard into srcXa.
+        try progress.clearCheckedSaveState(forSourceID: srcA.id, resetPendingKnewToEmpty: true)
+        for (index, volID) in srcAVolumes.enumerated() {
+            #expect(try progress.buildTurnKnew(volumeID: volID).isEmpty)
+            #expect(try progress.fetchPendingOffers(volumeID: volID).isEmpty)
+            #expect(try progress.fetchEditionLayout(volumeID: volID, editionKey: "raw") == nil)
+            let pending = try #require(try progress.fetchUnsyncedStoredProgress(volumeID: volID, editionKey: "raw"))
+            #expect(pending.metadata.turnKnew == [:])
+            #expect(pending.metadata.saveID != "orig-\(srcA.id)-\(index)")
+        }
+        for (index, volID) in srcXAVolumes.enumerated() {
+            #expect(try progress.buildTurnKnew(volumeID: volID) == ["raw": ["known-\(srcXA.id)-\(index)"]])
+            #expect(try progress.fetchPendingOffers(volumeID: volID).count == 1)
+            #expect(try progress.fetchEditionLayout(volumeID: volID, editionKey: "raw") == layout)
+            let pending = try #require(try progress.fetchUnsyncedStoredProgress(volumeID: volID, editionKey: "raw"))
+            #expect(pending.metadata.saveID == "orig-\(srcXA.id)-\(index)")
+            #expect(pending.metadata.turnKnew == ["raw": ["old-\(srcXA.id)-\(index)"]])
+        }
+
+        // Re-seed checked-save rows on src_a's orphaned volumes before testing deleteSource.
+        for (index, volID) in srcAVolumes.enumerated() {
+            try progress.recordServerPositionKnown(
+                volumeID: volID,
+                sourceID: srcA.id,
+                editionKey: "raw",
+                saveID: "reseeded-\(index)",
+                seqFloor: 0
+            )
+            try progress.saveEditionLayouts(["raw": layout], volumeID: volID, sourceID: srcA.id)
+        }
+
+        try catalog.deleteSource(id: srcA.id)
+
+        for volID in srcAVolumes {
+            #expect(try progress.fetchProgress(volumeID: volID).isEmpty)
+            #expect(try progress.buildTurnKnew(volumeID: volID).isEmpty)
+            #expect(try progress.fetchPendingOffers(volumeID: volID).isEmpty)
+            #expect(try progress.fetchEditionLayout(volumeID: volID, editionKey: "raw") == nil)
+        }
+        #expect(try catalog.fetchPendingLibraryMarks(sourceID: srcA.id).isEmpty)
+        #expect(try downloads.fetchAll().map(\.sourceID) == [srcXA.id])
+
+        // All srcXa rows across every table remain intact.
+        for (index, volID) in srcXAVolumes.enumerated() {
+            #expect(try progress.fetchProgress(volumeID: volID).count == 1)
+            #expect(try progress.buildTurnKnew(volumeID: volID) == ["raw": ["known-\(srcXA.id)-\(index)"]])
+            #expect(try progress.fetchPendingOffers(volumeID: volID).count == 1)
+            #expect(try progress.fetchEditionLayout(volumeID: volID, editionKey: "raw") == layout)
+        }
+        #expect(try catalog.fetchPendingLibraryMarks(sourceID: srcXA.id).count == srcXAVolumes.count)
+    }
+
+    @Test func testRecordServerPositionKnownPreservesIsOwnAndNewerUnconfirmedOwn() throws {
+        let db = try DatabaseManager.inMemory()
+        let store = ProgressStore(database: db)
+        let volumeID = "tyk-1:work:vol-1"
+        let sourceID = "tyk-1"
+
+        // 1. Existing confirmed own save keeps isOwn = 1 and its original seq when observed later.
+        try store.recordOwnSaveConfirmed(volumeID: volumeID, sourceID: sourceID, editionKey: "raw", saveID: "own-2", seq: 2)
+        try store.recordServerPositionKnown(volumeID: volumeID, sourceID: sourceID, editionKey: "raw", saveID: "own-2", seqFloor: 5)
+
+        let ctxFrom1 = try store.fetchRefusalContext(volumeID: volumeID, saveSeq: 1, excludingSaveID: "older-1")
+        #expect(ctxFrom1.laterOwn == ["own-2"])
+        let ctxFrom2 = try store.fetchRefusalContext(volumeID: volumeID, saveSeq: 2, excludingSaveID: "turn-2")
+        #expect(ctxFrom2.laterOwn.isEmpty)
+
+        // 2. Unconfirmed own save observed on server promotes to confirmed while preserving isOwn = 1 and original seq.
+        try store.recordOwnSaveSent(volumeID: volumeID, sourceID: sourceID, editionKey: "fr", saveID: "own-fr-3", seq: 3)
+        try store.recordServerPositionKnown(volumeID: volumeID, sourceID: sourceID, editionKey: "fr", saveID: "own-fr-3", seqFloor: 7)
+
+        let ctxFr = try store.fetchRefusalContext(volumeID: volumeID, saveSeq: 2, excludingSaveID: "older-fr")
+        #expect(ctxFr.laterOwn.contains("own-fr-3"))
+        let ctxFrSame = try store.fetchRefusalContext(volumeID: volumeID, saveSeq: 3, excludingSaveID: "turn-fr-3")
+        #expect(!ctxFrSame.laterOwn.contains("own-fr-3"))
+
+        // 3. Recording server position at seqFloor deletes unconfirmed_own <= seqFloor while keeping > seqFloor.
+        try store.recordOwnSaveSent(volumeID: volumeID, sourceID: sourceID, editionKey: "en", saveID: "u-1", seq: 1)
+        try store.recordOwnSaveSent(volumeID: volumeID, sourceID: sourceID, editionKey: "en", saveID: "u-2", seq: 2)
+        try store.recordOwnSaveSent(volumeID: volumeID, sourceID: sourceID, editionKey: "en", saveID: "u-4", seq: 4)
+        try store.recordServerPositionKnown(volumeID: volumeID, sourceID: sourceID, editionKey: "en", saveID: "srv-en", seqFloor: 2)
+
+        #expect(try store.buildTurnKnew(volumeID: volumeID)["en"] == ["srv-en", "u-4"])
+
+        // 4. Stale seqFloor does not overwrite a newer confirmed save.
+        try store.recordOwnSaveConfirmed(volumeID: volumeID, sourceID: sourceID, editionKey: "en", saveID: "own-en-6", seq: 6)
+        try store.recordServerPositionKnown(volumeID: volumeID, sourceID: sourceID, editionKey: "en", saveID: "stale-srv", seqFloor: 3)
+
+        #expect(try store.buildTurnKnew(volumeID: volumeID)["en"] == ["own-en-6"])
     }
 }

@@ -574,16 +574,17 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
         if let anchorOverride {
             if let anchoredSlot = edition.slotIndex(forAnchor: anchorOverride, reading: work.reading) {
                 slot = anchoredSlot
+                at = anchorOverride
             } else if let fallbackSlot = edition.slotIndex(
                 forPage: targetPageIndex,
                 isCompleted: isCompleted,
                 reading: work.reading
             ) {
                 slot = fallbackSlot
+                at = edition.memberPage(forSlot: fallbackSlot, reading: work.reading)
             } else {
                 return nil
             }
-            at = anchorOverride
         } else {
             guard let computedSlot = edition.slotIndex(
                 forPage: targetPageIndex,
