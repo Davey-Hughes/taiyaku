@@ -97,6 +97,7 @@ private final class MockDirectionServer: @unchecked Sendable {
     var baseURL: URL { URL(string: "https://\(host)")! }
 
     private var tokenToUserID: [String: Int]
+    private var noAuthUserID: Int?
     private var entriesByUser: [Int: [DirectionTarget: StoredEntry]] = [:]
     private var writerSequenceByUser: [Int: [String: Int64]] = [:]
     private var supportsReadingDirection: Bool
@@ -116,11 +117,15 @@ private final class MockDirectionServer: @unchecked Sendable {
     init(
         host: String = "dir-sync-\(UUID().uuidString.lowercased()).example",
         tokenToUserID: [String: Int] = [:],
-        supportsReadingDirection: Bool = true
+        noAuthUserID: Int? = nil,
+        supportsReadingDirection: Bool = true,
+        supportsMeEndpoint: Bool = true
     ) {
         self.host = host
         self.tokenToUserID = tokenToUserID
+        self.noAuthUserID = noAuthUserID
         self.supportsReadingDirection = supportsReadingDirection
+        self.supportsMeEndpoint = supportsMeEndpoint
         CoordinatorMockURLProtocol.register(host: host) { [weak self] request, body in
             guard let self else {
                 throw URLError(.cancelled)
@@ -250,6 +255,9 @@ private final class MockDirectionServer: @unchecked Sendable {
         let resolvedUserID: Int? = lock.withLock {
             if let auth, let id = tokenToUserID[auth] {
                 return id
+            }
+            if auth == nil, let noAuthUserID {
+                return noAuthUserID
             }
             return nil
         }
@@ -1375,5 +1383,469 @@ struct DirectionCoordinatorTests {
             #expect(server.serverSnapshot(userID: 7)[.series(44)] == .ltr)
             #expect(server.putWrites(forUserID: 7).contains { $0.target == .series(44) && $0.seed == true })
         }
+    }
+
+    @Test @MainActor func directionMistypedPasswordCorrectionUploadsLocalChoice() async throws {
+        let wrongBasic = SourceCredentials.basic(username: "reader", password: "wrong")
+        let rightBasic = SourceCredentials.basic(username: "reader", password: "right")
+        let wrongKey = SourceCredentials.apiKey("tyk_wrong")
+        let rightKey = SourceCredentials.apiKey("tyk_right")
+        let userBKey = SourceCredentials.apiKey("tyk_user_b")
+
+        let server = MockDirectionServer(
+            tokenToUserID: [
+                rightBasic.authorizationHeaderValue: 7,
+                rightKey.authorizationHeaderValue: 7,
+                userBKey.authorizationHeaderValue: 8,
+            ],
+            supportsReadingDirection: true
+        )
+        defer { server.unregister() }
+
+        let db = try DatabaseManager.inMemory()
+        let (defaults, cleanup) = makeEphemeralDefaults()
+        defer { cleanup() }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: InMemoryCredentialProvider(),
+            userDefaults: defaults,
+            urlSession: server.makeSession()
+        )
+        env.directionCoordinator.autoSyncOnEdit = false
+
+        // 1. Mistyped basic password -> 401 -> local edit -> corrected password -> sync uploads choice.
+        let basicSource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "Basic",
+            baseURL: server.baseURL,
+            sourceCredentials: wrongBasic,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: basicSource)
+        #expect(env.directionCoordinator.isLocalOnly(basicSource) == false)
+
+        try env.directionCoordinator.set(.ltr, for: .series(15), source: basicSource)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(15)), source: basicSource).override == .ltr)
+
+        let correctedBasic = try await env.saveSource(
+            existingID: basicSource.id,
+            kind: .taiyaku,
+            name: "Basic",
+            baseURL: server.baseURL,
+            sourceCredentials: rightBasic,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(15)), source: correctedBasic).override == .ltr)
+
+        await env.directionCoordinator.sync(source: correctedBasic)
+        #expect(server.serverSnapshot(userID: 7)[.series(15)] == .ltr)
+        #expect(server.putWrites(forUserID: 7).contains { $0.target == .series(15) && $0.direction == .ltr && !$0.seed })
+
+        // 2. Mistyped API key -> 401 -> local edit -> corrected API key -> sync uploads choice.
+        let keySource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "Key",
+            baseURL: server.baseURL,
+            sourceCredentials: wrongKey,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: keySource)
+        try env.directionCoordinator.set(.ltr, for: .series(16), source: keySource)
+
+        let correctedKey = try await env.saveSource(
+            existingID: keySource.id,
+            kind: .taiyaku,
+            name: "Key",
+            baseURL: server.baseURL,
+            sourceCredentials: rightKey,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(16)), source: correctedKey).override == .ltr)
+
+        await env.directionCoordinator.sync(source: correctedKey)
+        #expect(server.serverSnapshot(userID: 7)[.series(16)] == .ltr)
+
+        // 3. Verified User A pre-detection edit (after /api/me succeeded, before capability detection)
+        //    must stay hidden and never leak to User B after credential replacement.
+        server.setForcedDirectionStatus(500)
+        let isolatedSource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "Isolated",
+            baseURL: server.baseURL,
+            sourceCredentials: rightKey,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: isolatedSource)
+        try env.directionCoordinator.set(.ltr, for: .series(17), source: isolatedSource)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(17)), source: isolatedSource).override == .ltr)
+
+        let switchedToUserB = try await env.saveSource(
+            existingID: isolatedSource.id,
+            kind: .taiyaku,
+            name: "Isolated",
+            baseURL: server.baseURL,
+            sourceCredentials: userBKey,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(17)), source: switchedToUserB).override == nil)
+
+        server.setForcedDirectionStatus(nil)
+        await env.directionCoordinator.sync(source: switchedToUserB)
+        #expect(server.serverSnapshot(userID: 8)[.series(17)] == nil)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(17)), source: switchedToUserB).override == nil)
+    }
+
+    @Test @MainActor func directionSameUsernamePasswordUpdatePreservesOfflineWhileReplacementHides() async throws {
+        let basicOld = SourceCredentials.basic(username: "reader", password: "old")
+        let basicNew = SourceCredentials.basic(username: "reader", password: "new")
+        let basicUserB = SourceCredentials.basic(username: "other", password: "pass")
+        let apiKeyUserA = SourceCredentials.apiKey("tyk_user_a")
+        let emptyUserKeyA = SourceCredentials.basic(username: "", password: "tyk_empty_a")
+        let emptyUserKeyB = SourceCredentials.basic(username: "", password: "tyk_empty_b")
+
+        let server = MockDirectionServer(
+            tokenToUserID: [
+                basicOld.authorizationHeaderValue: 7,
+                basicNew.authorizationHeaderValue: 7,
+                apiKeyUserA.authorizationHeaderValue: 7,
+                emptyUserKeyA.authorizationHeaderValue: 7,
+                basicUserB.authorizationHeaderValue: 8,
+                emptyUserKeyB.authorizationHeaderValue: 8,
+            ],
+            supportsReadingDirection: true
+        )
+        defer { server.unregister() }
+
+        server.seedServerEntry(userID: 7, target: .global, direction: .rtl, revision: 1)
+        server.seedServerEntry(userID: 7, target: .series(55), direction: .ltr, revision: 1)
+        server.seedServerEntry(userID: 8, target: .global, direction: .rtl, revision: 1)
+
+        let db = try DatabaseManager.inMemory()
+        let (defaults, cleanup) = makeEphemeralDefaults()
+        defer { cleanup() }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: InMemoryCredentialProvider(),
+            userDefaults: defaults,
+            urlSession: server.makeSession()
+        )
+        env.directionCoordinator.autoSyncOnEdit = false
+
+        let source = try await env.saveSource(
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: server.baseURL,
+            sourceCredentials: basicOld,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: source)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: source).override == .ltr)
+
+        // Go offline and update password for the same basic-auth username.
+        server.setForcedError(.notConnectedToInternet)
+        let updatedSameUser = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: server.baseURL,
+            sourceCredentials: basicNew,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: updatedSameUser).override == .ltr)
+
+        try env.directionCoordinator.set(.ltr, for: .series(56), source: updatedSameUser)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(56)), source: updatedSameUser).override == .ltr)
+
+        // Reconnect: next sync still re-verifies /api/me with the new password and uploads the offline edit.
+        server.clearRequests()
+        server.setForcedError(nil)
+        await env.directionCoordinator.sync(source: updatedSameUser)
+        #expect(server.requests().contains { $0.path == "/api/me" && $0.authorization == basicNew.authorizationHeaderValue })
+        #expect(server.serverSnapshot(userID: 7)[.series(56)] == .ltr)
+
+        // Changing username still clears verifiedBinding offline so User A's choices stay hidden.
+        server.setForcedError(.notConnectedToInternet)
+        let switchedUsername = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: server.baseURL,
+            sourceCredentials: basicUserB,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: switchedUsername).override == nil)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(56)), source: switchedUsername).override == nil)
+
+        // Switching auth kind (basic -> API key) also clears verifiedBinding offline until /api/me.
+        server.setForcedError(nil)
+        let restoredBasic = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: server.baseURL,
+            sourceCredentials: basicNew,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: restoredBasic)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: restoredBasic).override == .ltr)
+
+        server.setForcedError(.notConnectedToInternet)
+        let switchedAuthKind = try await env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: server.baseURL,
+            sourceCredentials: apiKeyUserA,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: switchedAuthKind).override == nil)
+
+        // Empty-username basic auth behaves like an API key and must never be treated as same username.
+        server.setForcedError(nil)
+        let emptyUserSource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "EmptyUser",
+            baseURL: server.baseURL,
+            sourceCredentials: emptyUserKeyA,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: emptyUserSource)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: emptyUserSource).override == .ltr)
+
+        server.setForcedError(.notConnectedToInternet)
+        let emptyUserReplaced = try await env.saveSource(
+            existingID: emptyUserSource.id,
+            kind: .taiyaku,
+            name: "EmptyUser",
+            baseURL: server.baseURL,
+            sourceCredentials: emptyUserKeyB,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(55)), source: emptyUserReplaced).override == nil)
+    }
+
+    @Test @MainActor func directionUnsupportedServerCredentialRotationReconcilesByAccount() async throws {
+        let credsU7Old = SourceCredentials.apiKey("tyk_u7_old")
+        let credsU7New = SourceCredentials.apiKey("tyk_u7_new")
+        let credsU8 = SourceCredentials.apiKey("tyk_u8")
+
+        let server = MockDirectionServer(
+            tokenToUserID: [
+                credsU7Old.authorizationHeaderValue: 7,
+                credsU7New.authorizationHeaderValue: 7,
+                credsU8.authorizationHeaderValue: 8,
+            ],
+            supportsReadingDirection: false
+        )
+        defer { server.unregister() }
+
+        let db = try DatabaseManager.inMemory()
+        let (defaults, cleanup) = makeEphemeralDefaults()
+        defer { cleanup() }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: InMemoryCredentialProvider(),
+            userDefaults: defaults,
+            urlSession: server.makeSession()
+        )
+        env.directionCoordinator.autoSyncOnEdit = false
+
+        // 1. Same user rotates API key on an unsupported server -> local choice survives rotation and upgrade.
+        let sameUserSource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "OldSameUser",
+            baseURL: server.baseURL,
+            sourceCredentials: credsU7Old,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: sameUserSource)
+        #expect(env.directionCoordinator.isLocalOnly(sameUserSource) == true)
+        try env.directionCoordinator.set(.ltr, for: .series(88), source: sameUserSource)
+
+        let rotatedSameUser = try await env.saveSource(
+            existingID: sameUserSource.id,
+            kind: .taiyaku,
+            name: "OldSameUser",
+            baseURL: server.baseURL,
+            sourceCredentials: credsU7New,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: rotatedSameUser)
+        #expect(env.directionCoordinator.isLocalOnly(rotatedSameUser) == true)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(88)), source: rotatedSameUser).override == .ltr)
+
+        // 2. Different user replaces API key on an unsupported server -> previous user's local choice is dropped.
+        let diffUserSource = try await env.saveSource(
+            kind: .taiyaku,
+            name: "OldDiffUser",
+            baseURL: server.baseURL,
+            sourceCredentials: credsU7Old,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: diffUserSource)
+        #expect(env.directionCoordinator.isLocalOnly(diffUserSource) == true)
+        try env.directionCoordinator.set(.ltr, for: .series(89), source: diffUserSource)
+
+        let switchedDiffUser = try await env.saveSource(
+            existingID: diffUserSource.id,
+            kind: .taiyaku,
+            name: "OldDiffUser",
+            baseURL: server.baseURL,
+            sourceCredentials: credsU8,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(89)), source: switchedDiffUser).override == nil)
+        await env.directionCoordinator.sync(source: switchedDiffUser)
+        #expect(env.directionCoordinator.isLocalOnly(switchedDiffUser) == true)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(89)), source: switchedDiffUser).override == nil)
+
+        // 3. Server upgrades: same user's choice seeds, different user never receives user 7's dropped choice.
+        server.setSupportsReadingDirection(true)
+        await env.directionCoordinator.sync(source: rotatedSameUser)
+        await env.directionCoordinator.sync(source: switchedDiffUser)
+        #expect(server.serverSnapshot(userID: 7)[.series(88)] == .ltr)
+        #expect(server.serverSnapshot(userID: 8)[.series(89)] == nil)
+    }
+
+    @Test @MainActor func directionNoAuthTaiyakuSourceRenamePreservesLocalAndPreSyncChoices() async throws {
+        let unsupportedServer = MockDirectionServer(
+            noAuthUserID: 1,
+            supportsReadingDirection: false
+        )
+        let supportedServer = MockDirectionServer(
+            noAuthUserID: 1,
+            supportsReadingDirection: true
+        )
+        defer {
+            unsupportedServer.unregister()
+            supportedServer.unregister()
+        }
+
+        let db = try DatabaseManager.inMemory()
+        let (defaults, cleanup) = makeEphemeralDefaults()
+        defer { cleanup() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CoordinatorMockURLProtocol.self]
+        let sharedSession = URLSession(configuration: config)
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: InMemoryCredentialProvider(),
+            userDefaults: defaults,
+            urlSession: sharedSession
+        )
+        env.directionCoordinator.autoSyncOnEdit = false
+
+        // 1. Unsupported no-auth Taiyaku source: renaming preserves isLocalOnly and unsupportedLocalChoices.
+        let localOnlySource = try await env.saveTaiyakuSourceWithAutoMint(
+            name: "NAS",
+            baseURL: unsupportedServer.baseURL,
+            authMode: .none
+        )
+        await env.directionCoordinator.sync(source: localOnlySource)
+        #expect(env.directionCoordinator.isLocalOnly(localOnlySource) == true)
+        try env.directionCoordinator.set(.ltr, for: .series(21), source: localOnlySource)
+
+        let renamedLocalOnly = try await env.saveTaiyakuSourceWithAutoMint(
+            existingID: localOnlySource.id,
+            name: "NAS Renamed",
+            baseURL: unsupportedServer.baseURL,
+            authMode: .none
+        )
+        #expect(env.directionCoordinator.isLocalOnly(renamedLocalOnly) == true)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(21)), source: renamedLocalOnly).override == .ltr)
+
+        // 2. Unsynced no-auth Taiyaku source: renaming preserves preDetectionEdits and uploads them on sync.
+        supportedServer.setForcedError(.notConnectedToInternet)
+        let preSyncSource = try await env.saveTaiyakuSourceWithAutoMint(
+            name: "Home",
+            baseURL: supportedServer.baseURL,
+            authMode: .none
+        )
+        try env.directionCoordinator.set(.ltr, for: .series(22), source: preSyncSource)
+
+        let renamedPreSync = try await env.saveTaiyakuSourceWithAutoMint(
+            existingID: preSyncSource.id,
+            name: "Home Renamed",
+            baseURL: supportedServer.baseURL,
+            authMode: .none
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(22)), source: renamedPreSync).override == .ltr)
+
+        supportedServer.setForcedError(nil)
+        await env.directionCoordinator.sync(source: renamedPreSync)
+        #expect(supportedServer.serverSnapshot(userID: 1)[.series(22)] == .ltr)
+    }
+
+    @Test @MainActor func directionPreMeUnsupportedServerDropsLocalChoicesOnAccountReplacement() async throws {
+        let userABasicOld = SourceCredentials.basic(username: "reader", password: "old")
+        let userABasicNew = SourceCredentials.basic(username: "reader", password: "new")
+        let userBKey = SourceCredentials.apiKey("tyk_user_b")
+
+        let server = MockDirectionServer(
+            tokenToUserID: [
+                userABasicOld.authorizationHeaderValue: 7,
+                userABasicNew.authorizationHeaderValue: 7,
+                userBKey.authorizationHeaderValue: 8,
+            ],
+            supportsReadingDirection: false,
+            supportsMeEndpoint: false
+        )
+        defer { server.unregister() }
+
+        let db = try DatabaseManager.inMemory()
+        let (defaults, cleanup) = makeEphemeralDefaults()
+        defer { cleanup() }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: InMemoryCredentialProvider(),
+            userDefaults: defaults,
+            urlSession: server.makeSession()
+        )
+        env.directionCoordinator.autoSyncOnEdit = false
+
+        let sourceA = try await env.saveSource(
+            kind: .taiyaku,
+            name: "PreMe",
+            baseURL: server.baseURL,
+            sourceCredentials: userABasicOld,
+            replaceCredentials: true
+        )
+        await env.directionCoordinator.sync(source: sourceA)
+        #expect(env.directionCoordinator.isLocalOnly(sourceA) == true)
+        try env.directionCoordinator.set(.ltr, for: .series(91), source: sourceA)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(91)), source: sourceA).override == .ltr)
+
+        // Same-username basic-auth password update keeps unbound local-only choices.
+        let updatedSameUser = try await env.saveSource(
+            existingID: sourceA.id,
+            kind: .taiyaku,
+            name: "PreMe",
+            baseURL: server.baseURL,
+            sourceCredentials: userABasicNew,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.isLocalOnly(updatedSameUser) == true)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(91)), source: updatedSameUser).override == .ltr)
+
+        // Switching to another account on a pre-/api/me server must drop unbound local choices so User B never inherits them.
+        let switchedToUserB = try await env.saveSource(
+            existingID: sourceA.id,
+            kind: .taiyaku,
+            name: "PreMe",
+            baseURL: server.baseURL,
+            sourceCredentials: userBKey,
+            replaceCredentials: true
+        )
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(91)), source: switchedToUserB).override == nil)
+
+        await env.directionCoordinator.sync(source: switchedToUserB)
+        #expect(env.directionCoordinator.isLocalOnly(switchedToUserB) == true)
+        #expect(env.directionCoordinator.choice(for: DirectionContext(target: .series(91)), source: switchedToUserB).override == nil)
     }
 }

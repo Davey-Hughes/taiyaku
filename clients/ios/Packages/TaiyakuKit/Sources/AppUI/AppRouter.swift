@@ -2143,13 +2143,17 @@ public final class AppEnvironment {
             let previousURL = previous.baseURL.map(DirectionScope.normalizeServerURL)
             let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
             let urlOrKindChanged = previous.kind != kind || previousURL != updatedURL
+            let updatedCredentials = credentials(for: source)
+            let updatedAuthHeader = authHeader(for: source)
+            let credentialsActuallyChanged =
+                previousCredentials != updatedCredentials || previousAuthHeader != updatedAuthHeader
             if urlOrKindChanged {
                 coverCache.removeEntries(forSourceID: source.id)
-            } else if replaceCredentials && previousAuthHeader != authHeader(for: source) {
+            } else if replaceCredentials && previousAuthHeader != updatedAuthHeader {
                 coverCache.removeEntries(forSourceID: source.id, authHeader: previousAuthHeader)
             }
             legacyMarksSources.remove(source.id)
-            if urlOrKindChanged || (replaceCredentials && previousAuthHeader != authHeader(for: source)) {
+            if urlOrKindChanged || (replaceCredentials && previousAuthHeader != updatedAuthHeader) {
                 oldServerSources.remove(source.id)
                 checkedSaveSources.remove(source.id)
                 clearWorkDetailCache(for: source.id)
@@ -2164,12 +2168,24 @@ public final class AppEnvironment {
                     resetPendingKnewToEmpty: true
                 )
             }
-            if urlOrKindChanged || replaceCredentials {
+            if urlOrKindChanged || (replaceCredentials && credentialsActuallyChanged) {
                 // The choices for an OPDS library are never sent, and the next refresh tells whose they are.
                 let isSameOPDSLibrary = previous.kind == .opds && kind == .opds
+                let sameBasicUsername: Bool
+                if !urlOrKindChanged,
+                   case .basic(let oldUser, _) = previousCredentials,
+                   case .basic(let newUser, _) = updatedCredentials,
+                   !oldUser.isEmpty,
+                   oldUser == newUser
+                {
+                    sameBasicUsername = true
+                } else {
+                    sameBasicUsername = false
+                }
                 directionCoordinator.invalidateSource(
                     sourceID: source.id,
-                    removeStoredScopes: urlOrKindChanged && !isSameOPDSLibrary
+                    removeStoredScopes: urlOrKindChanged && !isSameOPDSLibrary,
+                    preserveVerifiedBinding: sameBasicUsername
                 )
             }
         }

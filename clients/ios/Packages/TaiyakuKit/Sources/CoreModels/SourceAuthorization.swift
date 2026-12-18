@@ -251,11 +251,13 @@ public final class CredentialRedirectPolicy: NSObject, URLSessionTaskDelegate, @
         }
     }
 
-    /// The reason to show when `response` is a refusal by a server that was not given the credential.
+    /// The reason to show when `response` is a refusal by a server that was not given the credential,
+    /// or on any cross-origin redirect when `rejectAnyDeparture` is `true`.
     func refusal(
         of response: URLResponse,
         to request: URLRequest,
-        authorization: SourceAuthorization?
+        authorization: SourceAuthorization?,
+        rejectAnyDeparture: Bool = false
     ) -> ForeignServerRefusal? {
         guard let http = response as? HTTPURLResponse else { return nil }
         if let authorization, let url = request.url, !authorization.covers(url) {
@@ -263,10 +265,12 @@ public final class CredentialRedirectPolicy: NSObject, URLSessionTaskDelegate, @
         }
         let (departure, droppedCredential) = lock.withLock { (self.departure, self.droppedCredential) }
         guard let departure else { return nil }
-        let isRefused = droppedCredential
-            ? ForeignServerRefusal.isRefusalWithoutCredential(http)
-            : ForeignServerRefusal.isRefusal(http.statusCode)
-        guard isRefused else { return nil }
+        if !rejectAnyDeparture {
+            let isRefused = droppedCredential
+                ? ForeignServerRefusal.isRefusalWithoutCredential(http)
+                : ForeignServerRefusal.isRefusal(http.statusCode)
+            guard isRefused else { return nil }
+        }
         return ForeignServerRefusal(
             cause: .redirect(from: departure.from, droppedCredential: droppedCredential),
             server: departure.to,
@@ -277,14 +281,21 @@ public final class CredentialRedirectPolicy: NSObject, URLSessionTaskDelegate, @
 
 extension URLSession {
     /// Sends a request built by `URLRequest.init(url:authorization:)` under the redirect policy.
-    /// Throws `ForeignServerRefusal` when a server other than the source's own refuses it.
+    /// Throws `ForeignServerRefusal` when a server other than the source's own refuses it, or on any
+    /// cross-origin redirect when `rejectForeignRedirect` is `true`.
     public func data(
         for request: URLRequest,
-        authorization: SourceAuthorization?
+        authorization: SourceAuthorization?,
+        rejectForeignRedirect: Bool = false
     ) async throws -> (Data, URLResponse) {
         let redirects = CredentialRedirectPolicy()
         let (data, response) = try await data(for: request, delegate: redirects)
-        if let refusal = redirects.refusal(of: response, to: request, authorization: authorization) {
+        if let refusal = redirects.refusal(
+            of: response,
+            to: request,
+            authorization: authorization,
+            rejectAnyDeparture: rejectForeignRedirect
+        ) {
             throw refusal
         }
         return (data, response)
