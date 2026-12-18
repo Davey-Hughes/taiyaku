@@ -520,4 +520,53 @@ struct AddressedVolumesTests {
             #expect(moved.seriesIDs["\(sourceID):series:http://old/sub/series/3"] == "\(sourceID):series:http://new/series/3")
         }
     }
+
+    @Test("moveReadingState transfers landscape_pages and keeps the newer row on conflict")
+    func moveReadingStateTransfersLandscapePages() throws {
+        let database = try DatabaseManager.inMemory()
+        let layoutStore = ReaderLayoutStore(database: database)
+
+        // Edition "only-old" exists only on oldID; "old-newer" is newer on oldID; "new-newer" is newer on newID.
+        try layoutStore.saveLandscapePages(
+            [2, 5],
+            volumeID: "old-vol",
+            editionKey: "only-old",
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        try layoutStore.saveLandscapePages(
+            [3, 9],
+            volumeID: "old-vol",
+            editionKey: "old-newer",
+            updatedAt: Date(timeIntervalSince1970: 3_000)
+        )
+        try layoutStore.saveLandscapePages(
+            [1],
+            volumeID: "new-vol",
+            editionKey: "old-newer",
+            updatedAt: Date(timeIntervalSince1970: 2_000)
+        )
+        try layoutStore.saveLandscapePages(
+            [4],
+            volumeID: "old-vol",
+            editionKey: "new-newer",
+            updatedAt: Date(timeIntervalSince1970: 1_500)
+        )
+        try layoutStore.saveLandscapePages(
+            [6, 10],
+            volumeID: "new-vol",
+            editionKey: "new-newer",
+            updatedAt: Date(timeIntervalSince1970: 4_000)
+        )
+
+        try database.dbQueue.write { db in
+            try db.moveReadingState(from: "old-vol", to: "new-vol")
+        }
+
+        #expect(try layoutStore.fetchAllLandscapePages(volumeID: "old-vol").isEmpty)
+        #expect(try layoutStore.fetchAllLandscapePages(volumeID: "new-vol") == [
+            "only-old": [2, 5],
+            "old-newer": [3, 9],
+            "new-newer": [6, 10],
+        ])
+    }
 }

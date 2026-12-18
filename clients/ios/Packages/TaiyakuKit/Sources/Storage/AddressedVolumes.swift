@@ -649,7 +649,7 @@ extension Database {
 
     /// Gives `newID` what the person has left in `oldID`. Where both have something, the later stays.
     func moveReadingState(from oldID: String, to newID: String) throws {
-        for table in ["reading_progress", "regroup_breakpoints"] {
+        for table in ["reading_progress", "regroup_breakpoints", "landscape_pages"] {
             let arguments: StatementArguments = ["old": oldID, "new": newID]
             try execute(
                 sql: """

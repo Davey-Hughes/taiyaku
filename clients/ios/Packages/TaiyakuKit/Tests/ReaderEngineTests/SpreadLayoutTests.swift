@@ -1080,6 +1080,234 @@ struct SpreadLayoutTests {
         #expect(ReaderTapZone.centerTapDebounceMilliseconds == 160)
     }
 
+    @Test func testLandscapePagesExtractedFromOPDSStreamMetadataAndMergedWithPersistedAndWorkDetail() throws {
+        let baseURL = try #require(URL(string: "https://opds.example.com/page"))
+        let readingOrder = [
+            OPDSReadingOrderLink(url: baseURL.appendingPathComponent("0"), width: 800, height: 1200),
+            OPDSReadingOrderLink(url: baseURL.appendingPathComponent("1"), width: 1200, height: 1200),
+            OPDSReadingOrderLink(url: baseURL.appendingPathComponent("2"), width: 2400, height: 1600),
+            OPDSReadingOrderLink(url: baseURL.appendingPathComponent("3"), width: nil, height: 1200),
+            OPDSReadingOrderLink(url: baseURL.appendingPathComponent("4"), width: 1600, height: 0),
+            OPDSReadingOrderLink(url: baseURL.appendingPathComponent("5"), width: 1800, height: 1200),
+        ]
+        let rawEdition = Edition(
+            id: "v1:raw",
+            key: "raw",
+            label: "Raw",
+            pageCount: 10,
+            isDefault: true,
+            streamMetadata: OPDSStreamMetadata(readingOrder: readingOrder)
+        )
+        let enEdition = Edition(
+            id: "v1:en",
+            key: "en",
+            label: "English",
+            pageCount: 10,
+            isDefault: false,
+            streamMetadata: OPDSStreamMetadata(readingOrder: [
+                OPDSReadingOrderLink(url: baseURL.appendingPathComponent("e0"), width: 1900, height: 1200),
+            ])
+        )
+
+        #expect(SpreadLayoutCalculator.landscapePages(from: rawEdition) == [2, 5])
+        #expect(SpreadLayoutCalculator.landscapePages(from: enEdition) == [0])
+
+        let detail = TaiyakuWorkDetail(
+            work: TaiyakuWorkInfo(title: "Test", reading: .rtl),
+            editions: [
+                "raw": TaiyakuSidecarEdition(
+                    label: "Raw",
+                    members: [TaiyakuMember(path: "raw.cbz", sha256: "abc", pages: 10)],
+                    spreads: [7]
+                ),
+                "fr": TaiyakuSidecarEdition(
+                    label: "French",
+                    members: [TaiyakuMember(path: "fr.cbz", sha256: "def", pages: 10)],
+                    spreads: [4]
+                ),
+            ],
+            hub: "raw"
+        )
+
+        let mergedRaw = SpreadLayoutCalculator.mergedLandscapePages(
+            for: "raw",
+            editions: [rawEdition, enEdition],
+            persistedByEdition: ["raw": [-1, 3]],
+            workDetail: detail
+        )
+        #expect(mergedRaw == [2, 3, 5, 7])
+
+        let mergedAll = SpreadLayoutCalculator.mergedLandscapePagesByEdition(
+            editions: [rawEdition, enEdition],
+            persistedByEdition: ["raw": [3], "de": [6]],
+            workDetail: detail
+        )
+        #expect(mergedAll == [
+            "raw": [2, 3, 5, 7],
+            "en": [0],
+            "fr": [4],
+            "de": [6],
+        ])
+    }
+
+    @Test func testAnchorPreservingDisplayDiffInLTRAndRTL() throws {
+        // Applies a diff's deletes (old coords) then inserts (new coords) to verify exact display order.
+        func apply(
+            _ diff: AnchorPreservingSlotDiff,
+            to oldDisplay: [PageSlot],
+            newDisplay: [PageSlot]
+        ) -> [PageSlot] {
+            var working = oldDisplay
+            for idx in diff.deletedDisplayIndices.sorted(by: >) {
+                working.remove(at: idx)
+            }
+            for idx in diff.insertedDisplayIndices.sorted() {
+                working.insert(newDisplay[idx], at: idx)
+            }
+            return working
+        }
+
+        let oldSlots = SpreadLayoutCalculator.buildSlots(pageCount: 8, landscapePages: [], mode: .doubleSpread)
+        // [S0, P12, P34, P56, S7]
+        let newSlots = SpreadLayoutCalculator.buildSlots(pageCount: 8, landscapePages: [4], mode: .doubleSpread)
+        // [S0, P12, S3, S4, P56, S7]
+
+        // LTR: anchor on page 1 (P12) stays at displayIndex 1; ahead items after it update.
+        let ltrDiff = try #require(SpreadLayoutCalculator.anchorPreservingDisplayDiff(
+            from: oldSlots,
+            to: newSlots,
+            anchorPage: 1,
+            direction: .ltr,
+            mode: .doubleSpread
+        ))
+        #expect(ltrDiff.oldAnchorDisplayIndex == 1)
+        #expect(ltrDiff.newAnchorDisplayIndex == 1)
+        #expect(ltrDiff.displayIndexDelta == 0)
+        #expect(!ltrDiff.deletedDisplayIndices.contains(ltrDiff.oldAnchorDisplayIndex))
+        #expect(!ltrDiff.insertedDisplayIndices.contains(ltrDiff.newAnchorDisplayIndex))
+        #expect(apply(ltrDiff, to: oldSlots, newDisplay: newSlots) == newSlots)
+
+        // RTL: anchor on page 1 (P12) shifts from displayIndex 3 to 4 (+1 offset compensation).
+        let rtlDiff = try #require(SpreadLayoutCalculator.anchorPreservingDisplayDiff(
+            from: oldSlots,
+            to: newSlots,
+            anchorPage: 1,
+            direction: .rtl,
+            mode: .doubleSpread
+        ))
+        #expect(rtlDiff.oldAnchorDisplayIndex == 3)
+        #expect(rtlDiff.newAnchorDisplayIndex == 4)
+        #expect(rtlDiff.displayIndexDelta == 1)
+        #expect(!rtlDiff.deletedDisplayIndices.contains(rtlDiff.oldAnchorDisplayIndex))
+        #expect(!rtlDiff.insertedDisplayIndices.contains(rtlDiff.newAnchorDisplayIndex))
+        #expect(apply(rtlDiff, to: Array(oldSlots.reversed()), newDisplay: Array(newSlots.reversed())) == Array(newSlots.reversed()))
+
+        // When the anchor slot itself splits (anchor is page 3, and page 4 became landscape), returns nil.
+        #expect(SpreadLayoutCalculator.anchorPreservingDisplayDiff(
+            from: oldSlots,
+            to: newSlots,
+            anchorPage: 3,
+            direction: .rtl,
+            mode: .doubleSpread
+        ) == nil)
+
+        // Vertical mode returns nil.
+        #expect(SpreadLayoutCalculator.anchorPreservingDisplayDiff(
+            from: oldSlots,
+            to: newSlots,
+            anchorPage: 1,
+            direction: .ltr,
+            mode: .vertical
+        ) == nil)
+    }
+
+    @Test func testPageSlotStatusStateTracksPerSideErrorsLoadingAndIsolatedRetry() {
+        // Single page: loading -> error -> retry -> loaded.
+        var single = PageSlotStatusState()
+        single.configure(slot: .single(4), readingDirection: .rtl, hasLeadingImage: false, hasTrailingImage: false)
+        #expect(single.isLoading(forPage: 4))
+        #expect(!single.showsAnyError)
+
+        single.markFailed("Unable to load page 5.", pageIndex: 4)
+        #expect(!single.isLoading(forPage: 4))
+        #expect(single.errorMessage(forPage: 4) == "Unable to load page 5.")
+
+        single.beginRetry(pageIndex: 4)
+        #expect(single.isLoading(forPage: 4))
+        #expect(single.errorMessage(forPage: 4) == nil)
+
+        single.markLoaded(pageIndex: 4)
+        #expect(!single.isLoading(forPage: 4))
+        #expect(!single.showsAnyError)
+
+        // Half-spread Order A (sibling loads first, then target fails) in both LTR and RTL.
+        for direction in [ReadingDirection.ltr, .rtl] {
+            var spread = PageSlotStatusState()
+            spread.configure(
+                slot: .pair(leading: 1, trailing: 2),
+                readingDirection: direction,
+                hasLeadingImage: false,
+                hasTrailingImage: false
+            )
+            #expect(spread.side(forPage: 1) == (direction == .rtl ? .right : .left))
+            #expect(spread.side(forPage: 2) == (direction == .rtl ? .left : .right))
+
+            spread.markLoaded(pageIndex: 1)
+            #expect(!spread.isLoading(forPage: 1))
+            #expect(spread.isLoading(forPage: 2))
+
+            // Failing page 2 MUST display error on page 2's side even though sibling page 1 is loaded.
+            spread.markFailed("Unable to load page 3.", pageIndex: 2)
+            #expect(spread.errorMessage(forPage: 2) == "Unable to load page 3.")
+            #expect(spread.errorMessage(forPage: 1) == nil)
+            #expect(spread.loadedSides == [spread.side(forPage: 1)!])
+
+            // Retrying page 2 clears only page 2's error and leaves sibling page 1 loaded.
+            spread.beginRetry(pageIndex: 2)
+            #expect(spread.errorMessage(forPage: 2) == nil)
+            #expect(spread.isLoading(forPage: 2))
+            #expect(spread.loadedSides == [spread.side(forPage: 1)!])
+
+            spread.markLoaded(pageIndex: 2)
+            #expect(!spread.showsAnyError)
+            #expect(spread.loadedSides == [.left, .right])
+        }
+
+        // Half-spread Order B (target fails first, then sibling loads): loading sibling must NOT hide target's error.
+        var orderB = PageSlotStatusState()
+        orderB.configure(
+            slot: .pair(leading: 1, trailing: 2),
+            readingDirection: .rtl,
+            hasLeadingImage: false,
+            hasTrailingImage: false
+        )
+        orderB.markFailed("Unable to load page 3.", pageIndex: 2)
+        #expect(orderB.errorMessage(forPage: 2) == "Unable to load page 3.")
+
+        orderB.markLoaded(pageIndex: 1)
+        #expect(orderB.errorMessage(forPage: 2) == "Unable to load page 3.")
+        #expect(orderB.errorMessage(forPage: 1) == nil)
+        #expect(orderB.loadedSides == [.right])
+    }
+
+    @Test func testCellLoadTaskTrackerPerAttemptTokensPreserveReplacementRetry() {
+        var tracker = CellLoadTaskTracker<Int>()
+        let firstAttempt = UUID()
+        let secondAttempt = UUID()
+
+        let task1 = Task<Void, Never> {}
+        let task2 = Task<Void, Never> {}
+        tracker.register(for: 4, token: firstAttempt, task: task1)
+        tracker.register(for: 4, token: secondAttempt, task: task2)
+
+        // Stale completion from the cancelled first attempt must not untrack the replacement attempt.
+        #expect(tracker.completeIfMatching(for: 4, token: firstAttempt) == false)
+        #expect(tracker.activeToken(for: 4) == secondAttempt)
+
+        #expect(tracker.completeIfMatching(for: 4, token: secondAttempt) == true)
+        #expect(tracker.activeToken(for: 4) == nil)
+    }
+
     #if canImport(UIKit)
     @Test @MainActor func testReaderControllerDoesNotEmitProgressOnInitialLayoutOrReconcileJump() throws {
         let png = try makePNG(width: 20, height: 30)
@@ -1409,6 +1637,128 @@ struct SpreadLayoutTests {
         let enThumb = try await enTask.value
         #expect(enThumb.cgImage != nil)
         #expect(cache.cachedThumbnail(editionKey: "en", pageIndex: 1) != nil)
+    }
+
+    @Test @MainActor func testReaderControllerSeedsLandscapePagesFromPersistedAndOPDSMetadataAndEmitsDiscoveries() async throws {
+        let portraitPNG = try makePNG(width: 20, height: 30)
+        let landscapePNG = try makePNG(width: 60, height: 30)
+        struct MixedProvider: PageProvider, Sendable {
+            let pageCount: Int
+            let portrait: Data
+            let landscape: Data
+            let landscapeIndices: Set<Int>
+            func pageData(at index: Int) async throws -> Data {
+                landscapeIndices.contains(index) ? landscape : portrait
+            }
+            func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)? {
+                landscapeIndices.contains(index) ? (60, 30) : (20, 30)
+            }
+        }
+
+        let baseURL = try #require(URL(string: "https://opds.example.com/p"))
+        let opdsOrder = (0..<8).map { i in
+            OPDSReadingOrderLink(
+                url: baseURL.appendingPathComponent("\(i)"),
+                width: i == 5 ? 1600 : 800,
+                height: 1200
+            )
+        }
+        let rawEdition = Edition(
+            id: "v1:raw",
+            key: "raw",
+            label: "Raw",
+            pageCount: 8,
+            isDefault: true,
+            volumeID: "v1",
+            streamMetadata: OPDSStreamMetadata(readingOrder: opdsOrder)
+        )
+        let enEdition = Edition(
+            id: "v1:en",
+            key: "en",
+            label: "English",
+            pageCount: 8,
+            isDefault: false,
+            volumeID: "v1",
+            streamMetadata: OPDSStreamMetadata(readingOrder: (0..<8).map { i in
+                OPDSReadingOrderLink(
+                    url: baseURL.appendingPathComponent("en-\(i)"),
+                    width: i == 3 ? 1600 : 800,
+                    height: 1200
+                )
+            })
+        )
+        let volume = Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "OPDS Vol", editions: [rawEdition, enEdition])
+
+        let controller = MangaReaderViewController(
+            volume: volume,
+            editions: [rawEdition, enEdition],
+            initialEditionKey: "raw",
+            initialPage: 0,
+            preferences: ReaderPreferences(readingDirection: .rtl, layoutMode: .doubleSpread),
+            initialLandscapePagesByEdition: ["raw": [2]],
+            providerFactory: { ed in
+                MixedProvider(
+                    pageCount: ed.pageCount,
+                    portrait: portraitPNG,
+                    landscape: landscapePNG,
+                    landscapeIndices: ed.key == "raw" ? [2, 5] : [3]
+                )
+            }
+        )
+
+        // Immediately on init (before any page decode), persisted [2] and OPDS readingOrder [5] are merged.
+        #expect(controller.currentSnapshot.landscapePages == [2, 5])
+        #expect(controller.currentSnapshot.slots == [
+            .single(0),
+            .single(1),
+            .single(2),
+            .pair(leading: 3, trailing: 4),
+            .single(5),
+            .pair(leading: 6, trailing: 7),
+        ])
+
+        // Updating configuration with hydrated OPDS readingOrder merges new landscape index [6].
+        var hydratedRaw = rawEdition
+        hydratedRaw.streamMetadata = OPDSStreamMetadata(readingOrder: (0..<8).map { i in
+            OPDSReadingOrderLink(
+                url: baseURL.appendingPathComponent("h-\(i)"),
+                width: (i == 5 || i == 6) ? 1600 : 800,
+                height: 1200
+            )
+        })
+        controller.updateConfiguration(
+            editions: [hydratedRaw, enEdition],
+            workDetail: nil,
+            providerFactory: { ed in
+                MixedProvider(
+                    pageCount: ed.pageCount,
+                    portrait: portraitPNG,
+                    landscape: landscapePNG,
+                    landscapeIndices: ed.key == "raw" ? [2, 5, 6] : [3]
+                )
+            },
+            editionMapper: nil,
+            onProgressChange: nil
+        )
+        #expect(controller.currentSnapshot.landscapePages == [2, 5, 6])
+
+        // Switching to "en" seeds from enEdition.streamMetadata.readingOrder ([3]).
+        controller.switchEdition(to: "en")
+        for _ in 0..<50 {
+            if controller.currentSnapshot.editionKey == "en" && !controller.currentSnapshot.isSwappingEdition {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(controller.currentSnapshot.editionKey == "en")
+        #expect(controller.currentSnapshot.landscapePages == [3])
+        #expect(controller.currentSnapshot.slots == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .pair(leading: 4, trailing: 5),
+            .pair(leading: 6, trailing: 7),
+        ])
     }
     #endif
 
