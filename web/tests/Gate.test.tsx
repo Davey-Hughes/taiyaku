@@ -16,6 +16,7 @@ import { openBook } from '../src/book'
 import { leaveBookPreload, preloadBook } from '../src/bookPreload'
 import { Gate } from '../src/Gate.tsx'
 import { useGate } from '../src/gate'
+import { PositionSaveSession } from '../src/positionSaves'
 import { entryOf, read, readSet } from '../src/reads'
 import { type ScanFeed, useScanFeed } from '../src/scanFeed'
 import { lastLibraryAddress, useKeptScroll } from '../src/scrollKeeper'
@@ -508,5 +509,40 @@ describe('the sign-in gate', () => {
     const host = mount(probe())
     await settle()
     expect(guarded(host)).toBe('no gate')
+  })
+
+  it('invalidates an active position save session on signing out', async () => {
+    server(ADMIN)
+    const host = await show()
+    const session = new PositionSaveSession()
+    expect(session.active).toBe(true)
+
+    await click(host, 'sign-out')
+    expect(form(host), 'the sign-in form').not.toBeNull()
+    expect(session.active).toBe(false)
+  })
+
+  it('invalidates an active position save session on a 401 sign-out', async () => {
+    const { revoke } = server(ADMIN)
+    const host = await show()
+    const session = new PositionSaveSession()
+    expect(session.active).toBe(true)
+
+    revoke()
+    await click(host, 'call')
+    expect(form(host), 'the sign-in form').not.toBeNull()
+    expect(session.active).toBe(false)
+  })
+
+  it('invalidates an active position save session on signing in', async () => {
+    server(ADMIN)
+    const host = await show()
+    await click(host, 'sign-out')
+    const session = new PositionSaveSession()
+    expect(session.active).toBe(true)
+
+    await signIn(host)
+    expect(guarded(host)).toBe('7/true')
+    expect(session.active).toBe(false)
   })
 })

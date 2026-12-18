@@ -44,6 +44,7 @@ import { cancelBookHover } from './bookHover'
 import { leaveBookPreload } from './bookPreload'
 import { GateContext } from './gate'
 import { Login } from './Login'
+import { forgetPositionSaves } from './positionSaves'
 import { emptyReads } from './reads'
 import { resetScanFeed } from './scanFeed'
 import { forgetScroll } from './scrollKeeper'
@@ -83,6 +84,7 @@ export function Gate({ children, initialAccount }: GateProps) {
         resetScanFeed()
         forgetScroll()
         forgetBack()
+        forgetPositionSaves()
         setWho(account)
       })
       .catch((why: unknown) => {
@@ -106,6 +108,7 @@ export function Gate({ children, initialAccount }: GateProps) {
     forgetScroll()
     forgetBack()
     forgetNotesWrites()
+    forgetPositionSaves()
     setWho(null)
   }, [])
 

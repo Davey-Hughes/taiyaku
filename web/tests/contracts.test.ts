@@ -26,6 +26,11 @@ import {
   isVertical,
 } from '../src/modules/bookText'
 import { searchRead } from '../src/pageReads'
+import {
+  classifyRefusal,
+  type RefusalAction,
+  type RefusalCase,
+} from '../src/positionSaves'
 import { connectUri } from '../src/qr'
 import { volumeWords } from '../src/readerTitle'
 import sidebarSource from '../src/Sidebar.tsx?raw'
@@ -108,6 +113,29 @@ interface ConnectPayloadContract {
     expectedNormalizedURL: string
   }>
   invalid: Array<{ raw: string }>
+}
+
+interface PositionSavesContract {
+  wire: {
+    get: {
+      positions: Array<{
+        edition: string
+        slot: number
+        updated: string
+        save: string
+      }>
+    }
+    put: {
+      edition: string
+      slot: number
+      save: string
+      knew: Record<string, string[]>
+    }
+    refusedEmpty: {
+      positions: unknown[]
+    }
+  }
+  client: Array<RefusalCase & { name: string; action: RefusalAction }>
 }
 
 function loadContract<T>(name: string): T {
@@ -330,6 +358,66 @@ describe('cross-client parity contracts', () => {
     expect(contract.valid.length).toBeGreaterThan(0)
     for (const vector of contract.valid) {
       expect(connectUri(vector.origin, vector.key)).toBe(vector.expectedURI)
+    }
+  })
+
+  it('matches docs/contracts/position-saves.json', () => {
+    const contract = loadContract<PositionSavesContract>('position-saves')
+    expect(contract.wire.get.positions.length).toBeGreaterThan(0)
+    for (const position of contract.wire.get.positions) {
+      expect(typeof position.edition).toBe('string')
+      expect(typeof position.slot).toBe('number')
+      expect(typeof position.updated).toBe('string')
+      expect(position.save).toMatch(/^[A-Za-z0-9_-]{1,64}$/)
+    }
+    expect(typeof contract.wire.put.edition).toBe('string')
+    expect(typeof contract.wire.put.slot).toBe('number')
+    expect(contract.wire.put.save).toMatch(/^[A-Za-z0-9_-]{1,64}$/)
+    expect(Object.keys(contract.wire.put.knew).length).toBeGreaterThan(0)
+    expect(contract.wire.refusedEmpty).toEqual({ positions: [] })
+
+    expect(contract.client.length).toBeGreaterThan(0)
+    for (const vector of contract.client) {
+      expect(typeof vector.name).toBe('string')
+      expect(Array.isArray(vector.answer), vector.name).toBe(true)
+      for (const pos of vector.answer) {
+        expect(typeof pos.edition, vector.name).toBe('string')
+        expect(typeof pos.save, vector.name).toBe('string')
+        expect(typeof pos.finished, vector.name).toBe('boolean')
+        expect(typeof pos.onScreen, vector.name).toBe('boolean')
+      }
+      expect(typeof vector.save.edition, vector.name).toBe('string')
+      expect(typeof vector.save.id, vector.name).toBe('string')
+      expect(
+        typeof vector.save.knew === 'object' &&
+          vector.save.knew !== null &&
+          !Array.isArray(vector.save.knew),
+        vector.name,
+      ).toBe(true)
+      expect(Array.isArray(vector.laterOwn), vector.name).toBe(true)
+      expect(
+        typeof vector.unconfirmedOwn === 'object' &&
+          vector.unconfirmedOwn !== null &&
+          !Array.isArray(vector.unconfirmedOwn),
+        vector.name,
+      ).toBe(true)
+      expect(typeof vector.openReader, vector.name).toBe('boolean')
+      expect(typeof vector.isNewest, vector.name).toBe('boolean')
+      expect(typeof vector.action.kind, vector.name).toBe('string')
+      if (
+        vector.action.kind === 'acceptOnScreen' ||
+        vector.action.kind === 'offer'
+      ) {
+        expect(typeof vector.action.edition, vector.name).toBe('string')
+        expect(typeof vector.action.save, vector.name).toBe('string')
+      } else if (vector.action.kind === 'resend') {
+        expect(Array.isArray(vector.action.dropEditions), vector.name).toBe(
+          true,
+        )
+      }
+
+      const { name, action, ...input } = vector
+      expect(classifyRefusal(input), name).toEqual(action)
     }
   })
 })

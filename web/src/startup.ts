@@ -1,6 +1,6 @@
 /**
- * Opening a work: the four reads, what the first page waits for, and the one
- * of them that is allowed to fail.
+ * Opening a work: the four reads, what the first page waits for, and which
+ * of them may fail.
  *
  * Kept out of `App.tsx` (see that file's own note on `resolver.ts`). What is
  * left there is the `useEffect`, its `cancelled` flag and the setters; every
@@ -14,7 +14,13 @@
  * fresh clone. `Resolver` as a *type* costs nothing; `wasmResolver` as a value
  * would cost the whole test file.
  */
-import type { FetchedNotes, FetchedSidecar, StoredProgress } from './api'
+import {
+  type FetchedNotes,
+  type FetchedSidecar,
+  type ServerPosition,
+  type StoredProgress,
+  Unauthenticated,
+} from './api'
 import type { Direction } from './modules/direction'
 import type { NotesDoc } from './notes'
 import { restore, type ReadingState, type VolumeHandoff } from './reading'
@@ -73,7 +79,7 @@ export interface StartupPorts {
   warmWasm?(): Promise<unknown>
   /** `wasmResolver`, injected — see this file's own doc. Never imported here. */
   resolve(json: string): Promise<Resolver>
-  progress(work: string): Promise<StoredProgress | undefined>
+  progress(work: string): Promise<ServerPosition[]>
   notes(work: string): Promise<FetchedNotes>
 }
 
@@ -100,6 +106,7 @@ export interface Opened {
   session: Session
   /** Distinguishes a confirmed fresh opening from a read-only restore. */
   progress: StoredProgress | undefined
+  positions: ServerPosition[]
   etag: string | undefined
   /**
    * The notes read, which the open does not wait for. Never rejects: a failed
@@ -116,7 +123,7 @@ export interface Opened {
  * Throws for a work that defines no editions — a state with no reader to show,
  * so there is nothing to degrade to — and lets a failing sidecar read reject,
  * which is what a slug not in the library looks like, even beside a failed wasm
- * module (`built`). Only the notes read may fail without stopping the reader.
+ * module (`built`). A non-`Unauthenticated` progress failure degrades to `[]`; notes never stop it.
  *
  * **All four reads are sent at once**: none needs another's answer to be sent.
  * The stored position is applied only once the resolver is built, because
@@ -130,7 +137,21 @@ export async function openWork(
 ): Promise<Opened> {
   const sidecarRead = ports.sidecar(slug)
   const warm = ports.warmWasm?.()
-  const progressRead = ports.progress(slug)
+  // Handled now so a failing sidecar does not leave a rejected progress read
+  // unhandled, while non-401 failures degrade to `[]` and 401 still rejects.
+  const progressRead = ports.progress(slug).then(
+    (
+      positions,
+    ): { positions: ServerPosition[]; authError?: Unauthenticated } => ({
+      positions,
+    }),
+    (
+      err: unknown,
+    ): { positions: ServerPosition[]; authError?: Unauthenticated } =>
+      err instanceof Unauthenticated
+        ? { positions: [], authError: err }
+        : { positions: [] },
+  )
   const notesReady = ports.notes(slug).then(
     (read): NotesRead => ({ notes: read.doc, notesEtag: read.etag }),
     (notesError: unknown): NotesRead => ({
@@ -139,21 +160,19 @@ export async function openWork(
       notesError,
     }),
   )
-  // Handled now and awaited only after the sidecar and the resolver, whose
-  // failure is the one the open reports: `App.tsx` tells a work not in the
-  // library by the sidecar read's error, and the progress read of such a work
-  // fails too, often sooner, with an error that says nothing of the kind.
-  progressRead.catch(() => undefined)
   const { fetched, sidecar, editions, hub, resolver } = await built(
     ports,
     slug,
     sidecarRead,
     warm,
   )
-  const progress = await progressRead
+  const { positions, authError } = await progressRead
+  if (authError) throw authError
+  const progress = positions[0]
   const state = restore(progress, hub, resolver, handoff)
   return {
     progress,
+    positions,
     session: {
       work: slug,
       resolver,

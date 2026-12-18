@@ -50,7 +50,7 @@
  * default was prevented — all of which jsdom answers honestly.
  */
 import { act, StrictMode } from 'react'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useLocation } from 'react-router'
 import {
   afterEach,
   beforeEach,
@@ -72,10 +72,11 @@ import type { SeriesDetail, WorkDetail } from '../src/library'
 import type { NotesDoc } from '../src/notes'
 import { groups } from '../src/pairing'
 import type { Resolver } from '../src/resolver'
+import { forgetPositionSaves } from '../src/positionSaves'
 import { allSlots } from '../src/startup'
 import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
 import { focused } from './support/focused'
-import { mount, rerender } from './support/mount'
+import { mount, rerender, unmount } from './support/mount'
 
 // Every network call `App.tsx` makes, and the one resolver build. `vi.hoisted`
 // runs during the same hoisting pass `vi.mock`'s factories do, which is what
@@ -83,7 +84,7 @@ import { mount, rerender } from './support/mount'
 // `resolver.test.ts` documents.
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
-  getProgress: vi.fn(),
+  getProgressPositions: vi.fn(),
   getNotes: vi.fn(),
   putNotes: vi.fn(),
   putProgress: vi.fn(),
@@ -143,7 +144,7 @@ vi.mock('../src/pairing', async (importOriginal) => {
 vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getSidecarWithEtag: ports.getSidecarWithEtag,
-  getProgress: ports.getProgress,
+  getProgressPositions: ports.getProgressPositions,
   getNotes: ports.getNotes,
   putNotes: ports.putNotes,
   putProgress: ports.putProgress,
@@ -350,9 +351,11 @@ beforeEach(() => {
     json: sidecarJson(),
     etag: 's1',
   })
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 2, updated: 'now' },
+  ])
   ports.getNotes.mockResolvedValue({ doc: emptyNotes(), etag: 'n1' })
-  ports.putProgress.mockResolvedValue(undefined)
+  ports.putProgress.mockResolvedValue({ kind: 'saved' })
   ports.putNotes.mockImplementation(
     async (_w: string, _e: string, doc: NotesDoc) => ({
       doc,
@@ -493,7 +496,12 @@ async function openVersioned(): Promise<HTMLElement> {
  */
 function press(
   key: string,
-  opts: { target?: Element; shiftKey?: boolean; ctrlKey?: boolean } = {},
+  opts: {
+    target?: Element
+    shiftKey?: boolean
+    ctrlKey?: boolean
+    repeat?: boolean
+  } = {},
 ): KeyboardEvent {
   const event = new KeyboardEvent('keydown', {
     key,
@@ -501,6 +509,7 @@ function press(
     cancelable: true,
     shiftKey: opts.shiftKey ?? false,
     ctrlKey: opts.ctrlKey ?? false,
+    repeat: opts.repeat ?? false,
   })
   act(() => {
     ;(opts.target ?? document.body).dispatchEvent(event)
@@ -710,7 +719,9 @@ describe('comic volume handoffs', () => {
         json: sidecarJson().replace('"rtl"', `"${direction}"`),
         etag: 's1',
       })
-      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: start })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'raw', slot: start, updated: 'now' },
+      ])
       const request = vi.fn<(result: VolumeTransitionRequest) => void>()
       const host = await open({ library: 13, onVolumeTransition: request })
       expect(ports.oneSeries).toHaveBeenCalledWith(7, 13)
@@ -734,11 +745,14 @@ describe('comic volume handoffs', () => {
       )
       if (transition === 'previous') {
         request.mock.calls[0][0].commitOutgoing()
-        expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, {
-          edition: 'raw',
-          slot: 0,
-          at: { page: 0, nth: 0, sha256: 'raw' },
-        })
+        expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+          WORK,
+          expect.objectContaining({
+            edition: 'raw',
+            slot: 0,
+            at: { page: 0, nth: 0, sha256: 'raw' },
+          }),
+        )
       }
     },
   )
@@ -748,7 +762,9 @@ describe('comic volume handoffs', () => {
     ['touch', 50, 50, 'Tap again'],
     ['touch', 50, 250, 'Swipe again'],
   ])('labels the %s press by how it turns', async (device, from, to, label) => {
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await open()
     const area = pageArea(host)
     measure(area, { w: 900, h: 600 })
@@ -758,7 +774,9 @@ describe('comic volume handoffs', () => {
   })
 
   it('disarms on Escape, real page movement, overlay opening and an edition swap', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'en', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 5, updated: 'now' },
+    ])
     const leave = vi.fn()
     const request = vi.fn()
     const host = mount(
@@ -812,7 +830,9 @@ describe('comic volume handoffs', () => {
   it.each(['?', 's', 'C', 'A', 'n', 'a', 'c'])(
     'stands the boundary down while the %s surface is open',
     async (overlayKey) => {
-      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'raw', slot: 5, updated: 'now' },
+      ])
       const request = vi.fn()
       const host = await open({ onVolumeTransition: request })
       press('ArrowLeft')
@@ -838,7 +858,9 @@ describe('comic volume handoffs', () => {
         }),
         etag: 's1',
       })
-      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'raw', slot: 2, updated: 'now' },
+      ])
       resolver = {
         ...fakeResolver(
           { raw: whole(6), en: whole(2), fan: whole(6) },
@@ -868,7 +890,9 @@ describe('comic volume handoffs', () => {
   )
 
   it('preserves a scheduled note save through a cancelled or failed transition', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'en', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 5, updated: 'now' },
+    ])
     const request = vi.fn()
     const draw = (inputLocked: boolean) => (
       <GateContext value={administrator}>
@@ -905,7 +929,9 @@ describe('comic volume handoffs', () => {
   })
 
   it('confirms a peek in two attempts without saving an undrawn ending', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'en', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 5, updated: 'now' },
+    ])
     const request = vi.fn<(result: VolumeTransitionRequest) => void>()
     const host = await open({ onVolumeTransition: request })
     press('1')
@@ -962,7 +988,9 @@ describe('comic volume handoffs', () => {
     'requires wheel idle after %s even when momentum continues while covered',
     async (surface) => {
       localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
-      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'raw', slot: 5, updated: 'now' },
+      ])
       const request = vi.fn()
       const draw = (inputLocked: boolean) => (
         <GateContext value={administrator}>
@@ -1322,7 +1350,9 @@ describe('comic volume handoffs', () => {
   })
 
   it('is immediately ready when its carried edition opens on a gap', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const onReady = vi.fn()
     const host = await open({
       staged: true,
@@ -1371,10 +1401,9 @@ describe('opening a work', () => {
    * **The timers are the part an unmount does not cover on its own**, and so
    * the part worth asserting. A page turn arms a 400 ms debounce; the write it
    * holds must not be left to fire after the account could have changed.
-   * `hooks.ts`'s `useFlushOnHide` cleanup sends it at the unmount commit
-   * instead — which is why the `putProgress` below has happened *by* the time
-   * sign-out has finished, and why running the clock on afterwards produces no
-   * second one.
+   * `Gate.tsx`'s `signOut` calls `forgetPositionSaves()`, so the unmount
+   * flush from `hooks.ts`'s `useFlushOnHide` drops it instead of sending a
+   * spurious 401 `PUT`, and running the clock on afterwards produces none.
    */
   it('signing out unmounts the reader and leaves no write armed behind it', async () => {
     const host = await openGated()
@@ -1401,12 +1430,12 @@ describe('opening a work', () => {
       'the sign-in form',
     ).not.toBeNull()
 
-    // Flushed on the way out, under the session that turned the page.
-    expect(ports.putProgress).toHaveBeenCalledOnce()
+    // Dropped on sign-out after forgetPositionSaves(), and nothing left armed afterwards.
+    expect(ports.putProgress).not.toHaveBeenCalled()
     await advance(1000)
     // And nothing was left armed to land afterwards, when the next account
     // signing in on this page load would have owned the session.
-    expect(ports.putProgress).toHaveBeenCalledOnce()
+    expect(ports.putProgress).not.toHaveBeenCalled()
   })
 
   it('draws nothing until the load answers, then the restored page', async () => {
@@ -3142,7 +3171,9 @@ describe('the preference keys', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'two' }),
     )
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 'now' },
+    ])
     const host = await open()
     // Each cell's volume and page, in the order the cells are drawn.
     const drawn = () =>
@@ -3177,7 +3208,9 @@ describe('the preference keys', () => {
       'taiyaku.prefs.regroup',
       JSON.stringify({ breaks: { [WORK]: { raw: [5] } } }),
     )
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await open()
     // The stored break is read: slot 5 is drawn alone, in both cells.
     expect(pages(host)).toEqual([
@@ -3435,7 +3468,9 @@ describe('the preference keys', () => {
  * helper exists to make visible.
  */
 async function swapOntoUnpaired(): Promise<HTMLElement> {
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 5, updated: 'now' },
+  ])
   const host = await open()
   press('2')
   await settle()
@@ -3699,7 +3734,9 @@ describe('a borrowed page where the viewed edition has none', () => {
   })
 
   it('draws the lender page at the lender’s version', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await openVersioned()
     press('2')
     await settle()
@@ -3714,7 +3751,9 @@ describe('a borrowed page where the viewed edition has none', () => {
       memberPath: (edition, index) =>
         edition === 'fan' && index === 5 ? 'fan.PDF' : undefined,
     }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await openVersioned()
     press('2')
     await settle()
@@ -3932,11 +3971,14 @@ describe('correcting a pairing', () => {
     expect(host.textContent).not.toContain('Pick the')
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'en',
-      slot: 3,
-      at: { sha256: 'en', nth: 0, page: 4 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'en',
+        slot: 3,
+        at: { sha256: 'en', nth: 0, page: 4 },
+      }),
+    )
   })
 
   it('a stale validator re-reads the document and keeps the assertion', async () => {
@@ -4943,7 +4985,9 @@ describe('the wheel over the page', () => {
     // whether the module is on (its default) or off — this reaches `Gap`
     // either way. `zoomable` is gated on `at`, which `Gap` also leaves
     // `undefined`, so the assertion below holds regardless.
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await open()
     const area = pageArea(host)
     measure(area, { w: 800, h: 600 })
@@ -5039,7 +5083,9 @@ describe('carrying the view across a swap', () => {
     // the view onto — sees a lender's page drawn where the gap was. This
     // file's top-level fixture has only two editions, `en` and `raw`, so
     // `lenderFor` has no candidate regardless of the module's setting.
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await zoomedInto()
     const zoomed = drawnRect(host)
     // Without this, a zoom that silently stopped applying would leave `zoomed`
@@ -5203,7 +5249,9 @@ describe('prefetch', () => {
         return at && { ...at, page: at.page + 10 }
       },
     }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 3 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 3, updated: 'now' },
+    ])
     const { urls: requested } = recordImages()
     const host = await openVersioned()
     expect(pages(host)).toEqual([
@@ -5247,7 +5295,9 @@ describe('prefetch', () => {
       JSON.stringify({ mode: 'two' }),
     )
     // Slot 2 opens the pair at slots 2 and 3.
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 'now' },
+    ])
     const { urls: requested } = recordImages()
     const host = await open()
     // The facing page is asked for with the first, not held behind it.
@@ -5329,7 +5379,9 @@ describe('prefetch', () => {
     vi.stubGlobal('innerHeight', 900)
     vi.stubGlobal('devicePixelRatio', 1)
     resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 0, updated: 'now' },
+    ])
     const { urls: requested } = recordImages()
     const host = await open()
     expect(pages(host)).toEqual([
@@ -5371,7 +5423,9 @@ describe('prefetch', () => {
     vi.stubGlobal('innerHeight', 900)
     vi.stubGlobal('devicePixelRatio', 1)
     resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 0, updated: 'now' },
+    ])
     const { urls: requested } = recordImages()
     const host = await open()
     await drawFirstView(host)
@@ -5405,7 +5459,9 @@ describe('prefetch', () => {
     vi.stubGlobal('innerHeight', 900)
     vi.stubGlobal('devicePixelRatio', 1)
     resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 0, updated: 'now' },
+    ])
     const { urls: requested } = recordImages()
     const host = await open()
     await drawFirstView(host)
@@ -5436,7 +5492,9 @@ describe('prefetch', () => {
     vi.stubGlobal('innerHeight', 900)
     vi.stubGlobal('devicePixelRatio', 1)
     resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 1 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 1, updated: 'now' },
+    ])
     const { urls: requested } = recordImages()
     const host = await open()
     await drawFirstView(host)
@@ -5652,7 +5710,9 @@ describe('prefetch', () => {
     )
     // Slot 5 has no counterpart in `en` (`compared-none`); stepping back to
     // slot 4 remounts the companion `<PageView>`.
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await open()
     expect(host.querySelector('.compared-none')).not.toBeNull()
 
@@ -5893,7 +5953,9 @@ describe('a page’s address, kept for good', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'single' }),
     )
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 'now' },
+    ])
     resolver = disposable({ raw: 'book.pdf', en: 'en.cbz' })
     const host = await openVersioned()
     press('ArrowLeft')
@@ -5963,11 +6025,14 @@ describe('the panels, driven by pointer rather than key', () => {
     act(() => {
       window.dispatchEvent(new Event('pagehide'))
     })
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 4,
-      at: { sha256: 'raw', nth: 0, page: 4 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 4,
+        at: { sha256: 'raw', nth: 0, page: 4 },
+      }),
+    )
   })
 
   it('taking a credit page goes to its slot and closes the panel', async () => {
@@ -6387,11 +6452,14 @@ describe('the page each write names — O240', () => {
     expect(ports.putProgress).not.toHaveBeenCalled()
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 1,
-      at: { sha256: 'raw', nth: 0, page: 1 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 1,
+        at: { sha256: 'raw', nth: 0, page: 1 },
+      }),
+    )
   })
 
   /**
@@ -6432,11 +6500,14 @@ describe('the page each write names — O240', () => {
     expect(ports.putProgress).not.toHaveBeenCalled()
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
-      edition: 'raw',
-      slot: 1,
-      at: { sha256: 'raw', nth: 0, page: 1 },
-    })
+    expect(ports.putProgress).toHaveBeenLastCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 1,
+        at: { sha256: 'raw', nth: 0, page: 1 },
+      }),
+    )
     // The next turn is named by the re-read's layout, so the swap was in
     // place before the first write left.
     press('Escape')
@@ -6444,11 +6515,14 @@ describe('the page each write names — O240', () => {
     expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/0')])
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(2)
-    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
-      edition: 'raw',
-      slot: 0,
-      at: { sha256: 'raw', nth: 0, page: 1 },
-    })
+    expect(ports.putProgress).toHaveBeenLastCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 0,
+        at: { sha256: 'raw', nth: 0, page: 1 },
+      }),
+    )
   })
 
   it('sends two turns inside one wait as one write, naming the last page', async () => {
@@ -6458,11 +6532,14 @@ describe('the page each write names — O240', () => {
     expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/0')])
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 0,
-      at: { sha256: 'raw', nth: 0, page: 0 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 0,
+        at: { sha256: 'raw', nth: 0, page: 0 },
+      }),
+    )
   })
 })
 
@@ -6537,7 +6614,10 @@ describe('the last pages on screen write the last slot — O809', () => {
     settleArtwork(host, 1)
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 
   it('pagehide flushes the earlier ordinary turn while the last solo is delayed', async () => {
@@ -6545,7 +6625,9 @@ describe('the last pages on screen write the last slot — O809', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'single' }),
     )
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 3 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 3, updated: 'now' },
+    ])
     const host = await open()
     press('ArrowLeft')
     press('ArrowLeft')
@@ -6554,13 +6636,20 @@ describe('the last pages on screen write the last slot — O809', () => {
     expect(ports.putProgress.mock.calls).toEqual([
       [
         WORK,
-        { edition: 'raw', slot: 4, at: { sha256: 'raw', nth: 0, page: 4 } },
+        expect.objectContaining({
+          edition: 'raw',
+          slot: 4,
+          at: { sha256: 'raw', nth: 0, page: 4 },
+        }),
       ],
     ])
     settleArtwork(host)
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(2)
-    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenLastCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 
   it('does not write the last pair when one of its displayed images fails', async () => {
@@ -6594,7 +6683,10 @@ describe('the last pages on screen write the last slot — O809', () => {
     act(() => window.dispatchEvent(new Event('resize')))
     expect(ports.putProgress).not.toHaveBeenCalled()
     flush()
-    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 
   it('does not observe the last pair after a pure edition swap', async () => {
@@ -6661,15 +6753,20 @@ describe('the last pages on screen write the last slot — O809', () => {
     await advance(400)
     expect(drawn(host)).toEqual([3, 2])
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 2,
-      at: { sha256: 'raw', nth: 0, page: 2 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 2,
+        at: { sha256: 'raw', nth: 0, page: 2 },
+      }),
+    )
   })
 
   it('a place restored at the last slot draws the last pair as it was left, and writes nothing', async () => {
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await open()
     expect(drawn(host)).toEqual([5, 4])
     settleArtwork(host)
@@ -6679,11 +6776,14 @@ describe('the last pages on screen write the last slot — O809', () => {
     // The last half is already selected, so there is no scalar slot change.
     press('ArrowLeft')
     await advance(400)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining(finished),
+    )
   })
 
   it('observes a fresh joined spread after its one image loads, naming its final half', async () => {
-    ports.getProgress.mockResolvedValue(undefined)
+    ports.getProgressPositions.mockResolvedValue([])
     ports.wasmResolver.mockImplementation(async () =>
       fakeResolver(
         {
@@ -6700,12 +6800,15 @@ describe('the last pages on screen write the last slot — O809', () => {
     settleArtwork(host)
     await advance(400)
     const at = { sha256: 'raw', nth: 0, page: 0, half: 'left' }
-    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, {
-      edition: 'raw',
-      slot: 1,
-      at,
-      end: { kind: 'comic', at },
-    })
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 1,
+        at,
+        end: { kind: 'comic', at },
+      }),
+    )
   })
 
   /**
@@ -6734,12 +6837,15 @@ describe('the last pages on screen write the last slot — O809', () => {
     await advance(400)
     const at = { sha256: 'raw', nth: 0, page: 5, half: 'left' }
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 6,
-      at,
-      end: { kind: 'comic', at },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 6,
+        at,
+        end: { kind: 'comic', at },
+      }),
+    )
   })
 
   it('on an odd rtl volume, the final solo page puts data-comic-end-cell on the right cell and completes there', async () => {
@@ -6764,12 +6870,15 @@ describe('the last pages on screen write the last slot — O809', () => {
     settleArtwork(host, 1)
     await advance(400)
     const at = { sha256: 'raw', nth: 0, page: 4 }
-    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, {
-      edition: 'raw',
-      slot: 4,
-      at,
-      end: { kind: 'comic', at },
-    })
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 4,
+        at,
+        end: { kind: 'comic', at },
+      }),
+    )
   })
 
   describe('in scroll layout', () => {
@@ -6780,7 +6889,9 @@ describe('the last pages on screen write the last slot — O809', () => {
         'taiyaku.prefs.layout',
         JSON.stringify({ mode: 'scroll' }),
       )
-      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'raw', slot: 4, updated: 'now' },
+      ])
       vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
         window.setTimeout(() => callback(performance.now()), 16),
       )
@@ -6984,17 +7095,23 @@ describe('the last pages on screen write the last slot — O809', () => {
       await reader.scroll(3100)
       expect(ports.putProgress).not.toHaveBeenCalled()
       await advance(400)
-      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
 
       wheel(area, -650)
       await reader.scroll(2450)
       flush()
       expect(ports.putProgress).toHaveBeenCalledTimes(2)
-      expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
-        edition: 'raw',
-        slot: 4,
-        at: { sha256: 'raw', nth: 0, page: 4 },
-      })
+      expect(ports.putProgress).toHaveBeenLastCalledWith(
+        WORK,
+        expect.objectContaining({
+          edition: 'raw',
+          slot: 4,
+          at: { sha256: 'raw', nth: 0, page: 4 },
+        }),
+      )
     })
 
     it('discards a wheel through reflow and accepts the next stable reader scroll', async () => {
@@ -7009,7 +7126,10 @@ describe('the last pages on screen write the last slot — O809', () => {
       wheel(reader.area, 650)
       await reader.scroll(3100)
       flush()
-      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
     })
 
     it.each([
@@ -7052,7 +7172,7 @@ describe('the last pages on screen write the last slot — O809', () => {
         flush()
         expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
           WORK,
-          finished,
+          expect.objectContaining(finished),
         )
       },
     )
@@ -7075,7 +7195,10 @@ describe('the last pages on screen write the last slot — O809', () => {
       touch(area, 'touchmove', 100)
       await reader.scroll(3100)
       flush()
-      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
     })
 
     it('rebases a native gutter drag through reflow and stops attributing movement after release', async () => {
@@ -7095,7 +7218,10 @@ describe('the last pages on screen write the last slot — O809', () => {
       expect(ports.putProgress).not.toHaveBeenCalled()
       await reader.scroll(3100)
       flush()
-      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
 
       act(() =>
         window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 })),
@@ -7110,11 +7236,14 @@ describe('the last pages on screen write the last slot — O809', () => {
       await reader.scroll(2450)
       flush()
       expect(ports.putProgress).toHaveBeenCalledTimes(2)
-      expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
-        edition: 'raw',
-        slot: 4,
-        at: { sha256: 'raw', nth: 0, page: 4 },
-      })
+      expect(ports.putProgress).toHaveBeenLastCalledWith(
+        WORK,
+        expect.objectContaining({
+          edition: 'raw',
+          slot: 4,
+          at: { sha256: 'raw', nth: 0, page: 4 },
+        }),
+      )
     })
 
     it('cancels an entered lazy end on departure through reflow, even if the artwork later loads', async () => {
@@ -7133,7 +7262,10 @@ describe('the last pages on screen write the last slot — O809', () => {
       wheel(area, 80)
       await reader.scroll(3100)
       flush()
-      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
     })
   })
 })
@@ -7161,22 +7293,28 @@ describe('what survives the tab going away', () => {
     // A pending write must survive the tab going away, not only the session
     // staying open — and the position it carries is the one the arrow moved to,
     // through `stepFor` and `stepToGroup`.
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 1,
-      at: { sha256: 'raw', nth: 0, page: 1 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 1,
+        at: { sha256: 'raw', nth: 0, page: 1 },
+      }),
+    )
   })
 
   it('lets a quiet moment write the position on its own', async () => {
     await open()
     press('ArrowRight')
     await advance(400)
-    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
-      edition: 'raw',
-      slot: 1,
-      at: { sha256: 'raw', nth: 0, page: 1 },
-    })
+    expect(ports.putProgress).toHaveBeenCalledWith(
+      WORK,
+      expect.objectContaining({
+        edition: 'raw',
+        slot: 1,
+        at: { sha256: 'raw', nth: 0, page: 1 },
+      }),
+    )
   })
 
   it('logs a failed position write rather than letting it reject', async () => {
@@ -7288,7 +7426,9 @@ describe('two editions compared', () => {
 
   it('says where the next edition has no page for the place', async () => {
     compare()
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
     const host = await open()
     expect(panes(host)).toEqual([
       'English official has no page here.',
@@ -7332,7 +7472,9 @@ describe('two editions compared', () => {
     vi.stubGlobal('innerHeight', 900)
     vi.stubGlobal('devicePixelRatio', 1)
     resolver = { ...spreadCorpus(), dispose: vi.fn<() => void>() }
-    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 'now' },
+    ])
     const host = await open()
     expect(pages(host)).toEqual([
       '/api/works/vol-01/en/pages/2?w=1024',
@@ -7807,5 +7949,1140 @@ describe('the panels and focus', () => {
     press('A')
     await settle()
     expect(dialog(host, 'Account')?.getAttribute('aria-modal')).toBe('true')
+  })
+})
+
+describe('checked position saves and conflict banner', () => {
+  const SAVE_ID = /^[A-Za-z0-9_-]{1,64}$/
+  const statusBanner = (host: HTMLElement) =>
+    host.querySelector<HTMLElement>('.position-conflict-banner[role="status"]')
+  const offerButton = (host: HTMLElement) =>
+    host.querySelector<HTMLButtonElement>('.position-conflict-offer')
+  const closeButton = (host: HTMLElement) =>
+    host.querySelector<HTMLButtonElement>(
+      '.position-conflict-banner button[aria-label="Close"]',
+    )
+
+  it('seeds knew from positions[0] and older positions, sends save and knew on turns, and replaces confirmed id on 204', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't2', save: 's-raw-1' },
+      { edition: 'en', slot: 1, updated: 't1', save: 's-en-1' },
+    ])
+    await open()
+    press('ArrowRight')
+    await advance(400)
+
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    const firstBody = ports.putProgress.mock.calls[0][1]
+    expect(firstBody.save).toMatch(SAVE_ID)
+    expect(firstBody.knew).toEqual({
+      raw: ['s-raw-1'],
+      en: ['s-en-1'],
+    })
+
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    const secondBody = ports.putProgress.mock.calls[1][1]
+    expect(secondBody.save).toMatch(SAVE_ID)
+    expect(secondBody.save).not.toBe(firstBody.save)
+    expect(secondBody.knew).toEqual({
+      raw: [firstBody.save],
+      en: ['s-en-1'],
+    })
+  })
+
+  it('at handoff.landAtEnd knows only a stored position on the opened last slot, and knows {} after failed or empty GET', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 't2', save: 's-raw-end' },
+      { edition: 'en', slot: 1, updated: 't1', save: 's-en-old' },
+    ])
+    const hostEndStored = await open({ handoff: { landAtEnd: true } })
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress.mock.calls[0][1].knew).toEqual({
+      raw: ['s-raw-end'],
+    })
+    unmount(hostEndStored)
+
+    ports.putProgress.mockClear()
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't2', save: 's-raw-mid' },
+    ])
+    const hostEndMid = await open({ handoff: { landAtEnd: true } })
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress.mock.calls[0][1].knew).toEqual({})
+    unmount(hostEndMid)
+
+    for (const bad of [
+      () => ports.getProgressPositions.mockResolvedValue([]),
+      () =>
+        ports.getProgressPositions.mockRejectedValue(
+          new Error('reading progress: 503'),
+        ),
+    ]) {
+      ports.putProgress.mockClear()
+      bad()
+      const hostBad = await open()
+      press('ArrowLeft')
+      await advance(400)
+      expect(ports.putProgress.mock.calls[0][1].knew).toEqual({})
+      unmount(hostBad)
+    }
+  })
+
+  it('omits knew when GET positions come from an old server without save', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1' },
+    ])
+    await open()
+    press('ArrowRight')
+    await advance(400)
+    const body = ports.putProgress.mock.calls[0][1]
+    expect(body.save).toMatch(SAVE_ID)
+    expect('knew' in body).toBe(false)
+  })
+
+  it('409 with another device place shows banner, cancels pending debounce, suppresses saves, and jumping sends nothing', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    const pendingPut = deferred<{ kind: 'conflict'; positions: unknown[] }>()
+    ports.putProgress.mockImplementationOnce(() => pendingPut.promise)
+    const host = await open()
+
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    // A second turn enters the 400ms debounce while the first save is still in flight.
+    press('ArrowRight')
+    await settle()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/0')])
+
+    await act(async () => {
+      pendingPut.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 4, updated: 't2', save: 's-other-5' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+
+    expect(statusBanner(host)).not.toBeNull()
+    expect(offerButton(host)?.textContent).toBe('Continue from page 5')
+
+    // Pending debounced save was cancelled and nothing sends while the banner stays open.
+    await advance(1000)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    click(offerButton(host)!)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/4')])
+
+    await advance(1000)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it('clicking Close dismisses the banner and sends the on-screen place with offered id in knew', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 4, updated: 't2', save: 's-other-5' },
+      ],
+    })
+    const host = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(host)?.textContent).toBe('Continue from page 5')
+
+    click(closeButton(host)!)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      edition: 'raw',
+      slot: 1,
+      knew: { raw: ['s-other-5'] },
+    })
+  })
+
+  it('409 with unknown finish in another edition opens that edition last page without sending a PUT', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    const finalAt = { sha256: 'en', nth: 0, page: 5 }
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        {
+          edition: 'en',
+          slot: 5,
+          updated: 't2',
+          save: 's-en-fin',
+          end: { kind: 'comic', at: finalAt },
+        },
+        { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+      ],
+    })
+    const host = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(host)?.textContent).toBe(
+      'Finished on another device. Go to the last page',
+    )
+
+    click(offerButton(host)!)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(pages(host)).toEqual([expect.stringContaining('/en/pages/5')])
+
+    const lastImg = pageArea(host).querySelector<HTMLImageElement>('img')!
+    Object.defineProperties(lastImg, {
+      currentSrc: { value: lastImg.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: 600, configurable: true },
+      naturalHeight: { value: 900, configurable: true },
+    })
+    vi.spyOn(lastImg, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(100, 100, 300, 450),
+    )
+    vi.spyOn(pageArea(host), 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 900, 700),
+    )
+    act(() => lastImg.dispatchEvent(new Event('load')))
+    await advance(1000)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it('handles a finish in a book or unavailable edition cleanly without crashing or saving', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        {
+          edition: 'epub-only',
+          slot: 10,
+          updated: 't2',
+          save: 's-epub-fin',
+          end: { kind: 'epub', revision: 'rev-1' },
+        },
+        { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+      ],
+    })
+    let routerLocation = ''
+    function LocationProbe() {
+      routerLocation = useLocation().pathname
+      return null
+    }
+    const host = mount(
+      <MemoryRouter initialEntries={[`/read/${WORK}`]}>
+        <GateContext value={administrator}>
+          <App work={WORK} onLeave={noop} />
+        </GateContext>
+        <LocationProbe />
+      </MemoryRouter>,
+    )
+    await settle()
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(host)?.textContent).toBe(
+      'Finished on another device. Go to the last page',
+    )
+    click(offerButton(host)!)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(routerLocation).toBe(`/book/${WORK}`)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    unmount(host)
+
+    ports.putProgress.mockClear()
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        {
+          edition: 'deleted-edition',
+          slot: 10,
+          updated: 't2',
+          save: 's-deleted-fin',
+          end: {
+            kind: 'comic',
+            at: { sha256: 'deleted', nth: 0, page: 10 },
+          },
+        },
+        { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+      ],
+    })
+    const hostDeleted = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(hostDeleted)?.textContent).toBe(
+      'Finished on another device. Go to the last page',
+    )
+    click(offerButton(hostDeleted)!)
+    await settle()
+    expect(statusBanner(hostDeleted)).toBeNull()
+    expect(pages(hostDeleted)).toEqual([
+      expect.stringContaining('/raw/pages/1'),
+    ])
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it('409 with another device place already on screen (either slot of a two-page spread) shows no banner and records id', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 0, updated: 't1', save: 's-raw-0' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 3, updated: 't2', save: 's-other-slot-3' },
+      ],
+    })
+    const host = await open()
+    // Advance from [0, 1] onto [2, 3].
+    press('ArrowLeft')
+    await advance(400)
+    expect(statusBanner(host)).toBeNull()
+
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1].knew).toEqual({
+      raw: ['s-other-slot-3'],
+    })
+  })
+
+  it('409 after a mark-as-unread clear resends automatically without gone ids and caps resends', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+      { edition: 'en', slot: 1, updated: 't0', save: 's-en-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [],
+    })
+    const host = await open()
+    press('ArrowRight')
+    await advance(400)
+
+    expect(statusBanner(host)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1].knew).toEqual({})
+
+    // Pathological repeated empty 409s stop after 2 automatic resends (3 calls total).
+    ports.putProgress.mockClear()
+    ports.putProgress.mockResolvedValue({ kind: 'conflict', positions: [] })
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(3)
+  })
+
+  it('held key does not dismiss the banner or send, while a fresh non-repeat turn closes it and sends', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 5, updated: 't2', save: 's-other-6' },
+      ],
+    })
+    const host = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/1')])
+
+    const repeated = press('ArrowRight', { repeat: true })
+    expect(repeated.defaultPrevented).toBe(true)
+    await advance(500)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/1')])
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    press('ArrowRight')
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/0')])
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      edition: 'raw',
+      slot: 0,
+      knew: { raw: ['s-other-6'] },
+    })
+  })
+
+  it('moving to the next volume while banner is open closes banner and sends finish without knew on first attempt', async () => {
+    offerAdjacentVolumes()
+    const deferred409 = deferred<{ kind: 'conflict'; positions: unknown[] }>()
+    ports.putProgress.mockImplementationOnce(() => deferred409.promise)
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 't1', save: 's-raw-4' },
+    ])
+    const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+    const host = await open({ onVolumeTransition: request })
+    const img4 = pageArea(host).querySelector<HTMLImageElement>('img')!
+    decoded(img4, { w: 400, h: 600 })
+    // Turn back to slot 3 -> writeProgress fires -> turn onto slot 5 before 409 settles.
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    press('ArrowLeft')
+    press('ArrowLeft')
+    await settle()
+    const img5 = pageArea(host).querySelector<HTMLImageElement>(
+      'img[data-comic-end-cell]',
+    )!
+    expect(img5).not.toBeNull()
+    Object.defineProperties(img5, {
+      currentSrc: { value: img5.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: 400, configurable: true },
+      naturalHeight: { value: 600, configurable: true },
+    })
+    vi.spyOn(img5, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(100, 100, 300, 450),
+    )
+    vi.spyOn(pageArea(host), 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 900, 700),
+    )
+    act(() => img5.dispatchEvent(new Event('load')))
+    await act(async () => {
+      deferred409.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 1, updated: 't2', save: 's-other-2' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(statusBanner(host)).not.toBeNull()
+
+    // Arm and confirm next volume while banner is open.
+    request.mockClear()
+    press('ArrowLeft')
+    const armed = host.querySelector<HTMLButtonElement>(
+      '.volume-boundary-pill-armed',
+    )!
+    expect(armed).not.toBeNull()
+    click(armed)
+    expect(request).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      request.mock.calls[0][0].commitOutgoing()
+    })
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    const finishBody = ports.putProgress.mock.calls[1][1]
+    expect(finishBody).toMatchObject({
+      edition: 'raw',
+      slot: 5,
+      end: { kind: 'comic', at: { sha256: 'raw', nth: 0, page: 5 } },
+    })
+    expect(finishBody.save).toMatch(SAVE_ID)
+    expect('knew' in finishBody).toBe(false)
+  })
+
+  it('drops a 409 settling after unmount or volume handoff silently', async () => {
+    offerAdjacentVolumes()
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 't1', save: 's-raw-4' },
+    ])
+    const pendingHandoff = deferred<{
+      kind: 'conflict'
+      positions: unknown[]
+    }>()
+    ports.putProgress.mockImplementationOnce(() => pendingHandoff.promise)
+    const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+    const host = await open({ onVolumeTransition: request })
+
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    // Move to next volume and promote outgoing session while the first save is in flight.
+    press('ArrowLeft')
+    press('ArrowLeft')
+    const armed = host.querySelector<HTMLButtonElement>(
+      '.volume-boundary-pill-armed',
+    )
+    if (!armed) {
+      press('ArrowLeft')
+    }
+    const armedPill = host.querySelector<HTMLButtonElement>(
+      '.volume-boundary-pill-armed',
+    )!
+    click(armedPill)
+    act(() => {
+      request.mock.calls[0][0].commitOutgoing()
+    })
+    await settle()
+
+    const callsAfterHandoff = ports.putProgress.mock.calls.length
+    await act(async () => {
+      pendingHandoff.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 0, updated: 't3', save: 's-late-handoff' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(callsAfterHandoff)
+    unmount(host)
+
+    ports.putProgress.mockClear()
+    const pendingUnmount = deferred<{
+      kind: 'conflict'
+      positions: unknown[]
+    }>()
+    ports.putProgress.mockImplementationOnce(() => pendingUnmount.promise)
+    const hostUnmount = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    unmount(hostUnmount)
+    await act(async () => {
+      pendingUnmount.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 0, updated: 't4', save: 's-late-unmount' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it('closing flush after an unanswered save includes the unanswered save id in knew', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    const unanswered = deferred<{ kind: 'saved' }>()
+    ports.putProgress.mockImplementationOnce(() => unanswered.promise)
+    await open()
+
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    const firstId = ports.putProgress.mock.calls[0][1].save
+
+    // Turn again while save 1 is unanswered, then close via pagehide.
+    press('ArrowRight')
+    await settle()
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    const secondBody = ports.putProgress.mock.calls[1][1]
+    expect(secondBody.knew?.raw).toContain('s-raw-1')
+    expect(secondBody.knew?.raw).toContain(firstId)
+  })
+
+  it('scroll already under way does not dismiss banner, while a fresh scroll after settling closes it and saves visible slot', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 't1', save: 's-raw-4' },
+    ])
+    const host = await open()
+    const area = pageArea(host)
+    const step = 600
+    let scrollTop = 2400
+    Object.defineProperties(area, {
+      clientWidth: { value: 800 },
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 6 * step },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v
+        },
+      },
+    })
+    vi.spyOn(area, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 0, 800, 500),
+    )
+    for (const [slot, group] of area
+      .querySelectorAll('[data-comic-scroll-slot]')
+      .entries()) {
+      vi.spyOn(group, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(0, slot * step - scrollTop, 800, step),
+      )
+    }
+    const endImg = area.querySelector<HTMLImageElement>(
+      '[data-comic-end-cell]',
+    )!
+    vi.spyOn(endImg, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 5 * step - scrollTop, 800, step),
+    )
+
+    // Scroll to slot 2 and trigger a 409 from a pending save while scrolling is in progress.
+    const deferredPut = deferred<{ kind: 'conflict'; positions: unknown[] }>()
+    ports.putProgress.mockImplementationOnce(() => deferredPut.promise)
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    scrollTop = 2 * step
+    act(() => area.dispatchEvent(new Event('scroll')))
+    await act(async () => {
+      deferredPut.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 0, updated: 't2', save: 's-other-1' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(statusBanner(host)).not.toBeNull()
+
+    // Coasting scroll before settling does not dismiss the banner or send.
+    scrollTop = 2 * step + 50
+    act(() => area.dispatchEvent(new Event('scroll')))
+    await advance(50)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    // Settle scroll, then start a fresh scroll onto slot 1 -> closes banner and saves slot 1.
+    act(() => area.dispatchEvent(new Event('scrollend')))
+    await settle()
+    expect(statusBanner(host)).not.toBeNull()
+
+    scrollTop = 1 * step
+    act(() => area.dispatchEvent(new Event('scroll')))
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      edition: 'raw',
+      slot: 1,
+      knew: { raw: ['s-other-1'] },
+    })
+  })
+
+  it('recognizes companion edition slots in compare mode both at landAtEnd open and on 409 conflict', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 5, updated: 't1', save: 's-en-end' },
+    ])
+    const hostEnd = await open({ handoff: { landAtEnd: true } })
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress.mock.calls[0][1].knew).toEqual({
+      en: ['s-en-end'],
+    })
+    unmount(hostEnd)
+
+    ports.putProgress.mockClear()
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-2' },
+    ])
+    const pendingCompare = deferred<{
+      kind: 'conflict'
+      positions: unknown[]
+    }>()
+    ports.putProgress.mockImplementationOnce(() => pendingCompare.promise)
+    const host = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    // Swap to `en` while `raw` save is in flight so `raw` sits in the companion half.
+    press('2')
+    await settle()
+    await act(async () => {
+      pendingCompare.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 1, updated: 't2', save: 's-other-raw-1' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1].knew).toEqual({
+      raw: ['s-other-raw-1'],
+    })
+  })
+
+  it('programmatic scroll on switching to scroll mode or swapping editions in scroll mode does not dismiss banner or send', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-2' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 0, updated: 't2', save: 's-other-0' },
+      ],
+    })
+    const host = await open()
+    const area = pageArea(host)
+    let scrollTop = 0
+    Object.defineProperties(area, {
+      scrollTop: {
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v
+        },
+      },
+      scrollLeft: { value: 0, configurable: true },
+    })
+
+    const originalScrollIntoView = Element.prototype.scrollIntoView
+    onTestFinished(() => {
+      Element.prototype.scrollIntoView = originalScrollIntoView
+    })
+    let simulatedScrollTarget = 600
+    Element.prototype.scrollIntoView = function (this: Element) {
+      if (area.contains(this)) {
+        scrollTop = simulatedScrollTarget
+        queueMicrotask(() => area.dispatchEvent(new Event('scroll')))
+      }
+    }
+
+    press('ArrowRight')
+    await advance(400)
+    expect(statusBanner(host)).not.toBeNull()
+
+    // Switch from single to scroll mode while banner is open: programmatic scrollIntoView must not dismiss or save.
+    press('Tab')
+    click(button(host, 'Scroll through the pages'))
+    await settle()
+    await advance(500)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    // Swap editions via Space and 1..9 in scroll mode while banner is open: programmatic scrollIntoView must not dismiss or save shown edition.
+    simulatedScrollTarget = 900
+    press(' ')
+    await settle()
+    await advance(500)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    simulatedScrollTarget = 750
+    press('1')
+    await settle()
+    await advance(500)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it('finish refused with acceptOnScreen against a non-finish server position clears finishedEdition so confirmVolume sends outgoing completion', async () => {
+    offerAdjacentVolumes()
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 't1', save: 's-raw-4' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 5, updated: 't2', save: 's-nonfinish-5' },
+      ],
+    })
+    const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+    const host = await open({ onVolumeTransition: request })
+
+    // Advance from slot 4 onto slot 5 (rtl: ArrowLeft) and present the final page.
+    press('ArrowLeft')
+    await settle()
+    const img5 = pageArea(host).querySelector<HTMLImageElement>(
+      'img[data-comic-end-cell]',
+    )!
+    expect(img5).not.toBeNull()
+    Object.defineProperties(img5, {
+      currentSrc: { value: img5.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: 400, configurable: true },
+      naturalHeight: { value: 600, configurable: true },
+    })
+    vi.spyOn(img5, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(100, 100, 300, 450),
+    )
+    vi.spyOn(pageArea(host), 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 900, 700),
+    )
+    act(() => img5.dispatchEvent(new Event('load')))
+    await advance(400)
+
+    expect(statusBanner(host)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    expect(ports.putProgress.mock.calls[0][1]).toMatchObject({
+      edition: 'raw',
+      slot: 5,
+      end: { kind: 'comic', at: { sha256: 'raw', nth: 0, page: 5 } },
+    })
+
+    // Confirm next volume: confirmVolume must still send the outgoing completion finish.
+    request.mockClear()
+    press('ArrowLeft')
+    const armed = host.querySelector<HTMLButtonElement>(
+      '.volume-boundary-pill-armed',
+    )!
+    expect(armed).not.toBeNull()
+    click(armed)
+    expect(request).toHaveBeenCalledTimes(1)
+    act(() => {
+      request.mock.calls[0][0].commitOutgoing()
+    })
+    await settle()
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      edition: 'raw',
+      slot: 5,
+      end: { kind: 'comic', at: { sha256: 'raw', nth: 0, page: 5 } },
+    })
+  })
+
+  it('marks finalGroup with data-comic-scroll-final, detects finalGroup when a docked panel hides comicEndView, and resolves spreads/finalGroup in acceptConflictOffer', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    ports.wasmResolver.mockResolvedValueOnce(spreadCorpus())
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 3, updated: 't1', save: 's-raw-3' },
+    ])
+
+    const scrolledTo: Element[] = []
+    const originalScrollIntoView = Element.prototype.scrollIntoView
+    onTestFinished(() => {
+      Element.prototype.scrollIntoView = originalScrollIntoView
+    })
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolledTo.push(this)
+    }
+
+    const host = await open()
+    const area = pageArea(host)
+    const finalEl = area.querySelector<HTMLElement>('[data-comic-scroll-final]')
+    expect(finalEl).not.toBeNull()
+    expect(finalEl?.hasAttribute('data-comic-scroll-slot')).toBe(false)
+
+    // Scroll to slot 0 while state stays at 3 so slot 3 is off-screen when 409 arrives.
+    const step = 600
+    let scrollTop = 0
+    vi.spyOn(area, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 0, 800, 500),
+    )
+    for (const el of area.querySelectorAll<HTMLElement>(
+      '[data-comic-scroll-slot]',
+    )) {
+      const slot = Number(el.dataset.comicScrollSlot)
+      vi.spyOn(el, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(0, slot * step - scrollTop, 800, step),
+      )
+    }
+    vi.spyOn(finalEl!, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 4 * step - scrollTop, 800, step),
+    )
+
+    // Open docked notes review panel so comicEndView is undefined ([data-comic-end-cell] absent),
+    // then scroll onto finalGroup and trigger 409 for slot 5 -> must recognize slot 5 via [data-comic-scroll-final].
+    press('a')
+    await settle()
+    expect(area.querySelector('[data-comic-end-cell]')).toBeNull()
+
+    scrollTop = 4 * step
+    const pendingPanel409 = deferred<{
+      kind: 'conflict'
+      positions: unknown[]
+    }>()
+    ports.putProgress.mockImplementationOnce(() => pendingPanel409.promise)
+    // Turn back to slot 2 to trigger a debounced save while finalGroup is in view, then settle 409 naming slot 5.
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      pendingPanel409.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 5, updated: 't2', save: 's-final-panel' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+
+    // Now test acceptConflictOffer when already at slot 3 (second half of joined spread [2, 3])
+    // while area was scrolled away to slot 0 so 409 is off-screen.
+    scrollTop = 0
+    press('ArrowLeft')
+    await settle()
+    // State is back at slot 3; trigger 409 via slot 3 -> 2 -> 3 or turn from 3 while area is at 0.
+    // Wait: turning to 2 changes state.slot to 2. Instead verify joined spread [2, 3] directly:
+    // we are at slot 3, let's offer slot 3 via an off-screen 409 while on slot 3:
+    // turn to 2, let save start, return to 3 before 409 resolves!
+    const pendingSpread = deferred<{ kind: 'conflict'; positions: unknown[] }>()
+    ports.putProgress.mockImplementationOnce(() => pendingSpread.promise)
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    press('ArrowLeft')
+    await settle()
+    await act(async () => {
+      pendingSpread.resolve({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 3, updated: 't3', save: 's-spread-3' },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    // Because area is scrolled to slot 0, slot 3 is off-screen -> banner offers Continue from page 3.
+    expect(offerButton(host)?.textContent).toBe('Continue from page 3')
+    scrolledTo.length = 0
+    click(offerButton(host)!)
+    await settle()
+    expect(scrolledTo).toContain(
+      area.querySelector<HTMLElement>('[data-comic-scroll-slot="2"]'),
+    )
+
+    // And when already at final slot 5 while scrolled away, accepting finished offer locates [data-comic-scroll-final].
+    const pendingFinal = deferred<{ kind: 'conflict'; positions: unknown[] }>()
+    ports.putProgress.mockImplementationOnce(() => pendingFinal.promise)
+    // Turn 3 -> 4 -> 5; wait 400ms on 4 while scrolled to 0, then step to 5 (last slot).
+    press('ArrowLeft')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(3)
+    press('ArrowLeft')
+    await settle()
+    await act(async () => {
+      pendingFinal.resolve({
+        kind: 'conflict',
+        positions: [
+          {
+            edition: 'raw',
+            slot: 5,
+            updated: 't4',
+            save: 's-final-5',
+            end: { kind: 'comic', at: { sha256: 'raw', nth: 0, page: 4 } },
+          },
+        ],
+      })
+      await Promise.resolve()
+    })
+    await settle()
+    expect(offerButton(host)?.textContent).toBe(
+      'Finished on another device. Go to the last page',
+    )
+    scrolledTo.length = 0
+    click(offerButton(host)!)
+    await settle()
+    expect(scrolledTo).toContain(finalEl)
+  })
+
+  it('scroll dismissal of a fromEnd conflict banner sends finish with isRetry: true so knew is included', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 4, updated: 't1', save: 's-raw-4' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 1, updated: 't2', save: 's-other-end' },
+      ],
+    })
+    const host = await open()
+
+    // Turn to slot 5 (rtl: ArrowLeft) and present the final image so ComicEndProgress fires finish -> 409 (fromEnd: true).
+    press('ArrowLeft')
+    await settle()
+    const singleEnd = pageArea(host).querySelector<HTMLImageElement>(
+      'img[data-comic-end-cell]',
+    )!
+    expect(singleEnd).not.toBeNull()
+    Object.defineProperties(singleEnd, {
+      currentSrc: { value: singleEnd.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: 400, configurable: true },
+      naturalHeight: { value: 600, configurable: true },
+    })
+    vi.spyOn(singleEnd, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(100, 100, 300, 450),
+    )
+    vi.spyOn(pageArea(host), 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 900, 700),
+    )
+    act(() => singleEnd.dispatchEvent(new Event('load')))
+    await advance(400)
+    expect(statusBanner(host)).not.toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    // Switch to scroll mode while the fromEnd banner is open, set end geometry in view, and start a fresh scroll.
+    press('Tab')
+    click(button(host, 'Scroll through the pages'))
+    await settle()
+
+    const area = pageArea(host)
+    const step = 600
+    let scrollTop = 5 * step
+    Object.defineProperties(area, {
+      offsetWidth: { value: 810 },
+      clientWidth: { value: 800 },
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 6 * step },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v
+        },
+      },
+    })
+    vi.spyOn(area, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 0, 800, 500),
+    )
+    for (const [slot, group] of area
+      .querySelectorAll('[data-comic-scroll-slot]')
+      .entries()) {
+      vi.spyOn(group, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(0, slot * step - scrollTop, 800, step),
+      )
+    }
+    const endImg = area.querySelector<HTMLImageElement>(
+      '[data-comic-end-cell]',
+    )!
+    Object.defineProperties(endImg, {
+      currentSrc: { value: endImg.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: 400, configurable: true },
+      naturalHeight: { value: step, configurable: true },
+    })
+    vi.spyOn(endImg, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(100, 5 * step - scrollTop, 400, step),
+    )
+    const finalEl = area.querySelector<HTMLElement>(
+      '[data-comic-scroll-final]',
+    )!
+    vi.spyOn(finalEl, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 5 * step - scrollTop, 800, step),
+    )
+
+    scrollTop = 5 * step + 10
+    act(() => area.dispatchEvent(new Event('scroll')))
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      edition: 'raw',
+      slot: 5,
+      end: { kind: 'comic', at: { sha256: 'raw', nth: 0, page: 5 } },
+      knew: { raw: ['s-other-end'] },
+    })
+  })
+
+  it('unmount flushes a pending save while signed in, and drops it after forgetPositionSaves', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    const activeHost = await open()
+    press('ArrowRight')
+    await settle()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    unmount(activeHost)
+    await settle()
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+    ports.putProgress.mockClear()
+    const host = await open()
+    press('ArrowRight')
+    await settle()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+
+    forgetPositionSaves()
+    unmount(host)
+    await settle()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it('activating Accept or Close on the conflict banner restores focus to the page area rather than dropping to body', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    ports.putProgress
+      .mockResolvedValueOnce({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 4, updated: 't2', save: 's-other-5' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 0, updated: 't3', save: 's-other-1' },
+        ],
+      })
+    const host = await open()
+    press('ArrowRight')
+    await advance(400)
+    const offer = offerButton(host)!
+    act(() => offer.focus())
+    expect(document.activeElement).toBe(offer)
+    click(offer)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(document.activeElement).toBe(pageArea(host))
+    expect(document.activeElement).not.toBe(document.body)
+
+    press('ArrowRight')
+    await advance(400)
+    const close = closeButton(host)!
+    act(() => close.focus())
+    expect(document.activeElement).toBe(close)
+    click(close)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(document.activeElement).toBe(pageArea(host))
+    expect(document.activeElement).not.toBe(document.body)
   })
 })

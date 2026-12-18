@@ -37,7 +37,7 @@ import { fakeStorage } from './support/storage'
 
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
-  getProgress: vi.fn(),
+  getProgressPositions: vi.fn(),
   getNotes: vi.fn(),
   putNotes: vi.fn(),
   putProgress: vi.fn(),
@@ -94,7 +94,7 @@ vi.mock('../src/resolver', () => ({
 vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getSidecarWithEtag: ports.getSidecarWithEtag,
-  getProgress: ports.getProgress,
+  getProgressPositions: ports.getProgressPositions,
   getNotes: ports.getNotes,
   putNotes: ports.putNotes,
   putProgress: ports.putProgress,
@@ -263,12 +263,14 @@ beforeEach(() => {
     return importOriginal()
   })
   ports.getSidecarWithEtag.mockResolvedValue({ json: SIDECAR, etag: 's1' })
-  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 0, updated: 'now' },
+  ])
   ports.getNotes.mockResolvedValue({
     doc: { work: 'v1', notes: [] },
     etag: 'n1',
   })
-  ports.putProgress.mockResolvedValue(undefined)
+  ports.putProgress.mockResolvedValue({ kind: 'saved' })
   ports.putNotes.mockImplementation(async (_w, _e, doc) => ({
     doc,
     etag: 'n2',

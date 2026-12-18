@@ -31,6 +31,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { UNSAFE_NavigationContext } from 'react-router'
 import {
   BookImageLoading,
   bookImageLoading,
@@ -40,12 +41,14 @@ import {
 } from './bookImageLoading'
 import { Account } from './Account'
 import {
-  getProgress,
+  getProgressPositions,
   lookUpAt,
   lookUpWord,
   OPENING_SAVE_WAIT_MS,
   progressSavedWithin,
   putProgress,
+  type PutProgressBody,
+  type ServerPosition,
   type StoredProgress,
   Unauthenticated,
 } from './api'
@@ -182,7 +185,7 @@ import { useReaderFullscreen } from './fullscreen'
 import { useGate } from './gate'
 import { TAP_HOLD, TAP_SLOP } from './gestures'
 import { Help } from './Help'
-import { usePrefsMap } from './hooks'
+import { useConstant, useDrawn, usePrefsMap } from './hooks'
 import { controlKind, inPanel, type Intent, type ReaderBinding } from './keys'
 import { buildRegistry, changeSlice, fieldChanged, sliceFor } from './module'
 import { BookSettings } from './BookSettings.tsx'
@@ -253,6 +256,11 @@ import {
   TOGGLE_INTENT as SETTINGS_TOGGLE,
 } from './modules/settings'
 import { DEFAULT_COLOUR, noteColour } from './palette'
+import { PositionSaveSession } from './positionSaves'
+import {
+  type ConflictOfferCopy,
+  PositionConflictBanner,
+} from './PositionConflictBanner'
 import { loadPrefs, savePrefs } from './prefs'
 import type { LoadFailure } from './ReaderFailed'
 import type { ReaderHostProps } from './ReaderSessionHost'
@@ -416,6 +424,24 @@ const MOST_READ_AT_ONCE = 3000
  * moves, and a slow steady scroll should not write at every pause for breath.
  */
 const SAVE_AFTER_MS = 1000
+
+/** Quiet period after a scroll event before considering the gesture settled. */
+const SCROLL_SETTLE_MS = 150
+
+/** Maximum automatic 409 retries per turn to bound pathological servers. */
+const MAX_CONFLICT_RESENDS = 2
+
+/** Maximum wait for an active vertical slide when settling after a 409 banner. */
+const SLIDE_BANNER_WAIT_MS = 600
+
+interface ConflictBannerState {
+  key: number
+  copy: ConflictOfferCopy
+  offered: ServerPosition
+  answer: readonly ServerPosition[]
+  refusedEdition: string
+  saveSession: PositionSaveSession
+}
 
 /**
  * How soon a second tap must follow the first to make them a double tap.
@@ -720,12 +746,41 @@ export function BookReader({
   onVolumeTransition,
 }: Props) {
   const gate = useGate()
+  const navContext = useContext(UNSAFE_NavigationContext)
+  const drawn = useDrawn()
   const [book, setBook] = useState<Book>()
+  const bookRef = useRef(book)
+  bookRef.current = book
   const [failed, setFailed] = useState<string>()
   const interactive = !staged && !inputLocked
   const input = useRef({ staged, interactive })
   input.current = { staged, interactive }
   const [place, setPlace] = useState<Place>()
+  const placeRef = useRef(place)
+  placeRef.current = place
+  const saveSessionRef = useRef<PositionSaveSession | undefined>(undefined)
+  const [conflictBanner, setConflictBanner] = useState<ConflictBannerState>()
+  const conflictBannerRef = useRef<ConflictBannerState | undefined>(undefined)
+  const bannerKeyRef = useRef(0)
+  const scrollingNowRef = useRef(false)
+  const ignoreScrollForBannerRef = useRef(false)
+  const slideWaitUntilRef = useRef(0)
+  const scrollSettleTimerRef = useRef<
+    ReturnType<typeof setTimeout> | undefined
+  >(undefined)
+  const placingSync = useRef(false)
+  const clearConflictBanner = useConstant(() => () => {
+    conflictBannerRef.current = undefined
+    ignoreScrollForBannerRef.current = false
+    slideWaitUntilRef.current = 0
+    setConflictBanner(undefined)
+  })
+  const clearConflictAfterScroll = useConstant(() => (): boolean => {
+    if (!conflictBannerRef.current) return false
+    if (ignoreScrollForBannerRef.current) return true
+    clearConflictBanner()
+    return false
+  })
   const [top, setTop] = useState(0)
   const [bars, setBars] = useState(false)
   const keyboardBars = useKeyboardBars(interactive)
@@ -1000,6 +1055,8 @@ export function BookReader({
   // Built once an edition, a light and a peek, since every scroll draws the
   // reader again and an edition runs to thousands of blocks.
   const edition = book && place ? book.editions[place.edition] : undefined
+  const editionRef = useRef(edition)
+  editionRef.current = edition
   const editionKey = place?.edition ?? ''
   const lastBlock = edition ? edition.blocks.length - 1 : 0
   // What hangs on the edition alone is keyed by it rather than by `place`,
@@ -1519,6 +1576,8 @@ export function BookReader({
   const currentDetail =
     detailAnswer?.work === work ? detailAnswer.detail : undefined
   const detail = currentDetail ?? undefined
+  const detailRef = useRef(detail)
+  detailRef.current = detail
   const series = detail?.series
   const onSeriesRef = useRef(onSeries)
   onSeriesRef.current = onSeries
@@ -1560,6 +1619,46 @@ export function BookReader({
     }
   }, [work])
 
+  const saveRef = useRef<
+    ReturnType<typeof debounce<[StoredProgress]>> | undefined
+  >(undefined)
+  const cancelObservation = useCallback(() => {
+    cancelAnimationFrame(observationFrame.current)
+    readingMove.current = undefined
+    wheelScroll.current = undefined
+  }, [])
+  const settleScroll = useConstant(() => (fromScrollEnd = false) => {
+    if (scrollSettleTimerRef.current !== undefined) {
+      clearTimeout(scrollSettleTimerRef.current)
+      scrollSettleTimerRef.current = undefined
+    }
+    const host = text.current
+    if (
+      !fromScrollEnd &&
+      host &&
+      activeSlideTarget(host) !== undefined &&
+      Date.now() < slideWaitUntilRef.current
+    ) {
+      scrollSettleTimerRef.current = setTimeout(
+        () => settleScroll(false),
+        SCROLL_SETTLE_MS,
+      )
+      return
+    }
+    scrollingNowRef.current = false
+    ignoreScrollForBannerRef.current = false
+    slideWaitUntilRef.current = 0
+  })
+  const noteScrolling = useConstant(() => () => {
+    scrollingNowRef.current = true
+    if (scrollSettleTimerRef.current !== undefined) {
+      clearTimeout(scrollSettleTimerRef.current)
+    }
+    scrollSettleTimerRef.current = setTimeout(
+      () => settleScroll(false),
+      SCROLL_SETTLE_MS,
+    )
+  })
   const carriedEdition = handoff?.carriedEdition
   const endsOnOpening = handoff?.landAtEnd === true
   useEffect(() => {
@@ -1569,13 +1668,37 @@ export function BookReader({
     // The place is read after every progress save still out, within the same
     // bound, for the reason `App.tsx`'s `STARTUP_PORTS` gives: a book left
     // and reopened at once flushed its place as it left.
-    const stored = progressSavedWithin(OPENING_SAVE_WAIT_MS).then(() =>
-      getProgress(work),
-    )
+    const progressRead = progressSavedWithin(OPENING_SAVE_WAIT_MS)
+      .then(() => getProgressPositions(work))
+      .then(
+        (
+          positions,
+        ): {
+          positions: ServerPosition[]
+          failed: boolean
+          authError?: Unauthenticated
+        } => ({
+          positions,
+          failed: false,
+        }),
+        (
+          err: unknown,
+        ): {
+          positions: ServerPosition[]
+          failed: boolean
+          authError?: Unauthenticated
+        } =>
+          err instanceof Unauthenticated
+            ? { positions: [], failed: true, authError: err }
+            : { positions: [], failed: true },
+      )
     opening.book ??= openBook(work, () => opening.live)
-    Promise.all([opening.book, stored.catch(() => null)])
-      .then(([loaded, saved]) => {
+    Promise.all([opening.book, progressRead])
+      .then(([loaded, read]) => {
         if (!live) return
+        if (read.authError) throw read.authError
+        const { positions, failed: progressFailed } = read
+        const saved = positions[0]
         const resumed = saved && Object.hasOwn(loaded.editions, saved.edition)
         const carried =
           carriedEdition && Object.hasOwn(loaded.editions, carriedEdition)
@@ -1615,6 +1738,27 @@ export function BookReader({
                 block: 0,
                 figure: leading > 0 ? -leading : undefined,
               }
+        saveRef.current?.flush()
+        saveSessionRef.current?.dispose()
+        const posSession = new PositionSaveSession()
+        const landedAtStored =
+          !endsOnOpening &&
+          resumed &&
+          sameEdition &&
+          opening.block === saved.slot
+        if (positions.length === 0) {
+          posSession.seed(positions, { kind: 'none' })
+        } else if (landedAtStored) {
+          posSession.seed(positions, { kind: 'atIndex', index: 0 })
+        } else {
+          posSession.seed(positions, {
+            kind: 'onScreenOnly',
+            isOnScreen: (p) =>
+              p.edition === opening.edition && p.slot === opening.block,
+          })
+        }
+        saveSessionRef.current = posSession
+        clearConflictBanner()
         savedPosition.current = saved ?? undefined
         landAtEnd.current = endsOnOpening
         restoreEnd.current =
@@ -1624,33 +1768,258 @@ export function BookReader({
             ? saved
             : undefined
         freshPlace.current =
-          !input.current.staged && !endsOnOpening && saved === undefined
+          !input.current.staged &&
+          !endsOnOpening &&
+          !progressFailed &&
+          saved === undefined
             ? opening
             : undefined
         setPlace(opening)
       })
       .catch((why: unknown) => {
-        if (live) setFailed(String(why))
+        if (!live || why instanceof Unauthenticated) return
+        setFailed(String(why))
       })
     return () => {
       live = false
     }
-  }, [work, carriedEdition, endsOnOpening])
+  }, [work, carriedEdition, endsOnOpening, clearConflictBanner])
 
+  const sendCheckedBookProgressRef = useRef<
+    (
+      targetWork: string,
+      position: StoredProgress,
+      opts?: {
+        afterPending?: boolean
+        bypassBanner?: boolean
+        isRetry?: boolean
+        resendCount?: number
+      },
+    ) => Promise<void>
+  >(async () => undefined)
   const save = useMemo(
     () =>
       debounce((position: StoredProgress) => {
-        if (input.current.staged) return
-        savedPosition.current = position
-        void putProgress(work, position).catch(() => undefined)
+        if (input.current.staged || conflictBannerRef.current) return
+        void sendCheckedBookProgressRef.current(work, position)
       }, SAVE_AFTER_MS),
     [work],
   )
-  const cancelObservation = useCallback(() => {
-    cancelAnimationFrame(observationFrame.current)
-    readingMove.current = undefined
-    wheelScroll.current = undefined
-  }, [])
+  saveRef.current = save
+  const isBookPositionOnScreen = useConstant(
+    () =>
+      (p: ServerPosition): boolean => {
+        const currentPlace = placeRef.current
+        const currentEdition = editionRef.current
+        const host = text.current
+        if (
+          !currentPlace ||
+          !currentEdition ||
+          p.edition !== currentPlace.edition
+        ) {
+          return false
+        }
+        const last = Math.max(0, currentEdition.blocks.length - 1)
+        if (p.end !== undefined) {
+          const rev = currentEdition.progress_revision
+          return (
+            host !== null &&
+            !!rev &&
+            p.end.kind === 'epub' &&
+            p.end.revision === rev &&
+            bookEndView(host, currentPlace.edition) === 'shown'
+          )
+        }
+        const currentSlot = host
+          ? Math.min(resumeBlock(host), last)
+          : currentPlace.block
+        return (
+          p.slot === currentSlot ||
+          (host !== null &&
+            (shows(host, { block: p.slot, at: 0 }) ||
+              matchShows(host, { block: p.slot, start: 0 })))
+        )
+      },
+  )
+  const sendCheckedBookProgress = useConstant(
+    () =>
+      async (
+        targetWork: string,
+        position: StoredProgress,
+        opts: {
+          afterPending?: boolean
+          bypassBanner?: boolean
+          isRetry?: boolean
+          resendCount?: number
+        } = {},
+      ): Promise<void> => {
+        const saveSession = saveSessionRef.current
+        if (!saveSession?.active) return
+        if (conflictBannerRef.current && !opts.bypassBanner) return
+        if (opts.isRetry && !drawn.current) return
+        const isFinish = position.end !== undefined
+        const clearUnconfirmedFinish = () => {
+          if (
+            isFinish &&
+            savedPosition.current?.edition === position.edition &&
+            savedPosition.current.end !== undefined
+          ) {
+            savedPosition.current = undefined
+          }
+        }
+        savedPosition.current = position
+        const prepared = saveSession.beginSave(position.edition, {
+          isFinish,
+          isRetry: opts.isRetry,
+        })
+        const body: PutProgressBody = {
+          ...position,
+          save: prepared.wire.save,
+          ...(prepared.wire.knew !== undefined
+            ? { knew: prepared.wire.knew }
+            : {}),
+        }
+        try {
+          const result = opts.afterPending
+            ? await putProgress(targetWork, body, { afterPending: true })
+            : await putProgress(targetWork, body)
+          if (!saveSession.active || !drawn.current) return
+          if (result.kind === 'saved') {
+            saveSession.onSaved(prepared)
+            return
+          }
+          const conflict = saveSession.onConflict(
+            prepared,
+            result.positions,
+            isBookPositionOnScreen,
+          )
+          switch (conflict.kind) {
+            case 'ignore':
+              return
+            case 'drop':
+              clearUnconfirmedFinish()
+              return
+            case 'acceptOnScreen':
+              clearUnconfirmedFinish()
+              if (conflict.position.edition === placeRef.current?.edition) {
+                const accepted: StoredProgress = {
+                  edition: conflict.position.edition,
+                  slot: conflict.position.slot,
+                  ...(conflict.position.end !== undefined
+                    ? { end: conflict.position.end }
+                    : {}),
+                }
+                savedPosition.current = accepted
+                if (
+                  conflict.position.end?.kind === 'epub' &&
+                  conflict.position.end.revision ===
+                    editionRef.current?.progress_revision
+                ) {
+                  restoreEnd.current = accepted
+                }
+              }
+              return
+            case 'resend': {
+              const resendCount = opts.resendCount ?? 0
+              if (resendCount >= MAX_CONFLICT_RESENDS) {
+                clearUnconfirmedFinish()
+                return
+              }
+              await sendCheckedBookProgress(targetWork, position, {
+                afterPending: opts.afterPending,
+                bypassBanner: opts.bypassBanner,
+                isRetry: true,
+                resendCount: resendCount + 1,
+              })
+              return
+            }
+            case 'offer': {
+              cancelObservation()
+              saveRef.current?.cancel()
+              clearUnconfirmedFinish()
+              const currentBook = bookRef.current
+              if (!currentBook) return
+              const { offered, answer } = conflict
+              const offeredEdition = Object.hasOwn(
+                currentBook.editions,
+                offered.edition,
+              )
+                ? currentBook.editions[offered.edition]
+                : undefined
+              let copy: ConflictOfferCopy
+              if (offered.end !== undefined) {
+                copy = { kind: 'finished' }
+              } else {
+                const blocks = offeredEdition?.blocks
+                const at = blocks ? starts(blocks) : undefined
+                const clamped = blocks
+                  ? Math.max(
+                      0,
+                      Math.min(offered.slot, Math.max(0, blocks.length - 1)),
+                    )
+                  : 0
+                const percent = at ? Math.round(through(at, clamped) * 100) : 0
+                copy = { kind: 'book-percent', percent }
+              }
+              const existing = conflictBannerRef.current
+              if (
+                existing &&
+                existing.offered.edition === offered.edition &&
+                existing.offered.save === offered.save &&
+                existing.offered.slot === offered.slot &&
+                (existing.offered.end !== undefined) ===
+                  (offered.end !== undefined)
+              ) {
+                const nextState: ConflictBannerState = {
+                  ...existing,
+                  offered,
+                  answer,
+                  refusedEdition: prepared.edition,
+                  saveSession,
+                }
+                conflictBannerRef.current = nextState
+                setConflictBanner(nextState)
+                saveSession.markOfferDrawn(offered, answer, prepared.edition)
+                return
+              }
+              const host = text.current
+              const activeSlide =
+                host !== null && activeSlideTarget(host) !== undefined
+              ignoreScrollForBannerRef.current =
+                scrollingNowRef.current || activeSlide
+              if (ignoreScrollForBannerRef.current) {
+                if (activeSlide) {
+                  slideWaitUntilRef.current = Date.now() + SLIDE_BANNER_WAIT_MS
+                }
+                if (scrollSettleTimerRef.current !== undefined) {
+                  clearTimeout(scrollSettleTimerRef.current)
+                }
+                scrollSettleTimerRef.current = setTimeout(
+                  () => settleScroll(false),
+                  SCROLL_SETTLE_MS,
+                )
+              }
+              const nextState: ConflictBannerState = {
+                key: ++bannerKeyRef.current,
+                copy,
+                offered,
+                answer,
+                refusedEdition: prepared.edition,
+                saveSession,
+              }
+              conflictBannerRef.current = nextState
+              setConflictBanner(nextState)
+            }
+          }
+        } catch (err: unknown) {
+          if (!saveSession.active || !drawn.current) return
+          saveSession.onError(prepared)
+          clearUnconfirmedFinish()
+          if (!(err instanceof Unauthenticated)) console.error(err)
+        }
+      },
+  )
+  sendCheckedBookProgressRef.current = sendCheckedBookProgress
   useEffect(() => {
     if (staged) return
     const hide = () => {
@@ -1666,14 +2035,27 @@ export function BookReader({
     }
   }, [save, cancelObservation, staged])
 
+  // Dispose only after the unmount-flush effect above so closing flushes run
+  // with the session still active before any late 409 is dropped.
+  useEffect(() => {
+    const activeWork = work
+    return () => {
+      if (!activeWork) return
+      saveSessionRef.current?.dispose()
+      saveSessionRef.current = undefined
+      conflictBannerRef.current = undefined
+    }
+  }, [work])
+
   const observe = useCallback(
     (move: ReadingMove) => {
-      if (input.current.staged) return
+      if (input.current.staged || conflictBannerRef.current) return
       cancelAnimationFrame(observationFrame.current)
       observationFrame.current = requestAnimationFrame(() => {
         const { view, fresh } = move
         const { host, edition, revision, lastBlock } = view
         if (
+          conflictBannerRef.current ||
           readingMove.current !== move ||
           progressView.current !== view ||
           host !== text.current ||
@@ -1784,21 +2166,28 @@ export function BookReader({
       commitOutgoing() {
         if (committed) return
         committed = true
+        const hadBanner = conflictBannerRef.current !== undefined
+        clearConflictBanner()
         cancelObservation()
         save.flush()
         notes.flush()
         const previous = savedPosition.current
         if (
           !completion ||
-          (previous?.edition === key &&
+          (!hadBanner &&
+            previous?.edition === key &&
             previous.end?.kind === 'epub' &&
             previous.end.revision === revision)
-        )
+        ) {
+          saveSessionRef.current?.dispose()
           return
+        }
         savedPosition.current = completion
-        void putProgress(work, completion, { afterPending: true }).catch(
-          () => undefined,
-        )
+        void sendCheckedBookProgressRef.current(work, completion, {
+          afterPending: true,
+          bypassBanner: true,
+        })
+        saveSessionRef.current?.dispose()
       },
     })
   }
@@ -1860,6 +2249,7 @@ export function BookReader({
       const transition = animating ? pageTransition : 'instant'
       const outcome = turnWithResult(host, by, transition)
       if (outcome === 'moved') {
+        clearConflictBanner()
         disarm()
         beginReadingMove()
         // A font can restore the place before the scroll event reports the turn
@@ -1882,6 +2272,7 @@ export function BookReader({
             trigger.anchor,
           )
         if (by > 0 && !deferEdgeSave && !boundaryDisabled) {
+          clearConflictBanner()
           restoreEnd.current = undefined
           landAtEnd.current = false
           observeMove()
@@ -1893,6 +2284,7 @@ export function BookReader({
       attempt,
       beginReadingMove,
       boundaryDisabled,
+      clearConflictBanner,
       deferEdgeSave,
       disarm,
       observeMove,
@@ -1946,16 +2338,22 @@ export function BookReader({
       (restore?.edition === place.edition &&
         restore.end?.kind === 'epub' &&
         restore.end.revision === revision)
-    const restored =
-      atEnd &&
-      placeBookEnd(host, place.edition, { allowHidden: input.current.staged })
-    if (!restored) {
-      show(
-        host,
-        place.block,
-        place.at,
-        words ? { read: { block: place.block, at: 0 } } : place,
-      )
+    let restored = false
+    placingSync.current = true
+    try {
+      restored =
+        atEnd &&
+        placeBookEnd(host, place.edition, { allowHidden: input.current.staged })
+      if (!restored) {
+        show(
+          host,
+          place.block,
+          place.at,
+          words ? { read: { block: place.block, at: 0 } } : place,
+        )
+      }
+    } finally {
+      placingSync.current = false
     }
     const at = place.at ?? 0
     anchor.current = restored
@@ -1997,7 +2395,12 @@ export function BookReader({
       observe(move)
     } else {
       const last = readingPosition.current
-      if (last?.edition === view.edition && !last.end && !place.temporary) {
+      if (
+        !conflictBannerRef.current &&
+        last?.edition === view.edition &&
+        !last.end &&
+        !place.temporary
+      ) {
         // Keep an ordinary bookmark usable in the new layout after a read.
         // A rearrangement alone never creates or replaces end evidence.
         const slot = Math.min(resumeBlock(host), lastBlock)
@@ -2088,6 +2491,19 @@ export function BookReader({
   const loaded = layout !== undefined
   useEffect(() => {
     const host = text.current
+    if (!loaded || !host || staged) return
+    const onScrollEnd = () => settleScroll(true)
+    host.addEventListener('scrollend', onScrollEnd)
+    return () => {
+      if (scrollSettleTimerRef.current !== undefined) {
+        clearTimeout(scrollSettleTimerRef.current)
+        scrollSettleTimerRef.current = undefined
+      }
+      host.removeEventListener('scrollend', onScrollEnd)
+    }
+  }, [loaded, staged, settleScroll])
+  useEffect(() => {
+    const host = text.current
     if (!host || !pagedPref || !loaded || !interactive) return
     let notches = 0
     let frame = 0
@@ -2130,12 +2546,17 @@ export function BookReader({
         : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
           ? host.clientWidth
           : 1
-    const keepWheelMove = () => {
+    const commitWheelMove = () => {
+      noteScrolling()
+      if (clearConflictAfterScroll()) return
+      disarm()
+      beginReadingMove()
       // The next scroll event can also include a font reflow. Release the
       // lookup's hold while the wheel's own movement can still be measured.
       heldMatch.current = undefined
       movedOn.current = true
       anchor.current = anchorOf(host)
+      observeMove()
     }
     const onWheel = (event: WheelEvent) => {
       wheelScroll.current = undefined
@@ -2175,17 +2596,16 @@ export function BookReader({
       event.preventDefault()
       const edge = scrollEdges(host, 2, 'left')
       if (event.deltaY < 0 ? edge.atStart : edge.atEnd) {
-        if (event.deltaY > 0 && !deferEdgeSave && !boundaryDisabled)
+        if (event.deltaY > 0 && !deferEdgeSave && !boundaryDisabled) {
+          if (clearConflictAfterScroll()) return
           observeMove()
+        }
         return
       }
       const left = host.scrollLeft
       addProgress(host, event.deltaY * wheelUnit(event))
       if (host.scrollLeft === left) return
-      disarm()
-      beginReadingMove()
-      keepWheelMove()
-      observeMove()
+      commitWheelMove()
     }
     // With a pending font, a native scroll can include both a layout
     // adjustment and wheel motion. Apply the sideways step while its motion
@@ -2203,10 +2623,7 @@ export function BookReader({
       addProgress(host, -event.deltaX * wheelUnit(event))
       if (host.scrollLeft === left) return
       event.preventDefault()
-      disarm()
-      beginReadingMove()
-      keepWheelMove()
-      observeMove()
+      commitWheelMove()
     }
     host.addEventListener('wheel', onWheel, { passive: false })
     if (vertical) {
@@ -2225,6 +2642,8 @@ export function BookReader({
     linePx,
     beginReadingMove,
     observeMove,
+    clearConflictAfterScroll,
+    noteScrolling,
     deferEdgeSave,
     boundaryDisabled,
     disarm,
@@ -2320,6 +2739,7 @@ export function BookReader({
         const range = scrollRange(host)
         const destination = wheelBeforeReflow(range, wheelScroll.current)
         if (destination && committed && !readingPlace.current) {
+          if (clearConflictAfterScroll()) return
           savePlacing({ edition: committed.edition, ...destination })
           return
         }
@@ -2351,7 +2771,7 @@ export function BookReader({
       document.fonts?.removeEventListener('loadingdone', fonts)
       cancelAnimationFrame(frame)
     }
-  }, [loaded, observe, savePlacing])
+  }, [loaded, observe, savePlacing, clearConflictAfterScroll])
 
   // Vertical turned on or off, a layout, paging or two pages switched, or a
   // docked panel opened or closed where `book.css` sets the text in beside
@@ -2568,6 +2988,7 @@ export function BookReader({
   const swapTo = useCallback(
     (to: string, landing?: { block: number; at: number }) => {
       if (!book || !place || to === place.edition) return
+      clearConflictBanner()
       const from = topBlock(text.current)
       const read = book.editions[place.edition].blocks.length
       // Compared, a last row holding only the other columns' blocks is named
@@ -2590,13 +3011,14 @@ export function BookReader({
       // runs shorter or longer than its original.
       session.current.paced = { since: Date.now(), read: 0 }
     },
-    [book, place, comparing, columnKeys, savePlacing],
+    [book, place, comparing, columnKeys, savePlacing, clearConflictBanner],
   )
   // A match gone to, by the list, Enter, `]` or `[`: the text placed at its
   // first character, in its own edition, and lit.
   const goToMatch = useCallback(
     (m: Match) => {
       if (!place) return
+      clearConflictBanner()
       heldMatch.current = m
       setFound({ match: m, drawn: true })
       if (m.edition !== place.edition) {
@@ -2605,7 +3027,7 @@ export function BookReader({
       }
       savePlacing({ edition: m.edition, block: m.block, at: m.start })
     },
-    [place, swapTo, savePlacing],
+    [place, swapTo, savePlacing, clearConflictBanner],
   )
   // Where the reader is, for a step with no match to go on from (`steppedFrom`)
   // or one no longer listed: what the last scroll or placing left in the anchor,
@@ -2812,7 +3234,10 @@ export function BookReader({
         const edge = scrollEdges(host, 2, scrollAxis)
         if (forward ? edge.atEnd : edge.atStart) {
           event.preventDefault()
+          if (event.repeat && conflictBannerRef.current) return
           act({ kind: 'step', by: forward ? 1 : -1 }, !event.repeat)
+        } else if (event.repeat && conflictBannerRef.current) {
+          event.preventDefault()
         }
         return
       }
@@ -2820,6 +3245,7 @@ export function BookReader({
       const intent = binding?.resolve(event.key, editionOrder(book))
       if (intent) {
         event.preventDefault()
+        if (event.repeat && conflictBannerRef.current) return
         const screenKey = event.key === 'PageDown' || event.key === 'PageUp'
         act(
           vertical ? readLeftward(event.key, intent) : intent,
@@ -3089,7 +3515,105 @@ export function BookReader({
     setPrefs((map) => fieldChanged(map, registry, id, key, raw))
   }
   const go = (block: number) => {
+    clearConflictBanner()
     savePlacing({ edition: place.edition, block })
+  }
+  const restoreBannerFocus = () => {
+    const host = text.current
+    if (!host) return
+    if (!host.hasAttribute('tabindex')) host.tabIndex = -1
+    host.focus({ preventScroll: true })
+  }
+  const acceptConflictOffer = () => {
+    const banner = conflictBannerRef.current
+    if (!banner) return
+    const restoreFocus = Boolean(
+      document.activeElement?.closest('.position-conflict-banner'),
+    )
+    clearConflictBanner()
+    window.clearTimeout(tapWait.current)
+    tapWait.current = undefined
+    disarm()
+    cancelObservation()
+    save.cancel()
+    readingPlace.current = undefined
+    freshPlace.current = undefined
+    readingPosition.current = undefined
+    landAtEnd.current = false
+    const { offered } = banner
+    if (!Object.hasOwn(book.editions, offered.edition)) {
+      const detailEdition = detailRef.current?.editions?.find(
+        (e) => e.key === offered.edition,
+      )
+      const isComicFinish =
+        offered.end !== undefined &&
+        (offered.end.kind === 'comic' ||
+          (detailEdition !== undefined && detailEdition.book !== true))
+      if (isComicFinish && navContext?.navigator) {
+        navContext.navigator.push(`/read/${encodeURIComponent(work)}`)
+      } else if (restoreFocus) {
+        restoreBannerFocus()
+      }
+      return
+    }
+    if (restoreFocus) restoreBannerFocus()
+    const targetEdition = book.editions[offered.edition]
+    const targetLast = Math.max(0, targetEdition.blocks.length - 1)
+    if (offered.edition !== place.edition) {
+      setLit(undefined)
+      setPeek(undefined)
+      setPaired(undefined)
+      stopReading.current?.()
+      session.current.paced = { since: Date.now(), read: 0 }
+    }
+    if (offered.end !== undefined) {
+      const accepted: StoredProgress = {
+        edition: offered.edition,
+        slot: Math.max(0, Math.min(offered.slot, targetLast)),
+        end: offered.end,
+      }
+      savedPosition.current = accepted
+      restoreEnd.current =
+        offered.end.kind === 'epub' &&
+        offered.end.revision === targetEdition.progress_revision
+          ? accepted
+          : undefined
+      setPlace({ edition: offered.edition, block: targetLast })
+      return
+    }
+    const targetBlock = Math.max(0, Math.min(offered.slot, targetLast))
+    restoreEnd.current = undefined
+    savedPosition.current = { edition: offered.edition, slot: targetBlock }
+    setPlace({ edition: offered.edition, block: targetBlock })
+  }
+  const dismissConflictBanner = () => {
+    const banner = conflictBannerRef.current
+    if (!banner) return
+    const restoreFocus = Boolean(
+      document.activeElement?.closest('.position-conflict-banner'),
+    )
+    clearConflictBanner()
+    if (restoreFocus) restoreBannerFocus()
+    cancelObservation()
+    save.cancel()
+    const host = text.current
+    const slot = host
+      ? Math.min(resumeBlock(host), Math.max(0, lastBlock))
+      : place.block
+    const end =
+      revision && host && bookEndView(host, place.edition) === 'shown'
+        ? ({ kind: 'epub', revision } as const)
+        : undefined
+    const position: StoredProgress = {
+      edition: place.edition,
+      slot,
+      ...(end && { end }),
+    }
+    readingPosition.current = position
+    void sendCheckedBookProgressRef.current(work, position, {
+      bypassBanner: true,
+      isRetry: true,
+    })
   }
   // Block `block` of edition `to`, gone to by its counterpart in the edition
   // read where the link was drawn in a peek or another column, and where the
@@ -3717,6 +4241,12 @@ export function BookReader({
         <div
           className="book-text"
           ref={text}
+          data-reader-page=""
+          onBlur={(event) => {
+            if (event.target === event.currentTarget) {
+              event.currentTarget.removeAttribute('tabindex')
+            }
+          }}
           style={
             comparing
               ? ({
@@ -3740,7 +4270,8 @@ export function BookReader({
           data-upscale={upscale || undefined}
           onScroll={(event) => {
             const host = text.current
-            const placing = scrolledTo(host, placedAt.current)
+            const placing =
+              placingSync.current || scrolledTo(host, placedAt.current)
             // The sight check's scroll is the app moving the text, not the
             // reader: it ends no hold and saves no place.
             const sight = scrolledTo(host, sightScroll.current)
@@ -3778,6 +4309,14 @@ export function BookReader({
               vertical &&
               !pagedPref &&
               document.fonts?.status === 'loading'
+            if (
+              !placing &&
+              !sight &&
+              !fontReflow &&
+              (!reflow || landed || destination || sliding)
+            ) {
+              noteScrolling()
+            }
             if (!placing && !sight && !fontReflow) {
               heldMatch.current = undefined
               movedOn.current = true
@@ -3818,6 +4357,7 @@ export function BookReader({
               !readingPlace.current &&
               destination
             ) {
+              if (clearConflictAfterScroll()) return
               savePlacing({ edition: place.edition, ...destination })
             } else if (
               interactive &&
@@ -3826,6 +4366,7 @@ export function BookReader({
               (landed || (!reflow && !sliding)) &&
               !readingPlace.current
             ) {
+              if (clearConflictAfterScroll()) return
               beginReadingMove()
               observeMove()
             }
@@ -3946,6 +4487,7 @@ export function BookReader({
                   // lands on the row's first block, which can be pages before.
                   const { into: _, read: __, ...placed } = back
                   const to = keepsRead(text.current) ? back : placed
+                  clearConflictBanner()
                   savePlacing(to)
                   setBack(undefined)
                 }}
@@ -4112,6 +4654,7 @@ export function BookReader({
           book={book}
           notes={notes.notes}
           onOpen={(note) => {
+            clearConflictBanner()
             savePlacing({ edition: note.edition, block: note.slot })
             opening(note.id)
           }}
@@ -4222,6 +4765,22 @@ export function BookReader({
         onClose={() => setPanel(undefined)}
         onSignedOut={() => gate?.signOut()}
       />
+      {!staged && conflictBanner && (
+        <PositionConflictBanner
+          key={conflictBanner.key}
+          offer={conflictBanner.copy}
+          chromeVisible={bars}
+          onAccept={acceptConflictOffer}
+          onDismiss={dismissConflictBanner}
+          onDrawn={() => {
+            conflictBanner.saveSession.markOfferDrawn(
+              conflictBanner.offered,
+              conflictBanner.answer,
+              conflictBanner.refusedEdition,
+            )
+          }}
+        />
+      )}
       {!staged && (
         <VolumeBoundaryBanner
           state={boundary.bannerState}

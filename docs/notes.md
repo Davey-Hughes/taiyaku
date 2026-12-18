@@ -42096,3 +42096,74 @@ it, so the requests can tell the builds apart.
   edition of the same file.
 - An account that sees part of a volume, and a derive that moves positions after
   the upgrade. Tests cover both.
+
+## Checked position saves in the web app (2026-12-17)
+
+The web comic and book readers now generate per-save ids, seed known ids from
+`GET /api/works/{work}/progress` on open, classify `409` refusals against the
+client refusal contract in `docs/contracts/position-saves.json`, and surface
+the dismissible status banner when another device or tab holds a newer place or
+finish (`docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`,
+"Clients" and "Web").
+
+### What was checked
+
+- **Real-library two-tab verification:** Tested a built `web/dist` bundle (ahead
+  of the final branch-review fixes) served via `taiyaku serve` (`9016be31`) over
+  a read-only `bwrap` sandbox copy of `library.db` (original
+  `~/temp/manga-test/library.db` untouched, identical SHA-256 before and after)
+  with two independent Playwright Chromium contexts signed in as `checker`:
+  - Comic two-tab conflict (`oshi-no-ko-fan-translated-v12`): `409` showed
+    `Continue from page 4` (`role="status"`); **Close** sent `slot=1` with
+    the offered id in `knew` (`204`), held `ArrowLeft` (`repeat: true`) sent
+    `0` `PUT`s, fresh `ArrowLeft` dismissed and saved `204`, and clicking
+    `Continue from page 10` opened `/raw/pages/9` with `0` extra `PUT`s.
+  - Book two-tab conflict (`the-aeneid`): `409` showed `Continue from 16%`
+    (`0` extra `PUT`s on click), and a second `409` (`Continue from 30%`)
+    closed and saved `204` with the offered id in `knew`.
+  - Multi-edition finish (`go-toubun-no-hanayome-v14`, 4 editions): finishing in
+    `color` at slot `216` caused Tab B on `raw` to show
+    `Finished on another device. Go to the last page`, opening
+    `/color/pages/216` with `0` extra `PUT`s.
+  - Mark unread while open (`bisque-doll-de-chu`): marking unread via
+    `POST /api/library/marks` (`204`) caused Tab A's next turn to hit `409`
+    `{"positions":[]}` and resend automatically with `knew={}` (`204`) with no
+    banner.
+- **Automated Vitest + Playwright suite (post-fix):** `node` contract and API
+  tests, `jsdom` comic and book reader tests, and Playwright Chromium browser
+  tests (`web/tests/positionSaves.browser.test.tsx`,
+  `web/tests/bookPages.browser.test.tsx`,
+  `web/tests/volumeBoundary.browser.test.tsx`, `web/tests/App.browser.test.tsx`,
+  `web/tests/comicEnd.scrollbars.browser.test.tsx`, and
+  `web/tests/bookTaps.browser.test.tsx`) verified banner chrome clearance,
+  modal layering, repeat-key and ongoing-scroll/slide suppression (vertical and
+  horizontal), `pagehide`/`visibilitychange` closing flushes with unanswered
+  ids, programmatic `scrollIntoView` retention across scroll mode switch and
+  edition swap, `[data-comic-scroll-final]` panel detection, and keyboard focus
+  restoration.
+
+### What was not
+
+- The documented closing-tab first-turns gap
+  (`docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`,
+  "Known gaps"), whose open-item accounting lands with the iOS PR per spec.
+- The iOS client, OS-level key auto-repeat, multi-edition EPUB finishes, and
+  aligned multi-edition arrow stepping in the live two-tab script.
+- Re-running the remote Linux two-tab real-library script after the final
+  branch-review fixes.
+- A full post-fix `test:browser` or `scripts/check-all.sh` sweep on macOS: ahead
+  of the review-fix commit, a full `test:browser` run passed all 8
+  branch-touched/added browser files and failed 2 branch `PUT`-assertion files
+  (`bookPages.browser.test.tsx` and `volumeBoundary.browser.test.tsx`, fixed in
+  the review-fix commit) plus 15 unrelated Chromium-only files (64 tests, e.g.
+  `About`/`Account` subpixel and typing checks under macOS
+  `chromium_headless_shell-1234`), which were not re-verified against
+  `origin/main` (`9016be31`). After the review fixes, only the 5 targeted
+  browser files (`positionSaves.browser.test.tsx` 12/12,
+  `bookPages.browser.test.tsx` 113/113, `volumeBoundary.browser.test.tsx`
+  26/26, `App.browser.test.tsx` 123/123, `comicEnd.scrollbars.browser.test.tsx`
+  3/3) plus `bookTaps.browser.test.tsx` (116/116) were re-run (82 other browser
+  files were not re-run post-fix), so `docs/status.md` updates only the
+  measured green `node` + `jsdom` counts and leaves the full-suite `browser`
+  count unchanged while `positionSaves.browser.test.tsx` adds 12 passing
+  Chromium cases.

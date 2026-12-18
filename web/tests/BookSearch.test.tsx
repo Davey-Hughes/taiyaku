@@ -507,7 +507,9 @@ describe('searching a book', () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 1100))
     })
-    expect(placesWritten().at(-1)).toEqual({ edition: 'en', slot: 7 })
+    expect(placesWritten().at(-1)).toEqual(
+      expect.objectContaining({ edition: 'en', slot: 7 }),
+    )
   })
 
   it('steps from the reader’s place on [ and ] once the edition changes', async () => {
