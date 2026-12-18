@@ -337,7 +337,7 @@ public struct TaiyakuClient: Sendable {
             title: detail.series.title,
             coverURL: coverURL,
             volumeCount: detail.series.works,
-            unreadCount: detail.series.unread,
+            unreadCount: Self.unfinishedCount(for: detail.series),
             updatedAt: Date(),
             itemKind: .series,
             editionCount: max(1, detail.series.editions),
@@ -610,7 +610,59 @@ public struct TaiyakuClient: Sendable {
         return secret
     }
 
+    /// Marks works or series read/unread on the server (`POST /api/library/marks`).
+    ///
+    /// Only `204 No Content` counts as applied so a reverse proxy returning a `200 OK`
+    /// sign-in page cannot drop a queued mark.
+    public func postLibraryMarks(
+        action: LibraryMarkAction,
+        works: [Int64],
+        series: [Int64] = []
+    ) async throws -> TaiyakuPostLibraryMarksResult {
+        let url = buildEndpointURL(encodedPath: "/api/library/marks")
+        var request = metadataRequest(for: url, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(
+            TaiyakuLibraryMarksRequestDTO(action: action, works: works, series: series)
+        )
+        let (data, response) = try await performRawRequest(request)
+        switch response.statusCode {
+        case 204:
+            return .applied
+        case 404:
+            return .notSupported
+        case 409:
+            return .conflict(String(data: data, encoding: .utf8) ?? "")
+        case 400:
+            return .invalid(String(data: data, encoding: .utf8) ?? "")
+        default:
+            try validateSuccess(response, data: data)
+            throw TaiyakuAPIError.invalidResponse
+        }
+    }
+
     // MARK: - Private Helpers
+
+    private static func unfinishedCount(for card: TaiyakuSeriesCardDTO) -> Int {
+        card.finished.map { max(0, card.works - $0) } ?? card.unread
+    }
+
+    private static func unfinishedCount(for workCard: TaiyakuWorkCardDTO) -> Int {
+        workCard.finished.map { $0 ? 0 : 1 } ?? (workCard.unread ? 1 : 0)
+    }
+
+    private static func serverReadState(for workCard: TaiyakuWorkCardDTO) -> ServerReadState? {
+        if workCard.finished == true {
+            return .finished
+        }
+        if workCard.unread {
+            return .unread
+        }
+        if workCard.finished == false {
+            return .inProgress
+        }
+        return nil
+    }
 
     private struct CreateAPIKeyRequest: Encodable {
         let name: String
@@ -688,7 +740,7 @@ public struct TaiyakuClient: Sendable {
                     title: card.title,
                     coverURL: resolveRelativeURL(card.cover),
                     volumeCount: card.works,
-                    unreadCount: card.unread,
+                    unreadCount: Self.unfinishedCount(for: card),
                     updatedAt: syncTimestamp,
                     itemKind: .series,
                     editionCount: max(1, card.editions),
@@ -714,7 +766,7 @@ public struct TaiyakuClient: Sendable {
                         title: workCard.title,
                         coverURL: volume.coverURL,
                         volumeCount: 1,
-                        unreadCount: workCard.unread ? 1 : 0,
+                        unreadCount: Self.unfinishedCount(for: workCard),
                         updatedAt: syncTimestamp,
                         itemKind: .book,
                         editionCount: max(1, workCard.editions.count),
@@ -746,7 +798,7 @@ public struct TaiyakuClient: Sendable {
                             title: card.title,
                             coverURL: coverURL,
                             volumeCount: card.works,
-                            unreadCount: card.unread,
+                            unreadCount: Self.unfinishedCount(for: card),
                             updatedAt: syncTimestamp,
                             itemKind: .series,
                             editionCount: max(1, card.editions),
@@ -764,7 +816,7 @@ public struct TaiyakuClient: Sendable {
                             coverURL: coverURL,
                             volumeCount: card.works,
                             editionCount: max(1, card.editions),
-                            unreadCount: card.unread,
+                            unreadCount: Self.unfinishedCount(for: card),
                             sortOrder: sortOrder,
                             author: author
                         )
@@ -794,7 +846,7 @@ public struct TaiyakuClient: Sendable {
                                 title: workCard.title,
                                 coverURL: volume.coverURL,
                                 volumeCount: 1,
-                                unreadCount: workCard.unread ? 1 : 0,
+                                unreadCount: Self.unfinishedCount(for: workCard),
                                 updatedAt: syncTimestamp,
                                 itemKind: .book,
                                 editionCount: max(1, workCard.editions.count),
@@ -822,7 +874,7 @@ public struct TaiyakuClient: Sendable {
                             coverURL: coverURL,
                             volumeCount: 1,
                             editionCount: max(1, workCard.editions.count),
-                            unreadCount: workCard.unread ? 1 : 0,
+                            unreadCount: Self.unfinishedCount(for: workCard),
                             sortOrder: sortOrder,
                             author: author
                         )
@@ -880,7 +932,9 @@ public struct TaiyakuClient: Sendable {
             coverURL: resolveRelativeURL(preferredCover),
             mediaKind: mediaKind,
             editions: editions,
-            author: preferredAuthor(for: workCard)
+            author: preferredAuthor(for: workCard),
+            remoteWorkID: Int64(workCard.id),
+            serverReadState: Self.serverReadState(for: workCard)
         )
         return (volume, editions)
     }

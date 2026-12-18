@@ -915,3 +915,134 @@ fn epub_evidence_belongs_to_the_one_visible_epub_member() {
         "even a same-count replacement invalidates old evidence"
     );
 }
+
+#[test]
+fn finished_chunks_across_mark_batch_boundary() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static BATCH_STATEMENTS: AtomicUsize = AtomicUsize::new(0);
+    static MAX_VALUES_IN_STMT: AtomicUsize = AtomicUsize::new(0);
+
+    fn trace_stmt(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("IN (VALUES ")
+        {
+            BATCH_STATEMENTS.fetch_add(1, Ordering::SeqCst);
+            let pairs = sql.matches("(?, ?)").count();
+            MAX_VALUES_IN_STMT.fetch_max(pairs, Ordering::SeqCst);
+        }
+    }
+
+    let library = Library::open_in_memory().expect("in-memory");
+    let mut conn = library.conn();
+    let total_finished = crate::browse::MARK_BATCH + 15;
+    let unfinished_id = i64::try_from(total_finished + 1).expect("fits i64");
+
+    conn.execute("INSERT INTO root (id, path) VALUES (1, '/library')", [])
+        .expect("inserts root");
+    for i in 1..=total_finished {
+        let id = i64::try_from(i).expect("fits i64");
+        let sha = format!("sha-{id:04}");
+        let rel = format!("vol-{id:04}.cbz");
+        let path = format!("/library/{rel}");
+        conn.execute(
+            "INSERT INTO work (id, content_key, slug, title, reading, hub)
+             VALUES (?1, ?2, ?3, ?4, 'ltr', 'raw')",
+            rusqlite::params![
+                id,
+                format!("ck-{id}"),
+                format!("vol-{id}"),
+                format!("Vol {id}")
+            ],
+        )
+        .expect("inserts work");
+        conn.execute(
+            "INSERT INTO edition (id, work_id, key, label) VALUES (?1, ?1, 'raw', 'Raw')",
+            [id],
+        )
+        .expect("inserts edition");
+        conn.execute(
+            "INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+             VALUES (?1, ?1, 0, ?2, ?3, 5, 1)",
+            rusqlite::params![id, path, sha],
+        )
+        .expect("inserts member");
+        conn.execute(
+            "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+             VALUES (1, ?1, 'file', 'zip', 100, 0)",
+            [&rel],
+        )
+        .expect("inserts scan_entry");
+        let at = taiyaku_core::MemberPage {
+            sha256: sha.clone(),
+            nth: 0,
+            page: 4,
+            half: None,
+        };
+        let end = serde_json::to_string(&crate::EndObservation::Comic { at: at.clone() })
+            .expect("serializes end");
+        conn.execute(
+            "INSERT INTO progress
+                (user_id, work_id, edition, slot, updated, at_sha256, at_nth, at_page, at_half, end_observation)
+             VALUES (1, ?1, 'raw', 4, '2026-12-17 10:00:00', ?2, 0, 4, NULL, ?3)",
+            rusqlite::params![id, sha, end],
+        )
+        .expect("inserts finished progress");
+    }
+
+    // One unfinished work alongside the finished batch must stay out of `done`.
+    conn.execute(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (?1, 'ck-mid', 'vol-mid', 'Vol Mid', 'ltr', 'raw')",
+        [unfinished_id],
+    )
+    .expect("inserts unfinished work");
+    conn.execute(
+        "INSERT INTO edition (id, work_id, key, label) VALUES (?1, ?1, 'raw', 'Raw')",
+        [unfinished_id],
+    )
+    .expect("inserts unfinished edition");
+    conn.execute(
+        "INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (?1, ?1, 0, '/library/vol-mid.cbz', 'sha-mid', 5, 1)",
+        [unfinished_id],
+    )
+    .expect("inserts unfinished member");
+    conn.execute(
+        "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+         VALUES (1, 'vol-mid.cbz', 'file', 'zip', 100, 0)",
+        [],
+    )
+    .expect("inserts unfinished scan_entry");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 2, '2026-12-17 10:00:00')",
+        [unfinished_id],
+    )
+    .expect("inserts unfinished progress");
+
+    let newest = newest_positions(&conn, 1).expect("reads newest positions");
+    BATCH_STATEMENTS.store(0, Ordering::SeqCst);
+    MAX_VALUES_IN_STMT.store(0, Ordering::SeqCst);
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_stmt))
+        .expect("enables SQL trace");
+    let done =
+        finished(&conn, &Access::Every, &newest).expect("chunks finished queries past MARK_BATCH");
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears SQL trace");
+
+    assert_eq!(done.len(), total_finished);
+    assert!(done.contains(&1));
+    assert!(done.contains(&i64::try_from(total_finished).expect("fits i64")));
+    assert!(!done.contains(&unfinished_id));
+    assert_eq!(
+        BATCH_STATEMENTS.load(Ordering::SeqCst),
+        4,
+        "two chunks (400 + 15) run members_of and spreads_of twice each"
+    );
+    assert!(
+        MAX_VALUES_IN_STMT.load(Ordering::SeqCst) <= crate::browse::MARK_BATCH,
+        "no VALUES statement may exceed MARK_BATCH pairs"
+    );
+}

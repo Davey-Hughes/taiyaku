@@ -11,6 +11,12 @@ public struct CatalogStore: Sendable {
         case preserveIfMissing
     }
 
+    /// Controls whether an existing volume's `serverReadState` is preserved or replaced from server data.
+    public enum VolumeServerReadStateUpdate: Sendable {
+        case preserveExisting
+        case replaceFromServer
+    }
+
     private let database: DatabaseManager
     private let files: AppFileDirectories
 
@@ -107,6 +113,10 @@ public struct CatalogStore: Sendable {
                 arguments: [id]
             )
             try db.execute(
+                sql: "DELETE FROM pending_library_marks WHERE sourceID = ?",
+                arguments: [id]
+            )
+            try db.execute(
                 sql: "DELETE FROM sources WHERE id = ?",
                 arguments: [id]
             )
@@ -142,7 +152,8 @@ public struct CatalogStore: Sendable {
         editions: [Edition] = [],
         pruneMissing: Bool = true,
         pruneVolumesOnlyForSeriesIDs: Set<String>? = nil,
-        volumeAuthorUpdate: VolumeAuthorUpdate = .replace
+        volumeAuthorUpdate: VolumeAuthorUpdate = .replace,
+        volumeServerReadStateUpdate: VolumeServerReadStateUpdate = .preserveExisting
     ) throws {
         try database.dbQueue.write { db in
             try upsertCatalog(
@@ -153,6 +164,7 @@ public struct CatalogStore: Sendable {
                 pruneMissing: pruneMissing,
                 pruneVolumesOnlyForSeriesIDs: pruneVolumesOnlyForSeriesIDs,
                 volumeAuthorUpdate: volumeAuthorUpdate,
+                volumeServerReadStateUpdate: volumeServerReadStateUpdate,
                 db: db
             )
         }
@@ -186,6 +198,7 @@ public struct CatalogStore: Sendable {
                 pruneMissing: pruneMissing,
                 pruneVolumesOnlyForSeriesIDs: pruneVolumesOnlyForSeriesIDs,
                 volumeAuthorUpdate: volumeAuthorUpdate,
+                volumeServerReadStateUpdate: .replaceFromServer,
                 db: db
             )
             try upsertTaiyakuLibraries(
@@ -231,6 +244,7 @@ public struct CatalogStore: Sendable {
         pruneMissing: Bool,
         pruneVolumesOnlyForSeriesIDs: Set<String>?,
         volumeAuthorUpdate: VolumeAuthorUpdate,
+        volumeServerReadStateUpdate: VolumeServerReadStateUpdate,
         db: Database
     ) throws {
         let collectedEditions = Self.collectEditions(from: volumes, explicitEditions: editions)
@@ -240,7 +254,13 @@ public struct CatalogStore: Sendable {
             try upsertSeriesRow(item, sourceID: sourceID, db: db)
         }
 
-        try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: volumeAuthorUpdate, db: db)
+        try upsertVolumes(
+            volumes,
+            sourceID: sourceID,
+            authorUpdate: volumeAuthorUpdate,
+            serverReadStateUpdate: volumeServerReadStateUpdate,
+            db: db
+        )
         try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
         if pruneMissing {
@@ -1047,7 +1067,13 @@ public struct CatalogStore: Sendable {
                 ]
             )
 
-            try upsertVolumes(volumes, sourceID: sourceID, authorUpdate: .preserveExisting, db: db)
+            try upsertVolumes(
+                volumes,
+                sourceID: sourceID,
+                authorUpdate: .preserveExisting,
+                serverReadStateUpdate: .replaceFromServer,
+                db: db
+            )
             try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
             try db.execute(
@@ -1069,7 +1095,12 @@ public struct CatalogStore: Sendable {
             }
         } else {
             try upsertSeriesRow(series, sourceID: sourceID, db: db)
-            try upsertVolumes(volumes, sourceID: sourceID, db: db)
+            try upsertVolumes(
+                volumes,
+                sourceID: sourceID,
+                serverReadStateUpdate: .replaceFromServer,
+                db: db
+            )
             try upsertEditions(collectedEditions, encoder: encoder, db: db)
 
             let existingEditionIDs = try String.fetchAll(
@@ -1279,7 +1310,7 @@ public struct CatalogStore: Sendable {
         let encodedSeriesIDs = try Self.encodeJSONIDList(bookSeriesIDs)
 
         var sql = """
-        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author
+        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author, remoteWorkID, serverReadState
         FROM volumes
         WHERE (
             id IN (SELECT value FROM json_each(?))
@@ -1378,7 +1409,7 @@ public struct CatalogStore: Sendable {
     ) throws -> [String: DownloadVolumeMetadata] {
         let encodedVolumeIDs = try Self.encodeJSONIDList(uniqueVolumeIDs)
         var sql = """
-        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author
+        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author, remoteWorkID, serverReadState
         FROM volumes
         WHERE id IN (SELECT value FROM json_each(?))
         """
@@ -1635,7 +1666,8 @@ public struct CatalogStore: Sendable {
         try database.dbQueue.read { db in
             let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
             var sql = """
-            SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author
+            SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author,
+                   v.remoteWorkID, v.serverReadState
             FROM volumes v
             """
             var arguments: StatementArguments = []
@@ -1698,7 +1730,7 @@ public struct CatalogStore: Sendable {
     public func fetchVolume(id: String, includeEPUB: Bool = true) throws -> Volume? {
         try database.dbQueue.read { db in
             var sql = """
-            SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author
+            SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author, remoteWorkID, serverReadState
             FROM volumes
             WHERE id = ?
             """
@@ -1814,6 +1846,7 @@ public struct CatalogStore: Sendable {
                 db,
                 sql: """
                 SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author,
+                       v.remoteWorkID, v.serverReadState,
                        rp.updatedAt AS latestProgressAt
                 FROM volumes v
                 INNER JOIN reading_progress rp ON rp.volumeID = v.id
@@ -1829,6 +1862,159 @@ public struct CatalogStore: Sendable {
                 includeEPUB: includeEPUB,
                 db: db
             )
+        }
+    }
+
+    // MARK: - Server read state & pending library marks
+
+    /// Updates `volumes.serverReadState` for a single volume.
+    public func setServerReadState(_ state: ServerReadState?, forVolumeID volumeID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "UPDATE volumes SET serverReadState = ? WHERE id = ?",
+                arguments: [state?.rawValue, volumeID]
+            )
+        }
+    }
+
+    /// Clears `serverReadState` (and optionally `remoteWorkID`) across all volumes belonging to `sourceID`.
+    public func clearServerReadState(forSourceID sourceID: String, clearRemoteWorkIDs: Bool) throws {
+        try database.dbQueue.write { db in
+            if clearRemoteWorkIDs {
+                try db.execute(
+                    sql: "UPDATE volumes SET serverReadState = NULL, remoteWorkID = NULL WHERE sourceID = ?",
+                    arguments: [sourceID]
+                )
+            } else {
+                try db.execute(
+                    sql: "UPDATE volumes SET serverReadState = NULL WHERE sourceID = ?",
+                    arguments: [sourceID]
+                )
+            }
+        }
+    }
+
+    /// Persists a last-write-wins pending library mark for `mark.volumeID`.
+    public func upsertPendingLibraryMark(_ mark: PendingLibraryMark) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO pending_library_marks (volumeID, sourceID, remoteWorkID, action, updatedAt)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(volumeID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    remoteWorkID = excluded.remoteWorkID,
+                    action = excluded.action,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [
+                    mark.volumeID,
+                    mark.sourceID,
+                    mark.remoteWorkID,
+                    mark.action.rawValue,
+                    mark.updatedAt.timeIntervalSince1970,
+                ]
+            )
+        }
+    }
+
+    /// Fetches queued library marks for `sourceID`, ordered oldest-first for deterministic flush ordering.
+    public func fetchPendingLibraryMarks(sourceID: String) throws -> [PendingLibraryMark] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT volumeID, sourceID, remoteWorkID, action, updatedAt
+                FROM pending_library_marks
+                WHERE sourceID = ?
+                ORDER BY updatedAt ASC, volumeID ASC
+                """,
+                arguments: [sourceID]
+            )
+            return try rows.map(Self.decodePendingLibraryMark(from:))
+        }
+    }
+
+    /// Fetches the queued library mark for `volumeID`, if any.
+    public func fetchPendingLibraryMark(volumeID: String) throws -> PendingLibraryMark? {
+        try database.dbQueue.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT volumeID, sourceID, remoteWorkID, action, updatedAt
+                FROM pending_library_marks
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            ) else {
+                return nil
+            }
+            return try Self.decodePendingLibraryMark(from: row)
+        }
+    }
+
+    /// Returns whether a queued library mark currently exists for `volumeID`.
+    public func hasPendingLibraryMark(volumeID: String) throws -> Bool {
+        try database.dbQueue.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM pending_library_marks WHERE volumeID = ? LIMIT 1",
+                arguments: [volumeID]
+            ) != nil
+        }
+    }
+
+    /// Deletes a queued library mark for `volumeID`, optionally guarded by `updatedAt` and/or `action`.
+    @discardableResult
+    public func deletePendingLibraryMark(
+        volumeID: String,
+        ifUpdatedAtAtMost expectedUpdatedAt: Date? = nil,
+        onlyAction: LibraryMarkAction? = nil
+    ) throws -> Bool {
+        try database.dbQueue.write { db in
+            var clauses = ["volumeID = ?"]
+            var arguments: StatementArguments = [volumeID]
+            if let expectedUpdatedAt {
+                // Allow 1 microsecond tolerance for Date <-> Double IEEE-754 round-trip.
+                clauses.append("updatedAt <= ?")
+                arguments += [expectedUpdatedAt.timeIntervalSince1970 + 1e-6]
+            }
+            if let onlyAction {
+                clauses.append("action = ?")
+                arguments += [onlyAction.rawValue]
+            }
+            try db.execute(
+                sql: "DELETE FROM pending_library_marks WHERE \(clauses.joined(separator: " AND "))",
+                arguments: arguments
+            )
+            return db.changesCount > 0
+        }
+    }
+
+    /// Deletes all queued library marks belonging to `sourceID`.
+    public func clearPendingLibraryMarks(sourceID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "DELETE FROM pending_library_marks WHERE sourceID = ?",
+                arguments: [sourceID]
+            )
+        }
+    }
+
+    /// Returns the distinct `seriesID` values for volumes under `sourceID` that have a queued library mark.
+    public func fetchSeriesIDsWithPendingLibraryMarks(sourceID: String) throws -> Set<String> {
+        try database.dbQueue.read { db in
+            let ids = try String.fetchAll(
+                db,
+                sql: """
+                SELECT DISTINCT v.seriesID
+                FROM pending_library_marks pm
+                INNER JOIN volumes v ON v.id = pm.volumeID
+                WHERE pm.sourceID = ?
+                """,
+                arguments: [sourceID]
+            )
+            return Set(ids)
         }
     }
 
@@ -1900,6 +2086,7 @@ public struct CatalogStore: Sendable {
         _ volumes: [Volume],
         sourceID: String,
         authorUpdate: VolumeAuthorUpdate = .replace,
+        serverReadStateUpdate: VolumeServerReadStateUpdate = .preserveExisting,
         db: Database
     ) throws {
         let authorOnConflict = switch authorUpdate {
@@ -1907,11 +2094,20 @@ public struct CatalogStore: Sendable {
         case .preserveExisting: "volumes.author"
         case .preserveIfMissing: "COALESCE(excluded.author, volumes.author)"
         }
+        let serverReadStateOnConflict = switch serverReadStateUpdate {
+        case .preserveExisting:
+            "COALESCE(volumes.serverReadState, excluded.serverReadState)"
+        case .replaceFromServer:
+            "CASE WHEN EXISTS (SELECT 1 FROM pending_library_marks pm WHERE pm.volumeID = volumes.id) THEN volumes.serverReadState ELSE excluded.serverReadState END"
+        }
         for volume in volumes {
             try db.execute(
                 sql: """
-                INSERT INTO volumes (id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO volumes (
+                    id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author,
+                    remoteWorkID, serverReadState
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     sourceID = excluded.sourceID,
                     seriesID = excluded.seriesID,
@@ -1919,7 +2115,9 @@ public struct CatalogStore: Sendable {
                     volumeNumber = excluded.volumeNumber,
                     coverURL = excluded.coverURL,
                     mediaKind = excluded.mediaKind,
-                    author = \(authorOnConflict)
+                    author = \(authorOnConflict),
+                    remoteWorkID = COALESCE(excluded.remoteWorkID, volumes.remoteWorkID),
+                    serverReadState = \(serverReadStateOnConflict)
                 """,
                 arguments: [
                     volume.id,
@@ -1930,6 +2128,8 @@ public struct CatalogStore: Sendable {
                     volume.coverURL.map(files.storedURLString),
                     volume.mediaKind.rawValue,
                     volume.author,
+                    volume.remoteWorkID,
+                    volume.serverReadState?.rawValue,
                 ]
             )
         }
@@ -2042,6 +2242,19 @@ public struct CatalogStore: Sendable {
                 throw StorageError.invalidEnumValue(column: "volumes.mediaKind", value: mediaKindRaw)
             }
             let coverURLString: String? = row["coverURL"]
+            let serverReadStateRaw: String? = row["serverReadState"]
+            let serverReadState: ServerReadState?
+            if let serverReadStateRaw {
+                guard let parsed = ServerReadState(rawValue: serverReadStateRaw) else {
+                    throw StorageError.invalidEnumValue(
+                        column: "volumes.serverReadState",
+                        value: serverReadStateRaw
+                    )
+                }
+                serverReadState = parsed
+            } else {
+                serverReadState = nil
+            }
             return Volume(
                 id: id,
                 sourceID: row["sourceID"],
@@ -2052,7 +2265,9 @@ public struct CatalogStore: Sendable {
                 mediaKind: mediaKind,
                 editions: editionsByVolume[id] ?? [],
                 progress: progressByVolume[id],
-                author: row["author"]
+                author: row["author"],
+                remoteWorkID: row["remoteWorkID"],
+                serverReadState: serverReadState
             )
         }
     }
@@ -2157,20 +2372,41 @@ public struct CatalogStore: Sendable {
         let standaloneVolumeID: String? = seriesRow["standaloneVolumeID"]
         let existingVolumeCount: Int = seriesRow["volumeCount"]
 
-        let volumeIDs = try String.fetchAll(
+        let volumeRows = try Row.fetchAll(
             db,
             sql: """
-            SELECT id
+            SELECT id, serverReadState
             FROM volumes
             WHERE seriesID = ?
             """,
             arguments: [seriesID]
         )
+        let volumeIDs: [String] = volumeRows.map { $0["id"] }
+        var serverReadStateByVolume: [String: ServerReadState] = [:]
+        serverReadStateByVolume.reserveCapacity(volumeRows.count)
+        for row in volumeRows {
+            let id: String = row["id"]
+            if let raw: String = row["serverReadState"],
+               let parsed = ServerReadState(rawValue: raw)
+            {
+                serverReadStateByVolume[id] = parsed
+            }
+        }
 
         if itemKind == .book {
             let targetVolumeIDs: [String]
             if let standaloneVolumeID {
                 targetVolumeIDs = [standaloneVolumeID]
+                if serverReadStateByVolume[standaloneVolumeID] == nil,
+                   let raw = try String.fetchOne(
+                       db,
+                       sql: "SELECT serverReadState FROM volumes WHERE id = ?",
+                       arguments: [standaloneVolumeID]
+                   ),
+                   let parsed = ServerReadState(rawValue: raw)
+                {
+                    serverReadStateByVolume[standaloneVolumeID] = parsed
+                }
             } else if !volumeIDs.isEmpty {
                 targetVolumeIDs = volumeIDs
             } else {
@@ -2181,7 +2417,9 @@ public struct CatalogStore: Sendable {
                 volumeIDs: targetVolumeIDs,
                 db: db
             )
-            let isCompleted = targetVolumeIDs.contains { progressByVolume[$0]?.isCompleted == true }
+            let isCompleted = targetVolumeIDs.contains { id in
+                progressByVolume[id]?.isCompleted ?? (serverReadStateByVolume[id] == .finished)
+            }
             let unreadCount = isCompleted ? 0 : 1
             try db.execute(
                 sql: """
@@ -2208,7 +2446,10 @@ public struct CatalogStore: Sendable {
             volumeIDs: volumeIDs,
             db: db
         )
-        let unreadCount = volumeIDs.filter { progressByVolume[$0]?.isCompleted != true }.count
+        func isFinished(_ volumeID: String) -> Bool {
+            progressByVolume[volumeID]?.isCompleted ?? (serverReadStateByVolume[volumeID] == .finished)
+        }
+        let unreadCount = volumeIDs.filter { !isFinished($0) }.count
 
         let memberLibraryRows = try Row.fetchAll(
             db,
@@ -2254,7 +2495,7 @@ public struct CatalogStore: Sendable {
 
         for libraryID in hydratedMemberLibraryIDs {
             let libVolumeIDs = volumeIDsByLibrary[libraryID] ?? []
-            let libUnreadCount = libVolumeIDs.filter { progressByVolume[$0]?.isCompleted != true }.count
+            let libUnreadCount = libVolumeIDs.filter { !isFinished($0) }.count
             try db.execute(
                 sql: """
                 UPDATE taiyaku_library_series
@@ -2279,7 +2520,7 @@ public struct CatalogStore: Sendable {
                 hydratedMemberLibraryIDs.flatMap { volumeIDsByLibrary[$0] ?? [] }
             )
             let hydratedUnreadCount = hydratedVolumeIDs.filter {
-                progressByVolume[$0]?.isCompleted != true
+                !isFinished($0)
             }.count
             let unhydratedUnreadCount = memberLibraryRows.reduce(0) { partial, row in
                 let libraryID: String = row["libraryID"]
@@ -2352,6 +2593,23 @@ public struct CatalogStore: Sendable {
             }
         }
         return result
+    }
+
+    private static func decodePendingLibraryMark(from row: Row) throws -> PendingLibraryMark {
+        let actionRaw: String = row["action"]
+        guard let action = LibraryMarkAction(rawValue: actionRaw) else {
+            throw StorageError.invalidEnumValue(
+                column: "pending_library_marks.action",
+                value: actionRaw
+            )
+        }
+        return PendingLibraryMark(
+            volumeID: row["volumeID"],
+            sourceID: row["sourceID"],
+            remoteWorkID: row["remoteWorkID"],
+            action: action,
+            updatedAt: Date(timeIntervalSince1970: row["updatedAt"])
+        )
     }
 
     private static func decodeSource(from row: Row) throws -> Source {
