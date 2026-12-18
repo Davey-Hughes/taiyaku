@@ -38,9 +38,9 @@ pub use naming::{
 pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};
 pub use page_height::median_page_height;
 pub use pages::{
-    CountFailure, Counted, MemberLayout, Page, PageEntry, PageGuard, archive_page, archive_page_at,
-    archive_page_bounded, count_member, count_member_pages, for_each_member_page, is_page_name,
-    member_cover, member_digest, member_digest_guarded, member_entry, member_page,
+    CountFailure, Counted, MemberLayout, Page, PageEntry, PageGuard, PageSizes, archive_page,
+    archive_page_at, archive_page_bounded, count_member, count_member_pages, for_each_member_page,
+    is_page_name, member_cover, member_digest, member_digest_guarded, member_entry, member_page,
     member_page_entries, member_page_names, member_page_sizes, member_pages, member_unread_entries,
     read_edition, read_members_in_order, reader_signature,
 };

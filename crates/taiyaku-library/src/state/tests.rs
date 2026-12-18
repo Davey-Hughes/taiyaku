@@ -1653,8 +1653,8 @@ fn a_position_answers_its_page_or_falls_back_to_its_slot_clamped() {
 }
 
 /// One case per row of the resolution table, for a note: it never moves to a
-/// slot its anchor does not name exactly, and is `stale` wherever it stays
-/// for want of its page.
+/// slot off the page it was written on, and is `stale` wherever it stays for
+/// want of its page or its half.
 #[test]
 fn a_note_answers_its_exact_page_or_stays_at_its_slot_stale() {
     let layout = a_layout();
@@ -1683,8 +1683,13 @@ fn a_note_answers_its_exact_page_or_stays_at_its_slot_stale() {
     );
     assert_eq!(
         resolve_note(on, 3, Some(&an_anchor("a", 0, 1, None))),
+        (1, false),
+        "a whole page that is now a spread: the spread's first slot"
+    );
+    assert_eq!(
+        resolve_note(on, 3, Some(&an_anchor("a", 0, 2, Some(Half::Left)))),
         (3, true),
-        "a whole page that is now a spread: the stored slot, stale"
+        "a half of a page that is not a spread: the stored slot, stale"
     );
     assert_eq!(
         resolve_note(on, 9, Some(&an_anchor("z", 0, 0, None))),
@@ -1913,6 +1918,50 @@ fn a_position_on_a_half_goes_to_its_page_when_the_spread_flag_goes() {
     );
 }
 
+/// A work read rtl, its one edition `raw` holding `hh` of `pages` whole pages.
+fn a_work_of_whole_pages(conn: &Connection, pages: u32) -> i64 {
+    let doc = taiyaku_core::Sidecar::from_json(&format!(
+        r#"{{"taiyaku":1,"work":{{"title":"T","reading":"rtl"}},
+            "editions":{{"raw":{{"label":"R","members":[
+              {{"path":"raw/v01.cbz","sha256":"hh","pages":{pages}}}]}}}},
+            "hub":"raw","alignments":[]}}"#
+    ))
+    .expect("parses");
+    crate::import::sidecar(conn, &doc, Path::new("/x/taiyaku.json")).expect("import")
+}
+
+/// Flag each of `pages` as a spread of the store's one edition, as a scan that
+/// measures them does.
+fn flag_spreads(conn: &Connection, pages: &[u32]) {
+    for page in pages {
+        let flagged = conn
+            .execute(
+                "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', ?1 FROM edition",
+                [page],
+            )
+            .expect("flags a spread");
+        assert_eq!(flagged, 1, "the fixture: one edition");
+    }
+}
+
+/// O244: a flag set on a page before the reader's moves every slot after it,
+/// and the position goes with its page.
+#[test]
+fn a_position_on_a_page_past_a_new_spread_keeps_its_page() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work_id = a_work_of_whole_pages(&conn, 8);
+    put_raw(&conn, work_id, 1, 5);
+
+    flag_spreads(&conn, &[2]);
+
+    assert_eq!(
+        raw_slot(&conn, work_id),
+        vec![("raw".to_string(), 6)],
+        "page 5, after page 2's two slots"
+    );
+}
+
 /// Decision 10: a position on an edition key the work no longer has answers
 /// its stored slot, with nothing to clamp it into.
 #[test]
@@ -2129,6 +2178,46 @@ fn a_note_on_a_half_stays_at_its_slot_stale_when_the_spread_flag_goes() {
         note_slots(&conn, work_id),
         vec![on("n", "raw", 2, true)],
         "its stored slot, stale, not page 1's one slot (1)"
+    );
+}
+
+/// A note on a whole page is still on it once the page is a spread: at the
+/// spread's first slot, not `stale`, its region as drawn, and no removal counts
+/// its page as lost. Page 1 is flagged too, so that slot is not the stored one.
+#[test]
+fn a_note_on_a_page_that_becomes_a_spread_is_not_stale() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work_id = a_work_of_whole_pages(&conn, 4);
+    let region = Region {
+        x: 0.5,
+        y: 0.25,
+        w: 0.25,
+        h: 0.125,
+    };
+    hold_notes(
+        &conn,
+        work_id,
+        vec![Note {
+            region: Some(region),
+            ..a_raw_note("n", 2)
+        }],
+    );
+    let before = resolving(&conn).expect("reads what resolves");
+
+    flag_spreads(&conn, &[1, 2]);
+
+    let read = notes(&conn, work_id, 1).expect("reads the notes");
+    assert_eq!(
+        answered(&read),
+        vec![on("n", "raw", 3, false)],
+        "page 2's first slot, after page 1's two"
+    );
+    assert_eq!(read.notes[0].region, Some(region));
+    assert_eq!(
+        resolving(&conn).expect("reads again").lost_since(&before),
+        (0, 0),
+        "a removal counts the note as on its page"
     );
 }
 

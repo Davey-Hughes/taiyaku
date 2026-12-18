@@ -2145,10 +2145,10 @@ fn a_page_of_the_second_copy_of_an_archive_names_that_copy() {
     );
 }
 
-/// O244: a half anchor on a page that is no longer a spread, or a
-/// whole-page anchor on a page that now is one, finds the page and not the
-/// half. It answers the page's first slot in reading order, marked as the
-/// page only, so a position can stand there and a note can be told apart.
+/// O244: a half anchor on a page that is no longer a spread finds the page
+/// and not the half, so it answers the page's slot as the page only: a
+/// position can stand there and a note can be told apart. A whole-page anchor
+/// on a page that now is a spread answers its first slot, as widened.
 #[test]
 fn a_half_the_layout_no_longer_holds_answers_the_page_only() {
     // Pages 0-1 are `a`'s, 2-4 `b`'s; page 3 is the spread or is not.
@@ -2182,10 +2182,55 @@ fn a_half_the_layout_no_longer_holds_answers_the_page_only() {
         );
         assert_eq!(
             spread.slot_of(&whole, reading),
-            Some(SlotOf::PageOnly(3)),
-            "the spread's first half under {reading:?}, as the page only"
+            Some(SlotOf::Widened(3)),
+            "the spread's first half under {reading:?}, as widened"
         );
     }
+}
+
+/// A whole page that becomes a spread is still all there, unlike a half whose
+/// page is no longer one, so its anchor answers the spread's first slot and
+/// says so. The pages around it are found as they were.
+#[test]
+fn a_whole_page_now_a_spread_is_widened() {
+    let flat = edition_of(&[("a", 4)], &[]);
+    let spread = edition_of(&[("a", 4)], &[2]);
+
+    for reading in [Direction::RightToLeft, Direction::LeftToRight] {
+        let found: Vec<_> = (0..4)
+            .map(|slot| {
+                let whole = flat.member_page(slot, reading).expect("a whole page");
+                spread.slot_of(&whole, reading)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                Some(SlotOf::Exact(0)),
+                Some(SlotOf::Exact(1)),
+                Some(SlotOf::Widened(2)),
+                Some(SlotOf::Exact(4)),
+            ],
+            "pages 0 to 3 under {reading:?}"
+        );
+    }
+}
+
+/// What an anchor names ends on the slot it answers, or for a widened page on
+/// the slot after it. A half whose page is no longer a spread saw no whole
+/// page, so it reaches nothing.
+#[test]
+fn an_anchor_reaches_the_last_slot_of_what_it_names() {
+    let reached =
+        |found: SlotOf| -> Vec<u32> { (0..6).filter(|&end| found.reaches(end)).collect() };
+
+    assert_eq!(reached(SlotOf::Exact(2)), [2]);
+    assert_eq!(
+        reached(SlotOf::Widened(2)),
+        [3],
+        "both of the spread's slots"
+    );
+    assert_eq!(reached(SlotOf::PageOnly(2)), [0_u32; 0]);
 }
 
 /// O244: an anchor whose copy of an archive is gone, or whose page is past

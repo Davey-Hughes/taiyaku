@@ -662,6 +662,50 @@ fn end_evidence_stays_only_where_its_page_is_a_member() {
     }
 }
 
+/// y's last page is a spread on T and was whole on S. The place lands on the
+/// spread's first slot, and its evidence stays, since it named the whole page.
+#[test]
+fn a_finished_place_lands_on_the_spread_its_whole_page_is_there() {
+    let conn = s_and_t();
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', page FROM edition, (SELECT 1 AS page UNION SELECT 5)
+          WHERE work_id = ?1",
+        [T],
+    )
+    .expect("spreads on T");
+    put_progress_at_with_end(
+        &conn,
+        S,
+        1,
+        &Progress {
+            edition: "raw".to_string(),
+            slot: 4,
+        },
+        None,
+        Numbering::Store,
+        Some(&EndObservation::Comic {
+            at: MemberPage {
+                sha256: "y".to_string(),
+                nth: 0,
+                page: 1,
+                half: None,
+            },
+        }),
+    )
+    .expect("a finished position");
+    let before = table(&conn, "progress");
+    without_y_on(&conn, S);
+
+    follow(&conn, (S, "raw"), &[raw(T)], How::Move).expect("follows");
+
+    assert_eq!(
+        table(&conn, "progress"),
+        [moved(&before[0], T, 6)],
+        "page 5's first slot, after page 1's two"
+    );
+}
+
 #[test]
 fn another_readers_rows_are_untouched() {
     let conn = s_and_t();

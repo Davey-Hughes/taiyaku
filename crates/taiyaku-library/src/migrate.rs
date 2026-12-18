@@ -586,18 +586,26 @@ fn apply_progress(
         .unchecked_transaction()
         .map_err(|e| format!("starting progress transaction: {e}"))?;
     for mut position in recorded {
-        let end = match position.end.as_ref() {
-            Some(end @ EndObservation::Comic { at }) => {
-                // Only the original exact page and half can carry evidence
-                // across renumbering. Otherwise resume at the recorded slot.
-                let slot = project::layout(&tx, work_id, &position.place.edition)?
-                    .and_then(|(edition, reading)| edition.slot_of(at, reading));
-                if let Some(SlotOf::Exact(slot)) = slot {
+        let end = match position.end.take() {
+            Some(EndObservation::Comic { at }) => {
+                // Evidence crosses a renumbering only with all it names: its
+                // page and half, or a whole page now a spread. It counts only
+                // beside an equal anchor, and the row is anchored on what its
+                // slot shows, so a widened page's goes to the spread's second
+                // half. Otherwise resume at the recorded slot.
+                let found = project::layout(&tx, work_id, &position.place.edition)?.and_then(
+                    |(edition, reading)| match edition.slot_of(&at, reading)? {
+                        SlotOf::Exact(slot) => Some((slot, at)),
+                        SlotOf::Widened(first) => {
+                            Some((first + 1, edition.member_page(first + 1, reading)?))
+                        }
+                        SlotOf::PageOnly(_) => None,
+                    },
+                );
+                found.map(|(slot, at)| {
                     position.place.slot = slot;
-                    Some(end)
-                } else {
-                    None
-                }
+                    EndObservation::Comic { at }
+                })
             }
             end => end,
         };
@@ -608,7 +616,7 @@ fn apply_progress(
             &position.place,
             position.updated.as_deref(),
             state::Numbering::Store,
-            end,
+            end.as_ref(),
         )?;
     }
     tx.commit()

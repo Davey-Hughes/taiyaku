@@ -181,6 +181,42 @@ fn the_end_counts_a_spread_as_two_slots() {
     );
 }
 
+/// A reader who finished on a whole last page saw both halves of the spread it
+/// turns out to be, so the volume stays finished. On the page before it, whole
+/// or itself now a spread, it never was.
+#[test]
+fn a_volume_finished_on_a_page_that_becomes_a_spread_stays_finished() {
+    for (slot, spreads, stays) in [
+        (3, &[3][..], true),
+        (3, &[1, 3], true),
+        (2, &[3], false),
+        (2, &[2], false),
+        (2, &[2, 3], false),
+    ] {
+        let (library, _dir) = one_directory(&[("Series", 4)]);
+        let conn = library.conn();
+        let (edition_id, (work, key)) = edition_with_pages(&conn, 4);
+        comic_position(&conn, work, &key, slot, "2026-12-01 09:00:00");
+        let done = || {
+            let newest = newest_positions(&conn, 1).expect("reads the position");
+            finished(&conn, &Access::Every, &newest)
+                .expect("reads the end")
+                .contains(&work)
+        };
+        assert_eq!(done(), slot == 3, "the fixture: page {slot} of whole pages");
+
+        for page in spreads {
+            conn.execute(
+                "INSERT INTO page_flag (edition_id, kind, page) VALUES (?1, 'spread', ?2)",
+                rusqlite::params![edition_id, page],
+            )
+            .expect("flags a spread");
+        }
+
+        assert_eq!(done(), stays, "page {slot}, spreads {spreads:?}");
+    }
+}
+
 /// An edition the account sees no member of, and one the work does not have,
 /// have no end, and the answer holds no entry for either.
 #[test]

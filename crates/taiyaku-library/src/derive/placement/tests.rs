@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 
 use rusqlite::types::Value;
-use taiyaku_core::{Alignment, MemberPage, PageRange, RunEntry, Slot, SlotSpan, Source};
+use taiyaku_core::{Alignment, Half, MemberPage, PageRange, RunEntry, Slot, SlotSpan, Source};
 
 use super::super::chapter_tests::{
     Hands, archives, chapter_of, derived, digest_at, digest_of, entry_id, entry_of, hands,
@@ -22,7 +22,7 @@ use crate::chapter_entry::{Place, place_of};
 use crate::chapter_matches::{self, ChapterMark, Kind, NewChapterPair};
 use crate::follow::tests::{Stored, a_mark, column, moved, table};
 use crate::project;
-use crate::scan::tests::write_archive_labelled;
+use crate::scan::tests::{DOUBLE, SINGLE, write_archive_labelled, write_sized};
 use crate::state::{put_alignments, put_notes, put_progress};
 use crate::{Library, NOTES_VERSION, Note, Notes, Progress, derive};
 
@@ -5278,6 +5278,235 @@ fn a_second_derive_writes_the_same_alignment() {
     );
     assert_eq!(commits, 0, "no write transaction committed");
     assert_eq!(conn.total_changes(), changes, "no row changed");
+}
+
+/// [`shelf`], each file written with real PNG page dimensions so the scan
+/// detects its spreads.
+fn shelf_sized(label: &str, files: &[(&str, &[(u32, u32)])]) -> (crate::tests::TempDir, Library) {
+    let tree = crate::tests::tempdir(label);
+    for (idx, (file, sizes)) in files.iter().enumerate() {
+        write_sized(
+            &tree.path().join(file),
+            sizes,
+            u32::try_from(idx * 100).expect("small fixture"),
+        );
+    }
+    walked(tree)
+}
+
+#[test]
+fn placed_chapter_alignment_cuts_at_a_one_sided_spread_and_stays_quiet_on_rederive() {
+    let (_tree, library) = shelf_sized(
+        "placement-align-one-sided-spread",
+        &[
+            (
+                "raw/S/S v01.cbz",
+                &[
+                    SINGLE, SINGLE, SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE, SINGLE,
+                ],
+            ),
+            ("fan/S/S - c001.cbz", &[SINGLE, SINGLE, SINGLE, SINGLE]),
+        ],
+    );
+    let mut conn = library.conn();
+    volume_pair_runs(
+        &conn,
+        "S - c001.cbz",
+        "S v01.cbz",
+        0.95,
+        &[((0, 3), (4, 7))],
+        (4, 10),
+    );
+    let report = derive::derive(&conn).expect("derives");
+    assert_eq!(report.unwritten_alignments, 0, "no unwritten alignment");
+
+    let v01 = work_of(&conn, 1.0);
+    let doc = project::sidecar(&conn, v01).expect("projects");
+    assert_eq!(doc.editions["raw"].spreads, vec![5]);
+    assert_eq!(doc.editions["fan"].spreads, Vec::<u32>::new());
+    assert_eq!(doc.alignments.len(), 1);
+    let alignment = &doc.alignments[0];
+    assert!(
+        doc.runs_of(alignment).is_ok(),
+        "chapter alignment reads: {:?}",
+        doc.runs_of(alignment)
+    );
+    assert_eq!(
+        (
+            alignment.from.as_str(),
+            alignment.to.as_str(),
+            alignment.by,
+            alignment.runs.as_slice()
+        ),
+        (
+            "raw",
+            "fan",
+            Source::Solver,
+            [
+                unpaired_run((0, 3)),
+                paired_run((4, 4), (0, 0)),
+                unpaired_run((5, 5)),
+                paired_run((6, 7), (2, 3)),
+                unpaired_run((8, 9)),
+            ]
+            .as_slice()
+        ),
+        "spread page 5 on raw is left unpaired while surrounding pages stay paired"
+    );
+    assert!(alignment.quality.is_some(), "quality is recorded");
+    assert_eq!(
+        alignment.quality,
+        doc.quality_of(&alignment.from, &alignment.to),
+        "stored quality agrees with Sidecar::quality_of"
+    );
+
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("second derive");
+    assert_eq!(commits, 0, "second derive commits nothing");
+    assert_eq!(conn.total_changes(), changes, "second derive writes no row");
+}
+
+#[test]
+fn placed_chapter_alignment_with_a_shared_spread_takes_a_late_spread_in_the_next_chapter() {
+    let tree = crate::tests::tempdir("placement-align-shared-and-late-spread");
+    write_sized(
+        &tree.path().join("raw/S/S v01.cbz"),
+        &[
+            SINGLE, SINGLE, SINGLE, SINGLE, SINGLE, SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE, SINGLE,
+            SINGLE,
+        ],
+        0,
+    );
+    write_sized(
+        &tree.path().join("fan/S/S - c001.cbz"),
+        &[SINGLE, SINGLE, DOUBLE],
+        100,
+    );
+    write_sized(
+        &tree.path().join("fan/S/S - c002.cbz"),
+        &[SINGLE, DOUBLE, SINGLE],
+        200,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    let late_layout: String = conn
+        .query_row(
+            "SELECT layout FROM scan_entry WHERE rel_path = 'S/S - c002.cbz'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("chapter 2 layout scanned");
+    conn.execute(
+        "UPDATE scan_entry SET layout = NULL WHERE rel_path = 'S/S - c002.cbz'",
+        [],
+    )
+    .expect("clears chapter 2 layout before first derive");
+    derive::derive(&conn).expect("initial derive");
+
+    volume_pair_runs(
+        &conn,
+        "S - c001.cbz",
+        "S v01.cbz",
+        0.95,
+        &[((0, 2), (4, 6))],
+        (3, 12),
+    );
+    volume_pair_runs(
+        &conn,
+        "S - c002.cbz",
+        "S v01.cbz",
+        0.95,
+        &[((0, 2), (8, 10))],
+        (3, 12),
+    );
+    derive::derive(&conn).expect("places chapters");
+
+    let v01 = work_of(&conn, 1.0);
+    let before = project::sidecar(&conn, v01).expect("projects before late spread");
+    assert_eq!(before.editions["raw"].spreads, vec![6]);
+    assert_eq!(before.editions["fan"].spreads, vec![2]);
+    assert_eq!(before.alignments.len(), 1);
+    assert!(before.runs_of(&before.alignments[0]).is_ok());
+    assert_eq!(
+        (
+            before.alignments[0].runs[1].a.end.half,
+            before.alignments[0].runs[1].b.expect("paired").end.half,
+        ),
+        (Some(Half::Left), Some(Half::Left)),
+        "fixture: chapter 1 ends on a shared spread with end.half = Some(Left)"
+    );
+
+    conn.execute(
+        "UPDATE scan_entry SET layout = ?1 WHERE rel_path = 'S/S - c002.cbz'",
+        [&late_layout],
+    )
+    .expect("restores chapter 2 layout");
+    derive::derive(&conn).expect("derives late spread");
+
+    let after = project::sidecar(&conn, v01).expect("projects after late spread");
+    assert_eq!(
+        after.editions["fan"].spreads,
+        vec![2, 4],
+        "late spread in chapter 2 lands cleanly"
+    );
+    assert_eq!(after.alignments.len(), 1);
+    let alignment = &after.alignments[0];
+    assert!(
+        after.runs_of(alignment).is_ok(),
+        "alignment stays readable: {:?}",
+        after.runs_of(alignment)
+    );
+    assert_eq!(
+        alignment.runs[1],
+        RunEntry {
+            a: SlotSpan {
+                start: Slot {
+                    page: 4,
+                    half: None
+                },
+                end: Slot {
+                    page: 6,
+                    half: Some(Half::Left)
+                },
+            },
+            b: Some(SlotSpan {
+                start: Slot {
+                    page: 0,
+                    half: None
+                },
+                end: Slot {
+                    page: 2,
+                    half: Some(Half::Left)
+                },
+            }),
+            margin: None,
+            by: None,
+            note: None,
+        },
+        "chapter 1 shared spread stays paired"
+    );
+    assert_eq!(
+        &alignment.runs[3..6],
+        &[
+            paired_run((8, 8), (3, 3)),
+            unpaired_run((9, 9)),
+            paired_run((10, 10), (5, 5)),
+        ],
+        "chapter 2 run cuts around its late spread"
+    );
+    assert_eq!(
+        alignment.quality,
+        after.quality_of(&alignment.from, &alignment.to)
+    );
+
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("rederive after late spread");
+    assert_eq!(commits, 0, "rederive commits nothing");
+    assert_eq!(conn.total_changes(), changes, "rederive writes no row");
 }
 
 #[test]

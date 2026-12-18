@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::Connection;
-use taiyaku_core::PageRange;
+use taiyaku_core::{PageRange, SolverInfo};
 
 use super::Anchored;
 use crate::derive::{DeriveReport, GroupKey, joins};
@@ -161,13 +161,24 @@ pub(in crate::derive) fn write_chapter_alignments(
                     if accepted.is_empty() {
                         continue;
                     }
-                    let v_ed = &editions[v_key];
-                    let (pages, from_key, to_key) = if from_is_v {
-                        (v_ed.total_pages, v_key, k_key)
+                    let (from_key, to_key) = if from_is_v {
+                        (v_key, k_key)
                     } else {
-                        (k_ed.total_pages, k_key, v_key)
+                        (k_key, v_key)
                     };
-                    let alignment = joins::solved(pages, accepted, lowest_floor, from_key, to_key);
+                    let (from_layout, reading) = joins::layout(conn, work_id, from_key)?;
+                    let (to_layout, _) = joins::layout(conn, work_id, to_key)?;
+                    let solver = lowest_floor.map(|floor| SolverInfo {
+                        hash: joins::SOLVER_HASH.to_owned(),
+                        floor,
+                    });
+                    let alignment = joins::solved(
+                        &accepted,
+                        (from_key, &from_layout),
+                        (to_key, &to_layout),
+                        reading,
+                        solver,
+                    );
                     crate::import::put_solver_alignment(conn, work_id, &alignment)?;
                     written_others.insert(v_key.to_owned());
                 }

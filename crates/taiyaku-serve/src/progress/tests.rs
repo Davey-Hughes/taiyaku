@@ -297,6 +297,11 @@ fn a_position_is_placed_by_its_page_and_kept_only_on_its_own_lost_one() {
         Placed::Slot(0),
         "page 0 is not a spread, so its first slot"
     );
+    assert_eq!(
+        place(&view, "raw", &page("z", 1, None), None),
+        Placed::Slot(1),
+        "all of page 1, so the spread's first slot"
+    );
     let gone = page("gone", 0, None);
     assert_eq!(
         place(&view, "raw", &gone, Some(&gone)),

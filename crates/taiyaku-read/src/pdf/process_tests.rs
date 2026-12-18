@@ -18,7 +18,7 @@ use crate::test_support::{
     Drawn, PdfFixture, PdfOpens, TempDir, copy_padded_pdf_fixture, drawn_on_main, pdf_fixture,
     sha256_hex,
 };
-use crate::{CountFailure, Counted, MemberLayout};
+use crate::{CountFailure, Counted, MemberLayout, PageSizes};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -883,6 +883,7 @@ fn a_pdf_counts_with_its_layout() {
                 declares_right_to_left,
                 page_boxes,
             }),
+            page_sizes: PageSizes::InLayout,
         })
     };
     let single = (60000, 80000);
@@ -1043,7 +1044,8 @@ fn a_member_that_is_no_pdf_counts_with_no_layout() {
         crate::count_member(&path),
         Ok(Counted {
             pages: 3,
-            layout: None
+            layout: None,
+            page_sizes: PageSizes::Read(vec![Some((8, 8)); 3]),
         })
     );
 }

@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::test_support::{TempDir, with_exif_orientation, write_zip};
+use crate::test_support::{TempDir, jpeg_page, with_exif_orientation, write_zip};
+use crate::{PageSizes, count_member};
 
 /// A whole greyscale PNG one pixel wide and `height` high: a header any
 /// reader parses and a body any decoder decodes, so the only page here a
@@ -460,37 +461,37 @@ fn a_page_whose_read_fails_is_an_error() {
     let invalid = || io::Error::from_raw_os_error(22);
     // As zstd answers a frame it does not know.
     let refused = || io::Error::other("Unknown frame descriptor");
-    let code = |page: io::Result<Option<u32>>| page.map_err(|e| e.raw_os_error());
+    let code = |page: io::Result<Option<(u32, u32)>>| page.map_err(|e| e.raw_os_error());
     let page = png(1600);
 
     assert_eq!(
-        code(height_of(Kept::new(Failing(failed)))),
+        code(size_of(Kept::new(Failing(failed)))),
         Err(Some(5)),
         "a read that fails"
     );
     assert_eq!(
-        code(height_of(Kept::new(Failing(invalid)))),
+        code(size_of(Kept::new(Failing(invalid)))),
         Err(Some(22)),
         "a read the system answers with EINVAL"
     );
     assert_eq!(
-        code(height_of(Kept::new(Failing(refused)))),
+        code(size_of(Kept::new(Failing(refused)))),
         Ok(None),
         "a stream a decompressor refuses"
     );
     assert_eq!(
-        code(height_of(Kept::new(&page[..8]))),
+        code(size_of(Kept::new(&page[..8]))),
         Ok(None),
         "a header cut short"
     );
     assert_eq!(
-        code(height_of(Kept::new(&garbage()[..]))),
+        code(size_of(Kept::new(&garbage()[..]))),
         Ok(None),
         "bytes no parser reads"
     );
     assert_eq!(
-        code(height_of(Kept::new(&page[..]))),
-        Ok(Some(1600)),
+        code(size_of(Kept::new(&page[..]))),
+        Ok(Some((1, 1600))),
         "a page"
     );
 }
@@ -587,4 +588,149 @@ fn a_rar_is_measured_by_its_pages() {
     let rar = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/rar/rar4.rar");
 
     assert_eq!(median_page_height(&rar, Format::Rar), Ok(Some(148)));
+}
+
+/// A zip's count gives each page's drawn width and height, in page order: a
+/// single, a page twice as wide, and one stored on its side, which its EXIF
+/// orientation turns upright.
+#[test]
+fn an_archives_pages_are_sized_as_they_are_drawn() {
+    let dir = TempDir::new("sizes-drawn");
+    let pages = [
+        jpeg_page(100, 150),
+        jpeg_page(200, 150),
+        with_exif_orientation(&jpeg_page(150, 100), 6),
+    ];
+
+    assert_eq!(
+        count_member(&cbz(&dir, "v01.cbz", &pages)),
+        Ok(crate::Counted {
+            pages: 3,
+            layout: None,
+            page_sizes: PageSizes::Read(vec![Some((100, 150)), Some((200, 150)), Some((100, 150))]),
+        })
+    );
+}
+
+/// A page with no size holds its place, so the double after it is still the
+/// third page: left out, it would give every later page the size of the next.
+#[test]
+fn a_page_whose_header_does_not_read_keeps_its_place() {
+    let dir = TempDir::new("sizes-unread");
+    let pages = [
+        jpeg_page(100, 150),
+        b"not an image".to_vec(),
+        jpeg_page(200, 150),
+        with_exif_orientation(&jpeg_page(150, 100), 6),
+    ];
+
+    assert_eq!(
+        count_member(&cbz(&dir, "v01.cbz", &pages)).map(|counted| counted.page_sizes),
+        Ok(PageSizes::Read(vec![
+            Some((100, 150)),
+            None,
+            Some((200, 150)),
+            Some((100, 150))
+        ]))
+    );
+}
+
+/// An entry the archive lists and the zip reader refuses to open, its local
+/// header damaged, is a page with no size at its own index, as it is a page
+/// the count holds; the copy's height is taken from the pages that open.
+#[test]
+fn a_page_the_zip_reader_refuses_keeps_its_place() {
+    let dir = TempDir::new("sizes-refused");
+    let pages = [
+        jpeg_page(100, 150),
+        jpeg_page(100, 170),
+        jpeg_page(200, 150),
+    ];
+    let path = cbz(&dir, "v01.cbz", &pages);
+    let mut bytes = std::fs::read(&path).expect("reads the cbz");
+    let second = bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, window)| window == b"PK\x03\x04")
+        .nth(1)
+        .map(|(at, _)| at)
+        .expect("the second page's local header");
+    bytes[second] = 0;
+    std::fs::write(&path, bytes).expect("writes the cbz back");
+
+    assert_eq!(
+        count_member(&path).map(|counted| (counted.pages, counted.page_sizes)),
+        Ok((
+            3,
+            PageSizes::Read(vec![Some((100, 150)), None, Some((200, 150))])
+        ))
+    );
+    assert_eq!(median_page_height(&path, Format::Zip), Ok(Some(150)));
+}
+
+/// Each RAR fixture with pages is sized as a zip of those pages is, one entry
+/// a page: an empty page has no size in either.
+#[cfg(rar)]
+#[test]
+fn a_rar_is_sized_as_its_zip_is() {
+    let dir = TempDir::new("sizes-rar");
+    let fixtures: Vec<_> = crate::test_support::rar_fixtures()
+        .into_iter()
+        .filter(|fixture| !fixture.pages.is_empty())
+        .collect();
+    assert!(!fixtures.is_empty(), "no RAR fixture counts");
+    for fixture in fixtures {
+        let file = &fixture.file;
+        let pages = crate::read_edition(std::slice::from_ref(&fixture.path))
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        let zipped = dir.join(format!("{file}.cbz"));
+        write_zip(
+            &zipped,
+            pages.into_iter().map(|page| (page.name, page.bytes)),
+        );
+
+        let counted = count_member(&fixture.path);
+        let sized = match &counted {
+            Ok(crate::Counted {
+                page_sizes: PageSizes::Read(sizes),
+                ..
+            }) => Some(sizes.len()),
+            _ => None,
+        };
+        assert_eq!(sized, Some(fixture.pages.len()), "{file}: {counted:?}");
+        assert_eq!(counted, count_member(&zipped), "{file}, and its zip");
+    }
+}
+
+/// A PDF's boxes are in its layout, so its count measures no page.
+#[cfg(pdf)]
+#[test]
+fn a_pdf_gives_no_page_sizes() {
+    let dir = TempDir::new("sizes-pdf");
+    let path = crate::test_support::copy_pdf_fixture("colours.pdf", &dir.join("colours.pdf"));
+
+    assert_eq!(
+        count_member(&path).map(|counted| (counted.pages, counted.page_sizes)),
+        Ok((5, PageSizes::InLayout))
+    );
+}
+
+/// A page whose image header declares width or height zero reads as `None`,
+/// rather than passing zero dimensions to spread detection.
+#[test]
+fn a_zero_dimension_image_header_reads_no_size() {
+    let png_header = |width: u32, height: u32| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    };
+    for (width, height) in [(0, 150), (150, 0), (0, 0)] {
+        let got =
+            size_of(std::io::Cursor::new(png_header(width, height))).expect("header read succeeds");
+        assert_eq!(got, None, "{width}x{height} header");
+    }
 }

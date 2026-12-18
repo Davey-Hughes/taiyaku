@@ -136,6 +136,37 @@ pub(crate) fn write_archive_labelled(path: &Path, pages: usize, extension: &str,
     std::fs::write(path, &bytes).expect("write");
 }
 
+/// A single page's size in [`write_sized`].
+pub(crate) const SINGLE: (u32, u32) = (20, 30);
+
+/// Two such pages joined into one image.
+pub(crate) const DOUBLE: (u32, u32) = (40, 30);
+
+/// A cbz at `path` of one whole PNG page per width and height in `sizes`,
+/// where [`write_archive`]'s pages are no images and have no size. `seed` moves
+/// the pixels, so two files of one list of sizes are two copies, not one
+/// file's bytes twice.
+pub(crate) fn write_sized(path: &Path, sizes: &[(u32, u32)], seed: u32) {
+    use std::io::Write as _;
+    std::fs::create_dir_all(path.parent().expect("a directory above")).expect("mkdir");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates the cbz"));
+    for (at, &(width, height)) in (0u32..).zip(sizes) {
+        zip.start_file(
+            format!("{at:03}.png"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .expect("starts a page");
+        zip.write_all(&taiyaku_read::test_support::print_page(
+            width,
+            height,
+            [0; 4],
+            seed + at,
+        ))
+        .expect("writes a page");
+    }
+    zip.finish().expect("finishes the cbz");
+}
+
 /// CRC-32/ISO-HDLC, which is the checksum a zip entry carries.
 ///
 /// Bit by bit rather than through a table: this hashes a few dozen bytes per
@@ -173,7 +204,7 @@ pub(crate) fn held_reading(
 }
 
 /// `root_id`'s row at `rel_path`: its `layout` and `held_layout`, in that
-/// order. Apart from [`held_reading`], as only a PDF has a layout.
+/// order. Apart from [`held_reading`], as no directory or book has a layout.
 pub(crate) fn layouts_at(
     conn: &Connection,
     root_id: i64,
@@ -14188,11 +14219,10 @@ fn a_rar_refused_at_the_count_is_counted_again_by_the_build_after_another() {
     );
 }
 
-/// The count [`resolve`] takes of the file at `rel_path` under `root`, as a
-/// scan takes it: its pages and title, or the line the scan logs instead.
-fn pages_counted(root: &Root, rel_path: &str) -> Result<(Option<u32>, Option<String>), String> {
+/// The file at `rel_path` under `root`, as a walk finds it.
+fn seen_at(root: &Root, rel_path: &str) -> Seen {
     let meta = std::fs::metadata(root.path.join(rel_path)).expect("stats the file");
-    let seen = Seen {
+    Seen {
         rel_path: rel_path.to_owned(),
         kind: Kind::File,
         size: meta.len(),
@@ -14200,8 +14230,13 @@ fn pages_counted(root: &Root, rel_path: &str) -> Result<(Option<u32>, Option<Str
         pages: None,
         entry_count: None,
         listed_whole: true,
-    };
-    match resolve(root, &seen) {
+    }
+}
+
+/// The count [`resolve`] takes of the file at `rel_path` under `root`, as a
+/// scan takes it: its pages and title, or the line the scan logs instead.
+fn pages_counted(root: &Root, rel_path: &str) -> Result<(Option<u32>, Option<String>), String> {
+    match resolve(root, &seen_at(root, rel_path)) {
         (_, Some(line)) => Err(line),
         (facts, None) => Ok((facts.pages, facts.title)),
     }
@@ -14393,8 +14428,9 @@ const SPREADS_LAYOUT: &str = r#"{"rtl":false,"spreads":[2,5]}"#;
 const R2L_LAYOUT: &str = r#"{"rtl":true,"spreads":[]}"#;
 
 /// A scan stores a counted PDF's layout beside its count: the pages, from 0,
-/// that are joined spreads, and whether it reads right to left. Any other
-/// file has none, as has every file in a build without a PDF backend.
+/// that are joined spreads, and whether it reads right to left. A build
+/// without a PDF backend stores none for a PDF. A CBZ, its pages here no
+/// images, has one of no spread.
 #[test]
 fn a_scan_stores_a_pdfs_layout() {
     use taiyaku_read::test_support::copy_pdf_fixture;
@@ -14418,7 +14454,151 @@ fn a_scan_stores_a_pdfs_layout() {
         [
             (read(SPREADS_LAYOUT), None),
             (read(R2L_LAYOUT), None),
-            (None, None)
+            (Some(NO_SPREAD.to_owned()), None)
+        ]
+    );
+}
+
+/// The layout a scan stores for an archive of single pages.
+const NO_SPREAD: &str = r#"{"rtl":false,"spreads":[]}"#;
+
+/// The layout it stores for one whose third page alone is a joined spread.
+const THIRD_A_SPREAD: &str = r#"{"rtl":false,"spreads":[2]}"#;
+
+/// A scan judges an archive's spreads by the sizes of its pages and stores
+/// them beside its count: the pages, from 0, that are two joined, and none
+/// where every page is single.
+#[test]
+fn a_scan_stores_an_archives_spreads() {
+    let tree = crate::tests::tempdir("scan-cbz-layout");
+    write_sized(
+        &tree.path().join("wide.cbz"),
+        &[SINGLE, SINGLE, DOUBLE, SINGLE],
+        0,
+    );
+    write_sized(&tree.path().join("single.cbz"), &[SINGLE; 3], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    scan_root(&conn, &root).expect("scans");
+
+    assert_eq!(
+        ["wide.cbz", "single.cbz"].map(|rel| layouts_at(&conn, root.id, rel)),
+        [
+            (Some(THIRD_A_SPREAD.to_owned()), None),
+            (Some(NO_SPREAD.to_owned()), None)
+        ]
+    );
+}
+
+/// Sizes the system failed to read cost an archive its layout and its
+/// signature, never its count: the scan says so, and the next one reads the
+/// file again though it has not changed, and is the last to.
+#[test]
+fn a_file_whose_sizes_did_not_read_keeps_its_count() {
+    let tree = crate::tests::tempdir("scan-cbz-sizes-later");
+    write_sized(
+        &tree.path().join("a.cbz"),
+        &[SINGLE, SINGLE, DOUBLE, SINGLE],
+        0,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    let stored = || {
+        (
+            count_at(&conn, root.id, "a.cbz"),
+            layouts_at(&conn, root.id, "a.cbz").0,
+        )
+    };
+    scan_root(&conn, &root).expect("records the directory");
+    conn.execute("DELETE FROM scan_entry WHERE rel_path = 'a.cbz'", [])
+        .expect("and a.cbz is yet to be recorded");
+    let (facts, line) = facts_of(
+        taiyaku_read::Format::Zip.token(),
+        Ok(Count::from(taiyaku_read::Counted {
+            pages: 4,
+            layout: None,
+            page_sizes: taiyaku_read::PageSizes::TryLater("a.cbz: the share went away".to_owned()),
+        })),
+    );
+    record(
+        &conn,
+        &root,
+        &seen_at(&root, "a.cbz"),
+        None,
+        Some(&facts),
+        &mut ScanReport::for_root(&root.path),
+    )
+    .expect("records the count");
+    let failed = stored();
+
+    let reads = [(); 2].map(|()| scanned_reading(&conn, &root).1);
+
+    assert_eq!(
+        (line.as_deref(), failed),
+        (
+            Some("taiyaku: the scan will try a file again next time: a.cbz: the share went away"),
+            ((Some(4), None, None), None)
+        )
+    );
+    assert_eq!(
+        (reads, stored()),
+        (
+            [Some(1), Some(0)],
+            (
+                (Some(4), None, zip_signature()),
+                Some(THIRD_A_SPREAD.to_owned())
+            )
+        )
+    );
+}
+
+/// An archive counted again at another count holds the layout read with the
+/// reading it replaces, as a PDF's does, so a paused directory's derive reads
+/// the pages its works were written from by their own spreads, and by none
+/// where that reading had none.
+#[test]
+fn an_archive_counted_again_holds_the_layout_of_the_reading_it_replaces() {
+    let tree = crate::tests::tempdir("scan-cbz-recount-held");
+    for name in ["a.cbz", "b.cbz"] {
+        write_sized(
+            &tree.path().join(name),
+            &[SINGLE, SINGLE, DOUBLE, SINGLE],
+            0,
+        );
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    scan_root(&conn, &root).expect("the first scan");
+    conn.execute_batch(&format!(
+        "UPDATE scan_entry SET sha256 = '{}', pages = 9, counted_by = NULL, layout = '{NO_SPREAD}'
+          WHERE rel_path = 'a.cbz';
+         UPDATE scan_entry SET sha256 = '{}', pages = 9, counted_by = NULL, layout = NULL
+          WHERE rel_path = 'b.cbz';",
+        planted('a'),
+        planted('b'),
+    ))
+    .expect("plants readings no signature counted, b.cbz's from before layouts");
+
+    scan_root(&conn, &root).expect("counts them again");
+
+    let of = |rel| {
+        (
+            held_reading(&conn, root.id, rel).2,
+            layouts_at(&conn, root.id, rel),
+        )
+    };
+    assert_eq!(
+        [of("a.cbz"), of("b.cbz")],
+        [
+            (
+                Some(9),
+                (Some(THIRD_A_SPREAD.to_owned()), Some(NO_SPREAD.to_owned()))
+            ),
+            (Some(9), (Some(THIRD_A_SPREAD.to_owned()), None)),
         ]
     );
 }

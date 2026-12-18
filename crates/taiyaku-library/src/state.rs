@@ -862,7 +862,7 @@ pub(crate) fn resolve_position(
         return stored;
     };
     match edition.slot_of(at, reading) {
-        Some(SlotOf::Exact(slot) | SlotOf::PageOnly(slot)) => slot,
+        Some(SlotOf::Exact(slot) | SlotOf::Widened(slot) | SlotOf::PageOnly(slot)) => slot,
         None => match edition.slots(reading).len().checked_sub(1) {
             Some(last) => stored.min(u32::try_from(last).unwrap_or(u32::MAX)),
             None => stored,
@@ -871,10 +871,10 @@ pub(crate) fn resolve_position(
 }
 
 /// Where a note stands in its edition's layout now, and whether it is
-/// `stale` (O244): the slot its page and half show, and otherwise its stored
-/// slot, unclamped and `stale`. A note is never moved to a page it was not
-/// written on, so a half the layout no longer holds leaves it where it was,
-/// `stale`.
+/// `stale` (O244): the first slot of the page or half it was written on, and
+/// otherwise its stored slot, unclamped and `stale`. A note is never moved to
+/// a page it was not written on, so a half the layout no longer holds leaves
+/// it where it was, `stale`.
 ///
 /// On an edition key the layout does not hold it is `stale` whatever its
 /// anchor; with no anchor otherwise, it answers its stored slot and is not.
@@ -890,7 +890,9 @@ pub(crate) fn resolve_note(
         return (stored, false);
     };
     match edition.slot_of(at, reading) {
-        Some(SlotOf::Exact(slot)) => (slot, false),
+        // A region is a fraction of the page's whole image, and a spread is
+        // one image, so a widened note's region needs no conversion.
+        Some(SlotOf::Exact(slot) | SlotOf::Widened(slot)) => (slot, false),
         Some(SlotOf::PageOnly(_)) | None => (stored, true),
     }
 }
@@ -1092,8 +1094,8 @@ fn lost(after: &HashMap<RowKey, bool>, before: &HashMap<RowKey, bool>) -> usize 
 
 /// Every anchored position and note in the store, and whether its page is in
 /// its edition's layout by the rule its read follows: a position's on any
-/// slot of the page ([`resolve_position`]), a note's only on its own half
-/// ([`resolve_note`]). Each edition's layout is read once.
+/// slot of the page ([`resolve_position`]), a note's only where all it was
+/// written on is there ([`resolve_note`]). Each edition's layout is read once.
 ///
 /// # Errors
 ///
@@ -1215,7 +1217,8 @@ fn position_resolves(
         || past_spares(conn, work_id, key, edition, at)?.is_some())
 }
 
-/// [`resolve_note`]'s rule: the page and half the note was written on.
+/// [`resolve_note`]'s rule: the page and half the note was written on, or the
+/// spread its whole page now is.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "resolved takes it as a Resolves, whose position rule can fail"
@@ -1226,9 +1229,12 @@ fn note_resolves(
     layout: Option<(&Edition, Direction)>,
     at: &MemberPage,
 ) -> Result<bool, String> {
-    Ok(layout.is_some_and(|(edition, reading)| {
-        matches!(edition.slot_of(at, reading), Some(SlotOf::Exact(_)))
-    }))
+    Ok(
+        layout.is_some_and(|(edition, reading)| match edition.slot_of(at, reading) {
+            Some(SlotOf::Exact(_) | SlotOf::Widened(_)) => true,
+            Some(SlotOf::PageOnly(_)) | None => false,
+        }),
+    )
 }
 
 // --- notes ---------------------------------------------------------------

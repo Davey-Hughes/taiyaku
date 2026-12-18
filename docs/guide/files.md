@@ -59,13 +59,19 @@ holding a PDF beside other members downloads member by member: its whole
 download is refused, though OPDS still offers that download's link, which
 answers 404. A PDF whose pages could not be counted is named in the scan
 report as a broken zip is, and one the machine was too busy to open is tried
-again at the next scan. A PDF edition's spreads are judged from its pages'
-sizes when it is scanned; in an edition with no portrait page only a page at
-least 1.2 times as wide as it is tall can be one; a real spread among
-near-square pages is still missed, since such an edition's ordinary page is
-taken as half its median page. A `taiyaku.json` that clears a PDF edition's
-spreads holds only until its work is next rewritten, which writes the scan's
-spreads back.
+again at the next scan.
 
 How much memory open PDFs may take on a server is set by [PDF
 memory](server.md#pdf-memory).
+
+## Spreads
+
+Joined spreads are judged from each file's page sizes when a CBZ, CBR or PDF is
+scanned — not for a directory of loose images, whose walk counts pages without
+opening them. In a file with no portrait page, only a page at least 1.2 times
+as wide as it is tall can be a spread; a real spread among near-square pages is
+still missed, since such a file's ordinary page is taken as half its median
+page. Where a work holds a hand-made alignment, conflicting scanned spread
+flags are withheld from the two editions it names so the alignment keeps
+pairing the same pages. A `taiyaku.json` that clears a file's spreads holds
+only until the next scan, which writes the scan's spreads back.

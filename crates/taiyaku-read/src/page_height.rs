@@ -1,8 +1,11 @@
-//! A member's page height, read from each page's image headers alone: no
-//! codec decodes a page. A page's height is the height it is drawn at: a
-//! JPEG whose EXIF orientation turns it a quarter is as high as it is stored
-//! wide, its orientation read as serve reads it to draw the page (O679).
+//! A member's page height, and each page's size in an archive, read from the
+//! pages' image headers alone: no codec decodes a page. A page's size is the
+//! size it is drawn at: a JPEG whose EXIF orientation turns it a quarter is as
+//! high as it is stored wide, its orientation read as serve reads it to draw
+//! the page (O679).
 
+#[cfg(rar)]
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -55,19 +58,51 @@ fn directory_heights(path: &Path) -> Result<Vec<u32>, String> {
     for page in pages::directory_page_paths(path)? {
         let unread = |e: io::Error| format!("{}: {e}", page.display());
         let file = File::open(&page).map_err(unread)?;
-        heights.extend(height_of(BufReader::new(file)).map_err(unread)?);
+        let size = size_of(BufReader::new(file)).map_err(unread)?;
+        heights.extend(size.map(|(_, height)| height));
     }
     Ok(heights)
 }
 
-/// The heights of an archive's pages whose header reads. A zip entry is read
+/// The heights of an archive's pages whose header reads.
+fn archive_heights(path: &Path) -> Result<Vec<u32>, String> {
+    let archive = pages::open_archive(path)?;
+    // Measured by the size rule each page is drawn by, with nothing drawn;
+    // a page the rule cannot measure is skipped, as an unreadable header is.
+    #[cfg(pdf)]
+    if let Archive::Pdf(held) = &archive {
+        return Ok((0..held.page_count())
+            .filter_map(|page| crate::pdf::page_height(held, page))
+            .collect());
+    }
+    let sizes = sizes_in(archive, path)?;
+    Ok(sizes
+        .into_iter()
+        .flatten()
+        .map(|(_, height)| height)
+        .collect())
+}
+
+/// Each page's drawn width and height in the zip or RAR at `path`, in page
+/// order: `None` for a page whose header does not read, so every other page
+/// keeps its index.
+///
+/// # Errors
+///
+/// If the archive does not open or list, or the system fails a read of it or
+/// of a page. A PDF is an error too: its layout holds its pages' boxes.
+pub(crate) fn archive_page_sizes(path: &Path) -> Result<Vec<Option<(u32, u32)>>, String> {
+    sizes_in(pages::open_archive(path)?, path)
+}
+
+/// [`archive_page_sizes`] of `archive`, opened from `path`. A zip entry is read
 /// as it inflates, so [`Kept`] reads one no further than [`KEEP_AHEAD`] past
 /// the furthest byte asked of it. A RAR backend hands each page over whole,
 /// or as none where its bytes do not decode.
-fn archive_heights(path: &Path) -> Result<Vec<u32>, String> {
-    match pages::open_archive(path)? {
+fn sizes_in(archive: Archive, path: &Path) -> Result<Vec<Option<(u32, u32)>>, String> {
+    match archive {
         Archive::Zip(mut zip) => {
-            let mut heights = Vec::new();
+            let mut sizes = Vec::new();
             for name in pages::page_names_from(&zip) {
                 let unread = |e: io::Error| format!("{}: {name}: {e}", path.display());
                 let entry = match zip.by_name(&name) {
@@ -75,36 +110,44 @@ fn archive_heights(path: &Path) -> Result<Vec<u32>, String> {
                     Err(ZipError::Io(e)) if !says_nothing(&e) => return Err(unread(e)),
                     // An entry the zip reader refuses, encrypted or packed by a
                     // method it lacks, is refused alike at every read.
-                    Err(_) => continue,
+                    Err(_) => {
+                        sizes.push(None);
+                        continue;
+                    }
                 };
-                heights.extend(height_of(Kept::new(entry)).map_err(unread)?);
+                sizes.push(size_of(Kept::new(entry)).map_err(unread)?);
             }
-            Ok(heights)
+            Ok(sizes)
         }
         #[cfg(rar)]
         Archive::Rar => {
-            let mut heights = Vec::new();
-            pages::rar_for_each_decoded_page(path, &mut |_, bytes| {
-                if let Some(bytes) = bytes {
-                    heights.extend(height_of(io::Cursor::new(bytes)).map_err(|e| e.to_string())?);
-                }
+            let mut sizes = HashMap::new();
+            let names = pages::rar_for_each_decoded_page(path, &mut |name, bytes| {
+                let size = match bytes {
+                    Some(bytes) => size_of(io::Cursor::new(bytes)).map_err(|e| e.to_string())?,
+                    None => None,
+                };
+                sizes.insert(name.to_owned(), size);
                 Ok(())
             })?;
-            Ok(heights)
+            // The archive hands its pages over in the order it stores them.
+            Ok(names
+                .iter()
+                .map(|name| sizes.remove(name).flatten())
+                .collect())
         }
-        // Measured by the size rule each page is drawn by, with nothing drawn;
-        // a page the rule cannot measure is skipped, as an unreadable header is.
         #[cfg(pdf)]
-        Archive::Pdf(held) => Ok((0..held.page_count())
-            .filter_map(|page| crate::pdf::page_height(&held, page))
-            .collect()),
+        Archive::Pdf(_) => Err(format!(
+            "{}: this is a PDF, whose page boxes are read with its layout",
+            path.display()
+        )),
     }
 }
 
-/// A page's height as it is drawn, from its image headers: `None` where the
-/// header does not read, and an error where reading the page failed, as when
-/// its file or its archive's share goes, which the next try may not.
-fn height_of(mut page: impl BufRead + Seek) -> io::Result<Option<u32>> {
+/// A page's width and height as it is drawn, from its image headers: `None`
+/// where the header does not read, and an error where reading the page failed,
+/// as when its file or its archive's share goes, which the next try may not.
+fn size_of(mut page: impl BufRead + Seek) -> io::Result<Option<(u32, u32)>> {
     let size = match imagesize::reader_size(&mut page) {
         Ok(size) => size,
         Err(imagesize::ImageError::IoError(e)) if !says_nothing(&e) => return Err(e),
@@ -117,7 +160,15 @@ fn height_of(mut page: impl BufRead + Seek) -> io::Result<Option<u32>> {
         // Headers whose bytes do not read give no orientation to turn by.
         Err(_) => false,
     };
-    Ok(u32::try_from(if turned { size.width } else { size.height }).ok())
+    let (width, height) = if turned {
+        (size.height, size.width)
+    } else {
+        (size.width, size.height)
+    };
+    Ok(u32::try_from(width)
+        .ok()
+        .zip(u32::try_from(height).ok())
+        .filter(|&(w, h)| w > 0 && h > 0))
 }
 
 /// Whether a failed read is the page's own bytes failing, cut short, corrupt

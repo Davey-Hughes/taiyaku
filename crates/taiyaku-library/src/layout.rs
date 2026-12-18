@@ -1,19 +1,21 @@
-//! A PDF member's layout as the store keeps it. It is read at the scan with
-//! the member's count (spec §8), so no derive opens a PDF to learn it.
+//! A member's layout as the store keeps it: a PDF's and an archive's. It is
+//! read at the scan with the member's count (spec §8), so no derive opens a
+//! file to learn it.
 
 use serde::{Deserialize, Serialize};
 use taiyaku_core::Direction;
 use taiyaku_read::Format;
 
-/// What a PDF member's direction and spreads are decided from, as
+/// What a member's direction and spreads are decided from, as
 /// `scan_entry.layout` holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Layout {
-    /// Whether the file declares it reads right to left.
+    /// Whether the file declares it reads right to left: a PDF may, and an
+    /// archive declares no direction.
     #[serde(rename = "rtl")]
     pub(crate) right_to_left: bool,
     /// The pages, from 0, that are joined spreads, judged by
-    /// `taiyaku_core::spread_flags` over this file's page boxes alone: an
+    /// `taiyaku_core::spread_flags` over this file's pages alone: an
     /// edition's are these moved by the pages of the members before it.
     pub(crate) spreads: Vec<u32>,
 }
@@ -24,17 +26,31 @@ impl Layout {
     /// Its spreads are `spread_flags`' verdict, stored with the count and kept
     /// while the PDF signature stands, so a change to `spread_flags` must raise
     /// the render version in `taiyaku_read::reader_signature("pdf")`. That
-    /// counts every PDF again but corrects layouts and editions holding no
-    /// spreads only, since one holding spreads keeps them (`import.rs`'s
-    /// `Scope::Scan`). It also renames every PDF's cached pages and `ETag`s
-    /// (`render_tag` in taiyaku-serve).
+    /// counts every PDF again but corrects layouts and files holding no spreads
+    /// only, since a file holding some keeps them (`derive::spreads::wanted`).
+    /// It also renames every PDF's cached pages and `ETag`s (`render_tag` in
+    /// taiyaku-serve).
     pub(crate) fn of(read: &taiyaku_read::MemberLayout) -> Self {
         Self {
             right_to_left: read.declares_right_to_left,
-            spreads: (0..)
-                .zip(taiyaku_core::spread_flags(&read.page_boxes))
-                .filter_map(|(page, spread)| spread.then_some(page))
-                .collect(),
+            spreads: spreads_of((0..).zip(read.page_boxes.iter().copied())),
+        }
+    }
+
+    /// The layout of a zip or RAR whose pages are drawn at `sizes`, in page
+    /// order. A page with no size, its header unread, is no spread and is left
+    /// out of what an ordinary page is judged to be.
+    ///
+    /// Kept while the zip and RAR signatures stand, as [`Self::of`]'s is, so a
+    /// change to `spread_flags` must raise the size reading they name too.
+    pub(crate) fn of_archive(sizes: &[Option<(u32, u32)>]) -> Self {
+        Self {
+            right_to_left: false,
+            spreads: spreads_of(
+                (0..)
+                    .zip(sizes)
+                    .filter_map(|(page, size)| size.map(|size| (page, size))),
+            ),
         }
     }
 
@@ -50,10 +66,20 @@ impl Layout {
     }
 }
 
+/// The pages `spread_flags` flags among `pages`, each a page's number and size.
+fn spreads_of(pages: impl Iterator<Item = (u32, (u32, u32))>) -> Vec<u32> {
+    let (numbers, sizes): (Vec<u32>, Vec<(u32, u32)>) = pages.unzip();
+    numbers
+        .into_iter()
+        .zip(taiyaku_core::spread_flags(&sizes))
+        .filter_map(|(page, spread)| spread.then_some(page))
+        .collect()
+}
+
 /// An edition's spread flags, from its members' `(pages, layout)` in member
 /// order: each member's spreads moved by the pages of the members before it.
-/// A member with no layout, any file but a PDF, flags none and still moves
-/// the flags after it (spec §8, D6).
+/// A member with no layout, a directory of images or a file whose sizes are
+/// still to be read, flags none and still moves the flags after it (spec §8).
 pub(crate) fn edition_spreads(members: &[(u32, Option<&Layout>)]) -> Vec<u32> {
     let mut before = 0_u32;
     let mut spreads = Vec::new();

@@ -735,8 +735,8 @@ fn a_half_the_layout_no_longer_holds_is_found_on_its_page_only() {
     );
     assert_eq!(
         view.slot_of_anchor("raw", &at(1, None)),
-        Some(taiyaku_core::SlotOf::PageOnly(1)),
-        "page 1 is"
+        Some(taiyaku_core::SlotOf::Widened(1)),
+        "page 1 is, and all of it is there"
     );
 }
 
@@ -863,6 +863,55 @@ fn a_note_on_a_half_the_layout_no_longer_holds_is_not_placed() {
     }]);
     placed(&mut edited, &document(vec![held]), &view, "t").expect("an edit keeps its anchor");
     assert_eq!(edited.notes[0].slot, 1, "its stored slot");
+}
+
+/// A tab opened while page 1 was whole writes a note on it after the page is a
+/// spread. The page is all there, so the note is saved on its first half,
+/// whatever slot it was sent at, its region as drawn.
+#[test]
+fn a_note_sent_on_a_whole_page_now_a_spread_is_saved_on_it() {
+    let tmp = crate::test_support::Fixture::new("notes-widened");
+    let work = crate::test_support::work(&tmp);
+    let library = library();
+    let view = z_with_a_spread();
+    let region = Region {
+        x: 0.5,
+        y: 0.25,
+        w: 0.25,
+        h: 0.125,
+    };
+    let mut sent = Notes {
+        taiyaku_notes: taiyaku_library::NOTES_VERSION,
+        work: "t".into(),
+        notes: vec![Note {
+            at: Some(page_of("z", 0, 1)),
+            ..note("n", 0, Some(region))
+        }],
+    };
+
+    placed(&mut sent, &empty("t"), &view, "t").expect("its page is there");
+    store(
+        &library,
+        &work,
+        1,
+        &sent,
+        view.full(),
+        crate::works::Mint::Bridge,
+    )
+    .unwrap();
+
+    let saved = load(&library, &work, 1, view.full()).unwrap();
+    let first_half = taiyaku_core::MemberPage {
+        half: Some(taiyaku_core::Half::Right),
+        ..page_of("z", 0, 1)
+    };
+    assert_eq!(
+        saved.expect("just stored").notes,
+        [Note {
+            at: Some(first_half),
+            ..note("n", 1, Some(region))
+        }]
+    );
 }
 
 /// The owner's ruling "Server keeps echoes" keeps an echo only where it is

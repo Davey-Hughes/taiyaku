@@ -2206,6 +2206,7 @@ async fn put_progress(
                       unlikely, could."
         )]
         let slots = edition.slots(sidecar.work.reading).len() as u32;
+        let sent = body.saved_on(&view, sent, slots.saturating_sub(1));
         let slot = view
             .slot_to_full(&body.edition, sent)
             .filter(|_| sent < slots)

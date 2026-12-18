@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
-use taiyaku_read::CountFailure;
+use taiyaku_read::{CountFailure, PageSizes};
 
 use crate::layout::Layout;
 use crate::progress::{Outcome, Step, Unwatched, Watch};
@@ -4023,12 +4023,26 @@ fn format_of(root: &Root, seen: &Seen) -> Option<&'static str> {
 }
 
 /// What the bytes of an entry [`due`] reads or counts again say, and the
-/// line the scan writes to stderr where its count failed.
+/// line the scan writes to stderr where its count or its page sizes failed.
 fn resolve(root: &Root, seen: &Seen) -> (Resolved, Option<String>) {
     let format = format_of(root, seen);
+    facts_of(format, pages_of(root, seen, format))
+}
+
+/// The facts `count` gives the row of an entry in `format`, and the line the
+/// scan writes to stderr where the count, or an archive's page sizes, failed.
+fn facts_of(
+    format: Option<&'static str>,
+    count: Result<Count, CountFailure>,
+) -> (Resolved, Option<String>) {
     let signature = format.and_then(taiyaku_read::reader_signature);
-    let (count, counted_by, uncounted) = match pages_of(root, seen, format) {
-        Ok(count) => (count, signature, None),
+    let (count, counted_by, uncounted) = match count {
+        Ok(mut count) => match count.again.take() {
+            None => (count, signature, None),
+            // The count stands, under no signature, so `held_for` has the next
+            // scan read the file again for its sizes.
+            Some(why) => (count, None, Some(later_line(&why))),
+        },
         Err(failure) => {
             // A count the machine may have failed keeps no signature, so
             // `held_for` has the next scan try the file again (O862).
@@ -4058,12 +4072,32 @@ struct Count {
     pages: Option<u32>,
     /// The title it declares, a book's `dc:title`.
     title: Option<String>,
-    /// A PDF's layout, read with its count, as [`Layout::to_column`] writes it.
+    /// A PDF's or an archive's layout, read with its count, as
+    /// [`Layout::to_column`] writes it.
     layout: Option<String>,
+    /// Why the system failed the read of an archive's page sizes, which leaves
+    /// its count standing and its layout to the next scan.
+    again: Option<String>,
     /// The resolved archive entry name of an EPUB's raster cover image, if any.
     cover_entry: Option<String>,
     /// The primary author it declares, a book's `dc:creator`.
     author: Option<String>,
+}
+
+impl From<taiyaku_read::Counted> for Count {
+    fn from(counted: taiyaku_read::Counted) -> Self {
+        let (layout, again) = match counted.page_sizes {
+            PageSizes::InLayout => (counted.layout.as_ref().map(Layout::of), None),
+            PageSizes::Read(sizes) => (Some(Layout::of_archive(&sizes)), None),
+            PageSizes::TryLater(why) => (None, Some(why)),
+        };
+        Self {
+            pages: Some(counted.pages),
+            layout: layout.map(|layout| layout.to_column()),
+            again,
+            ..Self::default()
+        }
+    }
 }
 
 /// The [`Count`] of an entry [`due`] reads or counts again; or, for a file
@@ -4095,13 +4129,7 @@ fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Co
             if format
                 .is_some_and(|format| format != Format::Dir && Format::PAGED.contains(&format)) =>
         {
-            taiyaku_read::count_member(&root.path.join(&seen.rel_path)).map(|counted| Count {
-                pages: Some(counted.pages),
-                title: None,
-                layout: counted.layout.map(|read| Layout::of(&read).to_column()),
-                cover_entry: None,
-                author: None,
-            })
+            taiyaku_read::count_member(&root.path.join(&seen.rel_path)).map(Count::from)
         }
         // A book with no text has no count, as `member_pages` refuses an
         // archive with no page images: the derive names a container with no
@@ -4114,9 +4142,9 @@ fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Co
                         .ok()
                         .filter(|&blocks| blocks > 0),
                     title: book.title,
-                    layout: None,
                     cover_entry: book.cover_entry,
                     author: book.author,
+                    ..Count::default()
                 },
                 Err(_) => Count::default(),
             },
@@ -4131,10 +4159,14 @@ fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Co
 fn uncounted_line(failure: &CountFailure) -> String {
     match failure {
         CountFailure::Unreadable(why) => format!("taiyaku: the scan left a file uncounted: {why}"),
-        CountFailure::TryLater(why) => {
-            format!("taiyaku: the scan will try a file again next time: {why}")
-        }
+        CountFailure::TryLater(why) => later_line(why),
     }
+}
+
+/// The line a scan writes to stderr for a file the next scan reads again,
+/// because the machine may have failed its count or an archive's page sizes.
+fn later_line(why: &str) -> String {
+    format!("taiyaku: the scan will try a file again next time: {why}")
 }
 
 /// A directory's recursive total, or `None` for a file.
@@ -4164,8 +4196,9 @@ struct Resolved {
     /// [`taiyaku_read::reader_signature`] of `format`: what counted `pages`.
     /// `None` for a count to take again at the next scan.
     counted_by: Option<String>,
-    /// A PDF's layout, read with its count, as [`Layout::to_column`] writes
-    /// it; `None` for any other entry and for a count that failed.
+    /// A PDF's or an archive's layout, read with its count, as
+    /// [`Layout::to_column`] writes it; `None` for any other entry, for a count
+    /// that failed and for page sizes to read again at the next scan.
     layout: Option<String>,
     /// The resolved archive entry name of an EPUB's raster cover image, if any.
     cover_entry: Option<String>,

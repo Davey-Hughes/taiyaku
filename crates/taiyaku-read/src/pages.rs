@@ -18,6 +18,7 @@ use std::{
 use crate::format::Format;
 use crate::index_cache::{FileStamp, HeldZip};
 use crate::naming::natural_cmp;
+use crate::page_height::archive_page_sizes;
 #[cfg(rar)]
 use crate::rar::backend;
 
@@ -25,9 +26,15 @@ pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tif", "tiff", "jxl",
 ];
 
+/// How a zip or RAR's page sizes are read, named in [`reader_signature`]. A change
+/// to the reading or `taiyaku_core::spread_flags` must raise this so scans recount,
+/// updating stored layouts and unflagged files (flagged files keep theirs).
+const SIZE_READING: &str = "sizes1";
+
 /// What this reader counts as a page in a container of `format` (`scan_entry.format`)
 /// and which backend opens it. Scans store this with each count and recount without
-/// re-hashing when it differs, so changes to page rules must change it too.
+/// re-hashing when it differs, so changes to page rules or [`SIZE_READING`] must
+/// change it too.
 ///
 /// `epub-reflow` carries a version token so cover/author extraction changes trigger
 /// a recount without re-hashing. `None` elsewhere: folders recount on every walk,
@@ -43,7 +50,11 @@ pub fn reader_signature(format: &str) -> Option<String> {
     // script last ran.
     #[cfg(rar)]
     if Some(format) == Format::Rar.token() {
-        return Some(format!("{format}:{}:{}", backend().signature(), pages()));
+        return Some(format!(
+            "{format}:{}:{}:{SIZE_READING}",
+            backend().signature(),
+            pages()
+        ));
     }
     // A PDF's pages are drawn, so its signature names how: the backend, the
     // render version, the encoding, the size rule and the cap.
@@ -51,7 +62,7 @@ pub fn reader_signature(format: &str) -> Option<String> {
     if Some(format) == Format::Pdf.token() {
         return Some(crate::pdf::signature());
     }
-    (Some(format) == Format::Zip.token()).then(|| format!("{format}:{}", pages()))
+    (Some(format) == Format::Zip.token()).then(|| format!("{format}:{}:{SIZE_READING}", pages()))
 }
 
 /// The most a `Vec::with_capacity` hint for one archive entry's raw bytes may
@@ -1081,19 +1092,36 @@ pub struct MemberLayout {
     pub page_boxes: Vec<(u32, u32)>,
 }
 
+/// Each page's drawn width and height, with the count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageSizes {
+    /// Not measured here: a PDF, whose layout holds its boxes.
+    InLayout,
+    /// One per page, in page order; `None` where the header does not read.
+    Read(Vec<Option<(u32, u32)>>),
+    /// The system failed a read, or the file changed under it: the cause. The
+    /// next read may give the sizes; the count stands.
+    TryLater(String),
+}
+
 /// A member's page count, as [`count_member`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counted {
     pub pages: u32,
     /// A PDF's layout, read with its count; `None` for any other member.
     pub layout: Option<MemberLayout>,
+    pub page_sizes: PageSizes,
 }
 
 /// A member's page count, as [`member_pages`] gives it, telling a member
 /// that does not read from one that may read later: the count a scan
-/// stores; with a PDF's layout. A PDF is counted, and its layout read, by
-/// one helper process (O862), which may run out of time or stop while it
-/// opens the file because the machine is busy.
+/// stores; with a PDF's layout, or the size of each of an archive's pages. A
+/// PDF is counted, and its layout read, by one helper process (O862), which
+/// may run out of time or stop while it opens the file because the machine is
+/// busy.
+///
+/// Sizes that do not read never cost the count. Only an archive is measured: a
+/// directory, which a scan's walk counts, gives `PageSizes::TryLater`.
 ///
 /// # Errors
 ///
@@ -1108,19 +1136,29 @@ pub fn count_member(path: &Path) -> Result<Counted, CountFailure> {
             .map(|(pages, layout)| Counted {
                 pages: page_count(pages),
                 layout: Some(layout),
+                page_sizes: PageSizes::InLayout,
             })
             .map_err(CountFailure::from);
     }
-    member_pages(path)
-        .map(|pages| Counted {
-            pages,
-            layout: None,
-        })
-        .map_err(CountFailure::Unreadable)
+    let pages = member_pages(path).map_err(CountFailure::Unreadable)?;
+    let page_sizes = match archive_page_sizes(path) {
+        Ok(sizes) if page_count(sizes.len()) == pages => PageSizes::Read(sizes),
+        Ok(sizes) => PageSizes::TryLater(format!(
+            "{}: changed while taiyaku counted it: {pages} pages listed and {} measured",
+            path.display(),
+            sizes.len()
+        )),
+        Err(cause) => PageSizes::TryLater(cause),
+    };
+    Ok(Counted {
+        pages,
+        layout: None,
+        page_sizes,
+    })
 }
 
 /// A member's page count, as [`count_member`] gives it, without a PDF's
-/// layout.
+/// layout or an archive's page sizes.
 ///
 /// # Errors
 ///
@@ -1779,24 +1817,24 @@ fn rar_for_each_page(path: &Path, f: &mut PageVisitor<'_>) -> Result<(), String>
 
 /// Each page of the RAR at `path`, in archive order, handed to `f` with its
 /// bytes or with `None` where they do not decode, through
-/// [`Backend::visit_decoding`](crate::rar::Backend::visit_decoding). A page
-/// the visit never hands over is an error.
+/// [`Backend::visit_decoding`](crate::rar::Backend::visit_decoding); and the
+/// names of those pages in reading order. A page the visit never hands over is
+/// an error.
 #[cfg(rar)]
 pub(crate) fn rar_for_each_decoded_page(
     path: &Path,
     f: &mut crate::rar::DecodingVisitor<'_>,
-) -> Result<(), String> {
-    let (pages, _) = rar_pages(path)?;
-    let wanted: std::collections::HashSet<&str> =
-        pages.iter().map(|page| page.name.as_str()).collect();
+) -> Result<Vec<String>, String> {
+    let names = rar_page_names(path)?;
+    let wanted: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
     let mut handed = std::collections::HashSet::new();
     backend().visit_decoding(path, &|name| wanted.contains(name), &mut |name, bytes| {
         handed.insert(name.to_owned());
         f(name, bytes)
     })?;
-    match pages.iter().find(|page| !handed.contains(&page.name)) {
-        Some(page) => Err(format!("{}: {}: not read", path.display(), page.name)),
-        None => Ok(()),
+    match names.iter().find(|name| !handed.contains(*name)) {
+        Some(name) => Err(format!("{}: {name}: not read", path.display())),
+        None => Ok(names),
     }
 }
 

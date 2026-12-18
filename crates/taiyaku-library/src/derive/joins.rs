@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension};
 use taiyaku_core::{
-    Alignment, PageRange, Quality, Run, RunEntry, Slot, SlotSpan, SolverInfo, Source,
-    average_run_length, paired_slots, rounded_avg_run, verdict,
+    Alignment, Direction, Edition, Half, PageRange, Quality, Run, RunEntry, Slot, SlotSpan,
+    SolverInfo, Source, average_run_length, paired_slots, rounded_avg_run, verdict,
 };
 
 use super::{Candidate, DeriveReport, Documents, Group, GroupKey};
@@ -24,7 +24,7 @@ use crate::librarydoc::{EditionKind, parse_edition_kind};
 use crate::matches::{self, BAR, Pair, State};
 
 /// The page hash the match pass's solver reads, as `align` records its own.
-const SOLVER_HASH: &str = "dhash-16";
+pub(super) const SOLVER_HASH: &str = "dhash-16";
 
 /// A pair that applies, and where its two files sit in this derive's groups:
 /// `(group, edition key)`, the pair's smaller digest first.
@@ -1020,9 +1020,10 @@ fn follow(
 /// pair in `aligned` names, and each edition in `guests` with its work's hub
 /// (spec §4, "Alignments"); drop the solver's alignment of any other two
 /// where one's shown copy changed (`changed`), except those touching `owned`
-/// ([`super::placement::write_chapter_alignments`]). Starts at the hub
-/// (`Anchor::Hub`), else higher-ranked kind, else smaller key. A person's
-/// alignment keeps the solver's out ([`crate::import::put_solver_alignment`]).
+/// ([`super::placement::write_chapter_alignments`]). In whole pages
+/// ([`solved`]), starting at the hub (`Anchor::Hub`), else higher-ranked kind,
+/// else smaller key. A person's alignment keeps the solver's out, and is never
+/// dropped ([`crate::import::put_solver_alignment`]).
 ///
 /// # Errors
 ///
@@ -1145,10 +1146,18 @@ pub(super) fn write_alignments(
                         } else {
                             (b_key, a_key)
                         };
+                        let (from_layout, reading) = layout(conn, work_id, from)?;
+                        let (to_layout, _) = layout(conn, work_id, to)?;
                         crate::import::put_solver_alignment(
                             conn,
                             work_id,
-                            &alignment_of(pair, from_is_a, from, to),
+                            &alignment_of(
+                                pair,
+                                from_is_a,
+                                (from, &from_layout),
+                                (to, &to_layout),
+                                reading,
+                            ),
                         )?;
                         true
                     } else {
@@ -1286,30 +1295,92 @@ pub(super) fn starts_at_a(
     Ok((rank(a)?, a) <= (rank(b)?, b))
 }
 
-/// The solver's alignment of `pair` from edition `from_key` to `to_key`: the
-/// pass's whole-page runs, turned round when the from side is the pair's b,
-/// and an unpaired run for each stretch of the from side no run covers, so
-/// every page reads on one run and the figures are those of the runs stored.
-fn alignment_of(pair: &Pair, from_is_a: bool, from_key: &str, to_key: &str) -> Alignment {
-    let new = &pair.new;
-    let (pages, runs): (u32, Vec<(PageRange, PageRange)>) = if from_is_a {
-        (new.a_pages, new.runs.clone())
-    } else {
-        (new.b_pages, new.runs.iter().map(|&(a, b)| (b, a)).collect())
-    };
-    solved(pages, runs, new.floor, from_key, to_key)
+/// Edition `key` of `work_id` as the store holds it, and its work's direction.
+pub(super) fn layout(
+    conn: &Connection,
+    work_id: i64,
+    key: &str,
+) -> Result<(Edition, Direction), String> {
+    crate::project::layout(conn, work_id, key)?
+        .ok_or_else(|| format!("work {work_id} holds no edition `{key}`"))
 }
 
-/// Build a solver alignment from `from_key` (of `pages` whole pages) to
-/// `to_key`: sort `runs` by the from side, fill every uncovered stretch on the
-/// from side with an unpaired run, and compute quality and solver metadata.
-pub(super) fn solved(
-    pages: u32,
-    mut runs: Vec<(PageRange, PageRange)>,
-    floor: Option<f32>,
-    from_key: &str,
-    to_key: &str,
+/// `runs` less each page pair of which one is a spread and the other is not,
+/// `from` and `to` each side's spreads: it covers two slots against one, and a
+/// run reads only where its sides cover as many.
+pub(super) fn cut_at_spreads(
+    runs: &[(PageRange, PageRange)],
+    from: &BTreeSet<u32>,
+    to: &BTreeSet<u32>,
+) -> Vec<(PageRange, PageRange)> {
+    let mut cut = Vec::with_capacity(runs.len());
+    for &(a, b) in runs {
+        // Both sides' spreads, as places in the run.
+        let within = |spreads: &BTreeSet<u32>, side: PageRange| -> BTreeSet<u32> {
+            spreads
+                .range(side.start..=side.end)
+                .map(|page| page - side.start)
+                .collect()
+        };
+        let mut piece = |first: u32, end: u32| {
+            if first < end {
+                let of = |side: PageRange| PageRange::new(side.start + first, side.start + end - 1);
+                cut.push((of(a), of(b)));
+            }
+        };
+        let mut next = 0;
+        for at in &within(from, a) ^ &within(to, b) {
+            piece(next, at);
+            next = at + 1;
+        }
+        piece(next, a.len());
+    }
+    cut
+}
+
+/// The solver's alignment of `pair` from edition `from` to `to`, each a key and
+/// its layout: the pass's whole-page runs, turned round when the from side is
+/// the pair's b, as [`solved`] stores them.
+fn alignment_of(
+    pair: &Pair,
+    from_is_a: bool,
+    from: (&str, &Edition),
+    to: (&str, &Edition),
+    reading: Direction,
 ) -> Alignment {
+    let new = &pair.new;
+    let runs = if from_is_a {
+        new.runs.clone()
+    } else {
+        new.runs.iter().map(|&(a, b)| (b, a)).collect()
+    };
+    let solver = new.floor.map(|floor| SolverInfo {
+        hash: SOLVER_HASH.to_owned(),
+        floor,
+    });
+    solved(&runs, from, to, reading, solver)
+}
+
+/// The solver's alignment of the whole-page `runs` from edition `from` to
+/// `to`, each a key and its layout: the runs cut at the spreads, and an
+/// unpaired run for each stretch of the from side no run covers, so every page
+/// reads on one run and the figures, in slots, are those of the runs stored.
+///
+/// A page written without a half names its first slot, so a paired run that ends
+/// on a spread names the half read last, or it would leave it out. An unpaired
+/// run names pages alone: a slot no run names is unpaired too, and the cut
+/// ([`super::spreads::recut`]) keeps only whole-page spans.
+pub(super) fn solved(
+    runs: &[(PageRange, PageRange)],
+    (from_key, from): (&str, &Edition),
+    (to_key, to): (&str, &Edition),
+    reading: Direction,
+    solver: Option<SolverInfo>,
+) -> Alignment {
+    let pages = from.total_pages();
+    let [from, to] =
+        [from, to].map(|edition| edition.spreads.iter().copied().collect::<BTreeSet<u32>>());
+    let mut runs = cut_at_spreads(runs, &from, &to);
     runs.sort_by_key(|(from, _)| from.start);
     let mut filled = Vec::with_capacity(2 * runs.len() + 1);
     let mut next = 0;
@@ -1323,38 +1394,60 @@ pub(super) fn solved(
     if next < pages {
         filled.push(Run::gap(PageRange::new(next, pages - 1)));
     }
-    let whole = |range: PageRange| SlotSpan {
+    let slots_before =
+        |page: u32, spreads: &BTreeSet<u32>| page + spreads.range(..page).map(|_| 1).sum::<u32>();
+    let in_slots = |range: PageRange, spreads: &BTreeSet<u32>| {
+        PageRange::new(
+            slots_before(range.start, spreads),
+            slots_before(range.end + 1, spreads) - 1,
+        )
+    };
+    let counted: Vec<Run> = filled
+        .iter()
+        .map(|run| Run {
+            a: in_slots(run.a, &from),
+            b: run.b.map(|b| in_slots(b, &to)),
+        })
+        .collect();
+    let slots = slots_before(pages, &from);
+    let last = match reading {
+        Direction::RightToLeft => Half::Left,
+        Direction::LeftToRight => Half::Right,
+    };
+    let span = |range: PageRange, half: Option<Half>| SlotSpan {
         start: Slot {
             page: range.start,
             half: None,
         },
         end: Slot {
             page: range.end,
-            half: None,
+            half,
         },
     };
     Alignment {
         from: from_key.to_owned(),
         to: to_key.to_owned(),
         by: Source::Solver,
-        solver: floor.map(|floor| SolverInfo {
-            hash: SOLVER_HASH.to_owned(),
-            floor,
-        }),
+        solver,
         quality: Some(Quality {
-            verdict: verdict(&filled, usize::try_from(pages).unwrap_or(usize::MAX)),
-            slots: pages,
-            paired: paired_slots(&filled),
-            avg_run: rounded_avg_run(average_run_length(&filled)),
+            verdict: verdict(&counted, usize::try_from(slots).unwrap_or(usize::MAX)),
+            slots,
+            paired: paired_slots(&counted),
+            avg_run: rounded_avg_run(average_run_length(&counted)),
         }),
         runs: filled
             .iter()
-            .map(|run| RunEntry {
-                a: whole(run.a),
-                b: run.b.map(whole),
-                margin: None,
-                by: None,
-                note: None,
+            .map(|run| {
+                // The cut leaves both sides of a run ending on a spread or
+                // neither.
+                let half = run.b.and(from.contains(&run.a.end).then_some(last));
+                RunEntry {
+                    a: span(run.a, half),
+                    b: run.b.map(|b| span(b, half)),
+                    margin: None,
+                    by: None,
+                    note: None,
+                }
             })
             .collect(),
     }
