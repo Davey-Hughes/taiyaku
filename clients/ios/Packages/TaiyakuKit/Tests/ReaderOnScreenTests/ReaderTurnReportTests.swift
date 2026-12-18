@@ -446,6 +446,130 @@ extension ReaderOnScreenTests {
             #expect(reports.count == 1)
             #expect(reports.first?.progress.bookLocator?.chapterProgress == 0)
         }
+
+        @Test func rapidResizeDebouncesLiveStyleUpdatesIntoSingleReflow() async throws {
+            let controller = try book(BookReaderPreferences(pageTransition: .instant, layoutMode: .paged))
+            var isReady = false
+            controller.onFirstContentReady = { isReady = true }
+            let window = show(controller)
+            defer {
+                controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { isReady }
+            let initialUpdateCount = controller.liveStyleUpdateCount
+
+            // Drive several rapid resize frames inside the debounce window.
+            for width in [420.0, 460.0, 500.0, 540.0, 600.0] {
+                window.frame = CGRect(x: 0, y: 0, width: width, height: 480)
+                window.layoutIfNeeded()
+                controller.view.layoutIfNeeded()
+            }
+            #expect(controller.liveStyleUpdateCount == initialUpdateCount)
+
+            try await wait { controller.liveStyleUpdateCount == initialUpdateCount + 1 }
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(controller.liveStyleUpdateCount == initialUpdateCount + 1)
+        }
+
+        @Test func singleFileOver200PageChapterEmitsEveryFinalTurn() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("taiyaku-long-epub-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let url = directory.appendingPathComponent("long.epub")
+            // Enough paragraphs to exceed 200 pages in a single spine document at 400x600.
+            let paragraphs = (1...2_400).map {
+                "<p>Paragraph \($0) of a very long single-file chapter with enough words to paginate past two hundred pages on a standard phone viewport.</p>"
+            }.joined()
+            let archive = try Archive(url: url, accessMode: .create)
+            let entries: [(String, Data)] = [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Long Single File</dc:title>
+                    <dc:language>en</dc:language>
+                    <dc:identifier id="uid">urn:uuid:long-single-file</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml"><body>\(paragraphs)</body></html>
+                """.utf8)),
+            ]
+            for (path, data) in entries {
+                try archive.addEntry(
+                    with: path,
+                    type: .file,
+                    uncompressedSize: Int64(data.count),
+                    provider: { position, size in
+                        let start = Int(position)
+                        return data.subdata(in: start..<(start + size))
+                    }
+                )
+            }
+            let epub = try EPUBArchive(fileURL: url)
+            let edition = Edition(
+                id: "v1:epub",
+                key: "epub",
+                label: "EPUB",
+                pageCount: 1000,
+                isDefault: true,
+                mediaKind: .epub,
+                volumeID: "v1"
+            )
+            let controller = BookReaderViewController(
+                volume: Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "Long", mediaKind: .epub, editions: [edition]),
+                archive: epub,
+                editions: [edition],
+                activeEditionKey: "epub",
+                initialLocator: BookLocator(chapterIndex: 0, chapterProgress: 0.97, bookProgress: 0.97),
+                preferences: BookReaderPreferences(pageTransition: .instant, layoutMode: .paged)
+            )
+            var reports: [Report] = []
+            var isReady = false
+            controller.onProgressChange = { reports.append(Report(progress: $0, began: $1)) }
+            controller.onFirstContentReady = { isReady = true }
+            let window = show(controller)
+            defer {
+                controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { isReady }
+            try await wait { controller.currentSnapshot.pagesInChapter > 200 }
+
+            let totalPages = controller.currentSnapshot.pagesInChapter
+            let startPage = totalPages - 3
+            let startProgress = Double(startPage) / Double(totalPages - 1)
+            controller.scrubToBookProgress(startProgress)
+            try await wait { controller.currentSnapshot.pageInChapter == startPage }
+            reports = []
+
+            // Turn from N-3 -> N-2 (delta < 0.005, not yet completed) and N-2 -> N-1 (final page).
+            controller.beginTurn()
+            controller.turnToNextPage()
+            #expect(controller.currentSnapshot.pageInChapter == totalPages - 2)
+            #expect(reports.count == 1)
+            #expect(reports.last?.progress.isCompleted == false)
+
+            controller.beginTurn()
+            controller.turnToNextPage()
+            #expect(controller.currentSnapshot.pageInChapter == totalPages - 1)
+            #expect(reports.count == 2)
+            #expect(reports.last?.progress.isCompleted == true)
+        }
     }
 }
 #endif

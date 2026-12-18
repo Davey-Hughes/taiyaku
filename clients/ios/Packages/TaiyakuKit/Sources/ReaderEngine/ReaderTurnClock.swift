@@ -46,6 +46,34 @@ struct ReaderTurnClock: Equatable, Sendable {
     }
 }
 
+/// Tracks whether a one-page comic has displayed its sole page and still needs its completion recorded.
+///
+/// Multi-page volumes (`pageCount != 1`) are intentionally excluded so opening a multi-page volume on its
+/// last page never fabricates a completion without a turn.
+struct SinglePageComicCompletionTracker: Equatable, Sendable {
+    private(set) var hasDisplayedSinglePage = false
+    private(set) var hasEmittedProgress = false
+
+    mutating func markPageDisplayed(pageIndex: Int, pageCount: Int) {
+        if pageCount == 1, pageIndex == 0 {
+            hasDisplayedSinglePage = true
+        }
+    }
+
+    mutating func markProgressEmitted() {
+        hasEmittedProgress = true
+    }
+
+    mutating func resetForEditionChange() {
+        hasDisplayedSinglePage = false
+        hasEmittedProgress = false
+    }
+
+    func shouldRecordCompletion(pageCount: Int) -> Bool {
+        pageCount == 1 && hasDisplayedSinglePage && !hasEmittedProgress
+    }
+}
+
 #if canImport(UIKit)
 import UIKit
 

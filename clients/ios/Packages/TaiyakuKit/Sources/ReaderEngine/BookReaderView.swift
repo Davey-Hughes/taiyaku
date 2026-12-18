@@ -1209,16 +1209,30 @@ public struct BookReaderView: View {
 
     private var scrubPositionReadout: String {
         let progress = displayedHUDProgress
-        let displayedChapterIndex = isScrubbingOrPendingCommit
-            ? archive.location(forBookProgress: progress).chapterIndex
-            : bridge.snapshot.chapterIndex
+        let displayedLoc = isScrubbingOrPendingCommit
+            ? archive.location(forBookProgress: progress)
+            : nil
+        let displayedChapterIndex = displayedLoc?.chapterIndex ?? bridge.snapshot.chapterIndex
+        let displayedPageInChapter: Int
+        if let displayedLoc,
+           displayedLoc.chapterIndex == bridge.snapshot.chapterIndex,
+           preferences.layoutMode == .paged,
+           bridge.snapshot.pagesInChapter > 1
+        {
+            displayedPageInChapter = BookScrubCoordinator.pageIndex(
+                forProgress: displayedLoc.chapterProgress,
+                pagesInChapter: bridge.snapshot.pagesInChapter
+            )
+        } else {
+            displayedPageInChapter = bridge.snapshot.pageInChapter
+        }
         return BookProgressDisplayResolver.scrubPositionReadout(
             isPaged: preferences.layoutMode == .paged,
             isScrubbingOrPending: isScrubbingOrPendingCommit,
             displayedBookProgress: progress,
             displayedChapterIndex: displayedChapterIndex,
             snapshotChapterIndex: bridge.snapshot.chapterIndex,
-            pageInChapter: bridge.snapshot.pageInChapter,
+            pageInChapter: displayedPageInChapter,
             pagesInChapter: bridge.snapshot.pagesInChapter
         )
     }

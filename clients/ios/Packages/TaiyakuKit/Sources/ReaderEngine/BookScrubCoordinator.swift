@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 
 /// Normalized chapter destination produced from a book progress slider value.
@@ -18,41 +19,90 @@ public enum BookScrubAction: Sendable, Equatable {
     case jumpInCurrentChapter(progress: Double, emitProgress: Bool)
     case loadChapter(index: Int, progress: Double, emitProgressOnReady: Bool)
     case deferUntilReady
+    case throttleSameChapter(after: TimeInterval)
 }
 
 /// Pure-Swift live-scrubbing state machine for the EPUB reader.
 ///
-/// Updates within the active chapter happen immediately without saving progress until release,
-/// while rapid cross-chapter drags coalesce behind the active `WKWebView` load so intermediate
-/// chapters finish painting instead of cancelling each other on every frame.
+/// Updates within the active chapter throttle rapid drags to avoid saturating `WKWebView`
+/// on every slider frame (while flushing immediately on commit), and rapid cross-chapter
+/// drags coalesce behind the active `WKWebView` load so intermediate chapters finish painting
+/// instead of cancelling each other on every frame.
 public struct BookScrubCoordinator: Sendable {
+    public static let defaultSameChapterPreviewInterval: TimeInterval = 0.04
+
     private struct PendingRequest: Sendable, Equatable {
         let target: BookScrubTarget
         let shouldCommit: Bool
     }
 
+    private let sameChapterPreviewInterval: TimeInterval
     private var pending: PendingRequest?
+    private var throttledSameChapterPreview: BookScrubTarget?
+    private var lastSameChapterPreviewTime: TimeInterval?
 
-    public init() {}
+    public init(sameChapterPreviewInterval: TimeInterval = BookScrubCoordinator.defaultSameChapterPreviewInterval) {
+        self.sameChapterPreviewInterval = max(0.0, sameChapterPreviewInterval)
+    }
 
     public var hasPendingTarget: Bool {
-        pending != nil
+        pending != nil || throttledSameChapterPreview != nil
     }
 
     /// Processes a live drag update while the user is still scrubbing the slider.
     public mutating func preview(
         target: BookScrubTarget,
         currentChapterIndex: Int,
-        isChapterReady: Bool
+        isChapterReady: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> BookScrubAction {
         guard isChapterReady else {
+            throttledSameChapterPreview = nil
+            lastSameChapterPreviewTime = nil
             pending = PendingRequest(target: target, shouldCommit: false)
             return .deferUntilReady
         }
         pending = nil
         if target.chapterIndex == currentChapterIndex {
+            if sameChapterPreviewInterval > 0,
+               let lastTime = lastSameChapterPreviewTime
+            {
+                let elapsed = now - lastTime
+                if elapsed >= 0, elapsed < sameChapterPreviewInterval {
+                    throttledSameChapterPreview = target
+                    return .throttleSameChapter(after: max(0.0, sameChapterPreviewInterval - elapsed))
+                }
+            }
+            throttledSameChapterPreview = nil
+            lastSameChapterPreviewTime = now
             return .jumpInCurrentChapter(progress: target.chapterProgress, emitProgress: false)
         }
+        throttledSameChapterPreview = nil
+        lastSameChapterPreviewTime = nil
+        return .loadChapter(
+            index: target.chapterIndex,
+            progress: target.chapterProgress,
+            emitProgressOnReady: false
+        )
+    }
+
+    /// Flushes a coalesced same-chapter preview once its throttle window elapses.
+    public mutating func flushThrottledPreview(
+        currentChapterIndex: Int,
+        isChapterReady: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> BookScrubAction? {
+        guard let target = throttledSameChapterPreview else { return nil }
+        throttledSameChapterPreview = nil
+        guard isChapterReady else {
+            pending = PendingRequest(target: target, shouldCommit: false)
+            return .deferUntilReady
+        }
+        if target.chapterIndex == currentChapterIndex {
+            lastSameChapterPreviewTime = now
+            return .jumpInCurrentChapter(progress: target.chapterProgress, emitProgress: false)
+        }
+        lastSameChapterPreviewTime = nil
         return .loadChapter(
             index: target.chapterIndex,
             progress: target.chapterProgress,
@@ -66,6 +116,8 @@ public struct BookScrubCoordinator: Sendable {
         currentChapterIndex: Int,
         isChapterReady: Bool
     ) -> BookScrubAction {
+        throttledSameChapterPreview = nil
+        lastSameChapterPreviewTime = nil
         if target.chapterIndex != currentChapterIndex {
             pending = nil
             return .loadChapter(
@@ -114,6 +166,8 @@ public struct BookScrubCoordinator: Sendable {
     /// Discards any queued scrub target (e.g., on non-scrub navigation or error recovery).
     public mutating func reset() {
         pending = nil
+        throttledSameChapterPreview = nil
+        lastSameChapterPreviewTime = nil
     }
 
     /// The page a paged chapter shows for a normalized chapter progress.
@@ -202,5 +256,123 @@ public enum BookProgressDisplayResolver {
             }
         }
         return "\(pct)%"
+    }
+}
+
+/// Deduplicates book progress emissions without dropping single-page turns in long (>200-page)
+/// paged chapters where the fractional chapter progress delta falls below `0.005`.
+public struct BookProgressReportGate: Sendable, Equatable {
+    public static let scrollProgressEpsilon: Double = 0.005
+
+    private struct LastReport: Sendable, Equatable {
+        let editionKey: String
+        let chapterIndex: Int
+        let chapterProgress: Double
+        let isCompleted: Bool
+        let pagedPageIndex: Int?
+    }
+
+    private var lastReport: LastReport?
+
+    public init() {}
+
+    /// Returns `true` and records the position when progress should be emitted.
+    public mutating func shouldEmit(
+        editionKey: String,
+        chapterIndex: Int,
+        chapterProgress: Double,
+        isCompleted: Bool,
+        layoutMode: BookLayoutMode,
+        pageInChapter: Int
+    ) -> Bool {
+        let pagedIndex: Int? = layoutMode == .paged ? pageInChapter : nil
+        if let last = lastReport,
+           last.editionKey == editionKey,
+           last.chapterIndex == chapterIndex,
+           last.isCompleted == isCompleted
+        {
+            if let currentPaged = pagedIndex {
+                if last.pagedPageIndex == currentPaged {
+                    return false
+                }
+                if last.pagedPageIndex == nil,
+                   abs(last.chapterProgress - chapterProgress) < 1e-9
+                {
+                    return false
+                }
+            } else if abs(last.chapterProgress - chapterProgress) < Self.scrollProgressEpsilon {
+                return false
+            }
+        }
+        lastReport = LastReport(
+            editionKey: editionKey,
+            chapterIndex: chapterIndex,
+            chapterProgress: chapterProgress,
+            isCompleted: isCompleted,
+            pagedPageIndex: pagedIndex
+        )
+        return true
+    }
+
+    public mutating func reset() {
+        lastReport = nil
+    }
+}
+
+/// Coalesces rapid viewport metric changes during interactive resize/rotation animations while
+/// ensuring the reading place is captured once on the first frame of the resize sequence.
+public struct BookResizeDebounceState: Sendable, Equatable {
+    public struct UpdateDecision: Sendable, Equatable {
+        public let shouldCapturePlace: Bool
+        public let shouldScheduleDebounce: Bool
+    }
+
+    public private(set) var lastAppliedMetrics: BookViewportMetrics?
+    public private(set) var pendingMetrics: BookViewportMetrics?
+
+    public init() {}
+
+    public mutating func recordApplied(_ metrics: BookViewportMetrics) {
+        lastAppliedMetrics = metrics
+        pendingMetrics = nil
+    }
+
+    public mutating func noteLayoutMetrics(_ metrics: BookViewportMetrics) -> UpdateDecision {
+        guard let applied = lastAppliedMetrics else {
+            lastAppliedMetrics = metrics
+            pendingMetrics = nil
+            return UpdateDecision(shouldCapturePlace: false, shouldScheduleDebounce: false)
+        }
+        let baseline = pendingMetrics ?? applied
+        guard Self.differsSignificantly(baseline, metrics) else {
+            return UpdateDecision(shouldCapturePlace: false, shouldScheduleDebounce: false)
+        }
+        let isFirstFrameOfSequence = pendingMetrics == nil
+        pendingMetrics = metrics
+        return UpdateDecision(shouldCapturePlace: isFirstFrameOfSequence, shouldScheduleDebounce: true)
+    }
+
+    public mutating func consumePendingFlush() -> BookViewportMetrics? {
+        guard let pending = pendingMetrics else { return nil }
+        pendingMetrics = nil
+        if let applied = lastAppliedMetrics, !Self.differsSignificantly(applied, pending) {
+            return nil
+        }
+        lastAppliedMetrics = pending
+        return pending
+    }
+
+    public mutating func cancelPending() {
+        pendingMetrics = nil
+    }
+
+    public static func differsSignificantly(
+        _ lhs: BookViewportMetrics,
+        _ rhs: BookViewportMetrics
+    ) -> Bool {
+        abs(lhs.width - rhs.width) > 1.0
+            || abs(lhs.height - rhs.height) > 1.0
+            || abs(lhs.topInset - rhs.topInset) > 1.0
+            || abs(lhs.bottomInset - rhs.bottomInset) > 1.0
     }
 }

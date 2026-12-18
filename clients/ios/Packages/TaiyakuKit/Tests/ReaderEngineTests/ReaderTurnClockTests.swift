@@ -46,4 +46,30 @@ struct ReaderTurnClockTests {
         clock.scroll(now: 120, isDriven: true)
         #expect(clock.began == 110)
     }
+
+    @Test func singlePageCompletionTrackerOnlyTriggersAfterDisplayForOnePageComic() {
+        var tracker = SinglePageComicCompletionTracker()
+        // Never triggers before page 0 actually displays.
+        #expect(tracker.shouldRecordCompletion(pageCount: 1) == false)
+
+        // Multi-page comic displaying page 0 does not arm single-page completion.
+        tracker.markPageDisplayed(pageIndex: 0, pageCount: 20)
+        #expect(tracker.shouldRecordCompletion(pageCount: 20) == false)
+        #expect(tracker.shouldRecordCompletion(pageCount: 1) == false)
+
+        // Single-page comic displaying page 0 arms completion once.
+        tracker.markPageDisplayed(pageIndex: 0, pageCount: 1)
+        #expect(tracker.shouldRecordCompletion(pageCount: 1) == true)
+        #expect(tracker.shouldRecordCompletion(pageCount: 2) == false)
+
+        // Emitting progress disarms it so subsequent dismiss does not double-emit.
+        tracker.markProgressEmitted()
+        #expect(tracker.shouldRecordCompletion(pageCount: 1) == false)
+
+        // Switching editions resets display/emitted state.
+        tracker.resetForEditionChange()
+        #expect(tracker.shouldRecordCompletion(pageCount: 1) == false)
+        tracker.markPageDisplayed(pageIndex: 0, pageCount: 1)
+        #expect(tracker.shouldRecordCompletion(pageCount: 1) == true)
+    }
 }

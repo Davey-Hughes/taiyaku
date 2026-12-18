@@ -341,6 +341,96 @@ struct EPUBSearchEngineTests {
         #expect(await freshSession.cachedChapterCount == 0)
     }
 
+    @Test func testSearchSkipsUnreadableCorruptChapterAndReturnsHealthyChapterMatches() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let epubURL = tempDir.appendingPathComponent("corrupt-mid-chapter.epub")
+        let corruptPayload = Data(
+            ("<html><body><p>" + String(repeating: "compressible chapter text ", count: 40) + "</p></body></html>").utf8
+        )
+        let zipArchive = try Archive(url: epubURL, accessMode: .create)
+        let entries: [(String, Data, CompressionMethod)] = [
+            ("META-INF/container.xml", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """.utf8), .none),
+            ("content.opf", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>Resilient Search</dc:title>
+                <dc:identifier id="uid">urn:uuid:resilient-search</dc:identifier>
+              </metadata>
+              <manifest>
+                <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine>
+                <itemref idref="c1"/>
+                <itemref idref="c2"/>
+                <itemref idref="c3"/>
+              </spine>
+            </package>
+            """.utf8), .none),
+            ("c1.xhtml", Data("<html><body><p>First lantern shines brightly.</p></body></html>".utf8), .none),
+            ("c2.xhtml", corruptPayload, .deflate),
+            ("c3.xhtml", Data("<html><body><p>Final lantern glows softly.</p></body></html>".utf8), .none),
+        ]
+        for (path, data, method) in entries {
+            try zipArchive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                compressionMethod: method,
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<(start + size))
+                }
+            )
+        }
+
+        // Corrupt the deflated stream bytes of c2.xhtml (leaving its local file header intact) so
+        // EPUBArchive.init indexes all 3 spine chapters while extracting c2.xhtml throws a zlib error.
+        var zipBytes = try Data(contentsOf: epubURL)
+        let localHeaderSig = Data([0x50, 0x4B, 0x03, 0x04])
+        let nameBytes = Data("c2.xhtml".utf8)
+        var searchStart = zipBytes.startIndex
+        var payloadOffset: Int?
+        while let range = zipBytes.range(of: nameBytes, in: searchStart..<zipBytes.endIndex) {
+            let candidate = range.lowerBound - 30
+            if candidate >= zipBytes.startIndex, zipBytes[candidate..<(candidate + 4)] == localHeaderSig {
+                let extraLen = Int(zipBytes[candidate + 28]) | (Int(zipBytes[candidate + 29]) << 8)
+                payloadOffset = range.upperBound + extraLen
+                break
+            }
+            searchStart = range.upperBound
+        }
+        let targetOffset = try #require(payloadOffset)
+        for i in 0..<8 {
+            zipBytes[targetOffset + i] ^= 0xFF
+        }
+        try zipBytes.write(to: epubURL, options: .atomic)
+
+        let archive = try EPUBArchive(fileURL: epubURL)
+        #expect(archive.spine.count == 3)
+        await #expect(throws: Error.self) {
+            _ = try await archive.resourceData(forPath: "c2.xhtml")
+        }
+
+        let session = EPUBSearchSession(archive: archive)
+        let results = try await session.search(query: "lantern")
+        #expect(results.totalMatchCount == 2)
+        #expect(results.allLocators.map(\.spineIndex) == [0, 2])
+        #expect(results.groups.map(\.spineIndex) == [0, 2])
+        #expect(await session.cachedChapterCount == 2)
+    }
+
     @Test func testInitialMatchIndexAndSteppedIndexWrapAround() {
         let locators = [
             EPUBSearchLocator(

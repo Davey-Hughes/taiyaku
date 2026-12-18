@@ -389,4 +389,172 @@ struct BookScrubCoordinatorTests {
             #expect(ServerPositionOffer.title(for: finished) == "Finished on another device. Go to the last page")
         }
     }
+
+    @Test func testProgressReportGateEmitsEveryPagedTurnInOver200PageChapter() {
+        var gate = BookProgressReportGate()
+        let totalPages = 250
+        let lastIndex = totalPages - 1
+
+        func emitPaged(_ page: Int) -> Bool {
+            let progress = Double(page) / Double(lastIndex)
+            return gate.shouldEmit(
+                editionKey: "epub",
+                chapterIndex: 0,
+                chapterProgress: progress,
+                isCompleted: page == lastIndex,
+                layoutMode: .paged,
+                pageInChapter: page
+            )
+        }
+
+        // Delta per turn is 1/249 (~0.004016 < 0.005); every single-page turn must still emit.
+        #expect(emitPaged(0) == true)
+        #expect(emitPaged(0) == false)
+        #expect(emitPaged(1) == true)
+        #expect(emitPaged(246) == true)
+        #expect(emitPaged(247) == true)
+        #expect(emitPaged(248) == true)
+        #expect(emitPaged(249) == true)
+        #expect(emitPaged(249) == false)
+        #expect(emitPaged(248) == true)
+
+        // Scroll mode continues to suppress sub-0.005 jitter within the same chapter.
+        var scrollGate = BookProgressReportGate()
+        #expect(
+            scrollGate.shouldEmit(
+                editionKey: "epub",
+                chapterIndex: 0,
+                chapterProgress: 0.500,
+                isCompleted: false,
+                layoutMode: .scroll,
+                pageInChapter: 0
+            ) == true
+        )
+        #expect(
+            scrollGate.shouldEmit(
+                editionKey: "epub",
+                chapterIndex: 0,
+                chapterProgress: 0.503,
+                isCompleted: false,
+                layoutMode: .scroll,
+                pageInChapter: 0
+            ) == false
+        )
+        #expect(
+            scrollGate.shouldEmit(
+                editionKey: "epub",
+                chapterIndex: 0,
+                chapterProgress: 0.506,
+                isCompleted: false,
+                layoutMode: .scroll,
+                pageInChapter: 0
+            ) == true
+        )
+    }
+
+    @Test func testSameChapterPreviewThrottlesRapidUpdatesAndFlushesOnCommit() {
+        var coordinator = BookScrubCoordinator(sameChapterPreviewInterval: 0.04)
+
+        // First preview in current chapter runs immediately.
+        let first = coordinator.preview(
+            target: BookScrubTarget(chapterIndex: 0, chapterProgress: 0.10),
+            currentChapterIndex: 0,
+            isChapterReady: true,
+            now: 10.00
+        )
+        #expect(first == .jumpInCurrentChapter(progress: 0.10, emitProgress: false))
+        #expect(coordinator.hasPendingTarget == false)
+
+        // Rapid ticks inside the throttle window coalesce without firing intermediate jumps.
+        let second = coordinator.preview(
+            target: BookScrubTarget(chapterIndex: 0, chapterProgress: 0.25),
+            currentChapterIndex: 0,
+            isChapterReady: true,
+            now: 10.01
+        )
+        if case let .throttleSameChapter(delay) = second {
+            #expect(abs(delay - 0.03) < 1e-9)
+        } else {
+            Issue.record("Expected throttled action, got \(second)")
+        }
+
+        let third = coordinator.preview(
+            target: BookScrubTarget(chapterIndex: 0, chapterProgress: 0.48),
+            currentChapterIndex: 0,
+            isChapterReady: true,
+            now: 10.02
+        )
+        if case let .throttleSameChapter(delay) = third {
+            #expect(abs(delay - 0.02) < 1e-9)
+        } else {
+            Issue.record("Expected throttled action, got \(third)")
+        }
+        #expect(coordinator.hasPendingTarget == true)
+
+        // Flushing emits only the newest coalesced target.
+        let flushed = coordinator.flushThrottledPreview(
+            currentChapterIndex: 0,
+            isChapterReady: true,
+            now: 10.04
+        )
+        #expect(flushed == .jumpInCurrentChapter(progress: 0.48, emitProgress: false))
+        #expect(coordinator.hasPendingTarget == false)
+
+        // Queue another throttled preview, then release (commit) immediately.
+        let queuedBeforeRelease = coordinator.preview(
+            target: BookScrubTarget(chapterIndex: 0, chapterProgress: 0.60),
+            currentChapterIndex: 0,
+            isChapterReady: true,
+            now: 10.05
+        )
+        if case .throttleSameChapter = queuedBeforeRelease {
+            // Expected
+        } else {
+            Issue.record("Expected throttled action, got \(queuedBeforeRelease)")
+        }
+
+        let committed = coordinator.commit(
+            target: BookScrubTarget(chapterIndex: 0, chapterProgress: 0.62),
+            currentChapterIndex: 0,
+            isChapterReady: true
+        )
+        #expect(committed == .jumpInCurrentChapter(progress: 0.62, emitProgress: true))
+        #expect(coordinator.hasPendingTarget == false)
+        #expect(coordinator.flushThrottledPreview(currentChapterIndex: 0, isChapterReady: true, now: 10.10) == nil)
+    }
+
+    @Test func testResizeDebounceStateCapturesPlaceOnceAndCoalescesRapidResizeFrames() {
+        var state = BookResizeDebounceState()
+        let initial = BookViewportMetrics(width: 400, height: 600)
+        state.recordApplied(initial)
+
+        // Frame 1 of resize sequence captures place and schedules debounce.
+        let d1 = state.noteLayoutMetrics(BookViewportMetrics(width: 440, height: 600))
+        #expect(d1.shouldCapturePlace == true)
+        #expect(d1.shouldScheduleDebounce == true)
+
+        // Subsequent frames keep the place captured on frame 1 and reschedule debounce.
+        let d2 = state.noteLayoutMetrics(BookViewportMetrics(width: 500, height: 600))
+        #expect(d2.shouldCapturePlace == false)
+        #expect(d2.shouldScheduleDebounce == true)
+
+        let d3 = state.noteLayoutMetrics(BookViewportMetrics(width: 600, height: 400))
+        #expect(d3.shouldCapturePlace == false)
+        #expect(d3.shouldScheduleDebounce == true)
+
+        // Duplicate layout pass at the same pending size does not reschedule.
+        let d4 = state.noteLayoutMetrics(BookViewportMetrics(width: 600, height: 400))
+        #expect(d4.shouldCapturePlace == false)
+        #expect(d4.shouldScheduleDebounce == false)
+
+        // Flushing emits only the final settled metrics once.
+        let flushed = state.consumePendingFlush()
+        #expect(flushed == BookViewportMetrics(width: 600, height: 400))
+        #expect(state.consumePendingFlush() == nil)
+
+        // Resizing away and back to the last applied size before flush produces no style update.
+        _ = state.noteLayoutMetrics(BookViewportMetrics(width: 520, height: 400))
+        _ = state.noteLayoutMetrics(BookViewportMetrics(width: 600, height: 400))
+        #expect(state.consumePendingFlush() == nil)
+    }
 }

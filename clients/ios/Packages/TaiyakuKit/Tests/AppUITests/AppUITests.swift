@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import UniformTypeIdentifiers
@@ -3177,6 +3178,8 @@ struct AppUITests {
         try makeMinimalEPUB(at: enEPUBURL, title: "Kokoro", coverData: nil)
         let jaEPUBData = try Data(contentsOf: jaEPUBURL)
         let enEPUBData = try Data(contentsOf: enEPUBURL)
+        let jaSHA256 = SHA256.hash(data: jaEPUBData).map { String(format: "%02x", $0) }.joined()
+        let enSHA256 = SHA256.hash(data: enEPUBData).map { String(format: "%02x", $0) }.joined()
 
         let downloadCountJA = AppUITestBox(0)
         let putPayloads = AppUITestBox<[TaiyakuPutProgressRequestDTO]>([])
@@ -3189,13 +3192,13 @@ struct AppUITests {
           "editions": {
             "ja": {
               "label": "Japanese EPUB",
-              "members": [{ "path": "kokoro-ja.epub", "sha256": "hashja", "pages": 101 }],
+              "members": [{ "path": "kokoro-ja.epub", "sha256": "\(jaSHA256)", "pages": 101 }],
               "spreads": [],
               "book": true
             },
             "en": {
               "label": "English EPUB",
-              "members": [{ "path": "kokoro-en.epub", "sha256": "hashen", "pages": 201 }],
+              "members": [{ "path": "kokoro-en.epub", "sha256": "\(enSHA256)", "pages": 201 }],
               "spreads": [],
               "book": true
             }
@@ -3322,7 +3325,10 @@ struct AppUITests {
         let hydratedJA = try #require(prep.bookEditions.first { $0.key == "ja" })
         let cachedJAURL = try await env.resolveLocalEPUBFile(for: vol, edition: hydratedJA)
         #expect(downloadCountJA.get() == 1)
-        #expect(cachedJAURL.deletingLastPathComponent().standardizedFileURL == cacheDir.standardizedFileURL)
+        #expect(
+            cachedJAURL.deletingLastPathComponent().standardizedFileURL
+                == env.epubCacheDirectory(forSourceID: source.id).standardizedFileURL
+        )
         #expect(cachedJAURL.pathExtension == "epub")
         #expect(EPUBArchive.isEPUBArchive(at: cachedJAURL))
 
@@ -3363,7 +3369,7 @@ struct AppUITests {
         await env.waitForPendingProgressSyncs()
         let syncedEnd = try #require(putPayloads.get().last)
         #expect(syncedEnd.slot == 100)
-        #expect(syncedEnd.end == TaiyakuEndObservationDTO(kind: "epub", at: nil, revision: "epub-v1:hashja:101"))
+        #expect(syncedEnd.end == TaiyakuEndObservationDTO(kind: "epub", at: nil, revision: "epub-v1:\(jaSHA256):101"))
     }
 
     @Test("OPDS EPUB supports openOPDSPublication cache-on-open, enqueueOPDSPublicationDownload, and openDownloadedRecord")
@@ -3638,8 +3644,11 @@ struct AppUITests {
         #expect(cacheContentsAfterFail.isEmpty)
 
         // 2. Corrupt pre-existing cache file is purged and replaced cleanly on next fetch.
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let expectedCacheURL = env.cachedEPUBURL(for: mixedVol, edition: novelEd)
+        try FileManager.default.createDirectory(
+            at: expectedCacheURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
         try Data("corrupt-cache".utf8).write(to: expectedCacheURL)
         returnValidEPUB.set(true)
         let recoveredURL = try await env.resolveLocalEPUBFile(for: mixedVol, edition: novelEd)

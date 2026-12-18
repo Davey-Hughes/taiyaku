@@ -308,6 +308,7 @@ public final class MangaReaderViewController: UIViewController {
     /// Set when loading, not the reader, changed which page is theirs. Their next movement saves it.
     private var isCurrentPageUnsaved = false
     private var turnClock = ReaderTurnClock()
+    private var singlePageCompletion = SinglePageComicCompletionTracker()
     /// When the gesture that led to the current page began, which the page is reported with. The report can
     /// wait for loading, or for a later gesture that turns no page.
     private var currentPageBegan: TimeInterval = 0
@@ -638,9 +639,17 @@ public final class MangaReaderViewController: UIViewController {
         settleEndOfVolume()
     }
 
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isBeingDismissed || isMovingFromParent {
+            recordSinglePageCompletionIfNeeded()
+        }
+    }
+
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isBeingDismissed || isMovingFromParent {
+            recordSinglePageCompletionIfNeeded()
             cancelAllWork()
         }
     }
@@ -722,6 +731,7 @@ public final class MangaReaderViewController: UIViewController {
             cancelCellLoadTasks()
             currentEdition = targetEdition
             currentProvider = providerFactory(targetEdition)
+            singlePageCompletion.resetForEditionChange()
         }
 
         let total = activePageCount
@@ -763,6 +773,20 @@ public final class MangaReaderViewController: UIViewController {
     /// reported as progress.
     public var hasBeenScrolled: Bool {
         turnClock.began > 0
+    }
+
+    /// Records completion for a one-page comic once its sole page has displayed on screen and no progress
+    /// has yet been emitted for the current edition.
+    public func recordSinglePageCompletionIfNeeded() {
+        guard singlePageCompletion.shouldRecordCompletion(pageCount: activePageCount) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if turnClock.began <= 0 {
+            turnClock.begin(at: now, now: now)
+        }
+        currentPageBegan = turnClock.began
+        currentPageIndex = 0
+        isEndOfVolumeOpen = false
+        emitProgress()
     }
 
     /// Cancels all in-flight edition swaps, cell loads, and cached decode/prefetch tasks, for a reader that has
@@ -1152,6 +1176,7 @@ public final class MangaReaderViewController: UIViewController {
         let previousLandscape = landscapePagesByEdition[edition.key, default: []]
         currentEdition = edition
         currentProvider = provider
+        singlePageCompletion.resetForEditionChange()
         landscapePagesByEdition[edition.key] = landscapePages
         if landscapePages != previousLandscape {
             onLandscapePagesChange?(edition.key, landscapePages)
@@ -1612,6 +1637,9 @@ public final class MangaReaderViewController: UIViewController {
         anchor: VolumeBoundaryAnchor?,
         interaction: VolumeBoundaryInteraction
     ) {
+        if direction == .next {
+            recordSinglePageCompletionIfNeeded()
+        }
         if let onReachVolumeBoundary {
             onReachVolumeBoundary(direction, anchor, interaction)
         } else if direction == .next {
@@ -2091,6 +2119,7 @@ public final class MangaReaderViewController: UIViewController {
         isCurrentPageUnsaved = false
         let total = activePageCount
         guard total > 0 else { return }
+        singlePageCompletion.markProgressEmitted()
         let completed = !isEndOfVolumeOpen && SpreadLayoutCalculator.isCompleted(
             pageIndex: currentPageIndex,
             pageCount: total,
@@ -2217,6 +2246,9 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         )
         if leadingImage != nil || trailingImage != nil {
             initialLoadTracker.markPageRendered()
+            if case let .single(page) = slot, leadingImage != nil, editionKey == currentEdition.key {
+                singlePageCompletion.markPageDisplayed(pageIndex: page, pageCount: activePageCount)
+            }
         }
         cell.onSingleTapPoint = { [weak self, weak cell] normalizedX, locationInCell in
             guard let self else { return }
@@ -2259,6 +2291,12 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                         switch result {
                         case let .success(image):
                             self?.initialLoadTracker.markPageRendered()
+                            if let self, self.currentEdition.key == editionKey {
+                                self.singlePageCompletion.markPageDisplayed(
+                                    pageIndex: page,
+                                    pageCount: self.activePageCount
+                                )
+                            }
                             self?.settledInitialSlotPages.insert(page)
                             cell?.applyImage(image, forPage: page, expectedToken: token)
                             // The strip may have come in while the narrow page was on its way.
