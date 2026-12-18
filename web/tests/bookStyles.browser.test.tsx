@@ -1,6 +1,6 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { page } from 'vitest/browser'
+import { page, server } from 'vitest/browser'
 import { BookFootnote } from '../src/BookFootnote'
 import { BookSettings } from '../src/BookSettings.tsx'
 import '../src/index.css'
@@ -685,13 +685,25 @@ describe('book.css on editions compared on a phone', () => {
     expect(window.innerWidth).toBe(width)
   }
 
+  /** A later cell's paragraph with a search hit in it, a verse line and a picture. */
+  const verses = (
+    <>
+      <p>
+        Avant la <mark className="book-found">tempête</mark>.
+      </p>
+      <p data-line={12}>Un vers.</p>
+      <figure className="book-figure" data-figure>
+        <img alt="planche" />
+      </figure>
+    </>
+  )
+
   /**
    * A compared text holding one row of two editions: the first cell a
-   * paragraph and a picture, the later cell the same with a search hit in
-   * its paragraph and a verse line after it. `paper` sets the page to
-   * paper.
+   * paragraph and a picture, the later cell `content`, by default `verses`.
+   * `paper` sets the page to paper.
    */
-  function compared(paper = false) {
+  function compared(paper = false, content: ReactNode = verses) {
     const host = mount(
       <div className="reader">
         <div
@@ -714,13 +726,7 @@ describe('book.css on editions compared on a phone', () => {
                 </figure>
               </div>
               <div className="book-cell" data-column="fr">
-                <p>
-                  Avant la <mark className="book-found">tempête</mark>.
-                </p>
-                <p data-line={12}>Un vers.</p>
-                <figure className="book-figure" data-figure>
-                  <img alt="planche" />
-                </figure>
+                {content}
               </div>
             </div>
           </div>
@@ -801,6 +807,53 @@ describe('book.css on editions compared on a phone', () => {
     expect(
       getComputedStyle(later.querySelector('img') as Element).opacity,
     ).toBe('0.8')
+  })
+
+  // A cell with no block for its row stays `:empty`, skips the side-by-side
+  // `::before` box (`:not(:empty)`), and on a phone draws no rule.
+  it('keeps an empty cell empty with no opening box', async () => {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+    for (const width of [1024, 390]) {
+      await page.viewport(width, 768)
+      expect(window.innerWidth).toBe(width)
+      const { later } = compared(false, null)
+      const said = `${server.browser}, ${width} wide, row 0, cell ${later.dataset.column}`
+      expect(later.matches(':empty'), `${said}: empty`).toBe(true)
+      expect(
+        getComputedStyle(later, '::before').content,
+        `${said}: no opening box`,
+      ).toBe('none')
+      if (width === 390) {
+        expect(
+          getComputedStyle(later).borderLeftWidth,
+          `${said}: its rule`,
+        ).toBe('0px')
+      }
+    }
+  })
+
+  // A grid item holds its children's margins and floats, as a formatting
+  // context of its own; in a block row a stacked cell is no longer a grid
+  // item and must hold them too, or its last paragraph's end margin falls
+  // outside it.
+  it("keeps a stacked cell's last end margin inside it", async () => {
+    await windowOf(390, 844)
+    const { later } = compared(
+      false,
+      <>
+        <p>Avant la tempête.</p>
+        <p>Après la tempête.</p>
+      </>,
+    )
+    const last = later.lastElementChild as HTMLElement
+    const size = Number.parseFloat(getComputedStyle(last).fontSize)
+    const under =
+      later.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom
+    expect(
+      Math.abs(under - 0.9 * size),
+      `${server.browser}, 390 wide, row 0, cell ${later.dataset.column}: ${under.toFixed(2)} px under its last paragraph, of ${(0.9 * size).toFixed(2)}`,
+    ).toBeLessThanOrEqual(0.5)
   })
 })
 

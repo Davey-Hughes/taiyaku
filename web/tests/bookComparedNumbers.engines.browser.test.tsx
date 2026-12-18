@@ -4,13 +4,8 @@ import type { Book } from '../src/book'
 import '../src/index.css'
 import { long } from './support/chapters'
 import { numberBox } from './support/lineNumber'
-import {
-  DESKTOP,
-  opened,
-  pressed,
-  settled,
-  type View,
-} from './support/spreadReader'
+import { firstLine, still } from './support/pageBreaks'
+import { DESKTOP, opened, pressed, type View } from './support/spreadReader'
 
 /**
  * A verse line that opens a page, in every engine (`IN_EVERY_ENGINE` in
@@ -51,29 +46,6 @@ function numbered(): Book {
     })
   }
   return book
-}
-
-/** The first box of `block`'s words. */
-function firstLine(block: Element): DOMRect {
-  const range = document.createRange()
-  range.selectNodeContents(block.querySelector('[data-text]') ?? block)
-  const first = [...range.getClientRects()].find(
-    (rect) => rect.width > 0 && rect.height > 0,
-  )
-  if (first === undefined) throw new Error('the block draws no text')
-  return first
-}
-
-/** Frames until `text`'s scroll has held still for three in a row. */
-async function still(text: HTMLElement) {
-  let last = ''
-  let held = 0
-  for (let i = 0; i < 60 && held < 3; i++) {
-    await settled()
-    const now = `${text.scrollLeft},${text.scrollTop}`
-    held = now === last ? held + 1 : 0
-    last = now
-  }
 }
 
 /**

@@ -428,14 +428,26 @@
   color: color-mix(in srgb, currentColor 55%, transparent);
 }
 
-/* A compared cell is a grid item, and WebKit draws a grid item's opening
- * line across a page break rather than moving it to the next page; a float
- * goes where its line goes, so the number would be cut by the page's edge.
- * A float that may not be split moves to the next page whole, and takes its
- * line with it. Only in a cell: elsewhere WebKit moves the line's whole
- * block, and a line that moved on its own would leave an interlinear
- * translation, a block inside the line's paragraph, where it stood. */
-.book-cell [data-line]::before {
+/* A zero-height `flow-root` before a non-empty cell's content makes WebKit
+ * move its opening line or picture whole past a break instead of passing the
+ * move to the grid, which ignores it (a plain block collapses). `break-after:
+ * avoid` keeps Chromium from leaving an empty row fragment on the prior page
+ * (`row.getClientRects()[0]`), and `:not(:empty)` skips empty cells where it
+ * has no sibling. Not in a pinned row: Chromium and WebKit would leave the
+ * start border bare at the page's foot (notes: "Compared rows at a page
+ * break"). */
+.book-flow > .book-row:not([data-pinned]) > .book-cell:not(:empty)::before {
+  content: "";
+  display: flow-root;
+  break-after: avoid;
+}
+
+/* A pinned row has no box, so there a numbered line is kept whole by its
+ * number: a float that may not be split goes to the next page whole and
+ * takes its line with it, which the page's edge would otherwise cut. Only in
+ * a cell: elsewhere WebKit moves a line's whole block, and a line that moved
+ * on its own would leave an interlinear translation where it stood. */
+.book-flow > .book-row[data-pinned] > .book-cell [data-line]::before {
   break-inside: avoid;
 }
 
@@ -1153,10 +1165,31 @@
 }
 
 @media (max-width: 40rem) {
-  .book-flow > .book-row,
   .book-columns {
     grid-template-columns: 1fr;
     gap: 0;
+  }
+
+  /* Stacked, a row is a block, so the flow moves a row, or a later cell,
+   * whole with its rule past a page break. A cell is a `flow-root`, so that
+   * it keeps its paragraphs' margins and floats inside it, as a grid item
+   * does. The box is off, and so is a pinned row's number rule: a cell that
+   * moved its content alone would leave its rule behind at the page's foot
+   * (notes: "Compared rows at a page break"). */
+  .book-flow > .book-row {
+    display: block;
+  }
+
+  .book-row > .book-cell {
+    display: flow-root;
+  }
+
+  .book-flow > .book-row:not([data-pinned]) > .book-cell:not(:empty)::before {
+    content: none;
+  }
+
+  .book-flow > .book-row[data-pinned] > .book-cell [data-line]::before {
+    break-inside: auto;
   }
 
   /* Dimmed by colour, not opacity, so no row's cell is a layer of its own
