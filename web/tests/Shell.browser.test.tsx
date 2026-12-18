@@ -27,12 +27,13 @@ import { SEARCH_BOX_ID } from '../src/searchHits'
 import { Series } from '../src/Series'
 import { Shell } from '../src/Shell.tsx'
 import { ABOUT } from './support/about'
+import { withoutAct } from './support/act'
 import { deferred, flush, land, settleUntil } from './support/async'
 import { licenceTextsLanded } from './support/licence'
 import { focused } from './support/focused'
 import { lengthOf } from './support/length'
 import { scrollNeverEnds, stillPage, wheeledTo } from './support/motion'
-import { beforeUnmount, mount, rerender } from './support/mount'
+import { mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 import {
   areaOf,
@@ -2673,48 +2674,46 @@ describe('the licence page’s contents, under the phone bar', () => {
     // The keys from here are outside `act`, as the app runs: the router
     // hears the fragment Enter follows as a `popstate`, and commits it in a
     // transition.
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    beforeUnmount(() => {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    await withoutAct(async () => {
+      const link = need(host, 'nav[aria-label="Contents"] a')
+      // Every link on the page bounds the walk, so the loop reaches the first
+      // contents link regardless of the licence count.
+      const limit = host.querySelectorAll('a[href]').length
+      for (
+        let turn = 0;
+        document.activeElement !== link && turn < limit;
+        turn++
+      ) {
+        await userEvent.tab({ shift: true })
+      }
+      expect(document.activeElement, 'on the first contents link').toBe(link)
+      await userEvent.keyboard('{End}')
+      await stillPage()
+      const from = scrollY
+      expect({
+        focus: document.activeElement === link,
+        end:
+          Math.abs(
+            from - (document.documentElement.scrollHeight - innerHeight),
+          ) <= 1,
+      }).toEqual({ focus: true, end: true })
+      await userEvent.keyboard('{Enter}')
+      const heading = need(host, link.getAttribute('href') ?? '')
+      await expect.poll(() => document.activeElement).toBe(heading)
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      const bar = need(host, '.phone-bar').getBoundingClientRect()
+      const middle = heading.getBoundingClientRect()
+      const hit = document.elementFromPoint(
+        middle.left + middle.width / 2,
+        middle.top + middle.height / 2,
+      )
+      expect({
+        up: scrollY < from - bar.height,
+        top: bar.top,
+        clear: middle.top >= bar.bottom,
+        hit: hit !== null && heading.contains(hit),
+      }).toEqual({ up: true, top: 0, clear: true, hit: true })
     })
-    const link = need(host, 'nav[aria-label="Contents"] a')
-    // Every link on the page bounds the walk, so the loop reaches the first
-    // contents link regardless of the licence count.
-    const limit = host.querySelectorAll('a[href]').length
-    for (
-      let turn = 0;
-      document.activeElement !== link && turn < limit;
-      turn++
-    ) {
-      await userEvent.tab({ shift: true })
-    }
-    expect(document.activeElement, 'on the first contents link').toBe(link)
-    await userEvent.keyboard('{End}')
-    await stillPage()
-    const from = scrollY
-    expect({
-      focus: document.activeElement === link,
-      end:
-        Math.abs(
-          from - (document.documentElement.scrollHeight - innerHeight),
-        ) <= 1,
-    }).toEqual({ focus: true, end: true })
-    await userEvent.keyboard('{Enter}')
-    const heading = need(host, link.getAttribute('href') ?? '')
-    await expect.poll(() => document.activeElement).toBe(heading)
-    await new Promise((resolve) => requestAnimationFrame(resolve))
-    const bar = need(host, '.phone-bar').getBoundingClientRect()
-    const middle = heading.getBoundingClientRect()
-    const hit = document.elementFromPoint(
-      middle.left + middle.width / 2,
-      middle.top + middle.height / 2,
-    )
-    expect({
-      up: scrollY < from - bar.height,
-      top: bar.top,
-      clear: middle.top >= bar.bottom,
-      hit: hit !== null && heading.contains(hit),
-    }).toEqual({ up: true, top: 0, clear: true, hit: true })
   })
 })
 
@@ -2883,17 +2882,14 @@ describe('the licence page’s contents, and Back', () => {
     host.addEventListener('focusin', (event) => {
       if (event.target instanceof HTMLElement) landed.push(event.target.id)
     })
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       const popped = new Promise((resolve) => {
         window.addEventListener('popstate', resolve, { once: true })
       })
       history.back()
       await popped
       await new Promise((resolve) => requestAnimationFrame(resolve))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     expect(landed).toEqual(['shippori-mincho-b1'])
   })
 })

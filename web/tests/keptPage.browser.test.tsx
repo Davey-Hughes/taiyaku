@@ -10,6 +10,7 @@ import * as library from '../src/library'
 import { AppRoutes } from '../src/Routes'
 import { scroller } from '../src/scrollKeeper'
 import { ABOUT } from './support/about'
+import { withoutAct } from './support/act'
 import { mount, rerender } from './support/mount'
 import { landRouteChunks } from './support/routeChunks'
 
@@ -318,8 +319,7 @@ describe('the page under a reader, in the browser', () => {
     const reader = page.getByTestId('reader')
     const shell = () => host.querySelector<HTMLElement>('.library')
     // Real clicks, as the app runs, so no update is wrapped in `act`.
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       for (const round of [1, 2, 3]) {
         await expect
           .poll(rootGutter, { message: `round ${round}, the series page` })
@@ -365,9 +365,7 @@ describe('the page under a reader, in the browser', () => {
       await expect
         .poll(rootOverflow, { message: 'the menu open again after Back' })
         .toBe('hidden')
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   })
 
   it('comes back to the series page at the scroll it was left at, by the Series button, L, Escape and Back, round after round', async () => {
@@ -391,8 +389,7 @@ describe('the page under a reader, in the browser', () => {
     for (const [width, height, volume] of widths) {
       const host = await app(width, '/series/7', height)
       const before = tiles(host)
-      globalThis.IS_REACT_ACT_ENVIRONMENT = false
-      try {
+      await withoutAct(async () => {
         for (const round of [1, 2, 3]) {
           for (const [way, leave] of ways) {
             const at = `${width} px, round ${round}, by ${way}`
@@ -415,9 +412,7 @@ describe('the page under a reader, in the browser', () => {
             })
           }
         }
-      } finally {
-        globalThis.IS_REACT_ACT_ENVIRONMENT = true
-      }
+      })
       rerender(null)
       host.remove()
     }
@@ -433,8 +428,7 @@ describe('the page under a reader, in the browser', () => {
     const host = await app(1280, '/series/7')
     const reader = page.getByTestId('reader')
     const volume = page.getByRole('link', { name: 'Volume 1', exact: true })
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       for (const round of [1, 2, 3]) {
         // From the heading, so the pointer comes into the tile each round.
         await userEvent.hover(page.getByRole('heading', { name: 'Seven' }))
@@ -457,17 +451,14 @@ describe('the page under a reader, in the browser', () => {
           `round ${round}, the series page`,
         ).toEqual(['', 'Seven'])
       }
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   })
 
   it('keeps the page under a reader entered by Forward, and shows it again on Back, round after round', async () => {
     const host = await app(1280, '/series/7')
     const reader = page.getByTestId('reader')
     const before = tiles(host)
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       await userEvent.click(
         page.getByRole('link', { name: 'Volume 1', exact: true }),
       )
@@ -485,9 +476,7 @@ describe('the page under a reader, in the browser', () => {
           expect(tile, `round ${round}: tile ${i}`).toBe(before[i])
         })
       }
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   })
 
   it('shows the page under the reader by the series name as by the Series button, round after round', async () => {
@@ -505,8 +494,7 @@ describe('the page under a reader, in the browser', () => {
       })
       .toEqual([12, true])
     const before = covers()
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       for (const round of [1, 2, 3]) {
         const at = `round ${round}`
         await userEvent.click(
@@ -532,9 +520,7 @@ describe('the page under a reader, in the browser', () => {
           expect(img, `${at}: cover ${i}`).toBe(before[i])
         })
       }
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   })
 
   it('loads the first screen of a Continue book’s series page while it is drawn hidden, round after round', async () => {
@@ -552,8 +538,7 @@ describe('the page under a reader, in the browser', () => {
     const covers = () => [
       ...host.querySelectorAll<HTMLImageElement>('.volumes img'),
     ]
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       for (const round of [1, 2, 3]) {
         const at = `round ${round}`
         vi.mocked(library.oneSeries).mockResolvedValue(servedWith(12, round))
@@ -601,8 +586,6 @@ describe('the page under a reader, in the browser', () => {
           .poll(() => host.querySelector('.continue a[href="/read/v2"]'))
           .not.toBeNull()
       }
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   }, 60_000)
 })

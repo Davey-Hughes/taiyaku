@@ -60,6 +60,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest'
+import { withoutAct } from './support/act'
 import { deferred } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
 import {
@@ -6372,15 +6373,12 @@ describe('the page each write names — O240', () => {
    * report the update as unwrapped.
    */
   async function turnPage(key: string) {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       document.body.dispatchEvent(
         new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
       )
       await new Promise((resolve) => realSetTimeout(resolve, 0))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     await settle()
   }
 

@@ -13,6 +13,7 @@ import {
 } from '../src/configAddress'
 import * as rules from '../src/rules'
 import * as splitApi from '../src/splitEditions'
+import { withoutAct } from './support/act'
 import {
   accounts,
   answerPairs,
@@ -230,17 +231,17 @@ async function watch(split: HTMLElement, ms: number) {
   // As the app runs, outside `act` and with React told so: a render the
   // layout starts is drawn when the browser would draw it, rather than held
   // until an `act` ends.
-  globalThis.IS_REACT_ACT_ENVIRONMENT = false
   try {
-    const until = performance.now() + ms
-    while (performance.now() < until) {
-      await new Promise((r) => requestAnimationFrame(r))
-      frames.push(
-        `${split.className} ${split.querySelector(':scope > .split-list') === null ? 'alone' : 'with its list'}`,
-      )
-    }
+    await withoutAct(async () => {
+      const until = performance.now() + ms
+      while (performance.now() < until) {
+        await new Promise((r) => requestAnimationFrame(r))
+        frames.push(
+          `${split.className} ${split.querySelector(':scope > .split-list') === null ? 'alone' : 'with its list'}`,
+        )
+      }
+    })
   } finally {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
     observer.disconnect()
   }
   return { frames, records }

@@ -15,6 +15,7 @@ import { NEAR_PX } from '../src/reseatTiming'
 import { forgetScroll } from '../src/scrollKeeper'
 import { Shell } from '../src/Shell.tsx'
 import { ABOUT } from './support/about'
+import { withoutAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
 import { columnsOf } from './support/columns'
 import {
@@ -882,8 +883,7 @@ describe('the Continue row over the grid (O288 item 2)', () => {
       // As the app runs: the router commits the return in a transition, and
       // the page kept from the first visit draws the row in that commit,
       // whose passive effects `act` would flush before it ended.
-      globalThis.IS_REACT_ACT_ENVIRONMENT = false
-      try {
+      await withoutAct(async () => {
         need(host, 'a[href="/"]').click()
         const until = performance.now() + 2000
         while (
@@ -893,9 +893,7 @@ describe('the Continue row over the grid (O288 item 2)', () => {
         ) {
           await new Promise((resolve) => setTimeout(resolve, 20))
         }
-      } finally {
-        globalThis.IS_REACT_ACT_ENVIRONMENT = true
-      }
+      })
       const [one, two] = gridColumns(host)
       const expected = matchMedia(SIDEBAR_LAYOUT).matches
         ? two.left - one.right

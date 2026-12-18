@@ -1,4 +1,5 @@
 import { cdp } from 'vitest/browser'
+import { withoutAct } from './act'
 import { middleWhereOver } from './callout'
 
 /**
@@ -18,7 +19,7 @@ export async function tapAt(x: number, y: number, at?: number) {
 /** The press of `tapAt`, for a case about what happens before the lift. */
 export async function touchDown(x: number, y: number, at?: number) {
   const point = inWindow(x, y)
-  await outsideAct(async () => {
+  await withoutAct(async () => {
     await cdp().send('Input.dispatchTouchEvent', {
       type: 'touchStart',
       touchPoints: [point],
@@ -30,7 +31,7 @@ export async function touchDown(x: number, y: number, at?: number) {
 
 /** The lift of `tapAt`. */
 export async function touchUp(at?: number) {
-  await outsideAct(async () => {
+  await withoutAct(async () => {
     await cdp().send('Input.dispatchTouchEvent', {
       type: 'touchEnd',
       touchPoints: [],
@@ -60,7 +61,7 @@ export async function swipeBetween(
   [fromX, fromY]: [number, number],
   [toX, toY]: [number, number],
 ): Promise<void> {
-  await outsideAct(async () => {
+  await withoutAct(async () => {
     await cdp().send('Input.dispatchTouchEvent', {
       type: 'touchStart',
       touchPoints: [inWindow(fromX, fromY)],
@@ -102,16 +103,6 @@ function inWindow(x: number, y: number): { x: number; y: number } {
 
 function nextFrame(): Promise<unknown> {
   return new Promise((resolve) => requestAnimationFrame(resolve))
-}
-
-async function outsideAct(send: () => Promise<void>): Promise<void> {
-  const global = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-  global.IS_REACT_ACT_ENVIRONMENT = false
-  try {
-    await send()
-  } finally {
-    global.IS_REACT_ACT_ENVIRONMENT = true
-  }
 }
 
 /** A real tap at the middle of where `over` lies over `under` (`middleWhereOver`). */

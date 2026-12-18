@@ -5,6 +5,7 @@ import { userEvent } from 'vitest/browser'
 import '../src/index.css'
 import * as config from '../src/config'
 import * as librariesApi from '../src/libraries'
+import { withoutAct } from './support/act'
 import { deferred } from './support/async'
 import { holdOf } from './support/held'
 import { counted, dir, idle } from './support/libraries'
@@ -291,8 +292,7 @@ describe('one directory in two libraries, through the app’s own router', () =>
     const kids = linkIn(page().querySelector('.also-in') as Element, 'Kids')
     // As the app runs: `BrowserRouter` commits the change of page in a
     // transition, which `act` would hold until it ended.
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       await userEvent.click(kids)
       const until = performance.now() + 2000
       while (
@@ -302,9 +302,7 @@ describe('one directory in two libraries, through the app’s own router', () =>
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       await new Promise((resolve) => setTimeout(resolve, 120))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     expect(location.pathname).toBe('/config/libraries/Kids/dirs/300')
     expect(page().querySelector('.back a')?.textContent).toBe('‹ Kids')
     expect(page().querySelector('.unlink-root')).toBeNull()
@@ -323,8 +321,7 @@ describe('one directory in two libraries, through the app’s own router', () =>
     // the frame around it.
     await act(async () => kids.focus())
     expect(document.activeElement).toBe(kids)
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       await userEvent.keyboard('{Enter}')
       const until = performance.now() + 2000
       while (
@@ -334,9 +331,7 @@ describe('one directory in two libraries, through the app’s own router', () =>
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       await new Promise((resolve) => setTimeout(resolve, 120))
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
     expect(location.pathname).toBe('/config/libraries/Kids/dirs/300')
     expect(page().querySelector('.back a')?.textContent).toBe('‹ Kids')
     expect(document.activeElement).toBe(page().querySelector('.page-title'))

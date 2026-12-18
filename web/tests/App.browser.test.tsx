@@ -10,6 +10,7 @@ import '../src/index.css'
 import { paintedBox } from '../src/notes'
 import { PHONE_LAYOUT } from '../src/phoneLayout'
 import type { SeriesDetail, WorkDetail } from '../src/library'
+import { withoutAct } from './support/act'
 import { deferred } from './support/async'
 import { serveComicArtwork } from './support/comicArtwork'
 import { focused } from './support/focused'
@@ -2157,8 +2158,7 @@ describe('Help in the bottom bar, with real clicks (O425)', () => {
   it('draws one Help while the bars are up; a click opens Help, Escape closes it onto Help, and a second click closes it', async () => {
     await readerFocused(1440, 900)
     const down = helps().length
-    globalThis.IS_REACT_ACT_ENVIRONMENT = false
-    try {
+    await withoutAct(async () => {
       await userEvent.click(
         document.querySelector('[data-reader-page]') as HTMLElement,
       )
@@ -2189,9 +2189,7 @@ describe('Help in the bottom bar, with real clicks (O425)', () => {
       await settles(() => !helpOpen())
       await focusComesTo(help)
       expect(document.activeElement).toBe(help)
-    } finally {
-      globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    }
+    })
   })
 
   /** The bars sit on the window's bottom edge, which cuts anything drawn past it. */
