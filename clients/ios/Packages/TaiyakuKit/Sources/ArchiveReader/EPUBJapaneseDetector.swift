@@ -217,11 +217,26 @@ public enum EPUBJapaneseDetector {
     }
 
     static func decodeDocumentText(_ data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(4))
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+            if let utf8 = String(data: data.dropFirst(3), encoding: .utf8) {
+                return stripBOM(utf8)
+            }
+        }
+        // Only try UTF-16 with an explicit BOM (excluding UTF-32LE's FF FE 00 00); BOM-less
+        // Latin-1 bytes otherwise decode as arbitrary CJK/kana code points.
+        let hasUTF16BEBOM = bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF
+        let hasUTF16LEBOM = bytes.count >= 2
+            && bytes[0] == 0xFF
+            && bytes[1] == 0xFE
+            && !(bytes.count >= 4 && bytes[2] == 0x00 && bytes[3] == 0x00)
+        if hasUTF16BEBOM || hasUTF16LEBOM,
+           let utf16 = String(data: data, encoding: .utf16)
+        {
+            return stripBOM(utf16)
+        }
         if let utf8 = String(data: data, encoding: .utf8) {
             return stripBOM(utf8)
-        }
-        if let utf16 = String(data: data, encoding: .utf16) {
-            return stripBOM(utf16)
         }
         if let latin1 = String(data: data, encoding: .isoLatin1) {
             return stripBOM(latin1)

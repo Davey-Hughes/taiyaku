@@ -3839,7 +3839,9 @@ extension BookReaderViewController: UIScrollViewDelegate {
     }
 
     public func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
-        rememberedPlaceGeneration = nil
+        guard isActiveScrollModeScrollView(scrollView) else { return }
+        syncMetricsFromScrollOffset()
+        flushPostDragVerticalSyncIfNeeded()
     }
 
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {

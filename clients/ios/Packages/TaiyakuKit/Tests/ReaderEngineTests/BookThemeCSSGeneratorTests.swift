@@ -1858,4 +1858,29 @@ struct BookThemeCSSGeneratorTests {
         #expect(result.objectForKeyedSubscript("kind").toString() == "link")
         #expect(result.objectForKeyedSubscript("href").toString() == "taiyaku-epub://book/ch2.xhtml#sec1")
     }
+
+    @Test("decodeText falls back to Latin-1 instead of BOM-less UTF-16 and preserves BOM UTF-16")
+    func decodeTextHandlesLatin1AndUTF16BOM() throws {
+        // Even-length Latin-1 HTML (no BOM) must decode as Latin-1, not UTF-16 gibberish.
+        let latin1HTML = "<p>Caf\u{00E9} na\u{00EF}ve - test</p>"
+        let latin1Data = try #require(latin1HTML.data(using: .isoLatin1))
+        #expect(latin1Data.count % 2 == 0)
+        #expect(String(data: latin1Data, encoding: .utf8) == nil)
+        #expect(BookThemeCSSGenerator.decodeText(latin1Data) == "<p>Café naïve - test</p>")
+
+        // UTF-8 with BOM strips the BOM and decodes cleanly.
+        let utf8BOM = Data([0xEF, 0xBB, 0xBF]) + Data("<p>Café</p>".utf8)
+        #expect(BookThemeCSSGenerator.decodeText(utf8BOM) == "<p>Café</p>")
+
+        // UTF-16BE and UTF-16LE with BOM still decode properly.
+        let sample = "<p>日本語とCafé</p>"
+        let utf16BE = Data([0xFE, 0xFF]) + (sample.data(using: .utf16BigEndian) ?? Data())
+        let utf16LE = Data([0xFF, 0xFE]) + (sample.data(using: .utf16LittleEndian) ?? Data())
+        #expect(BookThemeCSSGenerator.decodeText(utf16BE) == sample)
+        #expect(BookThemeCSSGenerator.decodeText(utf16LE) == sample)
+
+        // UTF-32LE BOM prefix [0xFF, 0xFE, 0x00, 0x00] must not be misread as UTF-16LE.
+        let utf32Prefix = Data([0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00])
+        #expect(BookThemeCSSGenerator.decodeText(utf32Prefix) == String(data: utf32Prefix, encoding: .isoLatin1))
+    }
 }
