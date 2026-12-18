@@ -40,6 +40,12 @@ private final class RelocationTransport: DownloadTransport, @unchecked Sendable 
 /// An app container laid out as the app lays it out, opened the way the app opens it.
 private struct AppContainer {
     let root: URL
+    let defaults: EphemeralUserDefaults
+
+    init(root: URL, defaults: EphemeralUserDefaults = EphemeralUserDefaults()) {
+        self.root = root
+        self.defaults = defaults
+    }
 
     var support: URL { root.appendingPathComponent("Library/Application Support", isDirectory: true) }
     var database: URL { support.appendingPathComponent("taiyaku.sqlite", isDirectory: false) }
@@ -62,14 +68,14 @@ private struct AppContainer {
             downloadManager: manager,
             localStorageDirectory: localLibrary,
             epubCacheDirectory: root.appendingPathComponent("Library/Caches/EPUBCache", isDirectory: true),
-            userDefaults: UserDefaults(suiteName: "taiyaku.relocation")!
+            userDefaults: defaults.defaults
         )
         return (env, transport)
     }
 
     func moved(to newRoot: URL) throws -> AppContainer {
         try FileManager.default.moveItem(at: root, to: newRoot)
-        return AppContainer(root: newRoot)
+        return AppContainer(root: newRoot, defaults: defaults)
     }
 
     /// Every file location the database holds, as stored.
@@ -134,6 +140,7 @@ struct LibraryRelocationTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         var container = AppContainer(root: temp.appendingPathComponent("A", isDirectory: true))
+        defer { container.defaults.cleanup() }
         try await buildLibrary(in: container)
 
         for name in ["B", "C"] {
@@ -151,6 +158,7 @@ struct LibraryRelocationTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let container = AppContainer(root: temp.appendingPathComponent("New", isDirectory: true))
+        defer { container.defaults.cleanup() }
         try makeReleasedLibrary(in: container)
         let updatedAt = try container.strings("SELECT CAST(updatedAt AS TEXT) FROM downloads ORDER BY volumeID")
 
@@ -170,6 +178,7 @@ struct LibraryRelocationTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let container = AppContainer(root: temp.appendingPathComponent("New", isDirectory: true))
+        defer { container.defaults.cleanup() }
         try makeReleasedLibrary(in: container)
         try container.execute("""
             CREATE TRIGGER keep_downloads BEFORE UPDATE OF localPath ON downloads BEGIN SELECT RAISE(ABORT, 'full'); END;
@@ -192,6 +201,7 @@ struct LibraryRelocationTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let container = AppContainer(root: temp.appendingPathComponent("New", isDirectory: true))
+        defer { container.defaults.cleanup() }
         try makeReleasedLibrary(in: container)
         let db = try DatabaseManager.onDisk(url: container.database)
         try await db.dbQueue.write { db in
@@ -223,6 +233,7 @@ struct LibraryRelocationTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let container = AppContainer(root: temp.appendingPathComponent("New", isDirectory: true))
+        defer { container.defaults.cleanup() }
         try makeReleasedLibrary(in: container)
         let outside = temp.appendingPathComponent("Elsewhere/Downloads/Manga/Series/vol.cbz", isDirectory: false)
         try makeComic(at: outside)
@@ -256,6 +267,7 @@ struct LibraryRelocationTests {
         let temp = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let container = AppContainer(root: temp.appendingPathComponent("New", isDirectory: true))
+        defer { container.defaults.cleanup() }
         try makeReleasedLibrary(in: container)
         try FileManager.default.removeItem(at: container.downloads.appendingPathComponent(Self.comicDownloadPath))
 
@@ -284,6 +296,7 @@ struct LibraryRelocationTests {
     func unreadableDownloadStaysDownloaded() async throws {
         let temp = try makeTempDirectory()
         let container = AppContainer(root: temp.appendingPathComponent("New", isDirectory: true))
+        defer { container.defaults.cleanup() }
         let closed = container.downloads.appendingPathComponent("server", isDirectory: true).path
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed)

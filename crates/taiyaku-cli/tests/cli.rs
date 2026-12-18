@@ -3175,9 +3175,6 @@ fn serve_says_which_dirs_it_cannot_browse() {
     let cache = TempDir::new("cli-serve-dirs-cache");
     let from_variable = dir.join("unmapped-variable");
     let from_flag = dir.join("unmapped-flag");
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let addr = probe.local_addr().expect("reads the port").to_string();
-    drop(probe);
 
     let mut child = ServeChild(
         taiyaku()
@@ -3189,7 +3186,7 @@ fn serve_says_which_dirs_it_cannot_browse() {
                 "--cache",
                 cache.to_str().expect("a utf-8 temp path"),
                 "--addr",
-                &addr,
+                "127.0.0.1:0",
                 "--dirs",
             ])
             .arg(&from_flag)
@@ -3267,10 +3264,6 @@ fn serve_marks_cut_derives_interrupted_before_it_says_it_is_listening() {
             .expect("leaves it cut while it waited or derived, and Off");
         }
     }
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let addr = probe.local_addr().expect("reads the port").to_string();
-    drop(probe);
-
     let mut child = ServeChild(
         taiyaku()
             .args([
@@ -3280,7 +3273,7 @@ fn serve_marks_cut_derives_interrupted_before_it_says_it_is_listening() {
                 "--cache",
                 cache.to_str().expect("a utf-8 temp path"),
                 "--addr",
-                &addr,
+                "127.0.0.1:0",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -3580,9 +3573,6 @@ fn serve_saying(db: &str, cache: &TempDir, wanted: &str) -> (ServeChild, Vec<Str
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let addr = probe.local_addr().expect("reads the port").to_string();
-    drop(probe);
     let mut child = ServeChild(
         taiyaku()
             .args([
@@ -3592,7 +3582,7 @@ fn serve_saying(db: &str, cache: &TempDir, wanted: &str) -> (ServeChild, Vec<Str
                 "--cache",
                 cache.to_str().expect("a utf-8 temp path"),
                 "--addr",
-                &addr,
+                "127.0.0.1:0",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -3652,9 +3642,6 @@ fn serve_until_it_says(db: &str, cache: &TempDir, wanted: &str) -> Vec<String> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let addr = probe.local_addr().expect("reads the port").to_string();
-    drop(probe);
     let mut child = ServeChild(
         taiyaku()
             .args([
@@ -3664,7 +3651,7 @@ fn serve_until_it_says(db: &str, cache: &TempDir, wanted: &str) -> Vec<String> {
                 "--cache",
                 cache.to_str().expect("a utf-8 temp path"),
                 "--addr",
-                &addr,
+                "127.0.0.1:0",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -3713,6 +3700,44 @@ fn paused_of(db: &str, roots: &[(i64, std::path::PathBuf)]) -> Vec<bool> {
             .expect("reads the pause")
         })
         .collect()
+}
+
+/// `--addr 127.0.0.1:0` asks the OS for a free port, so the `listening` line
+/// must report the bound non-zero port rather than repeating `:0`, and the
+/// server must accept HTTP connections on that reported port.
+#[cfg(unix)]
+#[test]
+fn serve_on_port_zero_reports_its_bound_port() {
+    use std::io::{Read as _, Write as _};
+
+    let serving = serve_until_listening("ephemeral-port");
+    let bound: std::net::SocketAddr = serving.addr.parse().unwrap_or_else(|e| {
+        panic!(
+            "listening line did not report a socket address ({e}): {:?}",
+            serving.seen
+        )
+    });
+    assert_ne!(
+        bound.port(),
+        0,
+        "port zero must report the OS-assigned port: {:?}",
+        serving.seen
+    );
+
+    let mut stream = std::net::TcpStream::connect(bound).expect("connects to the reported port");
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {bound}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("writes request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("reads response");
+    assert!(
+        response.starts_with("HTTP/1.1 "),
+        "unexpected response from {bound}: {response:?}"
+    );
 }
 
 /// Only a server started with no `taiyaku.json` sweeps its cache, so
@@ -3829,9 +3854,6 @@ fn serve_listening_with(
     let db_dir = TempDir::new(&format!("cli-serve-{label}-db"));
     let db = db_path(&db_dir);
     let cache = TempDir::new(&format!("cli-serve-{label}-cache"));
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let addr = probe.local_addr().expect("reads the port").to_string();
-    drop(probe);
 
     let mut args = vec!["serve"];
     if !whole_library {
@@ -3843,7 +3865,7 @@ fn serve_listening_with(
         "--cache",
         cache.to_str().expect("a utf-8 temp path"),
         "--addr",
-        &addr,
+        "127.0.0.1:0",
     ]);
     args.extend_from_slice(extra);
     let mut child = ServeChild(
@@ -3861,7 +3883,7 @@ fn serve_listening_with(
     let (said, heard) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let listening = line.contains("listening");
+            let listening = line.starts_with("taiyaku serve listening on http://");
             if said.send(line).is_err() || (listening && !keep_reading) {
                 break;
             }
@@ -3869,19 +3891,21 @@ fn serve_listening_with(
     });
     let started = Instant::now();
     let mut seen = Vec::new();
-    loop {
+    let addr = loop {
         let left = Duration::from_secs(20).saturating_sub(started.elapsed());
         match heard.recv_timeout(left) {
             Ok(line) => {
-                let listening = line.contains("listening");
+                let bound = line
+                    .strip_prefix("taiyaku serve listening on http://")
+                    .map(str::to_string);
                 seen.push(line);
-                if listening {
-                    break;
+                if let Some(bound) = bound {
+                    break bound;
                 }
             }
             Err(_) => panic!("the server never said it was listening: {seen:?}"),
         }
-    }
+    };
     Serving {
         child,
         addr,
