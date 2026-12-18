@@ -122,7 +122,7 @@ public struct TaiyakuClient: Sendable {
 
     /// A gate in front of the server may need its cookie back on every request, also when the server itself
     /// wants no sign-in.
-    private var authorization: SourceAuthorization? {
+    var authorization: SourceAuthorization? {
         SourceAuthorization(
             headerValue: credentials?.authorizationHeaderValue,
             sourceURL: baseURL,
@@ -1034,12 +1034,23 @@ public struct TaiyakuClient: Sendable {
         )
     }
 
-    func performRawRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func performRawRequest(
+        _ request: URLRequest,
+        rejectForeignRedirect: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
         let (data, response): (Data, URLResponse)
         if let session {
-            (data, response) = try await session.data(for: request, authorization: authorization)
+            (data, response) = try await session.data(
+                for: request,
+                authorization: authorization,
+                rejectForeignRedirect: rejectForeignRedirect
+            )
         } else {
-            (data, response) = try await sessions.data(for: request, authHeader: authorization)
+            (data, response) = try await sessions.data(
+                for: request,
+                authHeader: authorization,
+                rejectForeignRedirect: rejectForeignRedirect
+            )
         }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw TaiyakuAPIError.invalidResponse

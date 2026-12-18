@@ -29,6 +29,7 @@ public final class DirectionCoordinator {
     private struct StagedEdit: Codable, Hashable, Sendable {
         let target: DirectionTarget
         let direction: ReadingDirection?
+        var binding: VerifiedBinding? = nil
     }
 
     private struct SourceSyncState: Codable, Sendable {
@@ -174,7 +175,15 @@ public final class DirectionCoordinator {
                 // Stage explicit edits before first capability detection separately from legacy seeds
                 // so a supported server receives them as explicit writes while an unsupported server
                 // keeps them locally and seeds only untouched targets on upgrade.
-                upsertStagedEdit(target: target, direction: direction, into: &state.preDetectionEdits)
+                let editBinding = state.verifiedBinding?.normalizedServerURL == normalizedURL
+                    ? state.verifiedBinding
+                    : nil
+                upsertStagedEdit(
+                    target: target,
+                    direction: direction,
+                    binding: editBinding,
+                    into: &state.preDetectionEdits
+                )
                 sourceStates[source.id] = state
                 persistStates()
                 refreshCache(for: source)
@@ -225,7 +234,14 @@ public final class DirectionCoordinator {
 
     /// Invalidates cached verification/capability state and fences any in-flight responses for `sourceID`
     /// when its server URL or account credentials are replaced.
-    public func invalidateSource(sourceID: String, removeStoredScopes: Bool = false) {
+    ///
+    /// Pass `preserveVerifiedBinding: true` only for same-username basic-auth password updates on the
+    /// same server so verified choices remain usable offline while the next sync still re-verifies `/api/me`.
+    public func invalidateSource(
+        sourceID: String,
+        removeStoredScopes: Bool = false,
+        preserveVerifiedBinding: Bool = false
+    ) {
         sourceGenerations[sourceID, default: 0] &+= 1
         if let existingTask = inFlightSyncTasks.removeValue(forKey: sourceID) {
             inFlightSyncTokens.removeValue(forKey: sourceID)
@@ -237,20 +253,28 @@ public final class DirectionCoordinator {
         if removeStoredScopes {
             try? store.removeScopes(forSourceID: sourceID)
             sourceStates.removeValue(forKey: sourceID)
-        } else {
-            var priorBindings = sourceStates[sourceID]?.previousBindings ?? []
-            if let oldBinding = sourceStates[sourceID]?.verifiedBinding,
+        } else if !preserveVerifiedBinding {
+            let existing = sourceStates[sourceID]
+            var priorBindings = existing?.previousBindings ?? []
+            if let oldBinding = existing?.verifiedBinding,
                !priorBindings.contains(oldBinding)
             {
                 priorBindings.append(oldBinding)
             }
-            if let oldUnsupported = sourceStates[sourceID]?.unsupportedLocalBinding,
+            if let oldUnsupported = existing?.unsupportedLocalBinding,
                !priorBindings.contains(oldUnsupported)
             {
                 priorBindings.append(oldUnsupported)
             }
             var reset = SourceSyncState()
             reset.previousBindings = priorBindings
+            // Keep staged edits across credential replacement, and keep unsupported local choices
+            // only when bound to a verified account so the next /api/me can reconcile ownership.
+            reset.preDetectionEdits = existing?.preDetectionEdits ?? []
+            if let unsupportedBinding = existing?.unsupportedLocalBinding {
+                reset.unsupportedLocalChoices = existing?.unsupportedLocalChoices ?? []
+                reset.unsupportedLocalBinding = unsupportedBinding
+            }
             sourceStates[sourceID] = reset
         }
 
@@ -380,10 +404,15 @@ public final class DirectionCoordinator {
         } catch DirectionAPIError.unsupportedServer {
             guard isStillValid() else { return }
             var state = sourceStates[sourceID] ?? SourceSyncState()
+            let hadUnverifiedReplacedIdentity = state.verifiedBinding == nil && state.unsupportedLocalBinding != nil
             state.support = .unsupported
             state.verifiedBinding = nil
+            if hadUnverifiedReplacedIdentity {
+                state.unsupportedLocalChoices.removeAll()
+                state.unsupportedLocalBinding = nil
+            }
             if !state.hasEverSupportedSync {
-                for edit in state.preDetectionEdits {
+                for edit in state.preDetectionEdits where edit.binding == nil {
                     upsertStagedEdit(
                         target: edit.target,
                         direction: edit.direction,
@@ -427,6 +456,10 @@ public final class DirectionCoordinator {
             staleBindings.append(unsupportedBinding)
             state.unsupportedLocalChoices.removeAll()
             state.unsupportedLocalBinding = nil
+        }
+        state.preDetectionEdits.removeAll { edit in
+            guard let editBinding = edit.binding else { return false }
+            return editBinding != newBinding
         }
         for oldBinding in Set(staleBindings) where oldBinding != newBinding {
             let oldScope = DirectionScope.remote(
@@ -712,7 +745,13 @@ public final class DirectionCoordinator {
                 }
             }
 
-            applyStagedEdits(state.preDetectionEdits, onto: &result)
+            let visiblePreDetectionEdits = state.preDetectionEdits.filter { edit in
+                guard let editBinding = edit.binding else {
+                    return true
+                }
+                return editBinding == state.verifiedBinding && editBinding.normalizedServerURL == normalizedURL
+            }
+            applyStagedEdits(visiblePreDetectionEdits, onto: &result)
             return result
         }
     }
@@ -733,10 +772,11 @@ public final class DirectionCoordinator {
     private func upsertStagedEdit(
         target: DirectionTarget,
         direction: ReadingDirection?,
+        binding: VerifiedBinding? = nil,
         into edits: inout [StagedEdit]
     ) {
         edits.removeAll { $0.target == target }
-        edits.append(StagedEdit(target: target, direction: direction))
+        edits.append(StagedEdit(target: target, direction: direction, binding: binding))
     }
 
     private func currentGeneration(for sourceID: String) -> UInt64 {

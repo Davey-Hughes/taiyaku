@@ -850,6 +850,152 @@ struct CredentialScopeTests {
         #expect(server.directions[.series(5)] == .ltr)
     }
 
+    enum ForeignDirectionReply: CaseIterable, Sendable {
+        case plainText404
+        case json404
+        case noAuthHTML404
+        case noContent204
+        case noAuthNoContent204
+
+        var needsSignIn: Bool {
+            switch self {
+            case .plainText404, .json404, .noContent204: true
+            case .noAuthHTML404, .noAuthNoContent204: false
+            }
+        }
+
+        var status: Int {
+            switch self {
+            case .plainText404, .json404, .noAuthHTML404: 404
+            case .noContent204, .noAuthNoContent204: 204
+            }
+        }
+
+        var headers: [String: String] {
+            switch self {
+            case .plainText404: ["Content-Type": "text/plain"]
+            case .json404: ["Content-Type": "application/json"]
+            case .noAuthHTML404: ["Content-Type": "text/html"]
+            case .noContent204, .noAuthNoContent204: [:]
+            }
+        }
+    }
+
+    @Test(
+        "A foreign redirect returning non-HTML 404, no-auth HTML 404, or 204 keeps pending direction writes",
+        arguments: DirectionServer.routes
+    )
+    @MainActor
+    func directionsRedirectedToNonHTML404Or204KeepPendingChoices(route: String) async throws {
+        for reply in ForeignDirectionReply.allCases {
+            let other = try RecordingHTTPServer { _ in (reply.status, reply.headers, Data()) }
+            let server = DirectionServer()
+            let source = try RecordingHTTPServer { request in
+                var (status, headers, body) = server.reply(to: request)
+                headers["Set-Cookie"] = "SESSION=source; Path=/"
+                return (status, headers, body)
+            }
+            let (environment, initial, directory, defaults) = try await makeEnvironment(source: source.url(""), kind: .taiyaku)
+            defer {
+                defaults.cleanup()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let saved: Source
+            if reply.needsSignIn {
+                saved = initial
+            } else {
+                saved = try await environment.saveSource(
+                    existingID: initial.id,
+                    kind: .taiyaku,
+                    name: "Source",
+                    baseURL: source.url(""),
+                    sourceCredentials: nil,
+                    replaceCredentials: true
+                )
+            }
+            defer { try? environment.deleteSource(saved) }
+            let directions = environment.directionCoordinator
+            directions.autoSyncOnEdit = false
+            await directions.sync(source: saved)
+
+            server.redirects[route] = other.url("/elsewhere").absoluteString
+            try directions.set(.ltr, for: .series(5), source: saved)
+            await directions.sync(source: saved)
+
+            let scope = DirectionScope.remote(sourceID: saved.id, serverURL: source.url(""), userID: DirectionServer.userID)
+            #expect(other.requests.map(\.method) == [String(route.prefix(3))], "\(route) \(reply)")
+            #expect(other.requests.allSatisfy { $0.headers["authorization"] == nil && $0.headers["cookie"] == nil }, "\(route) \(reply)")
+            #expect(!directions.isLocalOnly(saved), "\(route) \(reply)")
+            #expect(directions.choice(for: DirectionContext(target: .series(5)), source: saved).override == .ltr, "\(route) \(reply)")
+            if route == "GET /api/me/reading-direction" {
+                // PUT succeeded before the post-drain canonical GET redirected, so the choice is already saved.
+                #expect(server.directions[.series(5)] == .ltr, "\(route) \(reply)")
+            } else {
+                #expect(try environment.directionStore.hasPendingWrites(in: scope) == true, "\(route) \(reply)")
+            }
+
+            server.redirects = [:]
+            await directions.sync(source: saved)
+            #expect(!directions.isLocalOnly(saved), "\(route) \(reply)")
+            #expect(server.directions[.series(5)] == .ltr, "\(route) \(reply)")
+            #expect(try environment.directionStore.hasPendingWrites(in: scope) == false, "\(route) \(reply)")
+        }
+    }
+
+    @Test(
+        "A direction request bounced through another server back to the source keeps pending writes",
+        arguments: DirectionServer.routes
+    )
+    @MainActor
+    func directionsBouncedThroughForeignServerKeepPendingChoices(route: String) async throws {
+        for bouncedStatus in [404, 204] {
+            let other = try makeOpenServer()
+            let server = DirectionServer()
+            let source = try RecordingHTTPServer { request in
+                if request.path == "/bounced" {
+                    let headers = bouncedStatus == 404 ? ["Content-Type": "text/plain"] : [:]
+                    return (bouncedStatus, headers, Data())
+                }
+                var (status, headers, body) = server.reply(to: request)
+                headers["Set-Cookie"] = "SESSION=source; Path=/"
+                return (status, headers, body)
+            }
+            let (environment, saved, directory, defaults) = try await makeEnvironment(source: source.url(""), kind: .taiyaku)
+            defer {
+                defaults.cleanup()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            defer { try? environment.deleteSource(saved) }
+            let directions = environment.directionCoordinator
+            directions.autoSyncOnEdit = false
+            await directions.sync(source: saved)
+
+            server.redirects[route] = other.redirecting(307, to: source.url("/bounced").absoluteString).absoluteString
+            try directions.set(.ltr, for: .series(5), source: saved)
+            await directions.sync(source: saved)
+
+            let scope = DirectionScope.remote(sourceID: saved.id, serverURL: source.url(""), userID: DirectionServer.userID)
+            let bouncedRequests = source.requests.filter { $0.path == "/bounced" }
+            #expect(other.requests.count == 1, "\(route) \(bouncedStatus)")
+            #expect(other.requests.allSatisfy { $0.headers["authorization"] == nil && $0.headers["cookie"] == nil }, "\(route) \(bouncedStatus)")
+            #expect(bouncedRequests.count == 1, "\(route) \(bouncedStatus)")
+            #expect(bouncedRequests.allSatisfy { $0.headers["authorization"] == nil && $0.headers["cookie"] == nil }, "\(route) \(bouncedStatus)")
+            #expect(!directions.isLocalOnly(saved), "\(route) \(bouncedStatus)")
+            #expect(directions.choice(for: DirectionContext(target: .series(5)), source: saved).override == .ltr, "\(route) \(bouncedStatus)")
+            if route == "GET /api/me/reading-direction" {
+                #expect(server.directions[.series(5)] == .ltr, "\(route) \(bouncedStatus)")
+            } else {
+                #expect(try environment.directionStore.hasPendingWrites(in: scope) == true, "\(route) \(bouncedStatus)")
+            }
+
+            server.redirects = [:]
+            await directions.sync(source: saved)
+            #expect(!directions.isLocalOnly(saved), "\(route) \(bouncedStatus)")
+            #expect(server.directions[.series(5)] == .ltr, "\(route) \(bouncedStatus)")
+            #expect(try environment.directionStore.hasPendingWrites(in: scope) == false, "\(route) \(bouncedStatus)")
+        }
+    }
+
     enum EditDuringSync: CaseIterable, Sendable {
         case address, path, addressAndPassword, password, name, deletion
 

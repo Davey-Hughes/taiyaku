@@ -444,4 +444,88 @@ struct DirectionAPITests {
                 == "https://taiyaku.example:8443/app"
         )
     }
+
+    @Test func directionAPIRejectsForeignFinalURLResponses() async throws {
+        let foreignURL = URL(string: "https://foreign.example/elsewhere")!
+        let (session, host, cleanup) = makeDirectionMockSession { request, _ in
+            let path = try #require(request.url?.path)
+            switch (request.httpMethod, path) {
+            case ("GET", "/plain404/api/me"):
+                return (
+                    HTTPURLResponse(url: foreignURL, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!,
+                    Data("not found".utf8)
+                )
+            case ("GET", "/json404/api/me/reading-direction"):
+                return (
+                    HTTPURLResponse(url: foreignURL, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(#"{"error":"not found"}"#.utf8)
+                )
+            case ("GET", "/html404/api/me/reading-direction"):
+                return (
+                    HTTPURLResponse(url: foreignURL, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "text/html"])!,
+                    Data("<html>not found</html>".utf8)
+                )
+            case ("PUT", "/plain404/api/me/reading-direction"):
+                return (
+                    HTTPURLResponse(url: foreignURL, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!,
+                    Data("not found".utf8)
+                )
+            case ("PUT", "/nocontent204/api/me/reading-direction"):
+                return (
+                    HTTPURLResponse(url: foreignURL, statusCode: 204, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            default:
+                return (HTTPURLResponse(url: foreignURL, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer { cleanup() }
+
+        let write = DirectionWrite(
+            target: .series(42),
+            direction: .ltr,
+            seed: false,
+            writer: "7e3c4438-6cb3-45be-93fa-7717bbdd405d",
+            sequence: 1
+        )
+
+        let plainClient = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)/plain404")!,
+            credentials: .apiKey("tyk_test"),
+            session: session
+        )
+        await #expect(throws: DirectionAPIError.invalidResponse) {
+            _ = try await plainClient.fetchDirectionUserID()
+        }
+        await #expect(throws: DirectionAPIError.invalidResponse) {
+            try await plainClient.putDirection(write)
+        }
+
+        let jsonClient = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)/json404")!,
+            credentials: .apiKey("tyk_test"),
+            session: session
+        )
+        await #expect(throws: DirectionAPIError.invalidResponse) {
+            _ = try await jsonClient.fetchDirections()
+        }
+
+        let noAuthHTMLClient = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)/html404")!,
+            credentials: nil,
+            session: session
+        )
+        await #expect(throws: DirectionAPIError.invalidResponse) {
+            _ = try await noAuthHTMLClient.fetchDirections()
+        }
+
+        let noContentClient = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)/nocontent204")!,
+            credentials: .apiKey("tyk_test"),
+            session: session
+        )
+        await #expect(throws: DirectionAPIError.invalidResponse) {
+            try await noContentClient.putDirection(write)
+        }
+    }
 }
