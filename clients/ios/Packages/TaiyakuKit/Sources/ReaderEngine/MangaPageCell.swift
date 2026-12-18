@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 
 /// Shared horizontal tap-zone thresholds and double-tap exclusion rules for the manga reader.
@@ -21,9 +22,225 @@ public enum ReaderTapZone {
     }
 }
 
+/// Horizontal slot side inside `MangaPageCell` (`left` is also the sole side for `.single` slots).
+enum MangaPageSide: Sendable, Hashable {
+    case left
+    case right
+}
+
+/// Pure-Swift per-side loading and error state for a single page or dual-page spread cell.
+///
+/// Tracks left and right halves independently so a failed half shows its error and retry control
+/// even when the sibling half is already loaded, and retrying or loading one half never clears
+/// the other half's state.
+struct PageSlotStatusState: Sendable, Equatable {
+    private(set) var slot: PageSlot = .single(0)
+    private(set) var readingDirection: ReadingDirection = .rtl
+    private(set) var loadedSides: Set<MangaPageSide> = []
+    private(set) var loadingSides: Set<MangaPageSide> = []
+    private(set) var errorsBySide: [MangaPageSide: String] = [:]
+
+    var showsAnyError: Bool { !errorsBySide.isEmpty }
+
+    func side(forPage pageIndex: Int) -> MangaPageSide? {
+        switch slot {
+        case let .single(page):
+            return page == pageIndex ? .left : nil
+        case let .pair(leading, trailing):
+            if pageIndex == leading {
+                return readingDirection == .rtl ? .right : .left
+            }
+            if pageIndex == trailing {
+                return readingDirection == .rtl ? .left : .right
+            }
+            return nil
+        }
+    }
+
+    func pageIndex(for side: MangaPageSide) -> Int? {
+        switch slot {
+        case let .single(page):
+            return side == .left ? page : nil
+        case let .pair(leading, trailing):
+            switch (readingDirection, side) {
+            case (.rtl, .right), (.ltr, .left):
+                return leading
+            case (.rtl, .left), (.ltr, .right):
+                return trailing
+            }
+        }
+    }
+
+    func errorMessage(forPage pageIndex: Int) -> String? {
+        guard let side = side(forPage: pageIndex) else { return nil }
+        return errorsBySide[side]
+    }
+
+    func isLoading(forPage pageIndex: Int) -> Bool {
+        guard let side = side(forPage: pageIndex) else { return false }
+        return loadingSides.contains(side)
+    }
+
+    mutating func reset() {
+        loadedSides.removeAll()
+        loadingSides.removeAll()
+        errorsBySide.removeAll()
+    }
+
+    mutating func configure(
+        slot: PageSlot,
+        readingDirection: ReadingDirection,
+        hasLeadingImage: Bool,
+        hasTrailingImage: Bool
+    ) {
+        self.slot = slot
+        self.readingDirection = readingDirection
+        loadedSides.removeAll()
+        loadingSides.removeAll()
+        errorsBySide.removeAll()
+
+        switch slot {
+        case .single:
+            if hasLeadingImage {
+                loadedSides.insert(.left)
+            } else {
+                loadingSides.insert(.left)
+            }
+        case .pair:
+            let hasLeft = readingDirection == .rtl ? hasTrailingImage : hasLeadingImage
+            let hasRight = readingDirection == .rtl ? hasLeadingImage : hasTrailingImage
+            if hasLeft {
+                loadedSides.insert(.left)
+            } else {
+                loadingSides.insert(.left)
+            }
+            if hasRight {
+                loadedSides.insert(.right)
+            } else {
+                loadingSides.insert(.right)
+            }
+        }
+    }
+
+    /// Marks `pageIndex` as loaded, clearing only its own spinner and error.
+    @discardableResult
+    mutating func markLoaded(pageIndex: Int) -> MangaPageSide? {
+        guard let side = side(forPage: pageIndex) else { return nil }
+        loadedSides.insert(side)
+        loadingSides.remove(side)
+        errorsBySide.removeValue(forKey: side)
+        return side
+    }
+
+    /// Records a load failure for `pageIndex` if that half does not already hold an image,
+    /// regardless of whether the sibling half is loaded.
+    @discardableResult
+    mutating func markFailed(_ message: String, pageIndex: Int) -> MangaPageSide? {
+        guard let side = side(forPage: pageIndex) else { return nil }
+        loadingSides.remove(side)
+        guard !loadedSides.contains(side) else { return nil }
+        errorsBySide[side] = message
+        return side
+    }
+
+    /// Clears `pageIndex`'s error and resumes its loading indicator without disturbing a sibling half.
+    @discardableResult
+    mutating func beginRetry(pageIndex: Int) -> MangaPageSide? {
+        guard let side = side(forPage: pageIndex), !loadedSides.contains(side) else { return nil }
+        errorsBySide.removeValue(forKey: side)
+        loadingSides.insert(side)
+        return side
+    }
+}
+
 #if canImport(UIKit)
 import CoreModels
 import UIKit
+
+/// Non-blocking error overlay shown inside a single page or one half of a dual-page spread.
+///
+/// Only touches inside `retryButton` are claimed; taps and drags anywhere else pass through to
+/// the underlying scroll view so edge page turns, center HUD toggles, and swiping keep working.
+@MainActor
+private final class PageErrorOverlayView: UIView {
+    let messageLabel = UILabel()
+    let retryButton = UIButton(type: .system)
+    var onRetry: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+
+        messageLabel.textColor = .secondaryLabel
+        messageLabel.font = .preferredFont(forTextStyle: .footnote)
+        messageLabel.textAlignment = .center
+        messageLabel.numberOfLines = 0
+        addSubview(messageLabel)
+
+        retryButton.setTitle("Retry", for: .normal)
+        retryButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+        retryButton.setTitleColor(.white, for: .normal)
+        retryButton.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+        retryButton.layer.cornerRadius = 10
+        retryButton.layer.borderWidth = 0.5
+        retryButton.layer.borderColor = UIColor.white.withAlphaComponent(0.3).cgColor
+        retryButton.clipsToBounds = true
+        retryButton.accessibilityIdentifier = "MangaPageRetryButton"
+        retryButton.addAction(UIAction { [weak self] _ in
+            self?.onRetry?()
+        }, for: .touchUpInside)
+        addSubview(retryButton)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let buttonPoint = convert(point, to: retryButton)
+        if !retryButton.isHidden,
+           retryButton.isUserInteractionEnabled,
+           retryButton.point(inside: buttonPoint, with: event)
+        {
+            return retryButton.hitTest(buttonPoint, with: event) ?? retryButton
+        }
+        return nil
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let boundsSize = bounds.size
+        guard boundsSize.width > 0, boundsSize.height > 0 else { return }
+
+        let horizontalInset: CGFloat = min(24, boundsSize.width * 0.1)
+        let maxTextWidth = max(boundsSize.width - horizontalInset * 2, 0)
+        let labelSize = messageLabel.sizeThatFits(
+            CGSize(width: maxTextWidth, height: max(boundsSize.height * 0.5, 44))
+        )
+
+        let intrinsicButton = retryButton.intrinsicContentSize
+        let buttonWidth = min(max(intrinsicButton.width + 32, 96), max(boundsSize.width - horizontalInset * 2, 44))
+        let buttonHeight = max(intrinsicButton.height + 16, 44)
+        let spacing: CGFloat = 12
+
+        let totalHeight = labelSize.height + spacing + buttonHeight
+        let startY = max((boundsSize.height - totalHeight) / 2.0, 16)
+
+        messageLabel.frame = CGRect(
+            x: horizontalInset,
+            y: startY,
+            width: maxTextWidth,
+            height: labelSize.height
+        )
+        retryButton.frame = CGRect(
+            x: (boundsSize.width - buttonWidth) / 2.0,
+            y: messageLabel.frame.maxY + spacing,
+            width: buttonWidth,
+            height: buttonHeight
+        )
+    }
+}
 
 /// Zoomable, pannable `UICollectionViewCell` rendering either a single manga page or a
 /// spine-aligned dual-page spread respecting RTL and LTR reading directions.
@@ -31,12 +248,20 @@ import UIKit
 public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     public static let reuseIdentifier = "MangaPageCell"
 
+    struct ZoomState: Equatable {
+        let zoomScale: CGFloat
+        let contentOffset: CGPoint
+    }
+
     private let scrollView = UIScrollView()
     private let contentContainerView = UIView()
     private let leftImageView = UIImageView()
     private let rightImageView = UIImageView()
-    private let activityIndicator = UIActivityIndicatorView(style: .medium)
-    private let errorLabel = UILabel()
+    private let leftActivityIndicator = UIActivityIndicatorView(style: .medium)
+    private let rightActivityIndicator = UIActivityIndicatorView(style: .medium)
+    private let leftErrorOverlay = PageErrorOverlayView()
+    private let rightErrorOverlay = PageErrorOverlayView()
+    private var statusState = PageSlotStatusState()
 
     private lazy var doubleTapGesture: UITapGestureRecognizer = {
         let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
@@ -52,8 +277,8 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         return recognizer
     }()
 
-    private var slot: PageSlot = .single(0)
-    private var readingDirection: ReadingDirection = .rtl
+    private var slot: PageSlot { statusState.slot }
+    private var readingDirection: ReadingDirection { statusState.readingDirection }
     private var pendingCenterTapTask: Task<Void, Never>?
 
     /// Monotonic token updated on each `configure` and `prepareForReuse` to fence stale async image loads.
@@ -64,6 +289,9 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
     /// Invoked on single tap with both the normalized horizontal tap position and point in cell bounds.
     public var onSingleTapPoint: ((_ normalizedX: CGFloat, _ locationInCell: CGPoint) -> Void)?
+
+    /// Invoked when the reader taps Retry on a failed page inside this cell.
+    public var onRetryPage: ((Int) -> Void)?
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -99,16 +327,18 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
             contentContainerView.addSubview(imageView)
         }
 
-        activityIndicator.color = .white
-        activityIndicator.hidesWhenStopped = true
-        contentView.addSubview(activityIndicator)
+        for indicator in [leftActivityIndicator, rightActivityIndicator] {
+            indicator.color = .white
+            indicator.hidesWhenStopped = true
+            contentView.addSubview(indicator)
+        }
 
-        errorLabel.textColor = .secondaryLabel
-        errorLabel.font = .preferredFont(forTextStyle: .footnote)
-        errorLabel.textAlignment = .center
-        errorLabel.numberOfLines = 0
-        errorLabel.isHidden = true
-        contentView.addSubview(errorLabel)
+        leftErrorOverlay.onRetry = { [weak self] in
+            self?.triggerRetry(for: .left)
+        }
+        rightErrorOverlay.onRetry = { [weak self] in
+            self?.triggerRetry(for: .right)
+        }
 
         scrollView.addGestureRecognizer(doubleTapGesture)
         scrollView.addGestureRecognizer(singleTapGesture)
@@ -121,13 +351,13 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         configurationToken = UUID()
         onSingleTap = nil
         onSingleTapPoint = nil
+        onRetryPage = nil
         resetZoom(animated: false)
         leftImageView.image = nil
         rightImageView.image = nil
         rightImageView.isHidden = true
-        activityIndicator.stopAnimating()
-        errorLabel.isHidden = true
-        errorLabel.text = nil
+        statusState.reset()
+        syncSideViews()
     }
 
     public override func layoutSubviews() {
@@ -149,9 +379,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
         layoutImageViews()
         centerContentContainer()
-
-        activityIndicator.center = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
-        errorLabel.frame = contentView.bounds.insetBy(dx: 24, dy: 24)
+        layoutStatusOverlays(in: contentView.bounds)
     }
 
     /// Configures the cell for a single page or dual-page spread and returns the new fence token.
@@ -164,34 +392,27 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     ) -> UUID {
         let token = UUID()
         configurationToken = token
-        self.slot = slot
-        self.readingDirection = readingDirection
 
         resetZoom(animated: false)
-        errorLabel.isHidden = true
-        errorLabel.text = nil
+        statusState.configure(
+            slot: slot,
+            readingDirection: readingDirection,
+            hasLeadingImage: leadingImage != nil,
+            hasTrailingImage: trailingImage != nil
+        )
 
         switch slot {
         case .single:
             leftImageView.image = leadingImage
             rightImageView.image = nil
             rightImageView.isHidden = true
-            if leadingImage == nil {
-                activityIndicator.startAnimating()
-            } else {
-                activityIndicator.stopAnimating()
-            }
 
         case .pair:
             rightImageView.isHidden = false
             applyPairImages(leading: leadingImage, trailing: trailingImage)
-            if leadingImage == nil && trailingImage == nil {
-                activityIndicator.startAnimating()
-            } else {
-                activityIndicator.stopAnimating()
-            }
         }
 
+        syncSideViews()
         setNeedsLayout()
         layoutIfNeeded()
         return token
@@ -199,7 +420,29 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
     var pages: [Int] { slot.pageIndices }
 
-    var showsError: Bool { !errorLabel.isHidden }
+    var showsError: Bool { statusState.showsAnyError }
+
+    var currentZoomState: ZoomState {
+        ZoomState(zoomScale: scrollView.zoomScale, contentOffset: scrollView.contentOffset)
+    }
+
+    var singleTapRecognizer: UITapGestureRecognizer { singleTapGesture }
+
+    var doubleTapRecognizer: UITapGestureRecognizer { doubleTapGesture }
+
+    func restoreZoomState(_ state: ZoomState) {
+        let clampedScale = min(max(state.zoomScale, scrollView.minimumZoomScale), scrollView.maximumZoomScale)
+        if abs(scrollView.zoomScale - clampedScale) > 0.001 {
+            scrollView.setZoomScale(clampedScale, animated: false)
+        }
+        centerContentContainer()
+        let maxOffsetX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
+        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        scrollView.contentOffset = CGPoint(
+            x: min(max(state.contentOffset.x, 0), maxOffsetX),
+            y: min(max(state.contentOffset.y, 0), maxOffsetY)
+        )
+    }
 
     /// Pages of the cell's slot that have no image yet.
     var pagesWithoutImage: [Int] {
@@ -211,19 +454,82 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         imageView(forPage: pageIndex)?.image
     }
 
-    private func imageView(forPage pageIndex: Int) -> UIImageView? {
-        switch slot {
-        case let .single(page):
-            return page == pageIndex ? leftImageView : nil
-        case let .pair(leading, trailing):
-            if pageIndex == leading {
-                return readingDirection == .rtl ? rightImageView : leftImageView
-            }
-            if pageIndex == trailing {
-                return readingDirection == .rtl ? leftImageView : rightImageView
-            }
+    func showsError(forPage pageIndex: Int) -> Bool {
+        statusState.errorMessage(forPage: pageIndex) != nil
+    }
+
+    func errorMessage(forPage pageIndex: Int) -> String? {
+        statusState.errorMessage(forPage: pageIndex)
+    }
+
+    func isLoading(forPage pageIndex: Int) -> Bool {
+        statusState.isLoading(forPage: pageIndex)
+    }
+
+    func retryButton(forPage pageIndex: Int) -> UIButton? {
+        guard let targetSide = statusState.side(forPage: pageIndex),
+              statusState.errorMessage(forPage: pageIndex) != nil
+        else {
             return nil
         }
+        return errorOverlay(for: targetSide).retryButton
+    }
+
+    func errorOverlayFrame(forPage pageIndex: Int) -> CGRect? {
+        guard let targetSide = statusState.side(forPage: pageIndex),
+              statusState.errorMessage(forPage: pageIndex) != nil
+        else {
+            return nil
+        }
+        return errorOverlay(for: targetSide).frame
+    }
+
+    private func imageView(for side: MangaPageSide) -> UIImageView {
+        side == .left ? leftImageView : rightImageView
+    }
+
+    private func activityIndicator(for side: MangaPageSide) -> UIActivityIndicatorView {
+        side == .left ? leftActivityIndicator : rightActivityIndicator
+    }
+
+    private func errorOverlay(for side: MangaPageSide) -> PageErrorOverlayView {
+        side == .left ? leftErrorOverlay : rightErrorOverlay
+    }
+
+    private func imageView(forPage pageIndex: Int) -> UIImageView? {
+        statusState.side(forPage: pageIndex).map(imageView(for:))
+    }
+
+    private func syncSideViews() {
+        for side in [MangaPageSide.left, MangaPageSide.right] {
+            let indicator = activityIndicator(for: side)
+            if statusState.loadingSides.contains(side) {
+                indicator.startAnimating()
+            } else {
+                indicator.stopAnimating()
+            }
+
+            let overlay = errorOverlay(for: side)
+            if let message = statusState.errorsBySide[side] {
+                overlay.messageLabel.text = message
+                if let page = statusState.pageIndex(for: side) {
+                    overlay.retryButton.accessibilityLabel = "Retry page \(page + 1)"
+                }
+                if overlay.superview == nil {
+                    contentView.addSubview(overlay)
+                }
+            } else {
+                overlay.messageLabel.text = nil
+                if overlay.superview != nil {
+                    overlay.removeFromSuperview()
+                }
+            }
+        }
+    }
+
+    private func triggerRetry(for side: MangaPageSide) {
+        guard let page = statusState.pageIndex(for: side) else { return }
+        onRetryPage?(page)
     }
 
     /// Puts the same page at another resolution in place of the image shown. The layout and the zoom stay
@@ -233,44 +539,43 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         imageView.image = image
     }
 
-    /// Applies an asynchronously decoded image if `expectedToken` still matches the cell.
+    /// Applies an asynchronously decoded image if `expectedToken` still matches the cell,
+    /// clearing only that page's loading indicator and error UI without disturbing a sibling page.
     public func applyImage(_ image: UIImage, forPage pageIndex: Int, expectedToken: UUID) {
-        guard configurationToken == expectedToken else { return }
-        errorLabel.isHidden = true
-        activityIndicator.stopAnimating()
+        guard configurationToken == expectedToken,
+              let targetSide = statusState.markLoaded(pageIndex: pageIndex)
+        else { return }
 
-        switch slot {
-        case let .single(page):
-            guard page == pageIndex else { return }
-            leftImageView.image = image
-
-        case let .pair(leading, trailing):
-            if pageIndex == leading {
-                if readingDirection == .rtl {
-                    rightImageView.image = image
-                } else {
-                    leftImageView.image = image
-                }
-            } else if pageIndex == trailing {
-                if readingDirection == .rtl {
-                    leftImageView.image = image
-                } else {
-                    rightImageView.image = image
-                }
-            }
-        }
+        imageView(for: targetSide).image = image
+        syncSideViews()
 
         setNeedsLayout()
         layoutIfNeeded()
     }
 
-    /// Shows a non-intrusive error message inside the cell when loading fails.
+    /// Clears `pageIndex`'s error UI and restarts its loading spinner without disturbing a sibling page.
+    public func showLoading(forPage pageIndex: Int, expectedToken: UUID) {
+        guard configurationToken == expectedToken,
+              statusState.beginRetry(pageIndex: pageIndex) != nil
+        else { return }
+
+        syncSideViews()
+    }
+
+    /// Shows an error message and retry control for `pageIndex` even when the sibling half of a spread is loaded.
+    public func showError(_ message: String, forPage pageIndex: Int, expectedToken: UUID) {
+        guard configurationToken == expectedToken else { return }
+        _ = statusState.markFailed(message, pageIndex: pageIndex)
+        syncSideViews()
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    /// Shows an error message and retry control for every page in this slot that has not loaded yet.
     public func showError(_ message: String, expectedToken: UUID) {
         guard configurationToken == expectedToken else { return }
-        activityIndicator.stopAnimating()
-        if leftImageView.image == nil && rightImageView.image == nil {
-            errorLabel.text = message
-            errorLabel.isHidden = false
+        for page in pagesWithoutImage {
+            showError(message, forPage: page, expectedToken: expectedToken)
         }
     }
 
@@ -292,6 +597,32 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         case .ltr:
             leftImageView.image = leading
             rightImageView.image = trailing
+        }
+    }
+
+    private func layoutStatusOverlays(in bounds: CGRect) {
+        let leftRect: CGRect
+        let rightRect: CGRect
+        switch slot {
+        case .single:
+            leftRect = bounds
+            rightRect = .zero
+        case .pair:
+            let halfWidth = bounds.width / 2.0
+            leftRect = CGRect(x: 0, y: 0, width: halfWidth, height: bounds.height)
+            rightRect = CGRect(x: halfWidth, y: 0, width: halfWidth, height: bounds.height)
+        }
+
+        leftActivityIndicator.center = CGPoint(x: leftRect.midX, y: leftRect.midY)
+        rightActivityIndicator.center = CGPoint(x: rightRect.midX, y: rightRect.midY)
+
+        if leftErrorOverlay.superview != nil {
+            leftErrorOverlay.frame = leftRect
+            leftErrorOverlay.layoutIfNeeded()
+        }
+        if rightErrorOverlay.superview != nil {
+            rightErrorOverlay.frame = rightRect
+            rightErrorOverlay.layoutIfNeeded()
         }
     }
 
@@ -355,6 +686,18 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         )
     }
 
+    func excludesGestureRecognition(for touchView: UIView?) -> Bool {
+        guard let touchView else { return false }
+        return isRetryControlView(touchView)
+    }
+
+    private func isRetryControlView(_ view: UIView) -> Bool {
+        view === leftErrorOverlay.retryButton
+            || view === rightErrorOverlay.retryButton
+            || view.isDescendant(of: leftErrorOverlay.retryButton)
+            || view.isDescendant(of: rightErrorOverlay.retryButton)
+    }
+
     // MARK: - Gestures
 
     @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
@@ -413,6 +756,9 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
+        if excludesGestureRecognition(for: touch.view) {
+            return false
+        }
         if gestureRecognizer === doubleTapGesture {
             let isZoomedIn = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
             let width = max(bounds.width, 1)
