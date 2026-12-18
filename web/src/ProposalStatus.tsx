@@ -231,15 +231,20 @@ export function ProposalProcessing({
   )
 }
 
-export function ProposalStatus() {
+export function ProposalStatus({ inert = false }: { inert?: boolean } = {}) {
   const processing = useContext(ProposalProcessingContext)
   const documentPaint = useDocumentPaint()
   if (processing === undefined) return null
   // The page slot may hydrate after the live feed has already changed.
   const notice = documentPaint ? undefined : processing.notice
   const libraryActivity = documentPaint ? [] : processing.libraryActivity
+  const active = notice !== undefined || libraryActivity.length > 0
   return (
-    <div className="proposal-status">
+    <div
+      className="proposal-status"
+      data-active={active ? '' : undefined}
+      inert={inert}
+    >
       {/* A late accept response can supply a title without a new announcement. */}
       <div role="status" className="visually-hidden">
         {notice?.announcement ??

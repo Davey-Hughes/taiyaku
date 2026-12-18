@@ -79,4 +79,24 @@ describe('shell.css draws the drawer and its foot', () => {
       `./styles/shell.css: .sidebar-foot in @media ${PHONE_LAYOUT_PARTS[1]}`,
     ])
   })
+
+  it('hands the bottom safe-area inset to an active proposal status strip below tile panels', () => {
+    const shellReset = atRulesOf(
+      shellSource,
+      '.library:has(> .proposal-status[data-active])',
+    ).filter(({ at }) => at === `@media ${PHONE_LAYOUT}`)
+    expect(shellReset).toHaveLength(1)
+    expect(valuesOf(shellReset[0]?.body ?? '', 'padding-bottom')).toEqual(['0'])
+
+    const active = atRulesOf(
+      shellSource,
+      '.proposal-status[data-active]',
+    ).filter(({ at }) => at === `@media ${PHONE_LAYOUT}`)
+    expect(active).toHaveLength(1)
+    const body = active[0]?.body ?? ''
+    expect(valuesOf(body, 'z-index').map(Number)).toEqual([4])
+    expect(valuesOf(body, 'padding').join(' ')).toContain(
+      'env(safe-area-inset-bottom, 0px)',
+    )
+  })
 })
