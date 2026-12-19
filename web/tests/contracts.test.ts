@@ -138,11 +138,29 @@ interface PositionSavesContract {
         save: string
       }>
     }
+    getClearedEmpty: {
+      positions: unknown[]
+      cleared: string
+    }
     put: {
       edition: string
       slot: number
       save: string
       knew: Record<string, string[]>
+    }
+    putWithClear: {
+      edition: string
+      slot: number
+      save: string
+      knew: Record<string, string[]>
+      knew_clear: string
+    }
+    putNullClear: {
+      edition: string
+      slot: number
+      save: string
+      knew: Record<string, string[]>
+      knew_clear: null
     }
     refusedEmpty: {
       positions: unknown[]
@@ -637,16 +655,30 @@ describe('cross-client parity contracts', () => {
       expect(typeof position.updated).toBe('string')
       expect(position.save).toMatch(/^[A-Za-z0-9_-]{1,64}$/)
     }
+    expect(contract.wire.getClearedEmpty).toEqual({
+      positions: [],
+      cleared: expect.stringMatching(/^[A-Za-z0-9_-]{1,64}$/),
+    })
     expect(typeof contract.wire.put.edition).toBe('string')
     expect(typeof contract.wire.put.slot).toBe('number')
     expect(contract.wire.put.save).toMatch(/^[A-Za-z0-9_-]{1,64}$/)
     expect(Object.keys(contract.wire.put.knew).length).toBeGreaterThan(0)
+    expect(contract.wire.putWithClear.knew_clear).toMatch(
+      /^[A-Za-z0-9_-]{1,64}$/,
+    )
+    expect(contract.wire.putNullClear.knew_clear).toBeNull()
     expect(contract.wire.refusedEmpty).toEqual({ positions: [] })
 
-    expect(contract.client.length).toBeGreaterThan(0)
+    expect(contract.client).toHaveLength(28)
     for (const vector of contract.client) {
       expect(typeof vector.name).toBe('string')
       expect(Array.isArray(vector.answer), vector.name).toBe(true)
+      expect(
+        vector.cleared === undefined ||
+          vector.cleared === null ||
+          typeof vector.cleared === 'string',
+        vector.name,
+      ).toBe(true)
       for (const pos of vector.answer) {
         expect(typeof pos.edition, vector.name).toBe('string')
         expect(typeof pos.save, vector.name).toBe('string')
@@ -659,6 +691,12 @@ describe('cross-client parity contracts', () => {
         typeof vector.save.knew === 'object' &&
           vector.save.knew !== null &&
           !Array.isArray(vector.save.knew),
+        vector.name,
+      ).toBe(true)
+      expect(
+        vector.save.knewClear === undefined ||
+          vector.save.knewClear === null ||
+          typeof vector.save.knewClear === 'string',
         vector.name,
       ).toBe(true)
       expect(Array.isArray(vector.laterOwn), vector.name).toBe(true)

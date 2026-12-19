@@ -121,13 +121,28 @@ fn the_contracts_bodies_are_read_and_sent() {
     let put: Body = serde_json::from_value(wire["put"].clone()).expect("a save's body");
     assert_eq!((put.edition.as_str(), put.slot), ("en", 11));
     assert_eq!(put.save.as_ref().map(SaveId::as_str), Some("p1"));
+    assert_eq!(put.knew_clear, None);
     let knew = put.knew.expect("the ids the client knew");
     assert!(knew.has("en", "w1") && knew.has("raw", "r1"), "{knew:?}");
 
-    for answer in ["get", "refusedEmpty"] {
+    let put_with_clear: Body =
+        serde_json::from_value(wire["putWithClear"].clone()).expect("a save with knew_clear");
+    assert_eq!(
+        put_with_clear.knew_clear,
+        Some(KnewClear::Known(
+            SaveId::try_from("c1".to_string()).unwrap()
+        ))
+    );
+
+    let put_null_clear: Body =
+        serde_json::from_value(wire["putNullClear"].clone()).expect("a save with null knew_clear");
+    assert_eq!(put_null_clear.knew_clear, Some(KnewClear::None));
+
+    for answer in ["get", "refusedEmpty", "getClearedEmpty"] {
         let positions: Vec<Position> =
             serde_json::from_value(wire[answer]["positions"].clone()).expect("positions");
-        assert_eq!(body_sent(&positions), wire[answer], "{answer}");
+        let cleared = wire[answer]["cleared"].as_str();
+        assert_eq!(body_sent(&positions, cleared), wire[answer], "{answer}");
     }
 }
 

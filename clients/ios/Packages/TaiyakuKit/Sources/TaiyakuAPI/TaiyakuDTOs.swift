@@ -230,6 +230,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
     public let finished: Bool?
     public let editions: [TaiyakuEditionCardDTO]
     public let author: String?
+    public let cleared: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -244,6 +245,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         case finished
         case editions
         case author
+        case cleared
     }
 
     public init(
@@ -258,7 +260,8 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         unread: Bool,
         finished: Bool? = nil,
         editions: [TaiyakuEditionCardDTO],
-        author: String? = nil
+        author: String? = nil,
+        cleared: String? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -272,6 +275,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         self.finished = finished
         self.editions = editions
         self.author = author
+        self.cleared = cleared
     }
 }
 
@@ -652,7 +656,8 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
         bookProgress: Double? = nil,
         anchorOverride: TaiyakuMemberPageDTO? = nil,
         save: String? = nil,
-        knew: PositionSaveKnewMap? = nil
+        knew: PositionSaveKnewMap? = nil,
+        knewClear: KnewClearWire = .absent
     ) -> TaiyakuPutProgressRequestDTO? {
         guard let edition = editions[editionKey] else {
             return nil
@@ -713,7 +718,8 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
             at: at,
             end: end,
             save: save,
-            knew: knew
+            knew: knew,
+            knewClear: knewClear
         )
     }
 }
@@ -786,16 +792,39 @@ public struct TaiyakuPositionDTO: Codable, Sendable, Equatable {
 /// Envelope returned by `GET /api/works/{work}/progress` on `200 OK` and `PUT` on `409 Conflict`.
 public struct TaiyakuProgressResponseDTO: Codable, Sendable, Equatable {
     public let positions: [TaiyakuPositionDTO]
+    public let cleared: String?
 
-    public init(positions: [TaiyakuPositionDTO]) {
+    public init(positions: [TaiyakuPositionDTO], cleared: String? = nil) {
         self.positions = positions
+        self.cleared = cleared
+    }
+}
+
+/// Progress positions and optional active clear id returned by `GET /progress` and `409 Conflict`.
+public struct TaiyakuProgressState: Sendable, Equatable {
+    public let positions: [TaiyakuPositionDTO]
+    public let cleared: String?
+
+    public init(positions: [TaiyakuPositionDTO], cleared: String? = nil) {
+        self.positions = positions
+        self.cleared = cleared
     }
 }
 
 /// Outcome of `PUT /api/works/{work}/progress`.
 public enum TaiyakuPutProgressResult: Sendable, Equatable {
     case saved
-    case conflict([TaiyakuPositionDTO])
+    case conflict(TaiyakuProgressState)
+}
+
+/// Three-state wire encoding for `knew_clear` on `PUT /api/works/{work}/progress`.
+public enum KnewClearWire: Sendable, Equatable {
+    /// Omit `"knew_clear"` from JSON (pre-O928 or unchecked save).
+    case absent
+    /// Encode `"knew_clear": null` (clear-aware client knowing no clear).
+    case null
+    /// Encode `"knew_clear": "<id>"` (clear-aware client knowing `id`).
+    case id(String)
 }
 
 /// Request body sent to `PUT /api/works/{work}/progress`.
@@ -806,6 +835,17 @@ public struct TaiyakuPutProgressRequestDTO: Codable, Sendable, Equatable {
     public let end: TaiyakuEndObservationDTO?
     public let save: String?
     public let knew: PositionSaveKnewMap?
+    public let knewClear: KnewClearWire
+
+    private enum CodingKeys: String, CodingKey {
+        case edition
+        case slot
+        case at
+        case end
+        case save
+        case knew
+        case knewClear = "knew_clear"
+    }
 
     public init(
         edition: String,
@@ -813,7 +853,8 @@ public struct TaiyakuPutProgressRequestDTO: Codable, Sendable, Equatable {
         at: TaiyakuMemberPageDTO? = nil,
         end: TaiyakuEndObservationDTO? = nil,
         save: String? = nil,
-        knew: PositionSaveKnewMap? = nil
+        knew: PositionSaveKnewMap? = nil,
+        knewClear: KnewClearWire = .absent
     ) {
         self.edition = edition
         self.slot = slot
@@ -821,6 +862,44 @@ public struct TaiyakuPutProgressRequestDTO: Codable, Sendable, Equatable {
         self.end = end
         self.save = save
         self.knew = knew
+        self.knewClear = knewClear
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.edition = try container.decode(String.self, forKey: .edition)
+        self.slot = try container.decode(Int.self, forKey: .slot)
+        self.at = try container.decodeIfPresent(TaiyakuMemberPageDTO.self, forKey: .at)
+        self.end = try container.decodeIfPresent(TaiyakuEndObservationDTO.self, forKey: .end)
+        self.save = try container.decodeIfPresent(String.self, forKey: .save)
+        self.knew = try container.decodeIfPresent(PositionSaveKnewMap.self, forKey: .knew)
+        if container.contains(.knewClear) {
+            if try container.decodeNil(forKey: .knewClear) {
+                self.knewClear = .null
+            } else {
+                self.knewClear = .id(try container.decode(String.self, forKey: .knewClear))
+            }
+        } else {
+            self.knewClear = .absent
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(edition, forKey: .edition)
+        try container.encode(slot, forKey: .slot)
+        try container.encodeIfPresent(at, forKey: .at)
+        try container.encodeIfPresent(end, forKey: .end)
+        try container.encodeIfPresent(save, forKey: .save)
+        try container.encodeIfPresent(knew, forKey: .knew)
+        switch knewClear {
+        case .absent:
+            break
+        case .null:
+            try container.encodeNil(forKey: .knewClear)
+        case .id(let value):
+            try container.encode(value, forKey: .knewClear)
+        }
     }
 }
 
@@ -844,7 +923,7 @@ public struct TaiyakuLibraryMarksRequestDTO: Codable, Sendable, Equatable {
 
 /// Outcome of `POST /api/library/marks`.
 public enum TaiyakuPostLibraryMarksResult: Sendable, Equatable {
-    case applied
+    case applied(clearID: String?)
     case notSupported
     case conflict(String)
     case invalid(String)

@@ -266,6 +266,8 @@ pub struct WorkCard {
     pub author: Option<String>,
     /// The SHA-256 digest of a custom cover uploaded for this work, when set.
     pub custom_cover_sha256: Option<String>,
+    /// The latest mark-as-unread clear id recorded for this user and work, when any.
+    pub cleared: Option<String>,
 }
 
 /// One edition pair's alignment, as §3's panel shows it.
@@ -1460,7 +1462,8 @@ fn alignments_of(
 }
 
 /// One row of [`works_of`]'s listing: id, slug, title, volume, range's end,
-/// hub, custom cover digest, and whether an alignment is in the grant.
+/// hub, custom cover digest, whether an alignment is in the grant, and any
+/// mark-as-unread clear id for the calling reader.
 type WorkRow = (
     i64,
     String,
@@ -1470,6 +1473,7 @@ type WorkRow = (
     String,
     Option<String>,
     bool,
+    Option<String>,
 );
 
 /// Precomputed newest positions and finished work IDs from one snapshot,
@@ -1506,12 +1510,13 @@ fn works_of(
     let listed = listed_editions(access);
     // Placeholders bind in text order, all anonymous: `aligned`'s
     // [`pair_bound`] in the `SELECT` list, then the edition join's roots,
-    // then `query.extra`. See the module header.
+    // then `progress_clear`'s `user_id`, then `query.extra`. See the module header.
     let sql = format!(
         "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub,
-                         w.custom_cover_sha256, {aligned}
+                         w.custom_cover_sha256, {aligned}, pc.clear_id
            FROM work w
            {listed}
+           LEFT JOIN progress_clear pc ON pc.user_id = ? AND pc.work_id = w.id
           WHERE {}
           ORDER BY {}",
         query.predicate, query.order
@@ -1520,6 +1525,7 @@ fn works_of(
     let mut params: Vec<&dyn rusqlite::ToSql> =
         paired.iter().map(|r| r as &dyn rusqlite::ToSql).collect();
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
+    params.push(&user_id);
     params.extend_from_slice(query.extra);
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the work listing: {e}"))?;
@@ -1534,6 +1540,7 @@ fn works_of(
                 row.get(5)?,
                 row.get(6)?,
                 row.get(7)?,
+                row.get(8)?,
             ))
         })
         .map_err(|e| format!("listing works: {e}"))?
@@ -1557,7 +1564,7 @@ fn works_of(
     Ok(rows
         .into_iter()
         .map(
-            |(id, slug, title, volume, volume_end, hub, custom_cover_sha256, aligned)| {
+            |(id, slug, title, volume, volume_end, hub, custom_cover_sha256, aligned, cleared)| {
                 let editions = editions.remove(&id).unwrap_or_default();
                 let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
                 let position = positions.get(&id);
@@ -1587,6 +1594,7 @@ fn works_of(
                     finished,
                     author,
                     custom_cover_sha256,
+                    cleared,
                 }
             },
         )

@@ -3495,6 +3495,7 @@ fn put_checked(
         Put::Place(&on_raw_mono(slot)),
         Some(&a_save_id(id)),
         Some(&knew(known)),
+        None,
         Numbering::Store,
         |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
         |_, _| Ok(None),
@@ -3555,12 +3556,19 @@ fn a_refused_save_changes_nothing() {
         Put::Place(&on_raw_mono(12)),
         Some(&a_save_id("p1")),
         Some(&knew(&["w0"])),
+        None,
         Numbering::Store,
         |_| Ok(shown.clone()),
         |_, _| panic!("a refused save's end must not be evaluated"),
     );
 
-    assert_eq!(answer, Ok(Checked::Refused(shown)));
+    assert_eq!(
+        answer,
+        Ok(Checked::Refused {
+            positions: shown,
+            cleared: None,
+        })
+    );
     assert_eq!(stored_rows(&conn), before);
     assert_eq!(
         put_in_order(&conn, order, earlier, (1, work), 4),
@@ -3586,6 +3594,7 @@ fn a_checked_save_stores_its_id_and_its_evidence() {
         Put::Place(&on_raw_mono(299)),
         Some(&a_save_id("p1")),
         Some(&knew(&[])),
+        None,
         Numbering::Store,
         |_| Ok(Vec::new()),
         |_, at| Ok(at.cloned().map(|at| EndObservation::Comic { at })),
@@ -3641,6 +3650,7 @@ fn a_landed_retry_writes_nothing() {
             put,
             Some(&a_save_id("p1")),
             Some(&knew(&[])),
+            None,
             Numbering::Store,
             |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
             |_, _| panic!("a landed save's end must not be evaluated"),
@@ -3684,7 +3694,14 @@ fn a_readers_own_saves_end_at_the_newest_in_either_landing_order() {
             assert_eq!(s2(), Checked::Stored, "{case}");
         } else {
             assert_eq!(s2(), Checked::Stored, "{case}");
-            assert_eq!(s1(), Checked::Refused(held()), "{case}");
+            assert_eq!(
+                s1(),
+                Checked::Refused {
+                    positions: held(),
+                    cleared: None,
+                },
+                "{case}"
+            );
         }
 
         let held = held();
@@ -3765,6 +3782,7 @@ fn the_same_page_takes_only_the_id() {
             Put::SamePage { edition, at },
             save,
             Some(&knew(&["w1", "p1"])),
+            None,
             Numbering::Store,
             |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
             |_, _| panic!("a page on no slot has no end to evaluate"),
@@ -3782,7 +3800,10 @@ fn the_same_page_takes_only_the_id() {
     ] {
         assert_eq!(
             put(refused, edition, &at, Some(&p1)),
-            Checked::Refused(shown.clone()),
+            Checked::Refused {
+                positions: shown.clone(),
+                cleared: None,
+            },
             "{edition} {at:?}"
         );
         assert_eq!(stored_rows(&conn), before, "{edition} {at:?}");
@@ -3830,6 +3851,7 @@ fn put_unlisted(
         put,
         Some(&a_save_id(id)),
         None,
+        None,
         Numbering::Store,
         |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
         |_, _| Ok(None),
@@ -3863,7 +3885,7 @@ fn a_finish_without_a_list_is_refused_where_a_later_save_stands() {
         let place = on_raw_mono(299);
         let answer = put_unlisted(&conn, order, finish, work, Put::Place(&place), "f1");
 
-        let Checked::Refused(positions) = answer else {
+        let Checked::Refused { positions, .. } = answer else {
             panic!("{later}: the finish was answered as stored");
         };
         assert_eq!(positions.len(), 1, "{later}");
@@ -3951,9 +3973,85 @@ fn a_lost_page_takes_the_id_of_a_save_without_a_list() {
     for (case, arrival, page) in [("overtaken", overtaken, 3), ("another page", moved, 4)] {
         assert_eq!(
             put(arrival, page, "f2"),
-            Checked::Refused(shown.clone()),
+            Checked::Refused {
+                positions: shown.clone(),
+                cleared: None,
+            },
             "{case}"
         );
         assert_eq!(stored_rows(&conn), rows, "{case}");
     }
+}
+
+#[test]
+fn checked_progress_enforces_and_preserves_progress_clear() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let order = library.progress_order();
+    conn.execute(
+        "INSERT INTO progress_clear (user_id, work_id, clear_id) VALUES (1, ?1, 'c2')",
+        [work],
+    )
+    .expect("plants clear id");
+    let c1 = KnewClear::Known(a_save_id("c1"));
+    let c2 = KnewClear::Known(a_save_id("c2"));
+    let send = |id: &str, listed: Option<&[&str]>, knew_clear: Option<&KnewClear>| {
+        let knew_val = listed.map(knew);
+        put_checked_progress(
+            &conn,
+            order,
+            Arrival::next(),
+            work,
+            1,
+            Put::Place(&on_raw_mono(5)),
+            Some(&a_save_id(id)),
+            knew_val.as_ref(),
+            knew_clear,
+            Numbering::Store,
+            |tx| progress_anchored_in(tx, work, 1, Numbering::Store),
+            |_, _| Ok(None),
+        )
+        .expect("answers checked save")
+    };
+
+    for (label, listed, knew_clear) in [
+        ("listed null", Some([].as_slice()), Some(&KnewClear::None)),
+        ("listed stale", Some([].as_slice()), Some(&c1)),
+        ("unlisted null", None, Some(&KnewClear::None)),
+        ("unlisted stale", None, Some(&c1)),
+    ] {
+        assert_eq!(
+            send("p1", listed, knew_clear),
+            Checked::Refused {
+                positions: vec![],
+                cleared: Some("c2".into()),
+            },
+            "{label}"
+        );
+    }
+
+    assert_eq!(send("p2", Some(&[]), None), Checked::Stored);
+    assert_eq!(
+        progress_clear_in(&conn, work, 1).unwrap().as_deref(),
+        Some("c2"),
+        "writing progress keeps progress_clear"
+    );
+
+    assert_eq!(send("p3", None, Some(&c2)), Checked::Stored);
+    assert_eq!(
+        progress_clear_in(&conn, work, 1).unwrap().as_deref(),
+        Some("c2"),
+        "matching clear write keeps progress_clear"
+    );
+
+    let shown = progress_anchored_in(&conn, work, 1, Numbering::Store).expect("positions");
+    assert_eq!(
+        send("p4", None, Some(&KnewClear::None)),
+        Checked::Refused {
+            positions: shown,
+            cleared: Some("c2".into()),
+        },
+        "unlisted save without clear is still refused after a post-clear reread"
+    );
 }

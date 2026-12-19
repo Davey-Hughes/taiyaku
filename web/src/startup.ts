@@ -17,6 +17,7 @@
 import {
   type FetchedNotes,
   type FetchedSidecar,
+  type ProgressState,
   type ServerPosition,
   type StoredProgress,
   Unauthenticated,
@@ -79,7 +80,7 @@ export interface StartupPorts {
   warmWasm?(): Promise<unknown>
   /** `wasmResolver`, injected — see this file's own doc. Never imported here. */
   resolve(json: string): Promise<Resolver>
-  progress(work: string): Promise<ServerPosition[]>
+  progress(work: string): Promise<ProgressState>
   notes(work: string): Promise<FetchedNotes>
 }
 
@@ -107,6 +108,7 @@ export interface Opened {
   /** Distinguishes a confirmed fresh opening from a read-only restore. */
   progress: StoredProgress | undefined
   positions: ServerPosition[]
+  cleared?: string
   etag: string | undefined
   /**
    * The notes read, which the open does not wait for. Never rejects: a failed
@@ -141,13 +143,22 @@ export async function openWork(
   // unhandled, while non-401 failures degrade to `[]` and 401 still rejects.
   const progressRead = ports.progress(slug).then(
     (
-      positions,
-    ): { positions: ServerPosition[]; authError?: Unauthenticated } => ({
-      positions,
+      state,
+    ): {
+      positions: ServerPosition[]
+      cleared?: string
+      authError?: Unauthenticated
+    } => ({
+      positions: state.positions,
+      ...(state.cleared !== undefined ? { cleared: state.cleared } : {}),
     }),
     (
       err: unknown,
-    ): { positions: ServerPosition[]; authError?: Unauthenticated } =>
+    ): {
+      positions: ServerPosition[]
+      cleared?: string
+      authError?: Unauthenticated
+    } =>
       err instanceof Unauthenticated
         ? { positions: [], authError: err }
         : { positions: [] },
@@ -166,13 +177,14 @@ export async function openWork(
     sidecarRead,
     warm,
   )
-  const { positions, authError } = await progressRead
+  const { positions, cleared, authError } = await progressRead
   if (authError) throw authError
   const progress = positions[0]
   const state = restore(progress, hub, resolver, handoff)
   return {
     progress,
     positions,
+    ...(cleared !== undefined ? { cleared } : {}),
     session: {
       work: slug,
       resolver,

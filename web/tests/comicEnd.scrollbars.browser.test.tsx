@@ -22,6 +22,9 @@ vi.mock('../src/resolver', () => ({
 vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   ...ports,
+  getProgressState: async (work: string) => ({
+    positions: await ports.getProgressPositions(work),
+  }),
   getSidecarWithEtag: async () => ({
     json: JSON.stringify({
       work: { reading: 'ltr' },

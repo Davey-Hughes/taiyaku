@@ -680,6 +680,7 @@ mod a_checked_save {
                 }),
                 Some(&SaveId::try_from(id.to_owned()).expect("a valid id")),
                 Some(&Knew::deserialize(knew).expect("valid ids")),
+                None,
                 state::Numbering::Store,
                 |tx| state::progress_anchored_in(tx, work, 1, state::Numbering::Store),
                 |_, _| Ok(None),
@@ -696,7 +697,7 @@ mod a_checked_save {
                 .expect("the one work")
         }
 
-        async fn marks_unread(&self) {
+        async fn marks_unread(&self) -> String {
             let marked = test_support::send_json(
                 &self.router,
                 Method::POST,
@@ -705,7 +706,15 @@ mod a_checked_save {
             )
             .await;
             assert_eq!(marked.status(), StatusCode::NO_CONTENT);
+            let clear_id = marked
+                .headers()
+                .get("taiyaku-clear")
+                .expect("unread mark returns Taiyaku-Clear header")
+                .to_str()
+                .expect("header is ASCII")
+                .to_owned();
             assert_eq!(self.stored(), [], "the fixture: marked unread");
+            clear_id
         }
 
         /// `body` saved, which must be answered 204.
@@ -891,13 +900,16 @@ mod a_checked_save {
         let served = Served::new();
         served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
         let knew = ids(&served.sent().await);
-        served.marks_unread().await;
+        let clear_id = served.marks_unread().await;
 
         let turn = json!({ "edition": "raw", "slot": 2, "save": "p1", "knew": knew });
         let answer = served.put(&turn).await;
         assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
         assert_eq!(answer.content_type.as_deref(), Some("application/json"));
-        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        assert_eq!(
+            answer.body,
+            json!({ "positions": [], "cleared": clear_id }).to_string()
+        );
         assert_eq!(served.stored(), [], "a refusal writes nothing");
 
         served
@@ -913,12 +925,15 @@ mod a_checked_save {
         let served = Served::new();
         served.saves(&json!({ "edition": "raw", "slot": 1 })).await;
         let knew = ids(&served.sent().await);
-        served.marks_unread().await;
+        let clear_id = served.marks_unread().await;
 
         let turn = json!({ "edition": "en", "slot": 2, "save": "p1", "knew": knew });
         let answer = served.put(&turn).await;
         assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
-        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        assert_eq!(
+            answer.body,
+            json!({ "positions": [], "cleared": clear_id }).to_string()
+        );
         assert_eq!(served.stored(), [], "a refusal writes nothing");
 
         served
@@ -975,13 +990,21 @@ mod a_checked_save {
             .saves(&json!({ "edition": "raw", "slot": 0, "save": "w1" }))
             .await;
 
+        let clear_id = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let recorded = std::sync::Arc::clone(&clear_id);
         let finish = json!({ "edition": "raw", "slot": 3, "save": "f1" });
         let answer = served
-            .overtaken(&finish, async || served.marks_unread().await)
+            .overtaken(&finish, async || {
+                *recorded.lock().expect("lock") = served.marks_unread().await;
+            })
             .await;
 
         assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
-        assert_eq!(answer.body, r#"{"positions":[]}"#);
+        let clear_id = clear_id.lock().expect("lock").clone();
+        assert_eq!(
+            answer.body,
+            json!({ "positions": [], "cleared": clear_id }).to_string()
+        );
         assert_eq!(served.stored(), [], "a refusal writes nothing");
     }
 
@@ -1019,6 +1042,242 @@ mod a_checked_save {
         served.saves(&finish).await;
 
         assert_eq!(served.stored(), before);
+    }
+
+    #[tokio::test]
+    async fn get_progress_returns_204_before_clear_and_200_with_cleared_after_unread_mark() {
+        let served = Served::new();
+        let initial = test_support::get(&served.router, &served.uri).await;
+        assert_eq!(initial.status(), StatusCode::NO_CONTENT);
+
+        served
+            .saves(&json!({ "edition": "raw", "slot": 1, "save": "w1" }))
+            .await;
+        let before_clear = served.sent().await;
+        assert!(before_clear.get("cleared").is_none(), "{before_clear}");
+        assert_eq!(before_clear["positions"].as_array().unwrap().len(), 1);
+
+        let clear_id = served.marks_unread().await;
+        assert!(
+            SaveId::try_from(clear_id.clone()).is_ok(),
+            "clear id matches SaveId grammar: {clear_id}"
+        );
+
+        let after_clear_response = test_support::get(&served.router, &served.uri).await;
+        assert_eq!(after_clear_response.status(), StatusCode::OK);
+        let after_clear: Value =
+            serde_json::from_str(&test_support::body_string(after_clear_response).await)
+                .expect("progress JSON");
+        assert_eq!(after_clear, json!({ "positions": [], "cleared": clear_id }));
+
+        served
+            .saves(&json!({
+                "edition": "raw", "slot": 2, "save": "p2", "knew": {}, "knew_clear": clear_id
+            }))
+            .await;
+        let after_reread = served.sent().await;
+        assert_eq!(after_reread["cleared"], json!(clear_id), "{after_reread}");
+        assert_eq!(after_reread["positions"][0]["slot"], 2, "{after_reread}");
+        assert_eq!(after_reread["positions"][0]["save"], "p2", "{after_reread}");
+    }
+
+    #[tokio::test]
+    async fn put_progress_rejects_malformed_knew_clear() {
+        let served = Served::new();
+        served.marks_unread().await;
+        for bad in [
+            json!(""),
+            json!("bad id"),
+            json!(123),
+            json!({}),
+            json!("a".repeat(65)),
+        ] {
+            let body = json!({
+                "edition": "raw", "slot": 1, "save": "p1", "knew": {}, "knew_clear": bad
+            });
+            let answer = served.put(&body).await;
+            assert!(
+                answer.status == StatusCode::BAD_REQUEST
+                    || answer.status == StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}: {} {}",
+                answer.status,
+                answer.body
+            );
+            assert_eq!(served.stored(), [], "{body}");
+        }
+
+        let duplicate = r#"{"edition":"raw","slot":1,"save":"p1","knew":{},"knew_clear":"c1","knew_clear":"c2"}"#;
+        let answer = served.put_raw(duplicate).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{duplicate}: {}",
+            answer.body
+        );
+        assert_eq!(served.stored(), [], "{duplicate}");
+    }
+
+    #[tokio::test]
+    async fn put_progress_refuses_unknown_knew_clear_for_turns_and_finishes_and_allows_omitted_knew_clear()
+     {
+        let served = Served::new();
+        served
+            .saves(&json!({ "edition": "raw", "slot": 0, "save": "w1" }))
+            .await;
+        let clear_1 = served.marks_unread().await;
+
+        for body in [
+            json!({ "edition": "raw", "slot": 2, "save": "p1", "knew": {}, "knew_clear": null }),
+            json!({ "edition": "raw", "slot": 2, "save": "p2", "knew": {}, "knew_clear": "stale" }),
+            json!({ "edition": "raw", "slot": 3, "save": "f1", "knew_clear": null }),
+            json!({ "edition": "raw", "slot": 3, "save": "f2", "knew_clear": "stale" }),
+        ] {
+            let refused = served.refuses(&body).await;
+            assert_eq!(refused, json!({ "positions": [], "cleared": clear_1 }));
+            assert_eq!(served.stored(), [], "{body}: nothing written");
+        }
+
+        // Pre-O928 client omitting knew_clear is still accepted.
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "legacy", "knew": {} }))
+            .await;
+        assert_eq!(served.stored()[0].3, "legacy");
+
+        // Second clear followed by a post-clear reread.
+        let clear_2 = served.marks_unread().await;
+        assert_ne!(clear_1, clear_2);
+        served
+            .saves(&json!({
+                "edition": "raw", "slot": 1, "save": "r1", "knew": {}, "knew_clear": clear_2
+            }))
+            .await;
+
+        // Unlisted finish without clear knowledge is refused even over a reread.
+        let refused = served
+            .refuses(&json!({ "edition": "raw", "slot": 3, "save": "f3", "knew_clear": null }))
+            .await;
+        assert_eq!(refused["cleared"], json!(clear_2), "{refused}");
+        assert_eq!(refused["positions"][0]["save"], "r1", "{refused}");
+        assert_eq!(served.stored()[0].3, "r1");
+
+        // Decision 4: unlisted finish with matching knew_clear replaces newer place.
+        served
+            .saves(&json!({ "edition": "raw", "slot": 3, "save": "f4", "knew_clear": clear_2 }))
+            .await;
+        assert_eq!(
+            (served.stored()[0].1, served.stored()[0].3.as_str()),
+            (3, "f4")
+        );
+
+        // Unlisted finish omitting knew_clear stays accepted for pre-O928 clients.
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "f5" }))
+            .await;
+        assert_eq!(
+            (served.stored()[0].1, served.stored()[0].3.as_str()),
+            (2, "f5")
+        );
+    }
+
+    #[tokio::test]
+    async fn put_progress_same_page_with_only_knew_clear_is_judged() {
+        let served = Served::new();
+        served
+            .saves(&json!({ "edition": "raw", "slot": 1, "save": "w1" }))
+            .await;
+        let clear_id = served.marks_unread().await;
+
+        let refused = served
+            .refuses(&json!({ "edition": "raw", "slot": 2, "knew_clear": null }))
+            .await;
+        assert_eq!(refused, json!({ "positions": [], "cleared": clear_id }));
+        assert_eq!(
+            served.stored(),
+            [],
+            "knew_clear alone must judge Put::Place"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_progress_reads_positions_and_clear_in_one_snapshot() {
+        thread_local! {
+            static CLEAR_MUTATOR: std::cell::RefCell<Option<(taiyaku_library::Library, i64, i64)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn clear_on_progress_row(event: rusqlite::trace::TraceEvent<'_>) {
+            if let rusqlite::trace::TraceEvent::Row(stmt) = event
+                && stmt.sql().contains("save_id")
+                && let Some((other, work_id, user_id)) =
+                    CLEAR_MUTATOR.with(|m| m.borrow_mut().take())
+            {
+                let conn = other.conn();
+                conn.execute(
+                    "DELETE FROM progress WHERE user_id = ?1 AND work_id = ?2",
+                    rusqlite::params![user_id, work_id],
+                )
+                .expect("concurrent unread deletes progress");
+                conn.execute(
+                    "INSERT INTO progress_clear (user_id, work_id, clear_id) VALUES (?1, ?2, 'c-concurrent')",
+                    rusqlite::params![user_id, work_id],
+                )
+                .expect("concurrent unread records clear");
+            }
+        }
+
+        let fixture = Fixture::new("progress-one-snapshot");
+        let db = fixture.path().join("library.db");
+        let lib = taiyaku_library::Library::open(&db).expect("opens primary library");
+        let work_doc = Arc::new(test_support::work(&fixture));
+        let view = crate::view::View::build(work_doc.sidecar(), None).expect("builds view");
+        let work_id =
+            crate::works::row_id_for_write(&lib.conn(), &work_doc, crate::works::Mint::Bridge)
+                .expect("mints work row");
+        taiyaku_library::state::put_progress_in_order_with_end(
+            &lib.conn(),
+            lib.progress_order(),
+            state::Arrival::next(),
+            work_id,
+            1,
+            &crate::Progress {
+                edition: "raw".into(),
+                slot: 1,
+            },
+            state::Numbering::Document(view.full()),
+            |_, _| Ok(None),
+        )
+        .expect("seeds initial position");
+
+        let other = taiyaku_library::Library::open(&db).expect("opens concurrent writer");
+        CLEAR_MUTATOR.with(|m| *m.borrow_mut() = Some((other, work_id, 1)));
+
+        let mut conn = lib.conn();
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_ROW,
+            Some(clear_on_progress_row),
+        )
+        .expect("installs trace");
+        let snapshot = crate::progress::read_snapshot(&conn, &work_doc, 1, &view, &Access::Every)
+            .expect("reads progress snapshot");
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .expect("clears trace");
+
+        assert!(
+            CLEAR_MUTATOR.with(|m| m.borrow().is_none()),
+            "concurrent unread must commit during the progress read"
+        );
+        assert_eq!(snapshot.0.len(), 1, "snapshot keeps pre-clear position");
+        assert_eq!(
+            snapshot.1, None,
+            "snapshot must not mix pre-clear position with post-clear clear_id"
+        );
+
+        let after = crate::progress::read_snapshot(&conn, &work_doc, 1, &view, &Access::Every)
+            .expect("reads post-clear progress");
+        assert!(after.0.is_empty());
+        assert_eq!(after.1.as_deref(), Some("c-concurrent"));
     }
 }
 
@@ -12747,6 +13006,76 @@ mod narrowing {
             after[0]["save"] = sent["positions"][0]["save"].clone();
             assert_eq!(after[0], sent["positions"][0], "all but the id as it was");
         }
+    }
+
+    #[tokio::test]
+    async fn a_lost_page_turn_with_only_knew_clear_is_judged() {
+        let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+        the_administrators_document(&merged).await;
+        let part2 = digest(&merged, "k/Foo v01 part2.cbz");
+        put_raw_as_the_administrator(&merged, 3).await;
+        let user = merged.user_id(Reader::Administrator);
+        let work_id: i64 = merged
+            .state
+            .library
+            .conn()
+            .query_row(
+                "SELECT id FROM work WHERE slug = ?1",
+                [&merged.slug],
+                |row| row.get(0),
+            )
+            .expect("work row");
+        merged
+            .state
+            .library
+            .conn()
+            .execute(
+                "INSERT INTO progress_clear (user_id, work_id, clear_id) VALUES (?1, ?2, 'c1')",
+                rusqlite::params![user, work_id],
+            )
+            .expect("records active clear");
+        remove_kids_directory(&merged);
+        reread(&merged);
+        let held = position_row(&merged, Reader::Administrator, "raw");
+        assert_eq!(held, on(3, &part2, 1));
+        let (before_positions, before) = sent_positions(&merged, Reader::Administrator).await;
+        let before_save = before_positions[0]["save"].clone();
+
+        let refused = put_position(
+            &merged,
+            Reader::Administrator,
+            &serde_json::json!({
+                "edition": "raw",
+                "slot": 3,
+                "at": { "sha256": part2, "nth": 0, "page": 1 },
+                "knew_clear": null
+            }),
+        )
+        .await;
+        assert_eq!(refused, (StatusCode::CONFLICT, before.clone()));
+        assert_eq!(position_row(&merged, Reader::Administrator, "raw"), held);
+        assert_eq!(
+            sent_positions(&merged, Reader::Administrator).await.1,
+            before
+        );
+
+        let accepted = put_position(
+            &merged,
+            Reader::Administrator,
+            &serde_json::json!({
+                "edition": "raw",
+                "slot": 3,
+                "at": { "sha256": part2, "nth": 0, "page": 1 },
+                "knew_clear": "c1"
+            }),
+        )
+        .await;
+        assert_eq!(accepted.0, StatusCode::NO_CONTENT, "{}", accepted.1);
+        assert_eq!(position_row(&merged, Reader::Administrator, "raw"), held);
+        let (after_positions, after) = sent_positions(&merged, Reader::Administrator).await;
+        assert_ne!(after_positions[0]["save"], before_save, "{after}");
+        let doc: serde_json::Value = serde_json::from_str(&after).expect("progress JSON");
+        assert_eq!(doc["cleared"], "c1", "{after}");
     }
 
     /// A refusal over a row the account is not shown could not name it, so no

@@ -67,6 +67,7 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
     public let librarySeries: [TaiyakuLibrarySeriesMembership]
     public let libraryVolumes: [TaiyakuLibraryVolumeMembership]
     public let prunableVolumeSeriesIDs: Set<String>
+    public let clearedByVolumeID: [String: String]
 
     public init(
         libraries: [TaiyakuLibrary],
@@ -75,7 +76,8 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
         editions: [Edition],
         librarySeries: [TaiyakuLibrarySeriesMembership],
         libraryVolumes: [TaiyakuLibraryVolumeMembership],
-        prunableVolumeSeriesIDs: Set<String>
+        prunableVolumeSeriesIDs: Set<String>,
+        clearedByVolumeID: [String: String] = [:]
     ) {
         self.libraries = libraries
         self.series = series
@@ -84,6 +86,27 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
         self.librarySeries = librarySeries
         self.libraryVolumes = libraryVolumes
         self.prunableVolumeSeriesIDs = prunableVolumeSeriesIDs
+        self.clearedByVolumeID = clearedByVolumeID
+    }
+}
+
+/// Hydrated series detail returned by `GET /api/library/series/{id}`.
+public struct TaiyakuSeriesDetailHydration: Sendable, Equatable {
+    public let series: Series
+    public let volumes: [Volume]
+    public let editions: [Edition]
+    public let clearedByVolumeID: [String: String]
+
+    public init(
+        series: Series,
+        volumes: [Volume],
+        editions: [Edition],
+        clearedByVolumeID: [String: String] = [:]
+    ) {
+        self.series = series
+        self.volumes = volumes
+        self.editions = editions
+        self.clearedByVolumeID = clearedByVolumeID
     }
 }
 
@@ -311,13 +334,14 @@ public struct TaiyakuClient: Sendable {
         sourceID: String,
         remoteSeriesID: Int,
         libraryRemoteID: Int? = nil
-    ) async throws -> (series: Series, volumes: [Volume], editions: [Edition])? {
+    ) async throws -> TaiyakuSeriesDetailHydration? {
         guard let detail = try await fetchSeriesDetail(id: remoteSeriesID, libraryID: libraryRemoteID) else {
             return nil
         }
         let seriesID = Self.seriesID(sourceID: sourceID, remoteID: detail.series.id)
         var volumes: [Volume] = []
         var editions: [Edition] = []
+        var clearedByVolumeID: [String: String] = [:]
         var seenSlugs: Set<String> = []
         for workCard in detail.works {
             guard seenSlugs.insert(workCard.slug).inserted else { continue }
@@ -328,6 +352,9 @@ public struct TaiyakuClient: Sendable {
             )
             volumes.append(volume)
             editions.append(contentsOf: workEditions)
+            if let cleared = workCard.cleared, PositionSaveID.isValid(cleared) {
+                clearedByVolumeID[volume.id] = cleared
+            }
         }
         let coverURL = resolveRelativeURL(detail.series.cover)
             ?? volumes.compactMap(\.coverURL).first
@@ -344,7 +371,12 @@ public struct TaiyakuClient: Sendable {
             standaloneVolumeID: nil,
             author: normalizedAuthor(detail.series.author)
         )
-        return (series: series, volumes: volumes, editions: editions)
+        return TaiyakuSeriesDetailHydration(
+            series: series,
+            volumes: volumes,
+            editions: editions,
+            clearedByVolumeID: clearedByVolumeID
+        )
     }
 
     /// Fetches the server catalog via the fast grid-only `fetchCatalogSnapshot(sourceID:)`.
@@ -363,19 +395,19 @@ public struct TaiyakuClient: Sendable {
         return try JSONDecoder().decode(TaiyakuWorkDetail.self, from: data)
     }
 
-    /// Fetches raw per-edition server positions (`GET /api/works/{work}/progress`).
-    public func fetchPositions(work: String) async throws -> [TaiyakuPositionDTO] {
+    /// Fetches per-edition server positions and any active clear id (`GET /api/works/{work}/progress`).
+    public func fetchProgressState(work: String) async throws -> TaiyakuProgressState {
         let encodedWork = Self.percentEncodePathSegment(work)
         let url = buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/progress")
         let request = metadataRequest(for: url)
         let (data, httpResponse) = try await performRawRequest(request)
 
         if httpResponse.statusCode == 204 {
-            return []
+            return TaiyakuProgressState(positions: [], cleared: nil)
         }
         try validateSuccess(httpResponse, data: data)
         if data.isEmpty {
-            return []
+            return TaiyakuProgressState(positions: [], cleared: nil)
         }
 
         let decoded = try JSONDecoder().decode(TaiyakuProgressResponseDTO.self, from: data)
@@ -383,7 +415,15 @@ public struct TaiyakuClient: Sendable {
         guard decoded.positions.allSatisfy({ Self.parseServerDate($0.updated) != nil }) else {
             throw TaiyakuAPIError.invalidResponse
         }
-        return decoded.positions
+        if let cleared = decoded.cleared, !PositionSaveID.isValid(cleared) {
+            throw TaiyakuAPIError.invalidResponse
+        }
+        return TaiyakuProgressState(positions: decoded.positions, cleared: decoded.cleared)
+    }
+
+    /// Fetches raw per-edition server positions (`GET /api/works/{work}/progress`).
+    public func fetchPositions(work: String) async throws -> [TaiyakuPositionDTO] {
+        try await fetchProgressState(work: work).positions
     }
 
     /// Converts a server `TaiyakuPositionDTO` into a local `ReadingProgress`, mapping server
@@ -460,7 +500,8 @@ public struct TaiyakuClient: Sendable {
         at: TaiyakuMemberPageDTO? = nil,
         end: TaiyakuEndObservationDTO? = nil,
         save: String? = nil,
-        knew: PositionSaveKnewMap? = nil
+        knew: PositionSaveKnewMap? = nil,
+        knewClear: KnewClearWire = .absent
     ) async throws -> TaiyakuPutProgressResult {
         let encodedWork = Self.percentEncodePathSegment(work)
         let url = buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/progress")
@@ -473,7 +514,8 @@ public struct TaiyakuClient: Sendable {
                 at: at,
                 end: end,
                 save: save,
-                knew: knew
+                knew: knew,
+                knewClear: knewClear
             )
         )
         let (data, response) = try await performRawRequest(request)
@@ -491,7 +533,10 @@ public struct TaiyakuClient: Sendable {
             guard decoded.positions.allSatisfy({ Self.parseServerDate($0.updated) != nil }) else {
                 throw TaiyakuAPIError.invalidResponse
             }
-            return .conflict(decoded.positions)
+            if let cleared = decoded.cleared, !PositionSaveID.isValid(cleared) {
+                throw TaiyakuAPIError.invalidResponse
+            }
+            return .conflict(TaiyakuProgressState(positions: decoded.positions, cleared: decoded.cleared))
         }
         try validateSuccess(response, data: data)
         throw TaiyakuAPIError.invalidResponse
@@ -512,7 +557,8 @@ public struct TaiyakuClient: Sendable {
         bookProgress: Double? = nil,
         anchorOverride: TaiyakuMemberPageDTO? = nil,
         save: String? = nil,
-        knew: PositionSaveKnewMap? = nil
+        knew: PositionSaveKnewMap? = nil,
+        knewClear: KnewClearWire = .absent
     ) async throws -> TaiyakuPutProgressResult {
         guard let payload = detail?.progressPayload(
             editionKey: edition,
@@ -521,7 +567,8 @@ public struct TaiyakuClient: Sendable {
             bookProgress: bookProgress,
             anchorOverride: anchorOverride,
             save: save,
-            knew: knew
+            knew: knew,
+            knewClear: knewClear
         ) else {
             throw TaiyakuAPIError.unmappedPosition(edition: edition)
         }
@@ -532,7 +579,8 @@ public struct TaiyakuClient: Sendable {
             at: payload.at,
             end: payload.end,
             save: payload.save,
-            knew: payload.knew
+            knew: payload.knew,
+            knewClear: payload.knewClear
         )
     }
 
@@ -545,7 +593,8 @@ public struct TaiyakuClient: Sendable {
         detail: TaiyakuWorkDetail?,
         anchorOverride: TaiyakuMemberPageDTO? = nil,
         save: String? = nil,
-        knew: PositionSaveKnewMap? = nil
+        knew: PositionSaveKnewMap? = nil,
+        knewClear: KnewClearWire = .absent
     ) async throws -> TaiyakuPutProgressResult {
         try await putProgress(
             work: work,
@@ -556,7 +605,8 @@ public struct TaiyakuClient: Sendable {
             bookProgress: progress.bookLocator?.bookProgress,
             anchorOverride: anchorOverride,
             save: save,
-            knew: knew
+            knew: knew,
+            knewClear: knewClear
         )
     }
 
@@ -628,7 +678,10 @@ public struct TaiyakuClient: Sendable {
         let (data, response) = try await performRawRequest(request)
         switch response.statusCode {
         case 204:
-            return .applied
+            let rawClear = response.value(forHTTPHeaderField: "Taiyaku-Clear")?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clearID = rawClear.flatMap { PositionSaveID.isValid($0) ? $0 : nil }
+            return .applied(clearID: clearID)
         case 404:
             return .notSupported
         case 409:
@@ -727,6 +780,7 @@ public struct TaiyakuClient: Sendable {
         var allEditions: [Edition] = []
         var seenSlugs: Set<String> = []
         var prunableVolumeSeriesIDs: Set<String> = []
+        var clearedByVolumeID: [String: String] = [:]
         var librarySeries: [TaiyakuLibrarySeriesMembership] = []
         var libraryVolumes: [TaiyakuLibraryVolumeMembership] = []
 
@@ -758,6 +812,9 @@ public struct TaiyakuClient: Sendable {
                 sourceID: sourceID,
                 seriesID: seriesID
             )
+            if let cleared = workCard.cleared, PositionSaveID.isValid(cleared) {
+                clearedByVolumeID[volume.id] = cleared
+            }
             if seenSeriesIDs.insert(seriesID).inserted {
                 seriesList.append(
                     Series(
@@ -828,6 +885,9 @@ public struct TaiyakuClient: Sendable {
             for workCard in grid.unfiled {
                 let seriesID = Self.unfiledSeriesID(sourceID: sourceID, slug: workCard.slug)
                 let volumeID = Self.volumeID(sourceID: sourceID, slug: workCard.slug)
+                if let cleared = workCard.cleared, PositionSaveID.isValid(cleared), clearedByVolumeID[volumeID] == nil {
+                    clearedByVolumeID[volumeID] = cleared
+                }
                 let coverURL: URL?
                 let author: String?
                 if seenSlugs.insert(workCard.slug).inserted {
@@ -902,7 +962,8 @@ public struct TaiyakuClient: Sendable {
             editions: allEditions,
             librarySeries: librarySeries,
             libraryVolumes: libraryVolumes,
-            prunableVolumeSeriesIDs: prunableVolumeSeriesIDs
+            prunableVolumeSeriesIDs: prunableVolumeSeriesIDs,
+            clearedByVolumeID: clearedByVolumeID
         )
     }
 

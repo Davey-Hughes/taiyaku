@@ -673,4 +673,409 @@ struct PositionSaveStorageTests {
 
         #expect(try store.buildTurnKnew(volumeID: volumeID)["en"] == ["own-en-6"])
     }
+
+    @Test func testV15MigrationUpgradesV14DatabaseAndPreservesRows() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v15-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("v14.sqlite")
+
+        do {
+            var handle: OpaquePointer?
+            #expect(sqlite3_open(dbURL.path, &handle) == SQLITE_OK)
+            let dbPtr = try #require(handle)
+            defer { sqlite3_close(dbPtr) }
+
+            let setupSQL = """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations (identifier) VALUES ('v1_initial');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v2_edition_stream_metadata');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v3_regroup_breakpoints');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v4_reading_progress_book_locator');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v5_taiyaku_libraries_and_item_metadata');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v6_catalog_author');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v7_library_volume_author');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v8_download_direction_context');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v9_reading_direction_store');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v10_checked_position_saves');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v11_read_unread_marks');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v12_landscape_pages');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v13_pending_offer_seq_floor');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v14_sidecar_alignments_and_companion');
+
+            CREATE TABLE sources (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT, authRef TEXT);
+            CREATE TABLE series (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, title TEXT NOT NULL, coverURL TEXT, volumeCount INTEGER NOT NULL DEFAULT 0, unreadCount INTEGER NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL, itemKind TEXT NOT NULL DEFAULT 'series', editionCount INTEGER NOT NULL DEFAULT 1, standaloneVolumeID TEXT, author TEXT);
+            CREATE TABLE volumes (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, seriesID TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE, title TEXT NOT NULL, volumeNumber DOUBLE, coverURL TEXT, mediaKind TEXT NOT NULL, author TEXT, remoteWorkID INTEGER, serverReadState TEXT);
+            CREATE TABLE editions (id TEXT NOT NULL PRIMARY KEY, volumeID TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, editionKey TEXT NOT NULL, label TEXT NOT NULL, pageCount INTEGER NOT NULL, isDefault BOOLEAN NOT NULL, mediaKind TEXT NOT NULL, remoteURL TEXT, streamMetadata BLOB);
+            CREATE TABLE reading_progress (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, pageIndex INTEGER NOT NULL, totalPages INTEGER NOT NULL, isCompleted BOOLEAN NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL, needsSync BOOLEAN NOT NULL DEFAULT 0, bookLocator BLOB, saveID TEXT, knewJSON BLOB, mayHaveArrived BOOLEAN NOT NULL DEFAULT 0, atJSON BLOB, saveSeq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (volumeID, editionKey));
+            CREATE TABLE pending_position_offers (volumeID TEXT NOT NULL, sourceID TEXT NOT NULL, refusedEditionKey TEXT NOT NULL, offeredEditionKey TEXT NOT NULL, offeredSaveID TEXT NOT NULL, offeredPositionJSON BLOB NOT NULL, answerJSON BLOB NOT NULL, seqFloor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (volumeID, refusedEditionKey));
+            CREATE TABLE taiyaku_work_details (volumeID TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL, detailJSON TEXT NOT NULL, updatedAt DOUBLE NOT NULL);
+            CREATE INDEX idx_taiyaku_work_details_sourceID ON taiyaku_work_details(sourceID);
+            CREATE TABLE companion_editions (volumeID TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL, companionEditionKey TEXT NOT NULL, updatedAt DOUBLE NOT NULL);
+            CREATE INDEX idx_companion_editions_sourceID ON companion_editions(sourceID);
+
+            INSERT INTO reading_progress VALUES ('tyk-1:work:vol-1', 'en', 12, 100, 0, 1700000000, 1, NULL, 's1', X'7b7d', 0, NULL, 1);
+            """
+            #expect(sqlite3_exec(dbPtr, setupSQL, nil, nil, nil) == SQLITE_OK)
+        }
+
+        let db = try DatabaseManager.onDisk(url: dbURL)
+        let store = ProgressStore(database: db)
+
+        let stored = try #require(try store.fetchStoredProgress(volumeID: "tyk-1:work:vol-1", editionKey: "en"))
+        #expect(stored.metadata.saveID == "s1")
+        #expect(stored.metadata.knewClear == nil)
+
+        let indexExists = try db.dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_position_known_clears_sourceID'"
+            )
+        }
+        #expect(indexExists == "idx_position_known_clears_sourceID")
+        #expect(try store.fetchKnownClear(volumeID: "tyk-1:work:vol-1") == nil)
+    }
+
+    @Test func testClearTrackingRoundTripCatalogRulesReconcileAndCleanup() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let store = ProgressStore(database: db)
+
+        let srcA = Source(id: "src_a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
+        let srcXA = Source(id: "srcXa", kind: .taiyaku, name: "XA", baseURL: URL(string: "https://xa.example")!)
+        try catalog.upsertSources([srcA, srcXA])
+
+        let serA = Series(id: "src_a:series:1", sourceID: srcA.id, title: "A")
+        let serXA = Series(id: "srcXa:series:1", sourceID: srcXA.id, title: "XA")
+        let volClean = Volume(id: "src_a:work:clean", sourceID: srcA.id, seriesID: serA.id, title: "Clean", remoteWorkID: 1)
+        let volDirty = Volume(id: "src_a:work:dirty", sourceID: srcA.id, seriesID: serA.id, title: "Dirty", remoteWorkID: 2)
+        let volPendingMark = Volume(id: "src_a:work:mark", sourceID: srcA.id, seriesID: serA.id, title: "Mark", remoteWorkID: 3)
+        let volReconcile = Volume(id: "src_a:work:reconcile", sourceID: srcA.id, seriesID: serA.id, title: "Reconcile", remoteWorkID: 4)
+        let volXA = Volume(id: "srcXa:work:keep", sourceID: srcXA.id, seriesID: serXA.id, title: "Keep", remoteWorkID: 5)
+        try catalog.upsertCatalog(
+            sourceID: srcA.id,
+            series: [serA],
+            volumes: [volClean, volDirty, volPendingMark, volReconcile]
+        )
+        try catalog.upsertCatalog(sourceID: srcXA.id, series: [serXA], volumes: [volXA])
+
+        // 1. knewClear round-trips on reading_progress and updates via updatePendingTurnMetadata.
+        let dirtyProgress = ReadingProgress(volumeID: volDirty.id, editionKey: "raw", pageIndex: 5, totalPages: 20, isCompleted: false)
+        try store.saveProgress(
+            dirtyProgress,
+            needsSync: true,
+            metadata: PendingProgressSaveMetadata(
+                saveID: "p1",
+                turnKnew: [:],
+                mayHaveArrived: false,
+                saveSeq: 1,
+                knewClear: "c-orig"
+            )
+        )
+        #expect(try store.fetchUnsyncedStoredProgress(volumeID: volDirty.id, editionKey: "raw")?.metadata.knewClear == "c-orig")
+
+        let updated = try store.updatePendingTurnMetadata(
+            volumeID: volDirty.id,
+            editionKey: "raw",
+            expectedSaveID: "p1",
+            newSaveID: "p2",
+            newKnew: ["raw": ["w1"]],
+            newKnewClear: "c-updated",
+            newSeq: 2,
+            mayHaveArrived: false
+        )
+        #expect(updated == true)
+        #expect(try store.fetchUnsyncedStoredProgress(volumeID: volDirty.id, editionKey: "raw")?.metadata.knewClear == "c-updated")
+
+        // Omitting newKnewClear preserves existing knewClear.
+        let updatedWithoutClear = try store.updatePendingTurnMetadata(
+            volumeID: volDirty.id,
+            editionKey: "raw",
+            expectedSaveID: "p2",
+            newSaveID: "p3",
+            newKnew: ["raw": ["w2"]],
+            newSeq: 3,
+            mayHaveArrived: false
+        )
+        #expect(updatedWithoutClear == true)
+        #expect(try store.fetchUnsyncedStoredProgress(volumeID: volDirty.id, editionKey: "raw")?.metadata.knewClear == "c-updated")
+
+        // 2. offeredClearedID round-trips on pending_position_offers.
+        let offer = PendingPositionOffer(
+            volumeID: volClean.id,
+            sourceID: srcA.id,
+            refusedEditionKey: "raw",
+            offeredPosition: ReadingProgress(volumeID: volClean.id, editionKey: "raw", pageIndex: 2, totalPages: 20),
+            offeredSaveID: "srv-1",
+            answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "srv-1")],
+            seqFloor: 5,
+            offeredClearedID: "c-offer"
+        )
+        try store.savePendingOffer(offer)
+        #expect(try store.fetchPendingOffers(volumeID: volClean.id) == [offer])
+
+        // 3. recordServerClearKnown respects seqFloor monotonicity.
+        try store.recordServerClearKnown(volumeID: volClean.id, sourceID: srcA.id, clearID: "c-5", seqFloor: 5)
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == "c-5")
+        try store.recordServerClearKnown(volumeID: volClean.id, sourceID: srcA.id, clearID: "c-stale", seqFloor: 3)
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == "c-5")
+        try store.recordServerClearKnown(volumeID: volClean.id, sourceID: srcA.id, clearID: "c-6", seqFloor: 6)
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == "c-6")
+
+        // 4. recordCatalogClears updates clean volumes when seqFloors matches or exceeds stored seq,
+        //    skips stale refreshes (existingSeq > floor), skips needsSync = 1 and pending_library_marks,
+        //    and never mutates reading_progress.knewClear.
+        try catalog.upsertPendingLibraryMark(
+            PendingLibraryMark(volumeID: volPendingMark.id, sourceID: srcA.id, remoteWorkID: 3, action: .unread)
+        )
+        try store.recordCatalogClears(
+            [(volumeID: volClean.id, clearID: "c-stale-no-floor")],
+            sourceID: srcA.id
+        )
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == "c-6")
+        try store.recordCatalogClears(
+            [(volumeID: volClean.id, clearID: "c-stale-floor-5")],
+            sourceID: srcA.id,
+            seqFloors: [volClean.id: 5]
+        )
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == "c-6")
+
+        let cleanSeqFloors = try store.fetchKnownClearSequences(forSourceID: srcA.id)
+        #expect(cleanSeqFloors == [volClean.id: 6])
+        try store.recordCatalogClears(
+            [
+                (volumeID: volClean.id, clearID: "c-catalog"),
+                (volumeID: volDirty.id, clearID: "c-dirty-skip"),
+                (volumeID: volPendingMark.id, clearID: "c-mark-skip"),
+                (volumeID: volReconcile.id, clearID: "c-keep-reconcile"),
+            ],
+            sourceID: srcA.id,
+            seqFloors: cleanSeqFloors
+        )
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == "c-catalog")
+        #expect(try store.fetchKnownClear(volumeID: volDirty.id) == nil)
+        #expect(try store.fetchUnsyncedStoredProgress(volumeID: volDirty.id, editionKey: "raw")?.metadata.knewClear == "c-updated")
+        #expect(try store.fetchKnownClear(volumeID: volPendingMark.id) == nil)
+        #expect(try store.fetchKnownClear(volumeID: volReconcile.id) == "c-keep-reconcile")
+
+        // 5. applyOwnUnreadClear upserts position_known_clears AND updates unsynced reading_progress.knewClear,
+        //    while leaving synced rows untouched.
+        try store.saveProgress(
+            ReadingProgress(volumeID: volDirty.id, editionKey: "en", pageIndex: 1, totalPages: 20),
+            needsSync: false,
+            metadata: PendingProgressSaveMetadata(saveID: "synced-1", turnKnew: [:], saveSeq: 1, knewClear: "c-old-synced")
+        )
+        try store.applyOwnUnreadClear(volumeID: volDirty.id, sourceID: srcA.id, clearID: "c-own-unread")
+        #expect(try store.fetchKnownClear(volumeID: volDirty.id) == "c-own-unread")
+        #expect(try store.fetchUnsyncedStoredProgress(volumeID: volDirty.id, editionKey: "raw")?.metadata.knewClear == "c-own-unread")
+        #expect(try store.fetchStoredProgress(volumeID: volDirty.id, editionKey: "en")?.metadata.knewClear == "c-old-synced")
+
+        // 6. reconcileServerReadStates and clearCheckedSaveState(forVolumeID:) preserve position_known_clears.
+        try store.saveProgress(
+            ReadingProgress(volumeID: volReconcile.id, editionKey: "raw", pageIndex: 4, totalPages: 20),
+            needsSync: false
+        )
+        _ = try store.reconcileServerReadStates([(volReconcile.id, .unread)])
+        #expect(try store.fetchKnownClear(volumeID: volReconcile.id) == "c-keep-reconcile")
+        try store.clearCheckedSaveState(forVolumeID: volReconcile.id)
+        #expect(try store.fetchKnownClear(volumeID: volReconcile.id) == "c-keep-reconcile")
+
+        // 7. clearCheckedSaveState(forSourceID:resetPendingKnewToEmpty:true) wipes src_a clears and resets knewClear,
+        //    without leaking across underscore wildcard into srcXa.
+        try store.recordServerClearKnown(volumeID: volXA.id, sourceID: srcXA.id, clearID: "c-xa")
+        try store.clearCheckedSaveState(forSourceID: srcA.id, resetPendingKnewToEmpty: true)
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == nil)
+        #expect(try store.fetchKnownClear(volumeID: volDirty.id) == nil)
+        #expect(try store.fetchKnownClear(volumeID: volReconcile.id) == nil)
+        #expect(try store.fetchUnsyncedStoredProgress(volumeID: volDirty.id, editionKey: "raw")?.metadata.knewClear == nil)
+        #expect(try store.fetchKnownClear(volumeID: volXA.id) == "c-xa")
+
+        // 8. deleteSource wipes position_known_clears for src_a while preserving srcXa.
+        try store.recordServerClearKnown(volumeID: volClean.id, sourceID: srcA.id, clearID: "c-reseeded")
+        try store.recordServerClearKnown(volumeID: "src_a:work:orphan", sourceID: srcA.id, clearID: "c-orphan")
+        try catalog.deleteSource(id: srcA.id)
+        #expect(try store.fetchKnownClear(volumeID: volClean.id) == nil)
+        #expect(try store.fetchKnownClear(volumeID: "src_a:work:orphan") == nil)
+        #expect(try store.fetchKnownClear(volumeID: volXA.id) == "c-xa")
+
+        // 9. clearKnownClears(forSourceID:) wipes remaining source clears.
+        try store.clearKnownClears(forSourceID: srcXA.id)
+        #expect(try store.fetchKnownClear(volumeID: volXA.id) == nil)
+    }
+
+    @Test func testRecordCatalogClearsDoesNotRegressOwnUnreadClearOrLeakAcrossSources() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let store = ProgressStore(database: db)
+
+        let srcA = Source(id: "src_a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
+        let srcXA = Source(id: "srcXa", kind: .taiyaku, name: "XA", baseURL: URL(string: "https://xa.example")!)
+        try catalog.upsertSources([srcA, srcXA])
+
+        let serA = Series(id: "src_a:series:1", sourceID: srcA.id, title: "A")
+        let serXA = Series(id: "srcXa:series:1", sourceID: srcXA.id, title: "XA")
+        let volA = Volume(id: "src_a:work:v1", sourceID: srcA.id, seriesID: serA.id, title: "V1", remoteWorkID: 1)
+        let volXA = Volume(id: "srcXa:work:v1", sourceID: srcXA.id, seriesID: serXA.id, title: "V1", remoteWorkID: 2)
+        try catalog.upsertCatalog(sourceID: srcA.id, series: [serA], volumes: [volA])
+        try catalog.upsertCatalog(sourceID: srcXA.id, series: [serXA], volumes: [volXA])
+
+        try store.recordServerClearKnown(volumeID: volA.id, sourceID: srcA.id, clearID: "c-before", seqFloor: 2)
+        try store.recordServerClearKnown(volumeID: volXA.id, sourceID: srcXA.id, clearID: "c-xa", seqFloor: 9)
+
+        // Snapshot taken before an own mark-unread arrives.
+        let snapshotFloors = try store.fetchKnownClearSequences(forSourceID: srcA.id)
+        #expect(snapshotFloors == [volA.id: 2])
+
+        try store.applyOwnUnreadClear(volumeID: volA.id, sourceID: srcA.id, clearID: "c-own-after")
+        try store.recordCatalogClears(
+            [(volumeID: volA.id, clearID: "c-before")],
+            sourceID: srcA.id,
+            seqFloors: snapshotFloors
+        )
+        #expect(try store.fetchKnownClear(volumeID: volA.id) == "c-own-after")
+
+        // A later refresh that snapshots the new sequence updates cleanly.
+        let freshFloors = try store.fetchKnownClearSequences(forSourceID: srcA.id)
+        #expect((freshFloors[volA.id] ?? 0) > 2)
+        try store.recordCatalogClears(
+            [(volumeID: volA.id, clearID: "c-newer-server")],
+            sourceID: srcA.id,
+            seqFloors: freshFloors
+        )
+        #expect(try store.fetchKnownClear(volumeID: volA.id) == "c-newer-server")
+        // Verify a stale follow-up recordServerClearKnown with a lower seqFloor is still ignored.
+        try store.recordServerClearKnown(volumeID: volA.id, sourceID: srcA.id, clearID: "c-old", seqFloor: 2)
+        #expect(try store.fetchKnownClear(volumeID: volA.id) == "c-newer-server")
+        #expect(try store.fetchKnownClear(volumeID: volXA.id) == "c-xa")
+    }
+
+    @Test func testMaxConfirmedSaveSequenceTracksClearsAndRecordServerClearKnownBumpsSeq() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let store = ProgressStore(database: db)
+
+        let src = Source(id: "src_a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
+        try catalog.upsertSources([src])
+        let ser = Series(id: "src_a:series:1", sourceID: src.id, title: "A")
+        let vol = Volume(id: "src_a:work:v1", sourceID: src.id, seriesID: ser.id, title: "V1", remoteWorkID: 1)
+        try catalog.upsertCatalog(sourceID: src.id, series: [ser], volumes: [vol])
+
+        // 1. Overlapping recordCatalogClears with floor 0 must not overwrite a clear learned at seqFloor 0.
+        try store.recordServerClearKnown(volumeID: vol.id, sourceID: src.id, clearID: "c1", seqFloor: 0)
+        #expect(try store.fetchKnownClear(volumeID: vol.id) == "c1")
+        let seqAfterC1 = try store.fetchKnownClearSequences(forSourceID: src.id)[vol.id] ?? 0
+        #expect(seqAfterC1 >= 1)
+        try store.recordCatalogClears(
+            [(volumeID: vol.id, clearID: "c0-stale")],
+            sourceID: src.id,
+            seqFloors: [:]
+        )
+        #expect(try store.fetchKnownClear(volumeID: vol.id) == "c1")
+
+        // 2. maxConfirmedSaveSequence reflects position_known_clears.seq even with no confirmed saves.
+        let beforeOwnUnread = try store.maxConfirmedSaveSequence(volumeID: vol.id)
+        #expect(beforeOwnUnread == seqAfterC1)
+        try store.applyOwnUnreadClear(volumeID: vol.id, sourceID: src.id, clearID: "c2-own")
+        let afterOwnUnread = try store.maxConfirmedSaveSequence(volumeID: vol.id)
+        #expect(afterOwnUnread > beforeOwnUnread)
+
+        // 3. Stale clear carrying pre-mark seqFloor is rejected; a fresh observation carrying the new floor advances.
+        try store.recordServerClearKnown(volumeID: vol.id, sourceID: src.id, clearID: "c-stale", seqFloor: beforeOwnUnread)
+        #expect(try store.fetchKnownClear(volumeID: vol.id) == "c2-own")
+        try store.recordServerClearKnown(volumeID: vol.id, sourceID: src.id, clearID: "c3-newer", seqFloor: afterOwnUnread)
+        #expect(try store.fetchKnownClear(volumeID: vol.id) == "c3-newer")
+        #expect(try store.maxConfirmedSaveSequence(volumeID: vol.id) > afterOwnUnread)
+    }
+
+    @Test func testRecordCatalogClearsBumpsSeqSoOverlappingZeroFloorCannotRegress() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let store = ProgressStore(database: db)
+
+        let src = Source(id: "src_a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
+        try catalog.upsertSources([src])
+        let ser = Series(id: "src_a:series:1", sourceID: src.id, title: "A")
+        let vol = Volume(id: "src_a:work:v1", sourceID: src.id, seriesID: ser.id, title: "V1", remoteWorkID: 1)
+        try catalog.upsertCatalog(sourceID: src.id, series: [ser], volumes: [vol])
+
+        try store.recordCatalogClears(
+            [(volumeID: vol.id, clearID: "c-first")],
+            sourceID: src.id,
+            seqFloors: [:]
+        )
+        #expect(try store.fetchKnownClear(volumeID: vol.id) == "c-first")
+        let seqAfterFirst = try store.fetchKnownClearSequences(forSourceID: src.id)[vol.id] ?? 0
+        #expect(seqAfterFirst >= 1)
+
+        // An overlapping refresh with floor 0 must not regress the clear just stored.
+        try store.recordCatalogClears(
+            [(volumeID: vol.id, clearID: "c-stale")],
+            sourceID: src.id,
+            seqFloors: [:]
+        )
+        #expect(try store.fetchKnownClear(volumeID: vol.id) == "c-first")
+    }
+
+    @Test func testAddKnownSaveToPendingTurnMergesValidClearID() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let store = ProgressStore(database: db)
+
+        let src = Source(id: "src_a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
+        try catalog.upsertSources([src])
+        let ser = Series(id: "src_a:series:1", sourceID: src.id, title: "A")
+        let vol = Volume(id: "src_a:work:v1", sourceID: src.id, seriesID: ser.id, title: "V1", remoteWorkID: 1)
+        try catalog.upsertCatalog(sourceID: src.id, series: [ser], volumes: [vol])
+
+        try store.saveProgress(
+            ReadingProgress(volumeID: vol.id, editionKey: "raw", pageIndex: 10, totalPages: 20, isCompleted: false),
+            needsSync: true,
+            metadata: PendingProgressSaveMetadata(saveID: "p1", turnKnew: [:], saveSeq: 1, knewClear: nil)
+        )
+
+        // Adding a new save and valid clear updates both fields.
+        try store.addKnownSaveToPendingTurn(
+            volumeID: vol.id,
+            editionKey: "raw",
+            knownEditionKey: "raw",
+            knownSaveID: "s1",
+            knownClearID: "c1"
+        )
+        let first = try #require(try store.fetchUnsyncedStoredProgress(volumeID: vol.id, editionKey: "raw"))
+        #expect(first.metadata.turnKnew == ["raw": ["s1"]])
+        #expect(first.metadata.knewClear == "c1")
+
+        // When knownSaveID is already present, a new valid clear still updates knewClear.
+        try store.addKnownSaveToPendingTurn(
+            volumeID: vol.id,
+            editionKey: "raw",
+            knownEditionKey: "raw",
+            knownSaveID: "s1",
+            knownClearID: "c2"
+        )
+        let second = try #require(try store.fetchUnsyncedStoredProgress(volumeID: vol.id, editionKey: "raw"))
+        #expect(second.metadata.turnKnew == ["raw": ["s1"]])
+        #expect(second.metadata.knewClear == "c2")
+
+        // Nil and invalid clear ids leave existing knewClear untouched.
+        try store.addKnownSaveToPendingTurn(
+            volumeID: vol.id,
+            editionKey: "raw",
+            knownEditionKey: "raw",
+            knownSaveID: "s2",
+            knownClearID: nil
+        )
+        try store.addKnownSaveToPendingTurn(
+            volumeID: vol.id,
+            editionKey: "raw",
+            knownEditionKey: "raw",
+            knownSaveID: "s2",
+            knownClearID: "bad id!"
+        )
+        let third = try #require(try store.fetchUnsyncedStoredProgress(volumeID: vol.id, editionKey: "raw"))
+        #expect(third.metadata.turnKnew == ["raw": ["s1", "s2"]])
+        #expect(third.metadata.knewClear == "c2")
+    }
 }

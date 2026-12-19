@@ -41,7 +41,7 @@ import {
 } from './bookImageLoading'
 import { Account } from './Account'
 import {
-  getProgressPositions,
+  getProgressState,
   lookUpAt,
   lookUpWord,
   OPENING_SAVE_WAIT_MS,
@@ -439,6 +439,7 @@ interface ConflictBannerState {
   copy: ConflictOfferCopy
   offered: ServerPosition
   answer: readonly ServerPosition[]
+  cleared?: string
   refusedEdition: string
   saveSession: PositionSaveSession
 }
@@ -1669,22 +1670,25 @@ export function BookReader({
     // bound, for the reason `App.tsx`'s `STARTUP_PORTS` gives: a book left
     // and reopened at once flushed its place as it left.
     const progressRead = progressSavedWithin(OPENING_SAVE_WAIT_MS)
-      .then(() => getProgressPositions(work))
+      .then(() => getProgressState(work))
       .then(
         (
-          positions,
+          state,
         ): {
           positions: ServerPosition[]
+          cleared?: string
           failed: boolean
           authError?: Unauthenticated
         } => ({
-          positions,
+          positions: state.positions,
+          ...(state.cleared !== undefined ? { cleared: state.cleared } : {}),
           failed: false,
         }),
         (
           err: unknown,
         ): {
           positions: ServerPosition[]
+          cleared?: string
           failed: boolean
           authError?: Unauthenticated
         } =>
@@ -1697,7 +1701,7 @@ export function BookReader({
       .then(([loaded, read]) => {
         if (!live) return
         if (read.authError) throw read.authError
-        const { positions, failed: progressFailed } = read
+        const { positions, cleared, failed: progressFailed } = read
         const saved = positions[0]
         const resumed = saved && Object.hasOwn(loaded.editions, saved.edition)
         const carried =
@@ -1747,15 +1751,19 @@ export function BookReader({
           sameEdition &&
           opening.block === saved.slot
         if (positions.length === 0) {
-          posSession.seed(positions, { kind: 'none' })
+          posSession.seed(positions, { kind: 'none' }, cleared)
         } else if (landedAtStored) {
-          posSession.seed(positions, { kind: 'atIndex', index: 0 })
+          posSession.seed(positions, { kind: 'atIndex', index: 0 }, cleared)
         } else {
-          posSession.seed(positions, {
-            kind: 'onScreenOnly',
-            isOnScreen: (p) =>
-              p.edition === opening.edition && p.slot === opening.block,
-          })
+          posSession.seed(
+            positions,
+            {
+              kind: 'onScreenOnly',
+              isOnScreen: (p) =>
+                p.edition === opening.edition && p.slot === opening.block,
+            },
+            cleared,
+          )
         }
         saveSessionRef.current = posSession
         clearConflictBanner()
@@ -1878,6 +1886,9 @@ export function BookReader({
           ...(prepared.wire.knew !== undefined
             ? { knew: prepared.wire.knew }
             : {}),
+          ...(prepared.wire.knew_clear !== undefined
+            ? { knew_clear: prepared.wire.knew_clear }
+            : {}),
         }
         try {
           const result = opts.afterPending
@@ -1892,6 +1903,7 @@ export function BookReader({
             prepared,
             result.positions,
             isBookPositionOnScreen,
+            result.cleared,
           )
           switch (conflict.kind) {
             case 'ignore':
@@ -1939,7 +1951,7 @@ export function BookReader({
               clearUnconfirmedFinish()
               const currentBook = bookRef.current
               if (!currentBook) return
-              const { offered, answer } = conflict
+              const { offered, answer, cleared } = conflict
               const offeredEdition = Object.hasOwn(
                 currentBook.editions,
                 offered.edition,
@@ -1974,12 +1986,18 @@ export function BookReader({
                   ...existing,
                   offered,
                   answer,
+                  cleared,
                   refusedEdition: prepared.edition,
                   saveSession,
                 }
                 conflictBannerRef.current = nextState
                 setConflictBanner(nextState)
-                saveSession.markOfferDrawn(offered, answer, prepared.edition)
+                saveSession.markOfferDrawn(
+                  offered,
+                  answer,
+                  prepared.edition,
+                  cleared,
+                )
                 return
               }
               const host = text.current
@@ -2004,6 +2022,7 @@ export function BookReader({
                 copy,
                 offered,
                 answer,
+                cleared,
                 refusedEdition: prepared.edition,
                 saveSession,
               }
@@ -4782,6 +4801,7 @@ export function BookReader({
               conflictBanner.offered,
               conflictBanner.answer,
               conflictBanner.refusedEdition,
+              conflictBanner.cleared,
             )
           }}
         />

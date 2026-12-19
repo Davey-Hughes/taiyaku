@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_one() {
-    assert_eq!(SCHEMA_VERSION, 51);
+fn the_schema_version_is_fifty_two() {
+    assert_eq!(SCHEMA_VERSION, 52);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -6471,5 +6471,55 @@ fn migration_51_adds_chapter_split_columns_and_placement_table() {
         ),
         [[r#"Text("c-2")"#, r#"Text("Alpha")"#, "Real(2.0)", "Null"]],
         "deleting user clears placed_by to NULL while preserving the hand placement"
+    );
+}
+
+#[test]
+fn progress_clear_cascades_on_work_and_user_delete() {
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    migrate_with(&conn, &MIGRATIONS[..51]).expect("migrates to 51");
+    conn.execute_batch(
+        "INSERT INTO user (id, name, password_hash) VALUES (10, 'reader-a', '!');
+         INSERT INTO user (id, name, password_hash) VALUES (11, 'reader-b', '!');
+         INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (20, 'k-20', 'w-20', 'Work 20', 'ltr', 'en'),
+                (21, 'k-21', 'w-21', 'Work 21', 'ltr', 'en');",
+    )
+    .expect("seeds schema-51 rows");
+
+    migrate(&conn).expect("migrates to 52");
+    assert_eq!(version(&conn).expect("reads the version"), 52);
+    assert_eq!(
+        columns_of(&conn, "progress_clear"),
+        ["user_id", "work_id", "clear_id"]
+    );
+
+    conn.execute_batch(
+        "INSERT INTO progress_clear (user_id, work_id, clear_id) VALUES
+           (10, 20, 'c1'),
+           (10, 21, 'c2'),
+           (11, 20, 'c3');",
+    )
+    .expect("inserts progress_clear rows");
+
+    conn.execute("DELETE FROM work WHERE id = 20", [])
+        .expect("deletes work 20");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT user_id, work_id, clear_id FROM progress_clear ORDER BY user_id, work_id"
+        ),
+        [["Integer(10)", "Integer(21)", r#"Text("c2")"#]]
+    );
+
+    conn.execute("DELETE FROM user WHERE id = 10", [])
+        .expect("deletes user 10");
+    assert!(
+        rows_of(
+            &conn,
+            "SELECT user_id, work_id, clear_id FROM progress_clear"
+        )
+        .is_empty(),
+        "deleting user cascades to progress_clear"
     );
 }

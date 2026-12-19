@@ -66,7 +66,7 @@ use taiyaku_core::{
     TruthEdition, TruthRegion,
 };
 
-use crate::saves::{self, Knew, SaveId, Verdict};
+use crate::saves::{self, Knew, KnewClear, SaveId, Verdict};
 use crate::{EndObservation, Note, Notes, Position, Progress, Region, TextRange};
 
 // --- progress ----------------------------------------------------------
@@ -256,6 +256,25 @@ pub fn put_progress_in(
     put_progress_at(conn, work_id, user_id, progress, None, numbering)
 }
 
+/// The latest mark-as-unread clear id recorded for `(user_id, work_id)`, if any.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+pub fn progress_clear_in(
+    conn: &Connection,
+    work_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT clear_id FROM progress_clear WHERE user_id = ?1 AND work_id = ?2",
+        params![user_id, work_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("reading progress clear for work {work_id}, user {user_id}: {e}"))
+}
+
 /// Record where a reader got to, at the time the caller names.
 ///
 /// An upsert on `(user_id, work_id, edition)`: it does not touch
@@ -346,7 +365,7 @@ pub(crate) fn progress_anchor(
 
 /// SQL for the id of a save that sent none. Never NULL: a position without an
 /// id counts as known ([`saves::judge`]), so any save could replace it.
-const RANDOM_SAVE_ID: &str = "lower(hex(randomblob(16)))";
+pub(crate) const RANDOM_SAVE_ID: &str = "lower(hex(randomblob(16)))";
 
 /// The row takes the id `save`, or a random one for a save that sent none.
 #[expect(clippy::too_many_arguments)]
@@ -636,23 +655,24 @@ pub enum Put<'a> {
 pub enum Checked {
     /// The stored position is this save's, under its id if it sent one.
     Stored,
-    /// Nothing was written. The client did not know what is stored, or a save
-    /// that sent no list was overtaken, or the row of a [`Put::SamePage`] names
-    /// another page by now or is gone, whatever the client knew. These are the
-    /// positions the account is shown, newest first.
-    Refused(Vec<Position>),
+    /// Nothing was written. The client did not know what is stored or the
+    /// active mark-as-unread clear, or a save that sent no list was overtaken,
+    /// or the row of a [`Put::SamePage`] names another page by now or is gone,
+    /// whatever the client knew. These are the positions the account is shown,
+    /// newest first, and the active clear id when one exists.
+    Refused {
+        positions: Vec<Position>,
+        cleared: Option<String>,
+    },
 }
 
-/// Record where a reader got to, for a save that sent its id or the ids it
-/// knew, unless [`saves::judge`], or [`saves::judge_unlisted`] without `knew`,
-/// refuses it, or the row of a [`Put::SamePage`] names another page or is gone.
+/// Record where a reader got to for a save with an id, `knew`, or `knew_clear`,
+/// unless [`saves::judge`]/[`saves::judge_unlisted`] refuses it or a
+/// [`Put::SamePage`] row moved or disappeared.
 ///
-/// `shown` reads the positions `GET` would show the account, newest first, in
-/// the write transaction: an earlier read could miss a save that landed since.
-/// Only these are held against `knew`, as a refusal over a hidden row could not
-/// name it and would not end. An overtaken save's ends with its next send.
-///
-/// A save that writes nothing records no arrival, so an older one still lands.
+/// `shown` and `cleared` are read inside the write transaction so refusal
+/// matches `GET` for that snapshot and hidden rows never trap a client. A
+/// refused or landed save records no arrival, so an older one still lands.
 ///
 /// # Errors
 ///
@@ -668,6 +688,7 @@ pub fn put_checked_progress(
     put: Put<'_>,
     save: Option<&SaveId>,
     knew: Option<&Knew>,
+    knew_clear: Option<&KnewClear>,
     numbering: Numbering<'_>,
     shown: impl FnOnce(&Transaction<'_>) -> Result<Vec<Position>, String>,
     observe: impl FnOnce(
@@ -679,18 +700,34 @@ pub fn put_checked_progress(
         .begin(conn)
         .map_err(|e| format!("starting a progress write for work {work_id}: {e}"))?;
     let positions = shown(&held.tx)?;
+    let cleared = progress_clear_in(&held.tx, work_id, user_id)?;
     let edition = match put {
         Put::Place(progress) => &progress.edition,
         Put::SamePage { edition, .. } => edition,
     };
     let overtaken = held.superseded(user_id, work_id, arrival);
     let verdict = match knew {
-        Some(knew) => saves::judge(&positions, edition, save, knew, overtaken),
-        None => saves::judge_unlisted(&positions, edition, save, overtaken),
+        Some(knew) => saves::judge(
+            &positions,
+            cleared.as_deref(),
+            edition,
+            save,
+            knew,
+            knew_clear,
+            overtaken,
+        ),
+        None => saves::judge_unlisted(
+            &positions,
+            cleared.as_deref(),
+            edition,
+            save,
+            knew_clear,
+            overtaken,
+        ),
     };
     match verdict {
         Verdict::Landed => return Ok(Checked::Stored),
-        Verdict::Refuse => return Ok(Checked::Refused(positions)),
+        Verdict::Refuse => return Ok(Checked::Refused { positions, cleared }),
         Verdict::Write => {}
     }
     match put {
@@ -699,7 +736,7 @@ pub fn put_checked_progress(
         )?,
         Put::SamePage { edition, at } => {
             if !put_save_id(&held.tx, work_id, user_id, edition, at, save)? {
-                return Ok(Checked::Refused(positions));
+                return Ok(Checked::Refused { positions, cleared });
             }
         }
     }

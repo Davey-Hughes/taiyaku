@@ -6668,3 +6668,25 @@ fn move_edition_keeps_target_custom_cover_on_conflict_without_refusing() {
     );
     assert_eq!(moved.superseded_custom_covers, vec!["guest-en".to_string()]);
 }
+
+#[test]
+fn absorb_drops_source_progress_clear_without_poisoning_target() {
+    let (conn, from, into) = folded_pair();
+    conn.execute(
+        "INSERT INTO progress_clear (user_id, work_id, clear_id) VALUES (1, ?1, 'from-clear')",
+        [from],
+    )
+    .expect("plants clear on source work");
+
+    folded(&conn, from, into);
+
+    assert_eq!(
+        crate::state::progress_clear_in(&conn, into, 1).expect("reads target clear"),
+        None,
+        "folding must not carry progress_clear onto the target work"
+    );
+    let remaining: i64 = conn
+        .query_row("SELECT count(*) FROM progress_clear", [], |r| r.get(0))
+        .expect("counts remaining clears");
+    assert_eq!(remaining, 0, "deleting source work cascades progress_clear");
+}

@@ -92,6 +92,8 @@ pub fn prepare(
 /// Apply the prepared mark in one transaction, skipping works with a newer
 /// committed arrival. `verify` checks already prepared EPUB evidence against
 /// the given scan facts; it must not open or decode files under the write lock.
+/// Returns the shared clear id written to `progress_clear` when
+/// [`Action::Unread`] updates at least one target work, or `None` otherwise.
 ///
 /// # Errors
 ///
@@ -103,7 +105,7 @@ pub fn apply(
     arrival: Arrival,
     prepared: &Prepared,
     verify: impl Fn(&BookInput) -> bool,
-) -> Result<(), MarkError> {
+) -> Result<Option<String>, MarkError> {
     let user = prepared.user;
     let held = order
         .begin(conn)
@@ -115,7 +117,7 @@ pub fn apply(
         .filter(|&work| held.superseded(user, work, arrival))
         .collect();
     if skip.len() == prepared.targets.len() {
-        return Ok(());
+        return Ok(None);
     }
 
     let current = resolve(
@@ -140,18 +142,36 @@ pub fn apply(
         return Err(MarkError::Changed);
     }
 
+    let clear_id = if prepared.action == Action::Unread && !current.targets.is_empty() {
+        Some(
+            held.tx
+                .query_row(&format!("SELECT {}", state::RANDOM_SAVE_ID), [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| MarkError::Store(format!("generating a clear id: {e}")))?,
+        )
+    } else {
+        None
+    };
+
     for target in &current.targets {
-        write_target(&held.tx, user, target)?;
+        write_target(&held.tx, user, target, clear_id.as_deref())?;
     }
     held.commit(
         user,
         arrival,
         current.targets.iter().map(|target| target.work),
     )
-    .map_err(|e| MarkError::Store(format!("committing a mark for user {user}: {e}")))
+    .map_err(|e| MarkError::Store(format!("committing a mark for user {user}: {e}")))?;
+    Ok(clear_id)
 }
 
-fn write_target(tx: &Transaction<'_>, user: i64, target: &Target) -> Result<(), MarkError> {
+fn write_target(
+    tx: &Transaction<'_>,
+    user: i64,
+    target: &Target,
+    clear_id: Option<&str>,
+) -> Result<(), MarkError> {
     let work = target.work;
     let Some(read) = &target.read else {
         tx.execute(
@@ -161,6 +181,21 @@ fn write_target(tx: &Transaction<'_>, user: i64, target: &Target) -> Result<(), 
         .map_err(|e| {
             MarkError::Store(format!(
                 "clearing progress for work {work}, user {user}: {e}"
+            ))
+        })?;
+        // Record the tombstone even when no progress row existed so offline
+        // reads on another device cannot undo the mark.
+        let clear_id =
+            clear_id.ok_or_else(|| MarkError::Store("missing clear id for unread mark".into()))?;
+        tx.execute(
+            "INSERT INTO progress_clear (user_id, work_id, clear_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_id, work_id) DO UPDATE SET clear_id = excluded.clear_id",
+            params![user, work, clear_id],
+        )
+        .map_err(|e| {
+            MarkError::Store(format!(
+                "recording progress clear for work {work}, user {user}: {e}"
             ))
         })?;
         return Ok(());

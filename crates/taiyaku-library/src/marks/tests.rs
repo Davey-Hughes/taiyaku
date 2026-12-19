@@ -428,7 +428,13 @@ fn changed_grant_or_series_membership_refuses_the_batch() {
     assert_eq!(state::progress(&conn, work, 2).unwrap(), before);
     conn.execute("UPDATE work SET series_id = NULL WHERE id = ?1", [second])
         .unwrap();
-    assert_eq!(apply(), Ok(()));
+    let clear_id = apply()
+        .expect("unread mark applies")
+        .expect("unread mark returns a clear id");
+    assert_eq!(
+        state::progress_clear_in(&conn, work, 2).unwrap().as_deref(),
+        Some(clear_id.as_str())
+    );
 }
 
 #[test]
@@ -470,7 +476,7 @@ fn epub_proof_requires_verification_of_the_current_revision() {
     assert!(state::progress(&conn, work, 1).unwrap().is_empty());
     conn.execute_batch("UPDATE member SET pages = 2; UPDATE scan_entry SET pages = 2;")
         .unwrap();
-    assert_eq!(apply(|input| input.block_count == 2), Ok(()));
+    assert_eq!(apply(|input| input.block_count == 2), Ok(None));
     let positions = state::progress(&conn, work, 1).unwrap();
     assert_eq!(positions[0].slot, 1);
     assert_eq!(
@@ -962,15 +968,17 @@ fn a_save_overtaken_by_a_mark_is_refused() {
             }),
             Some(&SaveId::try_from("p1".to_string()).unwrap()),
             knew,
+            None,
             Numbering::Store,
             |tx| state::progress_anchored_for_reader(tx, work, 1, Numbering::Store, &Access::Every),
             |_, _| Ok(None),
         )
         .unwrap();
 
-        let Checked::Refused(positions) = answer else {
+        let Checked::Refused { positions, cleared } = answer else {
             panic!("{case}: the save was stored over the mark");
         };
+        assert_eq!(cleared.is_some(), action == Action::Unread, "{case}");
         assert_eq!(
             positions.first().map(|p| p.edition.as_str()),
             left,
@@ -987,4 +995,108 @@ fn a_save_overtaken_by_a_mark_is_refused() {
             positions.len()
         );
     }
+}
+
+#[test]
+fn unread_records_and_replaces_clear_id_even_when_empty_and_read_leaves_it_alone() {
+    let (library, ..) = browse::tests::two_root_library();
+    let conn = library.conn();
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .unwrap();
+    assert!(state::progress(&conn, work, 1).unwrap().is_empty());
+    assert_eq!(state::progress_clear_in(&conn, work, 1).unwrap(), None);
+
+    let first_unread = on_works(&conn, 1, vec![work], Action::Unread);
+    let first_clear = apply(
+        &conn,
+        library.progress_order(),
+        Arrival::next(),
+        &first_unread,
+        |_| unreachable!(),
+    )
+    .unwrap()
+    .expect("unread returns a clear id");
+    assert_eq!(
+        state::progress_clear_in(&conn, work, 1).unwrap().as_deref(),
+        Some(first_clear.as_str())
+    );
+    assert!(
+        SaveId::try_from(first_clear.clone()).is_ok(),
+        "clear id uses SaveId grammar: {first_clear:?}"
+    );
+
+    let read = on_works(&conn, 1, vec![work], Action::Read);
+    let read_clear = apply(
+        &conn,
+        library.progress_order(),
+        Arrival::next(),
+        &read,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(read_clear, None);
+    assert_eq!(
+        state::progress_clear_in(&conn, work, 1).unwrap().as_deref(),
+        Some(first_clear.as_str())
+    );
+
+    let second_unread = on_works(&conn, 1, vec![work], Action::Unread);
+    let second_clear = apply(
+        &conn,
+        library.progress_order(),
+        Arrival::next(),
+        &second_unread,
+        |_| unreachable!(),
+    )
+    .unwrap()
+    .expect("second unread returns a new clear id");
+    assert_ne!(second_clear, first_clear);
+    assert_eq!(
+        state::progress_clear_in(&conn, work, 1).unwrap().as_deref(),
+        Some(second_clear.as_str())
+    );
+    assert_eq!(state::progress_clear_in(&conn, work, 2).unwrap(), None);
+}
+
+#[test]
+fn unread_skips_superseded_works_without_writing_progress_clear() {
+    let (library, ..) = browse::tests::two_root_library();
+    let conn = library.conn();
+    let [first, second] = add_second_work(&conn);
+    let (mark, later) = (Arrival::next(), Arrival::next());
+
+    let prepared_all = on_works(&conn, 1, vec![first, second], Action::Unread);
+    assert_eq!(
+        save(&conn, &library, later, first, 1, "en", 0),
+        Landed::Written
+    );
+    let clear_id = apply(
+        &conn,
+        library.progress_order(),
+        mark,
+        &prepared_all,
+        |_| unreachable!(),
+    )
+    .unwrap()
+    .expect("remaining work receives a clear id");
+    assert_eq!(state::progress_clear_in(&conn, first, 1).unwrap(), None);
+    assert_eq!(
+        state::progress_clear_in(&conn, second, 1)
+            .unwrap()
+            .as_deref(),
+        Some(clear_id.as_str())
+    );
+
+    let prepared_only_first = on_works(&conn, 1, vec![first], Action::Unread);
+    let skipped = apply(
+        &conn,
+        library.progress_order(),
+        mark,
+        &prepared_only_first,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(skipped, None);
+    assert_eq!(state::progress_clear_in(&conn, first, 1).unwrap(), None);
 }

@@ -613,7 +613,8 @@ final class ReaderProgressSession {
                         offeredPosition: server,
                         offeredSaveID: saveID,
                         answerPositions: answerEntries,
-                        seqFloor: preparation.observationSeqFloor
+                        seqFloor: preparation.observationSeqFloor,
+                        offeredClearedID: preparation.remoteClearedID
                     )
                     deliverCheckedOffer(offer)
                 } else {

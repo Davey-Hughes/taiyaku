@@ -7897,3 +7897,68 @@ fn listing_a_series_with_finished_works_is_o85_statement_invariant() {
         "series grid with finished works must not scale statement count with works"
     );
 }
+
+#[test]
+fn work_card_cleared_tracks_unread_without_extra_statements() {
+    let (library, ..) = two_root_library();
+    let conn = library.conn();
+    let work_row: (i64, String) = conn
+        .query_row("SELECT id, slug FROM work", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("one work");
+    let (work_id, slug) = work_row;
+
+    let (before_stmts, before) =
+        count_statements(|| work(&conn, &Access::Every, 1, &slug).expect("work"));
+    assert_eq!(before.expect("visible").card.cleared, None);
+
+    let prepared = crate::marks::prepare(
+        &conn,
+        1,
+        None,
+        &crate::marks::Selection {
+            works: vec![work_id],
+            series: vec![],
+        },
+        crate::marks::Action::Unread,
+    )
+    .expect("prepare unread");
+    let clear_id = crate::marks::apply(
+        &conn,
+        library.progress_order(),
+        crate::state::Arrival::next(),
+        &prepared,
+        |_| unreachable!(),
+    )
+    .expect("apply unread")
+    .expect("unread clear id");
+
+    let (after_stmts, after) =
+        count_statements(|| work(&conn, &Access::Every, 1, &slug).expect("work"));
+    assert_eq!(after_stmts, before_stmts, "cleared adds no SQL statement");
+    assert_eq!(
+        after.expect("visible").card.cleared.as_deref(),
+        Some(clear_id.as_str())
+    );
+
+    crate::state::put_progress(
+        &conn,
+        work_id,
+        1,
+        &crate::Progress {
+            edition: "en".into(),
+            slot: 1,
+        },
+    )
+    .expect("save after clear");
+    let reread = work(&conn, &Access::Every, 1, &slug)
+        .expect("work")
+        .expect("visible");
+    assert_eq!(
+        reread.card.cleared.as_deref(),
+        Some(clear_id.as_str()),
+        "progress write preserves WorkCard.cleared"
+    );
+    assert!(!reread.card.unread);
+}

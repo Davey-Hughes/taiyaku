@@ -107,6 +107,7 @@ public struct CatalogStore: Sendable {
             )
             for table in [
                 "position_known_saves",
+                "position_known_clears",
                 "pending_position_offers",
                 "taiyaku_edition_layouts",
                 "pending_library_marks",

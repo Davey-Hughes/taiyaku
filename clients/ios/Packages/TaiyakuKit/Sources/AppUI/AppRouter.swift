@@ -709,6 +709,8 @@ public struct TaiyakuReaderPreparation: Sendable {
     public let unmappedEditionKeys: Set<String>
     /// Ordered server positions returned by `GET /api/works/{slug}/progress` (newest first).
     public let remotePositions: [TaiyakuPositionDTO]
+    /// Optional active server clear id returned by `GET /api/works/{slug}/progress`.
+    public let remoteClearedID: String?
     /// `true` when the server supports checked position saves (`save` ids on positions).
     public let usesCheckedSaves: Bool
     /// Persisted/detected conflict offers keyed by the edition whose waiting turn conflicted.
@@ -757,6 +759,7 @@ public struct TaiyakuReaderPreparation: Sendable {
         didReadServerPositions: Bool,
         unmappedEditionKeys: Set<String>,
         remotePositions: [TaiyakuPositionDTO] = [],
+        remoteClearedID: String? = nil,
         usesCheckedSaves: Bool = false,
         pendingOffersByEdition: [String: PendingPositionOffer] = [:],
         observationSeqFloor: Int64 = 0
@@ -773,6 +776,7 @@ public struct TaiyakuReaderPreparation: Sendable {
         self.didReadServerPositions = didReadServerPositions
         self.unmappedEditionKeys = unmappedEditionKeys
         self.remotePositions = remotePositions
+        self.remoteClearedID = remoteClearedID
         self.usesCheckedSaves = usesCheckedSaves
         self.pendingOffersByEdition = pendingOffersByEdition
         self.observationSeqFloor = observationSeqFloor
@@ -2747,6 +2751,7 @@ public final class AppEnvironment {
                 await flushPendingLibraryMarks(forSourceID: source.id)
                 guard isStillCurrent() else { return }
             }
+            let clearSeqFloors = (try? progressStore.fetchKnownClearSequences(forSourceID: source.id)) ?? [:]
             guard let hydrated = try await client.fetchSeriesVolumes(
                 sourceID: source.id,
                 remoteSeriesID: remoteSeriesID,
@@ -2766,6 +2771,13 @@ public final class AppEnvironment {
             let delta = (try? progressStore.reconcileServerReadStates(
                 hydrated.volumes.map { ($0.id, $0.serverReadState) }
             )) ?? ProgressStore.ReconciledProgressDelta()
+            if !hydrated.clearedByVolumeID.isEmpty {
+                try? progressStore.recordCatalogClears(
+                    hydrated.clearedByVolumeID.map { (volumeID: $0.key, clearID: $0.value) },
+                    sourceID: source.id,
+                    seqFloors: clearSeqFloors
+                )
+            }
             removeUnshownPositions(for: delta.deletedEditions)
             let pendingSeriesIDs = (try? catalogStore.fetchSeriesIDsWithPendingLibraryMarks(sourceID: source.id)) ?? []
             let unsyncedVolumeIDs = Set(((try? progressStore.fetchUnsyncedStoredProgress()) ?? []).map(\.progress.volumeID))
@@ -2907,6 +2919,7 @@ public final class AppEnvironment {
                     credentials: credentials(for: source)?.taiyakuCredentials,
                     session: customURLSession
                 )
+                let clearSeqFloors = (try? progressStore.fetchKnownClearSequences(forSourceID: source.id)) ?? [:]
                 let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
                 try checkUnchanged(source, since: revision)
                 try await catalogStore.upsertTaiyakuCatalog(
@@ -2927,6 +2940,13 @@ public final class AppEnvironment {
                 let delta = (try? progressStore.reconcileServerReadStates(
                     snapshot.volumes.map { ($0.id, $0.serverReadState) }
                 )) ?? ProgressStore.ReconciledProgressDelta()
+                if !snapshot.clearedByVolumeID.isEmpty {
+                    try? progressStore.recordCatalogClears(
+                        snapshot.clearedByVolumeID.map { (volumeID: $0.key, clearID: $0.value) },
+                        sourceID: source.id,
+                        seqFloors: clearSeqFloors
+                    )
+                }
                 removeUnshownPositions(for: delta.deletedEditions)
                 var seriesToRecalculate = (try? catalogStore.fetchSeriesIDsWithPendingLibraryMarks(sourceID: source.id)) ?? []
                 let unsyncedVolumeIDs = Set(((try? progressStore.fetchUnsyncedStoredProgress()) ?? []).map(\.progress.volumeID))
@@ -3718,13 +3738,15 @@ public final class AppEnvironment {
             let saveID = PositionSaveID.generate()
             let saveSeq = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? 0
             let turnKnew = (try? progressStore.buildTurnKnew(volumeID: progress.volumeID)) ?? [:]
+            let knewClear = (try? progressStore.fetchKnownClear(volumeID: progress.volumeID)) ?? nil
             let anchor = captureMemberPageAnchor(for: progress)
             metadata = PendingProgressSaveMetadata(
                 saveID: saveID,
                 turnKnew: turnKnew,
                 mayHaveArrived: mayHaveArrived,
                 anchor: anchor,
-                saveSeq: saveSeq
+                saveSeq: saveSeq,
+                knewClear: knewClear
             )
         }
 
@@ -4215,7 +4237,14 @@ public final class AppEnvironment {
         }
 
         switch sendResult {
-        case .success(.applied):
+        case .success(.applied(let clearID)):
+            if mark.action == .unread, let clearID {
+                try? progressStore.applyOwnUnreadClear(
+                    volumeID: mark.volumeID,
+                    sourceID: source.id,
+                    clearID: clearID
+                )
+            }
             _ = try? catalogStore.deletePendingLibraryMark(
                 volumeID: mark.volumeID,
                 ifUpdatedAtAtMost: mark.updatedAt,
@@ -4635,9 +4664,9 @@ public final class AppEnvironment {
 
         if !skipPrePutReconcile && reconcilingFirst {
             let preFetchConfirmedSeq = (try? progressStore.maxConfirmedSaveSequence(volumeID: progress.volumeID)) ?? 0
-            let positions: [TaiyakuPositionDTO]
+            let remoteState: TaiyakuProgressState
             do {
-                positions = try await fetchPositions(of: progress.volumeID, slug: slug, client: client)
+                remoteState = try await fetchProgressState(of: progress.volumeID, slug: slug, client: client)
             } catch {
                 guard sessionEpoch(for: source.id) == expectedEpoch else {
                     return .done(adoptedServerPosition: false)
@@ -4648,13 +4677,14 @@ public final class AppEnvironment {
                 }
                 return Self.isConnectionFailure(error) ? .unreachable : .done(adoptedServerPosition: false)
             }
+            let positions = remoteState.positions
             guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
                 return .done(adoptedServerPosition: false)
             }
             if positions.contains(where: { $0.save == nil }) {
                 oldServerSources.insert(source.id)
                 checkedSaveSources.remove(source.id)
-            } else if !positions.isEmpty {
+            } else if !positions.isEmpty || remoteState.cleared != nil {
                 checkedSaveSources.insert(source.id)
                 oldServerSources.remove(source.id)
             }
@@ -4729,7 +4759,8 @@ public final class AppEnvironment {
                             offeredPosition: remote,
                             offeredSaveID: serverSave,
                             answerPositions: answerEntries,
-                            seqFloor: preFetchConfirmedSeq
+                            seqFloor: preFetchConfirmedSeq,
+                            offeredClearedID: remoteState.cleared
                         ))
                     }
                     return .done(adoptedServerPosition: false)
@@ -4815,6 +4846,10 @@ public final class AppEnvironment {
         let saveToSend = metadata.saveID
         let includeKnew = useCheckedSaves && !isOldServer && !(progress.isCompleted && !metadata.mayHaveArrived)
         let knewToSend: PositionSaveKnewMap? = includeKnew ? (metadata.turnKnew ?? [:]) : nil
+        let includeKnewClear = useCheckedSaves && !isOldServer
+        let knewClearToSend: KnewClearWire = includeKnewClear
+            ? (metadata.knewClear.map(KnewClearWire.id) ?? .null)
+            : .absent
 
         guard let payload = detail.progressPayload(
             editionKey: progress.editionKey,
@@ -4823,7 +4858,8 @@ public final class AppEnvironment {
             bookProgress: progress.bookLocator?.bookProgress,
             anchorOverride: anchorOverride,
             save: saveToSend,
-            knew: knewToSend
+            knew: knewToSend,
+            knewClear: knewClearToSend
         ) else {
             if !hasMoved(source), sessionEpoch(for: source.id) == expectedEpoch {
                 clearNeedsSyncForPermanentFailure(progress)
@@ -4850,7 +4886,8 @@ public final class AppEnvironment {
                 detail: detail,
                 anchorOverride: anchorOverride,
                 save: saveToSend,
-                knew: knewToSend
+                knew: knewToSend,
+                knewClear: knewClearToSend
             )
             // Drop responses from a deleted source or previous credential session before mutating store state.
             guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
@@ -4911,7 +4948,8 @@ public final class AppEnvironment {
                 )
                 return .done(adoptedServerPosition: false)
 
-            case .conflict(let answer):
+            case .conflict(let state):
+                let answer = state.positions
                 sentPositions[syncKey]?.withdraw(sent)
                 if let saveID = saveToSend {
                     try? progressStore.withdrawUnconfirmedOwnSave(
@@ -4949,6 +4987,7 @@ public final class AppEnvironment {
                 }
                 return await handleCheckedSaveConflict(
                     answer: answer,
+                    cleared: state.cleared,
                     progress: progress,
                     metadata: metadata,
                     saveID: saveToSend ?? "",
@@ -5016,6 +5055,7 @@ public final class AppEnvironment {
 
     private func handleCheckedSaveConflict(
         answer: [TaiyakuPositionDTO],
+        cleared: String?,
         progress: ReadingProgress,
         metadata: PendingProgressSaveMetadata,
         saveID: String,
@@ -5113,10 +5153,12 @@ public final class AppEnvironment {
 
         let refusalCase = PositionSaveRefusalCase(
             answer: refusalPositions,
+            cleared: cleared,
             save: PositionSaveRefusalSave(
                 edition: evaluatedProgress.editionKey,
                 id: evaluatedSaveID,
-                knew: effectiveKnew
+                knew: effectiveKnew,
+                knewClear: evaluatedMetadata.knewClear
             ),
             laterOwn: context.laterOwn,
             unconfirmedOwn: context.unconfirmedOwn,
@@ -5149,6 +5191,14 @@ public final class AppEnvironment {
                 saveID: serverSave,
                 seqFloor: seqFloor
             )
+            if let cleared {
+                try? progressStore.recordServerClearKnown(
+                    volumeID: progress.volumeID,
+                    sourceID: source.id,
+                    clearID: cleared,
+                    seqFloor: seqFloor
+                )
+            }
             try? progressStore.clearPendingOffer(
                 volumeID: progress.volumeID,
                 refusedEditionKey: progress.editionKey
@@ -5182,7 +5232,8 @@ public final class AppEnvironment {
                 offeredPosition: offeredProgress,
                 offeredSaveID: serverSave,
                 answerPositions: answerEntries,
-                seqFloor: observationSeqFloor
+                seqFloor: observationSeqFloor,
+                offeredClearedID: cleared
             )
             try? progressStore.savePendingOffer(pendingOffer)
             cancelVolumeProgressSyncTasks(
@@ -5208,12 +5259,24 @@ public final class AppEnvironment {
             let newKnew = (try? progressStore.buildTurnKnew(volumeID: progress.volumeID)) ?? [:]
             let newSaveID = PositionSaveID.generate()
             let newSeq = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? (metadata.saveSeq + 1)
+            var resolvedClear: String?
+            if let cleared {
+                let clearSeqFloor = max(observationSeqFloor, metadata.saveSeq)
+                try? progressStore.recordServerClearKnown(
+                    volumeID: progress.volumeID,
+                    sourceID: source.id,
+                    clearID: cleared,
+                    seqFloor: clearSeqFloor
+                )
+                resolvedClear = (try? progressStore.fetchKnownClear(volumeID: progress.volumeID)) ?? cleared
+            }
             let updated = (try? progressStore.updatePendingTurnMetadata(
                 volumeID: progress.volumeID,
                 editionKey: progress.editionKey,
                 expectedSaveID: saveID,
                 newSaveID: newSaveID,
                 newKnew: newKnew,
+                newKnewClear: resolvedClear,
                 newSeq: newSeq,
                 mayHaveArrived: progress.isCompleted
             )) ?? false
@@ -5230,6 +5293,15 @@ public final class AppEnvironment {
             )
 
         case .drop:
+            if let cleared {
+                let clearSeqFloor = max(observationSeqFloor, metadata.saveSeq)
+                try? progressStore.recordServerClearKnown(
+                    volumeID: progress.volumeID,
+                    sourceID: source.id,
+                    clearID: cleared,
+                    seqFloor: clearSeqFloor
+                )
+            }
             try? progressStore.clearPendingOffer(
                 volumeID: progress.volumeID,
                 refusedEditionKey: progress.editionKey
@@ -5276,13 +5348,15 @@ public final class AppEnvironment {
         let newSaveID = PositionSaveID.generate()
         let newSeq = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? 0
         let newKnew = (try? progressStore.buildTurnKnew(volumeID: progress.volumeID)) ?? [:]
+        let knewClear = (try? progressStore.fetchKnownClear(volumeID: progress.volumeID)) ?? nil
         let anchor = captureMemberPageAnchor(for: progress)
         let upgraded = PendingProgressSaveMetadata(
             saveID: newSaveID,
             turnKnew: newKnew,
             mayHaveArrived: false,
             anchor: anchor,
-            saveSeq: newSeq
+            saveSeq: newSeq,
+            knewClear: knewClear
         )
         try? progressStore.saveProgress(progress, needsSync: true, metadata: upgraded)
         return upgraded
@@ -5500,16 +5574,16 @@ public final class AppEnvironment {
     ///
     /// A send that lands while they are read can be missing from them. The place before it would then look
     /// like one from another device, so they are read again.
-    private func fetchPositions(
+    private func fetchProgressState(
         of volumeID: String,
         slug: String,
         client: TaiyakuClient
-    ) async throws -> [TaiyakuPositionDTO] {
+    ) async throws -> TaiyakuProgressState {
         while true {
             let sends = confirmedSends[volumeID]
-            let positions = try await client.fetchPositions(work: slug)
+            let state = try await client.fetchProgressState(work: slug)
             if confirmedSends[volumeID] == sends {
-                return positions
+                return state
             }
         }
     }
@@ -5902,6 +5976,14 @@ public final class AppEnvironment {
             saveID: offer.offeredSaveID,
             seqFloor: seqFloor
         )
+        if let clearedID = offer.offeredClearedID {
+            try? progressStore.recordServerClearKnown(
+                volumeID: offer.volumeID,
+                sourceID: offer.sourceID,
+                clearID: clearedID,
+                seqFloor: seqFloor
+            )
+        }
         if !offer.answerPositions.isEmpty,
            !offer.answerPositions.contains(where: { $0.edition == offer.refusedEditionKey })
         {
@@ -5964,11 +6046,15 @@ public final class AppEnvironment {
 
     func recordKnownSaveAndMergeIntoPendingTurn(_ offer: PendingPositionOffer) {
         recordOfferDrawn(offer)
+        let knownClearID = offer.offeredClearedID.flatMap { _ in
+            (try? progressStore.fetchKnownClear(volumeID: offer.volumeID)) ?? offer.offeredClearedID
+        }
         try? progressStore.addKnownSaveToPendingTurn(
             volumeID: offer.volumeID,
             editionKey: offer.refusedEditionKey,
             knownEditionKey: offer.offeredPosition.editionKey,
-            knownSaveID: offer.offeredSaveID
+            knownSaveID: offer.offeredSaveID,
+            knownClearID: knownClearID
         )
     }
 
@@ -6110,7 +6196,9 @@ public final class AppEnvironment {
             expectedEpoch: expectedEpoch
         )
         guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else { return nil }
-        let positions = try? await fetchPositions(of: volume.id, slug: slug, client: client)
+        let remoteState = try? await fetchProgressState(of: volume.id, slug: slug, client: client)
+        let positions = remoteState?.positions
+        let cleared = remoteState?.cleared
 
         guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else { return nil }
         guard let hold = progressHolds[volume.id], hold.owner == owner else { return nil }
@@ -6120,12 +6208,12 @@ public final class AppEnvironment {
         if positions.contains(where: { $0.save == nil }) {
             oldServerSources.insert(source.id)
             checkedSaveSources.remove(source.id)
-        } else if !positions.isEmpty {
+        } else if !positions.isEmpty || cleared != nil {
             checkedSaveSources.insert(source.id)
             oldServerSources.remove(source.id)
         }
         let usesCheckedSaves = positions.isEmpty
-            ? checkedSaveSources.contains(source.id)
+            ? (cleared != nil || checkedSaveSources.contains(source.id))
             : positions.allSatisfy { $0.save != nil }
 
         if usesCheckedSaves {
@@ -6182,7 +6270,8 @@ public final class AppEnvironment {
                     offeredPosition: mappedNewest,
                     offeredSaveID: newestSave,
                     answerPositions: answerEntries,
-                    seqFloor: observationSeqFloor
+                    seqFloor: observationSeqFloor,
+                    offeredClearedID: cleared
                 )
                 return ServerReading(answer: .conflicting(mappedNewest), pendingOffer: offer)
             }
@@ -6201,7 +6290,8 @@ public final class AppEnvironment {
                         offeredPosition: mappedThis,
                         offeredSaveID: thisSave,
                         answerPositions: answerEntries,
-                        seqFloor: observationSeqFloor
+                        seqFloor: observationSeqFloor,
+                        offeredClearedID: cleared
                     )
                     return ServerReading(answer: waiting != nil ? .conflicting(mappedThis) : .newer(mappedThis), pendingOffer: offer)
                 }
@@ -7740,7 +7830,7 @@ public final class AppEnvironment {
         let sends = confirmedSends[volume.id]
         var observationSeqFloor = (try? progressStore.maxConfirmedSaveSequence(volumeID: volume.id)) ?? 0
         async let detailTask = client.fetchWorkDetail(slug: slug)
-        async let positionsTask = fetchPositions(of: volume.id, slug: slug, client: client)
+        async let positionsTask = fetchProgressState(of: volume.id, slug: slug, client: client)
 
         let detail: TaiyakuWorkDetail?
         var detailFetchError: Error?
@@ -7766,16 +7856,21 @@ public final class AppEnvironment {
         }
 
         var remotePositions: [TaiyakuPositionDTO]
+        var remoteClearedID: String?
         var progressFetchError: Error?
         do {
-            remotePositions = try await positionsTask
+            let remoteState = try await positionsTask
+            remotePositions = remoteState.positions
+            remoteClearedID = remoteState.cleared
             guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
                 throw CancellationError()
             }
             // A send can also land after the positions were read, while the detail was still on its way.
             if confirmedSends[volume.id] != sends {
                 observationSeqFloor = (try? progressStore.maxConfirmedSaveSequence(volumeID: volume.id)) ?? observationSeqFloor
-                remotePositions = try await fetchPositions(of: volume.id, slug: slug, client: client)
+                let refreshedState = try await fetchProgressState(of: volume.id, slug: slug, client: client)
+                remotePositions = refreshedState.positions
+                remoteClearedID = refreshedState.cleared
                 guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
                     throw CancellationError()
                 }
@@ -7785,6 +7880,7 @@ public final class AppEnvironment {
                 throw CancellationError()
             }
             remotePositions = []
+            remoteClearedID = nil
             progressFetchError = error
         }
 
@@ -7917,7 +8013,7 @@ public final class AppEnvironment {
             if remotePositions.contains(where: { $0.save == nil }) {
                 oldServerSources.insert(source.id)
                 checkedSaveSources.remove(source.id)
-            } else if !remotePositions.isEmpty {
+            } else if !remotePositions.isEmpty || remoteClearedID != nil {
                 checkedSaveSources.insert(source.id)
                 oldServerSources.remove(source.id)
             }
@@ -7925,7 +8021,7 @@ public final class AppEnvironment {
         let usesCheckedSaves: Bool
         if progressFetchError == nil {
             usesCheckedSaves = remotePositions.isEmpty
-                ? !oldServerSources.contains(source.id)
+                ? (remoteClearedID != nil || !oldServerSources.contains(source.id))
                 : remotePositions.allSatisfy { $0.save != nil }
         } else {
             usesCheckedSaves = !oldServerSources.contains(source.id)
@@ -7993,7 +8089,8 @@ public final class AppEnvironment {
                                     offeredPosition: remote,
                                     offeredSaveID: serverSave,
                                     answerPositions: answerEntries,
-                                    seqFloor: observationSeqFloor
+                                    seqFloor: observationSeqFloor,
+                                    offeredClearedID: remoteClearedID
                                 )
                             }
                         } else {
@@ -8022,8 +8119,10 @@ public final class AppEnvironment {
                         waitingEditions.remove(edKey)
                         continue
                     }
-                    // An offline finish that has not mayHaveArrived will send unchecked and overwrite.
-                    if stored.progress.isCompleted && !stored.metadata.mayHaveArrived {
+                    let clearUnknown = remoteClearedID != nil && remoteClearedID != stored.metadata.knewClear
+                    // An offline finish that has not mayHaveArrived omits knew (Decision 4),
+                    // so only an unknown clear refuses it before its first send.
+                    if stored.progress.isCompleted && !stored.metadata.mayHaveArrived && !clearUnknown {
                         try? progressStore.clearPendingOffer(volumeID: volume.id, refusedEditionKey: edKey)
                         continue
                     }
@@ -8041,7 +8140,7 @@ public final class AppEnvironment {
                     let clearedThis = thisPos == nil && !(knew[edKey]?.isEmpty ?? true)
                     let clearedAll = remotePositions.isEmpty && knew.values.contains { !$0.isEmpty }
 
-                    if thisUnknown || newestUnknownFinishOther || clearedThis || clearedAll {
+                    if clearUnknown || thisUnknown || newestUnknownFinishOther || clearedThis || clearedAll {
                         let context = (try? progressStore.fetchRefusalContext(
                             volumeID: volume.id,
                             saveSeq: stored.metadata.saveSeq,
@@ -8078,7 +8177,13 @@ public final class AppEnvironment {
                         )?.hasMoved == true
                         let action = PositionSaveCheck.classifyRefusal(PositionSaveRefusalCase(
                             answer: refusalPositions,
-                            save: PositionSaveRefusalSave(edition: edKey, id: saveID, knew: effectiveKnew),
+                            cleared: remoteClearedID,
+                            save: PositionSaveRefusalSave(
+                                edition: edKey,
+                                id: saveID,
+                                knew: effectiveKnew,
+                                knewClear: stored.metadata.knewClear
+                            ),
                             laterOwn: context.laterOwn,
                             unconfirmedOwn: context.unconfirmedOwn,
                             openReader: isOpenLiveTurn,
@@ -8110,7 +8215,8 @@ public final class AppEnvironment {
                                     offeredPosition: remote,
                                     offeredSaveID: offeredSave,
                                     answerPositions: answerEntries,
-                                    seqFloor: observationSeqFloor
+                                    seqFloor: observationSeqFloor,
+                                    offeredClearedID: remoteClearedID
                                 )
                             }
                         case .drop:
@@ -8148,12 +8254,23 @@ public final class AppEnvironment {
                             let newKnew = (try? progressStore.buildTurnKnew(volumeID: volume.id)) ?? [:]
                             let newSaveID = PositionSaveID.generate()
                             let newSeq = (try? progressStore.nextSaveSequence(volumeID: volume.id)) ?? (stored.metadata.saveSeq + 1)
+                            var resolvedClear: String?
+                            if let remoteClearedID {
+                                try? progressStore.recordServerClearKnown(
+                                    volumeID: volume.id,
+                                    sourceID: source.id,
+                                    clearID: remoteClearedID,
+                                    seqFloor: observationSeqFloor
+                                )
+                                resolvedClear = (try? progressStore.fetchKnownClear(volumeID: volume.id)) ?? remoteClearedID
+                            }
                             _ = try? progressStore.updatePendingTurnMetadata(
                                 volumeID: volume.id,
                                 editionKey: edKey,
                                 expectedSaveID: saveID,
                                 newSaveID: newSaveID,
                                 newKnew: newKnew,
+                                newKnewClear: resolvedClear,
                                 newSeq: newSeq,
                                 mayHaveArrived: stored.progress.isCompleted && stored.metadata.mayHaveArrived
                             )
@@ -8164,6 +8281,15 @@ public final class AppEnvironment {
                     } else {
                         try? progressStore.clearPendingOffer(volumeID: volume.id, refusedEditionKey: edKey)
                     }
+                }
+
+                if let remoteClearedID {
+                    try? progressStore.recordServerClearKnown(
+                        volumeID: volume.id,
+                        sourceID: source.id,
+                        clearID: remoteClearedID,
+                        seqFloor: observationSeqFloor
+                    )
                 }
 
                 let activeEditionSaves = Dictionary(
@@ -8391,6 +8517,7 @@ public final class AppEnvironment {
             didReadServerPositions: detail != nil && progressFetchError == nil && !hasPendingLibraryMark,
             unmappedEditionKeys: unmappedEditionKeys,
             remotePositions: hasPendingLibraryMark ? [] : remotePositions,
+            remoteClearedID: hasPendingLibraryMark ? nil : remoteClearedID,
             usesCheckedSaves: usesCheckedSaves,
             pendingOffersByEdition: pendingOffersByEdition,
             observationSeqFloor: observationSeqFloor

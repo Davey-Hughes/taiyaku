@@ -1830,7 +1830,7 @@ struct TaiyakuAPITests {
         )
         #expect(saved == .saved)
 
-        // 409 with populated positions (including `save`) -> .conflict(positions)
+        // 409 with populated positions (including `save`) -> .conflict(TaiyakuProgressState)
         nextResponse.set((
             409,
             Data(#"{"positions":[{"edition":"raw","slot":42,"updated":"2026-12-16 09:00:00","save":"w2"}]}"#.utf8)
@@ -1842,7 +1842,7 @@ struct TaiyakuAPITests {
             save: "p1",
             knew: ["raw": ["w1"]]
         )
-        #expect(conflict == .conflict([
+        #expect(conflict == .conflict(TaiyakuProgressState(positions: [
             TaiyakuPositionDTO(
                 edition: "raw",
                 slot: 42,
@@ -1851,7 +1851,7 @@ struct TaiyakuAPITests {
                 end: nil,
                 save: "w2"
             )
-        ]))
+        ])))
 
         // 409 with empty positions -> .conflict([])
         nextResponse.set((409, Data(#"{"positions":[]}"#.utf8)))
@@ -1862,7 +1862,25 @@ struct TaiyakuAPITests {
             save: "p1",
             knew: ["raw": ["w1"]]
         )
-        #expect(emptyConflict == .conflict([]))
+        #expect(emptyConflict == .conflict(TaiyakuProgressState(positions: [])))
+
+        // 409 with cleared id -> .conflict preserving cleared
+        nextResponse.set((409, Data(#"{"positions":[],"cleared":"c1"}"#.utf8)))
+        let clearedConflict = try await client.putProgress(
+            work: "active-work",
+            edition: "raw",
+            slot: 10,
+            save: "p1",
+            knew: [:],
+            knewClear: .null
+        )
+        #expect(clearedConflict == .conflict(TaiyakuProgressState(positions: [], cleared: "c1")))
+
+        // 409 with malformed cleared id -> .invalidResponse
+        nextResponse.set((409, Data(#"{"positions":[],"cleared":"bad id"}"#.utf8)))
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.putProgress(work: "active-work", edition: "raw", slot: 10)
+        }
 
         // 409 with malformed JSON -> .invalidResponse
         nextResponse.set((409, Data("not json".utf8)))
@@ -1926,6 +1944,109 @@ struct TaiyakuAPITests {
         let omittedKnewJSON = try #require(JSONSerialization.jsonObject(with: bodies[1]) as? [String: Any])
         #expect(omittedKnewJSON["save"] as? String == "s2")
         #expect(omittedKnewJSON["knew"] == nil)
+    }
+
+    @Test func testPutProgressEncodesThreeStateKnewClear() async throws {
+        let capturedBodies = LockedBox<[Data]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            if let body = self.readBody(from: request) {
+                capturedBodies.withLock { $0.append(body) }
+            }
+            let url = try #require(request.url)
+            return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        try await client.putProgress(work: "w", edition: "en", slot: 3, save: "s1", knew: [:], knewClear: .absent)
+        try await client.putProgress(work: "w", edition: "en", slot: 3, save: "s2", knew: [:], knewClear: .null)
+        try await client.putProgress(work: "w", edition: "en", slot: 3, save: "s3", knew: [:], knewClear: .id("c1"))
+
+        let bodies = capturedBodies.get()
+        #expect(bodies.count == 3)
+
+        let absentJSON = try #require(JSONSerialization.jsonObject(with: bodies[0]) as? [String: Any])
+        #expect(!absentJSON.keys.contains("knew_clear"))
+
+        let nullJSON = try #require(JSONSerialization.jsonObject(with: bodies[1]) as? [String: Any])
+        #expect(nullJSON.keys.contains("knew_clear"))
+        #expect(nullJSON["knew_clear"] is NSNull)
+
+        let idJSON = try #require(JSONSerialization.jsonObject(with: bodies[2]) as? [String: Any])
+        #expect(idJSON["knew_clear"] as? String == "c1")
+    }
+
+    @Test func testFetchProgressStateDecodes204AndClearedEmptyAndRejectsMalformedClear() async throws {
+        let nextResponse = LockedBox<(Int, Data)>((204, Data()))
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let (status, body) = nextResponse.get()
+            return (
+                HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                body
+            )
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+
+        nextResponse.set((204, Data()))
+        #expect(try await client.fetchProgressState(work: "w") == TaiyakuProgressState(positions: [], cleared: nil))
+
+        nextResponse.set((200, Data(#"{"positions":[],"cleared":"c1"}"#.utf8)))
+        #expect(try await client.fetchProgressState(work: "w") == TaiyakuProgressState(positions: [], cleared: "c1"))
+
+        nextResponse.set((200, Data(#"{"positions":[],"cleared":""}"#.utf8)))
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            try await client.fetchProgressState(work: "w")
+        }
+    }
+
+    @Test func testWorkCardClearedDecodesAndHydratesCatalogAndSeries() async throws {
+        let workCardJSON = Data(#"{"id":10,"slug":"v1","title":"V1","aligned":false,"pages":10,"opens":"raw","unread":true,"cleared":"c-card","editions":[]}"#.utf8)
+        let card = try JSONDecoder().decode(TaiyakuWorkCardDTO.self, from: workCardJSON)
+        #expect(card.cleared == "c-card")
+
+        let gridJSON = """
+        {
+          "series": [{"id":7,"title":"S","works":1,"editions":1,"aligned":0,"added":1,"unread":1}],
+          "unfiled": [
+            {"id":101,"slug":"u1","title":"U1","aligned":false,"pages":10,"opens":"raw","unread":true,"cleared":"c-u1","editions":[]},
+            {"id":102,"slug":"u2","title":"U2","aligned":false,"pages":10,"opens":"raw","unread":true,"cleared":"bad id!","editions":[]}
+          ]
+        }
+        """
+        let detailJSON = """
+        {
+          "series": {"id":7,"title":"S","works":1,"editions":1,"aligned":0,"added":1,"unread":1},
+          "works": [
+            {"id":201,"slug":"m1","title":"M1","aligned":false,"pages":10,"opens":"raw","unread":true,"cleared":"c-m1","editions":[]},
+            {"id":202,"slug":"m2","title":"M2","aligned":false,"pages":10,"opens":"raw","unread":true,"editions":[]}
+          ]
+        }
+        """
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let headers = ["Content-Type": "application/json"]
+            switch url.path {
+            case "/api/library/status":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(#"{"libraries":[],"restricted":false}"#.utf8))
+            case "/api/library/series":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(gridJSON.utf8))
+            case "/api/library/series/7":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(detailJSON.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src")
+        #expect(snapshot.clearedByVolumeID == ["src:work:u1": "c-u1"])
+
+        let hydrated = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 7))
+        #expect(hydrated.clearedByVolumeID == ["src:work:m1": "c-m1"])
     }
 
     @Test func testProgressPayloadWithAnchorOverrideResolvesRenumberedSlot() throws {
@@ -3307,7 +3428,7 @@ struct TaiyakuAPITests {
     }
 
     @Test func testPostLibraryMarksWireContractAndStatusMapping() async throws {
-        let nextResponse = LockedBox<(Int, String, Data)>((204, "text/plain", Data()))
+        let nextResponse = LockedBox<(Int, String, Data, [String: String])>((204, "text/plain", Data(), [:]))
         let capturedRequests = LockedBox<[(method: String?, path: String, contentType: String?, auth: String?, body: Data?)]>([])
 
         let (session, host, cleanup) = makeMockSession { request in
@@ -3321,12 +3442,14 @@ struct TaiyakuAPITests {
                     body: self.readBody(from: request)
                 ))
             }
-            let (status, contentType, body) = nextResponse.get()
+            let (status, contentType, body, extraHeaders) = nextResponse.get()
+            var headers = extraHeaders
+            headers["Content-Type"] = contentType
             let response = HTTPURLResponse(
                 url: url,
                 statusCode: status,
                 httpVersion: nil,
-                headerFields: ["Content-Type": contentType]
+                headerFields: headers
             )!
             return (response, body)
         }
@@ -3338,10 +3461,10 @@ struct TaiyakuAPITests {
             session: session
         )
 
-        // 204 -> .applied, exact wire keys ["action", "works", "series"] with series: [] and Basic auth.
-        nextResponse.set((204, "text/plain", Data()))
+        // 204 -> .applied(clearID: nil), exact wire keys ["action", "works", "series"] with series: [] and Basic auth.
+        nextResponse.set((204, "text/plain", Data(), [:]))
         let applied = try await client.postLibraryMarks(action: .read, works: [42, 99])
-        #expect(applied == .applied)
+        #expect(applied == .applied(clearID: nil))
 
         let first = try #require(capturedRequests.get().first)
         #expect(first.method == "POST")
@@ -3355,41 +3478,45 @@ struct TaiyakuAPITests {
         #expect((firstJSON["works"] as? [NSNumber])?.map(\.int64Value) == [42, 99])
         #expect((firstJSON["series"] as? [NSNumber])?.map(\.int64Value) == [])
 
-        // Unread action encodes "unread" and forwards explicit series IDs when supplied.
+        // Unread action parses valid Taiyaku-Clear header and treats invalid values as nil.
+        nextResponse.set((204, "text/plain", Data(), ["Taiyaku-Clear": "c1"]))
         let appliedUnread = try await client.postLibraryMarks(action: .unread, works: [7], series: [3])
-        #expect(appliedUnread == .applied)
+        #expect(appliedUnread == .applied(clearID: "c1"))
         let secondBody = try #require(capturedRequests.get().last?.body)
         let secondJSON = try #require(JSONSerialization.jsonObject(with: secondBody) as? [String: Any])
         #expect(secondJSON["action"] as? String == "unread")
         #expect((secondJSON["works"] as? [NSNumber])?.map(\.int64Value) == [7])
         #expect((secondJSON["series"] as? [NSNumber])?.map(\.int64Value) == [3])
 
+        nextResponse.set((204, "text/plain", Data(), ["Taiyaku-Clear": "bad clear!"]))
+        #expect(try await client.postLibraryMarks(action: .unread, works: [7]) == .applied(clearID: nil))
+
         // 404 -> .notSupported
-        nextResponse.set((404, "text/plain", Data("Not Found".utf8)))
+        nextResponse.set((404, "text/plain", Data("Not Found".utf8), [:]))
         #expect(try await client.postLibraryMarks(action: .read, works: [42]) == .notSupported)
 
         // 409 -> .conflict(body)
-        nextResponse.set((409, "text/plain", Data("Selection changed".utf8)))
+        nextResponse.set((409, "text/plain", Data("Selection changed".utf8), [:]))
         #expect(try await client.postLibraryMarks(action: .read, works: [42]) == .conflict("Selection changed"))
 
         // 400 -> .invalid(body)
-        nextResponse.set((400, "text/plain", Data("Invalid selection.".utf8)))
+        nextResponse.set((400, "text/plain", Data("Invalid selection.".utf8), [:]))
         #expect(try await client.postLibraryMarks(action: .unread, works: []) == .invalid("Invalid selection."))
 
         // 401 -> .unauthorized
-        nextResponse.set((401, "text/plain", Data("Unauthorized".utf8)))
+        nextResponse.set((401, "text/plain", Data("Unauthorized".utf8), [:]))
         await #expect(throws: TaiyakuAPIError.unauthorized) {
             try await client.postLibraryMarks(action: .read, works: [42])
         }
 
         // 500 -> .httpStatus(500, body)
-        nextResponse.set((500, "text/plain", Data("boom".utf8)))
+        nextResponse.set((500, "text/plain", Data("boom".utf8), [:]))
         await #expect(throws: TaiyakuAPIError.httpStatus(500, "boom")) {
             try await client.postLibraryMarks(action: .read, works: [42])
         }
 
         // 200 HTML redirect from a reverse proxy must NOT be treated as applied.
-        nextResponse.set((200, "text/html", Data("<html>Sign in</html>".utf8)))
+        nextResponse.set((200, "text/html", Data("<html>Sign in</html>".utf8), [:]))
         await #expect(throws: TaiyakuAPIError.invalidResponse) {
             try await client.postLibraryMarks(action: .read, works: [42])
         }

@@ -549,14 +549,20 @@ export interface ServerPosition extends StoredProgress {
   save?: string
 }
 
+export interface ProgressState {
+  positions: ServerPosition[]
+  cleared?: string
+}
+
 export interface PutProgressBody extends StoredProgress {
   save?: string
   knew?: KnewMap
+  knew_clear?: string | null
 }
 
 export type PutProgressResult =
   | { kind: 'saved' }
-  | { kind: 'conflict'; positions: ServerPosition[] }
+  | { kind: 'conflict'; positions: ServerPosition[]; cleared?: string }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -599,18 +605,28 @@ function isServerPosition(item: unknown): item is ServerPosition {
   return true
 }
 
-function parsePositions(body: unknown, context: string): ServerPosition[] {
+function parseProgressState(body: unknown, context: string): ProgressState {
   if (!isRecord(body) || !Array.isArray(body.positions)) {
     throw new Error(`${context}: missing positions array`)
   }
   if (!body.positions.every(isServerPosition)) {
     throw new Error(`${context}: malformed position entry`)
   }
-  return body.positions
+  if (
+    body.cleared !== undefined &&
+    (typeof body.cleared !== 'string' || body.cleared.length === 0)
+  ) {
+    throw new Error(`${context}: malformed cleared id`)
+  }
+  return body.cleared === undefined
+    ? { positions: body.positions }
+    : { positions: body.positions, cleared: body.cleared }
 }
 
 /**
- * `[]` where nothing is recorded — the server answers 204, not 404.
+ * `{ positions: [] }` where nothing is recorded — the server answers 204 when
+ * both positions and `cleared` are absent, and 200 with `cleared` after a
+ * mark-as-unread.
  *
  * The server answers **every** edition's position, newest first. The reader
  * resumes into the head: it opens one edition at a time, and the most recently
@@ -618,14 +634,18 @@ function parsePositions(body: unknown, context: string): ServerPosition[] {
  * server-side — switching edition and coming back finds the place that
  * edition held.
  */
+export async function getProgressState(work: string): Promise<ProgressState> {
+  const res = await request(`/api/works/${seg(work)}/progress`)
+  if (res.status === 204) return { positions: [] }
+  if (!res.ok)
+    throw new Error(`reading progress: ${res.status} ${await res.text()}`)
+  return parseProgressState(await res.json(), 'reading progress')
+}
+
 export async function getProgressPositions(
   work: string,
 ): Promise<ServerPosition[]> {
-  const res = await request(`/api/works/${seg(work)}/progress`)
-  if (res.status === 204) return []
-  if (!res.ok)
-    throw new Error(`reading progress: ${res.status} ${await res.text()}`)
-  return parsePositions(await res.json(), 'reading progress')
+  return (await getProgressState(work)).positions
 }
 
 export async function getProgress(
@@ -692,7 +712,7 @@ async function sendProgress(
   if (res.status === 409) {
     return {
       kind: 'conflict',
-      positions: parsePositions(await res.json(), 'writing progress 409'),
+      ...parseProgressState(await res.json(), 'writing progress 409'),
     }
   }
   if (!res.ok)

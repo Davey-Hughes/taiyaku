@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use axum::{
     Json,
     extract::{Extension, Query, State},
-    http::StatusCode,
+    http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -77,7 +77,19 @@ pub(crate) async fn mark(
     .await;
 
     match result {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Some(clear_id))) => match HeaderValue::from_str(&clear_id) {
+            Ok(value) => (
+                StatusCode::NO_CONTENT,
+                [(HeaderName::from_static("taiyaku-clear"), value)],
+            )
+                .into_response(),
+            Err(why) => crate::routes::answered_and_logged(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encoding Taiyaku-Clear header failed",
+                &why.to_string(),
+            ),
+        },
         Ok(Err(MarkError::Invalid)) => {
             (StatusCode::BAD_REQUEST, "Invalid selection.").into_response()
         }

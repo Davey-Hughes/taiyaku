@@ -48,7 +48,7 @@ function scripted(over: Partial<StartupPorts> = {}) {
     },
     progress: async () => {
       calls.push('progress')
-      return []
+      return { positions: [] }
     },
     notes: async () => {
       calls.push('notes')
@@ -75,7 +75,7 @@ describe('openWork', () => {
 
   it('reads the sidecar for the slug it was given, not the first work listed', async () => {
     const sidecarFn = vi.fn(async () => ({ json: sidecar(), etag: '"v1"' }))
-    const progressFn = vi.fn(async () => [])
+    const progressFn = vi.fn(async () => ({ positions: [] }))
     const notesFn = vi.fn(async () => ({
       doc: { work: 'gotoubun-v03', notes: [] },
       etag: '"n1"',
@@ -101,6 +101,17 @@ describe('openWork', () => {
       viewing: 'a',
     })
     expect(opened.positions).toEqual([])
+    expect(opened.cleared).toBeUndefined()
+    expect(opened.progress).toBeUndefined()
+  })
+
+  it('forwards cleared from the progress read onto opened', async () => {
+    const { ports } = scripted({
+      progress: async () => ({ positions: [], cleared: 'c1' }),
+    })
+    const opened = await openWork(ports, 'gotoubun')
+    expect(opened.positions).toEqual([])
+    expect(opened.cleared).toBe('c1')
     expect(opened.progress).toBeUndefined()
   })
 
@@ -120,7 +131,7 @@ describe('openWork', () => {
       },
     ]
     const { ports } = scripted({
-      progress: async () => positions,
+      progress: async () => ({ positions }),
     })
     const opened = await openWork(ports, 'gotoubun')
     expect(opened.session.state).toEqual({
@@ -142,9 +153,11 @@ describe('openWork', () => {
         }),
       }),
       resolve: async () => fakeResolver({ en: whole(20), jp: whole(16) }, {}),
-      progress: async () => [
-        { edition: 'en', slot: 12, updated: '2026-12-16 09:00:00' },
-      ],
+      progress: async () => ({
+        positions: [
+          { edition: 'en', slot: 12, updated: '2026-12-16 09:00:00' },
+        ],
+      }),
     })
     const { session } = await openWork(ports, 'gotoubun', {
       carriedEdition: 'jp',
@@ -162,9 +175,11 @@ describe('openWork', () => {
    */
   it('drops a stored slot the edition no longer has', async () => {
     const { ports } = scripted({
-      progress: async () => [
-        { edition: 'b', slot: 400, updated: '2026-12-16 09:00:00' },
-      ],
+      progress: async () => ({
+        positions: [
+          { edition: 'b', slot: 400, updated: '2026-12-16 09:00:00' },
+        ],
+      }),
     })
     const { session } = await openWork(ports, 'gotoubun')
     expect(session.state).toEqual({ authority: 'b', slot: 0, viewing: 'b' })
