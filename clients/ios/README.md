@@ -83,7 +83,25 @@ xcodebuild test -scheme TaiyakuKit-Package \
 
 `ReaderOnScreenTests` lays out the comic and book readers, and `swift test` skips it on macOS. Run it the same way with `-only-testing:ReaderOnScreenTests`.
 
-When a change touches reading-progress sync, `ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run the randomized multi-device probe suite (`swift test --package-path clients/ios/Packages/TaiyakuKit --filter CheckedPositionSaveProbeTests`) and, when a local server is running, the live server loopback check (`TAIYAKU_LIVE_SERVER_URL=<url> TAIYAKU_LIVE_SERVER_KEY=<key> swift test --package-path clients/ios/Packages/TaiyakuKit --filter LiveServer`) in addition to `swift test`.
+When a change touches reading-progress sync, `ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run the checked-save probe suites locally in addition to `swift test` (which always runs `CheckedPositionSaveProbeTests` and the 26-case `ProgressServerStubContractTests` against `docs/contracts/position-saves.json`):
+
+```bash
+TAIYAKU_RUN_PROGRESS_PROBES=1 swift test --package-path clients/ios/Packages/TaiyakuKit --filter 'ProgressFuzz|YSeqSuite'
+```
+
+That runs 600 comic seeds in `ProgressFuzz` (mixed clock skews) and 600 comic sequences in `YSeqSuite`. To cover book and spread modes or fixed clock skews, pass `FUZZ_BOOK=1`, `FUZZ_SKEW=0.0`, `FUZZ_RANGE=0-600`, `FUZZ_SEEDS=<n>`, `FUZZ_LOG=1`, `Y_KIND=comic|spread|book`, `Y_SKEW=0.0|60.0|-300.0`, `Y_RANGE=0-600`, `Y_SEQ="<total>:<tokens>"`, `Y_LOG=1`, or `TAIYAKU_PROBE_SUMMARY=1`:
+
+```bash
+TAIYAKU_RUN_PROGRESS_PROBES=1 FUZZ_BOOK=1 swift test --package-path clients/ios/Packages/TaiyakuKit --filter ProgressFuzz
+TAIYAKU_RUN_PROGRESS_PROBES=1 Y_KIND=spread Y_SKEW=60.0 swift test --package-path clients/ios/Packages/TaiyakuKit --filter YSeqSuite
+TAIYAKU_RUN_PROGRESS_PROBES=1 Y_KIND=book Y_SKEW=-300.0 swift test --package-path clients/ios/Packages/TaiyakuKit --filter YSeqSuite
+```
+
+When a local server is running, also run the live server loopback check:
+
+```bash
+TAIYAKU_LIVE_SERVER_URL=<url> TAIYAKU_LIVE_SERVER_KEY=<key> swift test --package-path clients/ios/Packages/TaiyakuKit --filter LiveServer
+```
 
 ## Xcode Project Generation
 
