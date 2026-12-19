@@ -2286,8 +2286,9 @@ fn keys_of(value: &serde_json::Value) -> Vec<String> {
 }
 
 /// `/api/library/status` lists libraries, each `{id, name, scanned}`, beside
-/// `restricted`, and carries nothing else at either level: the key lists are
-/// compared whole, because a substring check cannot see an added field.
+/// the account's `arrangement` and `restricted`, and carries nothing else at
+/// either level: the key lists are compared whole, because a substring check
+/// cannot see an added field.
 ///
 /// **Two libraries, one walked and one not**, so `scanned` is read from each
 /// library's own directories: a constant either way fails one of them. Directory ids 5
@@ -2313,7 +2314,11 @@ async fn the_status_lists_libraries_and_nothing_else() {
     );
 
     let body = get_json(&router, "/api/library/status").await;
-    assert_eq!(keys_of(&body), ["libraries", "restricted"], "{body}");
+    assert_eq!(
+        keys_of(&body),
+        ["arrangement", "libraries", "restricted"],
+        "{body}"
+    );
     let libraries = body["libraries"].as_array().expect("a list of libraries");
     assert_eq!(libraries.len(), 2, "the two libraries: {body}");
     for entry in libraries {
@@ -2330,6 +2335,11 @@ async fn the_status_lists_libraries_and_nothing_else() {
     assert_eq!(
         libraries[1]["scanned"], true,
         "its directory has been walked: {body}"
+    );
+    assert_eq!(
+        body["arrangement"],
+        serde_json::json!([{"kind": "library", "id": shelf}, {"kind": "library", "id": walked}]),
+        "{body}"
     );
 }
 
@@ -2367,6 +2377,413 @@ async fn the_sidebar_lists_the_libraries_granted_and_not_one_reached() {
     )
     .await;
     assert_eq!(titles(&page), ["Kids Book", "Manga Book"], "{page}");
+}
+
+/// The arrangement of `router`'s account, saved at `base` through
+/// `PUT /api/me/library-arrangement`: one group, `name`, holding
+/// `libraries`. Answers the group's id. One account places a library once,
+/// so `Kids only` and `Both` are saved one after the other, never together.
+async fn saves_group(router: &axum::Router, base: i64, name: &str, libraries: &[i64]) -> i64 {
+    let response = test_support::send_json(
+        router,
+        axum::http::Method::PUT,
+        "/api/me/library-arrangement",
+        &serde_json::json!({
+            "base": base,
+            "items": [{"kind": "group", "name": name, "libraries": libraries}],
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "saves {name}: {body}");
+    let saved: serde_json::Value = serde_json::from_str(&body).expect("a JSON arrangement");
+    saved["items"]
+        .as_array()
+        .expect("the saved items")
+        .iter()
+        .find(|item| item["name"] == name)
+        .and_then(|item| item["id"].as_i64())
+        .unwrap_or_else(|| panic!("group {name} in {saved}"))
+}
+
+/// The ids of the groups `router`'s account has.
+async fn group_ids(router: &axum::Router) -> Vec<i64> {
+    let arrangement = get_json(router, "/api/me/library-arrangement").await;
+    arrangement["items"]
+        .as_array()
+        .expect("the arrangement's items")
+        .iter()
+        .filter(|item| item["kind"] == "group")
+        .map(|item| item["id"].as_i64().expect("a group's id"))
+        .collect()
+}
+
+/// A work over [`test_support::router_over_a_library_nested_in_another`],
+/// whose works have one edition each.
+struct NestedBook {
+    work: i64,
+    slug: String,
+    series: i64,
+    edition: String,
+}
+
+/// The work `slug`.
+fn nested_book(n: &test_support::NestedLibraries, slug: &str) -> NestedBook {
+    n.state
+        .library
+        .conn()
+        .query_row(
+            "SELECT w.id, w.slug, w.series_id, e.key FROM work w
+             JOIN edition e ON e.work_id = w.id WHERE w.slug = ?1",
+            [slug],
+            |row| {
+                Ok(NestedBook {
+                    work: row.get(0)?,
+                    slug: row.get(1)?,
+                    series: row.get(2)?,
+                    edition: row.get(3)?,
+                })
+            },
+        )
+        .unwrap_or_else(|e| panic!("the work {slug}: {e}"))
+}
+
+/// `?group=` narrows the grid to one of the caller's groups: `Kids only`
+/// lists Kids' book, and `Both` lists each book once, though Manga's
+/// directory and Kids' both reach Kids' book.
+#[tokio::test]
+async fn the_grid_narrows_to_the_group_the_query_names() {
+    let n = test_support::router_over_a_library_nested_in_another();
+
+    let kids_only = saves_group(&n.admin, 0, "Kids only", &[n.kids]).await;
+    let grid = get_json(&n.admin, &format!("/api/library/series?group={kids_only}")).await;
+    assert_eq!(titles_in(&grid["series"]), ["Kids Book"], "{grid}");
+
+    let both = saves_group(&n.admin, 1, "Both", &[n.kids, n.manga]).await;
+    let grid = get_json(&n.admin, &format!("/api/library/series?group={both}")).await;
+    assert_eq!(
+        titles_in(&grid["series"]),
+        ["Kids Book", "Manga Book"],
+        "{grid}"
+    );
+}
+
+/// `?group=` reaches the home lists, search and a series page as
+/// `?library=` does: a position on Manga Book is continued under `Both`
+/// and not under `Kids only`, whose search finds Kids Book alone and whose
+/// Manga Book page is the 404.
+#[tokio::test]
+async fn home_search_and_a_series_page_narrow_to_the_group() {
+    let n = test_support::router_over_a_library_nested_in_another();
+    let manga = nested_book(&n, "manga-book-v01");
+    put_position(&n.admin, &manga.slug, &manga.edition, 0).await;
+
+    let kids_only = saves_group(&n.admin, 0, "Kids only", &[n.kids]).await;
+    let home = get_json(&n.admin, &format!("/api/library/home?group={kids_only}")).await;
+    assert_eq!(
+        slugs_on(&home, "continuing"),
+        Vec::<String>::new(),
+        "{home}"
+    );
+    let hits = get_json(
+        &n.admin,
+        &format!("/api/library/search?q=Book&group={kids_only}"),
+    )
+    .await;
+    assert_eq!(titles_in(&hits["series"]), ["Kids Book"], "{hits}");
+    let page = get(
+        &n.admin,
+        &format!("/api/library/series/{}?group={kids_only}", manga.series),
+    )
+    .await;
+    assert_eq!(page.status(), axum::http::StatusCode::NOT_FOUND);
+
+    let both = saves_group(&n.admin, 1, "Both", &[n.kids, n.manga]).await;
+    let home = get_json(&n.admin, &format!("/api/library/home?group={both}")).await;
+    assert_eq!(
+        slugs_on(&home, "continuing"),
+        std::slice::from_ref(&manga.slug),
+        "{home}"
+    );
+    let page = get_json(
+        &n.admin,
+        &format!("/api/library/series/{}?group={both}", manga.series),
+    )
+    .await;
+    assert_eq!(page["series"]["id"], manga.series, "{page}");
+}
+
+/// `?group=` narrows marks as `?library=` does: under `Kids only`, Manga
+/// Book is not in the selection's scope and Kids Book is marked; under a group
+/// no one has, Kids Book is refused. Under the id of the administrator's
+/// `Both`, which names no group of its own, the account granted Manga is
+/// refused Manga Book, which it marks unnarrowed.
+#[tokio::test]
+async fn marks_narrow_to_the_group() {
+    use axum::http::StatusCode;
+    let n = test_support::router_over_a_library_nested_in_another();
+    let kids_only = saves_group(&n.admin, 0, "Kids only", &[n.kids]).await;
+    let query = format!("?group={kids_only}");
+
+    for (query, slug, answer) in [
+        ("?group=999", "kids-book-v01", StatusCode::CONFLICT),
+        (query.as_str(), "manga-book-v01", StatusCode::CONFLICT),
+        (query.as_str(), "kids-book-v01", StatusCode::NO_CONTENT),
+    ] {
+        let book = nested_book(&n, slug);
+        let (status, body) = post_marks(
+            &n.admin,
+            query,
+            serde_json::json!({"action": "read", "works": [book.work], "series": []}),
+        )
+        .await;
+        assert_eq!(status, answer, "marking {slug} under {query}: {body}");
+    }
+
+    let both = saves_group(&n.admin, 1, "Both", &[n.kids, n.manga]).await;
+    let manga = nested_book(&n, "manga-book-v01");
+    let mark = serde_json::json!({"action": "read", "works": [manga.work], "series": []});
+    assert!(
+        !group_ids(&n.manga_reader).await.contains(&both),
+        "the Manga reader has no group {both} of its own"
+    );
+    for (query, answer) in [
+        (format!("?group={both}"), StatusCode::CONFLICT),
+        (String::new(), StatusCode::NO_CONTENT),
+    ] {
+        let (status, body) = post_marks(&n.manga_reader, &query, mark.clone()).await;
+        assert_eq!(
+            status, answer,
+            "the Manga reader marking under {query:?}: {body}"
+        );
+    }
+}
+
+/// A mark as unread under `?group=` clears only what the caller's own group
+/// narrows to, and no refusal writes a clear. Under the administrator's
+/// `Kids only`, an id it has no group under is a 409, Manga Book (outside the
+/// group) a 409, `?group=` beside `?library=` a 400, and Kids Book a 204 whose
+/// `Taiyaku-Clear` is the one clear written. The Manga reader has no group
+/// under the id of the administrator's `Both`, which holds Manga: Manga Book
+/// is a 409 under that id and a 204 unnarrowed, so that 409 is for the group
+/// being another account's.
+#[tokio::test]
+async fn an_unread_under_a_group_clears_only_the_groups_works() {
+    use axum::http::{Method, StatusCode};
+    let n = test_support::router_over_a_library_nested_in_another();
+    let kids_only = saves_group(&n.admin, 0, "Kids only", &[n.kids]).await;
+    let kids = nested_book(&n, "kids-book-v01");
+    let manga = nested_book(&n, "manga-book-v01");
+    let clears = || -> Vec<(i64, String)> {
+        let conn = n.state.library.conn();
+        let mut stmt = conn
+            .prepare("SELECT work_id, clear_id FROM progress_clear ORDER BY user_id, work_id")
+            .expect("prepares the clears");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("reads the clears")
+            .collect::<Result<_, _>>()
+            .expect("each clear")
+    };
+    let unread = |work: i64| serde_json::json!({"action": "unread", "works": [work], "series": []});
+    let refused = async |router: &axum::Router, query: &str, work: i64, answer: StatusCode| {
+        let before = clears();
+        let response = test_support::send_json(
+            router,
+            Method::POST,
+            &format!("/api/library/marks{query}"),
+            &unread(work),
+        )
+        .await;
+        let status = response.status();
+        assert!(
+            response.headers().get("taiyaku-clear").is_none(),
+            "no clear id under {query}"
+        );
+        let body = test_support::body_string(response).await;
+        assert_eq!(
+            status, answer,
+            "marking {work} unread under {query}: {body}"
+        );
+        assert_eq!(clears(), before, "no clear written under {query}");
+    };
+
+    refused(&n.admin, "?group=999", kids.work, StatusCode::CONFLICT).await;
+    refused(
+        &n.admin,
+        &format!("?group={kids_only}"),
+        manga.work,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    refused(
+        &n.admin,
+        &format!("?group={kids_only}&library={}", n.kids),
+        kids.work,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(clears().is_empty(), "no refusal wrote a clear");
+
+    let response = test_support::send_json(
+        &n.admin,
+        Method::POST,
+        &format!("/api/library/marks?group={kids_only}"),
+        &unread(kids.work),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let id = response
+        .headers()
+        .get("taiyaku-clear")
+        .expect("the answer names the clear")
+        .to_str()
+        .expect("a header of ASCII")
+        .to_owned();
+    assert_eq!(clears(), [(kids.work, id)], "Kids Book alone is cleared");
+
+    let both = saves_group(&n.admin, 1, "Both", &[n.kids, n.manga]).await;
+    assert!(
+        !group_ids(&n.manga_reader).await.contains(&both),
+        "the Manga reader has no group {both} of its own"
+    );
+    refused(
+        &n.manga_reader,
+        &format!("?group={both}"),
+        manga.work,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let response = test_support::send_json(
+        &n.manga_reader,
+        Method::POST,
+        "/api/library/marks",
+        &unread(manga.work),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "the Manga reader marks Manga Book unread unnarrowed"
+    );
+}
+
+/// `?library=` and `?group=` together are refused, with one copy, on each
+/// of the five routes that take both.
+#[tokio::test]
+async fn a_group_and_a_library_together_are_refused() {
+    const BOTH: &str = "a list is narrowed by `library` or by `group`, not both";
+    let n = test_support::router_over_a_library_nested_in_another();
+    let both = saves_group(&n.admin, 0, "Both", &[n.kids, n.manga]).await;
+    let manga = nested_book(&n, "manga-book-v01");
+    let query = format!("library={}&group={both}", n.manga);
+
+    for uri in [
+        format!("/api/library/home?{query}"),
+        format!("/api/library/series?{query}"),
+        format!("/api/library/series/{}?{query}", manga.series),
+        format!("/api/library/search?q=Book&{query}"),
+    ] {
+        let response = get(&n.admin, &uri).await;
+        let status = response.status();
+        let body = test_support::body_string(response).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (axum::http::StatusCode::BAD_REQUEST, BOTH),
+            "{uri}"
+        );
+    }
+    let (status, body) = post_marks(
+        &n.admin,
+        &format!("?{query}"),
+        serde_json::json!({"action": "read", "works": [manga.work], "series": []}),
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (axum::http::StatusCode::BAD_REQUEST, BOTH),
+        "marks"
+    );
+}
+
+/// **Another account's group narrows to nothing** (spec, "Anti-goals"): the
+/// account granted Manga, which opens Manga Book's page unnarrowed, asking
+/// for the id of the administrator's `Both`, which names no group of its
+/// own, is listed nothing and refused that page.
+#[tokio::test]
+async fn another_accounts_group_narrows_to_nothing() {
+    let n = test_support::router_over_a_library_nested_in_another();
+    let both = saves_group(&n.admin, 0, "Both", &[n.kids, n.manga]).await;
+    assert!(
+        !group_ids(&n.manga_reader).await.contains(&both),
+        "the Manga reader has no group {both} of its own"
+    );
+    let manga = nested_book(&n, "manga-book-v01");
+    get_json(
+        &n.manga_reader,
+        &format!("/api/library/series/{}", manga.series),
+    )
+    .await;
+
+    let grid = get_json(
+        &n.manga_reader,
+        &format!("/api/library/series?group={both}"),
+    )
+    .await;
+    assert_eq!(titles_in(&grid["series"]), Vec::<String>::new(), "{grid}");
+    assert_eq!(grid["unfiled"], serde_json::json!([]), "{grid}");
+    let page = get(
+        &n.manga_reader,
+        &format!("/api/library/series/{}?group={both}", manga.series),
+    )
+    .await;
+    assert_eq!(page.status(), axum::http::StatusCode::NOT_FOUND);
+}
+
+/// **Each account numbers its own groups** (spec, "The arrangement"): the
+/// administrator's first group and the Manga reader's are both group 1, and
+/// each account's arrangement, status, `?group=1` grid and `?group=1` mark
+/// reach its own alone. The administrator's holds Kids, so its grid lists
+/// Kids Book and a mark of Manga Book is refused; the reader's holds Manga,
+/// whose directory reaches both books, and the mark is taken.
+#[tokio::test]
+async fn each_account_numbers_its_own_groups() {
+    use axum::http::StatusCode;
+    let n = test_support::router_over_a_library_nested_in_another();
+    assert_eq!(saves_group(&n.admin, 0, "Kids only", &[n.kids]).await, 1);
+    assert_eq!(saves_group(&n.manga_reader, 0, "Mine", &[n.manga]).await, 1);
+    let manga = nested_book(&n, "manga-book-v01");
+    let mark = serde_json::json!({"action": "read", "works": [manga.work], "series": []});
+
+    for (router, items, titles, marked) in [
+        (
+            &n.admin,
+            serde_json::json!([
+                {"kind": "group", "id": 1, "name": "Kids only", "libraries": [n.kids]},
+                {"kind": "library", "id": n.manga},
+            ]),
+            vec!["Kids Book"],
+            StatusCode::CONFLICT,
+        ),
+        (
+            &n.manga_reader,
+            serde_json::json!([{"kind": "group", "id": 1, "name": "Mine", "libraries": [n.manga]}]),
+            vec!["Kids Book", "Manga Book"],
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        let arrangement = get_json(router, "/api/me/library-arrangement").await;
+        assert_eq!(
+            arrangement,
+            serde_json::json!({"revision": 1, "items": items})
+        );
+        let status = get_json(router, "/api/library/status").await;
+        assert_eq!(status["arrangement"], items, "{status}");
+        let grid = get_json(router, "/api/library/series?group=1").await;
+        assert_eq!(titles_in(&grid["series"]), titles, "{grid}");
+        let (status, body) = post_marks(router, "?group=1", mark.clone()).await;
+        assert_eq!(status, marked, "marking Manga Book under {items}: {body}");
+    }
 }
 
 /// `restricted` says whether the caller sees only the libraries granted to
@@ -2812,7 +3229,10 @@ async fn no_browse_route_stalls_the_runtime() {
                 Box::pin(crate::library_api::home(
                     State(Arc::clone(&state)),
                     who(),
-                    Query(HomeQuery { library: None }),
+                    Query(HomeQuery {
+                        library: None,
+                        group: None,
+                    }),
                 ))
                     as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>,
             ),
@@ -2824,6 +3244,7 @@ async fn no_browse_route_stalls_the_runtime() {
                     who(),
                     Query(GridQuery {
                         library: None,
+                        group: None,
                         root: None,
                     }),
                 )),
@@ -2836,7 +3257,10 @@ async fn no_browse_route_stalls_the_runtime() {
                     who(),
                     axum::http::Extensions::new(),
                     AxPath(1),
-                    Query(SeriesQuery { library: None }),
+                    Query(SeriesQuery {
+                        library: None,
+                        group: None,
+                    }),
                 )),
             ),
             (
@@ -2858,6 +3282,7 @@ async fn no_browse_route_stalls_the_runtime() {
                     Query(SearchQuery {
                         q: "Scanned".to_string(),
                         library: None,
+                        group: None,
                     }),
                 )),
             ),

@@ -9,6 +9,7 @@
 //! §4.2.
 
 pub mod account;
+pub mod arrangement;
 pub mod backup;
 pub mod book_pins;
 pub mod browse;

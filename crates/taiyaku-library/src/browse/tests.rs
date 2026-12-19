@@ -80,7 +80,7 @@ fn marked_work_lookup_can_allow_an_empty_series_but_still_requires_explicit_work
         marked_works(
             &conn,
             &Access::Every,
-            None,
+            Scope::All,
             works,
             series,
             require_series_match,
@@ -7961,4 +7961,211 @@ fn work_card_cleared_tracks_unread_without_extra_statements() {
         "progress write preserves WorkCard.cleared"
     );
     assert!(!reread.card.unread);
+}
+
+/// The group the group tests plant, numbered apart from libraries 70 and 80
+/// and from the directories, so a group id read as either finds nothing.
+const GROUP: i64 = 5;
+
+/// The raw directory moved to library 80, `Raw`, by hand and not derived
+/// again: the one work keeps its `en` edition under 70 and its `raw` one
+/// under 80, so a narrowing to either library lists one edition of it.
+///
+/// A move updates the link, so 70 keeps the English directory's link and
+/// `library_emptied_by_move`'s condition does not hold: 70 stands.
+fn raw_in_library_80(conn: &Connection, raw: i64) {
+    conn.execute("INSERT INTO library (id, name) VALUES (80, 'Raw')", [])
+        .expect("a library for the raw directory");
+    conn.execute(
+        "UPDATE library_root SET library_id = 80 WHERE root_id = ?1",
+        [raw],
+    )
+    .expect("moves the raw directory to it");
+}
+
+/// `owner`'s arrangement: group [`GROUP`] holding `libraries`, alone.
+fn plant_group(conn: &Connection, owner: i64, libraries: &[i64]) {
+    crate::test_support::plant_arrangement(
+        conn,
+        owner,
+        &serde_json::json!({
+            "revision": 1,
+            "items": [{"kind": "group", "id": GROUP, "name": "Grouped", "libraries": libraries}],
+        }),
+    );
+}
+
+/// The editions of each series card `scope` lists, in grid order.
+fn editions_in(conn: &Connection, access: &Access, scope: Scope) -> Vec<i64> {
+    series(conn, access, 1, scope)
+        .expect("lists series")
+        .iter()
+        .map(|card| card.editions)
+        .collect()
+}
+
+/// **A group lists what its libraries list together**, as one access: the
+/// series whose editions are split between 70 and 80 is one card with both,
+/// as the unnarrowed grid draws it, where 70 alone counts one.
+#[test]
+fn a_group_narrows_to_the_union_of_its_libraries() {
+    let (library, en, raw, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    raw_in_library_80(&conn, raw);
+    plant_group(&conn, 1, &[70, 80]);
+
+    let scope = group_scope(&conn, &Access::Every, 1, GROUP)
+        .expect("reads the group")
+        .expect("the group has a scope");
+    assert_eq!(scope.libraries, [70, 80]);
+    assert_eq!(scope.dirs, [en, raw]);
+
+    let group = Scope::Group {
+        owner: 1,
+        id: GROUP,
+    };
+    let whole = editions_in(&conn, &Access::Every, Scope::All);
+    assert_eq!(whole, [2], "one series, an edition in each directory");
+    assert_eq!(editions_in(&conn, &Access::Every, group), whole);
+    assert_eq!(editions_in(&conn, &Access::Every, Scope::Library(70)), [1]);
+}
+
+/// **A group narrows only to the libraries the account was granted** (the
+/// overlapping-libraries ruling: grants decide what an account opens, reach
+/// which books). This grant reaches the raw directory, as a granted
+/// library's directory holding another's would, but grants 70 alone: the
+/// group's 80 adds nothing, and the card is 70's.
+#[test]
+fn a_group_narrows_only_to_its_granted_libraries() {
+    let (library, en, raw, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    raw_in_library_80(&conn, raw);
+    plant_group(&conn, 1, &[70, 80]);
+    let grant = Access::Only {
+        roots: vec![en, raw],
+        libraries: vec![70],
+    };
+
+    let scope = group_scope(&conn, &grant, 1, GROUP)
+        .expect("reads the group")
+        .expect("the group has a scope");
+    assert_eq!(scope.libraries, [70]);
+    assert_eq!(scope.dirs, [en]);
+
+    assert_eq!(
+        editions_in(&conn, &grant, Scope::All),
+        [2],
+        "the grant reaches both editions"
+    );
+    let group = Scope::Group {
+        owner: 1,
+        id: GROUP,
+    };
+    let only_70 = editions_in(&conn, &grant, Scope::Library(70));
+    assert_eq!(only_70, [1]);
+    assert_eq!(editions_in(&conn, &grant, group), only_70);
+}
+
+/// **Another account's group narrows to nothing**, as a group no one has
+/// does (spec, "Anti-goals"): account 1 asking for group [`GROUP`], which
+/// account 8 has and it does not, lists nothing, where account 8 asking for
+/// its own lists the series.
+#[test]
+fn another_accounts_group_narrows_to_nothing() {
+    let (library, ..) = two_root_library();
+    let conn = library.conn();
+    conn.execute(
+        "INSERT INTO user (id, name, password_hash, role) VALUES (8, 'other', '!', 'user')",
+        [],
+    )
+    .expect("account 8");
+    plant_group(&conn, 8, &[70]);
+    let series_id: i64 = conn
+        .query_row("SELECT id FROM series", [], |row| row.get(0))
+        .expect("the one series");
+    let mine = Scope::Group {
+        owner: 1,
+        id: GROUP,
+    };
+    let theirs = Scope::Group {
+        owner: 8,
+        id: GROUP,
+    };
+
+    assert_eq!(group_scope(&conn, &Access::Every, 1, GROUP), Ok(None));
+    assert!(
+        series(&conn, &Access::Every, 1, mine)
+            .expect("lists")
+            .is_empty()
+    );
+    assert_eq!(
+        series(&conn, &Access::Every, 8, theirs)
+            .expect("lists")
+            .len(),
+        1
+    );
+    assert!(
+        one_series(&conn, &Access::Every, 1, series_id, mine)
+            .expect("reads")
+            .is_none()
+    );
+    assert!(
+        one_series(&conn, &Access::Every, 8, series_id, theirs)
+            .expect("reads")
+            .is_some()
+    );
+    let hits = search(&conn, &Access::Every, 1, "Series", mine).expect("searches");
+    assert!(hits.series.is_empty() && hits.unfiled.is_empty());
+    let hits = search(&conn, &Access::Every, 8, "Series", theirs).expect("searches");
+    assert_eq!(hits.series.len(), 1);
+
+    conn.execute("UPDATE work SET series_id = NULL", [])
+        .expect("unfiles the work, so there is one to list");
+    assert!(
+        unfiled(&conn, &Access::Every, 1, mine)
+            .expect("lists")
+            .is_empty()
+    );
+    assert_eq!(
+        unfiled(&conn, &Access::Every, 8, theirs)
+            .expect("lists")
+            .len(),
+        1
+    );
+}
+
+/// **A group with nothing this account can list has no scope**, never one
+/// with no directories, so "nothing to list" keeps one answer
+/// ([`library_scope`]): an empty group, and a group of 80 read through a
+/// grant of 70 alone.
+#[test]
+fn a_group_with_no_visible_library_narrows_to_nothing() {
+    let (library, en, raw, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    raw_in_library_80(&conn, raw);
+    crate::test_support::plant_arrangement(
+        &conn,
+        1,
+        &serde_json::json!({
+            "revision": 1,
+            "items": [
+                {"kind": "group", "id": GROUP, "name": "Raws", "libraries": [80]},
+                {"kind": "group", "id": 6, "name": "Empty", "libraries": []},
+                {"kind": "library", "id": 70},
+            ],
+        }),
+    );
+    let grant = Access::Only {
+        roots: vec![en],
+        libraries: vec![70],
+    };
+
+    assert_eq!(group_scope(&conn, &Access::Every, 1, 6), Ok(None));
+    assert_eq!(group_scope(&conn, &grant, 1, GROUP), Ok(None));
+    assert!(
+        group_scope(&conn, &Access::Every, 1, GROUP)
+            .expect("reads the group")
+            .is_some(),
+        "the group of 80 has a scope for an account that sees 80"
+    );
 }

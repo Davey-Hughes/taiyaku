@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, Transaction, params};
 
 use crate::account::{self, Access};
-use crate::browse::{self, MARK_BATCH, OpeningEdition, WorkIdentity};
+use crate::browse::{self, MARK_BATCH, OpeningEdition, Scope, WorkIdentity};
 use crate::finished::{self, ManualEnd, ManualProof};
 use crate::state::{self, Arrival, Numbering, ProgressOrder};
 use crate::{EndObservation, Progress};
@@ -32,7 +32,7 @@ pub enum MarkError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Prepared {
     user: i64,
-    library: Option<i64>,
+    scope: Scope,
     selection: Selection,
     action: Action,
     targets: Vec<Target>,
@@ -80,13 +80,13 @@ struct ReadTarget {
 pub fn prepare(
     conn: &Connection,
     user: i64,
-    library: Option<i64>,
+    scope: impl Into<Scope>,
     selection: &Selection,
     action: Action,
 ) -> Result<Prepared, MarkError> {
     let _snapshot = crate::one_snapshot(conn)
         .map_err(|e| MarkError::Store(format!("starting a read of the mark selection: {e}")))?;
-    resolve(conn, user, library, selection, action, None)
+    resolve(conn, user, scope.into(), selection, action, None)
 }
 
 /// Apply the prepared mark in one transaction, skipping works with a newer
@@ -123,7 +123,7 @@ pub fn apply(
     let current = resolve(
         &held.tx,
         user,
-        prepared.library,
+        prepared.scope,
         &prepared.selection,
         prepared.action,
         Some(&skip),
@@ -226,7 +226,7 @@ fn write_target(
 fn resolve(
     conn: &Connection,
     user: i64,
-    library: Option<i64>,
+    scope: Scope,
     selection: &Selection,
     action: Action,
     skip: Option<&HashSet<i64>>,
@@ -261,7 +261,7 @@ fn resolve(
     let works = browse::marked_works(
         conn,
         &account,
-        library,
+        scope,
         &explicit,
         &selection.series,
         require_series_match,
@@ -315,7 +315,7 @@ fn resolve(
     }
     Ok(Prepared {
         user,
-        library,
+        scope,
         selection,
         action,
         targets,

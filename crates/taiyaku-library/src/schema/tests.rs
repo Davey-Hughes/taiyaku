@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_two() {
-    assert_eq!(SCHEMA_VERSION, 52);
+fn the_schema_version_is_fifty_three() {
+    assert_eq!(SCHEMA_VERSION, 53);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -6487,8 +6487,8 @@ fn progress_clear_cascades_on_work_and_user_delete() {
     )
     .expect("seeds schema-51 rows");
 
-    migrate(&conn).expect("migrates to 52");
-    assert_eq!(version(&conn).expect("reads the version"), 52);
+    migrate(&conn).expect("migrates to the current schema");
+    assert_eq!(version(&conn).expect("reads the version"), SCHEMA_VERSION);
     assert_eq!(
         columns_of(&conn, "progress_clear"),
         ["user_id", "work_id", "clear_id"]

@@ -2916,6 +2916,10 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         "/api/me/reading-direction",
         get(crate::reading_direction::get).put(crate::reading_direction::put),
     ));
+    routes.push((
+        "/api/me/library-arrangement",
+        get(crate::library_arrangement::get).put(crate::library_arrangement::put),
+    ));
     routes.push(("/api/about", get(crate::about::about)));
     routes.push((
         "/api/keys",
@@ -3361,6 +3365,7 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
             },
         ),
         ("/api/me/reading-direction", RefusesAndFilters),
+        ("/api/me/library-arrangement", RefusesAndFilters),
         (
             "/api/about",
             GrantIndependent {
@@ -3965,6 +3970,7 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/works/{work}/alignments", ADMIN),
         ("/api/me", OWN),
         ("/api/me/reading-direction", OWN),
+        ("/api/me/library-arrangement", OWN),
         ("/api/about", OWN),
         ("/api/keys", OWN),
         ("/api/keys/{id}", OWN),
