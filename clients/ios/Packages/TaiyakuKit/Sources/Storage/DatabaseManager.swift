@@ -510,6 +510,34 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v14_sidecar_alignments_and_companion") { db in
+            try db.create(table: "taiyaku_work_details", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).primaryKey().notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("detailJSON", .text).notNull()
+                t.column("updatedAt", .double).notNull()
+            }
+            try db.create(
+                index: "idx_taiyaku_work_details_sourceID",
+                on: "taiyaku_work_details",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "companion_editions", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).primaryKey().notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("companionEditionKey", .text).notNull()
+                t.column("updatedAt", .double).notNull()
+            }
+            try db.create(
+                index: "idx_companion_editions_sourceID",
+                on: "companion_editions",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

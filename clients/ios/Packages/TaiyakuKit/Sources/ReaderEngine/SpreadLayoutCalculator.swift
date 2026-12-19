@@ -2,10 +2,19 @@ import CoreModels
 import Foundation
 import TaiyakuAPI
 
-/// A rendered unit inside the manga reader: either a single page or a side-by-side pair.
+/// Companion-edition pane content for a side-by-side `.compare` slot.
+public enum CompareCompanionSlot: Sendable, Hashable {
+    case aligned(pageIndex: Int, label: String)
+    case gap(label: String)
+    case unaligned(companionLabel: String, activeLabel: String)
+}
+
+/// A rendered unit inside the manga reader: a single page, a side-by-side pair,
+/// or an active page paired with its companion-edition slot in compare mode.
 public enum PageSlot: Sendable, Hashable {
     case single(Int)
     case pair(leading: Int, trailing: Int)
+    case compare(activePage: Int, companion: CompareCompanionSlot)
 
     /// Primary 0-based page index representing this slot for progress reporting and edition mapping.
     public var primaryPageIndex: Int {
@@ -14,26 +23,32 @@ public enum PageSlot: Sendable, Hashable {
             return page
         case let .pair(leading, _):
             return leading
+        case let .compare(activePage, _):
+            return activePage
         }
     }
 
-    /// All 0-based page indices rendered in this slot in reading order.
+    /// All 0-based active-edition page indices rendered in this slot in reading order.
     public var pageIndices: [Int] {
         switch self {
         case let .single(page):
             return [page]
         case let .pair(leading, trailing):
             return [leading, trailing]
+        case let .compare(activePage, _):
+            return [activePage]
         }
     }
 
-    /// Returns `true` when this slot displays `page`.
+    /// Returns `true` when this slot displays active-edition `page`.
     public func contains(page: Int) -> Bool {
         switch self {
         case let .single(index):
             return index == page
         case let .pair(leading, trailing):
             return leading == page || trailing == page
+        case let .compare(activePage, _):
+            return activePage == page
         }
     }
 
@@ -74,7 +89,7 @@ public enum SpreadLayoutCalculator: Sendable {
         guard pageCount > 0 else { return [] }
 
         switch mode {
-        case .single, .vertical:
+        case .single, .vertical, .compare:
             return (0..<pageCount).map { .single($0) }
 
         case .doubleSpread:
@@ -126,6 +141,29 @@ public enum SpreadLayoutCalculator: Sendable {
             mode: mode,
             regroupBreakpoints: regroupOffset ? [0] : []
         )
+    }
+
+    /// Builds one `.compare` slot per active-edition page (`0..<activePageCount`), mapping each
+    /// active page's correspondence to an aligned companion page, a gap, or an unaligned placeholder.
+    public static func buildCompareSlots(
+        activePageCount: Int,
+        activeLabel: String,
+        companionLabel: String,
+        correspondence: (Int) -> EditionPageCorrespondence
+    ) -> [PageSlot] {
+        guard activePageCount > 0 else { return [] }
+        return (0..<activePageCount).map { activePage in
+            let companion: CompareCompanionSlot
+            switch correspondence(activePage) {
+            case let .aligned(pageIndex):
+                companion = .aligned(pageIndex: pageIndex, label: companionLabel)
+            case .gap:
+                companion = .gap(label: companionLabel)
+            case .unaligned:
+                companion = .unaligned(companionLabel: companionLabel, activeLabel: activeLabel)
+            }
+            return .compare(activePage: activePage, companion: companion)
+        }
     }
 
     /// Toggles double-spread regrouping at `page` so invoking "Regroup from this page" on any
@@ -232,6 +270,8 @@ public enum SpreadLayoutCalculator: Sendable {
                     updated = candidate
                 }
             }
+        case .compare:
+            return currentBreakpoints
         }
 
         return normalizeBreakpoints(

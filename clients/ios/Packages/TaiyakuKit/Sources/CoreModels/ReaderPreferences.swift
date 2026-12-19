@@ -18,6 +18,7 @@ public enum PageLayoutMode: String, Sendable, Hashable, Codable, CaseIterable {
     case single
     case doubleSpread
     case vertical
+    case compare
 }
 
 /// User-configurable reader and download defaults.

@@ -106,14 +106,14 @@ public enum MangaKeyboardNavigationPolicy: Sendable {
             switch layoutMode {
             case .vertical:
                 return .backward
-            case .single, .doubleSpread:
+            case .single, .doubleSpread, .compare:
                 return readingDirection == .rtl ? .forward : .backward
             }
         case .rightArrow:
             switch layoutMode {
             case .vertical:
                 return .forward
-            case .single, .doubleSpread:
+            case .single, .doubleSpread, .compare:
                 return readingDirection == .rtl ? .backward : .forward
             }
         case .space, .pageDown:
@@ -165,7 +165,11 @@ public struct ReaderSnapshot: Sendable, Equatable {
     public let totalPages: Int
     public let isSwappingEdition: Bool
     public let readingDirection: ReadingDirection
+    public let preferredLayoutMode: PageLayoutMode
     public let layoutMode: PageLayoutMode
+    public let companionEditionKey: String?
+    public let companionEditionLabel: String?
+    public let isCompareAvailable: Bool
     public let regroupOffset: Bool
     public let regroupBreakpoints: Set<Int>
     public let slots: [PageSlot]
@@ -178,7 +182,11 @@ public struct ReaderSnapshot: Sendable, Equatable {
         totalPages: Int,
         isSwappingEdition: Bool = false,
         readingDirection: ReadingDirection = .rtl,
+        preferredLayoutMode: PageLayoutMode? = nil,
         layoutMode: PageLayoutMode = .single,
+        companionEditionKey: String? = nil,
+        companionEditionLabel: String? = nil,
+        isCompareAvailable: Bool = false,
         regroupOffset: Bool = false,
         regroupBreakpoints: Set<Int>? = nil,
         slots: [PageSlot] = [],
@@ -191,7 +199,11 @@ public struct ReaderSnapshot: Sendable, Equatable {
         self.totalPages = totalPages
         self.isSwappingEdition = isSwappingEdition
         self.readingDirection = readingDirection
+        self.preferredLayoutMode = preferredLayoutMode ?? layoutMode
         self.layoutMode = layoutMode
+        self.companionEditionKey = companionEditionKey
+        self.companionEditionLabel = companionEditionLabel
+        self.isCompareAvailable = isCompareAvailable
         self.regroupBreakpoints = resolvedBreakpoints
         self.regroupOffset = resolvedBreakpoints.contains(0)
         self.slots = slots
@@ -230,7 +242,7 @@ private final class MangaReaderFlowLayout: UICollectionViewFlowLayout {
 public final class MangaReaderViewController: UIViewController {
     private struct PageRetryKey: Hashable {
         let token: UUID
-        let pageIndex: Int
+        let side: MangaPageSide
     }
 
     private let volume: Volume
@@ -270,7 +282,13 @@ public final class MangaReaderViewController: UIViewController {
     private var currentProvider: (any PageProvider)?
     private var currentPageIndex: Int
     private var readingDirection: ReadingDirection
+    private var preferredLayoutMode: PageLayoutMode
     private var layoutMode: PageLayoutMode
+    private var viewportWidth: Double
+    private var lastSyncedViewWidth: CGFloat = 0
+    private var preferredCompanionEditionKey: String?
+    private var companionEdition: Edition?
+    private var companionProvider: (any PageProvider)?
     private let defaultRegroupOffset: Bool
     private var regroupBreakpointsByEdition: [String: Set<Int>]
     private var landscapePagesByEdition: [String: Set<Int>] = [:]
@@ -323,6 +341,7 @@ public final class MangaReaderViewController: UIViewController {
         let editionKey: String
         let provider: any PageProvider
         let additionalPages: [Int]
+        let companion: ComparePrefetchWindow?
     }
 
     private var isReportingPagesOnScreen = false
@@ -348,6 +367,7 @@ public final class MangaReaderViewController: UIViewController {
     public var onStateChange: ((ReaderSnapshot) -> Void)?
     /// Reports the page on screen, with the system uptime at which the gesture that turned to it began.
     public var onProgressChange: ((_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
+    public var onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)?
     public var onRegroupBreakpointsChange: ((_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     public var onLandscapePagesChange: ((_ editionKey: String, _ landscapePages: Set<Int>) -> Void)?
     public var onToggleHUD: (() -> Void)?
@@ -379,7 +399,10 @@ public final class MangaReaderViewController: UIViewController {
         workDetail: TaiyakuWorkDetail? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
-        prefetchCache: PagePrefetchCache? = nil
+        prefetchCache: PagePrefetchCache? = nil,
+        initialCompanionEditionKey: String? = nil,
+        initialViewportWidth: Double = 1024.0,
+        onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)? = nil
     ) {
         self.volume = volume
         self.editions = editions
@@ -392,15 +415,28 @@ public final class MangaReaderViewController: UIViewController {
         self.prefetchCache = prefetchCache ?? PagePrefetchCache(
             config: PageDecodeConfig(preferences: preferences)
         )
+        self.onCompanionEditionChange = onCompanionEditionChange
 
         let selectedEdition = editions.first(where: { $0.key == initialEditionKey })
             ?? editions.first(where: { $0.isDefault })
             ?? editions.first
             ?? Edition(id: volume.id, key: "default", label: volume.title, pageCount: 0, isDefault: true)
 
+        // Preserve 0 (unmeasured) so callers like SwiftUI fall back to single until layout measures width;
+        // direct UIKit callers that omit the parameter still get the 1024.0 default above.
+        let sanitizedViewportWidth = (initialViewportWidth.isFinite && initialViewportWidth > 0)
+            ? initialViewportWidth
+            : 0
         self.currentEdition = selectedEdition
         self.readingDirection = preferences.readingDirection
-        self.layoutMode = preferences.layoutMode
+        self.preferredLayoutMode = preferences.layoutMode
+        self.viewportWidth = sanitizedViewportWidth
+        self.layoutMode = MangaComparePolicy.effectiveLayoutMode(
+            preferred: preferences.layoutMode,
+            editions: editions,
+            viewportWidth: sanitizedViewportWidth
+        )
+        self.preferredCompanionEditionKey = initialCompanionEditionKey
         self.defaultRegroupOffset = preferences.regroupPagesDefault
         self.regroupBreakpointsByEdition = initialRegroupBreakpointsByEdition.mapValues {
             Set($0.filter { $0 >= 0 })
@@ -414,6 +450,13 @@ public final class MangaReaderViewController: UIViewController {
 
         let provider = providerFactory(selectedEdition)
         self.currentProvider = provider
+        let resolvedCompanion = MangaComparePolicy.resolvedCompanionEdition(
+            activeEditionKey: selectedEdition.key,
+            preferredCompanionKey: initialCompanionEditionKey,
+            editions: editions
+        )
+        self.companionEdition = resolvedCompanion
+        self.companionProvider = (self.layoutMode == .compare) ? resolvedCompanion.flatMap { providerFactory($0) } : nil
         let total = provider?.pageCount ?? selectedEdition.pageCount
         if landAtEnd && total > 0 {
             self.currentPageIndex = total - 1
@@ -434,14 +477,19 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     public var currentSnapshot: ReaderSnapshot {
-        ReaderSnapshot(
+        let isCompareAvailable = MangaComparePolicy.isAvailable(editions: editions)
+        return ReaderSnapshot(
             editionKey: currentEdition.key,
             editionLabel: currentEdition.label,
             currentPageIndex: currentPageIndex,
             totalPages: activePageCount,
             isSwappingEdition: isSwappingEdition,
             readingDirection: readingDirection,
+            preferredLayoutMode: preferredLayoutMode,
             layoutMode: layoutMode,
+            companionEditionKey: isCompareAvailable ? companionEdition?.key : nil,
+            companionEditionLabel: isCompareAvailable ? companionEdition?.label : nil,
+            isCompareAvailable: isCompareAvailable,
             regroupBreakpoints: currentRegroupBreakpoints,
             slots: slots,
             landscapePages: currentLandscapePages
@@ -569,6 +617,26 @@ public final class MangaReaderViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        // Only sync viewport width when view bounds actually change so explicit
+        // setViewportWidth(_:) calls are not overwritten during unrelated layouts.
+        let viewWidth = view.bounds.width
+        if viewWidth > 0, viewWidth != lastSyncedViewWidth {
+            lastSyncedViewWidth = viewWidth
+            viewportWidth = Double(viewWidth)
+            let nextMode = resolveEffectiveLayoutMode()
+            if nextMode != layoutMode {
+                applyEffectiveLayoutModeTransition(
+                    to: nextMode,
+                    reloadIfLoaded: hasPerformedInitialScroll
+                )
+                if !hasPerformedInitialScroll {
+                    suppressedInitialIndexPaths.removeAll()
+                    collectionView.reloadData()
+                    emitState()
+                }
+            }
+        }
+
         let boundsSize = collectionView.bounds.size
         guard boundsSize.width > 0, boundsSize.height > 0 else { return }
 
@@ -664,8 +732,16 @@ public final class MangaReaderViewController: UIViewController {
         editionMapper: EditionPageMapper?,
         onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
-        onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)? = nil
+        onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)? = nil,
+        initialCompanionEditionKey: String? = nil,
+        initialViewportWidth: Double? = nil,
+        onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)? = nil
     ) {
+        let previousMode = layoutMode
+        let previousCompanionKey = companionEdition?.key
+        let previousCompanionProviderWasNil = (companionProvider == nil)
+        let previousSlots = slots
+
         self.editions = editions
         self.workDetail = workDetail
         self.providerFactory = providerFactory
@@ -676,6 +752,15 @@ public final class MangaReaderViewController: UIViewController {
         self.onProgressChange = onProgressChange
         self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
         self.onLandscapePagesChange = onLandscapePagesChange
+        if preferredCompanionEditionKey == nil, let initialCompanionEditionKey {
+            preferredCompanionEditionKey = initialCompanionEditionKey
+        }
+        if let initialViewportWidth, initialViewportWidth.isFinite, initialViewportWidth > 0 {
+            viewportWidth = initialViewportWidth
+        }
+        if let onCompanionEditionChange {
+            self.onCompanionEditionChange = onCompanionEditionChange
+        }
 
         var activeLandscapeUpdated = false
         let seededByEdition = SpreadLayoutCalculator.mergedLandscapePagesByEdition(
@@ -697,7 +782,21 @@ public final class MangaReaderViewController: UIViewController {
             currentEdition = refreshedEdition
         }
 
+        let nextMode = resolveEffectiveLayoutMode()
+        layoutMode = nextMode
+        if nextMode != previousMode {
+            isUserScrollSessionActive = false
+            isAnimatingHorizontalScroll = false
+            clearPendingDoubleSpreadRelayout()
+            if isViewLoaded {
+                configureFlowLayout(for: nextMode)
+            }
+        }
+        refreshCompanionState()
+
+        var didResolveActiveProvider = false
         if currentProvider == nil, let resolvedProvider = providerFactory(currentEdition) {
+            didResolveActiveProvider = true
             clearPendingDoubleSpreadRelayout()
             currentProvider = resolvedProvider
             let total = resolvedProvider.pageCount
@@ -709,9 +808,24 @@ public final class MangaReaderViewController: UIViewController {
                     currentPageIndex = min(max(currentPageIndex, 0), total - 1)
                 }
             }
+        }
+
+        let companionChanged = (previousCompanionKey != companionEdition?.key)
+            || (layoutMode == .compare && previousCompanionProviderWasNil && companionProvider != nil)
+        let shouldCheckCompareSlots = (layoutMode == .compare || previousMode != nextMode || companionChanged)
+        if didResolveActiveProvider || shouldCheckCompareSlots {
             rebuildSlots()
+        }
+
+        if didResolveActiveProvider
+            || previousMode != nextMode
+            || companionChanged
+            || (shouldCheckCompareSlots && slots != previousSlots)
+        {
             updateEmptyStateVisibility()
-            reloadKeepingCurrentPage()
+            if isViewLoaded {
+                reloadKeepingCurrentPage()
+            }
             prefetchAroundCurrentPage()
             emitState()
         } else if activeLandscapeUpdated {
@@ -722,16 +836,129 @@ public final class MangaReaderViewController: UIViewController {
         }
     }
 
+    /// Re-evaluates compare mode eligibility for a new viewport width without overwriting
+    /// `preferredLayoutMode`.
+    public func setViewportWidth(_ width: Double) {
+        guard width.isFinite, width > 0, width != viewportWidth else { return }
+        viewportWidth = width
+        let nextMode = resolveEffectiveLayoutMode()
+        guard nextMode != layoutMode else { return }
+        applyEffectiveLayoutModeTransition(to: nextMode, reloadIfLoaded: true)
+    }
+
+    /// Selects the companion comic edition for compare mode, notifies persistence, and rebuilds
+    /// compare slots around the current active page.
+    public func setCompanionEdition(to editionKey: String) {
+        guard editionKey != currentEdition.key,
+              editions.contains(where: { $0.key == editionKey && $0.mediaKind == .comic }),
+              preferredCompanionEditionKey != editionKey
+        else {
+            return
+        }
+        preferredCompanionEditionKey = editionKey
+        refreshCompanionState(forceReloadProvider: true)
+        onCompanionEditionChange?(editionKey)
+        if layoutMode == .compare {
+            rebuildSlots()
+            if isViewLoaded {
+                reloadKeepingCurrentPage()
+            }
+            prefetchAroundCurrentPage()
+        }
+        emitState()
+    }
+
+    /// Swaps the active and companion editions, moving the new active edition to its aligned
+    /// counterpart (or proportional fallback via `EditionMapper.targetPage`) and transferring
+    /// progress ownership to the newly active edition.
+    public func swapActiveAndCompanion() {
+        let target = companionEdition ?? MangaComparePolicy.resolvedCompanionEdition(
+            activeEditionKey: currentEdition.key,
+            preferredCompanionKey: preferredCompanionEditionKey,
+            editions: editions
+        )
+        guard let targetCompanion = target, targetCompanion.key != currentEdition.key else {
+            return
+        }
+
+        let candidateProvider = (targetCompanion.key == companionEdition?.key ? companionProvider : nil)
+            ?? providerFactory(targetCompanion)
+        guard let newActiveProvider = candidateProvider else {
+            onNotice?("'\(targetCompanion.label)' is not available offline.")
+            return
+        }
+
+        let total = newActiveProvider.pageCount
+        guard total > 0 else {
+            onNotice?("'\(targetCompanion.label)' has no readable pages.")
+            return
+        }
+
+        let rawTargetPage: Int
+        if let workDetail {
+            rawTargetPage = EditionMapper.targetPage(
+                fromEdition: currentEdition.key,
+                pageIndex: currentPageIndex,
+                toEdition: targetCompanion.key,
+                detail: workDetail
+            )
+        } else {
+            rawTargetPage = editionMapper(currentEdition.key, currentPageIndex, targetCompanion.key)
+        }
+        let targetPage = min(max(rawTargetPage, 0), total - 1)
+
+        swapTask?.cancel()
+        swapTask = nil
+        isSwappingEdition = false
+        clearPendingDoubleSpreadRelayout()
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        cancelCellLoadTasks()
+
+        let oldActive = currentEdition
+        let oldActiveProvider = currentProvider
+        currentEdition = targetCompanion
+        currentProvider = newActiveProvider
+        preferredCompanionEditionKey = oldActive.key
+        companionEdition = oldActive
+        companionProvider = (layoutMode == .compare) ? oldActiveProvider : nil
+        singlePageCompletion.resetForEditionChange()
+        currentPageIndex = targetPage
+        pendingLandAtEnd = false
+        isEndOfVolumeOpen = false
+        isCurrentPageUnsaved = false
+        rebuildSlots()
+        updateEmptyStateVisibility()
+        if isViewLoaded {
+            reloadKeepingCurrentPage()
+        }
+        prefetchAroundCurrentPage()
+        onCompanionEditionChange?(oldActive.key)
+        emitState()
+        emitProgress()
+    }
+
     /// Applies a remote-reconciled edition and page index, before user interaction or once the reader
     /// accepts it, without emitting a progress write back to the server.
     public func applyReconciledPosition(editionKey: String, pageIndex: Int, landAtEnd: Bool = false) {
+        var persistedCompanionKey: String?
         if editionKey != currentEdition.key,
            let targetEdition = editions.first(where: { $0.key == editionKey })
         {
+            let oldActive = currentEdition
+            let oldActiveProvider = currentProvider
             cancelCellLoadTasks()
             currentEdition = targetEdition
             currentProvider = providerFactory(targetEdition)
             singlePageCompletion.resetForEditionChange()
+            if targetEdition.key == companionEdition?.key {
+                preferredCompanionEditionKey = oldActive.key
+                companionEdition = oldActive
+                companionProvider = (layoutMode == .compare) ? oldActiveProvider : nil
+                persistedCompanionKey = oldActive.key
+            } else {
+                refreshCompanionState()
+            }
         }
 
         let total = activePageCount
@@ -751,6 +978,9 @@ public final class MangaReaderViewController: UIViewController {
         updateEmptyStateVisibility()
         reloadKeepingCurrentPage()
         prefetchAroundCurrentPage()
+        if let persistedCompanionKey {
+            onCompanionEditionChange?(persistedCompanionKey)
+        }
         emitState()
     }
 
@@ -924,22 +1154,17 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     public func setLayoutMode(_ mode: PageLayoutMode) {
-        guard layoutMode != mode else { return }
-        layoutMode = mode
-        isUserScrollSessionActive = false
-        isAnimatingHorizontalScroll = false
-        clearPendingDoubleSpreadRelayout()
-        configureFlowLayout(for: mode)
-        rebuildSlots()
-        // A step that reaches the last pages before their heights are known leaves the finish for the end of the
-        // strip. Outside the strip, all of the last slot is on screen. A reader who closes the volume, or taps on
-        // at the end of the last one, makes no movement that would save the finish later.
-        let hasReachedEnd = isEndOfVolumeOpen && slots.last?.contains(page: currentPageIndex) == true
-        reloadKeepingCurrentPage()
-        prefetchAroundCurrentPage()
-        emitState()
-        if hasReachedEnd {
-            emitProgress()
+        let nextEffective = MangaComparePolicy.effectiveLayoutMode(
+            preferred: mode,
+            editions: editions,
+            viewportWidth: viewportWidth
+        )
+        guard preferredLayoutMode != mode || layoutMode != nextEffective else { return }
+        preferredLayoutMode = mode
+        if nextEffective != layoutMode {
+            applyEffectiveLayoutModeTransition(to: nextEffective, reloadIfLoaded: true)
+        } else {
+            emitState()
         }
     }
 
@@ -1065,11 +1290,19 @@ public final class MangaReaderViewController: UIViewController {
                 let mergedLandscape = self.landscapePagesByEdition[targetEdition.key, default: []]
                     .union(candidateLandscape)
                 let finalBreakpoints = self.regroupBreakpoints(forEditionKey: targetEdition.key)
-                let finalSlots = SpreadLayoutCalculator.buildSlots(
+                let nextCompanion = targetEdition.key == self.companionEdition?.key
+                    ? self.currentEdition
+                    : MangaComparePolicy.resolvedCompanionEdition(
+                        activeEditionKey: targetEdition.key,
+                        preferredCompanionKey: self.preferredCompanionEditionKey,
+                        editions: self.editions
+                    )
+                let finalSlots = self.makeSlots(
+                    forEdition: targetEdition,
                     pageCount: targetPageCount,
                     landscapePages: mergedLandscape,
-                    mode: self.layoutMode,
-                    regroupBreakpoints: finalBreakpoints
+                    breakpoints: finalBreakpoints,
+                    companion: nextCompanion
                 )
 
                 self.commitEditionSwap(
@@ -1122,11 +1355,19 @@ public final class MangaReaderViewController: UIViewController {
             landscapePages.insert(targetPage)
         }
 
-        let candidateSlots = SpreadLayoutCalculator.buildSlots(
+        let candidateCompanion = edition.key == companionEdition?.key
+            ? currentEdition
+            : MangaComparePolicy.resolvedCompanionEdition(
+                activeEditionKey: edition.key,
+                preferredCompanionKey: preferredCompanionEditionKey,
+                editions: editions
+            )
+        let candidateSlots = makeSlots(
+            forEdition: edition,
             pageCount: provider.pageCount,
             landscapePages: landscapePages,
-            mode: layoutMode,
-            regroupBreakpoints: regroupBreakpoints(forEditionKey: edition.key)
+            breakpoints: regroupBreakpoints(forEditionKey: edition.key),
+            companion: candidateCompanion
         )
 
         // If the destination slot is a dual-page pair, decode the companion page before
@@ -1173,9 +1414,19 @@ public final class MangaReaderViewController: UIViewController {
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
         cancelCellLoadTasks()
+        let previousEdition = currentEdition
+        let previousProvider = currentProvider
+        let swappedWithCompanion = (edition.key == companionEdition?.key)
         let previousLandscape = landscapePagesByEdition[edition.key, default: []]
         currentEdition = edition
         currentProvider = provider
+        if swappedWithCompanion {
+            preferredCompanionEditionKey = previousEdition.key
+            companionEdition = previousEdition
+            companionProvider = (layoutMode == .compare) ? previousProvider : nil
+        } else {
+            refreshCompanionState()
+        }
         singlePageCompletion.resetForEditionChange()
         landscapePagesByEdition[edition.key] = landscapePages
         if landscapePages != previousLandscape {
@@ -1200,6 +1451,9 @@ public final class MangaReaderViewController: UIViewController {
         }
 
         prefetchAroundCurrentPage()
+        if swappedWithCompanion {
+            onCompanionEditionChange?(previousEdition.key)
+        }
         emitState()
         emitProgress()
     }
@@ -1208,7 +1462,7 @@ public final class MangaReaderViewController: UIViewController {
         flowLayout.minimumInteritemSpacing = 0
         flowLayout.sectionInset = .zero
         switch mode {
-        case .single, .doubleSpread:
+        case .single, .doubleSpread, .compare:
             flowLayout.scrollDirection = .horizontal
             flowLayout.minimumLineSpacing = 0
             collectionView.isPagingEnabled = true
@@ -1223,18 +1477,114 @@ public final class MangaReaderViewController: UIViewController {
         }
     }
 
+    private var activePaneSide: MangaPageSide {
+        MangaComparePolicy.sideOrder(readingDirection: readingDirection).leftIsCompanion ? .right : .left
+    }
+
+    private var companionPaneSide: MangaPageSide {
+        MangaComparePolicy.sideOrder(readingDirection: readingDirection).leftIsCompanion ? .left : .right
+    }
+
+    private func resolveEffectiveLayoutMode() -> PageLayoutMode {
+        MangaComparePolicy.effectiveLayoutMode(
+            preferred: preferredLayoutMode,
+            editions: editions,
+            viewportWidth: viewportWidth
+        )
+    }
+
+    private func refreshCompanionState(forceReloadProvider: Bool = false) {
+        let resolved = MangaComparePolicy.resolvedCompanionEdition(
+            activeEditionKey: currentEdition.key,
+            preferredCompanionKey: preferredCompanionEditionKey,
+            editions: editions
+        )
+        if layoutMode == .compare {
+            let companionChanged = resolved?.key != companionEdition?.key
+            companionEdition = resolved
+            if forceReloadProvider || companionChanged || companionProvider == nil {
+                companionProvider = resolved.flatMap { providerFactory($0) }
+            }
+        } else {
+            companionEdition = resolved
+            companionProvider = nil
+        }
+    }
+
+    private func applyEffectiveLayoutModeTransition(to nextMode: PageLayoutMode, reloadIfLoaded: Bool) {
+        layoutMode = nextMode
+        isUserScrollSessionActive = false
+        isAnimatingHorizontalScroll = false
+        clearPendingDoubleSpreadRelayout()
+        if isViewLoaded {
+            configureFlowLayout(for: nextMode)
+        }
+        refreshCompanionState()
+        rebuildSlots()
+        // A step that reaches the last pages before their heights are known leaves the finish for the end of the
+        // strip. Outside the strip, all of the last slot is on screen. A reader who closes the volume, or taps on
+        // at the end of the last one, makes no movement that would save the finish later.
+        let hasReachedEnd = isEndOfVolumeOpen && slots.last?.contains(page: currentPageIndex) == true
+        if reloadIfLoaded {
+            if isViewLoaded {
+                reloadKeepingCurrentPage()
+            }
+            prefetchAroundCurrentPage()
+            emitState()
+        }
+        if hasReachedEnd {
+            emitProgress()
+        }
+    }
+
+    private func makeSlots(
+        forEdition edition: Edition,
+        pageCount: Int,
+        landscapePages: Set<Int>,
+        breakpoints: Set<Int>,
+        companion: Edition?
+    ) -> [PageSlot] {
+        if layoutMode == .compare, let companion {
+            let detail = workDetail
+            let activeKey = edition.key
+            let companionKey = companion.key
+            return SpreadLayoutCalculator.buildCompareSlots(
+                activePageCount: pageCount,
+                activeLabel: edition.label,
+                companionLabel: companion.label,
+                correspondence: { activePage in
+                    guard let detail else { return .unaligned }
+                    return EditionMapper.correspondence(
+                        fromEdition: activeKey,
+                        pageIndex: activePage,
+                        toEdition: companionKey,
+                        detail: detail
+                    )
+                }
+            )
+        }
+        return SpreadLayoutCalculator.buildSlots(
+            pageCount: pageCount,
+            landscapePages: landscapePages,
+            mode: layoutMode,
+            regroupBreakpoints: breakpoints
+        )
+    }
+
     private func rebuildSlots() {
-        slots = SpreadLayoutCalculator.buildSlots(
+        slots = makeSlots(
+            forEdition: currentEdition,
             pageCount: activePageCount,
             landscapePages: currentLandscapePages,
-            mode: layoutMode,
-            regroupBreakpoints: currentRegroupBreakpoints
+            breakpoints: currentRegroupBreakpoints,
+            companion: companionEdition
         )
     }
 
     private func reloadKeepingCurrentPage() {
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
+        suppressedInitialIndexPaths.removeAll()
         cancelCellLoadTasks()
         settledInitialSlotPages.removeAll()
         performProgrammaticScroll {
@@ -1290,7 +1640,7 @@ public final class MangaReaderViewController: UIViewController {
         isEndOfVolumeOpen = false
 
         switch layoutMode {
-        case .single, .doubleSpread:
+        case .single, .doubleSpread, .compare:
             verticalHold = .none
             isAnimatingToVerticalPlace = false
             isAnimatingHorizontalScroll = false
@@ -1609,7 +1959,7 @@ public final class MangaReaderViewController: UIViewController {
             switch layoutMode {
             case .vertical:
                 stepBackward(animated: animated, anchor: anchor, interaction: .tap)
-            case .single, .doubleSpread:
+            case .single, .doubleSpread, .compare:
                 if readingDirection == .rtl {
                     stepForward(animated: animated, anchor: anchor, interaction: .tap)
                 } else {
@@ -1620,7 +1970,7 @@ public final class MangaReaderViewController: UIViewController {
             switch layoutMode {
             case .vertical:
                 stepForward(animated: animated, anchor: anchor, interaction: .tap)
-            case .single, .doubleSpread:
+            case .single, .doubleSpread, .compare:
                 if readingDirection == .rtl {
                     stepBackward(animated: animated, anchor: anchor, interaction: .tap)
                 } else {
@@ -1752,19 +2102,25 @@ public final class MangaReaderViewController: UIViewController {
         let mergedAdditional: [Int]
         if let pending = latestPrefetchRequest,
            pending.editionKey == currentEdition.key,
-           pending.centerPage == currentPageIndex
+           pending.centerPage == currentPageIndex,
+           pending.companion?.editionKey == companionEdition?.key
         {
             mergedAdditional = pending.additionalPages + additionalPages
         } else {
             mergedAdditional = additionalPages
         }
+        let compareWindow = makeComparePrefetchWindow(
+            centerPage: currentPageIndex,
+            additionalActivePages: mergedAdditional
+        )
         latestPrefetchRequest = PendingPrefetchRequest(
             centerPage: currentPageIndex,
             priorityPages: ownSlotPages,
             pageCount: activePageCount,
             editionKey: currentEdition.key,
             provider: provider,
-            additionalPages: mergedAdditional
+            additionalPages: mergedAdditional,
+            companion: compareWindow
         )
         if !isDispatchingPrefetch {
             isDispatchingPrefetch = true
@@ -1779,12 +2135,68 @@ public final class MangaReaderViewController: UIViewController {
                         editionKey: request.editionKey,
                         provider: request.provider,
                         additionalPages: request.additionalPages,
-                        priorityPages: request.priorityPages
+                        priorityPages: request.priorityPages,
+                        companion: request.companion
                     )
                 }
             }
         }
         reportPagesOnScreen()
+    }
+
+    private func makeComparePrefetchWindow(
+        centerPage: Int,
+        additionalActivePages: [Int] = []
+    ) -> ComparePrefetchWindow? {
+        guard layoutMode == .compare,
+              let compEdition = companionEdition,
+              let compProvider = companionProvider,
+              compEdition.key != currentEdition.key,
+              !slots.isEmpty
+        else {
+            return nil
+        }
+
+        var orderedActiveSlots: [Int] = []
+        if let centerSlot = SpreadLayoutCalculator.slotIndex(forPage: centerPage, in: slots) {
+            orderedActiveSlots.append(centerSlot)
+            for distance in 1...3 {
+                let forward = centerSlot + distance
+                if forward < slots.count {
+                    orderedActiveSlots.append(forward)
+                }
+                let backward = centerSlot - distance
+                if backward >= 0 {
+                    orderedActiveSlots.append(backward)
+                }
+            }
+        }
+        for page in additionalActivePages {
+            if let slotIdx = SpreadLayoutCalculator.slotIndex(forPage: page, in: slots) {
+                orderedActiveSlots.append(slotIdx)
+            }
+        }
+
+        var seen = Set<Int>()
+        var companionPages: [Int] = []
+        for slotIdx in orderedActiveSlots {
+            guard slots.indices.contains(slotIdx),
+                  case let .compare(_, companion) = slots[slotIdx],
+                  case let .aligned(companionPage, _) = companion,
+                  companionPage >= 0,
+                  companionPage < compProvider.pageCount,
+                  seen.insert(companionPage).inserted
+            else {
+                continue
+            }
+            companionPages.append(companionPage)
+        }
+
+        return ComparePrefetchWindow(
+            editionKey: compEdition.key,
+            pageIndices: companionPages,
+            provider: compProvider
+        )
     }
 
     /// Tells the cache what the reader is looking at, so that the strips there are the first to be made
@@ -1831,7 +2243,7 @@ public final class MangaReaderViewController: UIViewController {
 
     /// Shows a strip at reading width in place of the narrow one, or of the spinner if it came first.
     private func showStrip(_ image: UIImage, editionKey: String, pageIndex: Int) {
-        guard editionKey == currentEdition.key else { return }
+        guard layoutMode != .compare, editionKey == currentEdition.key else { return }
         for case let cell as MangaPageCell in collectionView.visibleCells where cell.pages.contains(pageIndex) {
             if cell.image(forPage: pageIndex) == nil {
                 cell.applyImage(image, forPage: pageIndex, expectedToken: cell.configurationToken)
@@ -2054,7 +2466,7 @@ public final class MangaReaderViewController: UIViewController {
 
         let resolvedSlotIndex: Int?
         switch layoutMode {
-        case .single, .doubleSpread:
+        case .single, .doubleSpread, .compare:
             let pageWidth = collectionView.bounds.width
             guard pageWidth > 0 else { return }
             let rawDisplay = Int((collectionView.contentOffset.x / pageWidth).rounded())
@@ -2167,6 +2579,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
     }
 
     private func showStripsAtHand(in cell: MangaPageCell) {
+        guard layoutMode != .compare else { return }
         for page in cell.pages {
             if let strip = prefetchCache.cachedStrip(editionKey: currentEdition.key, pageIndex: page) {
                 cell.replaceImage(strip, forPage: page)
@@ -2189,11 +2602,23 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             suppressedInitialIndexPaths.insert(indexPath)
             cell.onSingleTapPoint = nil
             cell.onRetryPage = nil
+            cell.onRetrySide = nil
             cell.configure(
                 slot: slot,
                 readingDirection: readingDirection,
                 leadingImage: nil,
                 trailingImage: nil
+            )
+            return
+        }
+
+        if case let .compare(activePage, companion) = slot {
+            showComparePages(
+                activePage: activePage,
+                companion: companion,
+                slot: slot,
+                in: cell,
+                at: indexPath
             )
             return
         }
@@ -2226,6 +2651,8 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                     cachedHitsToInspect.append((trailing, trailingImage))
                 }
             }
+        case .compare:
+            return
         }
 
         // Defer metrics recording for pre-cached hits so slot rebuilds never re-enter cellForItemAt.
@@ -2255,6 +2682,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             let anchor = cell.flatMap { self.normalizedAnchor(forPointInView: $0.convert(locationInCell, to: self.view)) }
             self.handleTap(normalizedX: normalizedX, anchor: anchor)
         }
+        cell.onRetrySide = nil
         cell.onRetryPage = { [weak self, weak cell] page in
             guard let self, let cell else { return }
             self.retryPage(page, in: cell)
@@ -2330,6 +2758,264 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         }
     }
 
+    private func showComparePages(
+        activePage: Int,
+        companion: CompareCompanionSlot,
+        slot: PageSlot,
+        in cell: MangaPageCell,
+        at indexPath: IndexPath
+    ) {
+        struct SideLoadRequest {
+            let side: MangaPageSide
+            let editionKey: String
+            let pageIndex: Int
+            let provider: any PageProvider
+            let isActive: Bool
+        }
+
+        let activeEditionKey = currentEdition.key
+        let activeSide = activePaneSide
+        let companionSide = companionPaneSide
+        let activeImage = cell.image(forSide: activeSide)
+            ?? prefetchCache.cachedPage(editionKey: activeEditionKey, pageIndex: activePage)
+
+        let compEdition = companionEdition
+        let alignedCompanionPage: Int?
+        let companionImage: UIImage?
+        if case let .aligned(pageIndex, _) = companion, let compEdition {
+            alignedCompanionPage = pageIndex
+            companionImage = cell.image(forSide: companionSide)
+                ?? prefetchCache.cachedPage(editionKey: compEdition.key, pageIndex: pageIndex)
+        } else {
+            alignedCompanionPage = nil
+            companionImage = nil
+        }
+
+        var cachedHitsToInspect: [(String, Int, UIImage)] = []
+        if let activeImage {
+            settledInitialSlotPages.insert(activePage)
+            if pageAspectRatios[activeEditionKey]?[activePage] == nil {
+                cachedHitsToInspect.append((activeEditionKey, activePage, activeImage))
+            }
+        }
+        if let companionImage,
+           let compEdition,
+           let alignedCompanionPage,
+           pageAspectRatios[compEdition.key]?[alignedCompanionPage] == nil
+        {
+            cachedHitsToInspect.append((compEdition.key, alignedCompanionPage, companionImage))
+        }
+        if !cachedHitsToInspect.isEmpty || activeImage != nil {
+            Task { @MainActor [weak self] in
+                for (key, page, image) in cachedHitsToInspect {
+                    self?.recordDecodedImageMetrics(image, editionKey: key, pageIndex: page)
+                }
+                self?.notifyFirstContentReadyIfNeeded()
+            }
+        }
+
+        let token = cell.configure(
+            slot: slot,
+            readingDirection: readingDirection,
+            leadingImage: activeImage,
+            trailingImage: companionImage
+        )
+        if activeImage != nil {
+            initialLoadTracker.markPageRendered()
+            singlePageCompletion.markPageDisplayed(pageIndex: activePage, pageCount: activePageCount)
+        }
+
+        cell.onSingleTapPoint = { [weak self, weak cell] normalizedX, locationInCell in
+            guard let self else { return }
+            let anchor = cell.flatMap { self.normalizedAnchor(forPointInView: $0.convert(locationInCell, to: self.view)) }
+            self.handleTap(normalizedX: normalizedX, anchor: anchor)
+        }
+        cell.onRetryPage = nil
+        cell.onRetrySide = { [weak self, weak cell] side in
+            guard let self, let cell else { return }
+            self.retryCompareSide(side, in: cell)
+        }
+
+        var sideRequests: [SideLoadRequest] = []
+        if cell.image(forSide: activeSide) == nil, !prefetchCache.isClosed, let activeProvider = currentProvider {
+            sideRequests.append(SideLoadRequest(
+                side: activeSide,
+                editionKey: activeEditionKey,
+                pageIndex: activePage,
+                provider: activeProvider,
+                isActive: true
+            ))
+        }
+
+        if let alignedCompanionPage,
+           let compEdition,
+           cell.image(forSide: companionSide) == nil,
+           !prefetchCache.isClosed
+        {
+            if let compProvider = companionProvider {
+                sideRequests.append(SideLoadRequest(
+                    side: companionSide,
+                    editionKey: compEdition.key,
+                    pageIndex: alignedCompanionPage,
+                    provider: compProvider,
+                    isActive: false
+                ))
+            } else {
+                cell.showError(
+                    "'\(compEdition.label)' is not available offline.",
+                    forSide: companionSide,
+                    token: token
+                )
+            }
+        }
+
+        cellLoadTasks.cancel(for: indexPath)
+        guard !sideRequests.isEmpty else { return }
+
+        let cache = prefetchCache
+        let isCurrentSlot = activePage == currentPageIndex
+        let loadTask = Task { @MainActor [weak self, weak cell] in
+            defer {
+                self?.cellLoadTasks.completeIfMatching(for: indexPath, token: token)
+            }
+            await withTaskGroup(of: (MangaPageSide, String, Int, Bool, Result<UIImage, Error>).self) { group in
+                for request in sideRequests {
+                    group.addTask {
+                        let result = await Self.loadImage(
+                            forPage: request.pageIndex,
+                            editionKey: request.editionKey,
+                            provider: request.provider,
+                            cache: cache,
+                            blocksPrefetches: isCurrentSlot
+                        )
+                        return (request.side, request.editionKey, request.pageIndex, request.isActive, result)
+                    }
+                }
+
+                for await (side, editionKey, page, isActive, result) in group {
+                    guard !Task.isCancelled else { return }
+                    switch result {
+                    case let .success(image):
+                        cell?.setImage(image, forSide: side, token: token)
+                        self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
+                        if isActive {
+                            self?.initialLoadTracker.markPageRendered()
+                            if let self, self.currentEdition.key == editionKey {
+                                self.singlePageCompletion.markPageDisplayed(
+                                    pageIndex: page,
+                                    pageCount: self.activePageCount
+                                )
+                            }
+                            self?.settledInitialSlotPages.insert(page)
+                            self?.notifyFirstContentReadyIfNeeded()
+                        }
+                    case .failure:
+                        cell?.showError("Unable to load page \(page + 1).", forSide: side, token: token)
+                        guard isActive else { continue }
+                        if let self,
+                           let onInitialPageLoadFailure = self.onInitialPageLoadFailure,
+                           let failureMessage = self.initialLoadTracker.failureMessageIfInitialLoad(
+                               failedPage: page,
+                               currentPageIndex: self.currentPageIndex
+                           )
+                        {
+                            onInitialPageLoadFailure(failureMessage)
+                        } else if let self, !self.initialLoadTracker.didReportInitialLoadFailure {
+                            self.settledInitialSlotPages.insert(page)
+                            self.notifyFirstContentReadyIfNeeded()
+                        }
+                    }
+                }
+            }
+        }
+        cellLoadTasks.register(for: indexPath, token: token, task: loadTask)
+    }
+
+    private func retryCompareSide(_ side: MangaPageSide, in cell: MangaPageCell) {
+        let cellToken = cell.configurationToken
+        guard let indexPath = collectionView.indexPath(for: cell) else { return }
+        let idx = slotIndex(at: indexPath)
+        guard slots.indices.contains(idx),
+              case let .compare(activePage, companion) = slots[idx],
+              cell.image(forSide: side) == nil,
+              !prefetchCache.isClosed
+        else {
+            return
+        }
+
+        let isActive = (side == activePaneSide)
+        let editionKey: String
+        let page: Int
+        let provider: any PageProvider
+        if isActive {
+            guard let activeProvider = currentProvider else { return }
+            editionKey = currentEdition.key
+            page = activePage
+            provider = activeProvider
+        } else {
+            guard case let .aligned(companionPage, _) = companion,
+                  let compEdition = companionEdition
+            else {
+                return
+            }
+            guard let resolvedProvider = companionProvider ?? providerFactory(compEdition) else {
+                cell.showError(
+                    "'\(compEdition.label)' is not available offline.",
+                    forSide: side,
+                    token: cellToken
+                )
+                return
+            }
+            if companionProvider == nil {
+                companionProvider = resolvedProvider
+                prefetchAroundCurrentPage()
+            }
+            editionKey = compEdition.key
+            page = companionPage
+            provider = resolvedProvider
+        }
+
+        let cache = prefetchCache
+        let isCurrentSlot = activePage == currentPageIndex
+        let retryKey = PageRetryKey(token: cellToken, side: side)
+        let attemptToken = UUID()
+
+        cell.setLoading(forSide: side, token: cellToken)
+
+        let retryTask = Task { @MainActor [weak self, weak cell] in
+            defer {
+                self?.pageRetryTasks.completeIfMatching(for: retryKey, token: attemptToken)
+            }
+            let result = await Self.loadImage(
+                forPage: page,
+                editionKey: editionKey,
+                provider: provider,
+                cache: cache,
+                blocksPrefetches: isCurrentSlot
+            )
+            guard !Task.isCancelled else { return }
+            switch result {
+            case let .success(image):
+                cell?.setImage(image, forSide: side, token: cellToken)
+                self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
+                if isActive {
+                    self?.initialLoadTracker.markPageRendered()
+                    if let self, self.currentEdition.key == editionKey {
+                        self.singlePageCompletion.markPageDisplayed(
+                            pageIndex: page,
+                            pageCount: self.activePageCount
+                        )
+                    }
+                    self?.settledInitialSlotPages.insert(page)
+                    self?.notifyFirstContentReadyIfNeeded()
+                }
+            case .failure:
+                cell?.showError("Unable to load page \(page + 1).", forSide: side, token: cellToken)
+            }
+        }
+        pageRetryTasks.register(for: retryKey, token: attemptToken, task: retryTask)
+    }
+
     /// Reloads only `page` inside `cell` without disturbing a loaded sibling half or active zoom.
     private func retryPage(_ page: Int, in cell: MangaPageCell) {
         let cellToken = cell.configurationToken
@@ -2341,10 +3027,32 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             return
         }
 
+        let side: MangaPageSide
+        if let indexPath = collectionView.indexPath(for: cell),
+           slots.indices.contains(slotIndex(at: indexPath))
+        {
+            switch slots[slotIndex(at: indexPath)] {
+            case .single:
+                side = .left
+            case let .pair(leading, trailing):
+                if page == leading {
+                    side = readingDirection == .rtl ? .right : .left
+                } else if page == trailing {
+                    side = readingDirection == .rtl ? .left : .right
+                } else {
+                    return
+                }
+            case .compare:
+                return
+            }
+        } else {
+            side = .left
+        }
+
         let editionKey = currentEdition.key
         let cache = prefetchCache
         let isCurrentSlot = cell.pages.contains(currentPageIndex)
-        let retryKey = PageRetryKey(token: cellToken, pageIndex: page)
+        let retryKey = PageRetryKey(token: cellToken, side: side)
         let attemptToken = UUID()
 
         cell.showLoading(forPage: page, expectedToken: cellToken)
@@ -2440,7 +3148,7 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         guard boundsSize.width > 0, boundsSize.height > 0 else { return .zero }
 
         switch layoutMode {
-        case .single, .doubleSpread:
+        case .single, .doubleSpread, .compare:
             return boundsSize
 
         case .vertical:
@@ -2474,12 +3182,33 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
     ) {
         guard !isAwaitingInitialScrollPosition, let mangaCell = cell as? MangaPageCell else { return }
         reportPagesOnScreen()
-        if !mangaCell.pagesWithoutImage.isEmpty,
+        if cellNeedsReloadOnWillDisplay(mangaCell, at: indexPath),
            cellLoadTasks.activeToken(for: indexPath) != mangaCell.configurationToken
         {
             showPages(in: mangaCell, at: indexPath)
         }
         showStripsAtHand(in: mangaCell)
+    }
+
+    private func cellNeedsReloadOnWillDisplay(_ cell: MangaPageCell, at indexPath: IndexPath) -> Bool {
+        let idx = slotIndex(at: indexPath)
+        guard slots.indices.contains(idx) else { return false }
+        switch slots[idx] {
+        case .single, .pair:
+            return !cell.pagesWithoutImage.isEmpty
+        case let .compare(_, companion):
+            if cell.image(forSide: activePaneSide) == nil, !cell.showsError(forSide: activePaneSide) {
+                return true
+            }
+            if case .aligned = companion,
+               companionProvider != nil,
+               cell.image(forSide: companionPaneSide) == nil,
+               !cell.showsError(forSide: companionPaneSide)
+            {
+                return true
+            }
+            return false
+        }
     }
 
     public func collectionView(
@@ -2494,9 +3223,11 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
                 pageRetryTasks.cancelAll { $0.token == token }
                 mangaCell.resetZoom(animated: false)
             }
-            for page in mangaCell.pages {
-                if let narrow = prefetchCache.cachedPage(editionKey: currentEdition.key, pageIndex: page) {
-                    mangaCell.replaceImage(narrow, forPage: page)
+            if layoutMode != .compare {
+                for page in mangaCell.pages {
+                    if let narrow = prefetchCache.cachedPage(editionKey: currentEdition.key, pageIndex: page) {
+                        mangaCell.replaceImage(narrow, forPage: page)
+                    }
                 }
             }
         }
@@ -2523,7 +3254,7 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         }
 
         switch layoutMode {
-        case .single, .doubleSpread:
+        case .single, .doubleSpread, .compare:
             let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
             dragStartWasAtEnd = ReaderEndBoundaryDetector.isAtHorizontalEnd(
                 slotIndex: currentSlot,
@@ -2571,7 +3302,7 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
 
         let triggeredDirection: VolumeBoundaryDirection?
         switch layoutMode {
-        case .single, .doubleSpread:
+        case .single, .doubleSpread, .compare:
             guard scrollView.contentSize.width > 0 else { return }
             if ReaderEndBoundaryDetector.shouldTriggerHorizontalEnd(
                 dragStartWasAtEnd: startedAtEnd,

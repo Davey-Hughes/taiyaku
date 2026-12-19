@@ -404,6 +404,7 @@ public struct ReaderSession: Identifiable, Sendable {
     public let directPageProvider: (any PageProvider)?
     public let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     public let initialLandscapePagesByEdition: [String: Set<Int>]
+    public let initialCompanionEditionKey: String?
     public let initialBookLocator: BookLocator?
     public let explicitBookLocator: BookLocator?
     public let preferredMediaKind: MediaKind?
@@ -424,6 +425,7 @@ public struct ReaderSession: Identifiable, Sendable {
         directPageProvider: (any PageProvider)? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         initialLandscapePagesByEdition: [String: Set<Int>] = [:],
+        initialCompanionEditionKey: String? = nil,
         initialBookLocator: BookLocator? = nil,
         explicitBookLocator: BookLocator? = nil,
         preferredMediaKind: MediaKind? = nil,
@@ -443,6 +445,7 @@ public struct ReaderSession: Identifiable, Sendable {
         self.directPageProvider = directPageProvider
         self.initialRegroupBreakpointsByEdition = initialRegroupBreakpointsByEdition
         self.initialLandscapePagesByEdition = initialLandscapePagesByEdition
+        self.initialCompanionEditionKey = initialCompanionEditionKey
         self.initialBookLocator = initialBookLocator
         self.explicitBookLocator = explicitBookLocator
         self.preferredMediaKind = preferredMediaKind
@@ -3680,8 +3683,10 @@ public final class AppEnvironment {
             explicitEditionKey: record.editionKey,
             explicitPage: nil,
             source: resolvedSrc,
+            workDetail: cachedWorkDetail(forVolumeID: record.volumeID),
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: record.volumeID),
             initialLandscapePagesByEdition: landscapePages(forVolumeID: record.volumeID),
+            initialCompanionEditionKey: companionEditionKey(forVolumeID: record.volumeID),
             initialBookLocator: initialLocator,
             directionContext: directionContext,
             directionChoice: directionChoice
@@ -5312,6 +5317,26 @@ public final class AppEnvironment {
         try? progressStore.saveEditionLayouts(layouts, volumeID: volumeID, sourceID: sourceID)
     }
 
+    func persistWorkDetail(_ detail: TaiyakuWorkDetail, volumeID: String, sourceID: String) {
+        persistEditionLayouts(from: detail, volumeID: volumeID, sourceID: sourceID)
+        if let encoded = try? JSONEncoder().encode(detail) {
+            try? progressStore.saveWorkDetailJSON(encoded, volumeID: volumeID, sourceID: sourceID)
+        }
+    }
+
+    /// Returns cached work detail from memory or persisted JSON without warming `workDetailCache`,
+    /// so sync paths still know when a fresh server fetch has not occurred in this session.
+    private func cachedWorkDetail(forVolumeID volumeID: String) -> TaiyakuWorkDetail? {
+        workDetailCache[volumeID] ?? persistedWorkDetail(forVolumeID: volumeID)
+    }
+
+    private func persistedWorkDetail(forVolumeID volumeID: String) -> TaiyakuWorkDetail? {
+        guard let data = try? progressStore.fetchWorkDetailJSON(volumeID: volumeID) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(TaiyakuWorkDetail.self, from: data)
+    }
+
     private func clearSyncMemory(forSourceID sourceID: String, knownVolumeIDs: Set<String> = []) {
         let matchedVolumeIDs = knownVolumeIDs.union(syncMemoryVolumeIDs(forSourceID: sourceID))
         let workPrefix = "\(sourceID):work:"
@@ -5451,7 +5476,7 @@ public final class AppEnvironment {
         let fetched = try await client.fetchWorkDetail(slug: slug)
         guard sessionEpoch(for: source.id) == epoch, !hasMoved(source) else { return nil }
         workDetailCache[volumeID] = fetched
-        persistEditionLayouts(from: fetched, volumeID: volumeID, sourceID: source.id)
+        persistWorkDetail(fetched, volumeID: volumeID, sourceID: source.id)
         return fetched
     }
 
@@ -6652,8 +6677,10 @@ public final class AppEnvironment {
             explicitEditionKey: editionKey,
             explicitPage: resolvedExplicitPage,
             source: resolvedSrc,
+            workDetail: cachedWorkDetail(forVolumeID: volume.id),
             initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id),
             initialLandscapePagesByEdition: landscapePages(forVolumeID: volume.id),
+            initialCompanionEditionKey: companionEditionKey(forVolumeID: volume.id),
             initialBookLocator: initialBookLocator,
             explicitBookLocator: bookLocator,
             preferredMediaKind: preferredMediaKind,
@@ -7644,7 +7671,7 @@ public final class AppEnvironment {
             throw CancellationError()
         }
         workDetailCache[volume.id] = detail
-        persistEditionLayouts(from: detail, volumeID: volume.id, sourceID: source.id)
+        persistWorkDetail(detail, volumeID: volume.id, sourceID: source.id)
         return detail
     }
 
@@ -7724,14 +7751,17 @@ public final class AppEnvironment {
                 throw CancellationError()
             }
             workDetailCache[volume.id] = fetched
-            persistEditionLayouts(from: fetched, volumeID: volume.id, sourceID: source.id)
+            persistWorkDetail(fetched, volumeID: volume.id, sourceID: source.id)
             detail = fetched
         } catch {
             if sessionEpoch(for: source.id) != expectedEpoch || hasMoved(source) {
                 _ = try? await positionsTask
                 throw CancellationError()
             }
+            // Only fall back to disk-persisted sidecar JSON on connection failures so explicit
+            // server errors (e.g. HTTP 500/404 after a refresh evicted memory cache) do not serve stale data.
             detail = workDetailCache[volume.id]
+                ?? (Self.isConnectionFailure(error) ? persistedWorkDetail(forVolumeID: volume.id) : nil)
             detailFetchError = error
         }
 
@@ -8420,6 +8450,30 @@ public final class AppEnvironment {
     public func clearLandscapePages(volumeID: String, editionKey: String) {
         do {
             try readerLayoutStore.clearLandscapePages(volumeID: volumeID, editionKey: editionKey)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func companionEditionKey(forVolumeID volumeID: String) -> String? {
+        try? readerLayoutStore.fetchCompanionEditionKey(volumeID: volumeID)
+    }
+
+    public func saveCompanionEditionKey(_ editionKey: String, volumeID: String, sourceID: String) {
+        do {
+            try readerLayoutStore.saveCompanionEditionKey(
+                editionKey,
+                volumeID: volumeID,
+                sourceID: sourceID
+            )
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func clearCompanionEditionKey(volumeID: String) {
+        do {
+            try readerLayoutStore.clearCompanionEditionKey(volumeID: volumeID)
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -9709,6 +9763,7 @@ private struct ReaderPresentationView: View {
             initialInstantPageTurns: environment.preferences.instantPageTurns,
             initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
             initialLandscapePagesByEdition: session.initialLandscapePagesByEdition,
+            initialCompanionEditionKey: session.initialCompanionEditionKey,
             workDetail: workDetail,
             reconciledTarget: reconciledTarget,
             serverPositionOffer: serverPositionOffer,
@@ -9738,6 +9793,13 @@ private struct ReaderPresentationView: View {
                     pages,
                     volumeID: session.volume.id,
                     editionKey: editionKey
+                )
+            },
+            onCompanionEditionChange: { editionKey in
+                environment.saveCompanionEditionKey(
+                    editionKey,
+                    volumeID: session.volume.id,
+                    sourceID: session.volume.sourceID
                 )
             },
             onDirectionChange: { direction in
@@ -9842,6 +9904,7 @@ private struct ReaderPresentationView: View {
             directPageProvider: session.directPageProvider ?? basePrevious.directPageProvider,
             initialRegroupBreakpointsByEdition: basePrevious.initialRegroupBreakpointsByEdition,
             initialLandscapePagesByEdition: basePrevious.initialLandscapePagesByEdition,
+            initialCompanionEditionKey: basePrevious.initialCompanionEditionKey,
             initialBookLocator: basePrevious.initialBookLocator,
             explicitBookLocator: basePrevious.explicitBookLocator,
             preferredMediaKind: basePrevious.preferredMediaKind,
@@ -9897,6 +9960,7 @@ private struct ReaderPresentationView: View {
             directPageProvider: session.directPageProvider ?? baseCurrent.directPageProvider,
             initialRegroupBreakpointsByEdition: baseCurrent.initialRegroupBreakpointsByEdition,
             initialLandscapePagesByEdition: baseCurrent.initialLandscapePagesByEdition,
+            initialCompanionEditionKey: baseCurrent.initialCompanionEditionKey,
             initialBookLocator: baseCurrent.initialBookLocator,
             explicitBookLocator: baseCurrent.explicitBookLocator,
             preferredMediaKind: baseCurrent.preferredMediaKind,

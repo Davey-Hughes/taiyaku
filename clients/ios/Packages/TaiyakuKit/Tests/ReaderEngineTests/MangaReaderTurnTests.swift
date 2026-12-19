@@ -172,7 +172,7 @@ struct MangaReaderTurnTests {
             let size = collectionView.bounds.size
             switch mode {
             case .vertical: reader.scroll(by: size.width * 1.5 + 4)
-            case .single, .doubleSpread: collectionView.contentOffset.x += size.width
+            case .single, .doubleSpread, .compare: collectionView.contentOffset.x += size.width
             }
             reader.controller.scrollViewDidEndDecelerating(collectionView)
         })
