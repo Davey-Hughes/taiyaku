@@ -40,10 +40,11 @@ import {
   search,
   status,
 } from './library'
-import { invalidate, type Read, read, readsUnder } from './reads'
+import { invalidate, markStale, type Read, read, readsUnder } from './reads'
 import { listRules } from './rules'
 import { listSplitEditions } from './splitEditions'
 import { listUsers } from './users'
+import { fetchWorkCuration } from './workCuration'
 
 /** Every library and its directories: Configuration → Libraries' list. */
 export const LIBRARIES = read('/api/library/libraries', () => listLibraries())
@@ -97,6 +98,12 @@ export const seriesRead = (id: number, library?: number) =>
     afterSaves(() => oneSeries(id, library)),
   )
 
+/** A work's curation payload for `/works/:slug` (admin-only). */
+export const workCurationRead = (slug: string) =>
+  read(`/api/library/works/${encodeURIComponent(slug)}/curation`, () =>
+    fetchWorkCuration(slug),
+  )
+
 /**
  * The read a series page at `/series/{id}` with the query `params` draws its
  * body from, or none where the address names no series to ask for. The page
@@ -144,15 +151,17 @@ export const searchRead = (q: string, library: number | undefined) =>
   )
 
 /**
- * The prefixes of every address the four reads above name, for
+ * The prefixes of every address the five reads above name, for
  * `readsUnder`. `/api/library/series` covers a series page as well as
- * the grid. No cover is here: a cover is an image the browser keeps by its
+ * the grid, and `/api/library/works` covers every work's curation payload.
+ * No cover is here: a cover is an image the browser keeps by its
  * versioned address, not an entry of the store.
  */
 export const LIBRARY_VIEWS: readonly string[] = [
   '/api/library/series',
   '/api/library/home',
   '/api/library/search',
+  '/api/library/works',
 ]
 
 /**
@@ -167,6 +176,24 @@ export function invalidateLibraryViews(
   return invalidate(
     ...otherReads,
     ...readsUnder(...LIBRARY_VIEWS),
+    SPLIT_EDITIONS,
+  )
+}
+
+/**
+ * Discards the book preload, marks `skip` stale without re-reading it, and
+ * invalidates every other Library view read and the split editions.
+ * `/works/:slug` mutations fetch the current work's curation payload directly
+ * to handle 404 retirement and inline-picker commit timing without sending a
+ * duplicate GET for that work.
+ */
+export function invalidateLibraryViewsExcept(
+  skip: Read<unknown>,
+): Promise<void> {
+  clearBookPreload()
+  markStale(skip)
+  return invalidate(
+    ...readsUnder(...LIBRARY_VIEWS).filter((r) => r.address !== skip.address),
     SPLIT_EDITIONS,
   )
 }

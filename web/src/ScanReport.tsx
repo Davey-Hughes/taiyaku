@@ -435,6 +435,11 @@ export function DeriveSection({
           n={derive.chapters_by_pages}
         />
         <Count
+          field="chapters_by_hand"
+          label="Chapters placed in a volume by hand"
+          n={derive.chapters_by_hand}
+        />
+        <Count
           field="chapters_by_name"
           label="Chapters joined to their volume by name"
           n={derive.chapters_by_name}

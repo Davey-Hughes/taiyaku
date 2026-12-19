@@ -1867,18 +1867,27 @@ fn derive_summary_names_a_hand_document_it_could_not_read() {
 }
 
 /// Each chapter clause prints where its count is not 0, and the chapters
-/// placed by their pages sit between the two others.
+/// placed by their pages and by hand sit between the two others.
 #[test]
 fn derive_summary_prints_each_chapter_count_only_when_nonzero() {
     let mut report = derive_report();
-    for (in_entries, by_pages, by_name) in [(0, 0, 0), (3, 0, 0), (0, 2, 0), (0, 0, 1), (3, 2, 1)] {
+    for (in_entries, by_pages, by_hand, by_name) in [
+        (0, 0, 0, 0),
+        (3, 0, 0, 0),
+        (0, 2, 0, 0),
+        (0, 0, 4, 0),
+        (0, 0, 0, 1),
+        (3, 2, 4, 1),
+    ] {
         report.chapters_in_entries = in_entries;
         report.chapters_by_pages = by_pages;
+        report.chapters_by_hand = by_hand;
         report.chapters_by_name = by_name;
         let line = derive_summary(&report, 0);
         for (count, label) in [
             (in_entries, "chapters left in their series' chapter entry"),
             (by_pages, "chapters placed in a volume by their pages"),
+            (by_hand, "chapters placed in a volume by hand"),
             (by_name, "chapters joined to their volume by name"),
         ] {
             assert_eq!(line.contains(label), count != 0, "{line}");
@@ -1892,6 +1901,7 @@ fn derive_summary_prints_each_chapter_count_only_when_nonzero() {
         derive_summary(&report, 0).contains(
             ", 3 chapters left in their series' chapter entry, \
              2 chapters placed in a volume by their pages, \
+             4 chapters placed in a volume by hand, \
              1 chapters joined to their volume by name"
         ),
         "{}",

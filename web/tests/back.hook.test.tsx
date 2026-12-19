@@ -822,4 +822,35 @@ describe('a reader its series page is not under keeps O422’s rule, when its ro
       ['/', 'POP'],
     ])
   })
+
+  it('never rewrites history under a reader opened from /works/:slug, and steps back to that work', async () => {
+    Object.defineProperty(navigator, 'userActivation', {
+      configurable: true,
+      value: { isActive: true },
+    })
+    try {
+      const r = reading(['/', '/works/v1'], SERIES, true)
+      await go(() =>
+        r.drawn().navigate('/read/v1?edition=raw&page=4', {
+          state: {
+            [CAME_FROM]: '/works/v1',
+            [BENEATH_ADDRESS]: '/works/v1',
+          },
+        }),
+      )
+      await input(keydown('ArrowRight'))
+      const beforeBack = r.history()
+      const backLabel = named(r.drawn())
+      const toSeries = r.drawn().back.toSeries
+      await go(() => r.drawn().back.go())
+      expect([
+        beforeBack.entries.length,
+        backLabel,
+        toSeries,
+        where(r.drawn()),
+      ]).toEqual([3, ['Work', 'the work'], false, ['/works/v1', 'POP']])
+    } finally {
+      Reflect.deleteProperty(navigator, 'userActivation')
+    }
+  })
 })

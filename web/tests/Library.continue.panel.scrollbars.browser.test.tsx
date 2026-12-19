@@ -75,7 +75,7 @@ beforeEach(() => {
   vi.mocked(library.work).mockImplementation(async (slug) => {
     const card = inProgress(ENTRIES).find((w) => w.slug === slug)
     if (card === undefined) throw new Error(`no card ${slug}`)
-    return { ...card, series: null, alignments: [], kept_apart: [] }
+    return { ...card, series: null, alignments: [] }
   })
 })
 
@@ -200,8 +200,8 @@ describe('the Continue row’s panel beside main’s scrollbar (O417)', () => {
 })
 
 describe('the Continue row’s panel run past the end of a short home page (O417)', () => {
-  // The panel at its tallest: a verdict, a content match and the stamp
-  // section drawn, so it runs past the end of a page of one grid row.
+  // The panel at its tallest: a verdict, curation link, cover controls, and
+  // the stamp section drawn, so it runs past the end of a page of one grid row.
   beforeEach(() => {
     vi.mocked(library.grid).mockResolvedValue({
       series: [seriesCard(1), seriesCard(2)],
@@ -212,10 +212,6 @@ describe('the Continue row’s panel run past the end of a short home page (O417
       if (card === undefined) throw new Error(`no card ${slug}`)
       return {
         ...card,
-        editions: card.editions.map((e) => ({
-          ...e,
-          matched: { id: 9, score: 0.97 },
-        })),
         series: null,
         alignments: [
           {
@@ -226,7 +222,7 @@ describe('the Continue row’s panel run past the end of a short home page (O417
             paired: 178,
           },
         ],
-        kept_apart: [],
+        curation: true,
       }
     })
   })

@@ -331,6 +331,67 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
       write(JSON.stringify({ id: '8', seed }))
       expect(await next()).toEqual({ id: '8', error: 'invalid_seed' })
     }
+    const seriesSeed = {
+      version: 1,
+      url: '/series/12?library=7',
+      page: 'series',
+      id: 12,
+      library: 7,
+      account: { ...start.account, admin: true },
+      status: start.status,
+      about: start.about,
+      presentation: start.presentation,
+      series: {
+        ...seriesCard(12),
+        title: 'Worker Series',
+        custom_cover: false,
+        titles: [],
+      },
+      works: [],
+      scans: waitingLibraryScan,
+    }
+    write(JSON.stringify({ id: '9', seed: seriesSeed }))
+    const seriesReply = await next()
+    expect(seriesReply).toEqual({
+      id: '9',
+      html: expect.stringContaining('Worker Series'),
+    })
+    const workSeed = {
+      version: 1,
+      url: '/works/worker-v01',
+      page: 'workCuration',
+      slug: 'worker-v01',
+      account: { ...start.account, admin: true },
+      status: start.status,
+      about: start.about,
+      presentation: start.presentation,
+      curation: {
+        slug: 'worker-v01',
+        title: 'Worker Vol 1',
+        volume: 1,
+        volume_end: null,
+        chapter_entry: false,
+        series: { id: 12, title: 'Worker Series' },
+        editions: [],
+        kept_apart: [],
+        target_volumes: [],
+      },
+      scans: waitingLibraryScan,
+    }
+    write(JSON.stringify({ id: '10', seed: workSeed }))
+    const workReply = await next()
+    expect(workReply).toEqual({
+      id: '10',
+      html: expect.stringContaining('class="work-curation"'),
+    })
+    expect(workReply.html).toContain('Volume 1')
+    write(
+      JSON.stringify({
+        id: '11',
+        seed: { ...workSeed, url: '/works/mismatch-v01' },
+      }),
+    )
+    expect(await next()).toEqual({ id: '11', error: 'invalid_seed' })
     const longestId = '18446744073709551615'
     const seed = JSON.stringify(start)
     const padding = ' '.repeat(4 * 1024 * 1024 - Buffer.byteLength(seed))

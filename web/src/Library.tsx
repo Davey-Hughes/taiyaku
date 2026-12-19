@@ -608,7 +608,6 @@ export function Library() {
   const coverWrites = useCoverWrites()
   const rowPanel = useVolumePanel({
     mode: panel,
-    works: panelCards,
     follow,
     // A new answer can move the open card one place or more with nothing
     // resized or restyled: a card dropped or added before it. The panel is
@@ -764,7 +763,6 @@ export function Library() {
     library: narrowed,
     drawn: gridDrawn,
     coverWrites,
-    onLateRefusal: rowPanel.sayLate,
     onDetailChanged: rowPanel.forget,
   })
   // A typed search can still be drawing the previous query's covers.
@@ -809,11 +807,6 @@ export function Library() {
         )}
       </div>
       {failure !== undefined && <p role="alert">{failure}</p>}
-      {rowPanel.late.map((one) => (
-        <p key={one.n} role="alert">
-          {one.sentence}
-        </p>
-      ))}
       {searching ? (
         <div className="search-hits">
           {searchFailure !== undefined && <p role="alert">{searchFailure}</p>}

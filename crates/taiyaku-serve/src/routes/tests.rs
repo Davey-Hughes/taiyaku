@@ -13809,6 +13809,16 @@ mod answered_without_a_server_path {
     }
 }
 
+/// Whether `headers` say the answer was chosen by the request's `Accept`.
+fn varies_on_accept(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|name| name.trim().eq_ignore_ascii_case("accept"))
+}
+
 /// A JPEG XL page by what the client accepts: as stored to a client that names
 /// `image/jxl`, as the JPEG made for it to any other (`page_variant`,
 /// `as_variant`), and a library cover always as the JPEG.
@@ -13835,16 +13845,6 @@ mod jpeg_xl_by_what_the_client_accepts {
         view.locate(index)
             .map(|(member, offset)| (member.sha256.clone(), offset))
             .expect("a page of the fixture")
-    }
-
-    /// Whether `headers` say the answer was chosen by the request's `Accept`.
-    fn varies_on_accept(headers: &HeaderMap) -> bool {
-        headers
-            .get_all(header::VARY)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .any(|name| name.trim().eq_ignore_ascii_case("accept"))
     }
 
     /// An image's width and height, read through the registered decoders.
@@ -14591,6 +14591,23 @@ mod an_admin_store_fault_sends_no_statement {
         holds_no_statement(&uri, &body);
     }
 
+    /// `get_copy_page`'s `NoCopy::Store`, as plain text.
+    #[tokio::test]
+    async fn a_copys_page() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        rename(&spared.state, "spare", "pages");
+        let uri = format!("/api/library/copies/{}/pages/0", spared.spare_sha256);
+        let response = spared.admin_get(&uri).await;
+        let body = String::from_utf8_lossy(response.body()).into_owned();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{body}"
+        );
+        assert_eq!(body, GENERIC);
+        holds_no_statement(&uri, &body);
+    }
+
     /// `config_api::AdminAnswer::Failed`, as JSON.
     #[tokio::test]
     async fn the_libraries() {
@@ -14882,6 +14899,461 @@ mod spares {
             assert!(
                 !spared.names_the_spare(&String::from_utf8_lossy(response.body())),
                 "{uri}"
+            );
+        }
+    }
+
+    /// An administrator can fetch any in-bounds page (page 0 and later pages)
+    /// of both a shown member and a spare copy; out-of-range page >= pages or
+    /// an unknown digest answers 404.
+    #[tokio::test]
+    async fn a_copys_page_serves_any_page_of_shown_or_spare_to_an_admin_and_refuses_oob() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        for (digest, from, pages) in [
+            (
+                &spared.shown_sha256,
+                DrawnFrom::Shown,
+                EditionWithASpare::SHOWN_PAGES,
+            ),
+            (&spared.spare_sha256, DrawnFrom::Spare, 3),
+        ] {
+            for page in [0, 2] {
+                let uri = format!("/api/library/copies/{digest}/pages/{page}");
+                let response = spared.admin_get(&uri).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{uri}: {}",
+                    String::from_utf8_lossy(response.body())
+                );
+                assert_eq!(
+                    EditionWithASpare::drawn_from(response.body()),
+                    Some((from, page)),
+                    "{uri}"
+                );
+            }
+            let oob = spared
+                .admin_get(&format!("/api/library/copies/{digest}/pages/{pages}"))
+                .await;
+            assert_eq!(oob.status(), StatusCode::NOT_FOUND, "{digest} page {pages}");
+        }
+        let unknown = spared
+            .admin_get(&format!("/api/library/copies/{}/pages/0", "0".repeat(64)))
+            .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `GET /api/library/copies/{sha256}/pages/{page}` resizes oversized pages
+    /// to a clean inspection default (1200) or the requested `?width=` (e.g.
+    /// `?width=200` for surrounding strip thumbnails, clamped to
+    /// `MAX_FIT_LONG_EDGE`), and rejects malformed page indices or invalid
+    /// widths with `400`.
+    #[tokio::test]
+    async fn a_copys_page_resizes_by_width_and_rejects_bad_queries() {
+        let fixture = test_support::Fixture::new("routes-copy-page-width");
+        let tree = fixture.path().join("tree");
+        let series_dir = tree.join("Tall");
+        std::fs::create_dir_all(&series_dir).expect("creates series dir");
+        let write_cbz = |name: &str, colours: &[[u8; 3]]| {
+            use std::io::Write as _;
+            let file = std::fs::File::create(series_dir.join(name)).expect("creates cbz");
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .last_modified_time(zip::DateTime::default());
+            for (idx, colour) in colours.iter().enumerate() {
+                let bytes = test_support::solid_image(*colour, 1600, 2400, image::ImageFormat::Png);
+                zip.start_file(format!("{idx:03}.png"), options)
+                    .expect("starts page");
+                zip.write_all(&bytes).expect("writes page");
+            }
+            zip.finish().expect("finishes cbz");
+        };
+        write_cbz(
+            "Tall v01b.cbz",
+            &[[220, 40, 40], [40, 200, 40], [40, 40, 220]],
+        );
+        write_cbz("Tall v01.cbz", &[[200, 120, 40], [120, 40, 200]]);
+        let (router, state) = test_support::router_over_scanned_tree(&fixture, &tree);
+        let (shown_sha, spare_sha): (String, String) = {
+            let conn = state.library.conn();
+            let shown = conn
+                .query_row("SELECT sha256 FROM member LIMIT 1", [], |r| r.get(0))
+                .expect("shown member");
+            let spare = conn
+                .query_row("SELECT sha256 FROM spare LIMIT 1", [], |r| r.get(0))
+                .expect("spare copy");
+            (shown, spare)
+        };
+
+        for sha in [&shown_sha, &spare_sha] {
+            let (status, headers, default_body) = fetch_accepting(
+                &router,
+                &format!("/api/library/copies/{sha}/pages/1"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+            let decoded = image::load_from_memory(&default_body).expect("default resized");
+            assert_eq!(decoded.width().max(decoded.height()), 1200);
+
+            let (status, headers, strip_body) = fetch_accepting(
+                &router,
+                &format!("/api/library/copies/{sha}/pages/1?width=200"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+            let strip = image::load_from_memory(&strip_body).expect("strip resized");
+            assert_eq!(strip.width().max(strip.height()), 200);
+
+            let (status, headers, min_body) = fetch_accepting(
+                &router,
+                &format!("/api/library/copies/{sha}/pages/1?width=2"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+            let min_img = image::load_from_memory(&min_body).expect("minimum width resized");
+            assert_eq!(min_img.width().max(min_img.height()), 2);
+
+            let (status, _, capped_body) = fetch_accepting(
+                &router,
+                &format!("/api/library/copies/{sha}/pages/1?width=99999"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let capped = image::load_from_memory(&capped_body).expect("capped original");
+            assert_eq!((capped.width(), capped.height()), (1600, 2400));
+        }
+
+        for bad_uri in [
+            format!("/api/library/copies/{shown_sha}/pages/abc"),
+            format!("/api/library/copies/{shown_sha}/pages/0?width=0"),
+            format!("/api/library/copies/{shown_sha}/pages/0?width=1"),
+            format!("/api/library/copies/{shown_sha}/pages/0?width=abc"),
+            format!("/api/library/copies/{shown_sha}/pages/0?width=-10"),
+        ] {
+            let (status, _, _) = fetch_accepting(&router, &bad_uri, None, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_uri}");
+        }
+    }
+
+    /// `GET /api/library/copies/{sha256}/thumb` honours `tile_version` `?v=`
+    /// and `If-None-Match` (`COVER_CACHE_CONTROL` on match, `PAGE_CACHE_CONTROL`
+    /// on absent/stale/untagged `?v=`, `ETag` matching `tile_key`, `304` on
+    /// validator hit) for both shown and spare copies, including render-tagged
+    /// EPUB copies.
+    #[tokio::test]
+    async fn a_copys_thumb_keeps_matching_version_immutable_answers_304_and_revalidates_mismatch() {
+        let fixture = test_support::Fixture::new("routes-copy-thumb-cache");
+        let tree = fixture.path().join("tree");
+        let series_dir = tree.join("Tall");
+        std::fs::create_dir_all(&series_dir).expect("creates series dir");
+        let write_cbz = |name: &str, colours: &[[u8; 3]]| {
+            use std::io::Write as _;
+            let file = std::fs::File::create(series_dir.join(name)).expect("creates cbz");
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .last_modified_time(zip::DateTime::default());
+            for (idx, colour) in colours.iter().enumerate() {
+                let bytes = test_support::solid_image(*colour, 300, 400, image::ImageFormat::Png);
+                zip.start_file(format!("{idx:03}.png"), options)
+                    .expect("starts page");
+                zip.write_all(&bytes).expect("writes page");
+            }
+            zip.finish().expect("finishes cbz");
+        };
+        write_cbz("Tall v01b.cbz", &[[220, 40, 40], [40, 200, 40]]);
+        write_cbz("Tall v01.cbz", &[[200, 120, 40], [120, 40, 200]]);
+        let epub_cover =
+            test_support::solid_image([40, 40, 220], 300, 400, image::ImageFormat::Jpeg);
+        test_support::write_test_epub(
+            &tree.join("Novel/Novel v01.epub"),
+            "Novel",
+            Some("Author"),
+            None,
+            Some(("images/cover.jpg", &epub_cover)),
+            &["Page 1"],
+        );
+        let (router, state) = test_support::router_over_scanned_tree(&fixture, &tree);
+        let (shown_sha, spare_sha, epub_sha): (String, String, String) = {
+            let conn = state.library.conn();
+            let shown = conn
+                .query_row(
+                    "SELECT sha256 FROM member WHERE path LIKE '%Tall%' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("shown member");
+            let spare = conn
+                .query_row("SELECT sha256 FROM spare LIMIT 1", [], |r| r.get(0))
+                .expect("spare copy");
+            let epub = conn
+                .query_row(
+                    "SELECT sha256 FROM member WHERE path LIKE '%Novel%' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("epub member");
+            (shown, spare, epub)
+        };
+        let epub_tag = crate::cover::render_tag("Novel v01.epub").expect("epub render tag");
+        let stale_cbz = crate::cover::tile_version(&"e".repeat(64), 0, None);
+        let wrong_kind = crate::cover::cover_version(&shown_sha, 0, None);
+        let untagged_epub = format!("{epub_sha}-0-{}", crate::cover::tile_version_suffix());
+
+        for (sha, render_tag, bad_versions) in [
+            (
+                &shown_sha,
+                None,
+                vec![stale_cbz.clone(), wrong_kind.clone(), String::new()],
+            ),
+            (
+                &spare_sha,
+                None,
+                vec![
+                    crate::cover::tile_version(&shown_sha, 0, None),
+                    String::new(),
+                ],
+            ),
+            (
+                &epub_sha,
+                Some(epub_tag.as_str()),
+                vec![untagged_epub, stale_cbz],
+            ),
+        ] {
+            let expected_tag = format!(
+                "\"{}\"",
+                crate::cover::tile_key(sha, 0, crate::cover::THUMB_LONG_EDGE, render_tag)
+            );
+            let good_v = crate::cover::tile_version(sha, 0, render_tag);
+
+            // Absent ?v=: 200 with ETag and PAGE_CACHE_CONTROL; matching If-None-Match -> 304 PAGE_CACHE_CONTROL.
+            let plain_uri = format!("/api/library/copies/{sha}/thumb");
+            let (status, headers, plain_body) =
+                fetch_accepting(&router, &plain_uri, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{plain_uri}");
+            assert_eq!(headers[header::ETAG], expected_tag.as_str(), "{plain_uri}");
+            assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{plain_uri}");
+            let (status, headers, body) =
+                fetch_accepting(&router, &plain_uri, None, Some(&expected_tag)).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{plain_uri} 304");
+            assert!(body.is_empty(), "{plain_uri} 304 body");
+            assert_eq!(headers[header::ETAG], expected_tag.as_str());
+            assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL);
+
+            // Matching ?v=: 200 and 304 both carry COVER_CACHE_CONTROL (immutable).
+            let versioned_uri = format!("{plain_uri}?v={good_v}");
+            let (status, headers, body) =
+                fetch_accepting(&router, &versioned_uri, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{versioned_uri}");
+            assert_eq!(headers[header::ETAG], expected_tag.as_str());
+            assert_eq!(
+                cache_control(&headers),
+                COVER_CACHE_CONTROL,
+                "{versioned_uri}"
+            );
+            assert_kept_for_good_privately(cache_control(&headers), &versioned_uri);
+            assert_eq!(body, plain_body, "{versioned_uri}");
+
+            let (status, headers, body) =
+                fetch_accepting(&router, &versioned_uri, None, Some(&expected_tag)).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{versioned_uri} 304");
+            assert!(body.is_empty());
+            assert_eq!(headers[header::ETAG], expected_tag.as_str());
+            assert_eq!(
+                cache_control(&headers),
+                COVER_CACHE_CONTROL,
+                "{versioned_uri} 304"
+            );
+            assert_kept_for_good_privately(
+                cache_control(&headers),
+                &format!("{versioned_uri} 304"),
+            );
+
+            // Stale, wrong-kind, empty, untagged, or second-param ?v=: PAGE_CACHE_CONTROL on 200 and 304.
+            for bad_v in bad_versions
+                .into_iter()
+                .chain(std::iter::once(format!("bad&v={good_v}")))
+            {
+                let bad_uri = format!("{plain_uri}?v={bad_v}");
+                let (status, headers, _) = fetch_accepting(&router, &bad_uri, None, None).await;
+                assert_eq!(status, StatusCode::OK, "{bad_uri}");
+                assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{bad_uri}");
+                let (status, headers, _) =
+                    fetch_accepting(&router, &bad_uri, None, Some(&expected_tag)).await;
+                assert_eq!(status, StatusCode::NOT_MODIFIED, "{bad_uri} 304");
+                assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{bad_uri} 304");
+            }
+        }
+    }
+
+    /// `GET /api/library/copies/{sha256}/pages/{page}` honours `cover_version`
+    /// `?v=` (`COVER_CACHE_CONTROL` on match within `MAX_FIT_LONG_EDGE`,
+    /// `PAGE_CACHE_CONTROL` when absent/stale/past-max-edge) and preserves
+    /// `Vary: Accept` across JPEG XL and non-JXL clients.
+    #[tokio::test]
+    async fn a_copys_page_keeps_matching_version_immutable_with_vary_and_revalidates_mismatch() {
+        use crate::test_support::{CHROME_ACCEPT, SAFARI_ACCEPT, jxl_fixture};
+        use PageVariant::{JxlAsJpeg, Stored};
+
+        let fixture = test_support::Fixture::new("routes-copy-page-cache");
+        let tree = fixture.path().join("tree");
+        let series_dir = tree.join("Tall");
+        std::fs::create_dir_all(&series_dir).expect("creates series dir");
+        let write_cbz = |name: &str, include_jxl: bool| {
+            use std::io::Write as _;
+            let file = std::fs::File::create(series_dir.join(name)).expect("creates cbz");
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .last_modified_time(zip::DateTime::default());
+            let page0 =
+                test_support::solid_image([220, 40, 40], 1600, 2400, image::ImageFormat::Png);
+            zip.start_file("000.png", options).expect("starts page 0");
+            zip.write_all(&page0).expect("writes page 0");
+            if include_jxl {
+                zip.start_file("001.jxl", options).expect("starts jxl page");
+                zip.write_all(jxl_fixture("lossy.jxl")).expect("writes jxl");
+            }
+            zip.finish().expect("finishes cbz");
+        };
+        write_cbz("Tall v01.cbz", true);
+        write_cbz("Tall v01b.cbz", false);
+        let (router, state) = test_support::router_over_scanned_tree(&fixture, &tree);
+        let (shown_sha, spare_sha): (String, String) = {
+            let conn = state.library.conn();
+            let shown = conn
+                .query_row("SELECT sha256 FROM member LIMIT 1", [], |r| r.get(0))
+                .expect("shown member");
+            let spare = conn
+                .query_row("SELECT sha256 FROM spare LIMIT 1", [], |r| r.get(0))
+                .expect("spare copy");
+            (shown, spare)
+        };
+
+        for sha in [&shown_sha, &spare_sha] {
+            let v0 = crate::cover::cover_version(sha, 0, None);
+            let tile_v0 = crate::cover::tile_version(sha, 0, None);
+
+            // Absent ?v= -> PAGE_CACHE_CONTROL + Vary: Accept.
+            let plain = format!("/api/library/copies/{sha}/pages/0?width=200");
+            let (status, headers, _) = fetch_accepting(&router, &plain, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{plain}");
+            assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{plain}");
+            assert!(varies_on_accept(&headers), "{plain}");
+
+            // Matching ?v= with an explicit width within ceiling -> COVER_CACHE_CONTROL on 200 and 304.
+            for query in [
+                format!("?width=200&v={v0}"),
+                format!("?width=1200&v={v0}"),
+                format!("?width={}&v={v0}", crate::cover::MAX_FIT_LONG_EDGE),
+            ] {
+                let uri = format!("/api/library/copies/{sha}/pages/0{query}");
+                let (status, headers, _) = fetch_accepting(&router, &uri, None, None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}");
+                assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL, "{uri}");
+                assert_kept_for_good_privately(cache_control(&headers), &uri);
+                assert!(varies_on_accept(&headers), "{uri}");
+                let tag = headers[header::ETAG].to_str().unwrap().to_owned();
+
+                let (status, headers, body) =
+                    fetch_accepting(&router, &uri, None, Some(&tag)).await;
+                assert_eq!(status, StatusCode::NOT_MODIFIED, "{uri} 304");
+                assert!(body.is_empty());
+                assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL, "{uri} 304");
+                assert!(varies_on_accept(&headers), "{uri} 304");
+            }
+
+            // Omitted width, stale, wrong-kind, empty, or width > MAX_FIT_LONG_EDGE -> PAGE_CACHE_CONTROL.
+            for bad_query in [
+                format!("?v={v0}"),
+                "?v=stale".to_owned(),
+                "?width=200&v=".to_owned(),
+                format!("?width=200&v={tile_v0}"),
+                format!("?width={}&v={v0}", crate::cover::MAX_FIT_LONG_EDGE + 1),
+            ] {
+                let bad_uri = format!("/api/library/copies/{sha}/pages/0{bad_query}");
+                let (status, headers, _) = fetch_accepting(&router, &bad_uri, None, None).await;
+                assert_eq!(status, StatusCode::OK, "{bad_uri}");
+                assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{bad_uri}");
+            }
+        }
+
+        // JXL page keeps Vary: Accept + variant-distinct ETags under COVER_CACHE_CONTROL.
+        let v1 = crate::cover::cover_version(&shown_sha, 1, None);
+        let jxl_uri = format!("/api/library/copies/{shown_sha}/pages/1?width=1200&v={v1}");
+        let (status, safari_headers, _) =
+            fetch_accepting(&router, &jxl_uri, Some(SAFARI_ACCEPT), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(safari_headers[header::CONTENT_TYPE], "image/jxl");
+        assert_eq!(
+            safari_headers[header::ETAG],
+            page_etag(&shown_sha, 1, Some(1200), Stored, None).as_str()
+        );
+        assert_eq!(cache_control(&safari_headers), COVER_CACHE_CONTROL);
+        assert!(varies_on_accept(&safari_headers));
+
+        let (status, chrome_headers, _) =
+            fetch_accepting(&router, &jxl_uri, Some(CHROME_ACCEPT), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(chrome_headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(
+            chrome_headers[header::ETAG],
+            page_etag(&shown_sha, 1, Some(1200), JxlAsJpeg, None).as_str()
+        );
+        assert_eq!(cache_control(&chrome_headers), COVER_CACHE_CONTROL);
+        assert!(varies_on_accept(&chrome_headers));
+    }
+
+    /// A reader, an anonymous caller, and an API key are all refused a copy's
+    /// page (403, 401, 403).
+    #[tokio::test]
+    async fn a_copys_page_refuses_reader_anonymous_and_api_key() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let anonymous = super::super::build_router(Arc::clone(&spared.state));
+        let api_key =
+            test_support::key_authenticating(super::super::build_router(Arc::clone(&spared.state)));
+        for digest in [&spared.spare_sha256, &spared.shown_sha256] {
+            for suffix in ["", "?width=abc"] {
+                let uri = format!("/api/library/copies/{digest}/pages/0{suffix}");
+                let reader_resp = spared.get(&uri).await;
+                assert_eq!(reader_resp.status(), StatusCode::FORBIDDEN, "{uri} reader");
+                assert!(
+                    !spared.names_the_spare(&String::from_utf8_lossy(reader_resp.body())),
+                    "{uri}"
+                );
+                let anon_resp = anonymous
+                    .clone()
+                    .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(anon_resp.status(), StatusCode::UNAUTHORIZED, "{uri} anon");
+                let key_resp = api_key
+                    .clone()
+                    .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(key_resp.status(), StatusCode::FORBIDDEN, "{uri} api key");
+            }
+            let bad_uri = format!("/api/library/copies/{digest}/pages/0?width=abc");
+            let admin_resp = spared.admin_get(&bad_uri).await;
+            assert_eq!(
+                admin_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{bad_uri} admin"
+            );
+            let body = String::from_utf8_lossy(admin_resp.body());
+            assert!(
+                !body.contains("u32") && !body.contains("deserialize"),
+                "server-worded 400 body, got: {body}"
             );
         }
     }

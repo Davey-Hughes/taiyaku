@@ -14,6 +14,7 @@ pub mod book_pins;
 pub mod browse;
 pub(crate) mod chapter_entry;
 pub mod chapter_matches;
+pub mod chapter_placements;
 pub mod characters;
 pub mod comicinfo;
 pub mod copies;

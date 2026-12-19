@@ -3,6 +3,7 @@ import { fakeResolver, whole, bSlots } from './support/fixtures'
 import {
   display,
   navigate,
+  parseReaderTarget,
   restore,
   swap,
   type ReadingState,
@@ -250,6 +251,107 @@ describe('restore on a comic handoff into a mixed-format volume', () => {
         landAtEnd: true,
       }),
     ).toEqual({ authority: 'raw', slot: 7, viewing: 'raw' })
+  })
+
+  it('throws when no eligible comic edition has any slots', () => {
+    expect(() =>
+      restore(undefined, 'novel', resolver, {
+        comicEditionKeys: ['removed', 'empty'],
+      }),
+    ).toThrow('No comic edition for this volume')
+  })
+})
+
+describe('parseReaderTarget and explicit edition/page handoff', () => {
+  it('parses valid ?edition= and 0-based ?page= query params and ignores invalid ones', () => {
+    expect(parseReaderTarget('')).toBeUndefined()
+    expect(parseReaderTarget('?foo=bar')).toBeUndefined()
+    expect(parseReaderTarget('?edition=')).toBeUndefined()
+    expect(parseReaderTarget('?edition=raw')).toEqual({ startEdition: 'raw' })
+    expect(parseReaderTarget('?edition=raw&page=0')).toEqual({
+      startEdition: 'raw',
+      startPage: 0,
+    })
+    expect(parseReaderTarget('?edition=en%20alt&page=27')).toEqual({
+      startEdition: 'en alt',
+      startPage: 27,
+    })
+    expect(parseReaderTarget('?edition=raw&page=-1')).toEqual({
+      startEdition: 'raw',
+    })
+    expect(parseReaderTarget('?edition=raw&page=03')).toEqual({
+      startEdition: 'raw',
+    })
+    expect(parseReaderTarget('?edition=raw&page=abc')).toEqual({
+      startEdition: 'raw',
+    })
+    expect(parseReaderTarget('?page=5')).toEqual({ startPage: 5 })
+  })
+
+  it('opens directly at explicit (startEdition, startPage), including joined spreads', () => {
+    // Page 2 in `bSlots` is a joined spread (slots 2 and 3, halves L and R);
+    // slotForPage must pick the first half in reading order (slot 2).
+    expect(
+      restore({ edition: 'a', slot: 5 }, 'a', r, {
+        startEdition: 'b',
+        startPage: 2,
+      }),
+    ).toEqual({ authority: 'b', slot: 2, viewing: 'b' })
+
+    // Left-only or right-only spread halves resolve via their present half.
+    const halfResolver = fakeResolver(
+      { halfL: [{ page: 0, half: 'L' }], halfR: [{ page: 0, half: 'R' }] },
+      {},
+    )
+    expect(
+      restore(undefined, 'halfL', halfResolver, {
+        startEdition: 'halfL',
+        startPage: 0,
+      }),
+    ).toEqual({ authority: 'halfL', slot: 0, viewing: 'halfL' })
+    expect(
+      restore(undefined, 'halfR', halfResolver, {
+        startEdition: 'halfR',
+        startPage: 0,
+      }),
+    ).toEqual({ authority: 'halfR', slot: 0, viewing: 'halfR' })
+
+    // Explicit page out of range falls back to slot 0 of startEdition.
+    expect(
+      restore({ edition: 'a', slot: 5 }, 'a', r, {
+        startEdition: 'b',
+        startPage: 99,
+      }),
+    ).toEqual({ authority: 'b', slot: 0, viewing: 'b' })
+
+    // Explicit startPage without startEdition jumps within saved or fallback edition.
+    expect(
+      restore({ edition: 'b', slot: 1 }, 'a', r, { startPage: 2 }),
+    ).toEqual({ authority: 'b', slot: 2, viewing: 'b' })
+    expect(restore(undefined, 'a', r, { startPage: 4 })).toEqual({
+      authority: 'a',
+      slot: 4,
+      viewing: 'a',
+    })
+    expect(
+      restore({ edition: 'b', slot: 1 }, 'a', r, { startPage: 99 }),
+    ).toEqual({ authority: 'b', slot: 1, viewing: 'b' })
+
+    // Edition without page resumes saved progress only if on the same edition.
+    expect(
+      restore({ edition: 'b', slot: 1 }, 'a', r, { startEdition: 'b' }),
+    ).toEqual({ authority: 'b', slot: 1, viewing: 'b' })
+    expect(
+      restore({ edition: 'a', slot: 5 }, 'a', r, { startEdition: 'b' }),
+    ).toEqual({ authority: 'b', slot: 0, viewing: 'b' })
+
+    // Unknown startEdition falls back to normal restore.
+    expect(
+      restore({ edition: 'a', slot: 5 }, 'a', r, {
+        startEdition: 'gone',
+        startPage: 2,
+      }),
+    ).toEqual({ authority: 'a', slot: 5, viewing: 'a' })
   })
 })
 

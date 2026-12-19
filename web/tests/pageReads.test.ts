@@ -16,6 +16,7 @@ import {
   gridRead,
   homeRead,
   invalidateLibraryViews,
+  invalidateLibraryViewsExcept,
   LIBRARY_VIEWS,
   OPEN_PROPOSALS,
   PROPOSALS_PREFIX,
@@ -23,6 +24,7 @@ import {
   SPLIT_EDITIONS,
   searchRead,
   seriesRead,
+  workCurationRead,
 } from '../src/pageReads'
 import {
   emptyReads,
@@ -257,11 +259,12 @@ describe('the Library view’s reads', () => {
     expect(entryOf(seriesRead(17))?.answer).toEqual({ from: 'every' })
   })
 
-  it('names the three views’ prefixes', () => {
+  it('names the four views’ prefixes', () => {
     expect(LIBRARY_VIEWS).toEqual([
       '/api/library/series',
       '/api/library/home',
       '/api/library/search',
+      '/api/library/works',
     ])
   })
 
@@ -398,4 +401,77 @@ describe('the Library view’s reads', () => {
       expect(proposalFilterOf(address)).toEqual(expected)
     },
   )
+
+  it('workCurationRead encodes slug consistently with fetchWorkCuration', async () => {
+    const sent: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        sent.push(url)
+        return Promise.resolve(
+          new Response('{"slug":"bisque ♡"}', { status: 200 }),
+        )
+      }),
+    )
+    const r = workCurationRead('bisque ♡')
+    expect(r.address).toBe('/api/library/works/bisque%20%E2%99%A1/curation')
+    await expect(r.fetch(() => true)).resolves.toEqual({ slug: 'bisque ♡' })
+    expect(sent).toEqual(['/api/library/works/bisque%20%E2%99%A1/curation'])
+  })
+
+  it('invalidates work curation reads via invalidateLibraryViews and skips re-reading the excluded work in invalidateLibraryViewsExcept', async () => {
+    const counts = new Map<string, number>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input)
+        const n = (counts.get(url) ?? 0) + 1
+        counts.set(url, n)
+        return Promise.resolve(
+          new Response(JSON.stringify({ url, n }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }),
+    )
+
+    const workA = workCurationRead('work-a')
+    const workB = workCurationRead('work-b')
+    const workC = workCurationRead('work-c')
+    subscriptions.push(subscribe(workA.address, () => undefined))
+    await readSet([workA, workB, workC, SPLIT_EDITIONS])
+    expect(counts.get(workA.address)).toBe(1)
+    expect(counts.get(workB.address)).toBe(1)
+    expect(counts.get(workC.address)).toBe(1)
+    expect(entryOf(workA)?.stale).toBe(false)
+    expect(entryOf(workB)?.stale).toBe(false)
+
+    await invalidateLibraryViews()
+    expect(counts.get(workA.address)).toBe(2)
+    expect(counts.get(workB.address)).toBe(1)
+    expect(entryOf(workA)?.stale).toBe(false)
+    expect(entryOf(workB)?.stale).toBe(true)
+    expect(entryOf(SPLIT_EDITIONS)?.stale).toBe(true)
+
+    // Re-read workB and workC, subscribe to workC (drawn), keep workB idle.
+    subscriptions.push(subscribe(workC.address, () => undefined))
+    await readSet([workB, workC, SPLIT_EDITIONS])
+    expect(entryOf(workA)?.stale).toBe(false)
+    expect(entryOf(workB)?.stale).toBe(false)
+    expect(entryOf(workC)?.stale).toBe(false)
+    expect(entryOf(SPLIT_EDITIONS)?.stale).toBe(false)
+
+    const aBefore = counts.get(workA.address) ?? 0
+    const bBefore = counts.get(workB.address) ?? 0
+    const cBefore = counts.get(workC.address) ?? 0
+    await invalidateLibraryViewsExcept(workA)
+    expect(counts.get(workA.address)).toBe(aBefore)
+    expect(entryOf(workA)?.stale).toBe(true)
+    expect(counts.get(workB.address)).toBe(bBefore)
+    expect(entryOf(workB)?.stale).toBe(true)
+    expect(counts.get(workC.address)).toBe(cBefore + 1)
+    expect(entryOf(workC)?.stale).toBe(false)
+    expect(entryOf(SPLIT_EDITIONS)?.stale).toBe(true)
+  })
 })

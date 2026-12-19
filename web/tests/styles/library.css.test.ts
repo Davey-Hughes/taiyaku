@@ -187,3 +187,77 @@ describe('library.css preserves missing-cover invariants and styles book-jacket 
     }
   })
 })
+
+describe('library.css keeps .work-curation chapter rows and placement select within one column', () => {
+  it('clamps .chapter-list, .chapter-row, and .placement-picker against wide select options', () => {
+    expect(
+      atRulesOf(librarySource, '.work-curation .chapter-list').map(
+        ({ at, body }) => ({
+          at,
+          columns: valuesOf(body, 'grid-template-columns'),
+        }),
+      ),
+    ).toEqual([{ at: '', columns: ['minmax(0, 1fr)'] }])
+
+    for (const selector of [
+      '.work-curation .chapter-row',
+      '.work-curation .placement-picker',
+      '.work-curation .placement-field',
+    ]) {
+      expect(
+        atRulesOf(librarySource, selector).map(({ at, body }) => ({
+          at,
+          minWidth: valuesOf(body, 'min-width'),
+        })),
+        selector,
+      ).toEqual([{ at: '', minWidth: ['0'] }])
+    }
+
+    expect(
+      atRulesOf(librarySource, '.work-curation .placement-field select').map(
+        ({ at, body }) => ({
+          at,
+          width: valuesOf(body, 'width'),
+          minWidth: valuesOf(body, 'min-width'),
+        }),
+      ),
+    ).toEqual([{ at: '', width: ['100%'], minWidth: ['0'] }])
+  })
+})
+
+describe('library.css styles the slimmed panel curation link and drops .match-marks', () => {
+  it('draws .tile-panel a.curation-link as an inline row with accent colour and coarse pointer height, and keeps no .match-marks rules', () => {
+    expect(
+      atRulesOf(librarySource, '.tile-panel a.curation-link').map(
+        ({ at, body }) => ({
+          at,
+          display: valuesOf(body, 'display'),
+          direction: valuesOf(body, 'flex-direction'),
+          color: valuesOf(body, 'color'),
+        }),
+      ),
+    ).toEqual([
+      {
+        at: '',
+        display: ['inline-flex'],
+        direction: ['row'],
+        color: ['var(--accent)'],
+      },
+    ])
+
+    const coarse = rules(librarySource)
+      .filter(({ prelude }) =>
+        selectors(prelude).includes('.tile-panel a.curation-link'),
+      )
+      .flatMap(({ prelude }) => atRulesOf(librarySource, prelude))
+      .filter(({ at }) => at === '@media (pointer: coarse)')
+      .map(({ body }) => valuesOf(body, 'min-height'))
+    expect(coarse).toEqual([['44px']])
+
+    expect(
+      rules(librarySource).filter(({ prelude }) =>
+        prelude.includes('.match-marks'),
+      ),
+    ).toEqual([])
+  })
+})

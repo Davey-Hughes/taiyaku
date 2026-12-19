@@ -7,6 +7,7 @@ import * as library from '../src/library'
 import { ABOUT, LIBRARY_STATUS, seriesRead } from '../src/pageReads'
 import { entryOf, heldCounts, IDLE_KEPT, read, readSet } from '../src/reads'
 import { AppRoutes } from '../src/Routes'
+import * as workCurationApi from '../src/workCuration'
 import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
@@ -81,6 +82,10 @@ vi.mock('../src/library', async (importOriginal) => ({
   search: vi.fn(),
   oneSeries: vi.fn(),
   work: vi.fn(),
+}))
+vi.mock('../src/workCuration', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/workCuration')>()),
+  fetchWorkCuration: vi.fn(),
 }))
 
 const thumb = (n: number) => `/api/works/v${n}/raw/pages/0/thumb?v=${n}`
@@ -222,6 +227,44 @@ beforeEach(() => {
   vi.mocked(library.oneSeries).mockImplementation((id) =>
     Promise.resolve(id === 8 ? EIGHT : SEVEN),
   )
+  vi.mocked(workCurationApi.fetchWorkCuration).mockResolvedValue({
+    slug: 'v1',
+    title: 'Volume 1',
+    volume: 1,
+    volume_end: null,
+    chapter_entry: false,
+    series: { id: 7, title: 'Seven' },
+    editions: [
+      {
+        key: 'raw',
+        label: 'Raw',
+        is_chapter_edition: true,
+        matched: null,
+        set: null,
+        automatic: null,
+        chapters: [
+          {
+            sha256: 'a'.repeat(64),
+            path: '/manga/Seven/ch001.cbz',
+            chapter_label: 'Chapter 1',
+            pages: 20,
+            start_page: 5,
+            height: 1400,
+            picked: false,
+            shown_by: null,
+            placement: null,
+            can_split: false,
+            split_pair_id: null,
+            can_undo_hand: false,
+            hand_sha256: null,
+            spares: [],
+          },
+        ],
+      },
+    ],
+    kept_apart: [],
+    target_volumes: [],
+  })
 })
 
 afterEach(() => {
@@ -638,5 +681,27 @@ describe('the page shown again from under a reader', () => {
         .map((r) => r.attributeName),
       [view.getAttribute('aria-expanded'), panel.hidden],
     ]).toEqual([['true', false], true, [], ['false', true]])
+  })
+
+  it('keeps /works/:slug mounted hidden in <Activity> under Read and restores the exact node on Back', async () => {
+    const host = await at('/works/v1')
+    const rootBefore = need(host, '.work-curation')
+    const readLink = need<HTMLAnchorElement>(
+      host,
+      'a.read-link[href="/read/v1?edition=raw&page=5"]',
+    )
+    await flush(() => readLink.click())
+    await land()
+
+    expect(host.querySelector('[data-testid="reader"]')).not.toBeNull()
+    expect(need(host, '.library').style.display).toBe('none')
+    expect(host.querySelector('.work-curation')).toBe(rootBefore)
+
+    await back()
+    expect([
+      host.querySelector('[data-testid="reader"]'),
+      need(host, '.library').style.display,
+      host.querySelector('.work-curation') === rootBefore,
+    ]).toEqual([null, '', true])
   })
 })

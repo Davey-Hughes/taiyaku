@@ -42,6 +42,32 @@ function renderTagFor(
   return undefined
 }
 
+function formatWithTag(
+  prefix: string,
+  suffix: string,
+  path: string | undefined,
+  renderTags: Record<string, string> | undefined,
+): string {
+  const tag = renderTagFor(path, renderTags)
+  return tag ? `${prefix}-${suffix}-${tag}` : `${prefix}-${suffix}`
+}
+
+/**
+ * The `?v=` of a copy file's page or thumbnail (`{sha256}-{offset}-{suffix}`,
+ * plus `-{tag}` when `path` matches `renderTags`). Mirrors `cover::tile_version`
+ * and `cover::cover_version` identically.
+ */
+export function copyAssetVersion(
+  sha256: string,
+  offset: number,
+  suffix: string | undefined,
+  path?: string,
+  renderTags?: Record<string, string>,
+): string | undefined {
+  if (suffix === undefined) return undefined
+  return formatWithTag(`${sha256}-${offset}`, suffix, path, renderTags)
+}
+
 /**
  * The `?v=` of the page or tile `slot` of `edition`: `{sha256}-{offset}-{suffix}`,
  * plus `-{tag}` when the member's path matches an entry in `renderTags`.
@@ -79,6 +105,5 @@ export function assetVersion(
     slots.set(slot, entry)
   }
   if (entry === null) return undefined
-  const tag = renderTagFor(entry.path, renderTags)
-  return tag ? `${entry.prefix}-${suffix}-${tag}` : `${entry.prefix}-${suffix}`
+  return formatWithTag(entry.prefix, suffix, entry.path, renderTags)
 }

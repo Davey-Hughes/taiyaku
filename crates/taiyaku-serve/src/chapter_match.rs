@@ -10,16 +10,144 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
-use taiyaku_core::{PageHash, Run, Slot};
+use taiyaku_core::{PageHash, PageRange, Run, Slot};
+use taiyaku_library::chapter_matches::Kind;
 
-use crate::volume_match::{Entry, LONG_RUN, page_entries, same, votes};
+use crate::volume_match::{Entry, LONG_RUN, Scored, containment_score, page_entries, same, votes};
 
 /// Recorded in each chapter's mark, so a chapter looked up under another C,
 /// chapter vote, [`CHAPTER_LEADERS`], number check or
 /// [`FLOOR`](taiyaku_library::chapter_matches::FLOOR) is looked up again: a
 /// pair under the floor is never stored, so a floor lowered alone would leave
 /// a marked chapter's pairs between the two floors unstored.
-pub const CHAPTER_SCORER_VERSION: u32 = 2;
+pub const CHAPTER_SCORER_VERSION: u32 = 3;
+
+/// Greatest unmatched gap on the shorter side when bridging a short run onto
+/// an accepted run in a volume–chapter pair.
+pub const MAX_BRIDGE_GAP_A: u32 = 1;
+
+/// Greatest unmatched gap on the longer side when bridging a short run onto
+/// an accepted run in a volume–chapter pair.
+pub const MAX_BRIDGE_GAP_B: u32 = 4;
+
+/// Chapter-only scoring output built from the solver's paired runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterScored {
+    pub c: f64,
+    pub long_paired: u32,
+    pub span_b: u32,
+    pub runs: Vec<Run>,
+}
+
+fn within_bridge_gap(earlier: (PageRange, PageRange), later: (PageRange, PageRange)) -> bool {
+    let gap_a = later
+        .0
+        .start
+        .saturating_sub(earlier.0.end)
+        .saturating_sub(1);
+    let gap_b = later
+        .1
+        .start
+        .saturating_sub(earlier.1.end)
+        .saturating_sub(1);
+    gap_a <= MAX_BRIDGE_GAP_A && gap_b <= MAX_BRIDGE_GAP_B
+}
+
+fn seed_bounds(paired: &[(PageRange, PageRange)], accepted: &[bool]) -> Option<(u32, u32, u32)> {
+    let mut long_paired = 0u32;
+    let mut first_b = u32::MAX;
+    let mut last_b = 0u32;
+    let mut any = false;
+    for (&(a, b), &ok) in paired.iter().zip(accepted) {
+        if ok {
+            long_paired += a.len();
+            first_b = first_b.min(b.start);
+            last_b = last_b.max(b.end);
+            any = true;
+        }
+    }
+    any.then_some((long_paired, first_b, last_b))
+}
+
+/// Score a chapter pair from [`Scored`] without modifying volume scoring.
+///
+/// Seeds with paired runs of at least [`LONG_RUN`]. For [`Kind::Volume`],
+/// bridges short runs within `(`[`MAX_BRIDGE_GAP_A`]`, `[`MAX_BRIDGE_GAP_B`]`)`
+/// to fixpoint while keeping `C >= base_c`, recovering split front matter; for
+/// [`Kind::SameNumber`], omits short runs without bridging so interior noise
+/// cannot inflate copy scores. Unaccepted stray runs are omitted from `runs`.
+#[must_use]
+pub fn score_chapter(scored: &Scored, kind: Kind) -> ChapterScored {
+    let paired: Vec<(PageRange, PageRange)> = scored
+        .runs
+        .iter()
+        .filter_map(|run| run.b.map(|b| (run.a, b)))
+        .collect();
+    let mut accepted: Vec<bool> = paired.iter().map(|(a, _)| a.len() >= LONG_RUN).collect();
+
+    let Some((mut long_paired, mut first_b, mut last_b)) = seed_bounds(&paired, &accepted) else {
+        return ChapterScored {
+            c: 0.0,
+            long_paired: 0,
+            span_b: 0,
+            runs: Vec::new(),
+        };
+    };
+
+    // Guard against the unbridged seed C rather than intermediate C so a
+    // chained outer run (such as a chapter's opening page after a bridged
+    // 3-page section) is kept while loose boundary noise cannot drag C below seed.
+    let base_c = containment_score(long_paired, scored.a_slots, last_b - first_b + 1);
+
+    if kind == Kind::Volume {
+        loop {
+            let mut changed = false;
+            for idx in 0..paired.len() {
+                if accepted[idx] {
+                    continue;
+                }
+                let candidate = paired[idx];
+                let prev_fits =
+                    idx > 0 && accepted[idx - 1] && within_bridge_gap(paired[idx - 1], candidate);
+                let next_fits = idx + 1 < paired.len()
+                    && accepted[idx + 1]
+                    && within_bridge_gap(candidate, paired[idx + 1]);
+                if !prev_fits && !next_fits {
+                    continue;
+                }
+                let next_lp = long_paired + candidate.0.len();
+                let next_first = first_b.min(candidate.1.start);
+                let next_last = last_b.max(candidate.1.end);
+                let c_next = containment_score(next_lp, scored.a_slots, next_last - next_first + 1);
+                if c_next >= base_c {
+                    accepted[idx] = true;
+                    long_paired = next_lp;
+                    first_b = next_first;
+                    last_b = next_last;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    let span_b = last_b - first_b + 1;
+    let c = containment_score(long_paired, scored.a_slots, span_b);
+    let runs = paired
+        .into_iter()
+        .zip(accepted)
+        .filter(|&(_, ok)| ok)
+        .map(|((a, b), _)| Run::paired(a, b))
+        .collect();
+    ChapterScored {
+        c,
+        long_paired,
+        span_b,
+        runs,
+    }
+}
 
 /// How many of a chapter's leaders are scored. More than a volume's
 /// [`LEADERS`](crate::volume_match::LEADERS): a chapter's pages sit in every
@@ -67,21 +195,27 @@ pub fn leaders(volumes: &[Entry], chapter: &ChapterEntry) -> Vec<usize> {
         .collect()
 }
 
-/// The first and last archive entry of the volume's pages that a pair's long
-/// runs pair, or `None` with no long run: the first page's first entry and
-/// the last page's last, so the span holds every entry of a strip run read as
-/// one page, and a chapter ending on one is inside its volume. `runs` are the
-/// scorer's, in slots, `table` is the volume's slot table with `entries` its
-/// file's entries, and `volume_is_a` says which side of the runs it is.
-/// Entries, so the stored span names what a reader opens however the
-/// volume's spreads were split.
+/// The first and last archive entry of the volume's pages that a pair's
+/// accepted runs pair, or `None` when `runs` holds no paired run: the first
+/// page's first entry and the last page's last, so the span holds every entry
+/// of a strip run read as one page, and a chapter ending on one is inside its
+/// volume. `runs` are the accepted runs from [`score_chapter`], in slots,
+/// `table` is the volume's slot table with `entries` its file's entries, and
+/// `volume_is_a` says which side of the runs it is. Entries, so the stored
+/// span names what a reader opens however the volume's spreads were split.
+///
+/// # Panics
+///
+/// Panics if a slot index in `runs` exceeds `usize::MAX` or lies outside
+/// `table`.
+#[must_use]
 pub fn volume_pages(
     runs: &[Run],
     volume_is_a: bool,
     (table, entries): (&[Slot], u32),
 ) -> Option<(u32, u32)> {
-    let sides = (runs.iter())
-        .filter(|run| run.a.len() >= LONG_RUN)
+    let sides = runs
+        .iter()
         .filter_map(|run| run.b.map(|b| if volume_is_a { run.a } else { b }));
     let first = sides.clone().map(|side| side.start).min()?;
     let last = sides.map(|side| side.end).max()?;

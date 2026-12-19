@@ -325,7 +325,6 @@ export function Series() {
 
   const volumePanel = useVolumePanel({
     mode: panel,
-    works: loaded?.works,
     follow: followTile,
     laidFor: layout,
     backTo: (tile) => tileFocusTarget(panel, tile),
@@ -397,11 +396,6 @@ export function Series() {
           heading is hidden and says what the screen is. */}
       {!loaded && <h1 className="visually-hidden">Series</h1>}
       {failure !== undefined && <p role="alert">{failure}</p>}
-      {volumePanel.late.map((one) => (
-        <p key={one.n} role="alert">
-          {one.sentence}
-        </p>
-      ))}
       {!ready && <PageLoading drawn={loadingDrawn} />}
       {loaded && (
         <>

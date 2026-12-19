@@ -43,118 +43,6 @@ export interface EditionCard {
    * administrator by `work()` alone, and absent everywhere else.
    */
   custom_cover?: boolean
-  /**
-   * The pair that joined this edition by content, and its V; `null` where
-   * no join brought it in by its own file. Sent to an administrator by
-   * `work()` alone, and absent everywhere else.
-   */
-  matched?: ContentMatch | null
-  /**
-   * The copies of this edition's volume: the shown copy's files, then its
-   * spares in pick order. Sent to an administrator by `work()` alone, and
-   * only on an edition holding a spare or, in a work that is no chapter
-   * entry, an edition of no set holding a chapter: there the shown copy's
-   * files alone, where it holds no spare, so the panel can say how each
-   * chapter came to the volume. A set's row draws each of its copies.
-   */
-  copies?: CopyCard[]
-  /**
-   * Where this edition is one of a set's copies each shown as an edition of
-   * its own: the set. Sent to an administrator by `work()` alone.
-   */
-  set?: CopySet
-  /**
-   * Where an admin's pick orders this edition's copies: the digest of the
-   * first file of the copy the automatic pick would show without it. Sent to
-   * an administrator by `work()` alone, and only beside a pick.
-   */
-  automatic?: string
-}
-
-/** A set of copies each shown as an edition of its own, as one of its editions names it. */
-export interface CopySet {
-  /** The key the set's best copy keeps. */
-  key: string
-  /** The digest of the file this edition shows, which a pick of its copy names. */
-  sha256: string
-  /** Whether an admin's pick names this edition's copy. */
-  picked: boolean
-  /** Whether any member of this edition reads a chapter. */
-  chapter: boolean
-  /** Its first file's path. */
-  path: string
-  /** The page height the pick reads for its copy; `null` where none is measured. */
-  height: number | null
-  /** `content` where a pair joined it to the work, else `name`, as a shown file's. */
-  how: 'name' | 'content'
-  /** The pair that joined it, where that pair names one of its files. */
-  pair: ContentMatch | null
-}
-
-/** A pair of files matched by content: its id, which Split names, and its V. */
-export interface ContentMatch {
-  id: number
-  score: number
-}
-
-/** A chapter pair whose pages place a chapter in a volume: its id and its C. */
-export interface ChapterPlacement {
-  id: number
-  c: number
-}
-
-/** The step of the pick that put an edition's shown copy ahead of the next. */
-export type ShownBy = 'pick' | 'height' | 'pages' | 'name'
-
-/** One file of an edition's copies, the shown copy's or a spare. */
-export interface CopyCard {
-  sha256: string
-  path: string
-  pages: number
-  /** Its page height; `null` where none is measured or no page header read. */
-  height: number | null
-  /** A file of the copy the edition shows, rather than a spare. */
-  shown: boolean
-  /** Whether any file of this copy reads a chapter. */
-  chapter: boolean
-  /** On a shown file alone: the step that showed it, `null` until a derive writes one. */
-  shown_by?: ShownBy | null
-  /**
-   * A spare: its name, the shown copy's bytes, or a stored pair. A shown
-   * file: `content` where a pair joined its edition to the work, else `name`.
-   */
-  how: 'name' | 'bytes' | 'content'
-  /**
-   * The pair that scored this file, and its V; `null` where no pair names
-   * it, including a file a linked set brought whose pair names another.
-   */
-  pair: ContentMatch | null
-  /**
-   * On a chapter found by its name: the chapter pair whose pages place it in
-   * this volume; `null` on every other file, and on a chapter its name alone
-   * put here.
-   */
-  placed: ChapterPlacement | null
-  /** Whether an administrator's pick names this file's bytes. */
-  picked: boolean
-}
-
-/**
- * A pair split by an administrator, as one of its works shows it: the pair,
- * which Undo names, and the work the other file is in now.
- */
-export interface KeptApart {
-  id: number
-  /**
-   * The Split that set it apart, as the pair that Split named: the panel
-   * draws one line and one Undo per Split, and Undo restores the whole Split.
-   */
-  split: number
-  series: string
-  volume: number | null
-  /** That work's range end, so a range is named by both its ends. */
-  volume_end?: number | null
-  slug: string
 }
 
 /** One edition pair's alignment — only `work()` carries these. */
@@ -212,8 +100,8 @@ export interface WorkDetail extends WorkCard {
    * no series page (spec C1 §5.4).
    */
   series: { id: number; title: string } | null
-  /** Each split pair one of this work's files is in; an administrator's only. */
-  kept_apart?: KeptApart[]
+  /** Present and `true` for browser administrators, signaling `/works/:slug` curation. */
+  curation?: boolean
 }
 
 export interface SeriesCard {

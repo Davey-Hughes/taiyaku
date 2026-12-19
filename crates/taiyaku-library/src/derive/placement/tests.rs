@@ -6926,3 +6926,970 @@ fn chapters_sharing_the_same_from_run_break_ties_by_chapter_ordinal() {
         "c002 is rejected as overlapping"
     );
 }
+
+#[test]
+fn hand_placement_puts_a_chapter_in_its_target_volume_and_counts_by_hand() {
+    let (_tree, library) = shelf(
+        "hand-placement-one",
+        &["raw/S/S v01.cbz", "fan/S/S - c001.cbz"],
+    );
+    let mut conn = library.conn();
+    let c001 = digest_named(&conn, "S - c001.cbz");
+    crate::chapter_placements::put(&conn, &c001, "S", 1.0, None).expect("stores hand placement");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", "S - c001.cbz"),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ]
+    );
+    assert_eq!(
+        (
+            report.chapters_by_hand,
+            report.chapters_in_entries,
+            report.chapters_by_pages,
+            report.chapters_by_name,
+        ),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(
+        alignments_of(&conn, work_of(&conn, 1.0)),
+        [],
+        "a hand placement writes no synthetic alignment"
+    );
+    assert_eq!(
+        copy_chapters(&conn),
+        [
+            ("S - c001.cbz".to_owned(), "member".to_owned(), Some(true)),
+            ("S v01.cbz".to_owned(), "member".to_owned(), Some(false)),
+        ]
+    );
+
+    let (commits, second) = commits_during(&mut conn, derive::derive);
+    let second = second.expect("derives again");
+    assert_eq!(commits, 0, "second derive writes nothing");
+    assert_eq!(second.chapters_by_hand, 1);
+}
+
+#[test]
+fn hand_placement_overrides_join_by_name_and_works_with_matching_off() {
+    let (_tree, library) = shelf(
+        "hand-placement-matching-off",
+        &[
+            "raw/S/S v01.cbz",
+            "raw/S/S v02.cbz",
+            "fan/S/S - v01 c005.cbz",
+        ],
+    );
+    let conn = library.conn();
+    matching_off(&conn, "Manga");
+    let before = derive::derive(&conn).expect("derives with matching off");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", "S - v01 c005.cbz"),
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+        ]
+    );
+    assert_eq!((before.chapters_by_name, before.chapters_by_hand), (1, 0));
+
+    let c005 = digest_named(&conn, "S - v01 c005.cbz");
+    crate::chapter_placements::put(&conn, &c005, "S", 2.0, None).expect("places c005 in v02");
+    let report = derive::derive(&conn).expect("derives with hand placement");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "fan", "S - v01 c005.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+        ]
+    );
+    assert_eq!(
+        (
+            report.chapters_by_hand,
+            report.chapters_by_name,
+            report.chapters_in_entries,
+        ),
+        (1, 0, 0)
+    );
+
+    assert!(crate::chapter_placements::delete(&conn, &c005).expect("undoes placement"));
+    let undone = derive::derive(&conn).expect("derives after undo");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", "S - v01 c005.cbz"),
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+        ]
+    );
+    assert_eq!((undone.chapters_by_name, undone.chapters_by_hand), (1, 0));
+}
+
+#[test]
+fn hand_placement_matches_admin_volume_hand_and_cross_series_target() {
+    let (_tree, library) = shelf(
+        "hand-placement-volume-hand-cross-series",
+        &["raw/S/S v01.cbz", "raw/T/T v03.cbz", "fan/S/S - c001.cbz"],
+    );
+    let mut conn = library.conn();
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_series)
+         SELECT 10, id, 'prefix', 'S/', 'path', 'S' FROM root WHERE path LIKE '%/fan'",
+        [],
+    )
+    .expect("adds literal series rule holding c001 in S");
+    let t_v03: i64 = conn
+        .query_row(
+            "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
+              WHERE s.sort_title = 'T' AND w.volume = 3.0",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finds T v03");
+    conn.execute(
+        "UPDATE work SET volume_hand = 2.0, volume = 2.0 WHERE id = ?1",
+        [t_v03],
+    )
+    .expect("renumbers T v03 to volume 2 by hand");
+    paired(&conn, "S - c001.cbz", "S v01.cbz", 0.99);
+    derive::derive(&conn).expect("derives before hand placement");
+
+    let c001 = digest_named(&conn, "S - c001.cbz");
+    crate::chapter_placements::put(&conn, &c001, "T", 2.0, None)
+        .expect("places c001 into T volume 2 by hand");
+    let report = derive::derive(&conn).expect("derives hand placement onto renumbered target");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("S", Some(1.0), "raw", "S v01.cbz"),
+            on_work("T", Some(2.0), "fan", "S - c001.cbz"),
+            on_work("T", Some(2.0), "raw", "T v03.cbz"),
+        ],
+        "c001 overrides its page anchor and held-series rule to land in T's volume_hand 2.0"
+    );
+    assert_eq!(
+        (
+            report.chapters_by_hand,
+            report.chapters_by_pages,
+            report.chapters_in_entries,
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(alignments_of(&conn, t_v03), []);
+
+    let (commits, quiet) = commits_during(&mut conn, derive::derive);
+    assert_eq!(commits, 0, "second derive is quiet");
+    assert_eq!(quiet.expect("derives").chapters_by_hand, 1);
+}
+
+#[test]
+fn hand_placement_wins_over_split_and_stays_dormant_when_volume_absent() {
+    let (tree, library) = shelf(
+        "hand-placement-split-dormant",
+        &["raw/S/S v01.cbz", "fan/S/S - c001.cbz"],
+    );
+    let conn = library.conn();
+    paired(&conn, "S - c001.cbz", "S v01.cbz", 0.95);
+    let anchored = derive::derive(&conn).expect("derives anchor");
+    assert_eq!(anchored.chapters_by_pages, 1);
+
+    let pair_id: i64 = conn
+        .query_row(
+            "SELECT id FROM chapter_match WHERE kind = 'volume'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finds volume pair");
+    chapter_matches::set_state(&conn, &[pair_id], crate::matches::State::Split, None)
+        .expect("splits chapter pair");
+    let after_split = derive::derive(&conn).expect("derives split");
+    assert_eq!(
+        (
+            after_split.chapters_in_entries,
+            after_split.chapters_by_pages
+        ),
+        (1, 0)
+    );
+
+    let c001 = digest_named(&conn, "S - c001.cbz");
+    crate::chapter_placements::put(&conn, &c001, "S", 1.0, None)
+        .expect("places split chapter back in Vol 1 by hand");
+    let after_hand = derive::derive(&conn).expect("derives hand placement");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", "S - c001.cbz"),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ]
+    );
+    assert_eq!(
+        (
+            after_hand.chapters_by_hand,
+            after_hand.chapters_by_pages,
+            after_hand.chapters_in_entries,
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        alignments_of(&conn, work_of(&conn, 1.0)),
+        [],
+        "split pair stays split so no alignment is written"
+    );
+
+    let raw_root = crate::scan::roots(&conn)
+        .expect("reads roots")
+        .into_iter()
+        .find(|root| root.path.ends_with("raw"))
+        .expect("finds raw root");
+    let v01_path = tree.path().join("raw/S/S v01.cbz");
+    let backup_path = tree.path().join("S_v01.bak");
+    std::fs::rename(&v01_path, &backup_path).expect("removes v01 from raw");
+    crate::scan::scan_root(&conn, &raw_root).expect("rescans raw");
+
+    let dormant = derive::derive(&conn).expect("derives with target volume absent");
+    assert_eq!(entry_of(&conn, "S"), ["S - c001.cbz"]);
+    assert_eq!(
+        (
+            dormant.chapters_in_entries,
+            dormant.chapters_by_hand,
+            dormant.marked_missing,
+        ),
+        (1, 0, 1)
+    );
+    assert!(
+        crate::chapter_placements::read_all(&conn)
+            .expect("reads dormant placements")
+            .contains_key(&c001),
+        "dormant placement stays in DB"
+    );
+
+    std::fs::rename(&backup_path, &v01_path).expect("restores v01");
+    crate::scan::scan_root(&conn, &raw_root).expect("rescans raw");
+    let restored = derive::derive(&conn).expect("derives after target returns");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", "S - c001.cbz"),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ]
+    );
+    assert_eq!(
+        (restored.chapters_by_hand, restored.chapters_in_entries),
+        (1, 0)
+    );
+}
+
+#[test]
+fn hand_placement_pulls_copy_followers_and_follows_directory_only_when_sharing_a_library() {
+    let tree = crate::tests::tempdir("hand-placement-followers-directory");
+    archives(
+        tree.path(),
+        &[
+            "raw/S/S v01.cbz",
+            "fan/T/T - c002.cbz",
+            "unshared/U/U - c001.cbz",
+            "unshared/U/U - c002.cbz",
+        ],
+        3,
+    );
+    let t_a = "T - c001 [GroupA].cbz";
+    let t_b = "T - c001 [GroupB].cbz";
+    write_archive_labelled(&tree.path().join("fan/T").join(t_a), 3, "jpg", "copy C");
+    write_archive_labelled(&tree.path().join("fan/T").join(t_b), 3, "jpg", "copy B");
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    shelved_in(
+        &conn,
+        tree.path(),
+        "unshared",
+        &["Chapters"],
+        Some("unshared"),
+    );
+    derive::derive(&conn).expect("initial derive");
+
+    let t_a_sha = digest_named(&conn, t_a);
+    let t_b_sha = digest_named(&conn, t_b);
+    let u_c001_sha = digest_named(&conn, "U - c001.cbz");
+    crate::copies::put_height(&conn, &t_a_sha, Some(1600)).expect("stores GroupA height");
+    crate::copies::put_height(&conn, &t_b_sha, Some(1800)).expect("stores GroupB height");
+    copy_pair(&conn, t_a, t_b, 0.8, 8, 8);
+    crate::chapter_placements::put(&conn, &t_a_sha, "S", 1.0, None)
+        .expect("hand-places shared T c001 GroupA into S v01");
+    crate::chapter_placements::put(&conn, &u_c001_sha, "S", 1.0, None)
+        .expect("hand-places unshared U c001 into S v01");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("S", Some(1.0), "fan", t_b),
+            on_work("S", None, "fan", "T - c002.cbz"),
+            on_work("S", Some(1.0), "raw", "S v01.cbz"),
+            on_work("S", Some(1.0), "unshared", "U - c001.cbz"),
+            on_work("U", None, "unshared", "U - c002.cbz"),
+        ],
+        "GroupB follows GroupA into S v01, T - c002 follows fan/T into S's entry, and U - c002 stays in U across the unshared library boundary"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [(t_a.to_owned(), "name".to_owned(), None)],
+        "GroupA stays as GroupB's spare in S v01"
+    );
+    assert_eq!(
+        (
+            report.chapters_by_hand,
+            report.chapters_by_pages,
+            report.chapters_in_entries,
+        ),
+        (2, 1, 2)
+    );
+}
+
+#[test]
+fn split_returns_anchored_chapter_and_copy_follower_to_entry_and_reading_state_follows() {
+    let tree = crate::tests::tempdir("placement-split-reading-state");
+    archives(tree.path(), &["raw/S/S v01.cbz", "raw/S/S v02.cbz"], 4);
+    archives(tree.path(), &["fan/S/S - c006.cbz"], 3);
+    write_follow_copies(tree.path(), "fan", "fan");
+    let (_tree, library) = walked(tree);
+    let conn = library.conn();
+    follow_pairs(&conn);
+
+    derive::derive(&conn).expect("derives anchored chapter and follower into v01");
+    let v01 = work_of(&conn, 1.0);
+    let v02 = work_of(&conn, 2.0);
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", GROUP_B),
+            spare_in_volume(1.0, "fan", GROUP_A),
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+            in_entry("fan", "S - c006.cbz"),
+        ]
+    );
+    assert_eq!(page_at(&conn, v01, "fan", 1), Some((GROUP_B.to_owned(), 1)));
+    a_place_and_a_note(&conn, v01, "fan", 1);
+
+    let pair_id: i64 = conn
+        .query_row(
+            "SELECT id FROM chapter_match WHERE kind = 'volume'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finds volume anchor");
+    let to_split = chapter_matches::splits_for(&conn, pair_id)
+        .expect("reads split group")
+        .expect("pair exists");
+    chapter_matches::set_state(&conn, &to_split, crate::matches::State::Split, None)
+        .expect("splits chapter pair");
+
+    derive::derive(&conn).expect("derives after Split");
+    let entry = entry_id(&conn, "S");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+            in_entry("fan", GROUP_B),
+            in_entry("fan", "S - c006.cbz"),
+            spare_in_entry("fan", GROUP_A),
+        ],
+        "Split returns both anchored GroupA and shown follower GroupB to entry"
+    );
+    let expected_page = Some((GROUP_B.to_owned(), 1));
+    assert_eq!(
+        readers_rows(&conn),
+        [
+            ("note", entry, expected_page.clone()),
+            ("progress", entry, expected_page.clone()),
+        ],
+        "reading position and note follow back into entry"
+    );
+
+    let group_a = digest_named(&conn, GROUP_A);
+    crate::chapter_placements::put(&conn, &group_a, "S", 2.0, None)
+        .expect("puts GroupA into v02 by hand");
+    let by_hand = derive::derive(&conn).expect("derives after Put in a volume");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "fan", GROUP_B),
+            spare_in_volume(2.0, "fan", GROUP_A),
+            in_volume(2.0, "raw", "S v02.cbz"),
+            in_entry("fan", "S - c006.cbz"),
+        ]
+    );
+    assert_eq!(
+        (by_hand.chapters_by_hand, by_hand.chapters_by_pages),
+        (1, 1)
+    );
+    assert_eq!(
+        readers_rows(&conn),
+        [
+            ("note", v02, expected_page.clone()),
+            ("progress", v02, expected_page.clone()),
+        ],
+        "reading position and note follow into target volume v02"
+    );
+
+    assert!(crate::chapter_placements::delete(&conn, &group_a).expect("undoes hand placement"));
+    derive::derive(&conn).expect("derives after Undo");
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+            in_entry("fan", GROUP_B),
+            in_entry("fan", "S - c006.cbz"),
+            spare_in_entry("fan", GROUP_A),
+        ]
+    );
+    assert_eq!(
+        readers_rows(&conn),
+        [
+            ("note", entry, expected_page.clone()),
+            ("progress", entry, expected_page),
+        ],
+        "reading position and note follow back to entry after Undo"
+    );
+}
+
+#[test]
+fn chapter_copy_pick_overrides_height_for_that_chapter_alone() {
+    const C004_A: &str = "S - c004 [GroupA].cbz";
+    const C004_B: &str = "S - c004 [GroupB].cbz";
+    let tree = crate::tests::tempdir("chapter-copy-pick-scoped");
+    for (name, label) in [
+        (C004_A, "c004 C"),
+        (C004_B, "c004 B"),
+        (GROUP_A, "c005 C"),
+        (GROUP_B, "c005 B"),
+    ] {
+        write_archive_labelled(&tree.path().join("fan/S").join(name), 3, "jpg", label);
+    }
+    let (_tree, library) = walked(tree);
+    let conn = library.conn();
+    for (a, b) in [(C004_A, C004_B), (GROUP_A, GROUP_B)] {
+        let (a_sha, b_sha) = (digest_named(&conn, a), digest_named(&conn, b));
+        if a_sha < b_sha {
+            copy_pair(&conn, a, b, 0.8, 8, 8);
+        } else {
+            copy_pair(&conn, b, a, 0.8, 8, 8);
+        }
+        crate::copies::put_height(&conn, &a_sha, Some(1600)).expect("stores shorter height");
+        crate::copies::put_height(&conn, &b_sha, Some(1800)).expect("stores taller height");
+    }
+    derive::derive(&conn).expect("initial derive shows taller GroupB for both chapters");
+    assert_eq!(
+        held(&conn),
+        [
+            in_entry("fan", C004_B),
+            in_entry("fan", GROUP_B),
+            spare_in_entry("fan", C004_A),
+            spare_in_entry("fan", GROUP_A),
+        ]
+    );
+
+    let (c004_a, c004_b) = (digest_named(&conn, C004_A), digest_named(&conn, C004_B));
+    let (c005_a, c005_b) = (digest_named(&conn, GROUP_A), digest_named(&conn, GROUP_B));
+    crate::copies::put_pick(&conn, &c004_a, None, std::slice::from_ref(&c004_b))
+        .expect("picks shorter c004");
+    derive::derive(&conn).expect("derives with c004 pick");
+    assert_eq!(
+        held(&conn),
+        [
+            in_entry("fan", C004_A),
+            in_entry("fan", GROUP_B),
+            spare_in_entry("fan", C004_B),
+            spare_in_entry("fan", GROUP_A),
+        ]
+    );
+
+    crate::copies::put_pick(&conn, &c005_a, None, std::slice::from_ref(&c005_b))
+        .expect("picks shorter c005");
+    derive::derive(&conn).expect("derives with scoped c005 pick");
+    assert_eq!(
+        held(&conn),
+        [
+            in_entry("fan", C004_A),
+            in_entry("fan", GROUP_A),
+            spare_in_entry("fan", C004_B),
+            spare_in_entry("fan", GROUP_B),
+        ],
+        "picking c005 shows shorter c005 without changing c004"
+    );
+    assert!(
+        crate::copies::picks(&conn)
+            .expect("reads picks")
+            .contains_key(&c004_a),
+        "picking c005 keeps c004's pick"
+    );
+
+    // Higher copy_pick.id wins when two picks coexist, and a pick bypasses waits_on_a_pause.
+    crate::copies::put_pick(&conn, &c005_b, None, &[]).expect("newer pick on c005 GroupB");
+    derive::derive(&conn).expect("newer pick id wins");
+    assert_eq!(
+        held(&conn),
+        [
+            in_entry("fan", C004_A),
+            in_entry("fan", GROUP_B),
+            spare_in_entry("fan", C004_B),
+            spare_in_entry("fan", GROUP_A),
+        ]
+    );
+
+    let fan = crate::scan::roots(&conn)
+        .expect("reads roots")
+        .into_iter()
+        .find(|root| root.path.ends_with("fan"))
+        .expect("finds fan");
+    crate::scan::pause(&conn, &[fan]).expect("pauses fan");
+    conn.execute("DELETE FROM page_height WHERE sha256 = ?1", [&c005_b])
+        .expect("forgets paused c005 GroupB height");
+    crate::copies::put_pick(&conn, &c005_a, None, std::slice::from_ref(&c005_b))
+        .expect("picks c005 GroupA while fan is paused and GroupB was shown");
+    derive::derive(&conn).expect("pick bypasses waits_on_a_pause height hold");
+    assert_eq!(
+        held(&conn),
+        [
+            in_entry("fan", C004_A),
+            in_entry("fan", GROUP_A),
+            spare_in_entry("fan", C004_B),
+            spare_in_entry("fan", GROUP_B),
+        ]
+    );
+
+    // Verify picks_apply = true in waits_on_height via early_pass on an unmeasured 2-copy set.
+    let early_tree = crate::tests::tempdir("chapter-copy-pick-early");
+    write_archive_labelled(
+        &early_tree.path().join("fan/S").join(GROUP_A),
+        3,
+        "jpg",
+        "copy C",
+    );
+    write_archive_labelled(
+        &early_tree.path().join("fan/S").join(GROUP_B),
+        3,
+        "jpg",
+        "copy B",
+    );
+    let early_lib = Library::open_in_memory().expect("open");
+    let early_conn = early_lib.conn();
+    let root = super::super::tests::scanned_root(&early_conn, &early_tree.path().join("fan"), None);
+    for name in [GROUP_A, GROUP_B] {
+        let rel = format!("S/{name}");
+        let sha = taiyaku_read::member_digest(&root.path.join(&rel)).expect("hashes");
+        early_conn
+            .execute(
+                "UPDATE scan_entry SET sha256 = ?1 WHERE root_id = ?2 AND rel_path = ?3",
+                rusqlite::params![sha, root.id, rel],
+            )
+            .expect("records digest");
+    }
+    let ea = digest_named(&early_conn, GROUP_A);
+    let eb = digest_named(&early_conn, GROUP_B);
+    copy_pair(&early_conn, GROUP_A, GROUP_B, 0.8, 8, 8);
+    crate::copies::put_height(&early_conn, &ea, Some(1600)).expect("measures GroupA only");
+    crate::copies::put_pick(&early_conn, &ea, None, std::slice::from_ref(&eb))
+        .expect("picks GroupA");
+    let setup = super::super::setup(&early_conn, &[]).expect("setup");
+    let outcome = super::super::fill::early_pass(
+        &early_conn,
+        derive::Documents::Skip,
+        &setup,
+        &crate::progress::Unwatched,
+    )
+    .expect("early pass");
+    assert_eq!(
+        outcome,
+        crate::progress::Outcome::Done(1),
+        "picked 2-copy chapter set does not wait on unmeasured copy's height"
+    );
+}
+
+#[test]
+fn hand_placement_ignores_joined_copy_hand_volume_and_range_volume_targets() {
+    // 1. A chapter file carrying a stale `volume_hand` from before it was renamed to a
+    // chapter (grouped into v01 by name) must not override the target's effective volume.
+    let tree = crate::tests::tempdir("hand-placement-stale-chapter-volume-hand");
+    write_archive_labelled(&tree.path().join("raw/S/S v01.cbz"), 3, "jpg", "s-v01");
+    write_archive_labelled(&tree.path().join("alt/S/S v02.cbz"), 3, "jpg", "s-v02");
+    archives(tree.path(), &["fan/S/S - c001.cbz"], 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    let alt_root = shelved_in(&conn, tree.path(), "alt", &["Manga"], Some("alt"));
+    shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    let alt_work: i64 = conn
+        .query_row(
+            "SELECT w.id FROM work w JOIN edition e ON e.work_id = w.id
+              WHERE e.key = 'alt'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finds alt work");
+    conn.execute(
+        "UPDATE work SET volume_hand = 2.0 WHERE id = ?1",
+        [alt_work],
+    )
+    .expect("sets volume_hand 2.0 on alt while it was a volume");
+    std::fs::rename(
+        tree.path().join("alt/S/S v02.cbz"),
+        tree.path().join("alt/S/S - v01 c002.cbz"),
+    )
+    .expect("renames alt to a chapter of S v01");
+    crate::scan::scan_root(&conn, &alt_root).expect("rescans alt");
+    matching_off(&conn, "Manga");
+    let c001 = digest_named(&conn, "S - c001.cbz");
+    crate::chapter_placements::put(&conn, &c001, "S", 1.0, None)
+        .expect("hand-places c001 into S v01");
+
+    let report = derive::derive(&conn).expect("derives with chapter carrying stale volume_hand");
+    assert_eq!(
+        report.chapters_by_hand, 1,
+        "chapter S - v01 c002's stale volume_hand must not replace S v01's effective volume 1.0"
+    );
+    assert!(
+        members_by_work(&conn).contains(&on_work("S", Some(1.0), "fan", "S - c001.cbz")),
+        "c001 lands in S v01"
+    );
+
+    // 2. A range volume (`through.is_some()`) must not accept a hand placement targeting its start volume.
+    let (_range_tree, range_lib) = shelf(
+        "hand-placement-range-target",
+        &["raw/S/S v01-03.cbz", "fan/S/S - c001.cbz"],
+    );
+    let range_conn = range_lib.conn();
+    let range_c001 = digest_named(&range_conn, "S - c001.cbz");
+    crate::chapter_placements::put(&range_conn, &range_c001, "S", 1.0, None)
+        .expect("targets start of range volume");
+    let range_report = derive::derive(&range_conn).expect("derives against range volume");
+    assert_eq!(range_report.chapters_by_hand, 0);
+    assert_eq!(entry_of(&range_conn, "S"), ["S - c001.cbz"]);
+}
+
+#[test]
+fn hand_placement_lone_chapter_follows_directory_and_excludes_disjoint_followers() {
+    let tree = crate::tests::tempdir("hand-placement-libs-and-followers");
+    archives(
+        tree.path(),
+        &[
+            "raw/S/S v01.cbz",
+            "raw/S/S v02.cbz",
+            "fan/T/T - c001.cbz",
+            "fan/T/T - c002.cbz",
+            "shared/S/S - c009.cbz",
+            "other/U/U - c001.cbz",
+            "other/U/U - c002.cbz",
+        ],
+        3,
+    );
+    let c_a = "X - c001 [GroupA].cbz";
+    let c_b = "X - c001 [GroupB].cbz";
+    write_archive_labelled(&tree.path().join("fan/X").join(c_a), 3, "jpg", "copy A");
+    write_archive_labelled(
+        &tree.path().join("disjoint/X").join(c_b),
+        3,
+        "jpg",
+        "copy B",
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    // RawLib reaches raw + fan + shared; SharedOnly reaches shared + other;
+    // FanOnly reaches fan + disjoint (disjoint from RawLib!).
+    shelved_in(&conn, tree.path(), "raw", &["RawLib"], None);
+    shelved_in(
+        &conn,
+        tree.path(),
+        "fan",
+        &["RawLib", "FanOnly"],
+        Some("fan"),
+    );
+    shelved_in(
+        &conn,
+        tree.path(),
+        "shared",
+        &["RawLib", "SharedOnly"],
+        Some("shared"),
+    );
+    shelved_in(&conn, tree.path(), "other", &["SharedOnly"], Some("other"));
+    shelved_in(
+        &conn,
+        tree.path(),
+        "disjoint",
+        &["FanOnly"],
+        Some("disjoint"),
+    );
+    derive::derive(&conn).expect("initial derive");
+
+    // Anchor S - c009 into S v01 so S v01 holds a chapter file reaching SharedOnly
+    // while S v01.cbz itself reaches only RawLib.
+    paired(&conn, "S - c009.cbz", "S v01.cbz", 0.95);
+    // Copy-pair X - c001 GroupA (RawLib+FanOnly) and GroupB (FanOnly).
+    copy_pair(&conn, c_a, c_b, 0.85, 8, 8);
+    // Competing anchor for GroupA into S v02; hand placement into S v01 must override it.
+    paired(&conn, c_a, "S v02.cbz", 0.95);
+
+    let t_c001 = digest_named(&conn, "T - c001.cbz");
+    let u_c001 = digest_named(&conn, "U - c001.cbz");
+    let x_a = digest_named(&conn, c_a);
+    crate::chapter_placements::put(&conn, &t_c001, "S", 1.0, None)
+        .expect("places lone T - c001 into S v01");
+    crate::chapter_placements::put(&conn, &u_c001, "S", 1.0, None)
+        .expect("places disjoint U - c001 into S v01");
+    crate::chapter_placements::put(&conn, &x_a, "S", 1.0, None)
+        .expect("places X - c001 GroupA into S v01");
+
+    derive::derive(&conn).expect("derives with hand placements");
+
+    let members = members_by_work(&conn);
+    // Lone T - c001 shares RawLib with S v01.cbz -> T - c002 follows fan/T into S's entry.
+    assert!(
+        members.contains(&on_work("S", None, "fan", "T - c002.cbz")),
+        "lone hand-placed chapter shares a library so directory follower T - c002 moves to S: {members:?}"
+    );
+    // U - c001 shares only SharedOnly with anchored S - c009, NOT with S v01.cbz (RawLib) ->
+    // U - c002 must stay in U.
+    assert!(
+        members.contains(&on_work("U", None, "other", "U - c002.cbz")),
+        "anchored chapter in target volume must not count as target volume library reach: {members:?}"
+    );
+    // GroupB in FanOnly shares no library with S v01.cbz (RawLib) -> must NOT follow GroupA.
+    assert!(
+        members.contains(&on_work("X", None, "disjoint", c_b)),
+        "disjoint-library copy mate GroupB must not follow hand-placed GroupA: {members:?}"
+    );
+
+    // Same-library copy mate DOES follow hand placement even when hand-placed chapter also
+    // holds a competing page anchor into S v02.
+    let tree2 = crate::tests::tempdir("hand-placement-beats-competing-anchor");
+    archives(tree2.path(), &["raw/S/S v01.cbz", "raw/S/S v02.cbz"], 3);
+    let f_a = "S - c001 [GroupA].cbz";
+    let f_b = "S - c001 [GroupB].cbz";
+    write_archive_labelled(&tree2.path().join("fan/S").join(f_a), 3, "jpg", "copy A");
+    write_archive_labelled(&tree2.path().join("fan/S").join(f_b), 3, "jpg", "copy B");
+    let (_t2, lib2) = walked(tree2);
+    let c2 = lib2.conn();
+    let fa_sha = digest_named(&c2, f_a);
+    let fb_sha = digest_named(&c2, f_b);
+    crate::copies::put_height(&c2, &fa_sha, Some(1600)).expect("GroupA height");
+    crate::copies::put_height(&c2, &fb_sha, Some(1800)).expect("GroupB height");
+    copy_pair(&c2, f_a, f_b, 0.85, 8, 8);
+    paired(&c2, f_a, "S v02.cbz", 0.95);
+    crate::chapter_placements::put(&c2, &fa_sha, "S", 1.0, None)
+        .expect("hand-places GroupA into S v01 despite anchor into S v02");
+    derive::derive(&c2).expect("derives");
+    assert_eq!(
+        held(&c2),
+        [
+            in_volume(1.0, "fan", f_b),
+            spare_in_volume(1.0, "fan", f_a),
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+        ],
+        "GroupB follows hand-placed GroupA into S v01 without competing anchor into S v02 blocking it"
+    );
+}
+
+#[test]
+fn hand_placement_records_best_qualifying_anchor_and_spare_offset() {
+    let tree = crate::tests::tempdir("hand-placement-best-pair");
+    write_archive_labelled(&tree.path().join("raw/S/S v01.cbz"), 30, "jpg", "v01 main");
+    write_archive_labelled(&tree.path().join("raw/S/S v02.cbz"), 30, "jpg", "v02 main");
+    write_archive_labelled(
+        &tree.path().join("raw2/S/S v01 [Low].cbz"),
+        30,
+        "jpg",
+        "v01 low",
+    );
+    write_archive_labelled(
+        &tree.path().join("off/S/S v01 [Off].cbz"),
+        30,
+        "jpg",
+        "v01 off",
+    );
+    write_archive_labelled(&tree.path().join("ch/S/S - c001.cbz"), 10, "jpg", "c001");
+    write_archive_labelled(&tree.path().join("fan/S/S - c002.cbz"), 10, "jpg", "c002");
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "raw2", &["Manga"], Some("raw2"));
+    shelved_in(&conn, tree.path(), "off", &["OffLib"], Some("off"));
+    shelved_in(&conn, tree.path(), "ch", &["Manga"], Some("raw"));
+    shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    let v01_sha = digest_named(&conn, "S v01.cbz");
+    let v01_low_sha = digest_named(&conn, "S v01 [Low].cbz");
+    let v01_off_sha = digest_named(&conn, "S v01 [Off].cbz");
+    let v02_sha = digest_named(&conn, "S v02.cbz");
+    let c001_sha = digest_named(&conn, "S - c001.cbz");
+
+    // Disable OffLib matching; v01 [Low] (Manga) and v01 [Off] (OffLib) are in S v01 by name.
+    matching_off(&conn, "OffLib");
+
+    let pair = |other: &str, c: f64, chapter_slots: u32, vol_range: (u32, u32)| NewChapterPair {
+        kind: Kind::Volume,
+        chapter: c001_sha.clone(),
+        other: other.to_owned(),
+        c,
+        long_paired: 10,
+        span: 10,
+        chapter_slots,
+        other_slots: 30,
+        chapter_pages: 10,
+        other_pages: 30,
+        floor: None,
+        runs: vec![(
+            PageRange::new(0, 9),
+            PageRange::new(vol_range.0, vol_range.1),
+        )],
+        volume_pages: None,
+    };
+    // Only v01 (c=0.92 >= IN_VOLUME_BAR, runs 5..=14) qualifies:
+    // - v01 [Low] has chapter_slots = 4 < MIN_SLOTS (fails anchors()) despite higher c=0.97
+    // - v01 [Off] is in OffLib with matching off despite higher c=0.98
+    // - v02 belongs to a different target volume despite higher c=0.99
+    chapter_matches::store(
+        &conn,
+        &c001_sha,
+        &[
+            pair(&v01_sha, 0.92, 10, (5, 14)),
+            pair(&v01_low_sha, 0.97, 4, (12, 21)),
+            pair(&v01_off_sha, 0.98, 10, (15, 24)),
+            pair(&v02_sha, 0.99, 10, (20, 29)),
+        ],
+        &[
+            v01_sha.as_str(),
+            v01_low_sha.as_str(),
+            v01_off_sha.as_str(),
+            v02_sha.as_str(),
+        ],
+        &mark(VERSION),
+    )
+    .expect("stores c001 pairs");
+    // Another chapter paired with S v01 at higher C (runs 18..=27) must not match c001.
+    volume_pair_runs(
+        &conn,
+        "S - c002.cbz",
+        "S v01.cbz",
+        0.99,
+        &[((0, 9), (18, 27))],
+        (10, 30),
+    );
+
+    crate::chapter_placements::put(&conn, &c001_sha, "S", 1.0, None)
+        .expect("hand-places c001 into S v01");
+    derive::derive(&conn).expect("derives hand placement with qualifying pair");
+
+    let c001_spare = spare_columns(&conn)
+        .into_iter()
+        .find(|row| row.0 == "S - c001.cbz")
+        .expect("c001 filed as spare on S v01 raw edition");
+    assert_eq!(
+        c001_spare.4, 5,
+        "c001 spare pages_before must come from qualifying pair (5..=14)"
+    );
+}
+
+#[test]
+fn hand_placement_resolves_volume_hand_on_joined_volume_where_same_key_guest_won_on_height() {
+    use super::super::copy_sets::tests::{paired as volumes_paired, shelved};
+
+    let tree = crate::tests::tempdir("hand-placement-joined-guest-volume-hand");
+    let c001 = format!("{SPACED} - c001.cbz");
+    let (host, guest) = (
+        format!("{SPACED} v01.cbz"),
+        format!("{UNDERSCORED} v01.cbz"),
+    );
+    write_sized(
+        &tree.path().join(format!("a/{SPACED}/{host}")),
+        &[SINGLE; 3],
+        1,
+    );
+    write_sized(
+        &tree.path().join(format!("b/{UNDERSCORED}/{guest}")),
+        &[(200, 320); 3],
+        2,
+    );
+    write_sized(
+        &tree.path().join(format!("fan/{SPACED}/{c001}")),
+        &[SINGLE; 3],
+        3,
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    for name in ["a", "b"] {
+        shelved(&conn, tree.path(), name, &["Manga"], Some(("raw", "raw")));
+    }
+    shelved(&conn, tree.path(), "fan", &["Manga"], Some(("fan", "fan")));
+    derive::derive(&conn).expect("initial derive");
+
+    let (host_sha, guest_sha) = (digest_named(&conn, &host), digest_named(&conn, &guest));
+    for digest in [&host_sha, &guest_sha] {
+        read_whole(&conn, digest);
+    }
+    let pair = volumes_paired(&conn, &host_sha, &guest_sha, 0.97);
+    derive::derive(&conn).expect("derives the join");
+
+    assert_eq!(
+        (
+            members_by_work(&conn)
+                .into_iter()
+                .filter(|(_, volume, ..)| volume.is_some())
+                .collect::<Vec<_>>(),
+            spares_found(&conn),
+        ),
+        (
+            vec![on_work(SPACED, Some(1.0), "raw", &guest)],
+            vec![(host.clone(), "content".to_owned(), Some(pair))],
+        ),
+        "the fixture: taller same-key guest is shown on the joined edition, host is spare"
+    );
+
+    let renumbered = conn
+        .execute(
+            "UPDATE work SET volume_hand = 2.0, volume = 2.0
+              WHERE id = (SELECT work_id FROM edition WHERE joined_by = ?1)",
+            [pair],
+        )
+        .expect("sets volume_hand 2.0 on joined work");
+    assert_eq!(renumbered, 1);
+    derive::derive(&conn).expect("derives the hand volume");
+
+    let c001_sha = digest_named(&conn, &c001);
+    crate::chapter_placements::put(&conn, &c001_sha, SPACED, 2.0, None)
+        .expect("hand-places c001 into renumbered joined volume");
+    let report = derive::derive(&conn).expect("derives hand placement");
+
+    assert_eq!(
+        report.chapters_by_hand, 1,
+        "hand placement resolves against volume_hand on joined volume where guest won on height"
+    );
+    assert!(
+        members_by_work(&conn).contains(&on_work(SPACED, Some(2.0), "fan", &c001)),
+        "c001 lands in the volume_hand-renumbered joined work"
+    );
+    assert!(
+        entry_of(&conn, SPACED).is_empty(),
+        "c001 leaves its chapter entry"
+    );
+}

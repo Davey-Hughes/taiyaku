@@ -18,6 +18,8 @@ import {
   KEYS,
   LIBRARY_STATUS,
   SESSIONS,
+  seriesRead,
+  workCurationRead,
 } from '../src/pageReads'
 import { entryOf } from '../src/reads'
 import { renderDocument } from '../src/renderDocument'
@@ -527,6 +529,46 @@ it('discards_an_unusable_document_seed', () => {
     expect(takeDocumentStart()).toBeUndefined()
     expect(seed.isConnected).toBe(false)
   }
+
+  window.history.replaceState(null, '', '/series/12')
+  const badSeries = document.createElement('script')
+  badSeries.id = 'document-start'
+  badSeries.type = 'application/json'
+  badSeries.textContent = JSON.stringify({
+    ...start,
+    page: 'series',
+    url: '/series/12',
+    id: 12,
+    library: 0,
+    series: { ...start.grid.series[0], titles: [] },
+    works: [],
+  })
+  document.body.append(badSeries)
+  expect(takeDocumentStart()).toBeUndefined()
+
+  window.history.replaceState(null, '', '/works/test-v01')
+  const badWork = document.createElement('script')
+  badWork.id = 'document-start'
+  badWork.type = 'application/json'
+  badWork.textContent = JSON.stringify({
+    ...start,
+    page: 'workCuration',
+    url: '/works/other-v01',
+    slug: 'test-v01',
+    curation: {
+      slug: 'test-v01',
+      title: 'Test',
+      volume: 1,
+      volume_end: null,
+      chapter_entry: false,
+      series: null,
+      editions: [],
+      kept_apart: [],
+      target_volumes: [],
+    },
+  })
+  document.body.append(badWork)
+  expect(takeDocumentStart()).toBeUndefined()
 })
 
 it('refreshes_the_seeded_scope_on_a_later_cached_arrival', async () => {
@@ -659,4 +701,175 @@ it('restores_a_protected_document_through_the_current_session', async () => {
   window.dispatchEvent(restore)
   expect(refresh).toHaveBeenCalledTimes(1)
   await expireSession(root)
+})
+
+it('hydrates_series_without_repeating_seeded_reads', async () => {
+  const seed: Extract<DocumentStart, { page: 'series' }> = {
+    version: start.version,
+    page: 'series',
+    url: '/series/12?library=7',
+    id: 12,
+    library: 7,
+    account: { ...start.account, admin: true },
+    status: start.status,
+    about: start.about,
+    presentation: start.presentation,
+    series: {
+      id: 12,
+      title: 'Seeded Series',
+      works: 1,
+      editions: 1,
+      aligned: 0,
+      added: 1,
+      unread: 1,
+      cover: null,
+      custom_cover: false,
+      titles: [],
+    },
+    works: [
+      {
+        id: 2,
+        slug: 'seeded-v01',
+        title: 'Seeded Volume 1',
+        volume: 1,
+        aligned: false,
+        pages: 20,
+        editions: [
+          {
+            key: 'en',
+            label: 'English',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+        ],
+        opens: 'en',
+        unread: true,
+      },
+    ],
+    scans: { ended: 1, libraries: [] },
+  }
+  const requests = vi.fn(async (url: string) => {
+    if (url === SCANS) return Response.json({ ended: 1, libraries: [] })
+    if (url.startsWith('/api/library/proposals?')) {
+      return Response.json({ proposals: [], counts: {} })
+    }
+    return new Response(null, { status: 401 })
+  })
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(seed)
+  // Simulate returning/F5 on a browser history entry with idx > 0:
+  window.history.replaceState({ idx: 3 }, '', seed.url)
+  const volumes = root.querySelector('.volumes')
+  expect(volumes).not.toBeNull()
+  expect(root.querySelector('.page-back')?.textContent).toContain('Library')
+
+  const client = await act(() => hydrateDocument(root, seed))
+  try {
+    await land()
+    expect(root.querySelector('.volumes')).toBe(volumes)
+    expect(errors).not.toHaveBeenCalled()
+    expect(
+      requests.mock.calls.filter(
+        ([url]) =>
+          url === '/api/library/series/12?library=7' ||
+          url === STATUS ||
+          url === '/api/about',
+      ),
+    ).toEqual([])
+    await expireSession(root)
+    expect(entryOf(seriesRead(12, 7))).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_work_curation_without_repeating_seeded_reads', async () => {
+  const decodedSlug = 'kabushikigaisha-magi-lumière-v01'
+  const encodedSlug = 'kabushikigaisha-magi-lumi%C3%A8re-v01'
+  const seed: Extract<DocumentStart, { page: 'workCuration' }> = {
+    version: start.version,
+    page: 'workCuration',
+    url: `/works/${encodedSlug}`,
+    slug: decodedSlug,
+    account: { ...start.account, admin: true },
+    status: start.status,
+    about: start.about,
+    presentation: start.presentation,
+    curation: {
+      slug: decodedSlug,
+      title: 'Magi Lumière v01',
+      volume: 1,
+      volume_end: null,
+      chapter_entry: false,
+      series: { id: 12, title: 'Magi Lumière' },
+      editions: [
+        {
+          key: 'raw',
+          label: 'Raw',
+          is_chapter_edition: true,
+          matched: null,
+          set: null,
+          automatic: null,
+          chapters: [
+            {
+              sha256: 'b'.repeat(64),
+              path: '/manga/Magi/ch001.cbz',
+              chapter_label: 'Chapter 1',
+              pages: 24,
+              start_page: 0,
+              height: 1400,
+              picked: false,
+              shown_by: null,
+              placement: null,
+              can_split: false,
+              split_pair_id: null,
+              can_undo_hand: false,
+              hand_sha256: null,
+              spares: [],
+            },
+          ],
+        },
+      ],
+      kept_apart: [],
+      target_volumes: [],
+    },
+    scans: { ended: 1, libraries: [] },
+  }
+  const requests = vi.fn(async (url: string) => {
+    if (url === SCANS) return Response.json({ ended: 1, libraries: [] })
+    if (url.startsWith('/api/library/proposals?')) {
+      return Response.json({ proposals: [], counts: {} })
+    }
+    return new Response(null, { status: 401 })
+  })
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(seed)
+  window.history.replaceState({ idx: 3 }, '', seed.url)
+  const curation = root.querySelector('.work-curation')
+  expect(curation).not.toBeNull()
+  expect(root.querySelector('.work-curation .loading')).toBeNull()
+
+  const client = await act(() => hydrateDocument(root, seed))
+  try {
+    await land()
+    expect(root.querySelector('.work-curation')).toBe(curation)
+    expect(errors).not.toHaveBeenCalled()
+    expect(
+      requests.mock.calls.filter(
+        ([url]) =>
+          url === `/api/library/works/${encodedSlug}/curation` ||
+          url === STATUS ||
+          url === '/api/about',
+      ),
+    ).toEqual([])
+    expect(root.querySelector('h1')?.textContent).toBe('Volume 1')
+    await expireSession(root)
+    expect(entryOf(workCurationRead(decodedSlug))).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
 })

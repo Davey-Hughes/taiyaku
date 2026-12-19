@@ -191,7 +191,7 @@ fn volume_score(long_paired: u32, a: u32, b: u32) -> f64 {
 
 /// C: how much of A long runs cover, times how tightly they sit in B. A
 /// chapter scattered across a whole volume covers itself but not tightly.
-fn containment_score(long_paired: u32, a: u32, span_b: u32) -> f64 {
+pub(crate) fn containment_score(long_paired: u32, a: u32, span_b: u32) -> f64 {
     if a == 0 || span_b == 0 {
         return 0.0;
     }

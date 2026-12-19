@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { pickCopy, unpickCopy } from '../src/copies'
+import { copyPage, copyThumb, pickCopy, unpickCopy } from '../src/copies'
 import { emptyDerive } from './support/derive'
 
 const json = (body: unknown, status = 200) =>
@@ -60,6 +60,33 @@ describe('the copies client', () => {
     )
     await expect(unpickCopy(DIGEST)).rejects.toThrow(
       `/api/library/copies/${DIGEST}/pick: 409 ${JSON.stringify(refusal)}`,
+    )
+  })
+
+  it('builds page image URLs with optional width and URI-encoded digest', () => {
+    expect(copyPage(DIGEST, 0)).toBe(`/api/library/copies/${DIGEST}/pages/0`)
+    expect(copyPage(DIGEST, 14, 1200)).toBe(
+      `/api/library/copies/${DIGEST}/pages/14?width=1200`,
+    )
+    expect(copyPage('ab/cd', 3, 200)).toBe(
+      '/api/library/copies/ab%2Fcd/pages/3?width=200',
+    )
+    expect(copyPage(DIGEST, 14, undefined, `${DIGEST}-14-4-j1`)).toBe(
+      `/api/library/copies/${DIGEST}/pages/14?v=${DIGEST}-14-4-j1`,
+    )
+    expect(copyPage(DIGEST, 14, 1200, `${DIGEST}-14-4-j1-xdeadbeef`)).toBe(
+      `/api/library/copies/${DIGEST}/pages/14?width=1200&v=${DIGEST}-14-4-j1-xdeadbeef`,
+    )
+  })
+
+  it('builds copy thumbnail URLs with optional version and URI-encoded digest', () => {
+    expect(copyThumb(DIGEST)).toBe(`/api/library/copies/${DIGEST}/thumb`)
+    expect(copyThumb('ab/cd')).toBe('/api/library/copies/ab%2Fcd/thumb')
+    expect(copyThumb(DIGEST, `${DIGEST}-0-3-j1`)).toBe(
+      `/api/library/copies/${DIGEST}/thumb?v=${DIGEST}-0-3-j1`,
+    )
+    expect(copyThumb(DIGEST, 'v with spaces')).toBe(
+      `/api/library/copies/${DIGEST}/thumb?v=v%20with%20spaces`,
     )
   })
 })

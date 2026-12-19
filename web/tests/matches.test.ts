@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { splitMatch, undoSplit } from '../src/matches'
+import {
+  deleteChapterPlacement,
+  putChapterPlacement,
+  splitChapterMatch,
+  splitMatch,
+  undoChapterSplit,
+  undoSplit,
+} from '../src/matches'
 import { emptyDerive } from './support/derive'
 
 const json = (body: unknown, status = 200) =>
@@ -58,6 +65,72 @@ describe('the content match client', () => {
     )
     await expect(undoSplit(9)).rejects.toThrow(
       `/api/library/matches/9/split: 409 ${JSON.stringify(refusal)}`,
+    )
+  })
+
+  it('splits a chapter match by POST to /api/library/chapter-matches/{id}/split', async () => {
+    const sent = serve(() => json({ split: [11, 12], derive: emptyDerive }))
+    await expect(splitChapterMatch(11)).resolves.toEqual({
+      split: [11, 12],
+      derive: emptyDerive,
+    })
+    expect(sent.map(({ url, init }) => [url, init?.method])).toEqual([
+      ['/api/library/chapter-matches/11/split', 'POST'],
+    ])
+    expect(sent[0].init?.body).toBeUndefined()
+  })
+
+  it('undoes a chapter split by DELETE to /api/library/chapter-matches/{id}/split', async () => {
+    const sent = serve(() => json({ derive: emptyDerive }))
+    await expect(undoChapterSplit(11)).resolves.toEqual({ derive: emptyDerive })
+    expect(sent.map(({ url, init }) => [url, init?.method])).toEqual([
+      ['/api/library/chapter-matches/11/split', 'DELETE'],
+    ])
+    expect(sent[0].init?.body).toBeUndefined()
+  })
+
+  it('places a chapter by hand via PUT /api/library/chapters/{sha256}/placement', async () => {
+    const sha = 'a'.repeat(64)
+    const sent = serve(() => json({ derive: emptyDerive }))
+    await expect(putChapterPlacement(sha, 'Frieren', 1.5)).resolves.toEqual({
+      derive: emptyDerive,
+    })
+    expect(sent.map(({ url, init }) => [url, init?.method])).toEqual([
+      [`/api/library/chapters/${sha}/placement`, 'PUT'],
+    ])
+    expect(JSON.parse(String(sent[0].init?.body))).toEqual({
+      series: 'Frieren',
+      volume: 1.5,
+    })
+  })
+
+  it('removes a hand chapter placement via DELETE /api/library/chapters/{sha256}/placement', async () => {
+    const sha = 'b'.repeat(64)
+    const sent = serve(() => json({ derive: emptyDerive }))
+    await expect(deleteChapterPlacement(sha)).resolves.toEqual({
+      derive: emptyDerive,
+    })
+    expect(sent.map(({ url, init }) => [url, init?.method])).toEqual([
+      [`/api/library/chapters/${sha}/placement`, 'DELETE'],
+    ])
+    expect(sent[0].init?.body).toBeUndefined()
+  })
+
+  it('propagates HTTP errors from chapter curation routes', async () => {
+    const sha = 'c'.repeat(64)
+    const busy = { error: 'a scan or another library job is running' }
+    serve(() => json(busy, 409))
+    await expect(splitChapterMatch(11)).rejects.toThrow(
+      `/api/library/chapter-matches/11/split: 409 ${JSON.stringify(busy)}`,
+    )
+    await expect(undoChapterSplit(11)).rejects.toThrow(
+      `/api/library/chapter-matches/11/split: 409 ${JSON.stringify(busy)}`,
+    )
+    await expect(putChapterPlacement(sha, 'Frieren', 1)).rejects.toThrow(
+      `/api/library/chapters/${sha}/placement: 409 ${JSON.stringify(busy)}`,
+    )
+    await expect(deleteChapterPlacement(sha)).rejects.toThrow(
+      `/api/library/chapters/${sha}/placement: 409 ${JSON.stringify(busy)}`,
     )
   })
 })

@@ -1,4 +1,5 @@
 import { act, createRef, useState } from 'react'
+import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Me } from '../src/api'
 import {
@@ -88,20 +89,10 @@ function stubState(
     leave: vi.fn(),
     stay: vi.fn(),
     refocus: () => () => {},
-    rereadAfterMatch: vi.fn(() => Promise.resolve()),
-    focusPanel: vi.fn(),
-    out: {},
-    refused: {},
-    late: [],
-    sayLate: vi.fn(),
-    forgetRefusal: vi.fn(),
     forget: vi.fn(),
     coverFlags: {},
     coverWrites: { busy: new Map(), begin: () => undefined },
     coverChanged,
-    press: vi.fn(() => false),
-    choices: {},
-    chooseCopy: vi.fn(),
   }
 }
 
@@ -117,30 +108,31 @@ describe('VolumePanel cover controls', () => {
   }) {
     const { coverFlags, coverChanged, coverWrites } = useVolumePanel({
       mode: 'button',
-      works: undefined,
       follow: () => undefined,
       page: 1,
       backTo: () => null,
     })
     const [edited, setEdited] = useState<PanelState>()
     return (
-      <GateContext.Provider
-        value={who === undefined ? undefined : { who, signOut: () => {} }}
-      >
-        <VolumePanel
-          state={{
-            ...state,
-            coverFlags: edited === state ? coverFlags : state.coverFlags,
-            coverWrites,
-            coverChanged: (...change) => {
-              setEdited(state)
-              state.coverChanged(...change)
-              coverChanged(...change)
-            },
-          }}
-          work={w}
-        />
-      </GateContext.Provider>
+      <MemoryRouter>
+        <GateContext.Provider
+          value={who === undefined ? undefined : { who, signOut: () => {} }}
+        >
+          <VolumePanel
+            state={{
+              ...state,
+              coverFlags: edited === state ? coverFlags : state.coverFlags,
+              coverWrites,
+              coverChanged: (...change) => {
+                setEdited(state)
+                state.coverChanged(...change)
+                coverChanged(...change)
+              },
+            }}
+            work={w}
+          />
+        </GateContext.Provider>
+      </MemoryRouter>
     )
   }
 
@@ -193,7 +185,6 @@ describe('VolumePanel cover controls', () => {
     const detail: Detail = {
       alignments: [],
       editions: [edition({ custom_cover: true })],
-      kept_apart: [],
       book: false,
       custom_cover: true,
     }
@@ -246,16 +237,17 @@ describe('VolumePanel cover controls', () => {
     function Harness() {
       const state = useVolumePanel({
         mode: 'button',
-        works: [w],
         follow: () => undefined,
         page: 1,
         backTo: () => null,
       })
       latestState = state
       return (
-        <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
-          {state.open === w.slug && <VolumePanel state={state} work={w} />}
-        </GateContext.Provider>
+        <MemoryRouter>
+          <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
+            {state.open === w.slug && <VolumePanel state={state} work={w} />}
+          </GateContext.Provider>
+        </MemoryRouter>
       )
     }
 
@@ -366,15 +358,16 @@ describe('VolumePanel cover controls', () => {
     function Harness() {
       panel = useVolumePanel({
         mode: 'button',
-        works: [w],
         follow: () => undefined,
         page: 1,
         backTo: () => null,
       })
       return (
-        <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
-          {panel.open === w.slug && <VolumePanel state={panel} work={w} />}
-        </GateContext.Provider>
+        <MemoryRouter>
+          <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
+            {panel.open === w.slug && <VolumePanel state={panel} work={w} />}
+          </GateContext.Provider>
+        </MemoryRouter>
       )
     }
 
@@ -455,20 +448,21 @@ describe('VolumePanel cover controls', () => {
     function Harness() {
       panel = useVolumePanel({
         mode: 'button',
-        works: [w, other],
         follow: () => undefined,
         page: 1,
         backTo: () => null,
       })
       return (
-        <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
-          {panel.open !== undefined && (
-            <VolumePanel
-              state={panel}
-              work={panel.open === w.slug ? w : other}
-            />
-          )}
-        </GateContext.Provider>
+        <MemoryRouter>
+          <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
+            {panel.open !== undefined && (
+              <VolumePanel
+                state={panel}
+                work={panel.open === w.slug ? w : other}
+              />
+            )}
+          </GateContext.Provider>
+        </MemoryRouter>
       )
     }
     const host = mount(<Harness />)
@@ -527,26 +521,25 @@ describe('VolumePanel cover controls', () => {
     function Harness({ card }: { card: library.WorkCard }) {
       panel = useVolumePanel({
         mode: 'button',
-        works: [card],
         follow: () => undefined,
         page: 1,
         backTo: () => null,
       })
       return (
-        <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
-          {panel.open === card.slug && (
-            <VolumePanel state={panel} work={card} />
-          )}
-        </GateContext.Provider>
+        <MemoryRouter>
+          <GateContext.Provider value={{ who: ADMIN, signOut: () => {} }}>
+            {panel.open === card.slug && (
+              <VolumePanel state={panel} work={card} />
+            )}
+          </GateContext.Provider>
+        </MemoryRouter>
       )
     }
 
     const host = mount(<Harness card={w} />)
     await flush(() => panel.reveal(w.slug))
     await chooseTarget(host, 'en')
-    await act(() =>
-      panel.rereadAfterMatch(w.slug, { name: 'split', pairs: [] }),
-    )
+    await act(() => panel.forget(w.slug))
     rerender(<Harness card={changed} />)
 
     expect(host.textContent).toContain('Derived detail unavailable')
@@ -579,7 +572,6 @@ describe('VolumePanel cover controls', () => {
     const detail: Detail = {
       alignments: [],
       editions: [edition({ custom_cover: true })],
-      kept_apart: [],
       book: false,
       custom_cover: true,
     }
@@ -652,7 +644,6 @@ describe('VolumePanel cover controls', () => {
     const detail: Detail = {
       alignments: [],
       editions: [raw, en],
-      kept_apart: [],
       book: false,
       custom_cover: true,
     }
@@ -724,7 +715,6 @@ describe('VolumePanel cover controls', () => {
     const detail: Detail = {
       alignments: [],
       editions: [edition({ custom_cover: false })],
-      kept_apart: [],
       book: true,
       custom_cover: true,
     }
@@ -788,7 +778,6 @@ describe('VolumePanel cover controls', () => {
       stubState(w.slug, {
         alignments: [],
         editions: [raw, en],
-        kept_apart: [],
         book: false,
         custom_cover: true,
       }),
@@ -870,5 +859,116 @@ describe('VolumePanel cover controls', () => {
     await chooseTarget(host, 'EN (en)')
     expect(buttonNamed(host, 'Replace cover')).toBeDefined()
     expect(buttonNamed(host, 'Reset to built-in')).toBeDefined()
+  })
+})
+
+describe('VolumePanel slimmed popover curation link', () => {
+  function mountLive(w: library.WorkCard, who?: Me) {
+    let panel!: PanelState
+    function Harness() {
+      panel = useVolumePanel({
+        mode: 'button',
+        follow: () => undefined,
+        page: 1,
+        backTo: () => null,
+      })
+      return (
+        <MemoryRouter>
+          <GateContext.Provider
+            value={who === undefined ? undefined : { who, signOut: () => {} }}
+          >
+            {panel.open === w.slug && <VolumePanel state={panel} work={w} />}
+          </GateContext.Provider>
+        </MemoryRouter>
+      )
+    }
+    const host = mount(<Harness />)
+    return { host, panel: () => panel }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(library.work).mockReset()
+  })
+
+  it('shows admins "Chapters & copies →" linking to /works/:slug when curation is true and renders no inline copy or split controls', async () => {
+    const slug = 'gotoubun v01/extra'
+    const w = work({ slug })
+    vi.mocked(library.work).mockResolvedValueOnce({
+      ...w,
+      alignments: [],
+      series: { id: 7, title: 'Go-Toubun' },
+      curation: true,
+    })
+
+    const { host, panel } = mountLive(w, ADMIN)
+    await flush(() => panel().reveal(w.slug))
+
+    const group = host.querySelector('.tile-panel > .edition-group')
+    expect(group).not.toBeNull()
+    expect(group?.getAttribute('aria-label')).toBe('Editions')
+    const link = group?.querySelector<HTMLAnchorElement>('a.curation-link')
+    expect(link?.textContent).toBe('Chapters & copies →')
+    expect(link?.getAttribute('href')).toBe(
+      `/works/${encodeURIComponent(slug)}`,
+    )
+    expect(host.querySelector('.tile-panel .match-marks')).toBeNull()
+    expect(host.querySelector('.tile-panel fieldset.copies')).toBeNull()
+    expect(host.querySelector('.tile-panel input[type="radio"]')).toBeNull()
+    expect(host.querySelector('.tile-panel button[name="split"]')).toBeNull()
+    expect(
+      host.querySelector('.tile-panel button[name="undo-split"]'),
+    ).toBeNull()
+  })
+
+  it('hides the curation link when curation is omitted, false, loading, or failed', async () => {
+    const w = work()
+    const pending = deferred<library.WorkDetail>()
+    vi.mocked(library.work)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({
+        ...w,
+        alignments: [],
+        series: null,
+        curation: false,
+      })
+      .mockRejectedValueOnce(new Error('read failed'))
+
+    const { host, panel } = mountLive(w, ADMIN)
+    await flush(() => panel().reveal(w.slug))
+    expect(host.querySelector('.tile-panel .edition-group')).not.toBeNull()
+    expect(host.querySelector('.tile-panel a.curation-link')).toBeNull()
+
+    await flush(() => pending.resolve({ ...w, alignments: [], series: null }))
+    expect(host.querySelector('.tile-panel a.curation-link')).toBeNull()
+
+    await flush(() => panel().forget(w.slug))
+    expect(host.querySelector('.tile-panel a.curation-link')).toBeNull()
+
+    await flush(() => panel().forget(w.slug))
+    expect(host.querySelector('.tile-panel [role="alert"]')?.textContent).toBe(
+      'read failed',
+    )
+    expect(host.querySelector('.tile-panel a.curation-link')).toBeNull()
+  })
+
+  it('hides the curation link and edition group from readers and unauthenticated viewers even when curation is true', async () => {
+    const w = work()
+    vi.mocked(library.work).mockResolvedValue({
+      ...w,
+      alignments: [],
+      series: null,
+      curation: true,
+    })
+
+    for (const who of [READER, undefined]) {
+      const { host, panel } = mountLive(w, who)
+      await flush(() => panel().reveal(w.slug))
+      expect(host.querySelector('.tile-panel .alignment-panel')).not.toBeNull()
+      expect(host.querySelector('.tile-panel .edition-group')).toBeNull()
+      expect(host.querySelector('.tile-panel a.curation-link')).toBeNull()
+      expect(host.querySelector('.tile-panel input[type="radio"]')).toBeNull()
+      expect(host.querySelector('.tile-panel button[name="split"]')).toBeNull()
+    }
   })
 })

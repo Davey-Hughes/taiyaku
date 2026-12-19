@@ -256,14 +256,10 @@ pub fn libraries_mark(libraries: &BTreeSet<i64>) -> String {
     crate::chapter_entry::address(&ascending)
 }
 
-/// Store chapter `looked_up`'s lookup, which scored it against the volume
-/// files `volumes`, in one transaction: delete every row naming it, on
-/// either side, scored under versions other than `mark`'s, since those were
-/// read from prints or by a scorer this lookup replaces, except a
-/// [`Kind::Volume`] row whose volume is none of `volumes` and a volume's
-/// member holds; store `pairs` under `mark`'s versions, a
-/// [`Kind::SameNumber`] pair turned to put its smaller digest first, a pair
-/// already stored updated in place; and mark `looked_up` with `mark`.
+/// Store chapter `looked_up`'s lookup, which scored it against `volumes`, in one
+/// transaction: delete stale unsplit rows naming it (except un-rescored volume
+/// rows held by a volume's own member), upsert `pairs` while preserving split
+/// state and provenance, and record `mark`.
 ///
 /// # Errors
 ///
@@ -386,6 +382,7 @@ fn replaced(
     let mut scored_again = conn.prepare(
         "DELETE FROM chapter_match
           WHERE chapter = ?1 AND other = ?2
+            AND state <> 'split'
             AND (fingerprint_version <> ?3 OR scorer_version <> ?4)",
     )?;
     for volume in volumes {
@@ -396,22 +393,20 @@ fn replaced(
             scorer_version
         ])?;
     }
-    // A volume this lookup did not score, as one not printed again yet, keeps
-    // its row of other versions while a volume's member holds it: no volume's
-    // lookup scores a chapter, so the row is how the chapter's next lookup
-    // knows to score the pair once the volume takes part beside it, anchored
-    // or not. A row whose volume is no volume's any more goes, as one no
-    // lookup can score while no volume holds it.
+    // Keep unsplit rows for un-rescored volumes only while a non-chapter
+    // volume member still holds `other` (placed chapters do not qualify).
     conn.execute(
         "DELETE FROM chapter_match
           WHERE (chapter = ?1 OR other = ?1)
+            AND state <> 'split'
             AND (fingerprint_version <> ?2 OR scorer_version <> ?3)
             AND NOT (kind = ?4
                      AND EXISTS (SELECT 1 FROM member m
                                    JOIN edition e ON e.id = m.edition_id
                                    JOIN work w ON w.id = e.work_id
                                   WHERE m.sha256 = chapter_match.other
-                                    AND w.volume IS NOT NULL AND w.chapter_entry = 0))",
+                                    AND w.volume IS NOT NULL AND w.chapter_entry = 0
+                                    AND m.copy_chapter IS NOT 1))",
         rusqlite::params![
             looked_up,
             fingerprint_version,
@@ -533,15 +528,450 @@ pub fn readable(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
                  ON a.sha256 = p.chapter
                 AND a.fingerprint_version = p.fingerprint_version
                 AND a.scorer_version = p.scorer_version
-              WHERE p.kind = ?1
-                 OR EXISTS (SELECT 1 FROM chapter_lookup b
-                             WHERE b.sha256 = p.other
-                               AND b.fingerprint_version = p.fingerprint_version
-                               AND b.scorer_version = p.scorer_version)
+              WHERE p.state <> 'split'
+                AND (p.kind = ?1
+                     OR EXISTS (SELECT 1 FROM chapter_lookup b
+                                 WHERE b.sha256 = p.other
+                                   AND b.fingerprint_version = p.fingerprint_version
+                                   AND b.scorer_version = p.scorer_version))
               ORDER BY p.id"
         ),
         [Kind::Volume.as_str()],
     )
+}
+
+/// Set each chapter pair of `ids` not already in `state` to it, answering how
+/// many changed. A Split records `by`, the timestamp, and `split_group` (the
+/// first of `ids`, which [`splits_for`] sets to the pair named); Undo clears
+/// all three.
+///
+/// # Errors
+///
+/// If the store refuses a write; then none is kept.
+pub fn set_state(
+    conn: &Connection,
+    ids: &[i64],
+    state: crate::matches::State,
+    by: Option<i64>,
+) -> Result<usize, String> {
+    let failed = |e: rusqlite::Error| format!("marking chapter pairs {state:?}: {e}");
+    let split = state == crate::matches::State::Split;
+    let tx = Nested::open(conn, "chapter_matches_set_state").map_err(failed)?;
+    let mut changed = 0;
+    for id in ids {
+        changed += tx
+            .execute(
+                "UPDATE chapter_match
+                    SET state = ?2, split_by = ?3,
+                        split_at = CASE WHEN ?4 THEN datetime('now') END, split_group = ?5
+                  WHERE id = ?1 AND state <> ?2",
+                rusqlite::params![
+                    id,
+                    state.as_str(),
+                    by.filter(|_| split),
+                    split,
+                    ids.first().filter(|_| split)
+                ],
+            )
+            .map_err(failed)?;
+    }
+    tx.commit().map_err(failed)?;
+    Ok(changed)
+}
+
+/// What a Split of chapter pair `id` sets apart: `id` first, then by id every
+/// unsplit readable anchoring [`Kind::Volume`] pair at `id`'s versions
+/// connecting any chapter in `id`'s copy set to any non-chapter member or
+/// spare of the volume work holding `other`. Returns `None` if `id` is absent
+/// or not [`Kind::Volume`].
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub fn splits_for(conn: &Connection, id: i64) -> Result<Option<Vec<i64>>, String> {
+    let failed =
+        |e: rusqlite::Error| format!("reading what a split of chapter pair {id} splits: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    let Some((kind, chapter, other, target_fp, target_sc)) = conn
+        .query_row(
+            "SELECT kind, chapter, other, fingerprint_version, scorer_version
+               FROM chapter_match WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, u32>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(failed)?
+    else {
+        return Ok(None);
+    };
+    if Kind::parse(&kind) != Some(Kind::Volume) {
+        return Ok(None);
+    }
+    let volume_files = volume_work_files(conn, &other).map_err(failed)?;
+    if volume_files.is_empty() {
+        return Ok(Some(vec![id]));
+    }
+    let pairs = readable(conn)?;
+    let versions = (target_fp, target_sc);
+    let copy_set = copy_set_of(conn, &chapter, &pairs, versions)?;
+    let others = pairs
+        .iter()
+        .filter(|pair| {
+            pair.id != id
+                && pair.new.kind == Kind::Volume
+                && (pair.fingerprint_version, pair.scorer_version) == versions
+                && anchors(&pair.new)
+                && copy_set.contains(&pair.new.chapter)
+                && volume_files.contains(&pair.new.other)
+        })
+        .map(|pair| pair.id);
+    Ok(Some(std::iter::once(id).chain(others).collect()))
+}
+
+fn volume_work_files(conn: &Connection, other: &str) -> rusqlite::Result<HashSet<String>> {
+    conn.prepare(
+        "WITH volume_works AS (
+           SELECT DISTINCT e.work_id
+             FROM edition e
+             JOIN work w ON w.id = e.work_id
+            WHERE w.volume IS NOT NULL AND w.chapter_entry = 0
+              AND (EXISTS (SELECT 1 FROM member m
+                            WHERE m.edition_id = e.id AND m.sha256 = ?1
+                              AND m.copy_chapter IS NOT 1)
+                   OR EXISTS (SELECT 1 FROM spare s
+                               WHERE s.edition_id = e.id AND s.sha256 = ?1
+                                 AND s.copy_chapter IS NOT 1))
+         )
+         SELECT m.sha256 FROM member m
+           JOIN edition e ON e.id = m.edition_id
+          WHERE e.work_id IN volume_works AND m.copy_chapter IS NOT 1 AND m.sha256 IS NOT NULL
+         UNION
+         SELECT s.sha256 FROM spare s
+           JOIN edition e ON e.id = s.edition_id
+          WHERE e.work_id IN volume_works AND s.copy_chapter IS NOT 1",
+    )?
+    .query_map([other], |r| r.get(0))?
+    .collect()
+}
+
+fn copy_set_of(
+    conn: &Connection,
+    chapter: &str,
+    pairs: &[ChapterPair],
+    versions: (u32, u32),
+) -> Result<HashSet<String>, String> {
+    let same_links: Vec<&NewChapterPair> = pairs
+        .iter()
+        .filter(|pair| {
+            (pair.fingerprint_version, pair.scorer_version) == versions && links_copies(&pair.new)
+        })
+        .map(|pair| &pair.new)
+        .collect();
+    if same_links.is_empty() {
+        return Ok(HashSet::from([chapter.to_owned()]));
+    }
+    let reach = matches::reach(conn)?;
+    let declared = crate::chapter_entry::declared_chapters(conn)?;
+    let mut places: HashMap<&str, Vec<crate::chapter_entry::Place>> = HashMap::new();
+    let mut libraries: HashMap<&str, BTreeSet<i64>> = HashMap::new();
+    places.insert(chapter, chapter_places(conn, chapter, &declared)?);
+    libraries.insert(chapter, chapter_libraries(conn, chapter, &reach)?);
+    for pair in &same_links {
+        for digest in [pair.chapter.as_str(), pair.other.as_str()] {
+            if !places.contains_key(digest) {
+                places.insert(digest, chapter_places(conn, digest, &declared)?);
+                libraries.insert(digest, chapter_libraries(conn, digest, &reach)?);
+            }
+        }
+    }
+    let mut links: HashMap<&str, Vec<&str>> = HashMap::new();
+    for pair in same_links {
+        let a = pair.chapter.as_str();
+        let b = pair.other.as_str();
+        let same_place = places[a]
+            .iter()
+            .any(|pa| *pa != crate::chapter_entry::Place::Numberless && places[b].contains(pa));
+        if same_place && !libraries[a].is_disjoint(&libraries[b]) {
+            links.entry(a).or_default().push(b);
+            links.entry(b).or_default().push(a);
+        }
+    }
+    let mut set = HashSet::new();
+    let mut pending = vec![chapter];
+    while let Some(digest) = pending.pop() {
+        if set.insert(digest.to_owned())
+            && let Some(neighbors) = links.get(digest)
+        {
+            pending.extend(neighbors.iter().copied());
+        }
+    }
+    Ok(set)
+}
+
+fn chapter_libraries(
+    conn: &Connection,
+    sha256: &str,
+    reach: &HashMap<i64, BTreeSet<i64>>,
+) -> Result<BTreeSet<i64>, String> {
+    let failed = |e: rusqlite::Error| format!("reading directories for chapter {sha256}: {e}");
+    let roots: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT mr.root_id
+               FROM member m
+               JOIN member_root mr ON mr.member_id = m.id
+              WHERE m.sha256 = ?1
+             UNION ALL
+             SELECT m.root_id
+               FROM member m
+              WHERE m.sha256 = ?1 AND m.root_id IS NOT NULL
+             UNION ALL
+             SELECT sp.root_id
+               FROM spare sp
+              WHERE sp.sha256 = ?1 AND sp.root_id IS NOT NULL",
+        )
+        .and_then(|mut stmt| stmt.query_map([sha256], |r| r.get(0))?.collect())
+        .map_err(failed)?;
+    Ok(roots
+        .into_iter()
+        .filter_map(|root| reach.get(&root))
+        .flatten()
+        .copied()
+        .collect())
+}
+
+fn chapter_places(
+    conn: &Connection,
+    sha256: &str,
+    declared: &HashMap<String, f64>,
+) -> Result<Vec<crate::chapter_entry::Place>, String> {
+    if let Some(&number) = declared.get(sha256) {
+        return Ok(vec![crate::chapter_entry::Place::Numbered {
+            number,
+            extra: number.fract() != 0.0,
+        }]);
+    }
+    let failed = |e: rusqlite::Error| format!("reading paths for chapter {sha256}: {e}");
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT m.path, s.sort_title
+               FROM member m
+               JOIN edition e ON e.id = m.edition_id
+               JOIN work w ON w.id = e.work_id
+               LEFT JOIN series s ON s.id = w.series_id
+              WHERE m.sha256 = ?1
+             UNION ALL
+             SELECT sp.path, s.sort_title
+               FROM spare sp
+               JOIN edition e ON e.id = sp.edition_id
+               JOIN work w ON w.id = e.work_id
+               LEFT JOIN series s ON s.id = w.series_id
+              WHERE sp.sha256 = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([sha256], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    Ok(rows
+        .into_iter()
+        .map(|(path, series)| {
+            let file_name = path.rsplit('/').next().unwrap_or(&path);
+            let after_title = series.as_deref().filter(|series| {
+                taiyaku_read::chapter_number(series).is_some()
+                    && taiyaku_read::title_end(file_name, series).is_some_and(|from| {
+                        let read = taiyaku_read::read_chapter_name_from(file_name, from);
+                        read.number.is_some() || read.range.is_some()
+                    })
+            });
+            crate::chapter_entry::place_in(file_name, after_title, None)
+        })
+        .collect())
+}
+
+/// Every pair the Split that set chapter pair `id` apart set apart, `id` among
+/// them, by id, so Undo restores the whole Split at once; only `id` where it
+/// is not split or ungrouped.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub fn split_together(conn: &Connection, id: i64) -> Result<Vec<i64>, String> {
+    let failed = |e: rusqlite::Error| format!("reading what split chapter pair {id} with it: {e}");
+    let together: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM chapter_match
+              WHERE state = ?2
+                AND split_group = (SELECT split_group FROM chapter_match
+                                    WHERE id = ?1 AND state = ?2)
+              ORDER BY id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(
+                rusqlite::params![id, crate::matches::State::Split.as_str()],
+                |r| r.get(0),
+            )?
+            .collect()
+        })
+        .map_err(failed)?;
+    Ok(if together.contains(&id) {
+        together
+    } else {
+        vec![id]
+    })
+}
+
+/// A split [`Kind::Volume`] chapter pair as one of its works shows it,
+/// collapsed per `split_group`, with the counterpart work's display details.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptChapterApart {
+    pub id: i64,
+    /// The Split that set this row apart (`coalesce(split_group, id)`).
+    pub split: i64,
+    pub chapter_sha256: String,
+    pub chapter_path: Option<String>,
+    pub series: String,
+    pub volume: Option<f64>,
+    pub volume_end: Option<f64>,
+    pub slug: String,
+    /// `true` when `work_id` is the volume side (counterpart is the chapter);
+    /// `false` when `work_id` holds the chapter (counterpart is the volume).
+    pub is_volume_side: bool,
+}
+
+/// Split [`Kind::Volume`] rows for `work_id`, collapsed per `split_group`, where
+/// either `other` is a non-chapter member/spare of `work_id` or `chapter` is a
+/// member/spare of `work_id`. Rows whose counterpart is no longer held by any
+/// work are omitted.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub fn kept_apart_for_work(
+    conn: &Connection,
+    work_id: i64,
+) -> Result<Vec<KeptChapterApart>, String> {
+    let failed =
+        |e: rusqlite::Error| format!("reading work {work_id}'s split chapter matches: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    let mut stmt = conn
+        .prepare(
+            "WITH here_volume AS (
+               SELECT m.sha256 FROM member m
+                 JOIN edition e ON e.id = m.edition_id
+                 JOIN work w ON w.id = e.work_id
+                WHERE e.work_id = ?1 AND w.chapter_entry = 0
+                  AND m.copy_chapter IS NOT 1 AND m.sha256 IS NOT NULL
+               UNION
+               SELECT s.sha256 FROM spare s
+                 JOIN edition e ON e.id = s.edition_id
+                 JOIN work w ON w.id = e.work_id
+                WHERE e.work_id = ?1 AND w.chapter_entry = 0
+                  AND s.copy_chapter IS NOT 1
+             ),
+             here_chapter AS (
+               SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+                WHERE e.work_id = ?1 AND m.sha256 IS NOT NULL
+               UNION
+               SELECT s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
+                WHERE e.work_id = ?1
+             ),
+             kept AS (
+               SELECT p.id,
+                      coalesce(p.split_group, p.id) AS split,
+                      p.chapter AS chapter_sha256,
+                      p.other AS volume_sha256,
+                      CASE WHEN p.other IN (SELECT sha256 FROM here_volume) THEN 1 ELSE 0 END
+                        AS is_volume_side
+                 FROM chapter_match p
+                WHERE p.kind = ?2
+                  AND p.state = ?3
+                  AND (p.other IN (SELECT sha256 FROM here_volume)
+                       OR p.chapter IN (SELECT sha256 FROM here_chapter))
+             )
+             SELECT k.id,
+                    k.split,
+                    k.chapter_sha256,
+                    coalesce(
+                      (SELECT m.path FROM member m
+                        WHERE m.sha256 = k.chapter_sha256 ORDER BY m.id LIMIT 1),
+                      (SELECT s.path FROM spare s
+                        WHERE s.sha256 = k.chapter_sha256 ORDER BY s.id LIMIT 1)
+                    ),
+                    COALESCE(
+                      (SELECT MAX(title) FROM series_title
+                        WHERE series_id = w.series_id AND is_primary = 1),
+                      (SELECT title FROM series_title
+                        WHERE series_id = w.series_id ORDER BY rowid LIMIT 1),
+                      (SELECT sort_title FROM series WHERE id = w.series_id),
+                      w.title
+                    ),
+                    w.volume,
+                    w.volume_end,
+                    w.slug,
+                    k.is_volume_side
+               FROM kept k
+               JOIN work w ON w.id = CASE
+                 WHEN k.is_volume_side = 1 THEN coalesce(
+                   (SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+                     WHERE m.sha256 = k.chapter_sha256 ORDER BY m.id LIMIT 1),
+                   (SELECT e.work_id FROM spare s JOIN edition e ON e.id = s.edition_id
+                     WHERE s.sha256 = k.chapter_sha256 ORDER BY s.id LIMIT 1)
+                 )
+                 ELSE coalesce(
+                   (SELECT e.work_id FROM member m
+                      JOIN edition e ON e.id = m.edition_id
+                      JOIN work vw ON vw.id = e.work_id
+                     WHERE m.sha256 = k.volume_sha256 AND m.copy_chapter IS NOT 1
+                     ORDER BY (vw.volume IS NOT NULL AND vw.chapter_entry = 0) DESC, m.id LIMIT 1),
+                   (SELECT e.work_id FROM spare s
+                      JOIN edition e ON e.id = s.edition_id
+                      JOIN work vw ON vw.id = e.work_id
+                     WHERE s.sha256 = k.volume_sha256 AND s.copy_chapter IS NOT 1
+                     ORDER BY (vw.volume IS NOT NULL AND vw.chapter_entry = 0) DESC, s.id LIMIT 1)
+                 )
+               END
+              ORDER BY (k.id = k.split) DESC, k.id",
+        )
+        .map_err(failed)?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                work_id,
+                Kind::Volume.as_str(),
+                crate::matches::State::Split.as_str(),
+            ],
+            |r| {
+                Ok(KeptChapterApart {
+                    id: r.get(0)?,
+                    split: r.get(1)?,
+                    chapter_sha256: r.get(2)?,
+                    chapter_path: r.get(3)?,
+                    series: r.get(4)?,
+                    volume: r.get(5)?,
+                    volume_end: r.get(6)?,
+                    slug: r.get(7)?,
+                    is_volume_side: r.get(8)?,
+                })
+            },
+        )
+        .map_err(failed)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed)?;
+    let mut seen_splits = HashSet::new();
+    let mut kept: Vec<KeptChapterApart> = rows
+        .into_iter()
+        .filter(|row| seen_splits.insert(row.split))
+        .collect();
+    kept.sort_by_key(|row| row.id);
+    Ok(kept)
 }
 
 /// Whether `pair` places its chapter in its volume: a [`Kind::Volume`] pair at

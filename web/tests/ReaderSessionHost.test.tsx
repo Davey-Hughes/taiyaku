@@ -8,7 +8,12 @@ import {
   useNavigationType,
 } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BENEATH, BENEATH_ADDRESS, useBackTracker } from '../src/back'
+import {
+  BENEATH,
+  BENEATH_ADDRESS,
+  CAME_FROM,
+  useBackTracker,
+} from '../src/back'
 import { ReaderDrawn } from '../src/keptPage'
 import type { ReaderMediaKind } from '../src/nextVolume'
 import {
@@ -147,6 +152,7 @@ function pressEscape() {
 }
 
 afterEach(() => {
+  window.history.replaceState(null, '')
   vi.useRealTimers()
 })
 
@@ -453,5 +459,67 @@ describe('ReaderSessionHost', () => {
     expect(view.reader('vol-1').library).toBeUndefined()
     expect(view.reader('earlier').library).toBeUndefined()
     expect(view.reader('earlier').handoff?.landAtEnd).toBe(true)
+  })
+
+  it('passes ?edition=&page= handoff and preserves return to /works/:slug without rewriting to series', () => {
+    const workAddress = '/works/vol-1'
+    const view = setup('comic', workAddress)
+    act(() => view.navigate('/read/vol-1?edition=en&page=14'))
+    // Direct entry opened from /works/vol-1 via CAME_FROM state:
+    expect(view.reader('vol-1').handoff).toEqual({
+      startEdition: 'en',
+      startPage: 14,
+    })
+
+    window.history.replaceState({ idx: 1 }, '')
+    const fromWork = mount(
+      <MemoryRouter
+        initialEntries={[
+          workAddress,
+          {
+            pathname: '/read/vol-1',
+            search: '?edition=raw&page=7',
+            state: {
+              [CAME_FROM]: workAddress,
+              [BENEATH_ADDRESS]: workAddress,
+            },
+          },
+        ]}
+      >
+        <Routes>
+          <Route
+            path="/read/:work"
+            element={
+              <ReaderSessionHost
+                kind="comic"
+                draw={(props) => {
+                  // Assert leaveTo phrase stays 'the work' even after series arrives.
+                  return (
+                    <button
+                      type="button"
+                      data-handoff={JSON.stringify(props.handoff)}
+                      data-leave-to={props.leaveTo.phrase}
+                      onClick={() => props.onSeries(SERIES)}
+                    >
+                      notify series
+                    </button>
+                  )
+                }}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+    const btn = fromWork.querySelector('button')!
+    expect(JSON.parse(btn.getAttribute('data-handoff')!)).toEqual({
+      startEdition: 'raw',
+      startPage: 7,
+    })
+    expect(btn.getAttribute('data-leave-to')).toBe('the work')
+    act(() => btn.click())
+    expect(
+      fromWork.querySelector('button')?.getAttribute('data-leave-to'),
+    ).toBe('the work')
   })
 })

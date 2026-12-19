@@ -1481,14 +1481,74 @@
   border-bottom: 1px solid var(--line);
 }
 
-/* A volume's content match marks, an administrator's only: drawn as the
- * alignment detail is, each mark a line with its button at its end. */
-.match-marks {
+/* Link from the slimmed volume panel to the `/works/:slug` curation screen.
+ * Overrides `.volumes li a` / `.grid li a` column/inherit styling. */
+.tile-panel a.curation-link {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  align-self: start;
+  gap: var(--space-1);
+  color: var(--accent);
+  font-size: var(--text-ui);
+  text-decoration: none;
+}
+
+.tile-panel a.curation-link:hover {
+  text-decoration: underline;
+}
+
+/* `/works/:slug` work curation screen: volume copy choices, chapter lines,
+ * inline split/placement controls, and kept-apart rows. */
+.work-curation {
+  max-width: 56rem;
   color: var(--text);
+  font-size: var(--text-ui);
+  overflow-wrap: anywhere;
+}
+
+.work-curation-head {
+  margin: var(--space-2) 0 var(--space-5);
+}
+
+.work-curation-series {
+  margin: 0 0 var(--space-1);
+  color: var(--muted);
   font-size: var(--text-meta);
 }
 
-.match-marks ul {
+.work-curation-series a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.work-curation-series a:hover {
+  text-decoration: underline;
+}
+
+.work-curation-head h1 {
+  margin: 0;
+}
+
+.work-curation-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.work-curation-section + .work-curation-section {
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--line);
+}
+
+.work-curation-section > h2 {
+  margin: 0;
+  font-size: var(--text-h3);
+}
+
+.work-curation .mark-list,
+.work-curation .kept-apart-list {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1496,39 +1556,43 @@
   gap: var(--space-2);
 }
 
-.match-marks .pair {
+.work-curation .pair {
   font-weight: 600;
 }
 
-/* A mark's line with its button at its end, spaced as the pass line and its
- * Cancel are (`settings.css`'s `.pass-line`). */
-.match-marks .mark {
+.work-curation .mark {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-2);
 }
 
-.match-marks .split-confirm {
+.work-curation :where(.mark, .split-confirm) p {
+  margin: 0;
+}
+
+.work-curation .split-confirm {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
   margin-top: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  background: var(--surface);
 }
 
-.match-marks .split-actions {
+.work-curation .split-actions,
+.work-curation .placement-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
 }
 
-/* An edition's copies, an administrator's only (copies spec §8), and a set's
- * copies each an edition of its own: one radio group each, as only one copy
- * is shown. The line naming it, Automatic, then each copy in pick order, the
- * shown copy's first, spaced as a mark's line is. A fieldset's own floor is
- * its content's min-content width, which a path with no break in it would
- * push past the panel (O274). */
-.match-marks .copies {
+.work-curation .confirm {
+  border-color: var(--accent);
+}
+
+.work-curation .copies {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -1538,25 +1602,23 @@
   border: 0;
 }
 
-.match-marks .copies > legend {
+.work-curation .copies > legend {
   padding: 0;
   margin-block-end: var(--space-2);
+  font-weight: 600;
 }
 
-.match-marks .copy-automatic {
+.work-curation .copy-automatic {
   margin: 0;
 }
 
-.match-marks .copy-automatic label {
+.work-curation .copy-automatic label {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
 }
 
-/* One grid for every row, so the radios, the first pages and the lines each
- * keep one column, and a row whose bytes an earlier row offers, which has no
- * radio, still starts its first page where the others do. */
-.match-marks .copies ol {
+.work-curation .copies ol {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1566,61 +1628,447 @@
   row-gap: var(--space-3);
 }
 
-.match-marks .copy {
+.work-curation .copy {
   display: grid;
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
   align-items: start;
 }
 
-.match-marks .copy-radio {
+.work-curation .copy-radio {
   align-self: center;
   margin: 0;
 }
 
-/* The first page and the lines label the radio, so a press anywhere on the
- * row chooses it. */
-.match-marks .copy-body {
+.work-curation .copy-body {
   display: grid;
   grid-column: 2 / -1;
   grid-template-columns: subgrid;
   align-items: start;
 }
 
-/* A list with no choice has no radio column, so its first pages keep the
- * list's edge rather than a gap where no radio is. */
-.match-marks .copy-list ol {
+.work-curation .copy-list ol {
   grid-template-columns: 3rem minmax(0, 1fr);
 }
 
-.match-marks .copy-list .copy-body {
+.work-curation .copy-list .copy-body {
   grid-column: 1 / -1;
 }
 
-/* The first page takes the row's middle, as its radio does, so the two meet
- * whatever height the lines beside them take; the lines keep the top. */
-.match-marks .copy-thumb {
+.work-curation .copy-thumb-button {
   align-self: center;
+  display: block;
   width: 100%;
-  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  cursor: pointer;
 }
 
-.match-marks .copy-text {
+.work-curation .copy-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: contain;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.work-curation .copy-thumb-button:hover .copy-thumb {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.work-curation .copy-text {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
   min-width: 0;
 }
 
-/* The copy a reader is served stands out from its spares by weight alone,
- * as an edition's key does in a mark. */
-.match-marks .copy[data-shown] .copy-facts {
+.work-curation label.copy-text {
+  cursor: pointer;
+}
+
+.work-curation .copy[data-shown] .copy-facts {
   font-weight: 600;
 }
 
-.match-marks .copy-path,
-.match-marks .copy-how {
+.work-curation .copy-path,
+.work-curation .copy-how {
   color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.work-curation .copy-row-actions {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.work-curation .copy-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.work-curation .volume-edition,
+.work-curation .chapter-edition {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.work-curation .volume-edition-head,
+.work-curation .chapter-edition-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.work-curation .volume-edition-title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+.work-curation .chapter-edition-title {
+  margin: 0;
+  font-size: var(--text-body);
+}
+
+.work-curation a.read-link {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.work-curation a.read-link:hover {
+  border-color: var(--accent);
+  text-decoration: underline;
+}
+
+.work-curation .chapter-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.work-curation .chapter-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.work-curation .chapter-summary {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+  row-gap: var(--space-2);
+  align-items: start;
+}
+
+.work-curation .chapter-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.work-curation .chapter-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.work-curation .chapter-placement {
+  display: inline-block;
+  padding: 0.1rem var(--space-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  font-size: var(--text-badge);
+}
+
+.work-curation .chapter-placement[data-kind="hand"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.work-curation .chapter-placement[data-kind="pages"],
+.work-curation .chapter-placement[data-kind="copy_anchor"] {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.work-curation .chapter-path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.work-curation .chapter-facts {
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.work-curation .chapter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.work-curation .placement-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.work-curation .placement-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.work-curation .placement-field select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+}
+
+.work-curation .chapter-copies {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+
+.work-curation-empty {
+  color: var(--muted);
+}
+
+.work-curation-error,
+.work-curation-retired {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.work-curation-retired h1,
+.work-curation-retired p,
+.work-curation-error p {
+  margin: 0;
+}
+
+.work-curation [role="alert"] {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  box-shadow: inset 3px 0 0 var(--danger);
+  background: var(--surface);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+  scroll-margin-bottom: 0.5rem;
+}
+
+.copy-inspector-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: var(--scrim);
+}
+
+.copy-inspector-dialog {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(72rem, 100%);
+  height: min(56rem, calc(100dvh - 2 * var(--space-4)));
+  max-height: calc(100dvh - 2 * var(--space-4));
+  padding: var(--space-4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: light-dark(var(--bg), var(--surface));
+  color: var(--text);
+  box-shadow: 0 12px 32px var(--scrim);
+  overflow: hidden;
+}
+
+.copy-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.copy-inspector-meta {
+  min-width: 0;
+}
+
+.copy-inspector-title {
+  margin: 0;
+  font-size: var(--text-h3);
+  overflow-wrap: anywhere;
+}
+
+.copy-inspector-path {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.copy-inspector-controls {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.copy-inspector-counter {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.copy-inspector-close,
+.copy-inspector-nav {
+  background: light-dark(var(--surface), var(--bg));
+}
+
+.copy-inspector-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.copy-inspector-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.copy-inspector-frame {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.copy-inspector-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.copy-inspector-strip {
+  flex: 0 0 auto;
+  display: flex;
+  gap: var(--space-2);
+  overflow-x: auto;
+  padding: var(--space-1);
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.copy-inspector-thumb {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.copy-inspector-thumb[data-current] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.copy-inspector-thumb img {
+  display: block;
+  width: 3rem;
+  aspect-ratio: 2 / 3;
+  object-fit: contain;
+  background: var(--bg);
+}
+
+.copy-inspector-thumb-num {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-badge);
+  color: var(--muted);
+}
+
+.copy-inspector-thumb[data-current] .copy-inspector-thumb-num {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.copy-inspector-empty {
+  margin: var(--space-4) 0;
+  color: var(--muted);
+}
+
+.copy-inspector-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  box-shadow: inset 3px 0 0 var(--danger);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.copy-inspector-error p {
+  margin: 0;
+  color: var(--danger);
 }
 
 /* Why Write ComicInfo.xml's confirm is held (O51), muted as the directory
@@ -1634,7 +2082,6 @@
  * error, may hold no space to break at (O274). On the parts' own roots,
  * not the tile, whose title has its own rule. */
 .alignment-panel,
-.match-marks,
 .metadata-editor,
 .stamp-comicinfo,
 .cover-editor {
@@ -1681,7 +2128,7 @@
  * margin in the panel, which would add to the gap the panel sets between
  * its parts. `:where()` holds the first arm at the specificity of the `p`
  * rules after it. */
-.tile-panel :where(.alignment-panel, .match-marks) p,
+.tile-panel .alignment-panel p,
 .tile-panel .stamp-comicinfo > h3,
 .tile-panel .cover-editor > h3,
 .tile-panel .cover-editor p {
@@ -1999,12 +2446,44 @@
   }
 
   .series-cover-button,
-  .series-cover-panel button {
+  .series-cover-panel button,
+  .tile-panel a.curation-link,
+  .work-curation button,
+  .work-curation a.read-link,
+  .copy-inspector-dialog button {
     min-height: 44px;
+  }
+
+  .work-curation input[type="radio"] {
+    inline-size: 24px;
+    block-size: 24px;
+    flex-shrink: 0;
   }
 }
 
 @media (width < 900px) or (height < 500px) {
+  .work-curation .chapter-summary {
+    grid-template-columns: 3rem minmax(0, 1fr);
+  }
+
+  .work-curation .chapter-actions {
+    grid-column: 1 / -1;
+  }
+
+  .copy-inspector-backdrop {
+    padding: var(--space-2);
+  }
+
+  .copy-inspector-dialog {
+    height: calc(100dvh - 2 * var(--space-2));
+    max-height: calc(100dvh - 2 * var(--space-2));
+    padding: var(--space-3);
+  }
+
+  .copy-inspector-nav-label {
+    display: none;
+  }
+
   .search-box input {
     max-width: none;
   }

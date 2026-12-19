@@ -1758,6 +1758,7 @@ function App({
         setFresh(
           opened.progress === undefined &&
             !handoff?.landAtEnd &&
+            handoff?.startPage === undefined &&
             !stagedAtOpen.current,
         )
         finishedEdition.current =

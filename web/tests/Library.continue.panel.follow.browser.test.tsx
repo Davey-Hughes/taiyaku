@@ -81,16 +81,12 @@ beforeEach(() => {
     series: Array.from({ length: 8 }, (_, i) => seriesCard(i + 1)),
     unfiled: [],
   })
-  // A verdict and a content match, so the panel draws both of its lists.
+  // A verdict and curation link, so the panel draws its list and link.
   vi.mocked(library.work).mockImplementation(async (slug) => {
     const card = inProgress(OVERFLOWING).find((w) => w.slug === slug)
     if (card === undefined) throw new Error(`no card ${slug}`)
     return {
       ...card,
-      editions: card.editions.map((e) => ({
-        ...e,
-        matched: { id: 9, score: 0.97 },
-      })),
       series: null,
       alignments: [
         {
@@ -101,7 +97,7 @@ beforeEach(() => {
           paired: 178,
         },
       ],
-      kept_apart: [],
+      curation: true,
     }
   })
   vi.mocked(metadata.patchWork).mockImplementation(async (_, fields) => ({

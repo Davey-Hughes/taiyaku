@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::{Path as AxPath, Query, State},
+    extract::{Path as AxPath, Query, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -152,9 +152,13 @@ fn bad_request(message: String) -> Response {
 /// malformed index two different ways is the drift that starts the moment
 /// there are two copies.
 pub(crate) fn page_index(raw: &str, edition: &str) -> Result<u32, NotAPageIndex> {
+    page_index_named(raw, edition)
+}
+
+fn page_index_named(raw: &str, what: &str) -> Result<u32, NotAPageIndex> {
     raw.parse::<u32>().map_err(|_| {
         NotAPageIndex(format!(
-            "`{raw}` is not a page number; pages of `{edition}` are numbered from 0"
+            "`{raw}` is not a page number; pages of `{what}` are numbered from 0"
         ))
     })
 }
@@ -960,6 +964,12 @@ struct PageQuery {
     v: Option<String>,
 }
 
+fn fit_long_edge(width: Option<u32>) -> Option<u32> {
+    width
+        .filter(|edge| *edge > 1)
+        .map(|edge| edge.min(crate::cover::MAX_FIT_LONG_EDGE))
+}
+
 async fn get_page(
     State(state): State<Arc<ServeState>>,
     // `String` rather than `u32`, so a malformed index is refused by
@@ -991,10 +1001,7 @@ async fn get_page(
     // within the edge, so without this filter `?w=1` hands a reader a one-pixel
     // JPEG rather than the page.
     // `a_width_of_one_is_absent_rather_than_a_one_pixel_page` is the witness.
-    let long_edge = query
-        .w
-        .filter(|edge| *edge > 1)
-        .map(|edge| edge.min(crate::cover::MAX_FIT_LONG_EDGE));
+    let long_edge = fit_long_edge(query.w);
     // A `w` past the ceiling is sent the page at the ceiling, so its address
     // does not name the size sent: kept for good, it would go on holding that
     // size after the ceiling moved. It is answered as an address with no `v`.
@@ -1031,6 +1038,14 @@ struct PageRequest<'a> {
     priority: crate::limit::Priority,
 }
 
+struct ResolvedPage {
+    sha256: String,
+    offset: u32,
+    render_tag: Option<String>,
+    what: String,
+    missing: String,
+}
+
 /// A page, at `long_edge` or at full size, after whatever refusals the route
 /// that called this has already made.
 ///
@@ -1052,12 +1067,6 @@ async fn serve_page(
     headers: &HeaderMap,
     cover: bool,
 ) -> Response {
-    let PageRequest {
-        long_edge,
-        version,
-        variant,
-        priority,
-    } = req;
     // O1: the validator comes from what the sidecar already holds in
     // memory — the member's recorded `sha256` and this page's offset within
     // it — so it can be checked here, on the async worker, before
@@ -1081,6 +1090,58 @@ async fn serve_page(
         ),
         Err(message) => return not_found(message),
     };
+    let what = page_named(&view, requested_page);
+    let missing = format!(
+        "{} has no cover",
+        what.split_once(" of ")
+            .map_or(what.as_str(), |(_, rest)| rest)
+    );
+    let reading = Arc::clone(&state);
+    serve_resolved_page(
+        state,
+        ResolvedPage {
+            sha256,
+            offset,
+            render_tag,
+            what,
+            missing,
+        },
+        req,
+        headers,
+        move || {
+            if cover {
+                reading.cover(&view)
+            } else {
+                reading.page(&view, index).map(Some)
+            }
+        },
+    )
+    .await
+}
+
+async fn serve_resolved_page<F>(
+    state: Arc<ServeState>,
+    resolved: ResolvedPage,
+    req: PageRequest<'_>,
+    headers: &HeaderMap,
+    fetch: F,
+) -> Response
+where
+    F: FnOnce() -> Result<Option<crate::source::ServedPage>, String> + Send + 'static,
+{
+    let ResolvedPage {
+        sha256,
+        offset,
+        render_tag,
+        what,
+        missing,
+    } = resolved;
+    let PageRequest {
+        long_edge,
+        version,
+        variant,
+        priority,
+    } = req;
     let render_tag = render_tag.as_deref();
     // `variant` names the tag and, for a JPEG XL page, the rendering: `get_page`
     // reads it from the request, and a cover is always `JxlAsJpeg`.
@@ -1097,7 +1158,6 @@ async fn serve_page(
     if if_none_match_hits(headers, &tag) {
         return not_modified(&tag, Some(freshness));
     }
-    let what = page_named(&view, requested_page);
 
     // Reading a page blocks: a zip decompression from disk, or an HTTP round
     // trip to Stump. On a tokio worker that stalls the whole worker, and this
@@ -1120,7 +1180,6 @@ async fn serve_page(
             if priority == crate::limit::Priority::Background
                 || !crate::cover::cached_fits_within(&sha256, offset, edge) =>
         {
-            let reading = Arc::clone(&state);
             let fitted = crate::cover::cached_or_generated_page(
                 &state.thumb_cache_dir(),
                 &sha256,
@@ -1128,13 +1187,7 @@ async fn serve_page(
                 edge,
                 render_tag,
                 priority,
-                move || {
-                    if cover {
-                        reading.cover(&view)
-                    } else {
-                        reading.page(&view, index).map(Some)
-                    }
-                },
+                fetch,
             )
             .await;
             match fitted {
@@ -1161,15 +1214,7 @@ async fn serve_page(
         // already fits: its own bytes, read with no cache probe, no header
         // and no permit.
         _ => {
-            let reading = Arc::clone(&state);
-            let read = tokio::task::spawn_blocking(move || {
-                if cover {
-                    reading.cover(&view)
-                } else {
-                    reading.page(&view, index).map(Some)
-                }
-            })
-            .await;
+            let read = tokio::task::spawn_blocking(fetch).await;
             match read {
                 Ok(Ok(Some(page))) => as_variant(&state, page, &sha256, offset, variant, priority)
                     .await
@@ -1189,11 +1234,7 @@ async fn serve_page(
             page.bytes,
         )
             .into_response(),
-        Ok(Ok(None)) => not_found(format!(
-            "{} has no cover",
-            what.split_once(" of ")
-                .map_or(what.as_str(), |(_, rest)| rest)
-        )),
+        Ok(Ok(None)) => not_found(missing),
         Ok(Err(e)) => unreadable(&what, &e),
         Err(e) => panicked("page read", &e),
     }
@@ -1390,32 +1431,31 @@ async fn get_thumb(
     }
 }
 
-/// `GET /api/library/copies/{sha256}/thumb`: the first page of the file
-/// whose digest is `sha256`, a member's or a spare's, as `get_thumb`'s
-/// 160 px tile and through its cache, for an administrator's list of an
-/// edition's copies (copies spec §8). Admin-only: a spare reaches no reader,
-/// and the digest names a file whatever grant holds it. 404 where no member
-/// or spare holds the digest.
-pub(crate) async fn get_copy_thumb(
-    State(state): State<Arc<ServeState>>,
-    axum::Extension(principal): axum::Extension<crate::auth::Principal>,
-    extensions: axum::http::Extensions,
-    AxPath(sha256): AxPath<String>,
-) -> Response {
-    /// Why no copy was found.
-    enum NoCopy {
-        /// No member or spare holds the digest.
-        Absent,
-        /// The store refused the read.
-        Store(String),
+const COPY_PAGE_DEFAULT_LONG_EDGE: u32 = 1200;
+
+/// Why no copy was found.
+enum NoCopy {
+    /// No member or spare holds the digest.
+    Absent(String),
+    /// The store refused the read.
+    Store(String, String),
+    /// The blocking lookup panicked.
+    Panicked(tokio::task::JoinError),
+}
+
+impl IntoResponse for NoCopy {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Absent(sha256) => not_found(format!("no copy holds {sha256}")),
+            Self::Store(sha256, why) => store_failed(&format!("reading the copy {sha256}: {why}")),
+            Self::Panicked(e) => panicked("copy lookup", &e),
+        }
     }
-    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
-        return refusal;
-    }
-    // The lookup blocks on the store, so it runs on the blocking pool; the
-    // read and the decode then wait in the tile's queue, as `get_thumb`'s do.
-    let wanted = sha256.clone();
-    let looking = Arc::clone(&state);
+}
+
+async fn lookup_copy(state: &Arc<ServeState>, sha256: &str) -> Result<(String, u32), NoCopy> {
+    let wanted = sha256.to_owned();
+    let looking = Arc::clone(state);
     let found = tokio::task::spawn_blocking(move || {
         use rusqlite::OptionalExtension as _;
         looking
@@ -1430,19 +1470,55 @@ pub(crate) async fn get_copy_thumb(
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
             )
             .optional()
-            .map_err(|e| NoCopy::Store(e.to_string()))?
-            .ok_or(NoCopy::Absent)
+            .map_err(|e| NoCopy::Store(wanted.clone(), e.to_string()))?
+            .ok_or(NoCopy::Absent(wanted))
     })
     .await;
-    let (path, pages) = match found {
-        Ok(Ok(found)) => found,
-        Ok(Err(NoCopy::Absent)) => return not_found(format!("no copy holds {sha256}")),
-        Ok(Err(NoCopy::Store(why))) => {
-            return store_failed(&format!("reading the copy {sha256}: {why}"));
-        }
-        Err(e) => return panicked("copy lookup", &e),
+    match found {
+        Ok(inner) => inner,
+        Err(e) => Err(NoCopy::Panicked(e)),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CopyPageQuery {
+    width: Option<u32>,
+    v: Option<String>,
+}
+
+/// `GET /api/library/copies/{sha256}/thumb`: the first page of the file
+/// whose digest is `sha256`, a member's or a spare's, as `get_thumb`'s
+/// 160 px tile and through its cache, for an administrator's list of an
+/// edition's copies (copies spec §8). Admin-only: a spare reaches no reader,
+/// and the digest names a file whatever grant holds it. 404 where no member
+/// or spare holds the digest.
+pub(crate) async fn get_copy_thumb(
+    State(state): State<Arc<ServeState>>,
+    axum::Extension(principal): axum::Extension<crate::auth::Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(sha256): AxPath<String>,
+    Query(query): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    let (path, pages) = match lookup_copy(&state, &sha256).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal.into_response(),
     };
     let render_tag = crate::cover::render_tag(&path);
+    let render_tag_ref = render_tag.as_deref();
+    let tag = format!(
+        "\"{}\"",
+        crate::cover::tile_key(&sha256, 0, crate::cover::THUMB_LONG_EDGE, render_tag_ref)
+    );
+    let names_bytes = first_query_value(&query, "v")
+        .is_some_and(|v| v == crate::cover::tile_version(&sha256, 0, render_tag_ref));
+    let freshness = image_cache_control(names_bytes);
+    if if_none_match_hits(&headers, &tag) {
+        return not_modified(&tag, Some(freshness));
+    }
     // A member's and a spare's path are absolute, so the source reads the file
     // wherever its directory is.
     let member = taiyaku_core::Member {
@@ -1456,7 +1532,7 @@ pub(crate) async fn get_copy_thumb(
         &sha256,
         0,
         crate::cover::THUMB_LONG_EDGE,
-        render_tag.as_deref(),
+        render_tag_ref,
         crate::limit::Priority::Background,
         move || {
             reading
@@ -1471,7 +1547,8 @@ pub(crate) async fn get_copy_thumb(
         Ok(Ok(Some(bytes))) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, PAGE_CACHE_CONTROL),
+                (header::ETAG, tag.as_str()),
+                (header::CACHE_CONTROL, freshness),
             ],
             bytes,
         )
@@ -1480,6 +1557,90 @@ pub(crate) async fn get_copy_thumb(
         Ok(Err(why)) => unreadable("the copy's first page", &why),
         Err(e) => panicked("thumbnail read", &e),
     }
+}
+
+/// `GET /api/library/copies/{sha256}/pages/{page}`: one 0-based page of the
+/// copy file whose digest is `sha256` (member or spare), sized to `?width=`
+/// (defaulting to a 1200 px inspection fit). Admin-only browser route so spare
+/// digests and files never reach a reader or API key.
+async fn get_copy_page(
+    State(state): State<Arc<ServeState>>,
+    axum::Extension(principal): axum::Extension<crate::auth::Principal>,
+    extensions: axum::http::Extensions,
+    AxPath((sha256, raw_page)): AxPath<(String, String)>,
+    query: Result<Query<CopyPageQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    let Ok(Query(query)) = query else {
+        return bad_request("the query could not be read".to_owned());
+    };
+    let page = match page_index_named(&raw_page, &sha256) {
+        Ok(page) => page,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if query.width.is_some_and(|width| width < 2) {
+        return bad_request("width must be at least 2".to_owned());
+    }
+    let long_edge = fit_long_edge(query.width.or(Some(COPY_PAGE_DEFAULT_LONG_EDGE)));
+    // Ignore `v` when `width` is absent or exceeds the ceiling: a default fit
+    // would be kept over whatever `COPY_PAGE_DEFAULT_LONG_EDGE` later names,
+    // and a clamped width over the uncapped address.
+    let version = query.v.as_deref().filter(|_| {
+        query
+            .width
+            .is_some_and(|w| w <= crate::cover::MAX_FIT_LONG_EDGE)
+    });
+    let (path, pages) = match lookup_copy(&state, &sha256).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if page >= pages {
+        return not_found(format!(
+            "copy {sha256} has {pages} pages; there is no page {page}"
+        ));
+    }
+    let render_tag = crate::cover::render_tag(&path);
+    // A member's and a spare's path are absolute, so the source reads the file
+    // wherever its directory is.
+    let member = taiyaku_core::Member {
+        path,
+        sha256: sha256.clone(),
+        pages,
+    };
+    let what = format!("page {page} of copy `{sha256}`");
+    let missing = format!("copy {sha256} has no page {page}");
+    let variant = page_variant(&headers);
+    let priority = crate::limit::request_priority(&headers, crate::limit::Priority::Active);
+    let reading = Arc::clone(&state);
+    vary_on_accept(
+        serve_resolved_page(
+            state,
+            ResolvedPage {
+                sha256,
+                offset: page,
+                render_tag,
+                what,
+                missing,
+            },
+            PageRequest {
+                long_edge,
+                version,
+                variant,
+                priority,
+            },
+            &headers,
+            move || {
+                reading
+                    .source
+                    .page(std::path::Path::new("/"), &member, page)
+                    .map(Some)
+            },
+        )
+        .await,
+    )
 }
 
 /// Why a notes request could not be answered.
@@ -2797,6 +2958,10 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         ),
         ("/api/library/works/{slug}", get(crate::library_api::work)),
         (
+            "/api/library/works/{slug}/curation",
+            get(crate::library_api::work_curation),
+        ),
+        (
             "/api/library/works/{slug}/cover",
             get(crate::custom_covers::get_work_cover),
         ),
@@ -2851,6 +3016,16 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
             "/api/library/matches/{id}/split",
             axum::routing::post(crate::curation::split_match).delete(crate::curation::undo_split),
         ),
+        (
+            "/api/library/chapter-matches/{id}/split",
+            axum::routing::post(crate::curation::split_chapter_match)
+                .delete(crate::curation::undo_chapter_split),
+        ),
+        (
+            "/api/library/chapters/{sha256}/placement",
+            axum::routing::put(crate::curation::put_chapter_placement)
+                .delete(crate::curation::delete_chapter_placement),
+        ),
         // The admin's pick of the copy an edition shows, and its undoing,
         // admin-only as Split is: the same test drives both methods for a 403.
         (
@@ -2860,6 +3035,11 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
         // A copy's first page, for the same list of copies, admin-only as a
         // spare's path and digest are.
         ("/api/library/copies/{sha256}/thumb", get(get_copy_thumb)),
+        // One page of any copy (member or spare), admin-only for the same reason.
+        (
+            "/api/library/copies/{sha256}/pages/{page}",
+            get(get_copy_page),
+        ),
         // **Spec C3 §5's metadata-editing routes, closing O44.** Merged onto
         // the same two paths `library_api::work`/`one_series` already
         // registered above (a `GET` and a `PATCH` on one path merge into one
@@ -3238,6 +3418,13 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
         ("/api/library/series/{id}", Filters),
         ("/api/library/series/{id}/cover", Filters),
         ("/api/library/works/{slug}", Filters),
+        (
+            "/api/library/works/{slug}/curation",
+            GrantIndependent {
+                reason: "admin-only, and O86 drops an admin's root grant, so \
+                         no caller of this route holds one to refuse against",
+            },
+        ),
         ("/api/library/works/{slug}/cover", Filters),
         ("/api/library/works/{slug}/{edition}/cover", Refuses),
         ("/api/library/search", Filters),
@@ -3316,6 +3503,26 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
             },
         ),
         (
+            "/api/library/chapter-matches/{id}/split",
+            GrantIndependent {
+                reason: "keeps a chapter apart from a volume and derives the \
+                          whole store: which work a chapter sits in is the \
+                          library's structure for every account, so no grant \
+                          could scope it. The DELETE half lets the pair place \
+                          the chapter again, for the whole library the same way",
+            },
+        ),
+        (
+            "/api/library/chapters/{sha256}/placement",
+            GrantIndependent {
+                reason: "places a chapter into a single volume by hand and \
+                          derives the whole store: which work a chapter sits \
+                          in is the library's structure for every account, so \
+                          no grant could scope it. The DELETE half removes \
+                          that placement, for the whole library the same way",
+            },
+        ),
+        (
             "/api/library/copies/{sha256}/pick",
             GrantIndependent {
                 reason: "chooses the copy an edition shows and derives the whole \
@@ -3329,6 +3536,14 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
             "/api/library/copies/{sha256}/thumb",
             GrantIndependent {
                 reason: "an administrator's look at a copy, a spare's included, \
+                          by its digest: every caller it admits holds every \
+                          library, so there is no grant to scope it by",
+            },
+        ),
+        (
+            "/api/library/copies/{sha256}/pages/{page}",
+            GrantIndependent {
+                reason: "an administrator's look at one page of a copy, a spare's included, \
                           by its digest: every caller it admits holds every \
                           library, so there is no grant to scope it by",
             },
@@ -3759,6 +3974,13 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/series/{id}/cover", Narrows),
         ("/api/library/works/{slug}", Narrows),
         (
+            "/api/library/works/{slug}/curation",
+            NoPages {
+                reason: "admin-only curation view of a work's copies, chapters, \
+                         matches, and targets; an administrator is never narrowed",
+            },
+        ),
+        (
             "/api/library/works/{slug}/cover",
             NoPages {
                 reason: "serves an uploaded work custom cover rather than any edition's pages",
@@ -3780,12 +4002,22 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/proposals/{id}/dismiss", ADMIN),
         ("/api/library/proposals/retry", ADMIN),
         ("/api/library/matches/{id}/split", ADMIN),
+        ("/api/library/chapter-matches/{id}/split", ADMIN),
+        ("/api/library/chapters/{sha256}/placement", ADMIN),
         ("/api/library/copies/{sha256}/pick", ADMIN),
         (
             "/api/library/copies/{sha256}/thumb",
             NoPages {
                 reason: "a copy's file by its digest, never an edition's page by \
                           index, to administrators only, and an administrator is \
+                          never narrowed",
+            },
+        ),
+        (
+            "/api/library/copies/{sha256}/pages/{page}",
+            NoPages {
+                reason: "one page of a copy's file by its digest, never an edition's page \
+                          numbering, to administrators only, and an administrator is \
                           never narrowed",
             },
         ),

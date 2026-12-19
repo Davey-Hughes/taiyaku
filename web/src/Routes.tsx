@@ -61,6 +61,7 @@ import {
 } from './shell'
 import { Shell } from './Shell.tsx'
 import { useDocumentTitle } from './title'
+import { WorkCuration } from './WorkCuration.tsx'
 import type { PreparedReads } from './reads'
 import { DocumentScans, type ScanFeed } from './scanFeed'
 import type { DocumentPresentation } from './documentPreferences'
@@ -155,6 +156,14 @@ const PAGE_ROUTES = (
       element={
         <Shell>
           <Series />
+        </Shell>
+      }
+    />
+    <Route
+      path="/works/:slug"
+      element={
+        <Shell>
+          <WorkCuration />
         </Shell>
       }
     />

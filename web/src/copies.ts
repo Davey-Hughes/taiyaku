@@ -32,8 +32,27 @@ export const pickCopy = (
   )
 
 /** The first page of the copy whose bytes are `sha256`, as an administrator's tile. */
-export const copyThumb = (sha256: string): string =>
-  `/api/library/copies/${sha256}/thumb`
+export const copyThumb = (sha256: string, version?: string): string => {
+  const base = `/api/library/copies/${encodeURIComponent(sha256)}/thumb`
+  return version === undefined
+    ? base
+    : `${base}?v=${encodeURIComponent(version)}`
+}
+
+/** One 0-based page of the copy whose bytes are `sha256`, optionally fitted to `width` and versioned. */
+export const copyPage = (
+  sha256: string,
+  page: number,
+  width?: number,
+  version?: string,
+): string => {
+  const base = `/api/library/copies/${encodeURIComponent(sha256)}/pages/${page}`
+  const params = [
+    ...(width === undefined ? [] : [`width=${width}`]),
+    ...(version === undefined ? [] : [`v=${encodeURIComponent(version)}`]),
+  ]
+  return params.length === 0 ? base : `${base}?${params.join('&')}`
+}
 
 /** Drops the pick of `sha256`, so its set shows the copy the automatic pick chooses. */
 export const unpickCopy = (sha256: string): Promise<PickAnswer> =>

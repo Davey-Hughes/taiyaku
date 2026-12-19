@@ -22,6 +22,48 @@ export interface VolumeHandoff {
   readonly carriedEdition?: string
   readonly comicEditionKeys?: readonly string[]
   readonly landAtEnd?: boolean
+  readonly startEdition?: string
+  readonly startPage?: number
+}
+
+/**
+ * Extracts an explicit `?edition=` and/or 0-based `?page=` target from a
+ * reader query string (e.g. a chapter or edition link from work curation).
+ */
+export function parseReaderTarget(
+  search: string,
+): Pick<VolumeHandoff, 'startEdition' | 'startPage'> | undefined {
+  if (!search) return undefined
+  const params = new URLSearchParams(search)
+  const rawEdition = params.get('edition')
+  const startEdition =
+    rawEdition !== null && rawEdition.length > 0 ? rawEdition : undefined
+  const rawPage = params.get('page')
+  const startPage =
+    rawPage !== null &&
+    /^(?:0|[1-9]\d*)$/.test(rawPage) &&
+    Number.isSafeInteger(Number(rawPage))
+      ? Number(rawPage)
+      : undefined
+  if (startEdition === undefined && startPage === undefined) return undefined
+  return {
+    ...(startEdition !== undefined ? { startEdition } : {}),
+    ...(startPage !== undefined ? { startPage } : {}),
+  }
+}
+
+function slotForPage(
+  resolver: Resolver,
+  edition: string,
+  page: number,
+): number | undefined {
+  const whole = resolver.indexOf(edition, { page })
+  if (whole !== undefined) return whole
+  const left = resolver.indexOf(edition, { page, half: 'L' })
+  const right = resolver.indexOf(edition, { page, half: 'R' })
+  if (left === undefined) return right
+  if (right === undefined) return left
+  return Math.min(left, right)
 }
 
 /**
@@ -92,6 +134,46 @@ export function restore(
       authority: edition,
       slot: Math.max(0, count - 1),
       viewing: edition,
+    }
+  }
+  if (handoff?.startEdition !== undefined || handoff?.startPage !== undefined) {
+    const requestedEdition = handoff.startEdition
+    if (requestedEdition !== undefined) {
+      const count = allows(requestedEdition)
+        ? resolver.slotCount(requestedEdition)
+        : undefined
+      if (count !== undefined && count > 0) {
+        if (handoff.startPage !== undefined) {
+          const slot = slotForPage(
+            resolver,
+            requestedEdition,
+            handoff.startPage,
+          )
+          return {
+            authority: requestedEdition,
+            slot: slot ?? 0,
+            viewing: requestedEdition,
+          }
+        }
+        const saved =
+          progress?.edition === requestedEdition &&
+          0 <= progress.slot &&
+          progress.slot < count
+            ? progress.slot
+            : 0
+        return {
+          authority: requestedEdition,
+          slot: saved,
+          viewing: requestedEdition,
+        }
+      }
+    } else if (handoff.startPage !== undefined) {
+      const edition =
+        progress && savedCount !== undefined ? progress.edition : fallback
+      const slot = slotForPage(resolver, edition, handoff.startPage)
+      if (slot !== undefined) {
+        return { authority: edition, slot, viewing: edition }
+      }
     }
   }
   if (carried !== undefined) {

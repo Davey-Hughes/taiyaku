@@ -53,9 +53,13 @@ export function pageArea(host: Element) {
 }
 
 /** Whether `card`'s panel is open and drawn whole. */
-export const openFor = (host: Element, card: Element) =>
-  iOf(card).getAttribute('aria-expanded') === 'true' &&
-  host.querySelector('section.continue > .tile-panel .match-marks') !== null
+export const openFor = (host: Element, card: Element) => {
+  if (iOf(card).getAttribute('aria-expanded') !== 'true') return false
+  const detail = host.querySelector(
+    'section.continue > .tile-panel .alignment-panel',
+  )
+  return detail !== null && detail.textContent !== 'Reading…'
+}
 
 /**
  * Opens `card`'s panel as a hand does, the pointer onto the card and then a
