@@ -379,6 +379,15 @@ public enum SpreadLayoutCalculator: Sendable {
         return result
     }
 
+    /// The pages of the two slots after `slotIndex`, the nearer one first.
+    ///
+    /// A window counted in pages reaches three turns ahead when each shows one page, and only one when each
+    /// shows a pair, so quick turns through pairs overtake it.
+    public static func pagesOfNextTwoSlots(after slotIndex: Int, in slots: [PageSlot]) -> [Int] {
+        guard slots.indices.contains(slotIndex) else { return [] }
+        return slots[(slotIndex + 1)...].prefix(2).flatMap(\.pageIndices)
+    }
+
     /// Maps a logical reading-order slot index to a collection-view item index.
     ///
     /// Horizontal `.rtl` reverses display order so slot `0` sits on the right and swiping
