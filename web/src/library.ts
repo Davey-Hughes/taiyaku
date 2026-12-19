@@ -153,9 +153,16 @@ export interface Grid {
   unfiled: WorkCard[]
 }
 
+/** One entry in a search response's interleaved relevance order. */
+export type SearchHitRef =
+  | { kind: 'series'; id: number }
+  | { kind: 'unfiled'; slug: string }
+
 export interface SearchHits extends Grid {
   /** Echoed back, so §8's empty state can name what was searched. */
   query: string
+  /** Interleaved server relevance order; absent on older servers or minimal fixtures. */
+  order?: readonly SearchHitRef[]
 }
 
 export interface HomeLists {
@@ -399,6 +406,42 @@ export function tilesOf(grid: Grid): Tile[] {
     ...grid.series.map((series): Tile => ({ kind: 'series', series })),
     ...grid.unfiled.map((work): Tile => ({ kind: 'book', work })),
   ]
+}
+
+/**
+ * Search hits as tiles in the server's interleaved relevance order.
+ *
+ * When `order` is absent (older server or minimal fixture), preserves the
+ * response's `series` then `unfiled` order without alphabetical re-sorting.
+ * Duplicate or unknown refs are ignored, and any unreferenced items are
+ * appended defensively in response order.
+ */
+export function searchTilesOf(hits: SearchHits): Tile[] {
+  if (!Array.isArray(hits.order)) return tilesOf(hits)
+  const remainingSeries = new Map(hits.series.map((s) => [s.id, s]))
+  const remainingUnfiled = new Map(hits.unfiled.map((w) => [w.slug, w]))
+  const out: Tile[] = []
+  for (const ref of hits.order) {
+    if (ref === null || typeof ref !== 'object') continue
+    if (ref.kind === 'series') {
+      const series = remainingSeries.get(ref.id)
+      if (series === undefined) continue
+      remainingSeries.delete(ref.id)
+      out.push({ kind: 'series', series })
+    } else if (ref.kind === 'unfiled') {
+      const work = remainingUnfiled.get(ref.slug)
+      if (work === undefined) continue
+      remainingUnfiled.delete(ref.slug)
+      out.push({ kind: 'book', work })
+    }
+  }
+  for (const series of remainingSeries.values()) {
+    out.push({ kind: 'series', series })
+  }
+  for (const work of remainingUnfiled.values()) {
+    out.push({ kind: 'book', work })
+  }
+  return out
 }
 
 /** The grid's filter chips — §2. */

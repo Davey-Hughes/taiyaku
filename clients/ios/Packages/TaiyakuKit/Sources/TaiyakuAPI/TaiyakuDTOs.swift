@@ -25,16 +25,113 @@ public struct TaiyakuLibraryStatusDTO: Codable, Sendable, Equatable {
     }
 }
 
+/// Ordered search hit reference returned inside `GET /api/library/search`.
+public enum TaiyakuSearchHitRefDTO: Codable, Sendable, Equatable {
+    case series(id: Int)
+    case unfiled(slug: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case id
+        case slug
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "series":
+            self = .series(id: try container.decode(Int.self, forKey: .id))
+        case "unfiled":
+            self = .unfiled(slug: try container.decode(String.self, forKey: .slug))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "Unknown search hit kind: \(kind)"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .series(let id):
+            try container.encode("series", forKey: .kind)
+            try container.encode(id, forKey: .id)
+        case .unfiled(let slug):
+            try container.encode("unfiled", forKey: .kind)
+            try container.encode(slug, forKey: .slug)
+        }
+    }
+}
+
 /// Response body of `GET /api/library/series` and `GET /api/library/search`.
 public struct TaiyakuLibraryGridDTO: Codable, Sendable, Equatable {
     public let series: [TaiyakuSeriesCardDTO]
     public let unfiled: [TaiyakuWorkCardDTO]
     public let searchVersion: Int?
+    public let order: [TaiyakuSearchHitRefDTO]?
 
-    public init(series: [TaiyakuSeriesCardDTO], unfiled: [TaiyakuWorkCardDTO], searchVersion: Int? = nil) {
+    public init(
+        series: [TaiyakuSeriesCardDTO],
+        unfiled: [TaiyakuWorkCardDTO],
+        searchVersion: Int? = nil,
+        order: [TaiyakuSearchHitRefDTO]? = nil
+    ) {
         self.series = series
         self.unfiled = unfiled
         self.searchVersion = searchVersion
+        self.order = order
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case series
+        case unfiled
+        case searchVersion
+        case order
+    }
+
+    private struct LenientHitRef: Decodable {
+        let value: TaiyakuSearchHitRefDTO?
+
+        private enum CodingKeys: String, CodingKey {
+            case kind
+            case id
+            case slug
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            switch try container.decode(String.self, forKey: .kind) {
+            case "series":
+                value = .series(id: try container.decode(Int.self, forKey: .id))
+            case "unfiled":
+                value = .unfiled(slug: try container.decode(String.self, forKey: .slug))
+            default:
+                value = nil
+            }
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        series = try container.decode([TaiyakuSeriesCardDTO].self, forKey: .series)
+        unfiled = try container.decode([TaiyakuWorkCardDTO].self, forKey: .unfiled)
+        searchVersion = try container.decodeIfPresent(Int.self, forKey: .searchVersion)
+        if container.contains(.order), !(try container.decodeNil(forKey: .order)) {
+            var orderContainer = try container.nestedUnkeyedContainer(forKey: .order)
+            var decoded: [TaiyakuSearchHitRefDTO] = []
+            while !orderContainer.isAtEnd {
+                // Skip unknown future kinds so an additive hit type does not break the grid decode.
+                if let ref = try orderContainer.decode(LenientHitRef.self).value {
+                    decoded.append(ref)
+                }
+            }
+            order = decoded
+        } else {
+            order = nil
+        }
     }
 }
 

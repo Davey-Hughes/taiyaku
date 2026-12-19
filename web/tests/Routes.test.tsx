@@ -155,6 +155,8 @@ vi.mock('../src/library', async (importOriginal) => ({
   status: vi.fn().mockResolvedValue({ libraries: [] }),
   // The real tiles of a grid, a pure function too.
   tilesOf: (await importOriginal<typeof import('../src/library')>()).tilesOf,
+  searchTilesOf: (await importOriginal<typeof import('../src/library')>())
+    .searchTilesOf,
   coverKeyOfTile: (await importOriginal<typeof import('../src/library')>())
     .coverKeyOfTile,
   tileMatchesChip: () => true,

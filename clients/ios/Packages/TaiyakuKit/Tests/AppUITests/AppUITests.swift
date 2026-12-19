@@ -6173,6 +6173,130 @@ struct AppUITests {
         }
     }
 
+    @MainActor
+    @Test("Cached library search ranking and wire order match docs/contracts/library-search-ranking.json")
+    func testCachedLibrarySearchRankingMatchesCrossClientContract() async throws {
+        struct Candidate: Decodable {
+            let id: String
+            let title: String
+            let kind: String?
+            let volumes: [String]?
+            let authors: [String]?
+        }
+
+        struct RankingVector: Decodable {
+            let name: String
+            let query: String
+            let requiresAliases: Bool?
+            let candidates: [Candidate]
+            let expectedOrder: [String]
+        }
+
+        struct WireSeries: Decodable {
+            let id: Int
+            let title: String
+        }
+
+        struct WireUnfiled: Decodable {
+            let id: Int
+            let slug: String
+            let title: String
+        }
+
+        struct WireOrderVector: Decodable {
+            let name: String
+            let series: [WireSeries]
+            let unfiled: [WireUnfiled]
+            let order: [TaiyakuSearchHitRefDTO]?
+            let expected: [String]
+        }
+
+        struct RankingContract: Decodable {
+            let ranking: [RankingVector]
+            let wireOrder: [WireOrderVector]
+        }
+
+        let contract = try loadAppUIContract("library-search-ranking", as: RankingContract.self)
+        let catalog = CatalogStore(database: try DatabaseManager.inMemory())
+        let source = Source(id: "contract", kind: .taiyaku, name: "Contract")
+        try catalog.upsertSources([source])
+        let scope = LibraryScope.source(sourceID: source.id)
+        let search = LibrarySearch(debounce: .zero)
+
+        for (version, vector) in contract.ranking.enumerated() where vector.requiresAliases != true {
+            // Give the highest-ranked expected item the oldest timestamp so updatedAt DESC cannot pass by accident.
+            let rankByID = Dictionary(uniqueKeysWithValues: vector.expectedOrder.enumerated().map { ($0.element, $0.offset) })
+            var seriesList: [Series] = []
+            var volumeList: [Volume] = []
+            for candidate in vector.candidates {
+                let rankPos = rankByID[candidate.id] ?? 0
+                let updatedAt = Date(timeIntervalSince1970: Double(rankPos + 1))
+                let authors = candidate.authors ?? []
+                seriesList.append(Series(
+                    id: candidate.id,
+                    sourceID: source.id,
+                    title: candidate.title,
+                    updatedAt: updatedAt,
+                    itemKind: candidate.kind == "unfiled" ? .book : .series,
+                    author: authors.first
+                ))
+                for (index, volumeTitle) in (candidate.volumes ?? []).enumerated() {
+                    volumeList.append(Volume(
+                        id: "\(candidate.id):vol:\(index)",
+                        sourceID: source.id,
+                        seriesID: candidate.id,
+                        title: volumeTitle
+                    ))
+                }
+                for (index, author) in authors.dropFirst().enumerated() {
+                    volumeList.append(Volume(
+                        id: "\(candidate.id):author:\(index)",
+                        sourceID: source.id,
+                        seriesID: candidate.id,
+                        title: "",
+                        author: author
+                    ))
+                }
+            }
+            try catalog.upsertCatalog(sourceID: source.id, series: seriesList, volumes: volumeList)
+            let request = LibrarySearch.Request(query: vector.query, scope: scope, dataVersion: version)
+            await search.run(request, load: {
+                try LibrarySearchLookup(scope: scope, sources: [source], libraries: [], catalog: catalog)
+            }) { _, _ in nil }
+
+            #expect(
+                search.presentation(for: request).items.map(\.id) == vector.expectedOrder,
+                "\(vector.name)"
+            )
+        }
+
+        let target = LibrarySearchLookup.Target(sourceID: source.id, libraryID: nil)
+        for vector in contract.wireOrder {
+            let grid = TaiyakuLibraryGridDTO(
+                series: vector.series.map {
+                    TaiyakuSeriesCardDTO(id: $0.id, title: $0.title, works: 1, editions: 1, aligned: 0, added: 0, unread: 0)
+                },
+                unfiled: vector.unfiled.map {
+                    TaiyakuWorkCardDTO(id: $0.id, slug: $0.slug, title: $0.title, aligned: false, pages: 1, opens: "jp", unread: true, editions: [])
+                },
+                searchVersion: 2,
+                order: vector.order
+            )
+            let expected = try vector.expected.map { entry -> String in
+                if let rawID = entry.split(separator: ":", maxSplits: 1).last, entry.hasPrefix("series:") {
+                    let remoteID = try #require(Int(rawID))
+                    return TaiyakuClient.seriesID(sourceID: source.id, remoteID: remoteID)
+                }
+                if let slug = entry.split(separator: ":", maxSplits: 1).last, entry.hasPrefix("unfiled:") {
+                    return TaiyakuClient.unfiledSeriesID(sourceID: source.id, slug: String(slug))
+                }
+                Issue.record("Unexpected wireOrder entry: \(entry)")
+                return entry
+            }
+            #expect(target.matches(in: grid) == expected, "\(vector.name)")
+        }
+    }
+
     private func loadAppUIContract<T: Decodable>(
         _ name: String,
         as type: T.Type,

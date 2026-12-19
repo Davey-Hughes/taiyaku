@@ -8,11 +8,11 @@ Type in **Search library** above the cover grid. Search starts in the selected l
 
 With multiple sources configured, **All Libraries** search gives each matching source its own row with a result count. Swipe across a long row or tap **Show Grid** to expand that source. Tap **Show Row** to collapse it. The same title from two sources appears in both rows.
 
-Online Taiyaku search uses the same matches as the web library for your account and library, including alternate titles, volume titles and authors. Cached results can appear while the server answers. If some server matches aren’t in the app’s catalog yet, tap **Refresh Library** in the search results.
+Online Taiyaku search uses the same matches and relevance ranking as the web library for your account and library, including alternate titles, volume titles and authors. Cached results can appear while the server answers. If some server matches aren’t in the app’s catalog yet, tap **Refresh Library** in the search results.
 
 You can leave out spaces and common punctuation (`oshinoko` finds `[Oshi no Ko]`) and use either half-width or full-width Japanese (`ｶﾞﾗｽ` finds `ガラス`). `カ` and `ガ` stay distinct. Searching by romanization requires that spelling in the catalog.
 
-Local imports, OPDS and offline Taiyaku search use titles and authors already cached in the app. In a selected Taiyaku library, cached volumes are searchable only if the app knows they belong to that library. Older servers supplement cached results with up to 20 series and 20 standalone books and may return a shared series when the matching volume is outside the selected library. OPDS search does not query the remote catalog.
+Local imports, OPDS and offline Taiyaku search use titles and authors already cached in the app, ranking matches by quality with the same rules as the web library. In a selected Taiyaku library, cached volumes are searchable only if the app knows they belong to that library. Older servers supplement cached results with up to 20 series and 20 standalone books and may return a shared series when the matching volume is outside the selected library. OPDS search does not query the remote catalog.
 
 ## Read and unread marks
 

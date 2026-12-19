@@ -5274,15 +5274,19 @@ describe('the search bar — spec §2', () => {
     ).not.toBeNull()
   })
 
-  it('a search draws its hits in title order, books among series, together, and in two sections apart', async () => {
+  it('a search draws its hits in server order, books among series, together, and in two sections apart', async () => {
     vi.mocked(library.search).mockResolvedValue({
       series: [series({ id: 7, title: 'Bone' })],
       unfiled: [work({ id: 9, slug: 'akira', title: 'Akira' })],
+      order: [
+        { kind: 'unfiled', slug: 'akira' },
+        { kind: 'series', id: 7 },
+      ],
       query: 'o',
     })
     expect(gridTitles(await viewAt('/?q=o'))).toEqual([['Akira', 'Bone']])
     // A search keeps the address's other parameters, a sort among them, and
-    // still draws its hits in title order, where Added would draw Bone first.
+    // still draws its hits in server order, where Added would draw Bone first.
     expect(gridTitles(await viewAt('/?sort=added&q=o'))).toEqual([
       ['Akira', 'Bone'],
     ])
@@ -5300,6 +5304,56 @@ describe('the search bar — spec §2', () => {
     expect(sectionsOf(apart)).toEqual([
       { name: 'Series', titles: ['Bone'] },
       { name: 'Books', titles: ['Akira'] },
+    ])
+  })
+
+  it('draws search hits in server order rather than sorting alphabetically by title', async () => {
+    vi.mocked(library.search).mockResolvedValue({
+      series: [series({ id: 1, title: 'Alpha Weak' })],
+      unfiled: [work({ id: 2, slug: 'zeta-exact', title: 'Zeta Exact' })],
+      order: [
+        { kind: 'unfiled', slug: 'zeta-exact' },
+        { kind: 'series', id: 1 },
+      ],
+      query: 'x',
+    })
+    expect(gridTitles(await viewAt('/?q=x'))).toEqual([
+      ['Zeta Exact', 'Alpha Weak'],
+    ])
+  })
+
+  it('preserves ranked order within Series and Books sections when seriesAndBooks is apart', async () => {
+    vi.mocked(library.search).mockResolvedValue({
+      series: [
+        series({ id: 2, title: 'Zeta Series' }),
+        series({ id: 1, title: 'Alpha Series' }),
+      ],
+      unfiled: [
+        work({ id: 4, slug: 'zeta-book', title: 'Zeta Book' }),
+        work({ id: 3, slug: 'alpha-book', title: 'Alpha Book' }),
+      ],
+      order: [
+        { kind: 'unfiled', slug: 'zeta-book' },
+        { kind: 'series', id: 2 },
+        { kind: 'unfiled', slug: 'alpha-book' },
+        { kind: 'series', id: 1 },
+      ],
+      query: 'x',
+    })
+    let apart!: HTMLElement
+    await act(async () => {
+      apart = mount(
+        <BrowsePrefsContext
+          value={{ ...browseModule.defaults, seriesAndBooks: 'apart' }}
+        >
+          {tree('/?q=x', twoLibraries)}
+        </BrowsePrefsContext>,
+      )
+    })
+    await settle()
+    expect(sectionsOf(apart)).toEqual([
+      { name: 'Series', titles: ['Zeta Series', 'Alpha Series'] },
+      { name: 'Books', titles: ['Zeta Book', 'Alpha Book'] },
     ])
   })
 

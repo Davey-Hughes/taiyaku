@@ -1,0 +1,330 @@
+{
+  "ranking": [
+    {
+      "name": "oshi-full-tier-ladder",
+      "query": "oshi",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "compact-midword", "title": "Kino - Shiori" },
+        { "id": "compact-boundary", "title": "Foo O - Shi" },
+        { "id": "compact-prefix", "title": "O - Shiori" },
+        { "id": "compact-exact", "title": "O - Shi" },
+        { "id": "literal-substring", "title": "Hoshi" },
+        { "id": "word-start", "title": "My Oshiete" },
+        { "id": "whole-word", "title": "My Oshi" },
+        { "id": "prefix", "title": "Oshiete" },
+        { "id": "word-prefix", "title": "[Oshi no Ko]" },
+        { "id": "exact", "title": "Oshi" }
+      ],
+      "expectedOrder": [
+        "exact",
+        "word-prefix",
+        "prefix",
+        "whole-word",
+        "word-start",
+        "literal-substring",
+        "compact-exact",
+        "compact-prefix",
+        "compact-boundary",
+        "compact-midword"
+      ]
+    },
+    {
+      "name": "oshi-multi-occurrence-whole-word",
+      "query": "oshi",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "word-start-only", "title": "My Oshiete" },
+        { "id": "multi-whole-word", "title": "My Oshiete Oshi" }
+      ],
+      "expectedOrder": ["multi-whole-word", "word-start-only"]
+    },
+    {
+      "name": "oshinoko-compact-tiers",
+      "query": "oshinoko",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "compact-midword", "title": "Hoshi no Ko" },
+        { "id": "compact-boundary", "title": "The [Oshi no Ko] Guide" },
+        { "id": "compact-prefix", "title": "[Oshi no Ko] Vol. 1" },
+        { "id": "compact-exact", "title": "[Oshi no Ko]" },
+        { "id": "word-prefix", "title": "Oshinoko Anthology" },
+        { "id": "exact", "title": "Oshinoko" }
+      ],
+      "expectedOrder": [
+        "exact",
+        "word-prefix",
+        "compact-exact",
+        "compact-prefix",
+        "compact-boundary",
+        "compact-midword"
+      ]
+    },
+    {
+      "name": "cjk-hanayome-tiers",
+      "query": "花嫁",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "compact-midword", "title": "五等分の花・嫁" },
+        { "id": "compact-exact", "title": "花・嫁" },
+        { "id": "literal-substring", "title": "五等分の花嫁" },
+        { "id": "prefix", "title": "花嫁の物語" },
+        { "id": "exact", "title": "花嫁" }
+      ],
+      "expectedOrder": [
+        "exact",
+        "prefix",
+        "literal-substring",
+        "compact-exact",
+        "compact-midword"
+      ]
+    },
+    {
+      "name": "multilingual-korean",
+      "query": "별빛도서관",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "compact-exact", "title": "별빛 도서관" },
+        { "id": "exact", "title": "별빛도서관" }
+      ],
+      "expectedOrder": ["exact", "compact-exact"]
+    },
+    {
+      "name": "multilingual-latin-cafe",
+      "query": "cafe",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "compact-exact", "title": "Ca - Fe" },
+        { "id": "literal-substring", "title": "Decafe" },
+        { "id": "whole-word", "title": "A Café" },
+        { "id": "word-prefix", "title": "Ｃａｆé de Paris" },
+        { "id": "exact", "title": "Café" }
+      ],
+      "expectedOrder": [
+        "exact",
+        "word-prefix",
+        "whole-word",
+        "literal-substring",
+        "compact-exact"
+      ]
+    },
+    {
+      "name": "punctuation-only-dash",
+      "query": "-",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "literal-substring", "title": "One-Two" },
+        { "id": "prefix", "title": "-Title" },
+        { "id": "exact", "title": "-" }
+      ],
+      "expectedOrder": ["exact", "prefix", "literal-substring"]
+    },
+    {
+      "name": "punctuation-only-percent",
+      "query": "%",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "literal-substring", "title": "100% Real" },
+        { "id": "prefix", "title": "%100" },
+        { "id": "exact", "title": "%" }
+      ],
+      "expectedOrder": ["exact", "prefix", "literal-substring"]
+    },
+    {
+      "name": "field-priority-with-aliases",
+      "query": "oshi",
+      "requiresAliases": true,
+      "candidates": [
+        {
+          "id": "author",
+          "title": "Unrelated",
+          "authors": ["Oshi Tanaka"]
+        },
+        {
+          "id": "volume-title",
+          "title": "Anthology",
+          "volumes": ["Oshi Special"]
+        },
+        {
+          "id": "series-alias",
+          "title": "【推しの子】",
+          "aliases": ["Oshi Guide"]
+        },
+        {
+          "id": "primary-title",
+          "title": "Oshi no Ko"
+        }
+      ],
+      "expectedOrder": [
+        "primary-title",
+        "series-alias",
+        "volume-title",
+        "author"
+      ]
+    },
+    {
+      "name": "field-priority-without-aliases",
+      "query": "oshi",
+      "requiresAliases": false,
+      "candidates": [
+        {
+          "id": "author",
+          "title": "Unrelated",
+          "authors": ["Oshi Tanaka"]
+        },
+        {
+          "id": "volume-title",
+          "title": "Anthology",
+          "volumes": ["Oshi Special"]
+        },
+        {
+          "id": "primary-title",
+          "title": "Oshi no Ko"
+        }
+      ],
+      "expectedOrder": ["primary-title", "volume-title", "author"]
+    },
+    {
+      "name": "tier-beats-field-priority",
+      "query": "oshi",
+      "requiresAliases": true,
+      "candidates": [
+        {
+          "id": "primary-compact-midword",
+          "title": "Kino - Shiori"
+        },
+        {
+          "id": "volume-literal",
+          "title": "Anthology",
+          "volumes": ["Hoshi"]
+        },
+        {
+          "id": "author-word-prefix",
+          "title": "Unrelated",
+          "authors": ["Oshi Tanaka"]
+        },
+        {
+          "id": "alias-exact",
+          "title": "【推しの子】",
+          "aliases": ["Oshi"]
+        }
+      ],
+      "expectedOrder": [
+        "alias-exact",
+        "author-word-prefix",
+        "volume-literal",
+        "primary-compact-midword"
+      ]
+    },
+    {
+      "name": "tier-beats-field-priority-local",
+      "query": "oshi",
+      "requiresAliases": false,
+      "candidates": [
+        {
+          "id": "primary-compact-midword",
+          "title": "Kino - Shiori"
+        },
+        {
+          "id": "volume-literal",
+          "title": "Anthology",
+          "volumes": ["Hoshi"]
+        },
+        {
+          "id": "author-word-prefix",
+          "title": "Unrelated",
+          "authors": ["Oshi Tanaka"]
+        }
+      ],
+      "expectedOrder": [
+        "author-word-prefix",
+        "volume-literal",
+        "primary-compact-midword"
+      ]
+    },
+    {
+      "name": "numeric-title-tiebreak-and-kind",
+      "query": "Vol",
+      "requiresAliases": false,
+      "candidates": [
+        { "id": "vol-1-10-series", "title": "Vol 1.10", "kind": "series" },
+        { "id": "vol-2-series", "title": "Vol 2", "kind": "series" },
+        { "id": "vol-1-5-unfiled", "title": "Vol 1.5", "kind": "unfiled" },
+        { "id": "vol-1-5-series", "title": "Vol 1.5", "kind": "series" }
+      ],
+      "expectedOrder": [
+        "vol-1-5-series",
+        "vol-1-5-unfiled",
+        "vol-1-10-series",
+        "vol-2-series"
+      ]
+    }
+  ],
+  "wireOrder": [
+    {
+      "name": "interleaved-series-and-unfiled",
+      "series": [
+        { "id": 1, "title": "Oshi no Ko" },
+        { "id": 2, "title": "Hoshi" }
+      ],
+      "unfiled": [
+        { "id": 10, "slug": "oshi-one-shot", "title": "Oshi" },
+        { "id": 11, "slug": "my-oshi", "title": "My Oshi" }
+      ],
+      "order": [
+        { "kind": "unfiled", "slug": "oshi-one-shot" },
+        { "kind": "series", "id": 1 },
+        { "kind": "unfiled", "slug": "my-oshi" },
+        { "kind": "series", "id": 2 }
+      ],
+      "expected": [
+        "unfiled:oshi-one-shot",
+        "series:1",
+        "unfiled:my-oshi",
+        "series:2"
+      ]
+    },
+    {
+      "name": "missing-order-fallback",
+      "series": [
+        { "id": 7, "title": "Zeta" },
+        { "id": 3, "title": "Alpha" }
+      ],
+      "unfiled": [
+        { "id": 20, "slug": "solo-b", "title": "Solo B" },
+        { "id": 15, "slug": "solo-a", "title": "Solo A" }
+      ],
+      "expected": [
+        "series:7",
+        "series:3",
+        "unfiled:solo-b",
+        "unfiled:solo-a"
+      ]
+    },
+    {
+      "name": "defensive-duplicates-unknowns-and-leftovers",
+      "series": [
+        { "id": 1, "title": "First" },
+        { "id": 2, "title": "Omitted Series" }
+      ],
+      "unfiled": [
+        { "id": 10, "slug": "first-book", "title": "First Book" },
+        { "id": 11, "slug": "omitted-book", "title": "Omitted Book" }
+      ],
+      "order": [
+        { "kind": "unfiled", "slug": "first-book" },
+        { "kind": "series", "id": 999 },
+        { "kind": "series", "id": 1 },
+        { "kind": "unfiled", "slug": "first-book" },
+        { "kind": "unfiled", "slug": "unknown-slug" },
+        { "kind": "series", "id": 1 }
+      ],
+      "expected": [
+        "unfiled:first-book",
+        "series:1",
+        "series:2",
+        "unfiled:omitted-book"
+      ]
+    }
+  ]
+}

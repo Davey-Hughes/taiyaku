@@ -797,6 +797,143 @@ struct LibrarySearchTests {
         #expect(search.presentation(for: request).items.isEmpty)
     }
 
+    @Test func upgradedServerOrderIsAuthoritativeAndInterleavesSeriesAndBooks() async throws {
+        let store = CatalogStore(database: try DatabaseManager.inMemory())
+        let server = Source(id: "srv", kind: .taiyaku, name: "Server")
+        try store.upsertSources([server])
+        try store.upsertCatalog(sourceID: server.id, series: [
+            Series(id: "srv:series:1", sourceID: server.id, title: "Oshi no Ko", updatedAt: Date(timeIntervalSince1970: 200)),
+            Series(id: "srv:unfiled:oshi-solo", sourceID: server.id, title: "Kino - Shiori", updatedAt: Date(timeIntervalSince1970: 100),
+                   itemKind: .book, standaloneVolumeID: "srv:work:oshi-solo"),
+        ], volumes: [])
+        let scope = LibraryScope.source(sourceID: server.id)
+        let request = LibrarySearch.Request(query: "oshi", scope: scope, dataVersion: 0)
+        let search = LibrarySearch(debounce: .zero)
+
+        await search.run(request, load: {
+            try LibrarySearchLookup(scope: scope, sources: [server], libraries: [], catalog: store)
+        }) { _, _ in
+            TaiyakuLibraryGridDTO(
+                series: [Self.hit(1)],
+                unfiled: [TaiyakuWorkCardDTO(id: 2, slug: "oshi-solo", title: "Kino - Shiori", aligned: false, pages: 1, opens: "jp", unread: true, editions: [])],
+                searchVersion: 2,
+                order: [.unfiled(slug: "oshi-solo"), .series(id: 1)]
+            )
+        }
+
+        #expect(search.presentation(for: request).items.map(\.id) == ["srv:unfiled:oshi-solo", "srv:series:1"])
+    }
+
+    @Test func unupgradedV2ServerWithoutOrderKeepsAuthoritativeMembershipAndLocalRank() async throws {
+        let store = CatalogStore(database: try DatabaseManager.inMemory())
+        let server = Source(id: "srv", kind: .taiyaku, name: "Server")
+        try store.upsertSources([server])
+        try store.upsertCatalog(sourceID: server.id, series: [
+            Series(id: "srv:series:1", sourceID: server.id, title: "Kino - Shiori", updatedAt: Date(timeIntervalSince1970: 400)),
+            Series(id: "srv:series:2", sourceID: server.id, title: "Oshi no Ko", updatedAt: Date(timeIntervalSince1970: 100)),
+            Series(id: "srv:series:3", sourceID: server.id, title: "AliasOnly", updatedAt: Date(timeIntervalSince1970: 300)),
+            Series(id: "srv:series:4", sourceID: server.id, title: "Oshi Out Of Scope", updatedAt: Date(timeIntervalSince1970: 500)),
+        ], volumes: [])
+        let scope = LibraryScope.source(sourceID: server.id)
+        let request = LibrarySearch.Request(query: "oshi", scope: scope, dataVersion: 0)
+        let search = LibrarySearch(debounce: .zero)
+
+        await search.run(request, load: {
+            try LibrarySearchLookup(scope: scope, sources: [server], libraries: [], catalog: store)
+        }) { _, _ in
+            TaiyakuLibraryGridDTO(
+                series: [Self.hit(3), Self.hit(1), Self.hit(2)],
+                unfiled: [],
+                searchVersion: 2
+            )
+        }
+
+        #expect(search.presentation(for: request).items.map(\.id) == ["srv:series:2", "srv:series:1", "srv:series:3"])
+    }
+
+    @Test func v2ServerWithEmptyOrderKeepsAuthoritativeMembershipAndLocalRank() async throws {
+        let store = CatalogStore(database: try DatabaseManager.inMemory())
+        let server = Source(id: "srv", kind: .taiyaku, name: "Server")
+        try store.upsertSources([server])
+        try store.upsertCatalog(sourceID: server.id, series: [
+            Series(id: "srv:series:1", sourceID: server.id, title: "Kino - Shiori", updatedAt: Date(timeIntervalSince1970: 400)),
+            Series(id: "srv:series:2", sourceID: server.id, title: "Oshi no Ko", updatedAt: Date(timeIntervalSince1970: 100)),
+            Series(id: "srv:series:3", sourceID: server.id, title: "AliasOnly", updatedAt: Date(timeIntervalSince1970: 300)),
+            Series(id: "srv:series:4", sourceID: server.id, title: "Oshi Out Of Scope", updatedAt: Date(timeIntervalSince1970: 500)),
+        ], volumes: [])
+        let scope = LibraryScope.source(sourceID: server.id)
+        let request = LibrarySearch.Request(query: "oshi", scope: scope, dataVersion: 0)
+        let search = LibrarySearch(debounce: .zero)
+
+        await search.run(request, load: {
+            try LibrarySearchLookup(scope: scope, sources: [server], libraries: [], catalog: store)
+        }) { _, _ in
+            TaiyakuLibraryGridDTO(
+                series: [Self.hit(3), Self.hit(1), Self.hit(2)],
+                unfiled: [],
+                searchVersion: 2,
+                order: []
+            )
+        }
+
+        #expect(search.presentation(for: request).items.map(\.id) == ["srv:series:2", "srv:series:1", "srv:series:3"])
+    }
+
+    @Test func localMatchKeepsBestRankAcrossSeriesAndVolumes() async throws {
+        let store = CatalogStore(database: try DatabaseManager.inMemory())
+        let local = Source(id: "local", kind: .local, name: "On Device")
+        try store.upsertSources([local])
+        try store.upsertCatalog(sourceID: local.id, series: [
+            Series(id: "local:promoted", sourceID: local.id, title: "Kino - Shiori", updatedAt: Date(timeIntervalSince1970: 1)),
+            Series(id: "local:literal", sourceID: local.id, title: "Hoshi", updatedAt: Date(timeIntervalSince1970: 2)),
+        ], volumes: [
+            Volume(id: "local:promoted:v1", sourceID: local.id, seriesID: "local:promoted", title: "Oshi"),
+        ])
+        let scope = LibraryScope.source(sourceID: local.id)
+        let request = LibrarySearch.Request(query: "oshi", scope: scope, dataVersion: 0)
+        let search = LibrarySearch(debounce: .zero)
+
+        await search.run(request, load: {
+            try LibrarySearchLookup(scope: scope, sources: [local], libraries: [], catalog: store)
+        }) { _, _ in nil }
+
+        #expect(search.presentation(for: request).items.map(\.id) == ["local:promoted", "local:literal"])
+    }
+
+    @Test func allLibrariesMultiSourcePreservesRankedOrderWithinEachSourceRow() async throws {
+        let store = CatalogStore(database: try DatabaseManager.inMemory())
+        let server = Source(id: "a", kind: .taiyaku, name: "Server")
+        let local = Source(id: "b", kind: .local, name: "On Device")
+        let sources = [server, local]
+        try store.upsertSources(sources)
+        try store.upsertCatalog(sourceID: server.id, series: [
+            Series(id: "a:series:1", sourceID: server.id, title: "Kino - Shiori", updatedAt: Date(timeIntervalSince1970: 40)),
+            Series(id: "a:series:2", sourceID: server.id, title: "Oshi no Ko", updatedAt: Date(timeIntervalSince1970: 10)),
+        ], volumes: [])
+        try store.upsertCatalog(sourceID: local.id, series: [
+            Series(id: "b:weak", sourceID: local.id, title: "Kino - Shiori", updatedAt: Date(timeIntervalSince1970: 30)),
+            Series(id: "b:strong", sourceID: local.id, title: "Oshi", updatedAt: Date(timeIntervalSince1970: 20)),
+        ], volumes: [])
+        let request = LibrarySearch.Request(query: "oshi", scope: .all, dataVersion: 0)
+        let search = LibrarySearch(debounce: .zero)
+
+        await search.run(request, load: {
+            try LibrarySearchLookup(scope: .all, sources: sources, libraries: [], catalog: store)
+        }) { _, _ in
+            TaiyakuLibraryGridDTO(
+                series: [Self.hit(2), Self.hit(1)],
+                unfiled: [],
+                searchVersion: 2,
+                order: [.series(id: 2), .series(id: 1)]
+            )
+        }
+
+        let rows = try #require(search.presentation(for: request).sourceRows(scope: .all, sources: sources))
+        #expect(rows.map(\.id) == ["a", "b"])
+        #expect(rows[0].items.map(\.id) == ["a:series:2", "a:series:1"])
+        #expect(rows[1].items.map(\.id) == ["b:strong", "b:weak"])
+    }
+
     nonisolated private static func hit(_ id: Int) -> TaiyakuSeriesCardDTO {
         TaiyakuSeriesCardDTO(id: id, title: "Canonical", works: 1, editions: 1, aligned: 0, added: 0, unread: 0)
     }
