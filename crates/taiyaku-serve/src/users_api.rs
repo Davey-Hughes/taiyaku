@@ -167,6 +167,17 @@ fn assembled(
     current_token: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let sessions = account::sessions_of(conn, account.id, current_token)?;
+    assembled_with_sessions(conn, account, can_log_in, &sessions)
+}
+
+/// Share key, grant and failure reads across callers that supply different
+/// session views (`sessions_of` for HTTP, hashed `live_sessions_of` for SSR).
+fn assembled_with_sessions(
+    conn: &rusqlite::Connection,
+    account: &Account,
+    can_log_in: bool,
+    sessions: &[SessionSummary],
+) -> Result<serde_json::Value, String> {
     let keys = account::keys_of(conn, account.id)?;
     let every_library = account::access_for(conn, account.id)
         .map_err(|e| format!("reading which libraries account {} sees: {e}", account.id))?
@@ -178,10 +189,31 @@ fn assembled(
         can_log_in,
         wrong_passwords,
         every_library,
-        &sessions,
+        sessions,
         &keys,
         &libraries,
     ))
+}
+
+/// Every account in [`list_users`]'s shape, carrying only live sessions whose
+/// ids are hashed with [`crate::session::document_session_id`] so a
+/// server-rendered document never hands stored token hashes to the renderer.
+/// `current` is matched against the raw stored hash before replacing `id`.
+pub(crate) fn document_users_body(
+    conn: &rusqlite::Connection,
+    current_token: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut users = Vec::new();
+    for (account, can_log_in) in account::list(conn)? {
+        let mut sessions = account::live_sessions_of(conn, account.id, current_token)?;
+        for session in &mut sessions {
+            session.id = crate::session::document_session_id(&session.id);
+        }
+        users.push(assembled_with_sessions(
+            conn, &account, can_log_in, &sessions,
+        )?);
+    }
+    Ok(serde_json::json!({ "users": users }))
 }
 
 /// `GET /api/library/users` — every account, with what C4 §4's screen shows
@@ -546,16 +578,10 @@ pub(crate) async fn delete_user(
 /// `DELETE /api/library/users/{id}/sessions/{sid}` — C4 §4's "a device was
 /// lost", for a browser.
 ///
-/// **`{sid}` is the token's sha256**, which is what
-/// [`taiyaku_library::account::SessionSummary::id`] already is and what that
-/// struct's own doc comment argues is safe to hand a browser: "it is what the
-/// server compares against, not what a client presents, and inverting it is the
-/// sha256 preimage problem."
-///
-/// **Scoped to `{id}`**, because [`account::revoke_session`] is: an id from
-/// one account's listing must not end another account's session. A session
-/// that is not this account's is a 404, the same answer as one that never
-/// existed — the route does not confirm that somebody else holds it.
+/// `{sid}` is the token's sha256 ([`SessionSummary::id`]) or a
+/// `document-<64 lowercase hex>` reference from [`document_users_body`],
+/// resolved only against live sessions of `{id}`. Scoped to `{id}` so another
+/// account's session answers 404, matching one that never existed.
 pub(crate) async fn revoke_session(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -568,6 +594,11 @@ pub(crate) async fn revoke_session(
 
     let revoked = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
+        let Some(sid) = crate::session::resolve_revocation_session_id(&conn, id, sid)
+            .map_err(UserAnswer::Failed)?
+        else {
+            return Ok(false);
+        };
         account::revoke_session(&conn, id, &sid).map_err(UserAnswer::Failed)
     })
     .await;

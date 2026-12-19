@@ -359,6 +359,41 @@ pub(crate) struct SeriesQuery {
     library: Option<i64>,
 }
 
+pub(crate) fn one_series_body(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+    administers: bool,
+    id: i64,
+    library: Option<i64>,
+) -> Result<Option<serde_json::Value>, (&'static str, String)> {
+    let Some((card, works)) =
+        browse::one_series(conn, &principal.access, principal.user_id, id, library)
+            .map_err(|why| ("the series", why))?
+    else {
+        return Ok(None);
+    };
+    let titles = taiyaku_library::librarydoc::series_titles(conn, card.id)
+        .map_err(|why| ("the series titles", why))?;
+    let mut series = series_json(&card);
+    if administers {
+        series["custom_cover"] = serde_json::json!(card.custom_cover_sha256.is_some());
+    }
+    series["titles"] = serde_json::json!(
+        titles
+            .iter()
+            .map(|t| serde_json::json!({
+                "title": t.title,
+                "kind": t.kind,
+                "primary": t.primary,
+            }))
+            .collect::<Vec<_>>()
+    );
+    Ok(Some(serde_json::json!({
+        "series": series,
+        "works": works.iter().map(work_json).collect::<Vec<_>>(),
+    })))
+}
+
 /// `GET /api/library/series/{id}` — one series and its works.
 ///
 /// **`series.titles` is on this response and on no other — O83.** Every title
@@ -384,11 +419,7 @@ pub(crate) async fn one_series(
     let administers = crate::session::administers(&extensions);
     on_the_library(state, "the series", move |conn| {
         match one_series_body(conn, &principal, administers, id, query.library) {
-            Ok(Some((series, works))) => Json(serde_json::json!({
-                "series": series,
-                "works": works,
-            }))
-            .into_response(),
+            Ok(Some(body)) => Json(body).into_response(),
             // **404 rather than 403 for a series the grant hides.** Telling an
             // unauthorised caller which ids are real is the enumeration this
             // project refuses elsewhere; `browse` answers `None` for both cases
@@ -398,39 +429,6 @@ pub(crate) async fn one_series(
         }
     })
     .await
-}
-
-pub(crate) fn one_series_body(
-    conn: &rusqlite::Connection,
-    principal: &Principal,
-    administers: bool,
-    id: i64,
-    library: Option<i64>,
-) -> Result<Option<(serde_json::Value, serde_json::Value)>, (&'static str, String)> {
-    let Some((card, works)) =
-        browse::one_series(conn, &principal.access, principal.user_id, id, library)
-            .map_err(|why| ("the series", why))?
-    else {
-        return Ok(None);
-    };
-    let titles = taiyaku_library::librarydoc::series_titles(conn, card.id)
-        .map_err(|why| ("the series titles", why))?;
-    let mut series = series_json(&card);
-    if administers {
-        series["custom_cover"] = serde_json::json!(card.custom_cover_sha256.is_some());
-    }
-    series["titles"] = serde_json::json!(
-        titles
-            .iter()
-            .map(|t| serde_json::json!({
-                "title": t.title,
-                "kind": t.kind,
-                "primary": t.primary,
-            }))
-            .collect::<Vec<_>>()
-    );
-    let works = serde_json::json!(works.iter().map(work_json).collect::<Vec<_>>());
-    Ok(Some((series, works)))
 }
 
 /// `GET /api/library/works/{slug}` — one work.

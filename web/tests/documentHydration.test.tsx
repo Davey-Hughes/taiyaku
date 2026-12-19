@@ -13,12 +13,20 @@ import {
 } from '../src/documentStart'
 import {
   ABOUT as aboutRead,
+  ACCEPTED_PROPOSALS,
+  BACKUPS,
   gridRead,
   homeRead,
   KEYS,
+  LIBRARIES,
   LIBRARY_STATUS,
+  OPEN_PROPOSALS,
+  ROOTS,
+  RULES,
   SESSIONS,
+  SPLIT_EDITIONS,
   seriesRead,
+  USERS,
   workCurationRead,
 } from '../src/pageReads'
 import { entryOf } from '../src/reads'
@@ -45,6 +53,8 @@ const start: Extract<DocumentStart, { page: 'library' }> = {
     panel: 'button',
     alwaysShowAligned: false,
     showFullGridTitles: false,
+    layout: 'grid',
+    editionSelector: true,
     theme: 'system',
     locale: 'en',
   },
@@ -88,13 +98,291 @@ const start: Extract<DocumentStart, { page: 'library' }> = {
   home: { continuing: [], added: [], read: [] },
 }
 
-async function documentAt(seed: DocumentStart): Promise<HTMLElement> {
-  window.history.replaceState(null, '', seed.url)
+const openProposals: Extract<
+  DocumentStart,
+  { page: 'proposals' }
+>['proposals'] = {
+  proposals: [
+    {
+      id: 42,
+      kind: 'edition-of',
+      subject_id: 10,
+      target_id: 1,
+      score: 3,
+      reason: 'Matches title and volume count',
+      state: 'open',
+      created_rule_id: null,
+      subject_title: 'Blue Sky EN',
+      target_title: 'Blue Sky',
+    },
+  ],
+  counts: { 'edition-of': 2 },
+}
+
+const seriesSeed: Extract<DocumentStart, { page: 'series' }> = {
+  version: 1,
+  page: 'series',
+  url: '/series/1?library=7&edition=en',
+  seriesId: 1,
+  library: 7,
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  series: {
+    series: {
+      id: 1,
+      title: 'Blue <Sky>',
+      works: 1,
+      editions: 2,
+      aligned: 1,
+      added: 1,
+      unread: 1,
+      cover: null,
+      titles: [{ title: 'Blue <Sky>', kind: 'english', primary: true }],
+    },
+    works: [
+      {
+        id: 21,
+        slug: 'blue-sky-1',
+        title: 'Volume One',
+        volume: 1,
+        aligned: true,
+        pages: 20,
+        editions: [
+          {
+            key: 'raw',
+            label: 'Japanese',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+          {
+            key: 'en',
+            label: 'English',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+        ],
+        opens: 'en',
+        unread: true,
+      },
+    ],
+  },
+}
+
+const proposalsSeed: Extract<DocumentStart, { page: 'proposals' }> = {
+  version: 1,
+  page: 'proposals',
+  url: '/proposals',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  proposals: openProposals,
+}
+
+const aboutSeed: Extract<DocumentStart, { page: 'about' }> = {
+  version: 1,
+  page: 'about',
+  url: '/about',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  catalogOrigin: 'https://catalog.example:9443',
+}
+
+const configRulesSeed: Extract<DocumentStart, { page: 'configRules' }> = {
+  version: 1,
+  page: 'configRules',
+  url: '/config/rules',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  openProposals,
+  rules: {
+    rules: [
+      {
+        id: 11,
+        ordinal: 1,
+        enabled: true,
+        root_id: 1,
+        kind: 'prefix',
+        pattern: 'Manga/',
+        match_on: 'path',
+        set_series: 'Blue Sky',
+        set_edition_key: 'raw',
+        set_kind: null,
+        set_language: 'ja',
+        note: 'Primary shelf rule',
+        kept_seed: false,
+      },
+    ],
+    complaints: [],
+  },
+  roots: {
+    roots: [
+      {
+        id: 1,
+        path: '/srv/manga',
+        edition_key: 'raw',
+        default_kind: null,
+        default_language: 'ja',
+        exclude_globs: null,
+        scan_interval_secs: null,
+        keeps_documents: false,
+        last_scan_at: null,
+        last_scan_status: null,
+        paused_at: null,
+        next_scan_at: null,
+      },
+    ],
+  },
+  acceptedProposals: {
+    proposals: [
+      {
+        id: 99,
+        kind: 'edition-of',
+        subject_id: 10,
+        target_id: 1,
+        score: 3,
+        reason: 'Accepted earlier',
+        state: 'accepted',
+        created_rule_id: 11,
+        subject_title: 'Blue Sky EN',
+        target_title: 'Blue Sky',
+      },
+    ],
+    counts: { 'edition-of': 1 },
+  },
+}
+
+const configUsersSeed: Extract<DocumentStart, { page: 'configUsers' }> = {
+  version: 1,
+  page: 'configUsers',
+  url: '/config/users',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  openProposals,
+  users: {
+    users: [
+      {
+        id: 5,
+        name: 'reader-one',
+        role: 'user',
+        can_download: true,
+        can_stream: true,
+        can_log_in: true,
+        wrong_passwords: 0,
+        wrong_password_alarm: false,
+        sessions: [],
+        keys: [],
+        every_library: false,
+        libraries: [{ id: 7, name: 'Manga' }],
+        can_stamp: false,
+      },
+    ],
+  },
+  libraries: [waitingLibrary],
+}
+
+const configBackupSeed: Extract<DocumentStart, { page: 'configBackup' }> = {
+  version: 1,
+  page: 'configBackup',
+  url: '/config/backup',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  openProposals,
+  backups: {
+    backups: [
+      {
+        name: 'taiyaku-20261218T120000Z.db',
+        bytes: 4096,
+        taken: '20261218T120000Z',
+      },
+    ],
+  },
+}
+
+const configSplitEditionsSeed: Extract<
+  DocumentStart,
+  { page: 'configSplitEditions' }
+> = {
+  version: 1,
+  page: 'configSplitEditions',
+  url: '/config/split-editions',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  openProposals,
+  splitEditions: {
+    editions: [
+      {
+        work: 'blue-sky-1',
+        title: 'Blue Sky Vol. 1',
+        edition: 'en',
+        pages: 20,
+        members: [
+          {
+            path: 'Blue Sky/01.cbz',
+            root: 1,
+            pages: 20,
+            directories: [{ root: 1, path: '/srv/manga', libraries: [7] }],
+          },
+        ],
+        libraries: [{ id: 7, name: 'Manga', members: 1, pages: 20 }],
+      },
+    ],
+  },
+}
+
+const emptyPreview = {
+  impact: {
+    series_before: 1,
+    series_after: 1,
+    series_merged: 0,
+    works_rehomed: 0,
+    works_orphaned: 0,
+    proposals_reopened: 0,
+    proposals_raised: 0,
+  },
+  rows: [],
+  rows_truncated: false,
+  overrides: [],
+}
+
+async function documentAt(
+  seed: DocumentStart,
+  historyState: unknown = null,
+): Promise<HTMLElement> {
+  window.history.replaceState(historyState, '', seed.url)
   const root = document.createElement('div')
   root.id = 'root'
   root.innerHTML = await renderDocument(seed)
   document.body.append(root)
   return root
+}
+
+function mountSeed(seed: DocumentStart): DocumentStart {
+  const script = document.createElement('script')
+  script.id = 'document-start'
+  script.type = 'application/json'
+  script.textContent = JSON.stringify(seed)
+  document.body.append(script)
+  const taken = takeDocumentStart()
+  expect(taken).toEqual(seed)
+  expect(script.isConnected).toBe(false)
+  return taken!
 }
 
 async function expireSession(root: HTMLElement) {
@@ -110,6 +398,7 @@ async function expireSession(root: HTMLElement) {
 afterEach(() => {
   document.body.replaceChildren()
   window.history.replaceState(null, '', '/')
+  localStorage.removeItem('taiyaku.prefs.browse')
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.useRealTimers()
@@ -373,6 +662,7 @@ it('hydrates_libraries_without_repeating_list_or_status', async () => {
     status: start.status,
     about: start.about,
     presentation: start.presentation,
+    openProposals,
     libraries: [waitingLibrary],
     scans: waitingLibraryScan,
   }
@@ -388,7 +678,7 @@ it('hydrates_libraries_without_repeating_list_or_status', async () => {
       return Response.json({ libraries: [{ ...waitingLibrary, works: 13 }] })
     }
     if (url.startsWith('/api/library/proposals?')) {
-      return Response.json({ proposals: [], counts: {} })
+      return Response.json(openProposals)
     }
     return new Response(null, { status: 401 })
   })
@@ -397,14 +687,12 @@ it('hydrates_libraries_without_repeating_list_or_status', async () => {
   const root = await documentAt(seed)
   const table = root.querySelector('table.config-table')
   expect(table?.textContent).toContain('Waiting for another job')
-  const script = document.createElement('script')
-  script.id = 'document-start'
-  script.type = 'application/json'
-  script.textContent = JSON.stringify(seed)
-  document.body.append(script)
-  const taken = takeDocumentStart()
-  expect(taken).toEqual(seed)
-  const client = await act(() => hydrateDocument(root, taken!))
+  expect(
+    root.querySelector('button[aria-label="More, 2 open proposals"] .count')
+      ?.textContent,
+  ).toBe('2')
+  const taken = mountSeed(seed)
+  const client = await act(() => hydrateDocument(root, taken))
   try {
     await land()
     expect(root.querySelector('table.config-table')).toBe(table)
@@ -412,6 +700,9 @@ it('hydrates_libraries_without_repeating_list_or_status', async () => {
     expect(initial).toContain(SCANS)
     expect(initial).not.toContain(list)
     expect(initial).not.toContain(STATUS)
+    expect(
+      initial.some((url) => url.startsWith('/api/library/proposals')),
+    ).toBe(false)
     expect(errors).not.toHaveBeenCalled()
 
     await act(async () => firstPoll.resolve())
@@ -419,6 +710,9 @@ it('hydrates_libraries_without_repeating_list_or_status', async () => {
     const refreshed = requests.mock.calls.map(([url]) => url)
     expect(refreshed.filter((url) => url === list)).toHaveLength(1)
     expect(refreshed.filter((url) => url === STATUS)).toHaveLength(1)
+    expect(
+      refreshed.filter((url) => url.startsWith('/api/library/proposals?')),
+    ).toHaveLength(1)
     expect(root.querySelector('table.config-table')).toBe(table)
     expect(table?.textContent).toContain('13 works')
     const polls = refreshed.filter((url) => url === SCANS).length
@@ -429,6 +723,7 @@ it('hydrates_libraries_without_repeating_list_or_status', async () => {
     await expireSession(root)
     expect(root.querySelector('table.config-table')).toBeNull()
     expect(location.pathname).toBe('/config/libraries')
+    expect(entryOf(OPEN_PROPOSALS)).toBeUndefined()
   } finally {
     await act(() => client.unmount())
   }
@@ -513,20 +808,75 @@ it.each([true, false])(
 
 it('discards_an_unusable_document_seed', () => {
   expect(takeDocumentStart()).toBeUndefined()
-  window.history.replaceState(null, '', start.url)
-  for (const text of [
-    '{',
-    'null',
-    JSON.stringify({ ...start, version: 2 }),
-    JSON.stringify({ ...start, page: 'account' }),
-    JSON.stringify({ ...start, url: '/' }),
-  ]) {
+  const cases: readonly [string, string][] = [
+    [start.url, '{'],
+    [start.url, 'null'],
+    [start.url, JSON.stringify({ ...start, version: 2 })],
+    [start.url, JSON.stringify({ ...start, page: 'account' })],
+    [start.url, JSON.stringify({ ...start, url: '/' })],
+    [start.url, JSON.stringify({ ...start, openProposals: null })],
+    [
+      start.url,
+      JSON.stringify({
+        ...start,
+        openProposals: { proposals: [], counts: [] },
+      }),
+    ],
+    [
+      seriesSeed.url,
+      JSON.stringify({ ...seriesSeed, seriesId: 0, url: '/series/0' }),
+    ],
+    [
+      seriesSeed.url,
+      JSON.stringify({ ...seriesSeed, series: { series: null, works: [] } }),
+    ],
+    [seriesSeed.url, JSON.stringify({ ...seriesSeed, library: -1 })],
+    [
+      proposalsSeed.url,
+      JSON.stringify({
+        ...proposalsSeed,
+        proposals: { proposals: null, counts: {} },
+      }),
+    ],
+    [aboutSeed.url, JSON.stringify({ ...aboutSeed, catalogOrigin: 42 })],
+    [
+      configRulesSeed.url,
+      JSON.stringify({
+        ...configRulesSeed,
+        rules: { rules: null, complaints: [] },
+      }),
+    ],
+    [
+      configRulesSeed.url,
+      JSON.stringify({
+        ...configRulesSeed,
+        acceptedProposals: { proposals: [], counts: null },
+      }),
+    ],
+    [
+      configUsersSeed.url,
+      JSON.stringify({ ...configUsersSeed, users: { users: null } }),
+    ],
+    [
+      configBackupSeed.url,
+      JSON.stringify({ ...configBackupSeed, backups: { backups: null } }),
+    ],
+    [
+      configSplitEditionsSeed.url,
+      JSON.stringify({
+        ...configSplitEditionsSeed,
+        splitEditions: { editions: null },
+      }),
+    ],
+  ]
+  for (const [url, text] of cases) {
+    window.history.replaceState(null, '', url)
     const seed = document.createElement('script')
     seed.id = 'document-start'
     seed.type = 'application/json'
     seed.textContent = text
     document.body.append(seed)
-    expect(takeDocumentStart()).toBeUndefined()
+    expect(takeDocumentStart(), `${url}: ${text}`).toBeUndefined()
     expect(seed.isConnected).toBe(false)
   }
 
@@ -703,88 +1053,59 @@ it('restores_a_protected_document_through_the_current_session', async () => {
   await expireSession(root)
 })
 
-it('hydrates_series_without_repeating_seeded_reads', async () => {
-  const seed: Extract<DocumentStart, { page: 'series' }> = {
-    version: start.version,
-    page: 'series',
-    url: '/series/12?library=7',
-    id: 12,
+it.each([
+  {
+    layout: 'grid' as const,
     library: 7,
-    account: { ...start.account, admin: true },
-    status: start.status,
-    about: start.about,
-    presentation: start.presentation,
-    series: {
-      id: 12,
-      title: 'Seeded Series',
-      works: 1,
-      editions: 1,
-      aligned: 0,
-      added: 1,
-      unread: 1,
-      cover: null,
-      custom_cover: false,
-      titles: [],
-    },
-    works: [
-      {
-        id: 2,
-        slug: 'seeded-v01',
-        title: 'Seeded Volume 1',
-        volume: 1,
-        aligned: false,
-        pages: 20,
-        editions: [
-          {
-            key: 'en',
-            label: 'English',
-            members: 1,
-            pages: 20,
-            missing: 0,
-            cover: null,
-          },
-        ],
-        opens: 'en',
-        unread: true,
-      },
-    ],
-    scans: { ended: 1, libraries: [] },
-  }
-  const requests = vi.fn(async (url: string) => {
-    if (url === SCANS) return Response.json({ ended: 1, libraries: [] })
-    if (url.startsWith('/api/library/proposals?')) {
-      return Response.json({ proposals: [], counts: {} })
+    url: '/series/1?library=7&edition=en',
+    bodySelector: 'ul.volumes',
+  },
+  {
+    layout: 'table' as const,
+    library: null,
+    url: '/series/1',
+    bodySelector: 'table.editions',
+  },
+])(
+  'hydrates_series_and_reconciles_back_without_repeating_reads ($layout)',
+  async ({ layout, library, url, bodySelector }) => {
+    const seed: Extract<DocumentStart, { page: 'series' }> = {
+      ...seriesSeed,
+      url,
+      library,
+      presentation: { ...start.presentation, layout },
     }
-    return new Response(null, { status: 401 })
-  })
-  vi.stubGlobal('fetch', requests)
-  const errors = vi.spyOn(console, 'error')
-  const root = await documentAt(seed)
-  // Simulate returning/F5 on a browser history entry with idx > 0:
-  window.history.replaceState({ idx: 3 }, '', seed.url)
-  const volumes = root.querySelector('.volumes')
-  expect(volumes).not.toBeNull()
-  expect(root.querySelector('.page-back')?.textContent).toContain('Library')
-
-  const client = await act(() => hydrateDocument(root, seed))
-  try {
-    await land()
-    expect(root.querySelector('.volumes')).toBe(volumes)
-    expect(errors).not.toHaveBeenCalled()
-    expect(
-      requests.mock.calls.filter(
-        ([url]) =>
-          url === '/api/library/series/12?library=7' ||
-          url === STATUS ||
-          url === '/api/about',
-      ),
-    ).toEqual([])
-    await expireSession(root)
-    expect(entryOf(seriesRead(12, 7))).toBeUndefined()
-  } finally {
-    await act(() => client.unmount())
-  }
-})
+    localStorage.setItem(
+      'taiyaku.prefs.browse',
+      JSON.stringify(seed.presentation),
+    )
+    const requests = vi.fn(async () => new Response(null, { status: 401 }))
+    vi.stubGlobal('fetch', requests)
+    const errors = vi.spyOn(console, 'error')
+    const root = await documentAt(seed, { idx: 2 })
+    const back = root.querySelector('.page-back')
+    const heading = root.querySelector('h1')
+    const body = root.querySelector(bodySelector)
+    expect(back?.textContent).toBe('Library')
+    expect(heading?.textContent).toBe('Blue <Sky>')
+    expect(body).not.toBeNull()
+    const taken = mountSeed(seed)
+    const client = await act(() => hydrateDocument(root, taken))
+    try {
+      await land()
+      expect(root.querySelector('.page-back')).toBe(back)
+      expect(root.querySelector('h1')).toBe(heading)
+      expect(root.querySelector(bodySelector)).toBe(body)
+      expect(back?.textContent).toBe('Back')
+      expect(requests).not.toHaveBeenCalled()
+      expect(errors).not.toHaveBeenCalled()
+      await expireSession(root)
+      expect(entryOf(seriesRead(1, library ?? undefined))).toBeUndefined()
+    } finally {
+      await act(() => client.unmount())
+    }
+  },
+)
 
 it('hydrates_work_curation_without_repeating_seeded_reads', async () => {
   const decodedSlug = 'kabushikigaisha-magi-lumière-v01'
@@ -847,13 +1168,12 @@ it('hydrates_work_curation_without_repeating_seeded_reads', async () => {
   })
   vi.stubGlobal('fetch', requests)
   const errors = vi.spyOn(console, 'error')
-  const root = await documentAt(seed)
-  window.history.replaceState({ idx: 3 }, '', seed.url)
+  const root = await documentAt(seed, { idx: 3 })
   const curation = root.querySelector('.work-curation')
   expect(curation).not.toBeNull()
   expect(root.querySelector('.work-curation .loading')).toBeNull()
-
-  const client = await act(() => hydrateDocument(root, seed))
+  const taken = mountSeed(seed)
+  const client = await act(() => hydrateDocument(root, taken))
   try {
     await land()
     expect(root.querySelector('.work-curation')).toBe(curation)
@@ -869,6 +1189,234 @@ it('hydrates_work_curation_without_repeating_seeded_reads', async () => {
     expect(root.querySelector('h1')?.textContent).toBe('Volume 1')
     await expireSession(root)
     expect(entryOf(workCurationRead(decodedSlug))).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_proposals_without_repeating_initial_reads', async () => {
+  const requests = vi.fn(async (url: string) =>
+    url === SCANS
+      ? Response.json({ ended: 0, libraries: [] })
+      : new Response(null, { status: 401 }),
+  )
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(proposalsSeed)
+  const container = root.querySelector('.proposals')
+  const heading = root.querySelector('h1')
+  expect(container?.textContent).toContain('Blue Sky EN')
+  expect(heading?.textContent).toContain('2 open')
+  expect(
+    root.querySelector('button[aria-label="More, 2 open proposals"] .count')
+      ?.textContent,
+  ).toBe('2')
+  const taken = mountSeed(proposalsSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('.proposals')).toBe(container)
+    expect(root.querySelector('h1')).toBe(heading)
+    expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
+      new Set([SCANS]),
+    )
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect(entryOf(OPEN_PROPOSALS)).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_about_with_catalog_origin_without_repeating_initial_reads', async () => {
+  const requests = vi.fn(async () => new Response(null, { status: 401 }))
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(aboutSeed)
+  const about = root.querySelector('.about')
+  const address = root.querySelector('.catalog-address-text')
+  expect(address?.textContent).toBe(
+    'https://catalog.example:9443/opds/v1.2/catalog',
+  )
+  expect(
+    root.querySelector('.catalog-address button')?.hasAttribute('disabled'),
+  ).toBe(true)
+  const taken = mountSeed(aboutSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('.about')).toBe(about)
+    expect(root.querySelector('.catalog-address-text')).toBe(address)
+    expect(address?.textContent).toBe(
+      'https://catalog.example:9443/opds/v1.2/catalog',
+    )
+    expect(requests).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect(entryOf(aboutRead)).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_config_rules_with_only_preview_post_and_unseeded_polls', async () => {
+  const previewUrl = '/api/library/rules/preview'
+  const deriveUrl = '/api/library/derive'
+  const requests = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === previewUrl && init?.method === 'POST') {
+      return Response.json(emptyPreview)
+    }
+    if (url === deriveUrl) {
+      return Response.json({ derive_running: false, job_held: false })
+    }
+    if (url === SCANS) {
+      return Response.json({ ended: 0, libraries: [] })
+    }
+    return new Response(null, { status: 401 })
+  })
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(configRulesSeed)
+  const editor = root.querySelector('.rule-editor')
+  const actions = root.querySelector('.editor-actions')
+  expect(editor?.textContent).toContain('Primary shelf rule')
+  expect(editor?.textContent).toContain('from a proposal')
+  expect(actions).not.toBeNull()
+  expect(
+    root.querySelector('button[aria-label="More, 2 open proposals"] .count')
+      ?.textContent,
+  ).toBe('2')
+  const taken = mountSeed(configRulesSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('.rule-editor')).toBe(editor)
+    expect(root.querySelector('.editor-actions')).toBe(actions)
+    const calls = requests.mock.calls.map(([url, init]) => ({
+      url,
+      method: init?.method ?? 'GET',
+    }))
+    const posts = calls.filter((call) => call.method !== 'GET')
+    expect(posts).toEqual([{ url: previewUrl, method: 'POST' }])
+    const gets = new Set(
+      calls.filter((call) => call.method === 'GET').map((call) => call.url),
+    )
+    expect(gets).toEqual(new Set([SCANS, deriveUrl]))
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect([
+      entryOf(RULES),
+      entryOf(ROOTS),
+      entryOf(ACCEPTED_PROPOSALS),
+      entryOf(OPEN_PROPOSALS),
+    ]).toEqual([undefined, undefined, undefined, undefined])
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_config_users_without_repeating_seeded_reads', async () => {
+  const requests = vi.fn(async (url: string) =>
+    url === SCANS
+      ? Response.json({ ended: 0, libraries: [] })
+      : new Response(null, { status: 401 }),
+  )
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(configUsersSeed)
+  const table = root.querySelector('table.config-table')
+  expect(table?.textContent).toContain('reader-one')
+  expect(
+    root.querySelector('button[aria-label="More, 2 open proposals"] .count')
+      ?.textContent,
+  ).toBe('2')
+  const taken = mountSeed(configUsersSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('table.config-table')).toBe(table)
+    expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
+      new Set([SCANS]),
+    )
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect([
+      entryOf(USERS),
+      entryOf(LIBRARIES),
+      entryOf(OPEN_PROPOSALS),
+    ]).toEqual([undefined, undefined, undefined])
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_config_backup_without_repeating_seeded_reads', async () => {
+  const requests = vi.fn(async (url: string) =>
+    url === SCANS
+      ? Response.json({ ended: 0, libraries: [] })
+      : new Response(null, { status: 401 }),
+  )
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(configBackupSeed)
+  const backup = root.querySelector('.backup')
+  const rows = root.querySelector('.backup-rows')
+  expect(rows?.textContent).toContain('taiyaku-20261218T120000Z.db')
+  expect(
+    root.querySelector('button[aria-label="More, 2 open proposals"] .count')
+      ?.textContent,
+  ).toBe('2')
+  const taken = mountSeed(configBackupSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('.backup')).toBe(backup)
+    expect(root.querySelector('.backup-rows')).toBe(rows)
+    expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
+      new Set([SCANS]),
+    )
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect([entryOf(BACKUPS), entryOf(OPEN_PROPOSALS)]).toEqual([
+      undefined,
+      undefined,
+    ])
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_config_split_editions_without_repeating_seeded_reads', async () => {
+  const requests = vi.fn(async (url: string) =>
+    url === SCANS
+      ? Response.json({ ended: 0, libraries: [] })
+      : new Response(null, { status: 401 }),
+  )
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(configSplitEditionsSeed)
+  const section = root.querySelector('.split-editions')
+  const table = root.querySelector('table.config-table')
+  expect(table?.textContent).toContain('Blue Sky Vol. 1')
+  expect(
+    root.querySelector('button[aria-label="More, 2 open proposals"] .count')
+      ?.textContent,
+  ).toBe('2')
+  const taken = mountSeed(configSplitEditionsSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('.split-editions')).toBe(section)
+    expect(root.querySelector('table.config-table')).toBe(table)
+    expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
+      new Set([SCANS]),
+    )
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect([entryOf(SPLIT_EDITIONS), entryOf(OPEN_PROPOSALS)]).toEqual([
+      undefined,
+      undefined,
+    ])
   } finally {
     await act(() => client.unmount())
   }

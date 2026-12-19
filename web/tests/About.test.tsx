@@ -398,6 +398,31 @@ describe('About', () => {
     ])
   })
 
+  it('renders the catalog address from catalogOrigin and reserves button room without a clipboard', async () => {
+    clipboardContext(false)
+    let host: HTMLElement | undefined
+    await act(async () => {
+      host = mount(
+        <MemoryRouter>
+          <About catalogOrigin="https://books.example" />
+        </MemoryRouter>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    if (!host) throw new Error('nothing mounted')
+    const address = fact(host, 'OPDS catalog')
+    expect(address.querySelector('code')?.textContent).toBe(
+      'https://books.example/opds/v1.2/catalog',
+    )
+    const placeholder = address.querySelector('button')
+    expect(placeholder).not.toBeNull()
+    expect(placeholder?.hasAttribute('disabled')).toBe(true)
+    expect(placeholder?.getAttribute('aria-hidden')).toBe('true')
+    expect(placeholder?.getAttribute('tabindex')).toBe('-1')
+    expect(placeholder?.textContent).toBe('Copy address')
+  })
+
   /**
    * **Each row is a format's name, the sentence under it and its version**,
    * read row by row, so a sentence drawn under another format's name fails

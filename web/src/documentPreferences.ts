@@ -16,6 +16,8 @@ type LibraryPresentation = Pick<
   | 'continueStrip'
   | 'panel'
   | 'alwaysShowAligned'
+  | 'layout'
+  | 'editionSelector'
 >
 
 export interface DocumentPresentation extends LibraryPresentation {
@@ -42,6 +44,11 @@ export function libraryPresentation(prefs: BrowsePrefs): LibraryPresentation {
         ? prefs.panel
         : defaults.panel,
     alwaysShowAligned: prefs.alwaysShowAligned === true,
+    layout: prefs.layout === 'table' ? 'table' : defaults.layout,
+    editionSelector:
+      typeof prefs.editionSelector === 'boolean'
+        ? prefs.editionSelector
+        : defaults.editionSelector,
   }
 }
 
@@ -61,7 +68,7 @@ export function readDocumentPreferences(): DocumentPresentation {
 /** The browser's stores remain authoritative; Rust sees only this display slice. */
 export function syncDocumentPreferences(): void {
   const json = JSON.stringify({
-    version: 1,
+    version: 2,
     origin: location.origin,
     ...readDocumentPreferences(),
   })

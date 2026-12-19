@@ -46,6 +46,62 @@ it('uses browser display defaults and leaves the app usable when cookies are blo
   expect(() => syncDocumentPreferences()).not.toThrow()
 })
 
+it('reads layout and editionSelector defaults and normalizes stored values', () => {
+  const storage = fakeStorage()
+  vi.stubGlobal('localStorage', storage)
+  expect(readDocumentPreferences()).toMatchObject({
+    layout: 'grid',
+    editionSelector: true,
+  })
+  storage.setItem(
+    'taiyaku.prefs.browse',
+    JSON.stringify({ layout: 'table', editionSelector: false }),
+  )
+  expect(readDocumentPreferences()).toMatchObject({
+    layout: 'table',
+    editionSelector: false,
+  })
+  storage.setItem(
+    'taiyaku.prefs.browse',
+    JSON.stringify({ layout: 'cards', editionSelector: 'yes' }),
+  )
+  expect(readDocumentPreferences()).toMatchObject({
+    layout: 'grid',
+    editionSelector: true,
+  })
+})
+
+it('writes a version 2 display cookie with layout and editionSelector', () => {
+  const storage = fakeStorage()
+  storage.setItem(
+    'taiyaku.prefs.browse',
+    JSON.stringify({ layout: 'table', editionSelector: false }),
+  )
+  vi.stubGlobal('localStorage', storage)
+  vi.stubGlobal('location', {
+    origin: 'https://books.example',
+    protocol: 'https:',
+  })
+  let written = ''
+  vi.stubGlobal('document', {
+    set cookie(value: string) {
+      written = value
+    },
+  })
+  syncDocumentPreferences()
+  const encoded = /^taiyaku_display=([\w-]+);/.exec(written)?.[1]
+  expect(encoded).toBeDefined()
+  const payload = JSON.parse(
+    Buffer.from(encoded!, 'base64url').toString('utf8'),
+  )
+  expect(payload).toMatchObject({
+    version: 2,
+    origin: 'https://books.example',
+    layout: 'table',
+    editionSelector: false,
+  })
+})
+
 describe('prefs', () => {
   it('returns the defaults when nothing is stored', () => {
     vi.stubGlobal('localStorage', fakeStorage())

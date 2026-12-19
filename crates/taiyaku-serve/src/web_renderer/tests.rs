@@ -7,7 +7,18 @@ const INDEX: &str = "<!DOCTYPE html><link rel=\"stylesheet\" href=\"/assets/Acco
 const BUILD_ID: &str = "8ef0b5800d6e2ba6efc2e0429c50903674c0d74ae6dd63deec87c44c95bbbfa4";
 const CSS: &str = "assets/Account-Bpq31sd9.css";
 const FIRST_CSS: &str = "assets/first-paint-5de625c3.css";
+const ROUTES_CONTRACT: &str = include_str!("../../../../docs/contracts/document-routes.json");
 const GUARDED_THEME: &str = include_str!("../../../../web/public/theme.js");
+
+fn contract_route_ids() -> Vec<String> {
+    let contract: serde_json::Value = serde_json::from_str(ROUTES_CONTRACT).unwrap();
+    contract["ssr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect()
+}
 
 struct Fixture {
     web: PathBuf,
@@ -34,17 +45,26 @@ impl Fixture {
             _temp: temp,
         };
         fs::write(&fixture.worker, b"").unwrap();
-        fixture.pair(2, CSS);
+        fixture.pair(3, CSS);
         fixture
     }
 
     fn pair(&self, version: u32, css: &str) {
+        let mut routes = serde_json::Map::new();
+        for id in contract_route_ids() {
+            let value = if id == "account" {
+                json!([css])
+            } else {
+                json!([])
+            };
+            routes.insert(id, value);
+        }
         fs::write(
             &self.metadata,
             json!({
                 "version": version,
                 "buildId": BUILD_ID,
-                "css": { "library": [], "account": [css], "config-libraries": [] },
+                "css": routes,
                 "historyGuard": { "version": 1, "themeSha256": digest(GUARDED_THEME.as_bytes()) },
                 "firstCss": { "original": CSS, "overlay": FIRST_CSS },
                 "titleFaces": [],
@@ -65,13 +85,19 @@ impl Fixture {
                      id=${{input#'{{"id":"'}}
                      id=${{id%%'"'*}}
                    }}
-                   printf '%s\n' '{{"version":2,"buildId":"{BUILD_ID}"}}'
+                   printf '%s\n' '{{"version":3,"buildId":"{BUILD_ID}"}}'
                    {script}"#,
             ),
         )
         .unwrap();
         WebRenderer::start(Pair::discover(&self.web).unwrap(), PathBuf::from("/bin/sh"))
     }
+}
+
+#[test]
+fn routes_match_document_routes_contract() {
+    let expected = contract_route_ids();
+    assert_eq!(ROUTES.as_slice(), expected.as_slice());
 }
 
 #[tokio::test]
@@ -98,6 +124,8 @@ async fn validates_paired_artifacts() {
     fixture.pair(1, CSS);
     assert!(WebRenderer::discover(&fixture.web).is_none());
     fixture.pair(2, CSS);
+    assert!(WebRenderer::discover(&fixture.web).is_none());
+    fixture.pair(3, CSS);
     fs::write(fixture.web.join(FIRST_CSS), "different CSS").unwrap();
     assert!(Pair::discover(&fixture.web).is_none());
     fs::write(fixture.web.join(FIRST_CSS), "body { color: red; }").unwrap();
@@ -148,9 +176,9 @@ fn requires_css_metadata_for_each_route() {
     let fixture = Fixture::new();
     let complete: serde_json::Value =
         serde_json::from_slice(&fs::read(&fixture.metadata).unwrap()).unwrap();
-    for route in ["account", "config-libraries", "library"] {
+    for route in contract_route_ids() {
         let mut incomplete = complete.clone();
-        incomplete["css"].as_object_mut().unwrap().remove(route);
+        incomplete["css"].as_object_mut().unwrap().remove(&route);
         fs::write(&fixture.metadata, incomplete.to_string()).unwrap();
         assert!(Pair::discover(&fixture.web).is_none(), "missing {route}");
     }
@@ -185,10 +213,10 @@ fn rejects_unsafe_or_missing_stylesheets() {
         "assets/Account-Bpq31sd9.css\"",
         "assets/missing-Bpq31sd9.css",
     ] {
-        fixture.pair(2, path);
+        fixture.pair(3, path);
         assert!(Pair::discover(&fixture.web).is_none(), "{path}");
     }
-    fixture.pair(2, CSS);
+    fixture.pair(3, CSS);
     #[cfg(unix)]
     {
         fs::remove_file(fixture.web.join(CSS)).unwrap();
@@ -311,23 +339,31 @@ async fn render(slot: RenderSlot) -> Result<String, RenderError> {
 #[cfg(unix)]
 #[tokio::test]
 async fn startup_requires_a_matching_handshake() {
-    let fixture = Fixture::new();
-    fs::write(
-        &fixture.worker,
-        r#"printf '%s\n' '{"version":2,"buildId":"wrong"}'
-           exec /bin/sleep 30"#,
-    )
-    .unwrap();
-    let renderer = WebRenderer::start(
-        Pair::discover(&fixture.web).unwrap(),
-        PathBuf::from("/bin/sh"),
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), reserve(&renderer))
-            .await
-            .is_err()
-    );
-    renderer.shutdown().await;
+    for handshake in [
+        r#"{"version":3,"buildId":"wrong"}"#.to_owned(),
+        format!(r#"{{"version":2,"buildId":"{BUILD_ID}"}}"#),
+    ] {
+        let fixture = Fixture::new();
+        fs::write(
+            &fixture.worker,
+            format!(
+                "printf '%s\\n' '{handshake}'\n\
+                 exec /bin/sleep 30"
+            ),
+        )
+        .unwrap();
+        let renderer = WebRenderer::start(
+            Pair::discover(&fixture.web).unwrap(),
+            PathBuf::from("/bin/sh"),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), reserve(&renderer))
+                .await
+                .is_err(),
+            "{handshake}"
+        );
+        renderer.shutdown().await;
+    }
 }
 
 #[cfg(unix)]

@@ -714,6 +714,16 @@ fn override_json(over: &preview::Override) -> serde_json::Value {
 
 // --- routes --------------------------------------------------------------
 
+pub(crate) fn rules_body(conn: &rusqlite::Connection) -> Result<serde_json::Value, String> {
+    let (rules, mut complaints) = rules::read(conn)?;
+    let (_engine, compile_complaints) = rules::Engine::compile(&rules);
+    complaints.extend(compile_complaints);
+    Ok(serde_json::json!({
+        "rules": rules_json(conn, &rules)?,
+        "complaints": complaints,
+    }))
+}
+
 /// `GET /api/library/rules` — every rule this library holds, in the order
 /// [`taiyaku_library::rules::Engine::load`] itself reads them, plus the
 /// complaints raised by any row whose `kind` or `match_on` no longer parses
@@ -732,13 +742,7 @@ pub(crate) async fn list_rules(
     }
     let built = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        let (rules, mut complaints) = rules::read(&conn).map_err(NoAnswer::Failed)?;
-        let (_engine, compile_complaints) = rules::Engine::compile(&rules);
-        complaints.extend(compile_complaints);
-        Ok::<_, NoAnswer>(serde_json::json!({
-            "rules": rules_json(&conn, &rules).map_err(NoAnswer::Failed)?,
-            "complaints": complaints,
-        }))
+        rules_body(&conn).map_err(NoAnswer::Failed)
     })
     .await;
 
@@ -1995,6 +1999,19 @@ pub(crate) fn roots_with_last_scan(
         .collect())
 }
 
+pub(crate) fn roots_body(
+    conn: &rusqlite::Connection,
+    waiting: &std::collections::HashSet<i64>,
+) -> Result<serde_json::Value, String> {
+    let roots = roots_with_last_scan(conn, waiting)?;
+    Ok(serde_json::json!({
+        "roots": roots
+            .iter()
+            .map(RootWithScan::json)
+            .collect::<Vec<_>>(),
+    }))
+}
+
 /// `GET /api/library/roots` — every scan root this library holds, oldest
 /// first ([`scan::roots`]'s own order).
 pub(crate) async fn list_roots(
@@ -2008,13 +2025,7 @@ pub(crate) async fn list_roots(
     let built = tokio::task::spawn_blocking(move || {
         let waiting = crate::scan_jobs::waiting_for_a_lock(&state);
         let conn = state.library.conn();
-        let roots = roots_with_last_scan(&conn, &waiting).map_err(AdminAnswer::Failed)?;
-        Ok::<_, AdminAnswer>(serde_json::json!({
-            "roots": roots
-                .iter()
-                .map(RootWithScan::json)
-                .collect::<Vec<_>>(),
-        }))
+        roots_body(&conn, &waiting).map_err(AdminAnswer::Failed)
     })
     .await;
 

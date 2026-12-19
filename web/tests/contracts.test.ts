@@ -18,6 +18,10 @@ import {
   SIDEBAR_HEADING,
   volumeCount,
 } from '../src/browseTerminology'
+import configSource from '../src/Config.tsx?raw'
+import { TABS } from '../src/config'
+import documentStartSource from '../src/documentStart.ts?raw'
+import { BOOK_READER_PATH, COMIC_READER_PATH } from '../src/keptPage'
 import { coverSources } from '../src/library'
 import { PAGE_TRANSITIONS } from '../src/modules/bookLayout'
 import {
@@ -33,11 +37,14 @@ import {
 } from '../src/positionSaves'
 import { connectUri } from '../src/qr'
 import { volumeWords } from '../src/readerTitle'
+import routeChunksSource from '../src/routeChunks.ts?raw'
+import routesSource from '../src/Routes.tsx?raw'
 import sidebarSource from '../src/Sidebar.tsx?raw'
 import bookCssSource from '../src/styles/book.css?raw'
 import libraryCssSource from '../src/styles/library.css?raw'
 import readerCssSource from '../src/styles/reader.css?raw'
 import tokensCssSource from '../src/styles/tokens.css?raw'
+import routeStabilitySource from './routeStability.browser.test.tsx?raw'
 
 type Rgb = readonly [number, number, number]
 
@@ -137,6 +144,251 @@ interface PositionSavesContract {
   }
   client: Array<RefusalCase & { name: string; action: RefusalAction }>
 }
+
+interface DocumentRoutesContract {
+  version: number
+  ssr: Array<{
+    id: string
+    page: string
+    path: string
+    entry: string
+    adminOnly: boolean
+    titleFonts: boolean
+    reads: string[]
+  }>
+  clientOnly: Array<{
+    path: string
+    reason: string
+  }>
+}
+
+const VALID_SSR_ENTRIES = new Set([
+  'index.html',
+  'src/Proposals.tsx',
+  'src/Account.tsx',
+  'src/About.tsx',
+  'src/Config.tsx',
+])
+
+function declaredRoutePaths(): string[] {
+  const pageRoutesBlock = /const PAGE_ROUTES\s*=\s*\(([\s\S]*?)\n\)/.exec(
+    routesSource,
+  )?.[1]
+  expect(pageRoutesBlock).toBeDefined()
+
+  const readerRoutesBlock = /const READER_ROUTES\s*=\s*\(([\s\S]*?)\n\)/.exec(
+    routesSource,
+  )?.[1]
+  expect(readerRoutesBlock).toBeDefined()
+
+  const configRoutesBlock = /<Routes>([\s\S]*?)<\/Routes>/.exec(
+    configSource,
+  )?.[1]
+  expect(configRoutesBlock).toBeDefined()
+
+  const routes = new Set<string>()
+  for (const [, rawPath] of (pageRoutesBlock ?? '').matchAll(
+    /<Route\b[^>]*\bpath="([^"]+)"/g,
+  )) {
+    if (rawPath === '*') continue
+    if (rawPath === '/config/*') {
+      expect(configRoutesBlock).toMatch(/<Route\b[^>]*\bindex\b/)
+      routes.add('/config')
+      for (const tab of TABS) {
+        routes.add(`/config/${tab.path}`)
+        if (tab.pages) routes.add(`/config/${tab.path}/*`)
+        if (tab.make !== undefined) routes.add(`/config/${tab.make}`)
+      }
+      for (const [, subPath] of (configRoutesBlock ?? '').matchAll(
+        /<Route\b[^>]*\bpath="([^"]+)"/g,
+      )) {
+        if (subPath !== '*') routes.add(`/config/${subPath}`)
+      }
+      continue
+    }
+    routes.add(rawPath)
+  }
+
+  const readerConstants: Record<string, string> = {
+    COMIC_READER_PATH,
+    BOOK_READER_PATH,
+  }
+  for (const [, literalPath, constantName] of (
+    readerRoutesBlock ?? ''
+  ).matchAll(/<Route\b[^>]*\bpath=(?:"([^"]+)"|\{([A-Z_]+)\})/g)) {
+    if (literalPath !== undefined) {
+      routes.add(literalPath)
+    } else if (constantName !== undefined) {
+      const resolved = readerConstants[constantName]
+      expect(
+        resolved,
+        `unmapped reader route constant: ${constantName}`,
+      ).toBeDefined()
+      routes.add(resolved)
+    }
+  }
+
+  return [...routes]
+}
+
+function stabilityShellPaths(): string[] {
+  const block =
+    /const SHELL_ROUTES\s*:\s*readonly ShellRouteSpec\[\]\s*=\s*\[([\s\S]*?)\n\]/.exec(
+      routeStabilitySource,
+    )?.[1]
+  expect(block).toBeDefined()
+  return [...(block ?? '').matchAll(/^\s{4}path:\s*'([^']+)'/gm)].map(
+    (m) => m[1],
+  )
+}
+
+function preloadLoaderByPage(): Map<string, string> {
+  const block =
+    /export function preloadDocumentRoute\([\s\S]*?\)\s*\{([\s\S]*?)\n\}/.exec(
+      routeChunksSource,
+    )?.[1]
+  expect(block).toBeDefined()
+  const handlers = new Map<string, string>()
+  let pending: string[] = []
+  for (const line of (block ?? '').split('\n')) {
+    const caseMatch = /case\s+'([^']+)'\s*:/.exec(line)
+    if (caseMatch) {
+      pending.push(caseMatch[1])
+      continue
+    }
+    const returnMatch = /return\s+(Lazy[A-Za-z]+)\.load\(\)/.exec(line)
+    if (returnMatch) {
+      for (const page of pending) handlers.set(page, returnMatch[1])
+      pending = []
+    }
+  }
+  return handlers
+}
+
+function documentStartFunctionBody(name: string): string {
+  const block = new RegExp(
+    `export function ${name}\\([\\s\\S]*?\\):[^{]*\\{([\\s\\S]*?)\\n\\}`,
+  ).exec(documentStartSource)?.[1]
+  expect(block, `missing ${name} body in documentStart.ts`).toBeDefined()
+  return block ?? ''
+}
+
+function expectedLoaderForEntry(entry: string): string {
+  const name = /^src\/([A-Za-z]+)\.tsx$/.exec(entry)?.[1]
+  expect(name, `unexpected ssr entry: ${entry}`).toBeDefined()
+  return `Lazy${name}`
+}
+
+describe('document-routes contract', () => {
+  it('has valid schema, unique identifiers, and exact parity with declared app routes', () => {
+    const contract = loadContract<DocumentRoutesContract>('document-routes')
+    expect(contract.version).toBe(1)
+    expect(contract.ssr.length).toBeGreaterThan(0)
+    expect(contract.clientOnly.length).toBeGreaterThan(0)
+
+    const ids = new Set<string>()
+    const pages = new Set<string>()
+    const paths = new Set<string>()
+
+    for (const route of contract.ssr) {
+      expect(route.id.length).toBeGreaterThan(0)
+      expect(route.page.length).toBeGreaterThan(0)
+      expect(route.path.startsWith('/')).toBe(true)
+      expect(VALID_SSR_ENTRIES.has(route.entry), route.id).toBe(true)
+      expect(typeof route.adminOnly).toBe('boolean')
+      expect(typeof route.titleFonts).toBe('boolean')
+      expect(Array.isArray(route.reads)).toBe(true)
+      expect(route.reads.length).toBeGreaterThan(0)
+
+      expect(ids.has(route.id), `duplicate ssr id: ${route.id}`).toBe(false)
+      expect(pages.has(route.page), `duplicate ssr page: ${route.page}`).toBe(
+        false,
+      )
+      expect(paths.has(route.path), `duplicate route path: ${route.path}`).toBe(
+        false,
+      )
+      ids.add(route.id)
+      pages.add(route.page)
+      paths.add(route.path)
+    }
+
+    for (const route of contract.clientOnly) {
+      expect(route.path.startsWith('/')).toBe(true)
+      expect(route.reason.length).toBeGreaterThan(0)
+      expect(paths.has(route.path), `duplicate route path: ${route.path}`).toBe(
+        false,
+      )
+      paths.add(route.path)
+    }
+
+    const declared = declaredRoutePaths()
+    for (const routePath of declared) {
+      expect(
+        paths.has(routePath),
+        `declared route missing from document-routes.json: ${routePath}`,
+      ).toBe(true)
+    }
+    for (const contractPath of paths) {
+      expect(
+        declared.includes(contractPath),
+        `orphan route in document-routes.json: ${contractPath}`,
+      ).toBe(true)
+    }
+  })
+
+  it('covers every top-level shell route in routeStability.browser.test.tsx', () => {
+    const contract = loadContract<DocumentRoutesContract>('document-routes')
+    const expectedShell = [
+      ...contract.ssr.map((route) =>
+        route.path.replace(':id', '1').replace(':slug', 'work-1'),
+      ),
+      '/about/licence',
+    ]
+    const covered = stabilityShellPaths()
+
+    for (const routePath of expectedShell) {
+      expect(
+        covered.includes(routePath),
+        `missing shell route in routeStability.browser.test.tsx: ${routePath}`,
+      ).toBe(true)
+    }
+    expect(covered).toHaveLength(expectedShell.length)
+  })
+
+  it('wires every ssr page in documentStart.ts and preloadDocumentRoute', () => {
+    const contract = loadContract<DocumentRoutesContract>('document-routes')
+    const preload = preloadLoaderByPage()
+    const isDocumentStartBody = documentStartFunctionBody('isDocumentStart')
+    const documentAnswersBody = documentStartFunctionBody('documentAnswers')
+
+    for (const route of contract.ssr) {
+      expect(
+        documentStartSource,
+        `missing page variant in documentStart.ts: ${route.page}`,
+      ).toContain(`page: '${route.page}'`)
+      expect(
+        isDocumentStartBody,
+        `missing validation branch in isDocumentStart: ${route.page}`,
+      ).toContain(`case '${route.page}':`)
+      expect(
+        documentAnswersBody,
+        `missing answer branch in documentAnswers: ${route.page}`,
+      ).toContain(`case '${route.page}':`)
+
+      if (route.entry === 'index.html') {
+        expect(
+          preload.has(route.page),
+          `entry-chunk route should not preload a lazy chunk: ${route.page}`,
+        ).toBe(false)
+      } else {
+        expect(
+          preload.get(route.page),
+          `preloadDocumentRoute mismatch for ${route.page}`,
+        ).toBe(expectedLoaderForEntry(route.entry))
+      }
+    }
+  })
+})
 
 function loadContract<T>(name: string): T {
   const path = fileURLToPath(

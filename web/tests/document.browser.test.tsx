@@ -11,6 +11,7 @@ import { inProgress, seriesCard } from './support/continueRow'
 import { BROWSE_KEY, homePage } from './support/homePage'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
 import { servedImages } from './support/servedImages'
+import { expectNoLayoutShift, whileSettling } from './support/steady'
 
 const presentation = {
   coverSize: 104,
@@ -19,6 +20,8 @@ const presentation = {
   continueStrip: true,
   alwaysShowAligned: false,
   showFullGridTitles: false,
+  layout: 'grid',
+  editionSelector: true,
   theme: 'system',
   locale: 'sv',
 } as const
@@ -51,6 +54,295 @@ const start = {
   scans: { ended: 0, libraries: [] },
   presentation,
 } satisfies DocumentStart & { presentation: typeof presentation }
+
+const openProposals: Extract<
+  DocumentStart,
+  { page: 'proposals' }
+>['proposals'] = {
+  proposals: [
+    {
+      id: 42,
+      kind: 'edition-of',
+      subject_id: 10,
+      target_id: 1,
+      score: 3,
+      reason: 'Matches title and volume count',
+      state: 'open',
+      created_rule_id: null,
+      subject_title: 'Blue Sky EN',
+      target_title: 'Blue Sky',
+    },
+  ],
+  counts: { 'edition-of': 2 },
+}
+
+const seriesSeed: Extract<DocumentStart, { page: 'series' }> = {
+  version: 1,
+  page: 'series',
+  url: '/series/1',
+  seriesId: 1,
+  library: null,
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation,
+  series: {
+    series: {
+      id: 1,
+      title: 'Blue Sky',
+      works: 1,
+      editions: 2,
+      aligned: 1,
+      added: 1,
+      unread: 1,
+      cover: null,
+      titles: [{ title: 'Blue Sky', kind: 'english', primary: true }],
+    },
+    works: [
+      {
+        id: 21,
+        slug: 'blue-sky-1',
+        title: 'Volume One',
+        volume: 1,
+        aligned: true,
+        pages: 20,
+        editions: [
+          {
+            key: 'raw',
+            label: 'Japanese',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+          {
+            key: 'en',
+            label: 'English',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+        ],
+        opens: 'en',
+        unread: true,
+      },
+    ],
+  },
+}
+
+const proposalsSeed: Extract<DocumentStart, { page: 'proposals' }> = {
+  version: 1,
+  page: 'proposals',
+  url: '/proposals',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation,
+  proposals: openProposals,
+}
+
+const configRulesSeed: Extract<DocumentStart, { page: 'configRules' }> = {
+  version: 1,
+  page: 'configRules',
+  url: '/config/rules',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation,
+  openProposals,
+  rules: {
+    rules: [
+      {
+        id: 11,
+        ordinal: 1,
+        enabled: true,
+        root_id: 1,
+        kind: 'prefix',
+        pattern: 'Manga/',
+        match_on: 'path',
+        set_series: 'Blue Sky',
+        set_edition_key: 'raw',
+        set_kind: null,
+        set_language: 'ja',
+        note: 'Primary shelf rule',
+        kept_seed: false,
+      },
+    ],
+    complaints: [],
+  },
+  roots: {
+    roots: [
+      {
+        id: 1,
+        path: '/srv/manga',
+        edition_key: 'raw',
+        default_kind: null,
+        default_language: 'ja',
+        exclude_globs: null,
+        scan_interval_secs: null,
+        keeps_documents: false,
+        last_scan_at: null,
+        last_scan_status: null,
+        paused_at: null,
+        next_scan_at: null,
+      },
+    ],
+  },
+  acceptedProposals: {
+    proposals: [
+      {
+        id: 99,
+        kind: 'edition-of',
+        subject_id: 10,
+        target_id: 1,
+        score: 3,
+        reason: 'Accepted earlier',
+        state: 'accepted',
+        created_rule_id: 11,
+        subject_title: 'Blue Sky EN',
+        target_title: 'Blue Sky',
+      },
+    ],
+    counts: { 'edition-of': 1 },
+  },
+}
+
+const configUsersSeed: Extract<DocumentStart, { page: 'configUsers' }> = {
+  version: 1,
+  page: 'configUsers',
+  url: '/config/users',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation,
+  openProposals,
+  users: {
+    users: [
+      {
+        id: 5,
+        name: 'reader-one',
+        role: 'user',
+        can_download: true,
+        can_stream: true,
+        can_log_in: true,
+        wrong_passwords: 0,
+        wrong_password_alarm: false,
+        sessions: [],
+        keys: [],
+        every_library: false,
+        libraries: [{ id: 1, name: 'Manga' }],
+        can_stamp: false,
+      },
+    ],
+  },
+  libraries: [waitingLibrary],
+}
+
+const configBackupSeed: Extract<DocumentStart, { page: 'configBackup' }> = {
+  version: 1,
+  page: 'configBackup',
+  url: '/config/backup',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation,
+  openProposals,
+  backups: {
+    backups: [
+      {
+        name: 'taiyaku-20261218T120000Z.db',
+        bytes: 4096,
+        taken: '20261218T120000Z',
+      },
+    ],
+  },
+}
+
+const configSplitEditionsSeed: Extract<
+  DocumentStart,
+  { page: 'configSplitEditions' }
+> = {
+  version: 1,
+  page: 'configSplitEditions',
+  url: '/config/split-editions',
+  account: { ...start.account, admin: true },
+  status: start.status,
+  about: start.about,
+  presentation,
+  openProposals,
+  splitEditions: {
+    editions: [
+      {
+        work: 'blue-sky-1',
+        title: 'Blue Sky Vol. 1',
+        edition: 'en',
+        pages: 20,
+        members: [
+          {
+            path: 'Blue Sky/01.cbz',
+            root: 1,
+            pages: 20,
+            directories: [{ root: 1, path: '/srv/manga', libraries: [1] }],
+          },
+        ],
+        libraries: [{ id: 1, name: 'Manga', members: 1, pages: 20 }],
+      },
+    ],
+  },
+}
+
+const emptyPreview = {
+  impact: {
+    series_before: 1,
+    series_after: 1,
+    series_merged: 0,
+    works_rehomed: 0,
+    works_orphaned: 0,
+    proposals_reopened: 0,
+    proposals_raised: 0,
+  },
+  rows: [],
+  rows_truncated: false,
+  overrides: [],
+}
+
+async function mountDocument(
+  seed: DocumentStart,
+  historyState: unknown = null,
+): Promise<HTMLElement> {
+  const previous = window.location.href
+  const previousPrefs = localStorage.getItem(BROWSE_KEY)
+  const size = [window.innerWidth, window.innerHeight] as const
+  onTestFinished(() => page.viewport(...size))
+  onTestFinished(() => {
+    history.replaceState(null, '', previous)
+    if (previousPrefs === null) localStorage.removeItem(BROWSE_KEY)
+    else localStorage.setItem(BROWSE_KEY, previousPrefs)
+  })
+  await page.viewport(1280, 800)
+  history.replaceState(historyState, '', seed.url)
+  localStorage.setItem(BROWSE_KEY, JSON.stringify(seed.presentation))
+  const root = document.createElement('div')
+  root.id = 'root'
+  root.setAttribute('data-protected-document', '')
+  root.innerHTML = await renderDocument(seed)
+  document.body.append(root)
+  onTestFinished(() => root.remove())
+  await document.fonts.ready
+  return root
+}
+
+function trackedJson(body: unknown, onRead: () => void): Response {
+  const response = Response.json(body)
+  const readJson = response.json.bind(response)
+  response.json = async () => {
+    const value = await readJson()
+    onRead()
+    return value
+  }
+  return response
+}
 
 function mirror() {
   const encoded = /(?:^|; )taiyaku_display=(ey[\w-]*)/.exec(
@@ -104,12 +396,14 @@ it('migrates_legacy_prefs_before_rendering_the_next_document', async () => {
   expect(host.querySelector('.grid-apart')).not.toBeNull()
   expect(host.querySelector('.continue')).toBeNull()
   expect(mirror()).toMatchObject({
-    version: 1,
+    version: 2,
     origin: window.location.origin,
     coverSize: 104,
     continueStrip: false,
     seriesAndBooks: 'apart',
     showFullGridTitles: false,
+    layout: 'grid',
+    editionSelector: true,
   })
   expect(mirror()).not.toHaveProperty('show')
   const html = await renderDocument({
@@ -478,14 +772,12 @@ it('keeps_the_configuration_libraries_table_on_hydration', async () => {
     status: start.status,
     about: start.about,
     presentation,
+    openProposals,
     libraries: [waitingLibrary],
     scans: waitingLibraryScan,
   }
   const reads = vi.fn(async (url: string) => {
     if (url === '/api/library/scans') return Response.json(seed.scans)
-    if (url.startsWith('/api/library/proposals?')) {
-      return Response.json({ proposals: [], counts: {} })
-    }
     return new Response(null, { status: 500 })
   })
   vi.stubGlobal('fetch', reads)
@@ -503,7 +795,384 @@ it('keeps_the_configuration_libraries_table_on_hydration', async () => {
     expect(urls).toContain('/api/library/scans')
     expect(urls).not.toContain('/api/library/libraries')
     expect(urls).not.toContain('/api/library/status')
+    expect(urls.some((url) => url.startsWith('/api/library/proposals'))).toBe(
+      false,
+    )
   } finally {
     await act(() => client.unmount())
+  }
+})
+
+it('updates_v2_display_cookie_when_series_layout_or_edition_selector_changes', async () => {
+  const reads = vi.fn(async () => new Response(null, { status: 500 }))
+  vi.stubGlobal('fetch', reads)
+  const root = await mountDocument(seriesSeed)
+  const client = await act(() => hydrateDocument(root, seriesSeed))
+  try {
+    await land()
+    expect(root.querySelector('ul.volumes')).not.toBeNull()
+    expect(root.querySelector('.edition-selector')).not.toBeNull()
+    await act(async () => {
+      await userEvent.click(page.getByRole('button', { name: 'View' }))
+    })
+    await act(async () => {
+      await userEvent.click(
+        page.getByRole('checkbox', { name: 'Edition selector' }),
+      )
+    })
+    expect(root.querySelector('.edition-selector')).toBeNull()
+    expect(mirror()).toMatchObject({
+      version: 2,
+      origin: window.location.origin,
+      layout: 'grid',
+      editionSelector: false,
+    })
+    await act(async () => {
+      await page
+        .getByRole('combobox', { name: 'Layout' })
+        .selectOptions('table')
+    })
+    expect(root.querySelector('table.editions')).not.toBeNull()
+    expect(mirror()).toMatchObject({
+      version: 2,
+      origin: window.location.origin,
+      layout: 'table',
+      editionSelector: false,
+    })
+    expect(reads).not.toHaveBeenCalled()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it.each([
+  { layout: 'grid' as const, bodySelector: 'ul.volumes' },
+  { layout: 'table' as const, bodySelector: 'table.editions' },
+])(
+  'hydrates_series_without_cls_when_back_reconciles ($layout)',
+  async ({ layout, bodySelector }) => {
+    const seed: Extract<DocumentStart, { page: 'series' }> = {
+      ...seriesSeed,
+      presentation: { ...presentation, layout },
+    }
+    const reads = vi.fn(async () => new Response(null, { status: 500 }))
+    vi.stubGlobal('fetch', reads)
+    const errors = vi.spyOn(console, 'error')
+    onTestFinished(() => errors.mockRestore())
+    const root = await mountDocument(seed, { idx: 2 })
+    const back = root.querySelector('.page-back')
+    const heading = root.querySelector('h1')
+    const body = root.querySelector(bodySelector)
+    expect(back?.textContent).toBe('Library')
+    expect(body).not.toBeNull()
+    let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+    let hydrated = false
+    try {
+      const run = await whileSettling({
+        label: `series-${layout}-hydration`,
+        read: () => ({
+          hydrated,
+          backText: root.querySelector('.page-back')?.textContent,
+        }),
+        action: async () => {
+          client = await hydrateDocument(root, seed)
+          hydrated = true
+        },
+        settled: (latest) => latest.hydrated && latest.backText === 'Back',
+      })
+      expectNoLayoutShift(run, 0.001)
+      expect(root.querySelector('.page-back')).toBe(back)
+      expect(root.querySelector('h1')).toBe(heading)
+      expect(root.querySelector(bodySelector)).toBe(body)
+      expect(reads).not.toHaveBeenCalled()
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      if (client) await act(() => client!.unmount())
+    }
+  },
+)
+
+it('hydrates_about_under_secure_clipboard_without_cls', async () => {
+  const writeText = vi.fn(async (_text: string) => {})
+  clipboardContext(true, { writeText })
+  const seed: Extract<DocumentStart, { page: 'about' }> = {
+    version: 1,
+    page: 'about',
+    url: '/about',
+    account: start.account,
+    status: start.status,
+    about: start.about,
+    presentation,
+    catalogOrigin: window.location.origin,
+  }
+  const reads = vi.fn(async () => new Response(null, { status: 500 }))
+  vi.stubGlobal('fetch', reads)
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => errors.mockRestore())
+  const root = await mountDocument(seed)
+  const about = root.querySelector('.about')
+  const address = root.querySelector('.catalog-address-text')
+  expect(
+    root.querySelector('.catalog-address button')?.hasAttribute('disabled'),
+  ).toBe(true)
+  let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+  let hydrated = false
+  try {
+    const run = await whileSettling({
+      label: 'about-hydration',
+      read: () => {
+        const button = root.querySelector<HTMLButtonElement>(
+          '.catalog-address button',
+        )
+        return {
+          hydrated,
+          enabled: button !== null && !button.disabled,
+        }
+      },
+      action: async () => {
+        client = await hydrateDocument(root, seed)
+        hydrated = true
+      },
+      settled: (latest) => latest.hydrated && latest.enabled,
+    })
+    expectNoLayoutShift(run, 0.001)
+    expect(root.querySelector('.about')).toBe(about)
+    expect(root.querySelector('.catalog-address-text')).toBe(address)
+    expect(reads).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
+  } finally {
+    if (client) await act(() => client!.unmount())
+  }
+})
+
+it('hydrates_proposals_without_cls_or_duplicate_reads', async () => {
+  let scansDone = false
+  const reads = vi.fn(async (url: string) =>
+    url === '/api/library/scans'
+      ? trackedJson({ ended: 0, libraries: [] }, () => {
+          scansDone = true
+        })
+      : new Response(null, { status: 500 }),
+  )
+  vi.stubGlobal('fetch', reads)
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => errors.mockRestore())
+  const root = await mountDocument(proposalsSeed)
+  const container = root.querySelector('.proposals')
+  const heading = root.querySelector('h1')
+  expect(container?.textContent).toContain('Blue Sky EN')
+  let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+  let hydrated = false
+  try {
+    const run = await whileSettling({
+      label: 'proposals-hydration',
+      read: () => ({ hydrated, scansDone }),
+      action: async () => {
+        client = await hydrateDocument(root, proposalsSeed)
+        hydrated = true
+      },
+      settled: (latest) => latest.hydrated && latest.scansDone,
+    })
+    expectNoLayoutShift(run, 0.001)
+    expect(root.querySelector('.proposals')).toBe(container)
+    expect(root.querySelector('h1')).toBe(heading)
+    expect(new Set(reads.mock.calls.map(([url]) => url))).toEqual(
+      new Set(['/api/library/scans']),
+    )
+    expect(errors).not.toHaveBeenCalled()
+  } finally {
+    if (client) await act(() => client!.unmount())
+  }
+})
+
+it('hydrates_config_rules_without_cls_or_seeded_get_reads', async () => {
+  let scansDone = false
+  let previewDone = false
+  let deriveDone = false
+  const reads = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/library/rules/preview' && init?.method === 'POST') {
+      return trackedJson(emptyPreview, () => {
+        previewDone = true
+      })
+    }
+    if (url === '/api/library/derive') {
+      return trackedJson({ derive_running: false, job_held: false }, () => {
+        deriveDone = true
+      })
+    }
+    if (url === '/api/library/scans') {
+      return trackedJson({ ended: 0, libraries: [] }, () => {
+        scansDone = true
+      })
+    }
+    return new Response(null, { status: 500 })
+  })
+  vi.stubGlobal('fetch', reads)
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => errors.mockRestore())
+  const root = await mountDocument(configRulesSeed)
+  const editor = root.querySelector('.rule-editor')
+  const actions = root.querySelector('.editor-actions')
+  expect(editor?.textContent).toContain('Primary shelf rule')
+  let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+  let hydrated = false
+  try {
+    const run = await whileSettling({
+      label: 'config-rules-hydration',
+      read: () => ({
+        hydrated,
+        scansDone,
+        previewDone,
+        deriveDone,
+        previewCommitted:
+          root.querySelector('.preview-body ul.impact') !== null,
+      }),
+      action: async () => {
+        client = await hydrateDocument(root, configRulesSeed)
+        hydrated = true
+      },
+      settled: (latest) =>
+        latest.hydrated &&
+        latest.scansDone &&
+        latest.previewDone &&
+        latest.deriveDone &&
+        latest.previewCommitted,
+    })
+    expectNoLayoutShift(run, 0.001)
+    expect(root.querySelector('.rule-editor')).toBe(editor)
+    expect(root.querySelector('.editor-actions')).toBe(actions)
+    const calls = reads.mock.calls.map(([url, init]) => ({
+      url,
+      method: init?.method ?? 'GET',
+    }))
+    expect(calls.filter((call) => call.method !== 'GET')).toEqual([
+      { url: '/api/library/rules/preview', method: 'POST' },
+    ])
+    expect(
+      new Set(
+        calls.filter((call) => call.method === 'GET').map((call) => call.url),
+      ),
+    ).toEqual(new Set(['/api/library/scans', '/api/library/derive']))
+    expect(errors).not.toHaveBeenCalled()
+  } finally {
+    if (client) await act(() => client!.unmount())
+  }
+})
+
+it('hydrates_config_users_without_cls_or_duplicate_reads', async () => {
+  let scansDone = false
+  const reads = vi.fn(async (url: string) =>
+    url === '/api/library/scans'
+      ? trackedJson({ ended: 0, libraries: [] }, () => {
+          scansDone = true
+        })
+      : new Response(null, { status: 500 }),
+  )
+  vi.stubGlobal('fetch', reads)
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => errors.mockRestore())
+  const root = await mountDocument(configUsersSeed)
+  const table = root.querySelector('table.config-table')
+  expect(table?.textContent).toContain('reader-one')
+  let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+  let hydrated = false
+  try {
+    const run = await whileSettling({
+      label: 'config-users-hydration',
+      read: () => ({ hydrated, scansDone }),
+      action: async () => {
+        client = await hydrateDocument(root, configUsersSeed)
+        hydrated = true
+      },
+      settled: (latest) => latest.hydrated && latest.scansDone,
+    })
+    expectNoLayoutShift(run, 0.001)
+    expect(root.querySelector('table.config-table')).toBe(table)
+    expect(new Set(reads.mock.calls.map(([url]) => url))).toEqual(
+      new Set(['/api/library/scans']),
+    )
+    expect(errors).not.toHaveBeenCalled()
+  } finally {
+    if (client) await act(() => client!.unmount())
+  }
+})
+
+it('hydrates_config_backup_without_cls_or_duplicate_reads', async () => {
+  let scansDone = false
+  const reads = vi.fn(async (url: string) =>
+    url === '/api/library/scans'
+      ? trackedJson({ ended: 0, libraries: [] }, () => {
+          scansDone = true
+        })
+      : new Response(null, { status: 500 }),
+  )
+  vi.stubGlobal('fetch', reads)
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => errors.mockRestore())
+  const root = await mountDocument(configBackupSeed)
+  const backup = root.querySelector('.backup')
+  const rows = root.querySelector('.backup-rows')
+  expect(rows?.textContent).toContain('taiyaku-20261218T120000Z.db')
+  let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+  let hydrated = false
+  try {
+    const run = await whileSettling({
+      label: 'config-backup-hydration',
+      read: () => ({ hydrated, scansDone }),
+      action: async () => {
+        client = await hydrateDocument(root, configBackupSeed)
+        hydrated = true
+      },
+      settled: (latest) => latest.hydrated && latest.scansDone,
+    })
+    expectNoLayoutShift(run, 0.001)
+    expect(root.querySelector('.backup')).toBe(backup)
+    expect(root.querySelector('.backup-rows')).toBe(rows)
+    expect(new Set(reads.mock.calls.map(([url]) => url))).toEqual(
+      new Set(['/api/library/scans']),
+    )
+    expect(errors).not.toHaveBeenCalled()
+  } finally {
+    if (client) await act(() => client!.unmount())
+  }
+})
+
+it('hydrates_config_split_editions_without_cls_or_duplicate_reads', async () => {
+  let scansDone = false
+  const reads = vi.fn(async (url: string) =>
+    url === '/api/library/scans'
+      ? trackedJson({ ended: 0, libraries: [] }, () => {
+          scansDone = true
+        })
+      : new Response(null, { status: 500 }),
+  )
+  vi.stubGlobal('fetch', reads)
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => errors.mockRestore())
+  const root = await mountDocument(configSplitEditionsSeed)
+  const section = root.querySelector('.split-editions')
+  const table = root.querySelector('table.config-table')
+  expect(table?.textContent).toContain('Blue Sky Vol. 1')
+  let client: Awaited<ReturnType<typeof hydrateDocument>> | undefined
+  let hydrated = false
+  try {
+    const run = await whileSettling({
+      label: 'config-split-editions-hydration',
+      read: () => ({ hydrated, scansDone }),
+      action: async () => {
+        client = await hydrateDocument(root, configSplitEditionsSeed)
+        hydrated = true
+      },
+      settled: (latest) => latest.hydrated && latest.scansDone,
+    })
+    expectNoLayoutShift(run, 0.001)
+    expect(root.querySelector('.split-editions')).toBe(section)
+    expect(root.querySelector('table.config-table')).toBe(table)
+    expect(new Set(reads.mock.calls.map(([url]) => url))).toEqual(
+      new Set(['/api/library/scans']),
+    )
+    expect(errors).not.toHaveBeenCalled()
+  } finally {
+    if (client) await act(() => client!.unmount())
   }
 })

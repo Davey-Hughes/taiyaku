@@ -762,6 +762,226 @@ async fn an_admin_revokes_one_session_and_not_another_accounts() {
     );
 }
 
+#[tokio::test]
+async fn document_users_body_hashes_live_session_ids_and_marks_current() {
+    use std::collections::BTreeSet;
+    use taiyaku_library::{account, credential};
+
+    let (router, state, _fixture) = test_support::router_over_a_single_scanned_work();
+    let admin = user_id(&state, "local");
+    let reader = a_reader(&router, &state).await;
+
+    let admin_current = credential::mint_token();
+    let admin_other = credential::mint_token();
+    let admin_expired = credential::mint_token();
+    let reader_live = credential::mint_token();
+
+    let raw_hashes = [
+        credential::token_sha256(&admin_current),
+        credential::token_sha256(&admin_other),
+        credential::token_sha256(&admin_expired),
+        credential::token_sha256(&reader_live),
+    ];
+
+    let (baseline_admin_sessions, body) = {
+        let conn = state.library.conn();
+        let baseline = account::live_sessions_of(&conn, admin, None)
+            .expect("baseline live sessions")
+            .len();
+        for (uid, token) in [
+            (admin, &admin_current),
+            (admin, &admin_other),
+            (admin, &admin_expired),
+            (reader, &reader_live),
+        ] {
+            account::open_session(&conn, uid, token, None, None).expect("opens session");
+        }
+        conn.execute(
+            "UPDATE session SET expires = datetime('now', '-1 day') WHERE token_sha256 = ?1",
+            [&raw_hashes[2]],
+        )
+        .expect("expires session");
+        let body = super::document_users_body(&conn, Some(&admin_current)).expect("builds body");
+        (baseline, body)
+    };
+
+    let http_body = get_json(&router, "/api/library/users").await;
+    let http_keys: BTreeSet<_> = http_body["users"][0]
+        .as_object()
+        .expect("http user object")
+        .keys()
+        .cloned()
+        .collect();
+
+    let users = body["users"].as_array().expect("users array");
+    let serialized = body.to_string();
+    for raw in &raw_hashes {
+        assert!(
+            !serialized.contains(raw),
+            "document body leaked raw token_sha256 {raw}"
+        );
+    }
+
+    let admin_row = users
+        .iter()
+        .find(|u| u["id"] == admin)
+        .expect("admin row present");
+    let doc_keys: BTreeSet<_> = admin_row
+        .as_object()
+        .expect("doc user object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(doc_keys, http_keys, "document and HTTP user shapes match");
+
+    let admin_sessions = admin_row["sessions"].as_array().expect("admin sessions");
+    assert_eq!(
+        admin_sessions.len(),
+        baseline_admin_sessions + 2,
+        "expired session must be omitted"
+    );
+    let expired_doc_id = crate::session::document_session_id(&raw_hashes[2]);
+    assert!(
+        admin_sessions.iter().all(|s| s["id"] != expired_doc_id),
+        "expired session hash must not appear in document body"
+    );
+
+    let expected_current = crate::session::document_session_id(&raw_hashes[0]);
+    let current_rows: Vec<_> = admin_sessions
+        .iter()
+        .filter(|s| s["current"] == true)
+        .collect();
+    assert_eq!(current_rows.len(), 1, "exactly one current session");
+    assert_eq!(current_rows[0]["id"], expected_current);
+
+    let reader_row = users
+        .iter()
+        .find(|u| u["id"] == reader)
+        .expect("reader row present");
+    let reader_sessions = reader_row["sessions"].as_array().expect("reader sessions");
+    assert_eq!(reader_sessions.len(), 1);
+    assert_eq!(reader_sessions[0]["current"], false);
+
+    for session in admin_sessions.iter().chain(reader_sessions.iter()) {
+        let id = session["id"].as_str().expect("string session id");
+        let digest = id.strip_prefix("document-").expect("document- prefix");
+        assert_eq!(digest.len(), 64, "hashed digest length: {id}");
+        assert!(
+            digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "lowercase hex digest: {id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_admin_revokes_one_session_by_document_id() {
+    use taiyaku_library::{account, credential};
+
+    let (router, state, _fixture) = test_support::router_over_a_single_scanned_work();
+    let reader = a_reader(&router, &state).await;
+    let admin = user_id(&state, "local");
+    let reader_live = credential::mint_token();
+    let reader_expired = credential::mint_token();
+    let admin_live = credential::mint_token();
+
+    let (reader_doc_sid, reader_expired_doc_sid) = {
+        let conn = state.library.conn();
+        account::open_session(&conn, reader, &reader_live, None, None).expect("reader session");
+        account::open_session(&conn, reader, &reader_expired, None, None).expect("expired session");
+        account::open_session(&conn, admin, &admin_live, None, None).expect("admin session");
+        conn.execute(
+            "UPDATE session SET expires = datetime('now', '-1 day') WHERE token_sha256 = ?1",
+            [credential::token_sha256(&reader_expired)],
+        )
+        .expect("expires session");
+
+        let body = super::document_users_body(&conn, None).expect("builds body");
+        let reader_row = body["users"]
+            .as_array()
+            .expect("users")
+            .iter()
+            .find(|u| u["id"] == reader)
+            .expect("reader row");
+        let sessions = reader_row["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        let live_id = sessions[0]["id"].as_str().expect("string id").to_owned();
+        let expired_id =
+            crate::session::document_session_id(&credential::token_sha256(&reader_expired));
+        (live_id, expired_id)
+    };
+
+    let bogus_zeroes = format!("document-{}", "0".repeat(64));
+    for (target_user, sid) in [
+        (admin, reader_doc_sid.as_str()),
+        (reader, bogus_zeroes.as_str()),
+        (reader, "document-invalid"),
+        (reader, reader_expired_doc_sid.as_str()),
+    ] {
+        let res = send_json(
+            &router,
+            Method::DELETE,
+            &format!("/api/library/users/{target_user}/sessions/{sid}"),
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "user={target_user} sid={sid}"
+        );
+    }
+
+    {
+        let conn = state.library.conn();
+        assert!(
+            account::session_owner(&conn, &reader_live)
+                .expect("reads")
+                .is_some(),
+            "rejected requests must leave the live reader session intact"
+        );
+        assert!(
+            account::session_owner(&conn, &admin_live)
+                .expect("reads")
+                .is_some(),
+            "rejected requests must leave the admin session intact"
+        );
+    }
+
+    let ok = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/library/users/{reader}/sessions/{reader_doc_sid}"),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+
+    let again = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/library/users/{reader}/sessions/{reader_doc_sid}"),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+
+    let conn = state.library.conn();
+    assert!(
+        account::session_owner(&conn, &reader_live)
+            .expect("reads")
+            .is_none(),
+        "the revoked session no longer resolves"
+    );
+    assert!(
+        account::session_owner(&conn, &admin_live)
+            .expect("reads")
+            .is_some(),
+        "the admin session is untouched"
+    );
+}
+
 /// The same shape for an API key, which is the credential an OPDS reader
 /// holds — the other half of "a device was lost".
 #[tokio::test]
