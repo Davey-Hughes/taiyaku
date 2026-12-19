@@ -99,6 +99,143 @@ pub fn library_of_root(conn: &Connection, root_id: i64) -> i64 {
     .unwrap_or_else(|e| panic!("directory {root_id} is in a library: {e}"))
 }
 
+/// The accounts, libraries and grants of
+/// `docs/contracts/library-arrangement.json`, by SQL: its reader granted
+/// exactly `visible`, and its other account holding the group the contract
+/// gives it, at the revision it gives, as [`plant_arrangement`] plants one.
+/// Each library holds one directory, numbered its id plus 100, at
+/// `/lib/<id>`.
+///
+/// # Panics
+///
+/// If the contract lacks one of those, a row cannot be written, or the reader
+/// would see every library.
+pub fn plant_arrangement_contract(
+    conn: &Connection,
+    contract: &serde_json::Value,
+    visible: &[i64],
+) {
+    let id = |value: &serde_json::Value| {
+        value
+            .as_i64()
+            .unwrap_or_else(|| panic!("an id in the arrangement contract: {value}"))
+    };
+    let reader = id(&contract["reader"]);
+    let other = id(&contract["other"]["account"]);
+    conn.execute(
+        "INSERT INTO user (id, name, password_hash, every_library)
+         VALUES (?1, 'reader', '!', 0), (?2, 'other', '!', 0)",
+        [reader, other],
+    )
+    .unwrap_or_else(|e| panic!("plants accounts {reader} and {other}: {e}"));
+    let libraries = contract["libraries"]
+        .as_array()
+        .expect("the arrangement contract's libraries");
+    for library in libraries {
+        let library_id = id(&library["id"]);
+        let name = library["name"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a library name: {library}"));
+        conn.execute(
+            "INSERT INTO library (id, name) VALUES (?1, ?2)",
+            rusqlite::params![library_id, name],
+        )
+        .unwrap_or_else(|e| panic!("plants library {library_id}: {e}"));
+        conn.execute(
+            "INSERT INTO root (id, path) VALUES (?1, ?2)",
+            rusqlite::params![library_id + 100, format!("/lib/{library_id}")],
+        )
+        .unwrap_or_else(|e| panic!("plants library {library_id}'s directory: {e}"));
+        link(conn, library_id, library_id + 100);
+    }
+    for &library_id in visible {
+        conn.execute(
+            "INSERT INTO user_library (user_id, library_id) VALUES (?1, ?2)",
+            [reader, library_id],
+        )
+        .unwrap_or_else(|e| panic!("grants library {library_id} to account {reader}: {e}"));
+    }
+    let group = &contract["other"]["group"];
+    plant_arrangement(
+        conn,
+        other,
+        &serde_json::json!({
+            "revision": contract["other"]["revision"],
+            "items": [{"kind": "group", "id": group["id"], "name": group["name"], "libraries": []}],
+        }),
+    );
+    let access = crate::account::access_for(conn, reader);
+    assert!(
+        matches!(access, Ok(crate::account::Access::Only { .. })),
+        "account {reader} sees only what it was granted: {access:?}"
+    );
+}
+
+/// `stored`, an arrangement as the arrangement contract writes one
+/// (`{revision, items}`), as account `user_id`'s rows by SQL: each item at its
+/// index in the top level, and each group's libraries at their index in it.
+/// Its highest group id is the last the account gave out, as a save of these
+/// groups leaves it, so a later save's new group takes the next.
+///
+/// # Panics
+///
+/// If `stored` is not that shape, or a row cannot be written.
+pub fn plant_arrangement(conn: &Connection, user_id: i64, stored: &serde_json::Value) {
+    fn place(conn: &Connection, user_id: i64, library: i64, group: Option<i64>, position: usize) {
+        let position = i64::try_from(position).expect("a position that fits a column");
+        conn.execute(
+            "INSERT INTO library_place (user_id, library_id, group_id, position)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![user_id, library, group, position],
+        )
+        .unwrap_or_else(|e| panic!("places library {library} for account {user_id}: {e}"));
+    }
+    let id = |value: &serde_json::Value| {
+        value
+            .as_i64()
+            .unwrap_or_else(|| panic!("an id in a stored arrangement: {value}"))
+    };
+    let items = stored["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a stored arrangement's items: {stored}"));
+    let last_group_id = items
+        .iter()
+        .filter(|item| item["kind"] == "group")
+        .map(|item| id(&item["id"]))
+        .max()
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO library_arrangement (user_id, revision, last_group_id) VALUES (?1, ?2, ?3)",
+        [user_id, id(&stored["revision"]), last_group_id],
+    )
+    .unwrap_or_else(|e| panic!("plants account {user_id}'s revision: {e}"));
+    for (position, item) in items.iter().enumerate() {
+        let item_id = id(&item["id"]);
+        match item["kind"].as_str() {
+            Some("group") => {
+                conn.execute(
+                    "INSERT INTO library_group (user_id, id, name, position) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        user_id,
+                        item_id,
+                        item["name"].as_str(),
+                        i64::try_from(position).expect("a position that fits a column")
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("plants group {item_id} for account {user_id}: {e}"));
+                let libraries = item["libraries"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a group's libraries: {item}"));
+                for (inside, library) in libraries.iter().enumerate() {
+                    place(conn, user_id, id(library), Some(item_id), inside);
+                }
+            }
+            Some("library") => place(conn, user_id, item_id, None, position),
+            kind => panic!("no item kind {kind:?}: {item}"),
+        }
+    }
+}
+
 /// One report a [`Recording`] was given: the step, the count done, the count
 /// of.
 pub type Report = (Step, u64, Option<u64>);

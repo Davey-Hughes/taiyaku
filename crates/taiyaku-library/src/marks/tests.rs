@@ -863,7 +863,7 @@ fn resolution_inside_the_write_snapshot_detects_replaced_targets() {
     let prepared = prepare(&conn, 1, None, &selection, Action::Read).expect("prepares the mark");
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
         .expect("takes the write snapshot");
-    let recheck = || resolve(&tx, 1, None, &selection, Action::Read, None);
+    let recheck = || resolve(&tx, 1, Scope::All, &selection, Action::Read, None);
     assert_eq!(recheck().unwrap(), prepared);
     tx.execute(
         "UPDATE work SET content_key = 'replacement' WHERE id = ?1",

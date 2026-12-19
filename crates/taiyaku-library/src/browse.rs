@@ -29,9 +29,9 @@
 //! no directory — every member of every imported work — has no row, and
 //! `EXISTS` over none is false, so that case needs no branch.
 //!
-//! A listing narrowed to one library reads the directories that library reaches
-//! and the grant allows in place of the grant, so a library's page lists what
-//! an account granted only that library would see.
+//! A listing narrowed to one library, or to a group's libraries together, reads
+//! the directories they reach and the grant allows in place of the grant, so a
+//! library's page lists what an account granted only that library would see.
 //!
 //! An **alignment** names two editions, so it survives only if *both* of them
 //! do — both inside the directories the listing reads, and both seen whole by
@@ -66,9 +66,9 @@
 //! statement**, and that is the whole rule: each function pushes its
 //! parameters in the order the fragments it splices appear in the SQL, reading
 //! left to right from the `SELECT` list. Every group a filter contributes is
-//! the grant's directories ([`Access::bound`]), and a narrowing to one library
-//! swaps the grant for its share of that library (see [`library_scope`])
-//! rather than adding a parameter of its own.
+//! the grant's directories ([`Access::bound`]), and a narrowing to a library or
+//! a group swaps the grant for its share of it (see [`library_scope`],
+//! [`group_scope`]) rather than adding a parameter of its own.
 
 // **Imported rather than written `std::collections::HashMap` inline, and that
 // is load-bearing for the mutation harness.** `cargo-mutants` replaces a
@@ -76,7 +76,7 @@
 // the short name, so with the path spelled out in full every such mutant would
 // fail to *compile* and be reported `unviable`, which is a zero-survivor result
 // that establishes nothing about the function.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension as _, params_from_iter};
 
@@ -644,16 +644,93 @@ pub fn library_scope(
     }))
 }
 
-/// The access a listing reads: the caller's, or [`LibraryScope::access`] for
-/// `library`. `None` means there is nothing to list.
-fn narrowed(
+/// What a listing is narrowed to: all the caller sees, one library, or one of
+/// `owner`'s groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Library(i64),
+    Group { owner: i64, id: i64 },
+}
+
+/// `None` lists all the caller sees and `Some(id)` one library, so a caller
+/// that narrows by library alone passes its `Option` as it is.
+impl From<Option<i64>> for Scope {
+    fn from(library: Option<i64>) -> Self {
+        library.map_or(Scope::All, Scope::Library)
+    }
+}
+
+/// One of an account's groups a listing is narrowed to: the libraries in it
+/// with a [`library_scope`], and the directories they reach together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupScope {
+    pub id: i64,
+    /// Ascending, without repeats.
+    pub libraries: Vec<i64>,
+    /// Ascending, without repeats, and never empty: see [`group_scope`].
+    pub dirs: Vec<i64>,
+}
+
+impl GroupScope {
+    /// The access a listing narrowed to this group reads, as
+    /// [`LibraryScope::access`] is for one library: one access over every
+    /// directory, so a series in two of the group's libraries is listed once.
+    #[must_use]
+    pub fn access(&self) -> Access {
+        Access::Only {
+            roots: self.dirs.clone(),
+            libraries: self.libraries.clone(),
+        }
+    }
+}
+
+/// `owner`'s group `group` as a listing narrows to it: the union of
+/// [`library_scope`] over its libraries (the spec's "A group's scope"), so a
+/// library in it this caller was not granted adds nothing, even where the
+/// grant reaches that library's directories through another.
+///
+/// **`None` for a group `owner` does not have**, whether or not another
+/// account has a group of that id, **and for one where no library has a
+/// scope**: never a scope with no directories, as [`library_scope`] answers.
+///
+/// # Errors
+///
+/// Returns an error if a query fails.
+pub fn group_scope(
     conn: &Connection,
     access: &Access,
-    library: Option<i64>,
-) -> Result<Option<Access>, String> {
-    match library {
-        None => Ok(Some(access.clone())),
-        Some(id) => Ok(library_scope(conn, access, id)?.map(|scope| scope.access())),
+    owner: i64,
+    group: i64,
+) -> Result<Option<GroupScope>, String> {
+    let Some(members) = crate::arrangement::group_libraries(conn, owner, group)? else {
+        return Ok(None);
+    };
+    let mut libraries = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for library in members {
+        if let Some(scope) = library_scope(conn, access, library)? {
+            libraries.insert(scope.id);
+            dirs.extend(scope.dirs);
+        }
+    }
+    Ok((!dirs.is_empty()).then(|| GroupScope {
+        id: group,
+        libraries: libraries.into_iter().collect(),
+        dirs: dirs.into_iter().collect(),
+    }))
+}
+
+/// The access a listing reads: the caller's, or the scope's
+/// ([`LibraryScope::access`], [`GroupScope::access`]). `None` means there
+/// is nothing to list.
+fn narrowed(conn: &Connection, access: &Access, scope: Scope) -> Result<Option<Access>, String> {
+    match scope {
+        Scope::All => Ok(Some(access.clone())),
+        Scope::Library(id) => Ok(library_scope(conn, access, id)?.map(|scope| scope.access())),
+        Scope::Group { owner, id } => {
+            Ok(group_scope(conn, access, owner, id)?.map(|group| group.access()))
+        }
     }
 }
 
@@ -837,9 +914,9 @@ const SERIES_TITLE: &str = "COALESCE(MAX(CASE WHEN st.is_primary = 1 THEN st.tit
 /// a correction leaves it alone, so a list sent with no primary would show text
 /// the correction may have removed.
 ///
-/// `library` narrows the listing to the directories that library reaches and
-/// the grant allows ([`library_scope`]); a library not granted, one with no
-/// directory, or one that does not exist lists nothing.
+/// `scope` narrows the listing to the directories a library or group reaches
+/// and the grant allows ([`library_scope`], [`group_scope`]); one with none
+/// left, or that does not exist, lists nothing.
 ///
 /// # Errors
 ///
@@ -848,11 +925,11 @@ pub fn series(
     conn: &Connection,
     access: &Access,
     user_id: i64,
-    library: Option<i64>,
+    scope: impl Into<Scope>,
 ) -> Result<Vec<SeriesCard>, String> {
     let _snapshot =
         crate::one_snapshot(conn).map_err(|e| format!("starting a read of series: {e}"))?;
-    let Some(listed) = narrowed(conn, access, library)? else {
+    let Some(listed) = narrowed(conn, access, scope.into())? else {
         return Ok(Vec::new());
     };
     series_cards(conn, &listed, access, user_id, None, None)
@@ -1636,12 +1713,13 @@ fn opens_by_work(
 
 /// One series and its works, or `None` if this caller cannot see it.
 ///
-/// **Narrowed by `library` as [`series`] is**, card and works alike, so the
+/// **Narrowed by `scope` as [`series`] is**, card and works alike, so the
 /// page a library's tile opens counts and lists what the tile counted (spec
 /// §3.6): a series can hold works under several libraries' directories. Each
 /// edition's files and pages are still the account's (`editions_by_work`). A
-/// library outside the grant, or holding nothing of the series, answers
-/// `None`, the answer for a series that does not exist.
+/// library outside the grant, a group the caller does not have, or either
+/// holding nothing of the series, answers `None`, the answer for a series that
+/// does not exist.
 ///
 /// # Errors
 ///
@@ -1651,11 +1729,11 @@ pub fn one_series(
     access: &Access,
     user_id: i64,
     id: i64,
-    library: Option<i64>,
+    scope: impl Into<Scope>,
 ) -> Result<Option<(SeriesCard, Vec<WorkCard>)>, String> {
     let _snapshot =
         crate::one_snapshot(conn).map_err(|e| format!("starting a read of a series: {e}"))?;
-    let Some(listed) = narrowed(conn, access, library)? else {
+    let Some(listed) = narrowed(conn, access, scope.into())? else {
         return Ok(None);
     };
     let series_id = format!("[{id}]");
@@ -1708,12 +1786,12 @@ pub(crate) struct WorkIdentity {
 pub(crate) fn marked_works(
     conn: &Connection,
     account: &Access,
-    library: Option<i64>,
+    scope: Scope,
     works: &[i64],
     series: &[i64],
     require_series_match: bool,
 ) -> Result<Option<BTreeMap<i64, WorkIdentity>>, String> {
-    let Some(listed) = narrowed(conn, account, library)? else {
+    let Some(listed) = narrowed(conn, account, scope)? else {
         return Ok(None);
     };
     let editions = listed_editions(&listed);
@@ -1919,11 +1997,11 @@ fn filed_in(conn: &Connection, work_id: i64) -> Result<Option<SeriesRef>, String
 /// imported member has no `member_root` row, so no grant's `EXISTS` finds one.
 /// That is §5.1's rule applying unchanged, not a second one.
 ///
-/// **A library narrowing leaves every imported work out of this, by that same
-/// rule rather than a new one.** An imported member has no `member_root` row,
-/// and the narrowed directory list is never empty ([`library_scope`]), so the
-/// clause excludes every imported work: an imported work is in no library, and
-/// asking for a library asks for what is in it.
+/// **A library or group narrowing leaves every imported work out of this, by
+/// that same rule.** An imported member has no `member_root` row, and the
+/// narrowed directory list is never empty ([`library_scope`], [`group_scope`]),
+/// so the clause excludes every imported work: an imported work is in no
+/// library, and asking for a library or a group asks for what is in it.
 ///
 /// # Errors
 ///
@@ -1932,9 +2010,9 @@ pub fn unfiled(
     conn: &Connection,
     access: &Access,
     user_id: i64,
-    library: Option<i64>,
+    scope: impl Into<Scope>,
 ) -> Result<Vec<WorkCard>, String> {
-    let Some(listed) = narrowed(conn, access, library)? else {
+    let Some(listed) = narrowed(conn, access, scope.into())? else {
         return Ok(Vec::new());
     };
     unfiled_cards(conn, &listed, access, user_id, None, None)
@@ -2010,12 +2088,12 @@ pub fn home(
     conn: &Connection,
     access: &Access,
     user_id: i64,
-    library: Option<i64>,
+    scope: impl Into<Scope>,
 ) -> Result<Home, String> {
     // Classification and card hydration must see the same progress rows.
     let _snapshot =
         crate::one_snapshot(conn).map_err(|e| format!("starting a read of Home: {e}"))?;
-    let Some(listed) = narrowed(conn, access, library)? else {
+    let Some(listed) = narrowed(conn, access, scope.into())? else {
         return Ok(Home {
             continuing: Vec::new(),
             added: Vec::new(),
@@ -2617,7 +2695,8 @@ pub struct Status {
 }
 
 /// The libraries this caller may see, each with whether it has been scanned,
-/// ordered by name (`COLLATE NOCASE`) and then by id.
+/// by name (`COLLATE NOCASE`), then id: as OPDS lists them, and as unplaced
+/// libraries end an arrangement. The sidebar's order is [`crate::arrangement`]'s.
 ///
 /// A library is listed when it has a directory and the caller was granted it
 /// ([`Access::grants`]), which for [`Access::Every`] is every library with a

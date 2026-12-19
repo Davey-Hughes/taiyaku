@@ -1,0 +1,102 @@
+{
+  "libraries": [
+    {"id": 11, "name": "Volumes"},
+    {"id": 12, "name": "Raw"},
+    {"id": 13, "name": "Literature"},
+    {"id": 14, "name": "Light Novels"},
+    {"id": 15, "name": "comics"},
+    {"id": 16, "name": "Poetry"}
+  ],
+  "reader": 7,
+  "other": {"account": 8, "revision": 1, "group": {"id": 9, "name": "Theirs"}},
+  "arrangements": [
+    {
+      "case": "nothing stored: every library at the top level, by name with ASCII case folded",
+      "visible": [11, 12, 13, 14, 15, 16],
+      "stored": null,
+      "expect": {
+        "revision": 0,
+        "items": [{"kind":"library","id":15}, {"kind":"library","id":14}, {"kind":"library","id":13}, {"kind":"library","id":16}, {"kind":"library","id":12}, {"kind":"library","id":11}],
+        "libraries": [15, 14, 13, 16, 12, 11]
+      }
+    },
+    {
+      "case": "groups kept in place, unplaced libraries at the end by name",
+      "visible": [11, 12, 13, 14, 15, 16],
+      "stored": {"revision": 4, "items": [{"kind":"group","id":7,"name":"Manga","libraries":[11,12]}, {"kind":"library","id":15}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}]},
+      "expect": {
+        "revision": 4,
+        "items": [{"kind":"group","id":7,"name":"Manga","libraries":[11,12]}, {"kind":"library","id":15}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}, {"kind":"library","id":14}, {"kind":"library","id":16}],
+        "libraries": [11, 12, 15, 13, 14, 16]
+      }
+    },
+    {
+      "case": "a hidden library is left out, wherever it was placed",
+      "visible": [11, 13, 14, 15],
+      "stored": {"revision": 4, "items": [{"kind":"group","id":7,"name":"Manga","libraries":[11,12]}, {"kind":"library","id":16}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}]},
+      "expect": {
+        "revision": 4,
+        "items": [{"kind":"group","id":7,"name":"Manga","libraries":[11]}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}, {"kind":"library","id":15}, {"kind":"library","id":14}],
+        "libraries": [11, 13, 15, 14]
+      }
+    },
+    {
+      "case": "an empty group, and a group whose libraries are all hidden, are kept (the sidebars leave both out)",
+      "visible": [11, 12, 13, 14, 15],
+      "stored": {"revision": 2, "items": [{"kind":"group","id":9,"name":"Later","libraries":[]}, {"kind":"library","id":11}, {"kind":"group","id":10,"name":"Poems","libraries":[16]}]},
+      "expect": {
+        "revision": 2,
+        "items": [{"kind":"group","id":9,"name":"Later","libraries":[]}, {"kind":"library","id":11}, {"kind":"group","id":10,"name":"Poems","libraries":[]}, {"kind":"library","id":15}, {"kind":"library","id":14}, {"kind":"library","id":13}, {"kind":"library","id":12}],
+        "libraries": [11, 15, 14, 13, 12]
+      }
+    }
+  ],
+  "saves": {
+    "visible": [11, 12, 13, 14, 15],
+    "stored": {"revision": 4, "items": [{"kind":"group","id":7,"name":"Manga","libraries":[11,12]}, {"kind":"library","id":15}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13,16]}]},
+    "new_ids": "a new group takes the next id above the highest its account has given out, and a stored arrangement has given out ids up to its highest stored group id: the reader's first new group here is 9, after Ebooks' 8, whatever ids account 8 has given out",
+    "current": {"revision": 4, "items": [{"kind":"group","id":7,"name":"Manga","libraries":[11,12]}, {"kind":"library","id":15}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}, {"kind":"library","id":14}]},
+    "cases": [
+      {"case": "a rename with white space trimmed, a new empty group, a reorder and a move", "code": 200,
+       "save": {"base": 4, "items": [{"kind":"group","id":8,"name":"\u3000Books ","libraries":[13,14]}, {"kind":"group","name":"Later","libraries":[]}, {"kind":"library","id":15}, {"kind":"group","id":7,"name":"Manga","libraries":[12,11]}]},
+       "answer": {"revision": 5, "items": [{"kind":"group","id":8,"name":"Books","libraries":[13,14]}, {"kind":"group","id":9,"name":"Later","libraries":[]}, {"kind":"library","id":15}, {"kind":"group","id":7,"name":"Manga","libraries":[12,11]}]}},
+      {"case": "a group left out is deleted and its libraries go to the end", "code": 200,
+       "save": {"base": 4, "items": [{"kind":"library","id":12}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}]},
+       "answer": {"revision": 5, "items": [{"kind":"library","id":12}, {"kind":"group","id":8,"name":"Ebooks","libraries":[13]}, {"kind":"library","id":15}, {"kind":"library","id":14}, {"kind":"library","id":11}]}},
+      {"case": "two groups swap names", "code": 200,
+       "save": {"base": 4, "items": [{"kind":"group","id":7,"name":"Ebooks","libraries":[11,12]}, {"kind":"library","id":15}, {"kind":"group","id":8,"name":"Manga","libraries":[13]}]},
+       "answer": {"revision": 5, "items": [{"kind":"group","id":7,"name":"Ebooks","libraries":[11,12]}, {"kind":"library","id":15}, {"kind":"group","id":8,"name":"Manga","libraries":[13]}, {"kind":"library","id":14}]}},
+      {"case": "a name of a hundred characters, and names that differ only outside ASCII", "code": 200,
+       "save": {"base": 4, "items": [{"kind":"group","name":"ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ","libraries":[]}, {"kind":"group","name":"Äpfel","libraries":[]}, {"kind":"group","name":"äpfel","libraries":[11]}]},
+       "answer": {"revision": 5, "items": [{"kind":"group","id":9,"name":"ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ","libraries":[]}, {"kind":"group","id":10,"name":"Äpfel","libraries":[]}, {"kind":"group","id":11,"name":"äpfel","libraries":[11]}, {"kind":"library","id":15}, {"kind":"library","id":14}, {"kind":"library","id":13}, {"kind":"library","id":12}]}},
+      {"case": "a stale base", "code": 409, "save": {"base": 3, "items": [{"kind":"library","id":11}]}, "answer": "current"},
+      {"case": "a library that no longer exists", "code": 409, "save": {"base": 4, "items": [{"kind":"library","id":99}]}, "answer": "current"},
+      {"case": "a library the account cannot see", "code": 409, "save": {"base": 4, "items": [{"kind":"library","id":16}]}, "answer": "current"},
+      {"case": "a library placed twice", "code": 400, "save": {"base": 4, "items": [{"kind":"library","id":11}, {"kind":"group","name":"More","libraries":[11]}]}, "answer": "library 11 is placed more than once"},
+      {"case": "a group listed twice", "code": 400, "save": {"base": 4, "items": [{"kind":"group","id":7,"name":"Manga","libraries":[]}, {"kind":"group","id":7,"name":"Again","libraries":[]}]}, "answer": "group 7 is listed more than once"},
+      {"case": "an id this account has no group under, though another account has", "code": 400, "save": {"base": 4, "items": [{"kind":"group","id":9,"name":"Theirs","libraries":[]}]}, "answer": "no group 9"},
+      {"case": "a group that does not exist", "code": 400, "save": {"base": 4, "items": [{"kind":"group","id":99,"name":"Gone","libraries":[]}]}, "answer": "no group 99"},
+      {"case": "a name of white space alone", "code": 400, "save": {"base": 4, "items": [{"kind":"group","name":" \t\n","libraries":[]}]}, "answer": "a group needs a name"},
+      {"case": "a name over a hundred characters", "code": 400, "save": {"base": 4, "items": [{"kind":"group","name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","libraries":[]}]}, "answer": "a group name is at most 100 characters"},
+      {"case": "names that differ only in ASCII case", "code": 400, "save": {"base": 4, "items": [{"kind":"group","name":"Manga","libraries":[]}, {"kind":"group","id":7,"name":" MANGA","libraries":[11]}]}, "answer": "a group is already called `Manga`"}
+    ],
+    "group_count": {
+      "case": "a save of `limit` new empty groups named 1 to `limit`, at the stored revision, is accepted; one of a group more answers the 400",
+      "limit": 1000,
+      "answer": "an arrangement holds at most 1000 groups"
+    },
+    "invalid": [
+      {"base": "4", "items": []},
+      {"base": 4},
+      {"base": -1, "items": []},
+      {"base": 4, "items": [{"kind":"shelf","id":11}]},
+      {"base": 4, "items": [{"kind":"library","id":0}]},
+      {"base": 4, "items": [{"kind":"group","id":0,"name":"A","libraries":[]}]},
+      {"base": 4, "items": [{"kind":"group","id":null,"name":"A","libraries":[]}]},
+      {"base": 4, "items": [{"kind":"group","name":"A","libraries":[-2]}]},
+      {"base": 4, "items": [{"kind":"group","id":7,"libraries":[]}]},
+      {"base": 4, "items": [{"kind":"library","id":11,"name":"Volumes"}]},
+      {"base": 4, "items": [], "user_id": 8}
+    ]
+  }
+}

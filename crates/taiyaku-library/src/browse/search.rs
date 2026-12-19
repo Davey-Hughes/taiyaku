@@ -6,7 +6,7 @@ use rusqlite::{Connection, params_from_iter};
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
 use super::{
-    KnownPositions, MEMBER_SCAN, SERIES_TITLE, SearchHitRef, SearchResults, member_clause,
+    KnownPositions, MEMBER_SCAN, SERIES_TITLE, Scope, SearchHitRef, SearchResults, member_clause,
     narrowed, prepare, root_clause, series_cards, unfiled_cards,
 };
 use crate::account::Access;
@@ -14,7 +14,7 @@ use crate::account::Access;
 /// All visible matches ranked by match tier, field priority, and natural title
 /// order. Series titles and aliases, visible works' titles, and authors on
 /// visible members can match after Unicode normalization. A filed work
-/// contributes its series rather than a separate result. `library` narrows the
+/// contributes its series rather than a separate result. `scope` narrows the
 /// search as it does [`super::series`] and [`super::unfiled`].
 ///
 /// # Errors
@@ -25,7 +25,7 @@ pub fn search(
     access: &Access,
     user_id: i64,
     q: &str,
-    library: Option<i64>,
+    scope: impl Into<Scope>,
 ) -> Result<SearchResults, String> {
     let mut results = SearchResults {
         series: Vec::new(),
@@ -37,7 +37,7 @@ pub fn search(
         return Ok(results);
     }
     let _snapshot = crate::one_snapshot(conn).map_err(|e| format!("starting a search: {e}"))?;
-    let Some(listed) = narrowed(conn, access, library)? else {
+    let Some(listed) = narrowed(conn, access, scope.into())? else {
         return Ok(results);
     };
     let hits = collect_hits(conn, &listed, query)?;

@@ -76,6 +76,7 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/works/{work}/alignments",
         "/api/me",
         "/api/me/reading-direction",
+        "/api/me/library-arrangement",
         "/api/about",
         "/api/keys",
         "/api/keys/{id}",
@@ -212,20 +213,20 @@ async fn every_route_refuses_an_anonymous_request() {
             response.status()
         );
     }
-    let tmp = crate::test_support::Fixture::new("auth-reading-direction-put");
+    let tmp = crate::test_support::Fixture::new("auth-me-put");
     let router = build_router(Arc::new(crate::test_support::state(&tmp)));
-    assert_eq!(
-        router
-            .oneshot(
-                Request::put("/api/me/reading-direction")
-                    .body(Body::empty())
-                    .unwrap()
-            )
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    for path in ["/api/me/reading-direction", "/api/me/library-arrangement"] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(Request::put(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "PUT {path}"
+        );
+    }
 }
 
 /// **The other half of the enumeration.**
@@ -1712,8 +1713,8 @@ async fn every_route_declares_its_grant_posture() {
         })
         .count();
     assert_eq!(
-        driven, 33,
-        "33 of the guarded routes must be classified Refuses, Filters or \
+        driven, 34,
+        "34 of the guarded routes must be classified Refuses, Filters or \
          RefusesAndFilters and driven by the proofs below — a route's \
          posture changed without this count moving to match, so a route \
          this suite believes it proves may no longer be one it does. It was \
@@ -1796,6 +1797,7 @@ async fn every_route_declares_its_grant_posture() {
                 | "/opds/v1.2/libraries/{library}/works"
                 | "/opds/v1.2/libraries/{library}/works/by-work"
                 | "/api/me/reading-direction"
+                | "/api/me/library-arrangement"
         ) {
             continue;
         }
@@ -2075,6 +2077,75 @@ async fn every_route_declares_its_grant_posture() {
     );
     proven_filters.insert("/api/library/status");
 
+    // A stored place for a library outside the grant is left out.
+    let (arranged_visible, arranged_hidden) = {
+        let conn = works_state.library.conn();
+        let visible = crate::test_support::library_of_root(&conn, 1);
+        let hidden = crate::test_support::library_of_root(&conn, 2);
+        taiyaku_library::test_support::plant_arrangement(
+            &conn,
+            1,
+            &serde_json::json!({"revision": 1, "items": [{"kind": "library", "id": hidden}]}),
+        );
+        (visible, hidden)
+    };
+    let arrangement_response = works_router
+        .clone()
+        .oneshot(
+            Request::get("/api/me/library-arrangement")
+                .header("authorization", &credential)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(arrangement_response.status(), StatusCode::OK);
+    let arranged: serde_json::Value =
+        serde_json::from_str(&crate::test_support::body_string(arrangement_response).await)
+            .expect("a JSON body");
+    assert_eq!(
+        arranged,
+        serde_json::json!({"revision": 1, "items": [{"kind": "library", "id": arranged_visible}]}),
+        "/api/me/library-arrangement is classified RefusesAndFilters: it names the \
+         granted library {arranged_visible} and not {arranged_hidden}"
+    );
+    // Its PUT refuses a save placing the library outside the grant (409 with
+    // the arrangement as it reads), and takes one placing the granted library.
+    let put_arrangement = |library| {
+        Request::put("/api/me/library-arrangement")
+            .header("authorization", &credential)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"base": 1, "items": [{"kind": "library", "id": library}]})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    for (library, expected) in [
+        (arranged_hidden, StatusCode::CONFLICT),
+        (arranged_visible, StatusCode::OK),
+    ] {
+        let response = works_router
+            .clone()
+            .oneshot(put_arrangement(library))
+            .await
+            .expect("router answers");
+        let status = response.status();
+        let body = crate::test_support::body_string(response).await;
+        assert_eq!(
+            status, expected,
+            "/api/me/library-arrangement is classified RefusesAndFilters, and a PUT \
+             placing library {library} answered {status}: {body}"
+        );
+        if status == StatusCode::CONFLICT {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).expect("a JSON body"),
+                arranged
+            );
+        }
+    }
+    proven_filters.insert("/api/me/library-arrangement");
+
     // The OPDS libraries, by directory and by work: each feed of libraries names
     // the granted directory's library and not the other, by name and by link,
     // and the granted library's works feed names its work and not the other.
@@ -2218,6 +2289,7 @@ async fn every_route_declares_its_grant_posture() {
                 | "/opds/v1.2/libraries/{library}/works"
                 | "/opds/v1.2/libraries/{library}/works/by-work"
                 | "/api/me/reading-direction"
+                | "/api/me/library-arrangement"
         ) {
             continue;
         }
@@ -3254,7 +3326,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
     );
     assert_eq!(
         counted(|p| matches!(p, NarrowingPosture::NoPages { .. })),
-        63,
+        64,
         "the NoPages routes, declared and not driven: a route moved here from a driven posture \
          moves this count and one above, and a new route that reads no pages moves this alone"
     );

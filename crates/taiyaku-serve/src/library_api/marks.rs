@@ -37,6 +37,10 @@ pub(crate) async fn mark(
     Query(query): Query<HomeQuery>,
     Json(body): Json<Body>,
 ) -> Response {
+    let scope = match super::scope_of(&principal, query.library, query.group) {
+        Ok(scope) => scope,
+        Err(refused) => return refused,
+    };
     let arrival = Arrival::next();
     let result = tokio::task::spawn_blocking(move || {
         let selection = Selection {
@@ -50,7 +54,7 @@ pub(crate) async fn mark(
         let prepared = marks::prepare(
             &state.library.read(),
             principal.user_id,
-            query.library,
+            scope,
             &selection,
             action,
         )?;
