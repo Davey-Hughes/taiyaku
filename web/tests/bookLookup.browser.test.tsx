@@ -1834,6 +1834,39 @@ describe.each(FLOWS)('the word a look-up lights, $flow', (flow) => {
     })
   })
 
+  it('stays in sight when a font lands before the selection bar’s move is heard', async () => {
+    const { host, text } = await openFlow(flow, SET_IN)
+    const spot = await spotToLose(host, text, flow, SET_IN)
+    await selectSpot(host, text, spot)
+    const family = getComputedStyle(text).fontFamily.toLowerCase()
+    const face = [...document.fonts].find((f) =>
+      family.includes(f.family.replace(/^["']|["']$/g, '').toLowerCase()),
+    ) as FontFace
+    expect(face).toBeDefined()
+    const button = [
+      ...host.querySelectorAll('.book-selection-bar button'),
+    ].find((b) => b.textContent === 'Look up') as HTMLElement
+    act(() => button.click())
+    // The move into sight is heard by the scroll event of the next frame. A
+    // face of the text's family loaded before that frame, as the panel's own
+    // title face can be, lays the text out again from the anchor as it stood
+    // before the move.
+    await act(async () => {
+      document.fonts.dispatchEvent(
+        new FontFaceSetLoadEvent('loadingdone', { fontfaces: [face] }),
+      )
+      await new Promise((done) =>
+        requestAnimationFrame(() => setTimeout(done, 0)),
+      )
+    })
+    await wait(350)
+    expect(lookUpTitle()).toBe(PARAGRAPH.slice(spot.at, spot.at + 2))
+    expect(inSight(text, wordBox(host, spot.block, spot.at))).toEqual({
+      inText: true,
+      clearOfPanel: true,
+    })
+  })
+
   it('moves nothing at phone width when the word is in sight already', async () => {
     const { host, text } = await openFlow(flow, PHONE)
     const spot = best(spotsInSight(host, text, flow.paged), (box) => box.bottom)

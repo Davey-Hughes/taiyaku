@@ -2313,10 +2313,15 @@ export function BookReader({
     }
     progressView.current = view
     cancelObservation()
-    // The anchor put back is the reader staying; any other place is a move.
+    // The anchor put back is the reader staying, and so is any place laid out
+    // again (`Place.relaid`), though the anchor may have moved since it was
+    // taken: a font that lands before the sight check's scroll is heard lays
+    // the text out from the anchor as it stood before that scroll. A reader's
+    // own move says so as it scrolls. Any other place is a move.
     if (
-      place.block !== anchor.current.block ||
-      (place.at ?? 0) !== anchor.current.at
+      !place.relaid &&
+      (place.block !== anchor.current.block ||
+        (place.at ?? 0) !== anchor.current.at)
     ) {
       movedOn.current = true
     }
