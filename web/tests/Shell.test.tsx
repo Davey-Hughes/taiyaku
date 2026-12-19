@@ -9,18 +9,14 @@ import { GateContext } from '../src/gate'
 import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as library from '../src/library'
 import { Library } from '../src/Library.tsx'
-import { LIBRARY_STATUS } from '../src/pageReads'
+import { LIBRARY_STATUS, OPEN_PROPOSALS } from '../src/pageReads'
 import { Proposals } from '../src/Proposals'
 import { invalidate } from '../src/reads'
 import { askScanFeed, FEED_IDLE_MS } from '../src/scanFeed'
 import { Series } from '../src/Series'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { Shell } from '../src/Shell.tsx'
-import {
-  useInboxRefresh,
-  useLibraryStatus,
-  useStatusFailed,
-} from '../src/shell'
+import { useLibraryStatus, useStatusFailed } from '../src/shell'
 import { ABOUT } from './support/about'
 import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
@@ -117,18 +113,23 @@ function continueStripProbe() {
 }
 
 /**
- * A child that asks the chrome to re-count, on demand.
+ * A child that invalidates the open proposals count, on demand.
  *
  * Declared inside a function for `reporter()`'s reason — the two lint rules
- * its own comment names. This stands in for `Proposals.tsx`, which calls the
- * same hook from its `reload`; what belongs here is that the *shell* answers
- * it, and `Proposals.test.tsx` owns the half where a dismissal makes the call.
+ * its own comment names. This stands in for `Proposals.tsx`, which invalidates
+ * it from its `reload`; what belongs here is that the *shell* answers it, and
+ * `Proposals.test.tsx` owns the half where a decision makes the call.
  */
 function recountProbe() {
   function Probe() {
-    const recount = useInboxRefresh()
     return (
-      <button type="button" data-testid="recount" onClick={recount}>
+      <button
+        type="button"
+        data-testid="recount"
+        onClick={() => {
+          void invalidate(OPEN_PROPOSALS)
+        }}
+      >
         recount
       </button>
     )
@@ -580,11 +581,26 @@ describe('Shell', () => {
     const badge = () =>
       host.querySelector('.account-button .count')?.textContent
     expect(badge()).toBe('7')
-    vi.mocked(curation.listProposals).mockResolvedValue({
-      proposals: [],
-      counts: { 'edition-of': 4 },
-    })
+
+    const reread = deferred<curation.Inbox>()
+    const callsBefore = vi.mocked(curation.listProposals).mock.calls.length
+    vi.mocked(curation.listProposals).mockReturnValueOnce(reread.promise)
+
     await flush(() => host.querySelector<HTMLAnchorElement>('main a')?.click())
+    expect(vi.mocked(curation.listProposals)).toHaveBeenCalledTimes(
+      callsBefore + 1,
+    )
+    // Frame 1 renders from Shell's warm OPEN_PROPOSALS cache with no Loading… flash.
+    expect(host.querySelector('h1')?.textContent).toContain('7 open')
+    expect(badge()).toBe('7')
+    expect(host.querySelector('main [role="status"]')).toBeNull()
+
+    await flush(() =>
+      reread.resolve({
+        proposals: [],
+        counts: { 'edition-of': 4 },
+      }),
+    )
     expect(host.querySelector('h1')?.textContent).toContain('4 open')
     expect(badge()).toBe('4')
   })

@@ -963,70 +963,6 @@ export function RuleEditor() {
             </Section>
           </div>
 
-          <Section
-            title="Preview"
-            // On the heading's line, where there is room for it, and laid out
-            // unseen until the preview has lasted, so drawing it moves nothing:
-            // above the tabs' panel it would push what the panel shows down a
-            // line and back up.
-            actions={
-              <p className={previewingDrawn ? 'busy' : 'busy wait-unseen'}>
-                Previewing…
-              </p>
-            }
-          >
-            <PreviewTabs
-              preview={preview}
-              rules={rules}
-              selected={selected}
-              busy={busy}
-              frozen={frozen}
-              held={previewHeld ? JOB_WAITS : undefined}
-              onReorder={(from, to) => {
-                const next = renumber(moved(rules, from, to))
-                commit(next, selected === from ? to : selected)
-              }}
-              // The same call `RuleList`'s own `onSelect` makes, guard included:
-              // "Edit rule 4" from an override row is selecting rule 4, so it
-              // costs one derivation, and selecting the rule already open costs
-              // none.
-              onSelectRule={(index) => {
-                if (index !== selected) commit(rules, index)
-              }}
-            />
-          </Section>
-
-          {saved !== undefined && (
-            <p className="saved">
-              Saved: {saved.impact.works_rehomed} works re-homed,{' '}
-              {saved.impact.series_merged} series merged.
-              {saved.reopened_proposals.length > 0 &&
-                ` Reopened proposals ${saved.reopened_proposals.join(', ')}.`}
-            </p>
-          )}
-          {saved?.complaints.map((complaint) => (
-            <p className="complaint" key={complaint}>
-              {complaint}
-            </p>
-          ))}
-          {saved !== undefined && (
-            // Context: the save's own re-derive touches `<root>/.taiyaku/`,
-            // the one place on disk this route writes, and `Impact` says
-            // nothing about it, so a save that could not write a hand document
-            // would answer with only a rehome count and silence.
-            // `DeriveSection` is the renderer `ScanReport.tsx` already has for
-            // this exact struct, reused rather than a second, narrower
-            // vocabulary invented here; collapsed by default the same way
-            // `RemoveRoot` reuses it, since most saves have nothing in these
-            // fields worth a person's first glance.
-            <details className="save-derive">
-              <summary>What this save's re-derive found</summary>
-              {/* h3, beside Preview beneath Rules: the save's report sits after
-              the preview's box, not in it, so it is not one of its parts. */}
-              <DeriveSection derive={saved.derive} level={3} />
-            </details>
-          )}
-
           <div className="editor-actions">
             {/*
              * Held on `busy` too, not only `frozen` — see this file's own top
@@ -1104,6 +1040,71 @@ export function RuleEditor() {
               Export
             </a>
           </div>
+
+          {saved !== undefined && (
+            <p className="saved">
+              Saved: {saved.impact.works_rehomed} works re-homed,{' '}
+              {saved.impact.series_merged} series merged.
+              {saved.reopened_proposals.length > 0 &&
+                ` Reopened proposals ${saved.reopened_proposals.join(', ')}.`}
+            </p>
+          )}
+          {saved?.complaints.map((complaint) => (
+            <p className="complaint" key={complaint}>
+              {complaint}
+            </p>
+          ))}
+          {saved !== undefined && (
+            // Context: the save's own re-derive touches `<root>/.taiyaku/`,
+            // the one place on disk this route writes, and `Impact` says
+            // nothing about it, so a save that could not write a hand document
+            // would answer with only a rehome count and silence.
+            // `DeriveSection` is the renderer `ScanReport.tsx` already has for
+            // this exact struct, reused rather than a second, narrower
+            // vocabulary invented here; collapsed by default the same way
+            // `RemoveRoot` reuses it, since most saves have nothing in these
+            // fields worth a person's first glance.
+            <details className="save-derive">
+              <summary>What this save's re-derive found</summary>
+              {/* h3, beside Preview beneath Rules: the save's report sits outside
+              the preview's box, not in it, so it is not one of its parts. */}
+              <DeriveSection derive={saved.derive} level={3} />
+            </details>
+          )}
+
+          {/* Placed last so async preview expansion pushes nothing below it. */}
+          <Section
+            title="Preview"
+            // On the heading's line, where there is room for it, and laid out
+            // unseen until the preview has lasted, so drawing it moves nothing:
+            // above the tabs' panel it would push what the panel shows down a
+            // line and back up.
+            actions={
+              <p className={previewingDrawn ? 'busy' : 'busy wait-unseen'}>
+                Previewing…
+              </p>
+            }
+          >
+            <PreviewTabs
+              preview={preview}
+              rules={rules}
+              selected={selected}
+              busy={busy}
+              frozen={frozen}
+              held={previewHeld ? JOB_WAITS : undefined}
+              onReorder={(from, to) => {
+                const next = renumber(moved(rules, from, to))
+                commit(next, selected === from ? to : selected)
+              }}
+              // The same call `RuleList`'s own `onSelect` makes, guard included:
+              // "Edit rule 4" from an override row is selecting rule 4, so it
+              // costs one derivation, and selecting the rule already open costs
+              // none.
+              onSelectRule={(index) => {
+                if (index !== selected) commit(rules, index)
+              }}
+            />
+          </Section>
         </>
       )}
     </section>

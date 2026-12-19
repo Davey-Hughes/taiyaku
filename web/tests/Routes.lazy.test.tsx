@@ -35,6 +35,7 @@ import { fakeResolver, whole } from './support/fixtures'
 import { mount, rerender } from './support/mount'
 import { serveFeed } from './support/scanFeed'
 import { fakeStorage } from './support/storage'
+import { holdTheClock, pass, WAIT_DRAWN_AFTER_MS } from './support/wait'
 
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
@@ -151,6 +152,11 @@ let chunks: {
   app: Held
   book: Held
   config: Held
+  proposals: Held
+  account: Held
+  about: Held
+  licence: Held
+  holdAccount: boolean
   appAsked: number
   bookAsked: number
   bookFails: boolean
@@ -217,6 +223,11 @@ const ADMIN = {
   signOut: () => {},
 }
 
+const NON_ADMIN = {
+  ...ADMIN,
+  who: { ...ADMIN.who, admin: false },
+}
+
 beforeEach(() => {
   vi.resetModules()
   vi.clearAllMocks()
@@ -226,6 +237,11 @@ beforeEach(() => {
     app: held(),
     book: held(),
     config: held(),
+    proposals: held(),
+    account: held(),
+    about: held(),
+    licence: held(),
+    holdAccount: false,
     appAsked: 0,
     bookAsked: 0,
     bookFails: false,
@@ -262,6 +278,36 @@ beforeEach(() => {
     await chunks.config.landed
     if (chunks.configFails) throw new Error('no such chunk')
     return importOriginal()
+  })
+  vi.doMock('../src/Proposals', async () => {
+    await chunks.proposals.landed
+    return {
+      Proposals: () => <div data-testid="proposals-loaded" />,
+    }
+  })
+  vi.doMock('../src/Account', async (importOriginal) => {
+    if (!chunks.holdAccount) return importOriginal()
+    await chunks.account.landed
+    return {
+      Account: ({ placement }: { placement?: 'page' | 'panel' }) => (
+        <div
+          data-testid="account-loaded"
+          data-placement={placement ?? 'panel'}
+        />
+      ),
+    }
+  })
+  vi.doMock('../src/About.tsx', async () => {
+    await chunks.about.landed
+    return {
+      About: () => <div data-testid="about-loaded" />,
+    }
+  })
+  vi.doMock('../src/Licence', async () => {
+    await chunks.licence.landed
+    return {
+      Licence: () => <div data-testid="licence-loaded" />,
+    }
   })
   ports.getSidecarWithEtag.mockResolvedValue({ json: SIDECAR, etag: 's1' })
   ports.getProgressPositions.mockResolvedValue([
@@ -609,25 +655,212 @@ describe('a page opened while its chunk loads', () => {
     })
     await settleUntil(
       'the page',
-      () => host.querySelector('.library > main .config') !== null,
+      () => host.querySelector('.library > main .config .libraries') !== null,
       WAIT,
     )
     expect(need(host, '.library > main')).toBe(main)
   })
 
-  it('keeps the shell drawn, its main empty, until the chunk lands', async () => {
-    const host = await at(['/config'])
-    const loading = [
-      host.querySelector('.sidebar') !== null,
-      need(host, '.library > main').childElementCount,
-    ]
+  it('keeps the shell drawn with its configuration sub-nav until the chunk lands, drawing Loading… only at 200 ms', async () => {
+    const draw = await routes()
+    holdTheClock()
+    const host = mount(draw(['/config/rules']))
+    expect(host.querySelector('.sidebar')).not.toBeNull()
+    expect(host.querySelector('.library > main .config')).not.toBeNull()
+    expect(
+      host.querySelector('.library > main .config-nav a[aria-current="page"]')
+        ?.textContent,
+    ).toBe('Rules')
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(WAIT_DRAWN_AFTER_MS - 1)
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(1)
+    expect(
+      host.querySelector('.library > main [role="status"]')?.textContent,
+    ).toBe('Loading…')
+
+    vi.useRealTimers()
     chunks.config.open()
     await settleUntil(
       'the page',
-      () => host.querySelector('.library > main .config') !== null,
+      () => host.querySelector('.library > main .config .rule-editor') !== null,
       WAIT,
     )
-    expect(loading).toEqual([true, 0])
+  })
+
+  it('draws Proposals heading immediately for an admin, and Loading… only at 200 ms, while its chunk loads', async () => {
+    const draw = await routes()
+    holdTheClock()
+    const host = mount(draw(['/proposals']))
+    expect(
+      host.querySelector('.library > main .proposals > h1')?.textContent,
+    ).toBe('Proposals')
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(WAIT_DRAWN_AFTER_MS - 1)
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(1)
+    expect(
+      host.querySelector('.library > main [role="status"]')?.textContent,
+    ).toBe('Loading…')
+
+    vi.useRealTimers()
+    chunks.proposals.open()
+    await settleUntil(
+      'the page',
+      () => host.querySelector('[data-testid="proposals-loaded"]') !== null,
+      WAIT,
+    )
+  })
+
+  it('draws no Proposals ground for a non-admin while its chunk loads', async () => {
+    const draw = await routes()
+    holdTheClock()
+    const host = mount(draw(['/proposals'], NON_ADMIN))
+    expect(host.querySelector('.library > main .proposals')).toBeNull()
+    expect(host.querySelector('.library > main h1')).toBeNull()
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(WAIT_DRAWN_AFTER_MS)
+    expect(host.querySelector('.library > main .proposals')).toBeNull()
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    vi.useRealTimers()
+    chunks.proposals.open()
+    await settleUntil(
+      'the page',
+      () => host.querySelector('[data-testid="proposals-loaded"]') !== null,
+      WAIT,
+    )
+  })
+
+  it('draws Account heading immediately for placement="page" and Loading… only at 200 ms while its chunk loads', async () => {
+    chunks.holdAccount = true
+    const draw = await routes()
+    holdTheClock()
+    const host = mount(draw(['/account']))
+    expect(
+      host.querySelector(
+        '.library > main section.account[aria-label="Account"] h1.page-title',
+      )?.textContent,
+    ).toBe('Account')
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(WAIT_DRAWN_AFTER_MS - 1)
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(1)
+    expect(
+      host.querySelector('.library > main [role="status"]')?.textContent,
+    ).toBe('Loading…')
+
+    vi.useRealTimers()
+    chunks.account.open()
+    await settleUntil(
+      'the page',
+      () =>
+        host.querySelector(
+          '[data-testid="account-loaded"][data-placement="page"]',
+        ) !== null,
+      WAIT,
+    )
+  })
+
+  it.each([
+    ['placement="panel"', 'panel' as const],
+    ['omitted placement (defaults to panel)', undefined],
+  ])(
+    'draws no Account ground for %s while its chunk loads',
+    async (_label, placement) => {
+      chunks.holdAccount = true
+      const { LazyAccount } = await import('../src/routeChunks')
+      holdTheClock()
+      const host = mount(
+        <LazyAccount
+          placement={placement}
+          visible
+          onClose={() => {}}
+          onSignedOut={() => {}}
+        />,
+      )
+      expect(host.childElementCount).toBe(0)
+
+      pass(WAIT_DRAWN_AFTER_MS)
+      expect(host.childElementCount).toBe(0)
+
+      vi.useRealTimers()
+      chunks.account.open()
+      await settleUntil(
+        'the panel',
+        () =>
+          host.querySelector(
+            '[data-testid="account-loaded"][data-placement="panel"]',
+          ) !== null,
+        WAIT,
+      )
+    },
+  )
+
+  it('draws About heading immediately and Loading… only at 200 ms while its chunk loads', async () => {
+    const draw = await routes()
+    holdTheClock()
+    const host = mount(draw(['/about']))
+    expect(
+      host.querySelector(
+        '.library > main section.about[aria-label="About"] h1.page-title',
+      )?.textContent,
+    ).toBe('About')
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(WAIT_DRAWN_AFTER_MS - 1)
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(1)
+    expect(
+      host.querySelector('.library > main [role="status"]')?.textContent,
+    ).toBe('Loading…')
+
+    vi.useRealTimers()
+    chunks.about.open()
+    await settleUntil(
+      'the page',
+      () => host.querySelector('[data-testid="about-loaded"]') !== null,
+      WAIT,
+    )
+  })
+
+  it('draws Licence heading and ‹ About back link immediately, and Loading… only at 200 ms, while its chunk loads', async () => {
+    const draw = await routes()
+    holdTheClock()
+    const host = mount(draw(['/about/licence']))
+    expect(
+      host.querySelector(
+        '.library > main section.about.licence[aria-label="Licence"] h1.page-title',
+      )?.textContent,
+    ).toBe('Licence')
+    const back = host.querySelector('.library > main p.back a')
+    expect(back?.textContent).toBe('‹ About')
+    expect(back?.getAttribute('href')).toBe('/about')
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(WAIT_DRAWN_AFTER_MS - 1)
+    expect(host.querySelector('.library > main [role="status"]')).toBeNull()
+
+    pass(1)
+    expect(
+      host.querySelector('.library > main [role="status"]')?.textContent,
+    ).toBe('Loading…')
+
+    vi.useRealTimers()
+    chunks.licence.open()
+    await settleUntil(
+      'the page',
+      () => host.querySelector('[data-testid="licence-loaded"]') !== null,
+      WAIT,
+    )
   })
 })
 
@@ -1447,7 +1680,13 @@ describe('ebook body warming from an ordinary reader link', () => {
       import('../src/api'),
       import('../src/reads'),
     ])
-    vi.stubGlobal('fetch', async () => Response.json(ADMIN.who))
+    vi.stubGlobal('fetch', async (url: RequestInfo | URL) =>
+      Response.json(
+        String(url) === '/api/auth/me'
+          ? ADMIN.who
+          : { proposals: [], counts: {} },
+      ),
+    )
     serveFeed({ ended: 0, libraries: [], jobs: [] })
     const host = mount(
       <Gate>

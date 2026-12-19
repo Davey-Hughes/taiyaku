@@ -50,9 +50,10 @@ import {
   invalidateLibraryViews,
   LIBRARIES,
   LIBRARY_STATUS,
+  PROPOSALS_PREFIX,
   ROOTS,
 } from './pageReads'
-import { readsUnder } from './reads'
+import { invalidatePrefix, readsUnder } from './reads'
 
 /**
  * The step a job is in: a scan's, in the order a scan passes through them,
@@ -336,16 +337,16 @@ function publishOnceRead(id: number, answer: ScanFeed): void {
 }
 
 /**
- * Tells each scan-end listener, then sends the reads a scan changes that a
- * page draws as one set, so a page drawn from several of them moves once
- * where no read overtakes one: the library status, the libraries, with each
- * library's own reads under `LIBRARIES`' address, the directories, the
- * Library views and the split editions. Resolves as `invalidate` does, a
- * failed read included, so a read that overtakes one it sent holds the end
- * until it lands too; never rejects.
+ * Tells each scan-end listener, refreshes any proposals reads in the
+ * background, and sends the reads a scan changes that a page draws as one set:
+ * the library status, the libraries, with each library's own reads under
+ * `LIBRARIES`' address, the directories, the Library views and the split
+ * editions. Resolves as `invalidate` does, a failed read included; never
+ * rejects.
  */
 function readScanAgain(): Promise<void> {
   for (const listener of scanEndListeners) listener()
+  void invalidatePrefix(PROPOSALS_PREFIX)
   return invalidateLibraryViews(
     ...readsUnder(LIBRARY_STATUS.address, LIBRARIES.address, ROOTS.address),
   )

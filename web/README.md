@@ -53,7 +53,7 @@ reader and replaces the URL.
 
 `Sidebar.tsx` draws the Libraries heading and list; `Shell.tsx` puts the build's label (`VersionLabel.tsx`), More (`AccountMenu.tsx`) and the theme switch at its foot, in that order, wraps every screen but the reader and the `/search` redirect, and owns the one status fetch they need. The browse preferences are behind the View button on the Library view and on a series page (`ViewMenu.tsx`), generated from `browseModule.ts` exactly as `Settings.tsx` is generated from the reader's module registry. Cover selection (`CoverSelect.tsx`, `useCoverSelection.ts`, `coverSelection.ts`) runs on Library (Continue, the grid and search hits) and on a series page's grid layout, entered from a cover's hover ring or the **Select** toggle beside View to mark selected works or series read or unread through `POST /api/library/marks`.
 
-`/proposals`, `/config/*` and `/account` are the proposals inbox, the configuration screens and the account screen (`Proposals.tsx`, `Config.tsx`, `Account.tsx`), each in the shell. Any other path redirects to `/`.
+`/proposals`, `/config/*`, `/account`, `/about` and `/about/licence` are the proposals inbox, the configuration screens, the account screen, the about screen and the third-party licences (`Proposals.tsx`, `Config.tsx`, `Account.tsx`, `About.tsx`, `Licence.tsx`), each loaded from a lazy chunk (`routeChunks.ts`) in the shell and drawing a non-blank ground (`routeGrounds.tsx`) while its chunk loads. Any other path redirects to `/`.
 
 **Every route sits under one sign-in gate**, `Gate.tsx`, which `main.tsx` wraps
 around `AppRoutes`. It asks `/api/me` once per page load, draws nothing until

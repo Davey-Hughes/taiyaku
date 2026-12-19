@@ -25,6 +25,15 @@ import type { BookReader } from './BookReader'
 import { PageNotLoaded, ReaderNotLoaded } from './ChunkFailed'
 import type { DocumentStart } from './documentStart'
 import { BOOK_READER_PATH, COMIC_READER_PATH } from './keptPage'
+import {
+  AboutGround,
+  AccountGround,
+  BookReaderGround,
+  ComicReaderGround,
+  ConfigGround,
+  LicenceGround,
+  ProposalsGround,
+} from './routeGrounds'
 
 /** A screen drawn from its chunk, which `load` fetches. */
 export interface ChunkScreen<P> {
@@ -37,7 +46,7 @@ export interface ChunkScreen<P> {
 }
 
 /**
- * The screen `fetch` brings, drawn from its chunk: `ground` until it lands,
+ * The screen `fetch` brings, drawn from its chunk: `Ground` until it lands,
  * and in the render that reaches it once it has. **Nothing here suspends:**
  * React reveals what replaces a committed Suspense fallback no sooner than
  * 300 ms after that commit (`FALLBACK_THROTTLE_MS` in react-dom), however
@@ -47,7 +56,7 @@ export interface ChunkScreen<P> {
 function chunk<P extends object>(
   fetch: () => Promise<ComponentType<P>>,
   failed: ComponentType<P>,
-  ground: () => ReactNode = () => null,
+  Ground: ComponentType<P>,
 ): ChunkScreen<P> {
   let landed: ComponentType<P> | undefined
   let fetching: Promise<ComponentType<P>> | undefined
@@ -97,7 +106,7 @@ function chunk<P extends object>(
         live = false
       }
     }, [type])
-    return type ? createElement(type, props) : ground()
+    return type ? createElement(type, props) : createElement(Ground, props)
   }
   return Object.assign(Screen, { load })
 }
@@ -105,44 +114,43 @@ function chunk<P extends object>(
 export const LazyApp = chunk<AppProps>(
   () => import('./App').then((module) => module.default),
   ReaderNotLoaded,
+  ComicReaderGround,
 )
 
-// While its chunk loads, the book draws the root `BookReader` draws until
-// its book is read: empty, busy, and a `.reader`, which grounds the page
-// black from the first frame as `.reader-route` does a comic's.
 export const LazyBookReader = chunk<ComponentProps<typeof BookReader>>(
   () => import('./BookReader').then((module) => module.BookReader),
   ReaderNotLoaded,
-  () =>
-    createElement('main', {
-      className: 'reader book-reader',
-      'aria-busy': 'true',
-    }),
+  BookReaderGround,
 )
 
 export const LazyConfig = chunk(
   () => import('./Config.tsx').then((module) => module.Config),
   PageNotLoaded,
+  ConfigGround,
 )
 
 export const LazyProposals = chunk(
   () => import('./Proposals').then((module) => module.Proposals),
   PageNotLoaded,
+  ProposalsGround,
 )
 
 export const LazyAccount = chunk(
   () => import('./Account').then((module) => module.Account),
   PageNotLoaded,
+  AccountGround,
 )
 
 export const LazyAbout = chunk(
   () => import('./About.tsx').then((module) => module.About),
   PageNotLoaded,
+  AboutGround,
 )
 
 export const LazyLicence = chunk(
   () => import('./Licence').then((module) => module.Licence),
   PageNotLoaded,
+  LicenceGround,
 )
 
 /** Make the matched screen available before rendering or hydrating its HTML. */

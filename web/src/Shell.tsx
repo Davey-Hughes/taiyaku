@@ -29,7 +29,7 @@ import {
   coverSizeOf,
   loadBrowsePrefs,
 } from './browseModule'
-import { INBOX_MIN_SCORE, inboxTotal, listProposals } from './curation'
+import { type Inbox, inboxTotal } from './curation'
 import {
   DocumentPreferences,
   libraryPresentation,
@@ -41,15 +41,14 @@ import { useOnReveal } from './pageSlot'
 import type { LibraryStatus } from './library'
 import { useLibraryLinks } from './libraryLinks'
 import { fieldChanged, sliceFor, sliceReset } from './module'
-import { LIBRARY_STATUS } from './pageReads'
+import { LIBRARY_STATUS, OPEN_PROPOSALS } from './pageReads'
 import { usePhoneBar } from './phoneBar'
 import { SIDEBAR_LAYOUT } from './phoneLayout'
 import { resetPrefs, savePrefs } from './prefs'
 import { landFocus } from './landFocus'
 import { ProposalStatus } from './ProposalStatus'
-import { onScanEnd, useScanFeed } from './scanFeed'
+import { useScanFeed } from './scanFeed'
 import {
-  InboxRefreshContext,
   PreparedLibraryReads,
   ProposalProcessingContext,
   STATUS_FAILED,
@@ -183,37 +182,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
   // library because a badge could not be fetched would be the failure
   // reporting more than the failure costs. Keep the last count until a newer
   // read succeeds.
-  const [openProposals, setOpenProposals] = useState<number | undefined>()
-  const [inboxReads, setInboxReads] = useState(0)
-  const refreshInbox = useCallback(() => setInboxReads((n) => n + 1), [])
-
-  // `Proposals.tsx` carries the same suppression for the same shape, and
-  // `hooks.ts`'s `useScrollToCurrent` is where it is written down: a dependency
-  // the body never reads, listed because its *change* is the signal.
-  // Removing it — which is what this rule suggests — would leave the badge at
-  // whatever it read when the shell mounted, however many proposals the
-  // screen beside it has since answered.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `inboxReads` is a trigger, not a closure read — the body reads only `admin`.
-  useEffect(() => {
-    if (!admin) return
-    let cancelled = false
-    let latest = 0
-    const readCount = () => {
-      const request = ++latest
-      listProposals({ state: 'open', min_score: INBOX_MIN_SCORE })
-        .then((inbox) => {
-          if (cancelled || request !== latest) return
-          setOpenProposals(inboxTotal(inbox.counts))
-        })
-        .catch(() => {})
-    }
-    const stop = onScanEnd(readCount)
-    readCount()
-    return () => {
-      cancelled = true
-      stop()
-    }
-  }, [admin, inboxReads])
+  const {
+    answers: [openInbox],
+  } = usePage<[Inbox]>(admin ? [OPEN_PROPOSALS] : [])
+  const openProposals =
+    openInbox === undefined ? undefined : inboxTotal(openInbox.counts)
 
   // **The drawer — spec 2026-09-17 §7.1.** In the phone layout the sidebar
   // column is off-canvas and ☰ slides it in; elsewhere ☰ is not drawn, so this
@@ -313,16 +286,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
   return (
     <BrowsePrefsContext.Provider value={prefs}>
       <BrowseControlsContext.Provider value={controls}>
-        <InboxRefreshContext.Provider value={refreshInbox}>
-          <StatusContext.Provider
-            value={
-              status ??
-              (statusFailure === undefined ? undefined : STATUS_FAILED)
-            }
-          >
-            {admin && processing === undefined && <AdminScanFeed />}
-            <div className={classes} data-cover-size={coverSizeOf(prefs)}>
-              {/* O174: a sighted keyboard user's way past the sidebar. Focus
+        <StatusContext.Provider
+          value={
+            status ?? (statusFailure === undefined ? undefined : STATUS_FAILED)
+          }
+        >
+          {admin && processing === undefined && <AdminScanFeed />}
+          <div className={classes} data-cover-size={coverSizeOf(prefs)}>
+            {/* O174: a sighted keyboard user's way past the sidebar. Focus
                   moves by hand rather than by following `#content`, which
                   would put a fragment in the URL and a history entry for Back
                   to walk through. `preventScroll`, because at phone width the
@@ -336,146 +307,144 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   here and comes off when focus leaves. While `main` holds that
                   focus a click on plain text inside it still lands on `main`,
                   until focus next moves. */}
-              {/* biome-ignore lint/a11y/useValidAnchor: a link and not a button — it has a destination, `#content`, and the handler goes there without leaving the fragment in the URL. */}
-              <a
-                className="skip-link"
-                href="#content"
-                inert={menuOpen}
-                onClick={(event) => {
-                  event.preventDefault()
-                  const main = mainRef.current
-                  if (!main) return
-                  landFocus(main)
-                }}
-              >
-                Skip to content
-              </a>
-              {/* The bar is sticky inside its track, whose height
+            {/* biome-ignore lint/a11y/useValidAnchor: a link and not a button — it has a destination, `#content`, and the handler goes there without leaving the fragment in the URL. */}
+            <a
+              className="skip-link"
+              href="#content"
+              inert={menuOpen}
+              onClick={(event) => {
+                event.preventDefault()
+                const main = mainRef.current
+                if (!main) return
+                landFocus(main)
+              }}
+            >
+              Skip to content
+            </a>
+            {/* The bar is sticky inside its track, whose height
                   `phoneBar.ts` sets, so it goes up with the page; the clip
                   around the track keeps it from making the page taller. */}
-              <div className="phone-bar-clip">
-                <div ref={trackRef} className="phone-bar-track">
-                  <header ref={barRef} className="phone-bar" inert={menuOpen}>
-                    <button
-                      ref={menuButton}
-                      type="button"
-                      className="menu-button"
-                      aria-label="Menu"
-                      aria-expanded={menuOpen}
-                      aria-controls="library-menu"
-                      onClick={() => {
-                        setMenuOpen(true)
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <path d="M4 7h16M4 12h16M4 17h16" />
-                      </svg>
-                    </button>
-                    {/* Named for where it goes, and landing at its top, as the
+            <div className="phone-bar-clip">
+              <div ref={trackRef} className="phone-bar-track">
+                <header ref={barRef} className="phone-bar" inert={menuOpen}>
+                  <button
+                    ref={menuButton}
+                    type="button"
+                    className="menu-button"
+                    aria-label="Menu"
+                    aria-expanded={menuOpen}
+                    aria-controls="library-menu"
+                    onClick={() => {
+                      setMenuOpen(true)
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M4 7h16M4 12h16M4 17h16" />
+                    </svg>
+                  </button>
+                  {/* Named for where it goes, and landing at its top, as the
                       column's wordmark is. */}
-                    <Link
-                      to="/"
-                      state={TO_TOP}
-                      className="home"
-                      aria-label="taiyaku, Libraries"
-                      aria-busy={waitingFor === '/' || undefined}
-                      onClick={(event) => follow(event, '/')}
-                    >
-                      <Wordmark />
-                    </Link>
-                    {/* Search is the Library view's bar: this goes there, keeping
+                  <Link
+                    to="/"
+                    state={TO_TOP}
+                    className="home"
+                    aria-label="taiyaku, Libraries"
+                    aria-busy={waitingFor === '/' || undefined}
+                    onClick={(event) => follow(event, '/')}
+                  >
+                    <Wordmark />
+                  </Link>
+                  {/* Search is the Library view's bar: this goes there, keeping
                       the library and the query when it is already on that
                       view, and the view focuses the box. Already there, the
                       box is focused here, inside the tap, so iOS raises its
                       keyboard. */}
-                    <Link
-                      to={{
-                        pathname: '/',
-                        search:
-                          location.pathname === '/' ? location.search : '',
-                      }}
-                      state={{ focusSearch: true }}
-                      className="search"
-                      aria-label="Search"
-                      onClick={() => {
-                        document.getElementById(SEARCH_BOX_ID)?.focus()
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <circle cx="11" cy="11" r="6" />
-                        <path d="M16 16l4 4" />
-                      </svg>
-                    </Link>
-                  </header>
-                </div>
+                  <Link
+                    to={{
+                      pathname: '/',
+                      search: location.pathname === '/' ? location.search : '',
+                    }}
+                    state={{ focusSearch: true }}
+                    className="search"
+                    aria-label="Search"
+                    onClick={() => {
+                      document.getElementById(SEARCH_BOX_ID)?.focus()
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <circle cx="11" cy="11" r="6" />
+                      <path d="M16 16l4 4" />
+                    </svg>
+                  </Link>
+                </header>
               </div>
-              <div
-                id="library-menu"
-                ref={column}
-                className="sidebar-column"
-                {...(menuOpen ? AS_DIALOG : {})}
-              >
-                {/* The way to `/`, as the Libraries heading is (the
+            </div>
+            <div
+              id="library-menu"
+              ref={column}
+              className="sidebar-column"
+              {...(menuOpen ? AS_DIALOG : {})}
+            >
+              {/* The way to `/`, as the Libraries heading is (the
                       user's ruling of 2026-10-26), named for both. It lands
                       at the top as the heading does, `/` already drawn
                       included, so it carries the heading's `TO_TOP`. */}
-                <Link
-                  to="/"
-                  state={TO_TOP}
-                  className="wordmark-home"
-                  aria-label="taiyaku, Libraries"
-                  aria-busy={waitingFor === '/' || undefined}
-                  onClick={(event) => follow(event, '/')}
-                >
-                  <Wordmark />
-                </Link>
-                <button
-                  type="button"
-                  className="menu-close"
-                  aria-label="Close menu"
-                  onClick={closeMenu}
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M6 6l12 12M18 6L6 18" />
-                  </svg>
-                </button>
-                <Sidebar
-                  libraries={status?.libraries ?? []}
-                  onLibraryClick={follow}
-                  waitingFor={waitingFor}
-                />
-                {menuOpen && switchLoading}
-                {/* Theme last (the user's ruling of 2026-10-27): a
+              <Link
+                to="/"
+                state={TO_TOP}
+                className="wordmark-home"
+                aria-label="taiyaku, Libraries"
+                aria-busy={waitingFor === '/' || undefined}
+                onClick={(event) => follow(event, '/')}
+              >
+                <Wordmark />
+              </Link>
+              <button
+                type="button"
+                className="menu-close"
+                aria-label="Close menu"
+                onClick={closeMenu}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+              <Sidebar
+                libraries={status?.libraries ?? []}
+                onLibraryClick={follow}
+                waitingFor={waitingFor}
+              />
+              {menuOpen && switchLoading}
+              {/* Theme last (the user's ruling of 2026-10-27): a
                       browser draws a hovered link's address over the
                       window's bottom-left corner, so Theme, which holds no
                       link, takes that corner, and the label and More stand
                       above it. */}
-                <div className="sidebar-foot">
-                  <VersionLabel />
-                  <AccountMenu admin={admin} openProposals={openProposals} />
-                  <ThemeControl />
-                </div>
+              <div className="sidebar-foot">
+                <VersionLabel />
+                <AccountMenu admin={admin} openProposals={openProposals} />
+                <ThemeControl />
               </div>
-              {menuOpen && (
-                <button
-                  type="button"
-                  className="scrim"
-                  aria-label="Close menu"
-                  tabIndex={-1}
-                  onClick={closeMenu}
-                />
-              )}
-              <main id="content" ref={mainRef} inert={menuOpen}>
-                {failure !== undefined && <p role="alert">{failure}</p>}
-                <PreparedLibraryReads value={prepared}>
-                  {children}
-                </PreparedLibraryReads>
-              </main>
-              {admin && <ProposalStatus inert={menuOpen} />}
-              {!menuOpen && switchLoading}
             </div>
-          </StatusContext.Provider>
-        </InboxRefreshContext.Provider>
+            {menuOpen && (
+              <button
+                type="button"
+                className="scrim"
+                aria-label="Close menu"
+                tabIndex={-1}
+                onClick={closeMenu}
+              />
+            )}
+            <main id="content" ref={mainRef} inert={menuOpen}>
+              {failure !== undefined && <p role="alert">{failure}</p>}
+              <PreparedLibraryReads value={prepared}>
+                {children}
+              </PreparedLibraryReads>
+            </main>
+            {admin && <ProposalStatus inert={menuOpen} />}
+            {!menuOpen && switchLoading}
+          </div>
+        </StatusContext.Provider>
       </BrowseControlsContext.Provider>
     </BrowsePrefsContext.Provider>
   )

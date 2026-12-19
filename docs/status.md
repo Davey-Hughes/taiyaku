@@ -202,9 +202,9 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 7022 tests, plus 7,825 in `web/`'s TypeScript — 2,703 in the `node`
-project and 5,122 in the `jsdom` one — and 3,964 cases run across 90 files
-(104 engine runs) in the **browser** project (counted once per engine that runs
+Six crates, 7022 tests, plus 7,852 in `web/`'s TypeScript — 2,712 in the `node`
+project and 5,140 in the `jsdom` one — and 4,005 cases run across 91 files
+(105 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 62 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,
 `tower`, `tower-http` (feature `fs`, for `--web`, and since the reader hot-path PR `compression-gzip` and `compression-br`, for compressed JSON and text), `zstd` (since the same PR, for the books kept on disk, at the version `zip` already brings in), `brotli` and `flate2` (since the same PR, for the book document, compressed once and kept), `ureq`, `jxl-oxide` and `brotli-decompressor` (since O130, for JPEG XL pages) in the server,
