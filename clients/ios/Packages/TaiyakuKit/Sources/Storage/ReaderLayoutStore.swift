@@ -209,7 +209,57 @@ public struct ReaderLayoutStore: Sendable {
         }
     }
 
-    /// Deletes all saved reader layout records (regroup breakpoints and landscape pages) for `volumeID`.
+    // MARK: - Companion Editions
+
+    /// Saves or updates the selected companion edition key for `volumeID`.
+    public func saveCompanionEditionKey(_ editionKey: String, volumeID: String, sourceID: String) throws {
+        let updatedAt = Date().timeIntervalSince1970
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO companion_editions (
+                    volumeID, sourceID, companionEditionKey, updatedAt
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(volumeID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    companionEditionKey = excluded.companionEditionKey,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [volumeID, sourceID, editionKey, updatedAt]
+            )
+        }
+    }
+
+    /// Fetches the saved companion edition key for `volumeID`, if any.
+    public func fetchCompanionEditionKey(volumeID: String) throws -> String? {
+        try database.dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: """
+                SELECT companionEditionKey
+                FROM companion_editions
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            )
+        }
+    }
+
+    /// Deletes the saved companion edition key for `volumeID`.
+    public func clearCompanionEditionKey(volumeID: String) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM companion_editions
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            )
+        }
+    }
+
+    /// Deletes all saved reader layout records (regroup breakpoints, landscape pages, and
+    /// companion edition choice) for `volumeID`.
     public func clearAllLayoutState(volumeID: String) throws {
         try database.dbQueue.write { db in
             try db.execute(
@@ -218,6 +268,10 @@ public struct ReaderLayoutStore: Sendable {
             )
             try db.execute(
                 sql: "DELETE FROM landscape_pages WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+            try db.execute(
+                sql: "DELETE FROM companion_editions WHERE volumeID = ?",
                 arguments: [volumeID]
             )
         }

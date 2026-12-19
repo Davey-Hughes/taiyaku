@@ -45,6 +45,7 @@ public struct SettingsView: View {
                     Text("Single Page").tag(PageLayoutMode.single)
                     Text("2-Page Spread").tag(PageLayoutMode.doubleSpread)
                     Text("Vertical Scroll").tag(PageLayoutMode.vertical)
+                    Text("Compare Editions").tag(PageLayoutMode.compare)
                 }
 
                 Toggle("Regroup Spreads by Default", isOn: $env.preferences.regroupPagesDefault)

@@ -82,7 +82,7 @@ public enum FilmstripPresentationBuilder: Sendable {
 
     public static func label(for slot: PageSlot) -> String {
         switch slot {
-        case let .single(page):
+        case let .single(page), let .compare(page, _):
             return "\(page + 1)"
         case let .pair(leading, trailing):
             return "\(leading + 1)–\(trailing + 1)"
@@ -94,7 +94,7 @@ public enum FilmstripPresentationBuilder: Sendable {
         direction: ReadingDirection
     ) -> [Int] {
         switch slot {
-        case let .single(page):
+        case let .single(page), let .compare(page, _):
             return [page]
         case let .pair(leading, trailing):
             return direction == .rtl ? [trailing, leading] : [leading, trailing]
@@ -111,7 +111,7 @@ public enum FilmstripPresentationBuilder: Sendable {
     ) -> FilmstripSlotPresentation {
         let isLandscapeSingle: Bool
         switch slot {
-        case let .single(page):
+        case let .single(page), let .compare(page, _):
             isLandscapeSingle = landscapePages.contains(page)
         case .pair:
             isLandscapeSingle = false
@@ -159,6 +159,9 @@ public enum FilmstripPresentationBuilder: Sendable {
         var actions: [FilmstripRegroupAction] = []
 
         switch slot {
+        case .compare:
+            return []
+
         case let .pair(leading, trailing):
             if leading == 0 {
                 if regroupBreakpoints.contains(0) {
@@ -279,6 +282,9 @@ public enum FilmstripPresentationBuilder: Sendable {
         var actions: [FilmstripRegroupAction] = []
 
         switch slot {
+        case .compare:
+            return []
+
         case let .pair(leading, trailing):
             if leading == 0 {
                 if regroupBreakpoints.contains(0) {
@@ -587,7 +593,7 @@ private struct FilmstripSlotCard: View {
         switch presentation.slot {
         case .pair:
             return metrics.singlePortraitWidth * 2 + 0.5
-        case .single:
+        case .single, .compare:
             return presentation.isLandscapeSingle
                 ? metrics.singleLandscapeWidth
                 : metrics.singlePortraitWidth
@@ -660,7 +666,7 @@ private struct FilmstripSlotCard: View {
     @ViewBuilder
     private var thumbnailStrip: some View {
         switch presentation.slot {
-        case .single:
+        case .single, .compare:
             if let page = presentation.visualPagesLeftToRight.first {
                 FilmstripPageThumbnailView(
                     editionKey: editionKey,
@@ -742,7 +748,7 @@ private struct FilmstripSlotCard: View {
     private var accessibilityTitle: String {
         let base: String
         switch presentation.slot {
-        case .single:
+        case .single, .compare:
             base = "Page \(presentation.label)"
         case .pair:
             base = "Spread pages \(presentation.label)"

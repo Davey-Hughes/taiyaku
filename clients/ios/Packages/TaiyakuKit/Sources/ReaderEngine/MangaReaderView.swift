@@ -108,6 +108,41 @@ public struct MangaReaderMountPlan: Equatable, Sendable {
     }
 }
 
+/// Pure-Swift layout mode menu metadata and compare-availability filtering.
+public enum MangaReaderLayoutMenu: Sendable {
+    public static func availableLayoutModes(isCompareAvailable: Bool) -> [PageLayoutMode] {
+        isCompareAvailable
+            ? PageLayoutMode.allCases
+            : PageLayoutMode.allCases.filter { $0 != .compare }
+    }
+
+    public static func layoutModeTitle(_ mode: PageLayoutMode) -> String {
+        switch mode {
+        case .single:
+            return "Single"
+        case .doubleSpread:
+            return "Spread"
+        case .vertical:
+            return "Vertical"
+        case .compare:
+            return "Compare Editions"
+        }
+    }
+
+    public static func layoutModeIcon(_ mode: PageLayoutMode) -> String {
+        switch mode {
+        case .single:
+            return "doc"
+        case .doubleSpread:
+            return "book.pages"
+        case .vertical:
+            return "arrow.up.and.down.text.horizontal"
+        case .compare:
+            return "rectangle.split.2x1"
+        }
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
 import Observation
@@ -208,6 +243,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let instantPageTurns: Bool
     let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     let initialLandscapePagesByEdition: [String: Set<Int>]
+    let initialCompanionEditionKey: String?
+    let initialViewportWidth: Double?
     let workDetail: TaiyakuWorkDetail?
     let reconciledTarget: ReconciledReaderTarget?
     let positionProbe: ReaderPositionProbe?
@@ -217,6 +254,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     let onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)?
+    let onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)?
     let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
     let onInitialPageLoadFailure: (@MainActor (String) -> Void)?
     let onFirstContentReady: (@MainActor () -> Void)?
@@ -243,7 +281,10 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             initialLandscapePagesByEdition: initialLandscapePagesByEdition,
             workDetail: workDetail,
             providerFactory: providerFactory,
-            editionMapper: editionMapper
+            editionMapper: editionMapper,
+            initialCompanionEditionKey: initialCompanionEditionKey,
+            initialViewportWidth: initialViewportWidth ?? 0,
+            onCompanionEditionChange: onCompanionEditionChange
         )
 
         controller.instantPageTurns = instantPageTurns
@@ -292,7 +333,9 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             editionMapper: editionMapper,
             onProgressChange: onProgressChange,
             onRegroupBreakpointsChange: onRegroupBreakpointsChange,
-            onLandscapePagesChange: onLandscapePagesChange
+            onLandscapePagesChange: onLandscapePagesChange,
+            initialCompanionEditionKey: initialCompanionEditionKey,
+            onCompanionEditionChange: onCompanionEditionChange
         )
         if let reconciledTarget,
            MangaReaderMountPlan.shouldApplyUpdate(
@@ -337,6 +380,7 @@ public struct MangaReaderView: View {
     private let directionScopeLabel: String
     private let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     private let initialLandscapePagesByEdition: [String: Set<Int>]
+    private let initialCompanionEditionKey: String?
     private let workDetail: TaiyakuWorkDetail?
     private let reconciledTarget: ReconciledReaderTarget?
     private let serverPositionOffer: ServerPositionOffer?
@@ -349,6 +393,7 @@ public struct MangaReaderView: View {
     private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     private let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     private let onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)?
+    private let onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)?
     private let onDirectionChange: (@MainActor (ReadingDirection?) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
     private let onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)?
@@ -381,6 +426,7 @@ public struct MangaReaderView: View {
         initialInstantPageTurns: Bool? = nil,
         initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         initialLandscapePagesByEdition: [String: Set<Int>] = [:],
+        initialCompanionEditionKey: String? = nil,
         workDetail: TaiyakuWorkDetail? = nil,
         reconciledTarget: ReconciledReaderTarget? = nil,
         serverPositionOffer: ServerPositionOffer? = nil,
@@ -393,6 +439,7 @@ public struct MangaReaderView: View {
         onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)? = nil,
         onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
         onLandscapePagesChange: (@MainActor (_ editionKey: String, _ landscapePages: Set<Int>) -> Void)? = nil,
+        onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)? = nil,
         onDirectionChange: (@MainActor (ReadingDirection?) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
         onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)? = nil,
@@ -428,6 +475,7 @@ public struct MangaReaderView: View {
             Set($0.filter { $0 >= 0 })
         }
         self.initialLandscapePagesByEdition = sanitizedLandscapeByEdition
+        self.initialCompanionEditionKey = initialCompanionEditionKey
         self.workDetail = workDetail
         self.reconciledTarget = reconciledTarget
         self.serverPositionOffer = serverPositionOffer
@@ -440,6 +488,7 @@ public struct MangaReaderView: View {
         self.onProgressChange = onProgressChange
         self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
         self.onLandscapePagesChange = onLandscapePagesChange
+        self.onCompanionEditionChange = onCompanionEditionChange
         self.onDirectionChange = onDirectionChange
         self.onPreferencesChange = onPreferencesChange
         self.onInstantPageTurnsChanged = onInstantPageTurnsChanged
@@ -469,16 +518,29 @@ public struct MangaReaderView: View {
             persistedByEdition: sanitizedLandscapeByEdition,
             workDetail: workDetail
         )
+        let initialEffectiveLayoutMode = MangaComparePolicy.effectiveLayoutMode(
+            preferred: seededPreferences.layoutMode,
+            editions: editions,
+            viewportWidth: 0
+        )
         let initialSlots = SpreadLayoutCalculator.buildSlots(
             pageCount: resolvedPageCount,
             landscapePages: initialLandscape,
-            mode: seededPreferences.layoutMode,
+            mode: initialEffectiveLayoutMode,
             regroupBreakpoints: resolvedBreakpoints
         )
 
         let resolvedInitialPage = (mountPlan.landAtEnd && resolvedPageCount > 0)
             ? resolvedPageCount - 1
             : max(0, mountPlan.pageIndex)
+        let isCompareAvailable = MangaComparePolicy.isAvailable(editions: editions)
+        let resolvedCompanion = isCompareAvailable
+            ? MangaComparePolicy.resolvedCompanionEdition(
+                activeEditionKey: resolvedEditionKey,
+                preferredCompanionKey: initialCompanionEditionKey,
+                editions: editions
+            )
+            : nil
         let initialSnapshot = ReaderSnapshot(
             editionKey: resolvedEditionKey,
             editionLabel: resolvedEdition?.label ?? volume.title,
@@ -486,7 +548,11 @@ public struct MangaReaderView: View {
             totalPages: resolvedPageCount,
             isSwappingEdition: false,
             readingDirection: seededPreferences.readingDirection,
-            layoutMode: seededPreferences.layoutMode,
+            preferredLayoutMode: seededPreferences.layoutMode,
+            layoutMode: initialEffectiveLayoutMode,
+            companionEditionKey: resolvedCompanion?.key,
+            companionEditionLabel: resolvedCompanion?.label,
+            isCompareAvailable: isCompareAvailable,
             regroupBreakpoints: resolvedBreakpoints,
             slots: initialSlots,
             landscapePages: initialLandscape
@@ -532,38 +598,105 @@ public struct MangaReaderView: View {
     public var body: some View {
         let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
 
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { outerProxy in
+            // Include horizontal safe-area insets so width matches the full-bleed collection view
+            // (e.g. landscape iPhones where safe-area width can dip below `twoColumnMinWidth`).
+            let rawFullWidth = outerProxy.size.width
+                + outerProxy.safeAreaInsets.leading
+                + outerProxy.safeAreaInsets.trailing
+            let measuredWidth = (rawFullWidth.isFinite && rawFullWidth > 0)
+                ? Double(rawFullWidth)
+                : nil
 
-            MangaReaderRepresentable(
-                volume: volume,
-                editions: editions,
-                initialEditionKey: initialEditionKey,
-                initialPage: initialPage,
-                landAtEnd: landAtEnd,
-                isActiveSession: isActiveSession,
-                initialPreferences: seededPreferences,
-                instantPageTurns: instantPageTurns,
-                initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
-                initialLandscapePagesByEdition: initialLandscapePagesByEdition,
-                workDetail: workDetail,
-                reconciledTarget: reconciledTarget,
-                positionProbe: positionProbe,
-                providerFactory: providerFactory,
-                editionMapper: editionMapper,
-                bridge: bridge,
-                onProgressChange: onProgressChange,
-                onRegroupBreakpointsChange: onRegroupBreakpointsChange,
-                onLandscapePagesChange: onLandscapePagesChange,
-                onReachVolumeBoundary: { direction, anchor, interaction in
-                    let targetHint = direction == .next ? nextVolumeHint : previousVolumeHint
-                    endOfVolume.handleBoundaryAttempt(
-                        direction: direction,
-                        targetVolume: targetHint,
-                        currentShortLabel: resolvedCurrentShortLabel,
-                        anchor: anchor,
-                        interaction: interaction
-                    ) { confirmedDirection, _ in
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                MangaReaderRepresentable(
+                    volume: volume,
+                    editions: editions,
+                    initialEditionKey: initialEditionKey,
+                    initialPage: initialPage,
+                    landAtEnd: landAtEnd,
+                    isActiveSession: isActiveSession,
+                    initialPreferences: seededPreferences,
+                    instantPageTurns: instantPageTurns,
+                    initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
+                    initialLandscapePagesByEdition: initialLandscapePagesByEdition,
+                    initialCompanionEditionKey: initialCompanionEditionKey,
+                    initialViewportWidth: measuredWidth,
+                    workDetail: workDetail,
+                    reconciledTarget: reconciledTarget,
+                    positionProbe: positionProbe,
+                    providerFactory: providerFactory,
+                    editionMapper: editionMapper,
+                    bridge: bridge,
+                    onProgressChange: onProgressChange,
+                    onRegroupBreakpointsChange: onRegroupBreakpointsChange,
+                    onLandscapePagesChange: onLandscapePagesChange,
+                    onCompanionEditionChange: onCompanionEditionChange,
+                    onReachVolumeBoundary: { direction, anchor, interaction in
+                        let targetHint = direction == .next ? nextVolumeHint : previousVolumeHint
+                        endOfVolume.handleBoundaryAttempt(
+                            direction: direction,
+                            targetVolume: targetHint,
+                            currentShortLabel: resolvedCurrentShortLabel,
+                            anchor: anchor,
+                            interaction: interaction
+                        ) { confirmedDirection, _ in
+                            switch confirmedDirection {
+                            case .next:
+                                onAdvanceToNextVolume?()
+                            case .previous:
+                                onRetreatToPreviousVolume?()
+                            }
+                        }
+                    },
+                    onInitialPageLoadFailure: onInitialPageLoadFailure,
+                    onFirstContentReady: onFirstContentReady
+                )
+                .ignoresSafeArea()
+
+                if bridge.showHUD {
+                    VStack(spacing: 0) {
+                        topHUD
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear
+                                        .onAppear { topHUDHeight = proxy.size.height }
+                                        .onChange(of: proxy.size.height) { _, newHeight in
+                                            topHUDHeight = newHeight
+                                        }
+                                }
+                            }
+                        Spacer()
+                        bottomHUD
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear
+                                        .onAppear { bottomHUDHeight = proxy.size.height }
+                                        .onChange(of: proxy.size.height) { _, newHeight in
+                                            bottomHUDHeight = newHeight
+                                        }
+                                }
+                            }
+                    }
+                    // At the largest text sizes the bars need more width than the screen has. They must not
+                    // give it to the layers above them, which would then run off its sides.
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .ignoresSafeArea(edges: .bottom)
+                    .transition(.opacity)
+                }
+
+                VolumeBoundaryBannerOverlay(
+                    state: endOfVolume.bannerState,
+                    anchor: endOfVolume.displayAnchor,
+                    showHUD: bridge.showHUD,
+                    topHUDHeight: topHUDHeight,
+                    bottomHUDHeight: bottomHUDHeight,
+                    bottomFloatMargin: bottomFloat,
+                    offerHeight: serverPositionOffer == nil || offerIsInTopBar ? 0 : offerRoom.offerHeight
+                ) {
+                    endOfVolume.confirmArmedTransition { confirmedDirection, _ in
                         switch confirmedDirection {
                         case .next:
                             onAdvanceToNextVolume?()
@@ -571,72 +704,30 @@ public struct MangaReaderView: View {
                             onRetreatToPreviousVolume?()
                         }
                     }
-                },
-                onInitialPageLoadFailure: onInitialPageLoadFailure,
-                onFirstContentReady: onFirstContentReady
-            )
-            .ignoresSafeArea()
-
-            if bridge.showHUD {
-                VStack(spacing: 0) {
-                    topHUD
-                        .background {
-                            GeometryReader { proxy in
-                                Color.clear
-                                    .onAppear { topHUDHeight = proxy.size.height }
-                                    .onChange(of: proxy.size.height) { _, newHeight in
-                                        topHUDHeight = newHeight
-                                    }
-                            }
-                        }
-                    Spacer()
-                    bottomHUD
-                        .background {
-                            GeometryReader { proxy in
-                                Color.clear
-                                    .onAppear { bottomHUDHeight = proxy.size.height }
-                                    .onChange(of: proxy.size.height) { _, newHeight in
-                                        bottomHUDHeight = newHeight
-                                    }
-                            }
-                        }
                 }
-                // At the largest text sizes the bars need more width than the screen has. They must not
-                // give it to the layers above them, which would then run off its sides.
-                .frame(minWidth: 0, maxWidth: .infinity)
-                .ignoresSafeArea(edges: .bottom)
-                .transition(.opacity)
-            }
 
-            VolumeBoundaryBannerOverlay(
-                state: endOfVolume.bannerState,
-                anchor: endOfVolume.displayAnchor,
-                showHUD: bridge.showHUD,
-                topHUDHeight: topHUDHeight,
-                bottomHUDHeight: bottomHUDHeight,
-                bottomFloatMargin: bottomFloat,
-                offerHeight: serverPositionOffer == nil || offerIsInTopBar ? 0 : offerRoom.offerHeight
-            ) {
-                endOfVolume.confirmArmedTransition { confirmedDirection, _ in
-                    switch confirmedDirection {
-                    case .next:
-                        onAdvanceToNextVolume?()
-                    case .previous:
-                        onRetreatToPreviousVolume?()
+                ServerPositionOfferOverlay(
+                    offer: serverPositionOffer,
+                    topInset: bridge.showHUD ? topHUDHeight + ServerPositionOfferRoom.gap : 16,
+                    isOverMedia: true,
+                    isInTopBar: offerIsInTopBar,
+                    room: $offerRoom
+                ) {
+                    if let notice = bridge.noticeMessage {
+                        noticeBanner(message: notice)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
             }
-
-            ServerPositionOfferOverlay(
-                offer: serverPositionOffer,
-                topInset: bridge.showHUD ? topHUDHeight + ServerPositionOfferRoom.gap : 16,
-                isOverMedia: true,
-                isInTopBar: offerIsInTopBar,
-                room: $offerRoom
-            ) {
-                if let notice = bridge.noticeMessage {
-                    noticeBanner(message: notice)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                if let measuredWidth {
+                    bridge.controller?.setViewportWidth(measuredWidth)
+                }
+            }
+            .onChange(of: measuredWidth) { _, newWidth in
+                if let newWidth {
+                    bridge.controller?.setViewportWidth(newWidth)
                 }
             }
         }
@@ -695,52 +786,90 @@ public struct MangaReaderView: View {
     }
 
     private var topHUD: some View {
-        TaiyakuGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                Button {
-                    bridge.controller?.recordSinglePageCompletionIfNeeded()
-                    if let onDismiss {
-                        onDismiss()
-                    } else {
-                        dismiss()
+        VStack(spacing: 0) {
+            TaiyakuGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        bridge.controller?.recordSinglePageCompletionIfNeeded()
+                        if let onDismiss {
+                            onDismiss()
+                        } else {
+                            dismiss()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                        .frame(width: 40, height: 40)
-                        .contentShape(Circle())
-                }
-                .taiyakuGlassSurface(in: Circle(), role: .mediaOverlay(), interactive: true)
-                .accessibilityLabel("Close Reader")
+                    .taiyakuGlassSurface(in: Circle(), role: .mediaOverlay(), interactive: true)
+                    .accessibilityLabel("Close Reader")
 
-                if let serverPositionOffer, offerIsInTopBar {
-                    titleCapsule
-                        .replaced(by: serverPositionOffer, isOverMedia: true)
-                } else {
-                    titleCapsule
+                    if let serverPositionOffer, offerIsInTopBar {
+                        titleCapsule
+                            .replaced(by: serverPositionOffer, isOverMedia: true)
+                    } else {
+                        titleCapsule
 
-                    Spacer(minLength: 8)
-                }
+                        Spacer(minLength: 8)
+                    }
 
-                if editions.count > 1 {
-                    editionPickerPill
-                } else if let edition = editions.first {
-                    Text(edition.label)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
+                    if editions.count > 1 {
+                        editionPickerPill
+                    } else if let edition = editions.first {
+                        Text(edition.label)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
+                    }
                 }
             }
+            .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+            .padding(.top, 8)
+
+            compareSideLabelsRow
         }
-        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-        .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private var compareSideLabelsRow: some View {
+        if bridge.snapshot.layoutMode == .compare,
+           let companionLabel = bridge.snapshot.companionEditionLabel,
+           !companionLabel.isEmpty
+        {
+            let order = MangaComparePolicy.sideOrder(readingDirection: bridge.snapshot.readingDirection)
+            let activeLabel = bridge.snapshot.editionLabel
+            let leftText = order.leftIsCompanion ? companionLabel : activeLabel
+            let rightText = order.rightIsCompanion ? companionLabel : activeLabel
+
+            HStack(spacing: 12) {
+                comparePaneLabel(text: leftText, isActive: !order.leftIsCompanion)
+                Spacer(minLength: 12)
+                comparePaneLabel(text: rightText, isActive: !order.rightIsCompanion)
+            }
+            .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+            .padding(.top, 6)
+        }
+    }
+
+    private func comparePaneLabel(text: String, isActive: Bool) -> some View {
+        Text(text)
+            .font(.caption2.weight(isActive ? .semibold : .regular))
+            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.75))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
+            .accessibilityLabel(isActive ? "\(text), active edition" : "\(text), companion edition")
     }
 
     private var titleCapsule: some View {
@@ -764,19 +893,81 @@ public struct MangaReaderView: View {
     }
 
     private var editionPickerPill: some View {
-        Menu {
-            ForEach(editions) { edition in
+        let isComparing = bridge.snapshot.layoutMode == .compare
+            && bridge.snapshot.companionEditionKey != nil
+            && !(bridge.snapshot.companionEditionLabel ?? "").isEmpty
+        let companionKey = bridge.snapshot.companionEditionKey
+        let companionLabel = bridge.snapshot.companionEditionLabel ?? ""
+        let comicEditions = editions.filter { $0.mediaKind == .comic }
+        let pillTitle = isComparing
+            ? "\(bridge.snapshot.editionLabel) ⇄ \(companionLabel)"
+            : bridge.snapshot.editionLabel
+
+        return Menu {
+            if isComparing, let companionKey {
                 Button {
-                    bridge.controller?.switchEdition(to: edition.key)
+                    bridge.controller?.swapActiveAndCompanion()
                 } label: {
-                    HStack {
-                        Text(edition.label)
-                        if edition.key == bridge.snapshot.editionKey {
-                            Image(systemName: "checkmark")
-                        } else if edition.downloadState.isCompleted {
-                            Image(systemName: "arrow.down.circle.fill")
-                        } else {
-                            Image(systemName: "icloud")
+                    Label("Swap Editions", systemImage: "arrow.left.arrow.right")
+                }
+
+                Section("Active Edition") {
+                    ForEach(editions) { edition in
+                        Button {
+                            if edition.key == companionKey {
+                                bridge.controller?.swapActiveAndCompanion()
+                            } else {
+                                bridge.controller?.switchEdition(to: edition.key)
+                            }
+                        } label: {
+                            HStack {
+                                Text(edition.label)
+                                if edition.key == bridge.snapshot.editionKey {
+                                    Image(systemName: "checkmark")
+                                } else if edition.downloadState.isCompleted {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                } else {
+                                    Image(systemName: "icloud")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if comicEditions.count >= 3 {
+                    Section("Companion Edition") {
+                        ForEach(comicEditions.filter { $0.key != bridge.snapshot.editionKey }) { edition in
+                            Button {
+                                bridge.controller?.setCompanionEdition(to: edition.key)
+                            } label: {
+                                HStack {
+                                    Text(edition.label)
+                                    if edition.key == companionKey {
+                                        Image(systemName: "checkmark")
+                                    } else if edition.downloadState.isCompleted {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                    } else {
+                                        Image(systemName: "icloud")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ForEach(editions) { edition in
+                    Button {
+                        bridge.controller?.switchEdition(to: edition.key)
+                    } label: {
+                        HStack {
+                            Text(edition.label)
+                            if edition.key == bridge.snapshot.editionKey {
+                                Image(systemName: "checkmark")
+                            } else if edition.downloadState.isCompleted {
+                                Image(systemName: "arrow.down.circle.fill")
+                            } else {
+                                Image(systemName: "icloud")
+                            }
                         }
                     }
                 }
@@ -791,9 +982,10 @@ public struct MangaReaderView: View {
                     Image(systemName: "books.vertical")
                         .font(.caption.weight(.semibold))
                 }
-                Text(bridge.snapshot.editionLabel)
+                Text(pillTitle)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.bold))
             }
@@ -996,15 +1188,16 @@ public struct MangaReaderView: View {
     }
 
     private var layoutModeMenu: some View {
-        Menu {
-            ForEach(PageLayoutMode.allCases, id: \.self) { mode in
+        let modes = Self.availableLayoutModes(isCompareAvailable: bridge.snapshot.isCompareAvailable)
+        return Menu {
+            ForEach(modes, id: \.self) { mode in
                 Button {
                     bridge.controller?.setLayoutMode(mode)
                     notifyPreferencesChange(layoutMode: mode)
                 } label: {
                     HStack {
                         Label(Self.layoutModeTitle(mode), systemImage: Self.layoutModeIcon(mode))
-                        if mode == bridge.snapshot.layoutMode {
+                        if mode == bridge.snapshot.preferredLayoutMode {
                             Image(systemName: "checkmark")
                         }
                     }
@@ -1161,32 +1354,22 @@ public struct MangaReaderView: View {
         guard let onPreferencesChange else { return }
         let updated = MangaReaderPreferencesIsolation.applying(
             to: initialPreferences,
-            layoutMode: layoutMode ?? bridge.snapshot.layoutMode,
+            layoutMode: layoutMode ?? bridge.snapshot.preferredLayoutMode,
             instantPageTurns: instantPageTurns ?? self.instantPageTurns
         )
         onPreferencesChange(updated)
     }
 
-    private static func layoutModeTitle(_ mode: PageLayoutMode) -> String {
-        switch mode {
-        case .single:
-            return "Single"
-        case .doubleSpread:
-            return "Spread"
-        case .vertical:
-            return "Vertical"
-        }
+    public static func availableLayoutModes(isCompareAvailable: Bool) -> [PageLayoutMode] {
+        MangaReaderLayoutMenu.availableLayoutModes(isCompareAvailable: isCompareAvailable)
     }
 
-    private static func layoutModeIcon(_ mode: PageLayoutMode) -> String {
-        switch mode {
-        case .single:
-            return "doc"
-        case .doubleSpread:
-            return "book.pages"
-        case .vertical:
-            return "arrow.up.and.down.text.horizontal"
-        }
+    public static func layoutModeTitle(_ mode: PageLayoutMode) -> String {
+        MangaReaderLayoutMenu.layoutModeTitle(mode)
+    }
+
+    public static func layoutModeIcon(_ mode: PageLayoutMode) -> String {
+        MangaReaderLayoutMenu.layoutModeIcon(mode)
     }
 }
 
