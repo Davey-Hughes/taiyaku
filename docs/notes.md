@@ -43229,3 +43229,67 @@ returned:
 - Physical iOS device run, `LiveServerCheckedSaveTests` (requires
   `TAIYAKU_LIVE_SERVER_URL`), `YSeqSuite`, and `ProgressFuzz` (require
   `TAIYAKU_RUN_PROGRESS_PROBES=1`).
+
+## Closing a scrolled look-up panel (O933, 2026-12-19)
+
+Tracing O933 against `web/src/BookReader.tsx`, `web/src/bookPages.ts` and the
+scratch-server *Botchan* EPUB (`ja` dictionary, 1000 by 700, Playwright
+Chromium) showed that mid-book scrolled closes already keep the moved view; the
+381 px jump back seen in the 2026-12-18 drive was end-of-book scroll-range
+clamping.
+
+### Why it happened
+
+- **Mid-book already stays.** On the sight check's scroll, `BookReader.tsx`'s
+  `onScroll` updates `anchor.current = anchorOf(host)` when scrolled and no
+  search match is held (`!(sight && heldMatch.current)`). Closing the panel
+  re-places `anchor.current` in the `setIn` effect, keeping the moved view.
+- **At the book's end, the scrollport shrinks and clamps.** In vertical
+  scrolled text at 1000 by 700 (18 px), *Botchan* has `scrollWidth = 12,581`
+  and closed `clientWidth = 1,000`, so `scrollLeft` cannot go past `−11,581`.
+  Opening the docked panel sets `.book-text` in by 416 px (`clientWidth = 584`),
+  extending the scroll range to `−11,997`. Looking up a leftmost word at the
+  end (`男が`, dictionary `男`, in block 38) moved `scrollLeft` from `−11,581`
+  to `−11,962` (`−381 px`). Closing restored `clientWidth = 1,000`; `show()`
+  asked for the moved anchor, and Chromium clamped `scrollLeft` back to
+  `−11,581` (`+381 px`) because no columns exist past the book's end.
+- **Measurements on the scratch server (1000 by 700).**
+  - Vertical scrolled, mid-book (`18 px`): tap from `0` (`→ −395 → −395`),
+    `−3,000` (`→ −3,389 → −3,389`), `−8,389` (`→ −8,789 → −8,789`),
+    `−10,800` (`→ −11,208 → −11,208`) and `−11,000` (`→ −11,386 → −11,386`),
+    and selection bar from `−3,000`, `−8,389`, a saved-position reload at
+    `−7,943` (`→ −8,351 → −8,351`, warm and cold font cache alike) and
+    `−11,465` at `20 px` (`maxScroll = −13,735`, `→ −11,871 → −11,871`), all
+    closed with `0 px` drift.
+  - Vertical scrolled, within 416 px of the end (`18 px`, `maxScroll = −11,581`):
+    tap from `−11,200` (`→ −11,587 → −11,581`, `+6 px`), tap from `−11,465`
+    (`→ −11,875 → −11,581`, `+294 px`), and tap or selection bar from `−11,581`
+    (`→ −11,962 → −11,581`, `+381 px`). Reopening at a saved end position
+    (`placeBookEnd` at `−11,546`, 35 px shy of the left padding) moved to
+    `−11,962` and back to `−11,546` (`+416 px`), since `restoreEnd.current`
+    stays set without a reader scroll and closing re-places via `placeBookEnd`.
+  - Horizontal scrolled (`18 px`, `maxScrollClosed = 11,952`,
+    `maxScrollOpen = 13,880`): mid-book from `100` (`→ 168 → 168`), `2,000`
+    (`→ 2,367 → 2,049`) and `5,000` (`→ 5,847 → 5,067`), closing kept the moved
+    anchor at the top (`scrollTop` decreased only as the wider column reflowed
+    earlier paragraphs onto fewer lines). From `0`, `0 → 46 → 0` snapped back
+    via `show()`'s `opens` check while still inside the top padding before
+    block 0; from `11,952`, `11,952 → 13,816 → 11,952` clamped at the book's
+    end.
+
+### Ruling and tests
+
+On 2026-12-19 the owner ruled to close O933 as end-of-book clamping: mid-book
+already keeps the moved view, and at the book's end there is no text ahead to
+fill the room the panel leaves.
+
+- **New browser cases** (`web/tests/bookLookup.browser.test.tsx`, `closing a
+  scrolled look-up panel`): 5 cases — mid-book scrolled close from tap and
+  selection bar in horizontal scrolled (900 by 700, where narrowing shifts
+  multiple lines) and vertical scrolled (1000 by 700, checking exact
+  `scrollLeft`), plus vertical scrolled end-of-book clamping at 1000 by 700.
+- **Hand mutations:** changing `!(sight && heldMatch.current)` to `!sight` in
+  `BookReader.tsx`'s `onScroll` failed all 4 mid-book cases (horizontal tap and
+  selection bar at `130` vs `< 60`; vertical tap and selection bar at `−2732`
+  vs `−3131`). Setting `offScreen: true` in `SelectionBar`'s `onLookUp` failed
+  the end-of-book clamping case (`{ inText: false, clearOfPanel: false }`).
