@@ -43080,3 +43080,152 @@ the text in from.
   scrolled and paged, from more than one place in the book, and judge whether
   the text going back on close, as now, or staying, as O933 rules, reads
   better.
+
+## Server clear tracking for checked position saves (O928, 2026-12-18)
+
+Closed `O928` under Approach A of
+`docs/superpowers/specs/2026-12-18-server-clear-tracking-design.md`: persistent
+`progress_clear` tombstones and three-state `knew_clear` across server, shared
+contract, web, and iOS.
+
+### What was built
+
+- **Contract (`docs/contracts/position-saves.json`).** 6 `wire` samples
+  (`get`, `getClearedEmpty`, `put`, `putWithClear`, `putNullClear`,
+  `refusedEmpty`), 37 `server` cases, and 28 `client` cases, placing Row 2
+  (`clearUnknown && !openReader` -> `drop`) ahead of offers and resends.
+- **Server (`taiyaku-library` and `taiyaku-serve`).** Migration
+  `052_progress_clear.sql` (`SCHEMA_VERSION = 52`) adds
+  `progress_clear(user_id, work_id, clear_id)` (`ON DELETE CASCADE`).
+  `marks::apply` writes one shared 32-char lowercase hex `clear_id` for every
+  non-superseded `Action::Unread` target (even when `progress` is empty) and
+  returns it in `Taiyaku-Clear` on `POST /api/library/marks` `204`;
+  `Action::Read`, subsequent saves, and `fold::absorb` leave `progress_clear`
+  alone. `taiyaku-library::saves::KnewClear` (`None` / `Known(SaveId)` wrapped
+  in `Option` so omitted keys skip the clear check for pre-O928 clients) is
+  checked by `saves::judge` and `saves::judge_unlisted`.
+  `GET /api/works/{work}/progress` reads `positions` and `cleared` in
+  `one_snapshot` (`204` only when empty and never cleared;
+  `200 {"positions":[],"cleared":"..."}` when empty and cleared). `409 Conflict`
+  returns the same snapshot. Malformed `knew_clear` returns `422`.
+  `browse` populates optional `WorkCard.cleared` with `LEFT JOIN progress_clear`
+  (0 extra SQL statements).
+- **Web (`web/src/`).** `api.ts`, `library.ts`, `startup.ts`,
+  `positionSaves.ts`, `App.tsx`, and `BookReader.tsx` seed `knownClear` on open,
+  send `knew_clear` on turns and first-send finishes (omitted on old servers),
+  classify `409` against `prepared.turnKnewClear`, and update `knownClear` via
+  `recordKnownClear` guarded by `knownClearSeq` on `resend`, `acceptOnScreen`,
+  `drop`, and conflict-banner draw.
+- **iOS (`clients/ios/Packages/TaiyakuKit/`).** Migration
+  `v15_position_clear_tracking` adds `reading_progress.knewClear`,
+  `pending_position_offers.offeredClearedID`, and `position_known_clears` with
+  per-volume `seq` floors. `TaiyakuAPI` adds `TaiyakuProgressState`,
+  `KnewClearWire`, optional `WorkCard.cleared`, and `Taiyaku-Clear` parsing.
+  `ProgressStore.recordCatalogClears` skips volumes with pending marks or
+  `needsSync = 1` rows and never mutates queued `knewClear`;
+  `position_known_clears` survives `reconcileServerReadStates` and is wiped by
+  `CatalogStore.deleteSource` and source URL/credential change. `AppRouter`
+  wires clear ids across reader open, progress sync, conflict handling,
+  own unread marks, and catalog/series refresh (including pre-request `seq`
+  floors so stale responses cannot regress newer clears).
+
+### Measured test counts and probes
+
+- **Rust.** Net `+14` non-`cfg`-gated `#[test]`/`#[tokio::test]` functions
+  added (`0` removed; `the_schema_version_is_fifty_one` renamed to
+  `the_schema_version_is_fifty_two`), bringing the workspace count from `7,099`
+  to **`7,113`**. Post-rebase on macOS: `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+  `cargo doc --workspace --no-deps --all-features --document-private-items`, and
+  `cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings`
+  all exited `0`; `cargo test -p taiyaku-wasm` passed `26/26`;
+  `taiyaku-library` (`saves::`, `state::`, `marks::`, `browse::`, `fold::`,
+  `schema::`) passed `530/530`; and `taiyaku-serve` (`progress::`, `routes::`,
+  `library_api::`) passed `435/435`. (Pre-rebase full
+  `cargo nextest run --workspace --all-features --no-fail-fast` on macOS ran
+  `7,088` tests: `7,048` passed, `40` failed due to Linux-only/macOS host
+  differences such as `setrlimit(Resource::DATA)`, non-UTF-8 APFS names, watch
+  ceiling, RAR locale/fixtures, JXL subprocess cap, and process priority, `13`
+  skipped; `0` failures in O928 modules.)
+- **Web.** Post-rebase `pnpm -C web run lint`, `typecheck`, `test:coverage`,
+  `node scripts/coverage-floor.mjs`, and `pnpm -C web run build` all exited `0`:
+  **`7,898` tests across `245` files** (`2,781` `node` in `128` files, `5,117`
+  `jsdom` in `117` files; coverage `98.44%` lines, `16,014 / 16,268`, per
+  `coverage-floor.mjs`).
+  `tests/positionSaves.browser.test.tsx` passed `13/13` and
+  `tests/volumeBoundary.browser.test.tsx` passed `26/26` in Chromium
+  (`39/39` total, after adding `knew_clear: null` to `reverse-1`'s finish
+  `PUT` expectation).
+  `node scripts/check-comments.mjs origin/main..HEAD` passed (`9` areas within
+  budget, `0` history or grown comment blocks in `38` changed files).
+- **iOS (`TaiyakuKit`).** Post-rebase full
+  `swift test --package-path clients/ios/Packages/TaiyakuKit` (run alongside
+  Rust tests) passed 9 of 10 targets (`7`, `49`, `90`, `0`, `219`, `48`, `40`,
+  `39`, and `60` tests) and hit 2 contention failures in `AppUITests` (`774`
+  tests): `CredentialScopeTests.swift:1922` (`isHolding == false`) and
+  `ReadingDirectionProgressTests.swift:213` (60s timeout). Re-running the
+  filtered suites cleanly (`PositionSave|ReadUnreadMarks|ProgressSync|ProgressServerStub|ComparePersistence|CheckedPositionSaveProbe|ReadingDirectionProgress|CredentialScope`)
+  passed **`330/330`** across 21 suites (`3`, `24`, `4`, and `299` tests),
+  including `CredentialScopeTests`, `ReadingDirectionProgressTests`,
+  `PositionSaveStorageTests` (with `v15_position_clear_tracking`),
+  `ProgressServerStubContractTests`, `PositionSaveContractTests`, and
+  `CheckedPositionSaveProbeTests` (6 cases × 100 sequences = **600** randomized
+  sequences).
+
+### Hand-mutation spot checks
+
+Each mutation failed its named test(s) and was restored before the final runs:
+
+1. Skip `clear_unknown` in `saves::judge_unlisted` ->
+   `saves::tests::every_contract_case_is_judged_as_written` failed (`"no list
+   (finish), cleared, knew_clear null": Write != Refuse`) and 3 `routes::tests`
+   failed (`put_progress_same_page_with_only_knew_clear_is_judged`,
+   `put_progress_refuses_unknown_knew_clear_for_turns_and_finishes_and_allows_omitted_knew_clear`,
+   `narrowing::a_lost_page_turn_with_only_knew_clear_is_judged`; `204 != 409`).
+2. Omit `Taiyaku-Clear` header in `library_api/marks.rs` ->
+   `library_api::tests::a_reader_marks_a_comic_and_book_then_clears_only_their_own_positions`
+   and `unread_mark_returns_204_with_taiyaku_clear_header_and_populates_work_card_cleared`
+   failed.
+3. Skip `clearUnknown && !openReader` in `web/src/positionSaves.ts` and
+   `PositionSaves.swift` -> web `tests/contracts.test.ts` failed (`resend` vs
+   `drop` on `"unknown clear, waiting turn with empty knew"`) and iOS
+   `PositionSaveContractTests.testClientRefusalContract` failed with 4 issues.
+4. Skip `needsSync = 1` exclusion in `ProgressStore.recordCatalogClears` ->
+   `PositionSaveStorageTests.testClearTrackingRoundTripCatalogRulesReconcileAndCleanup`
+   failed (`fetchKnownClear(volumeID: volDirty.id) == nil` was `false`).
+
+### Live `taiyaku serve` check (scratch CBZ + EPUB library)
+
+`TAIYAKU_CORPUS` was unset and no real library directory was mounted locally, so
+`taiyaku serve` was run against a scanned scratch library holding one CBZ
+(`testseries-v01`, 4 PNG pages) and one EPUB (`testbook-v01`, 2 XHTML chapters)
+authenticated with `Authorization: Basic` and a `tyk_` API key. Both works
+returned:
+
+- `GET /api/works/{slug}/progress` (never cleared) -> `204` (`""`)
+- `POST /api/library/marks` (`action: "read"`) -> `204`, no `Taiyaku-Clear`
+- `POST /api/library/marks` (`action: "unread"`) -> `204`, `Taiyaku-Clear`
+  header (`ca8d3e1d632de1c6c3329ace89ff8041` EPUB,
+  `32fd104a645db211e68f46d5fe145737` CBZ)
+- `GET /api/library/series/{id}` -> `200`, `WorkCard.cleared` matching the
+  `Taiyaku-Clear` header
+- `GET /api/works/{slug}/progress` (after unread) -> `200`
+  `{"cleared":"<id>","positions":[]}`
+- `PUT` offline finish (`knew_clear: null`, no `knew`) -> `409`
+  `{"cleared":"<id>","positions":[]}`
+- `PUT` malformed `knew_clear` (`"bad id!"`) -> `422`
+- `PUT` matching `knew_clear` -> `204`; subsequent `GET` -> `200` with saved
+  position and `"cleared"`
+- `PUT` pre-O928 (omitted `knew_clear`) -> `204`; subsequent `GET` -> `200` with
+  updated position and `"cleared"` still present
+
+### Not tested here
+
+- The ~12 Linux-only Rust tests and `1.92.0` MSRV check (macOS host; Linux CI
+  covers both, plus `scripts/status-test-count.mjs` against `7,113`).
+- `TAIYAKU_CORPUS` standing checks and a copy of a real multi-edition library.
+- Full Playwright browser suite on Linux (on macOS, `pnpm -C web run test:browser`
+  hit host font/scrollbar differences).
+- Physical iOS device run, `LiveServerCheckedSaveTests` (requires
+  `TAIYAKU_LIVE_SERVER_URL`), `YSeqSuite`, and `ProgressFuzz` (require
+  `TAIYAKU_RUN_PROGRESS_PROBES=1`).

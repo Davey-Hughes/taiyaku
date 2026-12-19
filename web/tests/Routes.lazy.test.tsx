@@ -97,6 +97,9 @@ vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getSidecarWithEtag: ports.getSidecarWithEtag,
   getProgressPositions: ports.getProgressPositions,
+  getProgressState: async (work: string) => ({
+    positions: await ports.getProgressPositions(work),
+  }),
   getNotes: ports.getNotes,
   putNotes: ports.putNotes,
   putProgress: ports.putProgress,

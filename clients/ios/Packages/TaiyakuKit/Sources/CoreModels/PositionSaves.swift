@@ -53,17 +53,20 @@ public struct PositionSaveRefusalSave: Codable, Sendable, Equatable {
     public let edition: String
     public let id: String
     public let knew: PositionSaveKnewMap
+    public let knewClear: String?
 
-    public init(edition: String, id: String, knew: PositionSaveKnewMap) {
+    public init(edition: String, id: String, knew: PositionSaveKnewMap, knewClear: String? = nil) {
         self.edition = edition
         self.id = id
         self.knew = knew
+        self.knewClear = knewClear
     }
 }
 
 /// Input to `PositionSaveCheck.classifyRefusal(_:)`, matching `docs/contracts/position-saves.json`.
 public struct PositionSaveRefusalCase: Codable, Sendable, Equatable {
     public let answer: [PositionSaveRefusalPosition]
+    public let cleared: String?
     public let save: PositionSaveRefusalSave
     public let laterOwn: [String]
     public let unconfirmedOwn: PositionSaveKnewMap
@@ -72,6 +75,7 @@ public struct PositionSaveRefusalCase: Codable, Sendable, Equatable {
 
     public init(
         answer: [PositionSaveRefusalPosition],
+        cleared: String? = nil,
         save: PositionSaveRefusalSave,
         laterOwn: [String],
         unconfirmedOwn: PositionSaveKnewMap,
@@ -79,6 +83,7 @@ public struct PositionSaveRefusalCase: Codable, Sendable, Equatable {
         isNewest: Bool
     ) {
         self.answer = answer
+        self.cleared = cleared
         self.save = save
         self.laterOwn = laterOwn
         self.unconfirmedOwn = unconfirmedOwn
@@ -169,15 +174,21 @@ public struct UnconfirmedOwnSave: Sendable, Equatable {
 public enum PositionSaveCheck {
     public static let maxKnewIDs = 64
 
-    /// Classifies a `409 Conflict` answer following the 5-row client priority order.
+    /// Classifies a `409 Conflict` answer following the 7-row client priority order.
     public static func classifyRefusal(_ input: PositionSaveRefusalCase) -> PositionSaveRefusalAction {
         let laterOwnSet = Set(input.laterOwn)
         let thisPos = input.answer.first { $0.edition == input.save.edition }
         let newest = input.answer.first
+        let clearUnknown = input.cleared != nil && input.cleared != input.save.knewClear
 
         // Row 1: the answer holds a later save of this device.
         if input.answer.contains(where: { laterOwnSet.contains($0.save) }) {
             return .ignore
+        }
+
+        // Row 2: a waiting turn or offline finish that did not know about a clear is dropped.
+        if clearUnknown && !input.openReader {
+            return .drop
         }
 
         func isKnown(edition: String, id: String) -> Bool {
@@ -189,13 +200,13 @@ public enum PositionSaveCheck {
             $0.edition != input.save.edition && $0.finished && !isKnown(edition: $0.edition, id: $0.save)
         } ?? false
 
-        // Row 2: another device's place in this edition is already on screen,
-        // unless the newest position is an unknown finish in another edition (Row 3).
+        // Row 3: another device's place in this edition is already on screen,
+        // unless the newest position is an unknown finish in another edition (Row 4).
         if let thisPos, thisUnknown, thisPos.onScreen, !newestUnknownFinishOther {
             return .acceptOnScreen(edition: thisPos.edition, save: thisPos.save)
         }
 
-        // Row 3: unknown finish in another edition, or another device's place here.
+        // Row 4: unknown finish in another edition, or another device's place here.
         if let newest, newestUnknownFinishOther {
             return .offer(edition: newest.edition, save: newest.save)
         }
@@ -203,7 +214,6 @@ public enum PositionSaveCheck {
             return .offer(edition: thisPos.edition, save: thisPos.save)
         }
 
-        // Row 4: cleared in this edition or everywhere (server omits known ids).
         let goneEditions: [String]
         if input.answer.isEmpty {
             goneEditions = input.save.knew
@@ -215,6 +225,12 @@ public enum PositionSaveCheck {
             goneEditions = []
         }
 
+        // Row 5: open reader learns an unknown clear and resends when still newest.
+        if clearUnknown {
+            return input.isNewest ? .resend(dropEditions: goneEditions) : .drop
+        }
+
+        // Row 6: cleared in this edition or everywhere without an unknown clear token.
         if !goneEditions.isEmpty {
             let allGoneUnconfirmedOwn = goneEditions.allSatisfy { edition in
                 (input.save.knew[edition] ?? []).allSatisfy { id in
@@ -227,7 +243,7 @@ public enum PositionSaveCheck {
             return .drop
         }
 
-        // Row 5: overtaken by another device's save or mark.
+        // Row 7: overtaken by another device's save or mark.
         return input.isNewest ? .resend(dropEditions: []) : .drop
     }
 
@@ -455,6 +471,7 @@ public struct PendingProgressSaveMetadata: Sendable, Equatable {
     public let mayHaveArrived: Bool
     public let anchor: MemberPageAnchor?
     public let saveSeq: Int64
+    public let knewClear: String?
 
     /// `true` for rows written before checked-save metadata existed (`saveID == nil && turnKnew == nil`).
     public var isPreUpgrade: Bool {
@@ -466,13 +483,15 @@ public struct PendingProgressSaveMetadata: Sendable, Equatable {
         turnKnew: PositionSaveKnewMap? = nil,
         mayHaveArrived: Bool = false,
         anchor: MemberPageAnchor? = nil,
-        saveSeq: Int64 = 0
+        saveSeq: Int64 = 0,
+        knewClear: String? = nil
     ) {
         self.saveID = saveID
         self.turnKnew = turnKnew
         self.mayHaveArrived = mayHaveArrived
         self.anchor = anchor
         self.saveSeq = saveSeq
+        self.knewClear = knewClear
     }
 }
 
@@ -496,6 +515,7 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
     public let offeredSaveID: String
     public let answerPositions: [PositionSaveAnswerEntry]
     public let seqFloor: Int64
+    public let offeredClearedID: String?
 
     public init(
         volumeID: String,
@@ -504,7 +524,8 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
         offeredPosition: ReadingProgress,
         offeredSaveID: String,
         answerPositions: [PositionSaveAnswerEntry],
-        seqFloor: Int64 = 0
+        seqFloor: Int64 = 0,
+        offeredClearedID: String? = nil
     ) {
         self.volumeID = volumeID
         self.sourceID = sourceID
@@ -513,6 +534,7 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
         self.offeredSaveID = offeredSaveID
         self.answerPositions = answerPositions
         self.seqFloor = seqFloor
+        self.offeredClearedID = offeredClearedID
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -523,6 +545,7 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
         case offeredSaveID
         case answerPositions
         case seqFloor
+        case offeredClearedID
     }
 
     public init(from decoder: Decoder) throws {
@@ -534,5 +557,6 @@ public struct PendingPositionOffer: Codable, Sendable, Equatable {
         self.offeredSaveID = try container.decode(String.self, forKey: .offeredSaveID)
         self.answerPositions = try container.decode([PositionSaveAnswerEntry].self, forKey: .answerPositions)
         self.seqFloor = try container.decodeIfPresent(Int64.self, forKey: .seqFloor) ?? 0
+        self.offeredClearedID = try container.decodeIfPresent(String.self, forKey: .offeredClearedID)
     }
 }

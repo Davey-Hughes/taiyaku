@@ -11,6 +11,7 @@ import {
   getNotes,
   getProgress,
   getProgressPositions,
+  getProgressState,
   getSidecar,
   getSidecarWithEtag,
   getTruth,
@@ -40,11 +41,26 @@ import { deferred } from './support/async'
 interface PositionSavesWireContract {
   wire: {
     get: { positions: ServerPosition[] }
+    getClearedEmpty: { positions: ServerPosition[]; cleared: string }
     put: {
       edition: string
       slot: number
       save: string
       knew: Record<string, string[]>
+    }
+    putWithClear: {
+      edition: string
+      slot: number
+      save: string
+      knew: Record<string, string[]>
+      knew_clear: string
+    }
+    putNullClear: {
+      edition: string
+      slot: number
+      save: string
+      knew: Record<string, string[]>
+      knew_clear: null
     }
     refusedEmpty: { positions: ServerPosition[] }
   }
@@ -385,6 +401,41 @@ describe('network calls', () => {
     await expect(getProgressPositions('taiyaku')).rejects.toThrow()
   })
 
+  it('getProgressState returns { positions: [] } on 204 and preserves cleared on 200', async () => {
+    const contract = loadPositionSavesContract()
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(contract.wire.getClearedEmpty), {
+            status: 200,
+          }),
+        ),
+    )
+
+    await expect(getProgressState('taiyaku')).resolves.toStrictEqual({
+      positions: [],
+    })
+    await expect(getProgressState('taiyaku')).resolves.toStrictEqual({
+      positions: [],
+      cleared: 'c1',
+    })
+  })
+
+  it.each([
+    ['non-string number', '{"positions":[],"cleared":123}'],
+    ['JSON null', '{"positions":[],"cleared":null}'],
+    ['empty string', '{"positions":[],"cleared":""}'],
+  ])('getProgressState throws on malformed cleared (%s)', async (_, body) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(body, { status: 200 })),
+    )
+    await expect(getProgressState('taiyaku')).rejects.toThrow()
+  })
+
   it('getProgress resolves to undefined on a 204 (nothing recorded)', async () => {
     // Response.ok is true for 204, so this only stays correct if the 204
     // check runs before the !res.ok check — reordering those two lines would
@@ -579,6 +630,41 @@ describe('network calls', () => {
     })
   })
 
+  it('putProgress serializes knew_clear null vs string and returns cleared on 409', async () => {
+    const contract = loadPositionSavesContract()
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(contract.wire.getClearedEmpty), {
+          status: 409,
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      putProgress('taiyaku', contract.wire.putWithClear),
+    ).resolves.toStrictEqual({ kind: 'saved' })
+    expect(fetchMock.mock.calls[0][1].body).toBe(
+      JSON.stringify(contract.wire.putWithClear),
+    )
+
+    await expect(
+      putProgress('taiyaku', contract.wire.putNullClear),
+    ).resolves.toStrictEqual({
+      kind: 'conflict',
+      positions: [],
+      cleared: 'c1',
+    })
+    expect(fetchMock.mock.calls[1][1].body).toBe(
+      JSON.stringify(contract.wire.putNullClear),
+    )
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toHaveProperty(
+      'knew_clear',
+      null,
+    )
+  })
+
   it.each([
     ['invalid JSON', 'not-json'],
     ['empty body', ''],
@@ -630,6 +716,9 @@ describe('network calls', () => {
       'malformed comic end.at',
       '{"positions":[{"edition":"en","slot":1,"updated":"now","end":{"kind":"comic","at":{"sha256":123,"nth":0,"page":0}}}]}',
     ],
+    ['non-string cleared', '{"positions":[],"cleared":123}'],
+    ['null cleared', '{"positions":[],"cleared":null}'],
+    ['empty cleared', '{"positions":[],"cleared":""}'],
   ])(
     'putProgress throws on 409 with %s rather than returning empty positions',
     async (_, body) => {

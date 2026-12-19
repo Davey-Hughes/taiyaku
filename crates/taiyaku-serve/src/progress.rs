@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Deserializer};
 use taiyaku_core::{FromFull, MemberPage, Sidecar, SlotOf};
 use taiyaku_library::account::Access;
-use taiyaku_library::saves::{Knew, SaveId};
+use taiyaku_library::saves::{Knew, KnewClear, SaveId};
 use taiyaku_library::state::{self, Arrival, Checked, Numbering, Put};
 use taiyaku_library::{EndObservation, Library, Position, Progress};
 
@@ -123,15 +123,42 @@ pub(crate) fn sent_in(
     Ok(positions)
 }
 
+/// Read `account`'s shown positions and active mark-as-unread clear id from one
+/// deferred snapshot so the pair matches even if an unread mark commits mid-read.
+///
+/// # Errors
+///
+/// As [`load`], or if starting the snapshot or reading the clear row fails.
+pub(crate) fn read_snapshot(
+    conn: &Connection,
+    work: &Work,
+    user_id: i64,
+    view: &View,
+    account: &Access,
+) -> Result<(Vec<Position>, Option<String>), String> {
+    let _snapshot = taiyaku_library::one_snapshot(conn)
+        .map_err(|e| format!("starting a progress snapshot: {e}"))?;
+    let Some(work_id) = works::find_row(conn, work)? else {
+        return Ok((Vec::new(), None));
+    };
+    let positions = sent_in(conn, work_id, user_id, view, account)?;
+    let cleared = state::progress_clear_in(conn, work_id, user_id)?;
+    Ok((positions, cleared))
+}
+
 /// The body a read and a refused save both answer with.
-pub(crate) fn body_sent(positions: &[Position]) -> serde_json::Value {
-    serde_json::json!({ "positions": positions })
+pub(crate) fn body_sent(positions: &[Position], cleared: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "positions": positions });
+    if let Some(cleared) = cleared {
+        body["cleared"] = serde_json::json!(cleared);
+    }
+    body
 }
 
 /// Record where the reader got to, unless a save of theirs on this work that
 /// arrived after `arrival` is already written, which answers as a written one
 /// would: the stored position is the newer (`state::put_progress_in_order_with_end`).
-/// For a body with neither `save` nor `knew`; [`store_checked`] takes the rest.
+/// For a body with neither `save`, `knew` nor `knew_clear`; [`store_checked`] takes the rest.
 ///
 /// The library row bridging `work`'s slug to a numeric `work_id` is minted
 /// here if none exists and `mint` allows it — see `works::row_id_for_write`.
@@ -189,6 +216,7 @@ pub(crate) fn store_checked(
     put: Put<'_>,
     save: Option<&SaveId>,
     knew: Option<&Knew>,
+    knew_clear: Option<&KnewClear>,
     view: &View,
     account: &Access,
     arrival: Arrival,
@@ -206,6 +234,7 @@ pub(crate) fn store_checked(
         put,
         save,
         knew,
+        knew_clear,
         Numbering::Document(view.full()),
         // On `tx`, never `library.read()`: for an in-memory library that waits
         // for the connection this save already holds.
@@ -254,6 +283,11 @@ pub(crate) struct Body {
     /// replace a position the client did not know.
     #[serde(default, deserialize_with = "given")]
     pub(crate) knew: Option<Knew>,
+    /// The mark-as-unread clear id the client knew: omitted skips the clear
+    /// check for pre-O928 clients, `null` asserts no clear was known, and a
+    /// string asserts that exact clear id was known.
+    #[serde(default, deserialize_with = "optional_knew_clear")]
+    pub(crate) knew_clear: Option<KnewClear>,
 }
 
 // A `null` is refused: read as a missing `knew`, it would turn a checked save
@@ -262,6 +296,15 @@ fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+// Keeps omitted (`None`) distinct from explicit `null` (`Some(KnewClear::None)`)
+// while rejecting malformed ids and wrong JSON types.
+fn optional_knew_clear<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<KnewClear>, D::Error> {
+    Option::<SaveId>::deserialize(deserializer)
+        .map(|clear| Some(clear.map_or(KnewClear::None, KnewClear::Known)))
 }
 
 // An unrecognized observation is still an ordinary position save.

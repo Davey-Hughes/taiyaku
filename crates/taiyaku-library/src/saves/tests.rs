@@ -1,4 +1,4 @@
-use super::{Knew, SaveId, Verdict, judge, judge_unlisted};
+use super::{Knew, KnewClear, SaveId, Verdict, judge, judge_unlisted};
 use crate::{EndObservation, Position};
 use serde::Deserialize;
 
@@ -13,6 +13,7 @@ struct Contract {
 struct Case {
     name: String,
     stored: Vec<Stored>,
+    cleared: Option<String>,
     overtaken: bool,
     put: Put,
     verdict: String,
@@ -25,13 +26,23 @@ struct Stored {
     finished: bool,
 }
 
-// A misspelt `knew` would be read as a save without one.
+fn deserialize_knew_clear<'de, D>(deserializer: D) -> Result<Option<KnewClear>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<SaveId>::deserialize(deserializer)
+        .map(|clear| Some(clear.map_or(KnewClear::None, KnewClear::Known)))
+}
+
+// A misspelt `knew` or `knew_clear` would be read as a save without one.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Put {
     edition: String,
     save: SaveId,
     knew: Option<Knew>,
+    #[serde(default, deserialize_with = "deserialize_knew_clear")]
+    knew_clear: Option<KnewClear>,
 }
 
 fn position(edition: &str, save: Option<&str>, finished: bool) -> Position {
@@ -62,9 +73,19 @@ fn every_contract_case_is_judged_as_written() {
             .map(|s| position(&s.edition, Some(&s.save), s.finished))
             .collect();
         let (edition, save) = (&case.put.edition, Some(&case.put.save));
+        let cleared = case.cleared.as_deref();
+        let knew_clear = case.put.knew_clear.as_ref();
         let verdict = match &case.put.knew {
-            Some(knew) => judge(&stored, edition, save, knew, case.overtaken),
-            None => judge_unlisted(&stored, edition, save, case.overtaken),
+            Some(knew) => judge(
+                &stored,
+                cleared,
+                edition,
+                save,
+                knew,
+                knew_clear,
+                case.overtaken,
+            ),
+            None => judge_unlisted(&stored, cleared, edition, save, knew_clear, case.overtaken),
         };
         let expected = match case.verdict.as_str() {
             "landed" => Verdict::Landed,
@@ -81,7 +102,7 @@ fn a_position_without_an_id_counts_as_known() {
     let stored = [position("en", None, false)];
     let save = SaveId::try_from("p1".to_string()).unwrap();
     assert_eq!(
-        judge(&stored, "en", Some(&save), &knew("{}"), false),
+        judge(&stored, None, "en", Some(&save), &knew("{}"), None, false),
         Verdict::Write
     );
 }
@@ -131,6 +152,35 @@ fn a_save_without_an_id_is_never_landed() {
         position("en", None, false),
         position("en", Some("w1"), false),
     ] {
-        assert_eq!(judge(&[stored], "en", None, &known, false), Verdict::Write);
+        assert_eq!(
+            judge(&[stored], None, "en", None, &known, None, false),
+            Verdict::Write
+        );
+    }
+}
+
+#[test]
+fn knew_clear_preserves_omitted_null_and_id_and_rejects_invalid_values() {
+    let omitted: Put = serde_json::from_str(r#"{"edition":"en","save":"p1","knew":{}}"#).unwrap();
+    assert_eq!(omitted.knew_clear, None);
+
+    let null_clear: Put =
+        serde_json::from_str(r#"{"edition":"en","save":"p1","knew":{},"knew_clear":null}"#)
+            .unwrap();
+    assert_eq!(null_clear.knew_clear, Some(KnewClear::None));
+
+    let with_clear: Put =
+        serde_json::from_str(r#"{"edition":"en","save":"p1","knew":{},"knew_clear":"c1"}"#)
+            .unwrap();
+    assert_eq!(
+        with_clear.knew_clear,
+        Some(KnewClear::Known(
+            SaveId::try_from("c1".to_string()).unwrap()
+        ))
+    );
+
+    for bad in [r#""""#, r#""a b""#, "123", "true"] {
+        let json = format!(r#"{{"edition":"en","save":"p1","knew":{{}},"knew_clear":{bad}}}"#);
+        assert!(serde_json::from_str::<Put>(&json).is_err(), "{bad}");
     }
 }

@@ -52,6 +52,7 @@ final class ProgressServerStub: @unchecked Sendable {
 
     private let lock = NSLock()
     private var positions: [String: [String: StoredPosition]] = [:]
+    private var clearedBySlug: [String: String] = [:]
     private var nextOrder = 1
     private var failingRoutes: Set<String> = []
     private var failingStatus = 503
@@ -164,6 +165,24 @@ final class ProgressServerStub: @unchecked Sendable {
         }
     }
 
+    func cleared(slug: String) -> String? {
+        lock.withLock { clearedBySlug[slug] }
+    }
+
+    func setCleared(_ clearID: String?, forSlug slug: String) {
+        lock.withLock { clearedBySlug[slug] = clearID }
+    }
+
+    @discardableResult
+    func markUnread(slug: String, clearID: String = PositionSaveID.generate()) -> String {
+        lock.withLock {
+            positions[slug] = nil
+            clearedBySlug[slug] = clearID
+            nextOrder += 1
+            return clearID
+        }
+    }
+
     func clear(slug: String, edition: String? = nil) {
         lock.withLock {
             if let edition {
@@ -173,6 +192,9 @@ final class ProgressServerStub: @unchecked Sendable {
                 }
             } else {
                 positions[slug] = nil
+                if checkedSaves {
+                    clearedBySlug[slug] = PositionSaveID.generate()
+                }
             }
             nextOrder += 1
         }
@@ -253,7 +275,10 @@ final class ProgressServerStub: @unchecked Sendable {
         lock.withLock { neighbour = (path, server) }
     }
 
-    private func encodePositionsJSON(_ entries: [(edition: String, position: StoredPosition)]) -> String {
+    private func encodePositionsJSON(
+        _ entries: [(edition: String, position: StoredPosition)],
+        cleared: String? = nil
+    ) -> String {
         let items = entries.map { edition, position in
             let end = position.isCompleted
                 ? #", "end": { "kind": "comic", "at": { "sha256": "comic", "nth": 0, "page": \#(position.slot) } }"#
@@ -263,7 +288,8 @@ final class ProgressServerStub: @unchecked Sendable {
             { "edition": "\(edition)", "slot": \(position.slot), "updated": "\(position.updated)"\(end)\(saveField) }
             """
         }
-        return #"{ "positions": [\#(items.joined(separator: ","))] }"#
+        let clearedField = cleared.map { #", "cleared": "\#($0)""# } ?? ""
+        return #"{ "positions": [\#(items.joined(separator: ","))]\#(clearedField) }"#
     }
 
     private func answer(_ request: URLRequest, below base: String = "") throws -> (HTTPURLResponse, Data) {
@@ -308,14 +334,17 @@ final class ProgressServerStub: @unchecked Sendable {
                 with: #""editions": {"# + (lock.withLock { listsFrench } ? french : "")
             ))
         case ("GET", "progress"):
-            let held = lock.withLock { positions[slug] }
+            let (held, cleared) = lock.withLock { (positions[slug], clearedBySlug[slug]) }
             lock.withLock { onPositionsRead }?()
             guard let held, !held.isEmpty else {
+                if let cleared {
+                    return respond(url, 200, encodePositionsJSON([], cleared: cleared))
+                }
                 return respond(url, 204)
             }
             let ordered = held.map { (edition: $0.key, position: $0.value) }
                 .sorted { $0.position.order > $1.position.order }
-            return respond(url, 200, encodePositionsJSON(ordered))
+            return respond(url, 200, encodePositionsJSON(ordered, cleared: cleared))
         case ("PUT", "progress"):
             let data = try #require(AppUITestURLProtocol.readBody(from: request))
             let body = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: data)
@@ -330,6 +359,7 @@ final class ProgressServerStub: @unchecked Sendable {
                     }
                 }
                 let held = positions[slug] ?? [:]
+                let cleared = clearedBySlug[slug]
                 let ordered = held.map { (edition: $0.key, position: $0.value) }
                     .sorted { $0.position.order > $1.position.order }
                 if checkedSaves {
@@ -341,21 +371,35 @@ final class ProgressServerStub: @unchecked Sendable {
                         recordedPuts.append(Put(slug: slug, body: body, status: 204))
                         return (204, "")
                     }
+                    let clearUnknown: Bool = {
+                        switch (body.knewClear, cleared) {
+                        case (.id(let known), .some(let stored)):
+                            return known != stored
+                        case (.null, .some):
+                            return true
+                        default:
+                            return false
+                        }
+                    }()
                     if let knew = body.knew {
+                        if clearUnknown {
+                            recordedPuts.append(Put(slug: slug, body: body, status: 409))
+                            return (409, encodePositionsJSON(ordered, cleared: cleared))
+                        }
                         func knows(_ edition: String, _ id: String) -> Bool {
                             knew[edition]?.contains(id) ?? false
                         }
                         // Row 2: this edition's position is unknown.
                         if let thisPos, let thisSave = thisPos.save, !knows(body.edition, thisSave) {
                             recordedPuts.append(Put(slug: slug, body: body, status: 409))
-                            return (409, encodePositionsJSON(ordered))
+                            return (409, encodePositionsJSON(ordered, cleared: cleared))
                         }
                         // Row 3: cleared in this edition or everywhere.
                         let clearedThis = thisPos == nil && !(knew[body.edition]?.isEmpty ?? true)
                         let clearedAll = ordered.isEmpty && knew.values.contains { !$0.isEmpty }
                         if clearedThis || clearedAll {
                             recordedPuts.append(Put(slug: slug, body: body, status: 409))
-                            return (409, encodePositionsJSON(ordered))
+                            return (409, encodePositionsJSON(ordered, cleared: cleared))
                         }
                         // Row 4: newest position is an unknown finish in another edition.
                         if let newest,
@@ -365,19 +409,19 @@ final class ProgressServerStub: @unchecked Sendable {
                            !knows(newest.edition, newestSave)
                         {
                             recordedPuts.append(Put(slug: slug, body: body, status: 409))
-                            return (409, encodePositionsJSON(ordered))
+                            return (409, encodePositionsJSON(ordered, cleared: cleared))
                         }
                         // Row 5: overtaken by a later write or mark.
                         if overtaken {
                             let newestKnown = newest.map { n in n.position.save.map { knows(n.edition, $0) } ?? true } ?? false
                             if ordered.isEmpty || !newestKnown {
                                 recordedPuts.append(Put(slug: slug, body: body, status: 409))
-                                return (409, encodePositionsJSON(ordered))
+                                return (409, encodePositionsJSON(ordered, cleared: cleared))
                             }
                         }
-                    } else if body.save != nil && overtaken {
+                    } else if clearUnknown || (body.save != nil && overtaken) {
                         recordedPuts.append(Put(slug: slug, body: body, status: 409))
-                        return (409, encodePositionsJSON(ordered))
+                        return (409, encodePositionsJSON(ordered, cleared: cleared))
                     }
                 }
                 let order = nextOrder

@@ -58,6 +58,7 @@ public struct ProgressStore: Sendable {
         let knewData = try metadata?.turnKnew.map { try encoder.encode($0) }
         let atData = try metadata?.anchor.map { try encoder.encode($0) }
         let saveID = metadata?.saveID
+        let knewClear = metadata?.knewClear
         let mayHaveArrived = metadata?.mayHaveArrived ?? false
         let saveSeq = metadata?.saveSeq ?? 0
 
@@ -67,8 +68,8 @@ public struct ProgressStore: Sendable {
                 sql: """
                 INSERT INTO reading_progress (
                     volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync, bookLocator,
-                    saveID, knewJSON, mayHaveArrived, atJSON, saveSeq
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    saveID, knewJSON, mayHaveArrived, atJSON, saveSeq, knewClear
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(volumeID, editionKey) DO UPDATE SET
                     pageIndex = excluded.pageIndex,
                     totalPages = excluded.totalPages,
@@ -80,7 +81,8 @@ public struct ProgressStore: Sendable {
                     knewJSON = excluded.knewJSON,
                     mayHaveArrived = excluded.mayHaveArrived,
                     atJSON = excluded.atJSON,
-                    saveSeq = excluded.saveSeq
+                    saveSeq = excluded.saveSeq,
+                    knewClear = excluded.knewClear
                 """,
                 arguments: [
                     volumeID,
@@ -96,6 +98,7 @@ public struct ProgressStore: Sendable {
                     mayHaveArrived,
                     atData,
                     saveSeq,
+                    knewClear,
                 ]
             )
         }
@@ -124,7 +127,7 @@ public struct ProgressStore: Sendable {
                 db,
                 sql: """
                 SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync, bookLocator,
-                       saveID, knewJSON, mayHaveArrived, atJSON, saveSeq
+                       saveID, knewJSON, mayHaveArrived, atJSON, saveSeq, knewClear
                 FROM reading_progress
                 WHERE volumeID = ? AND editionKey = ?
                 """,
@@ -174,7 +177,7 @@ public struct ProgressStore: Sendable {
                 db,
                 sql: """
                 SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync, bookLocator,
-                       saveID, knewJSON, mayHaveArrived, atJSON, saveSeq
+                       saveID, knewJSON, mayHaveArrived, atJSON, saveSeq, knewClear
                 FROM reading_progress
                 WHERE needsSync = 1
                 ORDER BY updatedAt ASC, volumeID ASC, editionKey ASC
@@ -207,7 +210,7 @@ public struct ProgressStore: Sendable {
                 db,
                 sql: """
                 SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync, bookLocator,
-                       saveID, knewJSON, mayHaveArrived, atJSON, saveSeq
+                       saveID, knewJSON, mayHaveArrived, atJSON, saveSeq, knewClear
                 FROM reading_progress
                 WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
                 """,
@@ -231,20 +234,22 @@ public struct ProgressStore: Sendable {
         }
     }
 
-    /// Merges a newly shown server `saveID` into an unsynced turn's `knewJSON`.
+    /// Merges a newly shown server `saveID` (and optional server `clearID`) into an unsynced turn's `knewJSON` and `knewClear`.
     public func addKnownSaveToPendingTurn(
         volumeID: String,
         editionKey: String,
         knownEditionKey: String,
-        knownSaveID: String
+        knownSaveID: String,
+        knownClearID: String? = nil
     ) throws {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
+        let validClearID = knownClearID.flatMap { PositionSaveID.isValid($0) ? $0 : nil }
         try database.dbQueue.write { db in
             guard let row = try Row.fetchOne(
                 db,
                 sql: """
-                SELECT saveID, knewJSON
+                SELECT saveID, knewJSON, knewClear
                 FROM reading_progress
                 WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
                 """,
@@ -254,6 +259,7 @@ public struct ProgressStore: Sendable {
             }
             let saveID: String? = row["saveID"]
             let knewData: Data? = row["knewJSON"]
+            let existingKnewClear: String? = row["knewClear"]
             // Preserve pre-upgrade rows (`saveID == nil && knewJSON == nil`) so they still upgrade on sync.
             guard saveID != nil || knewData != nil else {
                 return
@@ -265,31 +271,38 @@ public struct ProgressStore: Sendable {
                 knew = [:]
             }
             var ids = knew[knownEditionKey] ?? []
-            guard !ids.contains(knownSaveID) else { return }
-            ids.append(knownSaveID)
-            if ids.count > PositionSaveCheck.maxKnewIDs {
-                ids.removeFirst(ids.count - PositionSaveCheck.maxKnewIDs)
+            let saveAlreadyPresent = ids.contains(knownSaveID)
+            let clearUnchanged = validClearID == nil || existingKnewClear == validClearID
+            guard !(saveAlreadyPresent && clearUnchanged) else { return }
+            if !saveAlreadyPresent {
+                ids.append(knownSaveID)
+                if ids.count > PositionSaveCheck.maxKnewIDs {
+                    ids.removeFirst(ids.count - PositionSaveCheck.maxKnewIDs)
+                }
+                knew[knownEditionKey] = ids
             }
-            knew[knownEditionKey] = ids
             let updatedData = try encoder.encode(knew)
             try db.execute(
                 sql: """
                 UPDATE reading_progress
-                SET knewJSON = ?
+                SET knewJSON = ?, knewClear = COALESCE(?, knewClear)
                 WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
                 """,
-                arguments: [updatedData, volumeID, editionKey]
+                arguments: [updatedData, validClearID, volumeID, editionKey]
             )
         }
     }
 
     /// Replaces pending turn metadata when `expectedSaveID` still matches the queued row.
+    ///
+    /// When `newKnewClear` is `nil`, the row's existing `knewClear` is preserved.
     public func updatePendingTurnMetadata(
         volumeID: String,
         editionKey: String,
         expectedSaveID: String,
         newSaveID: String,
         newKnew: PositionSaveKnewMap,
+        newKnewClear: String? = nil,
         newSeq: Int64,
         mayHaveArrived: Bool
     ) throws -> Bool {
@@ -298,10 +311,19 @@ public struct ProgressStore: Sendable {
             try db.execute(
                 sql: """
                 UPDATE reading_progress
-                SET saveID = ?, knewJSON = ?, saveSeq = ?, mayHaveArrived = ?
+                SET saveID = ?, knewJSON = ?, knewClear = COALESCE(?, knewClear), saveSeq = ?, mayHaveArrived = ?
                 WHERE volumeID = ? AND editionKey = ? AND needsSync = 1 AND saveID = ?
                 """,
-                arguments: [newSaveID, knewData, newSeq, mayHaveArrived, volumeID, editionKey, expectedSaveID]
+                arguments: [
+                    newSaveID,
+                    knewData,
+                    newKnewClear,
+                    newSeq,
+                    mayHaveArrived,
+                    volumeID,
+                    editionKey,
+                    expectedSaveID,
+                ]
             )
             return db.changesCount > 0
         }
@@ -396,10 +418,10 @@ public struct ProgressStore: Sendable {
         return database.nextSaveSequence(forVolumeID: volumeID, diskMax: diskMax)
     }
 
-    /// Returns the highest sequence number of confirmed known saves for `volumeID` (`0` if none).
+    /// Returns the highest sequence number of confirmed known saves or known clears for `volumeID` (`0` if none).
     public func maxConfirmedSaveSequence(volumeID: String) throws -> Int64 {
         try database.dbQueue.read { db in
-            try Int64.fetchOne(
+            let maxSave = try Int64.fetchOne(
                 db,
                 sql: """
                 SELECT MAX(seq)
@@ -408,6 +430,12 @@ public struct ProgressStore: Sendable {
                 """,
                 arguments: [volumeID]
             ) ?? 0
+            let clearSeq = try Int64.fetchOne(
+                db,
+                sql: "SELECT seq FROM position_known_clears WHERE volumeID = ?",
+                arguments: [volumeID]
+            ) ?? 0
+            return max(maxSave, clearSeq)
         }
     }
 
@@ -784,6 +812,190 @@ public struct ProgressStore: Sendable {
         }
     }
 
+    // MARK: - Known server clears
+
+    /// Returns the currently known server clear id for `volumeID`, if any.
+    public func fetchKnownClear(volumeID: String) throws -> String? {
+        try database.dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT clearID FROM position_known_clears WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+        }
+    }
+
+    /// Records a server `cleared` id as known for `volumeID` when no newer clear supersedes `seqFloor`.
+    ///
+    /// Inserting a new clear or replacing `clearID` strictly advances `seq` past `maxSequenceOnDisk`, so
+    /// overlapping refreshes that snapshotted an earlier floor (such as `0`) cannot regress it.
+    public func recordServerClearKnown(
+        volumeID: String,
+        sourceID: String,
+        clearID: String,
+        seqFloor: Int64 = 0
+    ) throws {
+        try database.dbQueue.write { db in
+            let existing = try Row.fetchOne(
+                db,
+                sql: "SELECT clearID, seq FROM position_known_clears WHERE volumeID = ?",
+                arguments: [volumeID]
+            )
+            let existingClearID: String? = existing?["clearID"]
+            let existingSeq: Int64? = existing?["seq"]
+            if let existingSeq, existingSeq > seqFloor { return }
+            let storedSeq: Int64
+            if existingClearID != clearID {
+                let diskMax = try Self.maxSequenceOnDisk(db, volumeID: volumeID)
+                let nextSeq = database.nextSaveSequence(forVolumeID: volumeID, diskMax: diskMax)
+                storedSeq = max(seqFloor, nextSeq)
+            } else {
+                storedSeq = max(existingSeq ?? 0, seqFloor)
+            }
+            try db.execute(
+                sql: """
+                INSERT INTO position_known_clears (volumeID, sourceID, clearID, seq)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(volumeID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    clearID = excluded.clearID,
+                    seq = excluded.seq
+                """,
+                arguments: [volumeID, sourceID, clearID, storedSeq]
+            )
+        }
+    }
+
+    /// Records this device's own mark-as-unread clear id and updates unsynced `reading_progress` rows
+    /// created after the local unread mark deleted prior rows.
+    public func applyOwnUnreadClear(volumeID: String, sourceID: String, clearID: String) throws {
+        try database.dbQueue.write { db in
+            let diskMax = try Self.maxSequenceOnDisk(db, volumeID: volumeID)
+            let seq = database.nextSaveSequence(forVolumeID: volumeID, diskMax: diskMax)
+            try db.execute(
+                sql: """
+                INSERT INTO position_known_clears (volumeID, sourceID, clearID, seq)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(volumeID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    clearID = excluded.clearID,
+                    seq = excluded.seq
+                """,
+                arguments: [volumeID, sourceID, clearID, seq]
+            )
+            try db.execute(
+                sql: """
+                UPDATE reading_progress
+                SET knewClear = ?
+                WHERE volumeID = ? AND needsSync = 1
+                """,
+                arguments: [clearID, volumeID]
+            )
+        }
+    }
+
+    /// Returns the current `position_known_clears.seq` watermark per volume for `sourceID`.
+    public func fetchKnownClearSequences(forSourceID sourceID: String) throws -> [String: Int64] {
+        let args = SourceVolumeMatch.arguments(forSourceID: sourceID)
+        let volumeMatch = SourceVolumeMatch.volumePredicate
+        return try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT volumeID, seq
+                FROM position_known_clears
+                WHERE sourceID = :sourceID OR \(volumeMatch)
+                """,
+                arguments: args
+            )
+            var sequences: [String: Int64] = [:]
+            for row in rows {
+                let volumeID: String = row["volumeID"]
+                let seq: Int64 = row["seq"]
+                sequences[volumeID] = seq
+            }
+            return sequences
+        }
+    }
+
+    /// Records server `WorkCard.cleared` ids from catalog or series refreshes only for volumes with
+    /// no queued `pending_library_marks` row and no unsynced `reading_progress` row.
+    ///
+    /// Pass `seqFloors` snapshotted via `fetchKnownClearSequences(forSourceID:)` before the fetch so
+    /// refreshes that started before a newer clear (`existingSeq > floor`) never regress `clearID`.
+    /// Never mutates `reading_progress.knewClear`, so already-queued pre-clear offline turns stay
+    /// refused and dropped when they sync.
+    public func recordCatalogClears(
+        _ clears: [(volumeID: String, clearID: String)],
+        sourceID: String,
+        seqFloors: [String: Int64] = [:]
+    ) throws {
+        guard !clears.isEmpty else { return }
+        try database.dbQueue.write { db in
+            for (volumeID, clearID) in clears {
+                guard PositionSaveID.isValid(clearID) else { continue }
+                let hasPendingMark = try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM pending_library_marks WHERE volumeID = ? LIMIT 1",
+                    arguments: [volumeID]
+                ) != nil
+                if hasPendingMark {
+                    continue
+                }
+                let hasUnsyncedRow = try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM reading_progress WHERE volumeID = ? AND needsSync = 1 LIMIT 1",
+                    arguments: [volumeID]
+                ) != nil
+                if hasUnsyncedRow {
+                    continue
+                }
+                let floor = seqFloors[volumeID] ?? 0
+                let existing = try Row.fetchOne(
+                    db,
+                    sql: "SELECT clearID, seq FROM position_known_clears WHERE volumeID = ?",
+                    arguments: [volumeID]
+                )
+                let existingClearID: String? = existing?["clearID"]
+                let existingSeq: Int64? = existing?["seq"]
+                if let existingSeq, existingSeq > floor {
+                    continue
+                }
+                let resolvedSeq: Int64
+                if existingClearID != clearID {
+                    let diskMax = try Self.maxSequenceOnDisk(db, volumeID: volumeID)
+                    let nextSeq = database.nextSaveSequence(forVolumeID: volumeID, diskMax: diskMax)
+                    resolvedSeq = max(floor, nextSeq)
+                } else {
+                    resolvedSeq = max(existingSeq ?? 0, floor)
+                }
+                try db.execute(
+                    sql: """
+                    INSERT INTO position_known_clears (volumeID, sourceID, clearID, seq)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(volumeID) DO UPDATE SET
+                        sourceID = excluded.sourceID,
+                        clearID = excluded.clearID,
+                        seq = excluded.seq
+                    """,
+                    arguments: [volumeID, sourceID, clearID, resolvedSeq]
+                )
+            }
+        }
+    }
+
+    /// Removes known server clears owned by `sourceID`.
+    public func clearKnownClears(forSourceID sourceID: String) throws {
+        let args = SourceVolumeMatch.arguments(forSourceID: sourceID)
+        let volumeMatch = SourceVolumeMatch.volumePredicate
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: "DELETE FROM position_known_clears WHERE sourceID = :sourceID OR \(volumeMatch)",
+                arguments: args
+            )
+        }
+    }
+
     // MARK: - Persisted waiting offers
 
     /// Persists a waiting background `409` offer keyed by `(volumeID, refusedEditionKey)`.
@@ -796,15 +1008,16 @@ public struct ProgressStore: Sendable {
                 sql: """
                 INSERT INTO pending_position_offers (
                     volumeID, sourceID, refusedEditionKey, offeredEditionKey, offeredSaveID,
-                    offeredPositionJSON, answerJSON, seqFloor
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    offeredPositionJSON, answerJSON, seqFloor, offeredClearedID
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(volumeID, refusedEditionKey) DO UPDATE SET
                     sourceID = excluded.sourceID,
                     offeredEditionKey = excluded.offeredEditionKey,
                     offeredSaveID = excluded.offeredSaveID,
                     offeredPositionJSON = excluded.offeredPositionJSON,
                     answerJSON = excluded.answerJSON,
-                    seqFloor = excluded.seqFloor
+                    seqFloor = excluded.seqFloor,
+                    offeredClearedID = excluded.offeredClearedID
                 """,
                 arguments: [
                     offer.volumeID,
@@ -815,6 +1028,7 @@ public struct ProgressStore: Sendable {
                     positionJSON,
                     answerJSON,
                     offer.seqFloor,
+                    offer.offeredClearedID,
                 ]
             )
         }
@@ -826,7 +1040,7 @@ public struct ProgressStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT volumeID, sourceID, refusedEditionKey, offeredSaveID, offeredPositionJSON, answerJSON, seqFloor
+                SELECT volumeID, sourceID, refusedEditionKey, offeredSaveID, offeredPositionJSON, answerJSON, seqFloor, offeredClearedID
                 FROM pending_position_offers
                 WHERE volumeID = ?
                 ORDER BY refusedEditionKey ASC
@@ -844,7 +1058,8 @@ public struct ProgressStore: Sendable {
                     offeredPosition: try decoder.decode(ReadingProgress.self, from: positionData),
                     offeredSaveID: row["offeredSaveID"],
                     answerPositions: try decoder.decode([PositionSaveAnswerEntry].self, from: answerData),
-                    seqFloor: row["seqFloor"]
+                    seqFloor: row["seqFloor"],
+                    offeredClearedID: row["offeredClearedID"]
                 )
             }
         }
@@ -1208,6 +1423,7 @@ public struct ProgressStore: Sendable {
         try database.dbQueue.write { db in
             for table in [
                 "position_known_saves",
+                "position_known_clears",
                 "pending_position_offers",
                 "taiyaku_edition_layouts",
                 "taiyaku_work_details",
@@ -1238,7 +1454,7 @@ public struct ProgressStore: Sendable {
                 try db.execute(
                     sql: """
                     UPDATE reading_progress
-                    SET saveID = ?, knewJSON = ?, mayHaveArrived = 0, saveSeq = ?
+                    SET saveID = ?, knewJSON = ?, knewClear = NULL, mayHaveArrived = 0, saveSeq = ?
                     WHERE volumeID = ? AND editionKey = ? AND needsSync = 1
                     """,
                     arguments: [newSaveID, emptyKnewData, newSeq, volumeID, editionKey]
@@ -1260,7 +1476,12 @@ public struct ProgressStore: Sendable {
             sql: "SELECT MAX(saveSeq) FROM reading_progress WHERE volumeID = ?",
             arguments: [volumeID]
         ) ?? 0
-        return max(maxKnown, maxProgress)
+        let maxKnownClears = try Int64.fetchOne(
+            db,
+            sql: "SELECT MAX(seq) FROM position_known_clears WHERE volumeID = ?",
+            arguments: [volumeID]
+        ) ?? 0
+        return max(maxKnown, maxProgress, maxKnownClears)
     }
 
     private static func maxOwnSequenceOnDisk(
@@ -1321,6 +1542,7 @@ public struct ProgressStore: Sendable {
         let atData: Data? = row["atJSON"]
         let anchor = atData.flatMap { try? decoder.decode(MemberPageAnchor.self, from: $0) }
         let saveSeq: Int64 = row["saveSeq"]
+        let knewClear: String? = row["knewClear"]
 
         return StoredReadingProgress(
             progress: progress,
@@ -1330,7 +1552,8 @@ public struct ProgressStore: Sendable {
                 turnKnew: turnKnew,
                 mayHaveArrived: mayHaveArrived,
                 anchor: anchor,
-                saveSeq: saveSeq
+                saveSeq: saveSeq,
+                knewClear: knewClear
             )
         )
     }

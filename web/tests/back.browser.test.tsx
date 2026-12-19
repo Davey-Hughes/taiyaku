@@ -92,17 +92,23 @@ vi.mock('../src/about', async (importOriginal) => ({
 }))
 // A page or a strip tile is an address that fails with no request, one for
 // each page, so nothing asks a server that is not there.
-vi.mock('../src/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/api')>()),
-  getNotes: vi.fn(),
-  getProgress: vi.fn(),
-  getProgressPositions: vi.fn(),
-  getSidecarWithEtag: vi.fn(),
-  pageUrl: (_: string, edition: string, page: number) =>
-    `data:image/png;base64,!${edition}-${page}`,
-  thumbUrl: (_: string, edition: string, page: number) =>
-    `data:image/png;base64,!${edition}-${page}-thumb`,
-}))
+vi.mock('../src/api', async (importOriginal) => {
+  const getProgressPositions = vi.fn()
+  return {
+    ...(await importOriginal<typeof import('../src/api')>()),
+    getNotes: vi.fn(),
+    getProgress: vi.fn(),
+    getProgressPositions,
+    getProgressState: async (work: string) => ({
+      positions: await getProgressPositions(work),
+    }),
+    getSidecarWithEtag: vi.fn(),
+    pageUrl: (_: string, edition: string, page: number) =>
+      `data:image/png;base64,!${edition}-${page}`,
+    thumbUrl: (_: string, edition: string, page: number) =>
+      `data:image/png;base64,!${edition}-${page}-thumb`,
+  }
+})
 vi.mock('../src/book', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/book')>()),
   openBook: vi.fn(),

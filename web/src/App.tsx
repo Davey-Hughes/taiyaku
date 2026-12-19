@@ -13,7 +13,7 @@ import {
   WorkMissing,
   WorkNotFound,
   getNotes,
-  getProgressPositions,
+  getProgressState,
   getSidecarWithEtag,
   OPENING_SAVE_WAIT_MS,
   pageUrl,
@@ -356,7 +356,7 @@ const STARTUP_PORTS: StartupPorts = {
   // reopen at the place before it.
   progress: async (slug) => {
     await progressSavedWithin(OPENING_SAVE_WAIT_MS)
-    return getProgressPositions(slug)
+    return getProgressState(slug)
   },
   // After this reader's notes writes for the work still out, for the same
   // bound and the same reason: a reader closed with a note in its debounce
@@ -613,6 +613,7 @@ interface ConflictBannerState {
   copy: ConflictOfferCopy
   offered: ServerPosition
   answer: readonly ServerPosition[]
+  cleared?: string
   refusedEdition: string
   saveSession: PositionSaveSession
   fromEnd: boolean
@@ -1707,9 +1708,13 @@ function App({
           state.authority === progress.edition &&
           state.slot === progress.slot
         if (opened.positions.length === 0) {
-          posSession.seed(opened.positions, { kind: 'none' })
+          posSession.seed(opened.positions, { kind: 'none' }, opened.cleared)
         } else if (landedAtStored) {
-          posSession.seed(opened.positions, { kind: 'atIndex', index: 0 })
+          posSession.seed(
+            opened.positions,
+            { kind: 'atIndex', index: 0 },
+            opened.cleared,
+          )
         } else {
           const prefs = prefsMapRef.current
           const chosenMode = sliceFor(prefs, layoutModule).mode
@@ -1737,20 +1742,24 @@ function App({
                 )
               : []
           const openCompanion = compareCompanion(opened.session, openLayout)
-          posSession.seed(opened.positions, {
-            kind: 'onScreenOnly',
-            isOnScreen: (p) =>
-              (shown.kind === 'at' &&
-                p.edition === shown.edition &&
-                visible.includes(p.slot)) ||
-              isCompareCompanionSlot(
-                opened.session,
-                openLayout,
-                openCompanion,
-                prefs,
-                p,
-              ),
-          })
+          posSession.seed(
+            opened.positions,
+            {
+              kind: 'onScreenOnly',
+              isOnScreen: (p) =>
+                (shown.kind === 'at' &&
+                  p.edition === shown.edition &&
+                  visible.includes(p.slot)) ||
+                isCompareCompanionSlot(
+                  opened.session,
+                  openLayout,
+                  openCompanion,
+                  prefs,
+                  p,
+                ),
+            },
+            opened.cleared,
+          )
         }
         saveSessionRef.current = posSession
         clearConflictBanner()
@@ -2418,6 +2427,9 @@ function App({
           ...(prepared.wire.knew !== undefined
             ? { knew: prepared.wire.knew }
             : {}),
+          ...(prepared.wire.knew_clear !== undefined
+            ? { knew_clear: prepared.wire.knew_clear }
+            : {}),
         }
         try {
           const result = opts.afterPending
@@ -2432,6 +2444,7 @@ function App({
             prepared,
             result.positions,
             isPositionOnScreen,
+            result.cleared,
           )
           switch (conflict.kind) {
             case 'ignore':
@@ -2473,7 +2486,7 @@ function App({
               if (isFinish) finishedEdition.current = undefined
               const current = sessionRef.current
               if (!current) return
-              const { offered, answer } = conflict
+              const { offered, answer, cleared } = conflict
               const copy: ConflictOfferCopy =
                 offered.end !== undefined
                   ? { kind: 'finished' }
@@ -2497,13 +2510,19 @@ function App({
                   ...existing,
                   offered,
                   answer,
+                  cleared,
                   refusedEdition: prepared.edition,
                   saveSession,
                   fromEnd: existing.fromEnd || isFinish,
                 }
                 conflictBannerRef.current = nextState
                 setConflictBanner(nextState)
-                saveSession.markOfferDrawn(offered, answer, prepared.edition)
+                saveSession.markOfferDrawn(
+                  offered,
+                  answer,
+                  prepared.edition,
+                  cleared,
+                )
                 return
               }
               ignoreScrollForBannerRef.current = scrollingNowRef.current
@@ -2513,6 +2532,7 @@ function App({
                 copy,
                 offered,
                 answer,
+                cleared,
                 refusedEdition: prepared.edition,
                 saveSession,
                 fromEnd: isFinish,
@@ -5015,6 +5035,7 @@ function App({
               conflictBanner.offered,
               conflictBanner.answer,
               conflictBanner.refusedEdition,
+              conflictBanner.cleared,
             )
           }}
         />

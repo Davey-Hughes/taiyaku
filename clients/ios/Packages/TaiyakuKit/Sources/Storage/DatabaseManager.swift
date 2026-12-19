@@ -538,6 +538,33 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v15_position_clear_tracking") { db in
+            let progressColumns = Set(try db.columns(in: "reading_progress").map(\.name))
+            if !progressColumns.contains("knewClear") {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "knewClear", .text)
+                }
+            }
+            let offerColumns = Set(try db.columns(in: "pending_position_offers").map(\.name))
+            if !offerColumns.contains("offeredClearedID") {
+                try db.alter(table: "pending_position_offers") { t in
+                    t.add(column: "offeredClearedID", .text)
+                }
+            }
+            try db.create(table: "position_known_clears", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).primaryKey().notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("clearID", .text).notNull()
+                t.column("seq", .integer).notNull().defaults(to: 0)
+            }
+            try db.create(
+                index: "idx_position_known_clears_sourceID",
+                on: "position_known_clears",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

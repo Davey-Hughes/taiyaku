@@ -544,3 +544,161 @@ describe('PositionSaveSession dispose and forgetPositionSaves', () => {
     })
   })
 })
+
+describe('PositionSaveSession clear tracking (knew_clear)', () => {
+  it('seeds cleared even when shown is none and attaches knew_clear on turns and first finish send', () => {
+    const session = new PositionSaveSession()
+    session.seed([], { kind: 'none' }, 'c1')
+
+    const turn = session.beginSave('en')
+    expect(turn.turnKnewClear).toBe('c1')
+    expect(turn.wire).toEqual({
+      save: turn.id,
+      knew: {},
+      knew_clear: 'c1',
+    })
+
+    const finish = session.beginSave('en', { isFinish: true })
+    expect(finish.turnKnewClear).toBe('c1')
+    expect('knew' in finish.wire).toBe(false)
+    expect(finish.wire).toEqual({
+      save: finish.id,
+      knew_clear: 'c1',
+    })
+
+    const retry = session.beginSave('en', {
+      isFinish: true,
+      isRetry: true,
+      reuseId: finish.id,
+    })
+    expect(retry.wire).toEqual({
+      save: finish.id,
+      knew: { en: [turn.id] },
+      knew_clear: 'c1',
+    })
+  })
+
+  it('sends explicit knew_clear: null when never cleared, and omits knew_clear on old servers', () => {
+    const modern = new PositionSaveSession()
+    modern.seed([], { kind: 'none' })
+    const turn = modern.beginSave('en')
+    expect(turn.turnKnewClear).toBeNull()
+    expect('knew_clear' in turn.wire).toBe(true)
+    expect(turn.wire.knew_clear).toBeNull()
+
+    const finish = modern.beginSave('en', { isFinish: true })
+    expect('knew' in finish.wire).toBe(false)
+    expect('knew_clear' in finish.wire).toBe(true)
+    expect(finish.wire.knew_clear).toBeNull()
+
+    const legacy = new PositionSaveSession()
+    legacy.seed([pos('en', 1)], { kind: 'atIndex', index: 0 }, 'c1')
+    const legacyTurn = legacy.beginSave('en')
+    expect('knew' in legacyTurn.wire).toBe(false)
+    expect('knew_clear' in legacyTurn.wire).toBe(false)
+    const legacyFinish = legacy.beginSave('en', { isFinish: true })
+    expect('knew' in legacyFinish.wire).toBe(false)
+    expect('knew_clear' in legacyFinish.wire).toBe(false)
+  })
+
+  it('learns cleared on 409 resend (including empty knew) and drops gone editions', () => {
+    const session = new PositionSaveSession()
+    session.seed([pos('en', 2, 'w1')], { kind: 'atIndex', index: 0 })
+
+    const p1 = session.beginSave('en')
+    expect(p1.wire.knew_clear).toBeNull()
+    expect(session.onConflict(p1, [], () => false, 'c1')).toEqual({
+      kind: 'resend',
+      isRetry: true,
+    })
+
+    const retry = session.beginSave('en', { isRetry: true })
+    expect(retry.wire.knew).toEqual({})
+    expect(retry.wire.knew_clear).toBe('c1')
+
+    const empty = new PositionSaveSession()
+    empty.seed([], { kind: 'none' })
+    const e1 = empty.beginSave('en')
+    expect(empty.onConflict(e1, [], () => false, 'c2')).toEqual({
+      kind: 'resend',
+      isRetry: true,
+    })
+    expect(empty.beginSave('en', { isRetry: true }).wire).toMatchObject({
+      knew: {},
+      knew_clear: 'c2',
+    })
+  })
+
+  it('learns cleared on 409 acceptOnScreen and on markOfferDrawn (not before banner draws)', () => {
+    const acceptSession = new PositionSaveSession()
+    acceptSession.seed([], { kind: 'none' })
+    const a1 = acceptSession.beginSave('en')
+    const onScreen = pos('en', 3, 'w2')
+    expect(
+      acceptSession.onConflict(a1, [onScreen], (p) => p === onScreen, 'c1'),
+    ).toEqual({
+      kind: 'acceptOnScreen',
+      position: onScreen,
+    })
+    expect(acceptSession.beginSave('en').wire).toMatchObject({
+      knew: { en: ['w2'] },
+      knew_clear: 'c1',
+    })
+
+    const offerSession = new PositionSaveSession()
+    offerSession.seed([], { kind: 'none' })
+    const o1 = offerSession.beginSave('en')
+    const offScreen = pos('en', 4, 'w3')
+    expect(offerSession.onConflict(o1, [offScreen], () => false, 'c2')).toEqual(
+      {
+        kind: 'offer',
+        offered: offScreen,
+        answer: [offScreen],
+        cleared: 'c2',
+      },
+    )
+    const beforeDraw = offerSession.beginSave('en')
+    expect(beforeDraw.wire.knew_clear).toBeNull()
+
+    offerSession.markOfferDrawn(offScreen, [offScreen], 'en', 'c2')
+    expect(offerSession.beginSave('en').wire).toMatchObject({
+      knew: { en: ['w3', beforeDraw.id] },
+      knew_clear: 'c2',
+    })
+  })
+
+  it('learns cleared on 409 drop without reverting a newer known clear', () => {
+    const session = new PositionSaveSession()
+    session.seed([], { kind: 'none' })
+    const p1 = session.beginSave('en')
+    const p2 = session.beginSave('en')
+    expect(session.onConflict(p1, [], () => false, 'c1')).toEqual({
+      kind: 'drop',
+    })
+    expect(session.beginSave('en').wire.knew_clear).toBe('c1')
+
+    expect(session.onConflict(p2, [], () => false, 'c2')).toEqual({
+      kind: 'drop',
+    })
+    expect(session.beginSave('en').wire.knew_clear).toBe('c2')
+    // A late older conflict carrying c1 must not overwrite c2.
+    session.markOfferDrawn(pos('en', 1, 'w1'), [pos('en', 1, 'w1')], 'en', 'c1')
+    expect(session.beginSave('en').wire.knew_clear).toBe('c2')
+  })
+
+  it('uses prepared.turnKnewClear for classifying a 409 when a newer clear is already known', () => {
+    const session = new PositionSaveSession()
+    session.seed([], { kind: 'none' })
+    const preClear = session.beginSave('en', { isFinish: true })
+    expect(preClear.turnKnewClear).toBeNull()
+    const newer = session.beginSave('en')
+    expect(session.onConflict(newer, [], () => false, 'c1')).toEqual({
+      kind: 'resend',
+      isRetry: true,
+    })
+    // preClear is not newest and its turnKnewClear (null) != 'c1', so it drops.
+    expect(session.onConflict(preClear, [], () => false, 'c1')).toEqual({
+      kind: 'drop',
+    })
+  })
+})

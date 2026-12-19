@@ -450,6 +450,12 @@ struct ReadUnreadMarksStorageTests {
                 saveID: "s1",
                 seqFloor: 1
             )
+            try progressStore.recordServerClearKnown(
+                volumeID: volumeID,
+                sourceID: source.id,
+                clearID: "c-keep",
+                seqFloor: 1
+            )
             try progressStore.savePendingOffer(
                 PendingPositionOffer(
                     volumeID: volumeID,
@@ -556,6 +562,7 @@ struct ReadUnreadMarksStorageTests {
         #expect(finCleanRows[0].bookLocator == locator)
         #expect(try progressStore.buildTurnKnew(volumeID: "v-fin-clean").isEmpty)
         #expect(try progressStore.fetchPendingOffers(volumeID: "v-fin-clean").isEmpty)
+        #expect(try progressStore.fetchKnownClear(volumeID: "v-fin-clean") == "c-keep")
         #expect(try progressStore.fetchEditionLayout(volumeID: "v-fin-clean", editionKey: "raw") != nil)
 
         // v-fin-dirty: unsynced row and O916 state intact.
@@ -563,10 +570,11 @@ struct ReadUnreadMarksStorageTests {
         #expect(try progressStore.buildTurnKnew(volumeID: "v-fin-dirty") == ["raw": ["s1"]])
         #expect(try progressStore.fetchPendingOffers(volumeID: "v-fin-dirty").count == 1)
 
-        // v-unread-clean: all rows deleted, O916 cleared.
+        // v-unread-clean: all rows deleted, O916 cleared, known clear preserved.
         #expect(try progressStore.fetchProgress(volumeID: "v-unread-clean").isEmpty)
         #expect(try progressStore.buildTurnKnew(volumeID: "v-unread-clean").isEmpty)
         #expect(try progressStore.fetchPendingOffers(volumeID: "v-unread-clean").isEmpty)
+        #expect(try progressStore.fetchKnownClear(volumeID: "v-unread-clean") == "c-keep")
 
         // v-unread-dirty: synced en deleted, unsynced raw and O916 state intact.
         let unreadDirtyRows = try progressStore.fetchProgress(volumeID: "v-unread-dirty")
@@ -625,6 +633,7 @@ struct ReadUnreadMarksStorageTests {
         try progressStore.clearCheckedSaveState(forVolumeID: "v-clear")
         #expect(try progressStore.buildTurnKnew(volumeID: "v-clear").isEmpty)
         #expect(try progressStore.fetchPendingOffers(volumeID: "v-clear").isEmpty)
+        #expect(try progressStore.fetchKnownClear(volumeID: "v-clear") == "c-keep")
         #expect(try progressStore.fetchEditionLayout(volumeID: "v-clear", editionKey: "raw") != nil)
     }
 }
