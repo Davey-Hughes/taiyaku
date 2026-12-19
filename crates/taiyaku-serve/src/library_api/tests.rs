@@ -2082,6 +2082,73 @@ async fn complete_search_scopes_volume_titles_and_authors_but_shares_series_alia
     }
 }
 
+#[tokio::test]
+async fn search_returns_ranked_hits_and_interleaved_order() {
+    let (router, state, _fixture) = test_support::router_over_a_library().await;
+    let (kino_id, oshi_no_ko_id) = {
+        let conn = state.library.conn();
+        conn.execute_batch(
+            "INSERT INTO root (id, path) VALUES (1, '/lib');
+             INSERT INTO series (id, sort_title) VALUES (101, 'Kino - Shiori'), (102, 'Oshi no Ko');
+             INSERT INTO series_title (series_id, title, kind, is_primary)
+               VALUES (101, 'Kino - Shiori', 'english', 1),
+                      (102, 'Oshi no Ko', 'english', 1);
+             INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+               VALUES (101, 101, 'ck-101', 'kino-1', 'Vol 1', 'ltr', 'raw'),
+                      (102, 102, 'ck-102', 'oshi-no-ko-1', 'Vol 1', 'ltr', 'raw'),
+                      (103, NULL, 'ck-103', 'oshi', 'Oshi', 'ltr', 'raw');
+             INSERT INTO edition (id, work_id, key, label)
+               VALUES (101, 101, 'raw', 'raw'),
+                      (102, 102, 'raw', 'raw'),
+                      (103, 103, 'raw', 'raw');
+             INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+               VALUES (101, 101, 0, '/lib/k.cbz', 'sha-101', 2, 1),
+                      (102, 102, 0, '/lib/o.cbz', 'sha-102', 2, 1),
+                      (103, 103, 0, '/lib/u.cbz', 'sha-103', 2, 1);
+             INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime, sha256, pages)
+               VALUES (1, 'k.cbz', 'file', 10, 0, 'sha-101', 2),
+                      (1, 'o.cbz', 'file', 10, 0, 'sha-102', 2),
+                      (1, 'u.cbz', 'file', 10, 0, 'sha-103', 2);",
+        )
+        .expect("seeds ranking fixture");
+        (101_i64, 102_i64)
+    };
+
+    let body = get_json(&router, "/api/library/search?q=oshi").await;
+    fn ordered_titles(list: &serde_json::Value) -> Vec<&str> {
+        list.as_array()
+            .expect("a list")
+            .iter()
+            .map(|item| item["title"].as_str().expect("a title"))
+            .collect()
+    }
+    assert_eq!(body["searchVersion"], 2);
+    assert_eq!(
+        ordered_titles(&body["series"]),
+        ["Oshi no Ko", "Kino - Shiori"]
+    );
+    assert_eq!(ordered_titles(&body["unfiled"]), ["Oshi"]);
+    assert_eq!(
+        body["order"],
+        serde_json::json!([
+            { "kind": "unfiled", "slug": "oshi" },
+            { "kind": "series", "id": oshi_no_ko_id },
+            { "kind": "series", "id": kino_id },
+        ])
+    );
+
+    let empty = get_json(&router, "/api/library/search?q=").await;
+    assert_eq!(empty["order"], serde_json::json!([]));
+    let miss = get_json(&router, "/api/library/search?q=zzzznotfound").await;
+    assert_eq!(miss["order"], serde_json::json!([]));
+
+    let grid = get_json(&router, "/api/library/series").await;
+    assert!(
+        grid.get("order").is_none(),
+        "GET /api/library/series must omit order: {grid}"
+    );
+}
+
 /// The volumes a response's `works` lists, in its order.
 fn volumes_in(works: &serde_json::Value) -> Vec<f64> {
     works

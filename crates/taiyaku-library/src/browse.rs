@@ -307,6 +307,13 @@ pub struct SeriesRef {
     pub title: String,
 }
 
+/// One hit's target in [`SearchResults::order`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchHitRef {
+    Series(i64),
+    Unfiled(String),
+}
+
 /// A grid, or a search over one: series, and the works that belong to none.
 ///
 /// **Spec C1 §5.4.** A book standing alone has no series, nor has a
@@ -317,6 +324,7 @@ pub struct SeriesRef {
 pub struct SearchResults {
     pub series: Vec<SeriesCard>,
     pub unfiled: Vec<WorkCard>,
+    pub order: Vec<SearchHitRef>,
 }
 
 /// The three lists the library screen opens on, for one reader ([`home`]).

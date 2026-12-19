@@ -22,7 +22,13 @@ import configSource from '../src/Config.tsx?raw'
 import { TABS } from '../src/config'
 import documentStartSource from '../src/documentStart.ts?raw'
 import { BOOK_READER_PATH, COMIC_READER_PATH } from '../src/keptPage'
-import { coverSources } from '../src/library'
+import {
+  coverSources,
+  type SearchHitRef,
+  searchTilesOf,
+  type SeriesCard,
+  type WorkCard,
+} from '../src/library'
 import { PAGE_TRANSITIONS } from '../src/modules/bookLayout'
 import {
   WRITING_DIRECTIONS,
@@ -390,6 +396,15 @@ describe('document-routes contract', () => {
   })
 })
 
+interface LibrarySearchRankingContract {
+  wireOrder: Array<{
+    name: string
+    series: Array<{ id: number; title: string }>
+    unfiled: Array<{ id: number; slug: string; title: string }>
+    order?: SearchHitRef[]
+    expected: string[]
+  }>
+}
 function loadContract<T>(name: string): T {
   const path = fileURLToPath(
     new URL(`../../docs/contracts/${name}.json`, import.meta.url),
@@ -670,6 +685,48 @@ describe('cross-client parity contracts', () => {
 
       const { name, action, ...input } = vector
       expect(classifyRefusal(input), name).toEqual(action)
+    }
+  })
+
+  it('matches docs/contracts/library-search-ranking.json wireOrder', () => {
+    const contract = loadContract<LibrarySearchRankingContract>(
+      'library-search-ranking',
+    )
+    expect(contract.wireOrder.length).toBeGreaterThan(0)
+    for (const vector of contract.wireOrder) {
+      const series: SeriesCard[] = vector.series.map((s) => ({
+        id: s.id,
+        title: s.title,
+        works: 1,
+        editions: 1,
+        aligned: 0,
+        added: 1,
+        unread: 1,
+        cover: null,
+      }))
+      const unfiled: WorkCard[] = vector.unfiled.map((w) => ({
+        id: w.id,
+        slug: w.slug,
+        title: w.title,
+        volume: null,
+        aligned: false,
+        pages: 100,
+        editions: [],
+        opens: 'raw',
+        unread: true,
+      }))
+      const tiles = searchTilesOf({
+        query: 'test',
+        series,
+        unfiled,
+        order: vector.order,
+      })
+      const actual = tiles.map((tile) =>
+        tile.kind === 'series'
+          ? `series:${tile.series.id}`
+          : `unfiled:${tile.work.slug}`,
+      )
+      expect(actual, vector.name).toEqual(vector.expected)
     }
   })
 })

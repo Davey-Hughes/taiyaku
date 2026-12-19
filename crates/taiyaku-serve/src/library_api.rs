@@ -754,6 +754,19 @@ pub(crate) struct SearchQuery {
     library: Option<i64>,
 }
 
+fn search_hit_ref_json(hit: &browse::SearchHitRef) -> serde_json::Value {
+    match hit {
+        browse::SearchHitRef::Series(id) => serde_json::json!({
+            "kind": "series",
+            "id": id,
+        }),
+        browse::SearchHitRef::Unfiled(slug) => serde_json::json!({
+            "kind": "unfiled",
+            "slug": slug,
+        }),
+    }
+}
+
 /// `GET /api/library/search?q=` — `?library=` narrows matches as it narrows
 /// the grid. `searchVersion: 2` tells clients the answer includes all visible
 /// title and author matches, so cached hits cannot override the server's scope.
@@ -780,6 +793,7 @@ pub(crate) async fn search(
                 "searchVersion": 2,
                 "series": hits.series.iter().map(series_json).collect::<Vec<_>>(),
                 "unfiled": hits.unfiled.iter().map(work_json).collect::<Vec<_>>(),
+                "order": hits.order.iter().map(search_hit_ref_json).collect::<Vec<_>>(),
             }))
             .into_response(),
             Err(why) => failed("the search", &why),

@@ -12,6 +12,7 @@ import {
   oneSeries,
   readerPath,
   search,
+  searchTilesOf,
   type SeriesCard,
   sortedTiles,
   status,
@@ -222,6 +223,124 @@ describe('the browse client', () => {
       unfiled: [workCard({ id: 9 }), workCard({ id: 4 })],
     })
     expect(idsOf(tiles)).toEqual(['series 2', 'series 1', 'book 9', 'book 4'])
+  })
+
+  describe('searchTilesOf', () => {
+    it('interleaves series and unfiled works according to order', () => {
+      const tiles = searchTilesOf({
+        query: 'oshi',
+        series: [
+          card({ id: 1, title: 'Alpha Weak' }),
+          card({ id: 2, title: 'Beta Mid' }),
+        ],
+        unfiled: [
+          workCard({ id: 10, slug: 'zeta-exact', title: 'Zeta Exact' }),
+          workCard({ id: 11, slug: 'gamma-word', title: 'Gamma Word' }),
+        ],
+        order: [
+          { kind: 'unfiled', slug: 'zeta-exact' },
+          { kind: 'series', id: 2 },
+          { kind: 'unfiled', slug: 'gamma-word' },
+          { kind: 'series', id: 1 },
+        ],
+      })
+      expect(idsOf(tiles)).toEqual([
+        'book 10',
+        'series 2',
+        'book 11',
+        'series 1',
+      ])
+    })
+
+    it('falls back to server series-then-unfiled order without alphabetical re-sorting when order is absent', () => {
+      const tiles = searchTilesOf({
+        query: 'q',
+        series: [
+          card({ id: 7, title: 'Zeta' }),
+          card({ id: 3, title: 'Alpha' }),
+        ],
+        unfiled: [
+          workCard({ id: 20, slug: 'solo-b', title: 'Solo B' }),
+          workCard({ id: 15, slug: 'solo-a', title: 'Solo A' }),
+        ],
+      })
+      expect(idsOf(tiles)).toEqual([
+        'series 7',
+        'series 3',
+        'book 20',
+        'book 15',
+      ])
+    })
+
+    it('ignores duplicate or unknown refs and appends omitted leftovers in server order', () => {
+      const tiles = searchTilesOf({
+        query: 'q',
+        series: [
+          card({ id: 1, title: 'First' }),
+          card({ id: 2, title: 'Omitted Series' }),
+        ],
+        unfiled: [
+          workCard({ id: 10, slug: 'first-book', title: 'First Book' }),
+          workCard({ id: 11, slug: 'omitted-book', title: 'Omitted Book' }),
+        ],
+        order: [
+          { kind: 'unfiled', slug: 'first-book' },
+          { kind: 'series', id: 999 },
+          { kind: 'series', id: 1 },
+          { kind: 'unfiled', slug: 'first-book' },
+          { kind: 'unfiled', slug: 'unknown-slug' },
+          { kind: 'series', id: 1 },
+        ],
+      })
+      expect(idsOf(tiles)).toEqual([
+        'book 10',
+        'series 1',
+        'series 2',
+        'book 11',
+      ])
+    })
+
+    it('falls back on null or non-array order and ignores null or unknown kind entries', () => {
+      const base = {
+        query: 'q',
+        series: [card({ id: 1, title: 'Series 1' })],
+        unfiled: [
+          workCard({ id: 10, slug: 'first-book', title: 'First Book' }),
+          workCard({ id: 11, slug: 'second-book', title: 'Second Book' }),
+        ],
+      }
+      expect(
+        idsOf(
+          searchTilesOf({
+            ...base,
+            order: null,
+          } as unknown as Parameters<typeof searchTilesOf>[0]),
+        ),
+      ).toEqual(['series 1', 'book 10', 'book 11'])
+
+      expect(
+        idsOf(
+          searchTilesOf({
+            ...base,
+            order: 'series',
+          } as unknown as Parameters<typeof searchTilesOf>[0]),
+        ),
+      ).toEqual(['series 1', 'book 10', 'book 11'])
+
+      expect(
+        idsOf(
+          searchTilesOf({
+            ...base,
+            order: [
+              null,
+              { kind: 'collection', slug: 'second-book' },
+              { kind: 'unfiled', slug: 'first-book' },
+              { kind: 'series', id: 1 },
+            ],
+          } as unknown as Parameters<typeof searchTilesOf>[0]),
+        ),
+      ).toEqual(['book 10', 'series 1', 'book 11'])
+    })
   })
 
   it('the multi-edition chip keeps a series with more editions than works and a book with more than one', () => {
