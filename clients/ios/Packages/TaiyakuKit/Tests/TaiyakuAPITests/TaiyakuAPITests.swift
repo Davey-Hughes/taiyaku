@@ -1537,6 +1537,148 @@ struct TaiyakuAPITests {
         #expect(EditionMapper.targetPage(fromEdition: "raw", pageIndex: -5, toEdition: "en", detail: unalignedDetail) == 0)
     }
 
+    @Test func testEditionMapperCorrespondenceHandlesAlignedGapUnalignedAndSpreads() throws {
+        let alignedJSON = """
+        {
+          "taiyaku": 1,
+          "work": {
+            "title": "Compare Manga",
+            "reading": "rtl"
+          },
+          "editions": {
+            "raw": {
+              "label": "Japanese Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 100 }],
+              "spreads": []
+            },
+            "en": {
+              "label": "English",
+              "members": [{ "path": "en.cbz", "sha256": "bbb", "pages": 110 }],
+              "spreads": []
+            },
+            "fr": {
+              "label": "French",
+              "members": [{ "path": "fr.cbz", "sha256": "ccc", "pages": 105 }],
+              "spreads": []
+            },
+            "de": {
+              "label": "German",
+              "members": [{ "path": "de.cbz", "sha256": "ddd", "pages": 100 }],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": [
+            {
+              "from": "raw",
+              "to": "en",
+              "by": "solver",
+              "runs": [
+                { "a": "0-9", "b": "0-9" },
+                { "a": "10-12", "b": null },
+                { "a": "13-20", "b": "15-22" }
+              ]
+            },
+            {
+              "from": "raw",
+              "to": "fr",
+              "by": "solver",
+              "runs": [
+                { "a": "13-20", "b": "11-18" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let alignedDetail = try JSONDecoder().decode(TaiyakuWorkDetail.self, from: Data(alignedJSON.utf8))
+        // Direct edge, inverted edge (asymmetric range proves directionality), and two-leg hub composition.
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 15, toEdition: "en", detail: alignedDetail) == .aligned(pageIndex: 17))
+        #expect(EditionMapper.correspondence(fromEdition: "en", pageIndex: 17, toEdition: "raw", detail: alignedDetail) == .aligned(pageIndex: 15))
+        #expect(EditionMapper.correspondence(fromEdition: "en", pageIndex: 17, toEdition: "fr", detail: alignedDetail) == .aligned(pageIndex: 13))
+
+        // Unpaired run (`b: nil`) and uncovered slot on aligned edges return `.gap`, never proportional fallback.
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 11, toEdition: "en", detail: alignedDetail) == .gap)
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 50, toEdition: "en", detail: alignedDetail) == .gap)
+        #expect(EditionMapper.correspondence(fromEdition: "en", pageIndex: 50, toEdition: "raw", detail: alignedDetail) == .gap)
+        #expect(EditionMapper.correspondence(fromEdition: "en", pageIndex: 5, toEdition: "fr", detail: alignedDetail) == .gap)
+
+        // Manual edition switching (`targetPage`) still falls back proportionally on `.gap`.
+        #expect(EditionMapper.targetPage(fromEdition: "raw", pageIndex: 11, toEdition: "en", detail: alignedDetail) == 12)
+
+        // Disconnected edition and empty alignments return `.unaligned`.
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 5, toEdition: "de", detail: alignedDetail) == .unaligned)
+        #expect(EditionMapper.correspondence(fromEdition: "de", pageIndex: 5, toEdition: "en", detail: alignedDetail) == .unaligned)
+
+        let unalignedJSON = """
+        {
+          "taiyaku": 1,
+          "work": {
+            "title": "Unaligned Manga",
+            "reading": "rtl"
+          },
+          "editions": {
+            "raw": {
+              "label": "Japanese Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 100 }],
+              "spreads": []
+            },
+            "en": {
+              "label": "English",
+              "members": [{ "path": "en.cbz", "sha256": "bbb", "pages": 200 }],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+        let unalignedDetail = try JSONDecoder().decode(TaiyakuWorkDetail.self, from: Data(unalignedJSON.utf8))
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 50, toEdition: "en", detail: unalignedDetail) == .unaligned)
+        #expect(EditionMapper.targetPage(fromEdition: "raw", pageIndex: 50, toEdition: "en", detail: unalignedDetail) == 100)
+
+        // Spread source page: slot 0 unpaired and slot 1 paired resolves to slot 1's target page;
+        // both slots unpaired returns `.gap`.
+        let spreadJSON = """
+        {
+          "taiyaku": 1,
+          "work": {
+            "title": "Spread Compare",
+            "reading": "rtl"
+          },
+          "editions": {
+            "raw": {
+              "label": "Japanese Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 10 }],
+              "spreads": [2, 5]
+            },
+            "en": {
+              "label": "English",
+              "members": [{ "path": "en.cbz", "sha256": "bbb", "pages": 12 }],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": [
+            {
+              "from": "raw",
+              "to": "en",
+              "by": "solver",
+              "runs": [
+                { "a": "0-1", "b": "0-1" },
+                { "a": "2R", "b": null },
+                { "a": "2L", "b": "7" },
+                { "a": "5R-5L", "b": null }
+              ]
+            }
+          ]
+        }
+        """
+        let spreadDetail = try JSONDecoder().decode(TaiyakuWorkDetail.self, from: Data(spreadJSON.utf8))
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 2, toEdition: "en", detail: spreadDetail) == .aligned(pageIndex: 7))
+        #expect(EditionMapper.correspondence(fromEdition: "raw", pageIndex: 5, toEdition: "en", detail: spreadDetail) == .gap)
+    }
+
     @Test func testProgress204ReturnsEmptyAndPutSendsExpectedJSON() async throws {
         let capturedPutBody = LockedBox<Data?>(nil)
         let capturedPutMethod = LockedBox<String?>(nil)

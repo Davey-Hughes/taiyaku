@@ -1,12 +1,44 @@
 import Foundation
 
+/// Outcome of resolving a page in one edition against another edition's L0 alignments.
+public enum EditionPageCorrespondence: Sendable, Equatable {
+    case aligned(pageIndex: Int)
+    /// The two editions are connected by alignment data, but this page has no counterpart.
+    case gap
+    /// No alignment path connects the two editions (or the source/target page cannot be queried).
+    case unaligned
+}
+
 /// Lightweight edition-to-edition page mapper.
 ///
 /// Uses L0 alignment runs from `TaiyakuWorkDetail` when a direct, inverted, or
-/// hub-composed correspondence exists, and falls back to proportional page
-/// mapping clamped within `0..<targetPageCount` when alignment is absent or the
-/// source page falls inside an unpaired gap.
+/// hub-composed correspondence exists. `correspondence(...)` preserves `.gap` and
+/// `.unaligned` distinctly for side-by-side comparison, while `targetPage(...)`
+/// falls back to proportional mapping for manual edition switching.
 public enum EditionMapper {
+    public static func correspondence(
+        fromEdition: String,
+        pageIndex: Int,
+        toEdition: String,
+        detail: TaiyakuWorkDetail
+    ) -> EditionPageCorrespondence {
+        guard let toData = detail.editions[toEdition], toData.totalPages > 0 else {
+            return .unaligned
+        }
+
+        if fromEdition == toEdition {
+            return .aligned(pageIndex: clamp(pageIndex, to: toData.totalPages))
+        }
+
+        return resolveCorrespondence(
+            fromEdition: fromEdition,
+            pageIndex: pageIndex,
+            toEdition: toEdition,
+            toData: toData,
+            detail: detail
+        )
+    }
+
     public static func targetPage(
         fromEdition: String,
         pageIndex: Int,
@@ -21,17 +53,13 @@ public enum EditionMapper {
             return 0
         }
 
-        if fromEdition == toEdition {
-            return clamp(pageIndex, to: toPageCount)
-        }
-
-        if let alignedPage = resolveViaAlignment(
+        if case let .aligned(alignedPage) = correspondence(
             fromEdition: fromEdition,
             pageIndex: pageIndex,
             toEdition: toEdition,
             detail: detail
         ) {
-            return clamp(alignedPage, to: toPageCount)
+            return alignedPage
         }
 
         let fromPageCount = detail.editions[fromEdition]?.totalPages ?? 0
@@ -73,47 +101,49 @@ public enum EditionMapper {
         let b: SlotRange?
     }
 
-    private static func resolveViaAlignment(
+    private static func resolveCorrespondence(
         fromEdition: String,
         pageIndex: Int,
         toEdition: String,
+        toData: TaiyakuSidecarEdition,
         detail: TaiyakuWorkDetail
-    ) -> Int? {
+    ) -> EditionPageCorrespondence {
         guard pageIndex >= 0,
-              let fromData = detail.editions[fromEdition],
-              let toData = detail.editions[toEdition]
+              let fromData = detail.editions[fromEdition]
         else {
-            return nil
+            return .unaligned
         }
 
         let reading = detail.work.reading
         let fromSlots = expandSlots(for: fromData, reading: reading)
         let toSlots = expandSlots(for: toData, reading: reading)
 
-        guard let sourceSlotIndex = slotIndex(in: fromSlots, matching: Slot(page: pageIndex, half: nil)) else {
-            return nil
+        // Check every slot owned by `pageIndex` in reading order so a spread where only
+        // one half is paired still aligns to its counterpart page.
+        let sourceSlotIndices = fromSlots.indices.filter { fromSlots[$0].page == pageIndex }
+        guard !sourceSlotIndices.isEmpty else {
+            return .unaligned
         }
 
-        if let edge = edgeBetween(fromEdition, toEdition, in: detail.alignments) {
-            let runs: [SlotRun]
-            if edge.from == fromEdition {
-                guard let parsed = parseRuns(edge, fromSlots: fromSlots, toSlots: toSlots) else {
-                    return nil
-                }
-                runs = parsed
-            } else {
-                guard let parsed = parseRuns(edge, fromSlots: toSlots, toSlots: fromSlots) else {
-                    return nil
-                }
-                runs = invert(parsed)
+        if edgeBetween(fromEdition, toEdition, in: detail.alignments) != nil {
+            guard let runs = orientedRuns(
+                from: fromEdition,
+                to: toEdition,
+                fromSlots: fromSlots,
+                toSlots: toSlots,
+                alignments: detail.alignments
+            ) else {
+                return .unaligned
             }
-            guard let targetSlotIndex = counterpart(in: runs, slot: sourceSlotIndex),
-                  targetSlotIndex >= 0,
-                  targetSlotIndex < toSlots.count
-            else {
-                return nil
+            for sourceSlotIndex in sourceSlotIndices {
+                if let targetSlotIndex = counterpart(in: runs, slot: sourceSlotIndex),
+                   targetSlotIndex >= 0,
+                   targetSlotIndex < toSlots.count
+                {
+                    return .aligned(pageIndex: clamp(toSlots[targetSlotIndex].page, to: toData.totalPages))
+                }
             }
-            return toSlots[targetSlotIndex].page
+            return .gap
         }
 
         // Compose two legs through the sidecar's hub.
@@ -121,7 +151,7 @@ public enum EditionMapper {
               detail.hub != toEdition,
               let hubData = detail.editions[detail.hub]
         else {
-            return nil
+            return .unaligned
         }
         let hubSlots = expandSlots(for: hubData, reading: reading)
         guard let firstLeg = orientedRuns(
@@ -137,15 +167,19 @@ public enum EditionMapper {
             fromSlots: hubSlots,
             toSlots: toSlots,
             alignments: detail.alignments
-        ),
-        let hubSlotIndex = counterpart(in: firstLeg, slot: sourceSlotIndex),
-        let targetSlotIndex = counterpart(in: secondLeg, slot: hubSlotIndex),
-        targetSlotIndex >= 0,
-        targetSlotIndex < toSlots.count
-        else {
-            return nil
+        ) else {
+            return .unaligned
         }
-        return toSlots[targetSlotIndex].page
+        for sourceSlotIndex in sourceSlotIndices {
+            if let hubSlotIndex = counterpart(in: firstLeg, slot: sourceSlotIndex),
+               let targetSlotIndex = counterpart(in: secondLeg, slot: hubSlotIndex),
+               targetSlotIndex >= 0,
+               targetSlotIndex < toSlots.count
+            {
+                return .aligned(pageIndex: clamp(toSlots[targetSlotIndex].page, to: toData.totalPages))
+            }
+        }
+        return .gap
     }
 
     private static func orientedRuns(

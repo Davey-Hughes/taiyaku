@@ -182,6 +182,140 @@ public struct PagePrefetchPlan: Sendable, Equatable {
     }
 }
 
+/// Companion edition pages to retain and prefetch alongside the active edition in Compare mode.
+///
+/// The first valid entry in `pageIndices` is prioritized ahead of background neighbors alongside
+/// the active edition's visible priority pages; pass pages in priority order (current slot first,
+/// then lookahead and lookbehind).
+public struct ComparePrefetchWindow: Sendable {
+    public let editionKey: String
+    public let pageIndices: [Int]
+    public let provider: any PageProvider
+
+    public init(
+        editionKey: String,
+        pageIndices: [Int],
+        provider: any PageProvider
+    ) {
+        self.editionKey = editionKey
+        self.pageIndices = pageIndices
+        self.provider = provider
+    }
+}
+
+/// Pure-Swift retention, priority, and interleaving plan for single- and dual-edition prefetching.
+struct DualEditionPrefetchSchedule: Sendable, Equatable {
+    let keepKeys: Set<PageCacheKey>
+    let desiredKeys: [PageCacheKey]
+    let priorityKeys: Set<PageCacheKey>
+
+    static func compute(
+        around centerPage: Int,
+        pageCount: Int,
+        editionKey: String,
+        config: PageDecodeConfig,
+        additionalPages: [Int],
+        radius: Int?,
+        priorityPages: [Int]?,
+        companionEditionKey: String?,
+        companionPageIndices: [Int],
+        companionPageCount: Int,
+        isCached: (PageCacheKey) -> Bool
+    ) -> DualEditionPrefetchSchedule {
+        let effectiveRadius = radius ?? config.prefetchRadius
+        let windowIndices = SpreadLayoutCalculator.prefetchIndices(
+            around: centerPage,
+            pageCount: pageCount,
+            radius: effectiveRadius
+        )
+        let resolvedPriorityPages = (priorityPages ?? [centerPage]).filter { $0 >= 0 && $0 < pageCount }
+        let validAdditional = config.boundedAdditionalPages(
+            additionalPages,
+            windowPages: windowIndices,
+            priorityPages: resolvedPriorityPages,
+            pageCount: pageCount
+        )
+
+        var keepKeys = Set(windowIndices.map { PageCacheKey(editionKey: editionKey, pageIndex: $0) })
+        for page in validAdditional + resolvedPriorityPages {
+            keepKeys.insert(PageCacheKey(editionKey: editionKey, pageIndex: page))
+        }
+
+        let activeCompanionKey = companionEditionKey.flatMap { $0 != editionKey ? $0 : nil }
+        var seenCompanionPages = Set<Int>()
+        var validCompanionPages: [Int] = []
+        if activeCompanionKey != nil, companionPageCount > 0 {
+            for page in companionPageIndices where page >= 0 && page < companionPageCount {
+                if seenCompanionPages.insert(page).inserted {
+                    validCompanionPages.append(page)
+                }
+            }
+        }
+        if let activeCompanionKey {
+            for page in validCompanionPages {
+                keepKeys.insert(PageCacheKey(editionKey: activeCompanionKey, pageIndex: page))
+            }
+        }
+
+        let activePriorityKeys = resolvedPriorityPages.map {
+            PageCacheKey(editionKey: editionKey, pageIndex: $0)
+        }
+        let companionPriorityKeys: [PageCacheKey]
+        if let activeCompanionKey, let firstCompanion = validCompanionPages.first {
+            companionPriorityKeys = [PageCacheKey(editionKey: activeCompanionKey, pageIndex: firstCompanion)]
+        } else {
+            companionPriorityKeys = []
+        }
+        let priorityKeySet = Set(activePriorityKeys + companionPriorityKeys)
+
+        let priorityOrder = SpreadLayoutCalculator.prefetchPriorityOrder(
+            around: centerPage,
+            pageCount: pageCount,
+            radius: effectiveRadius
+        )
+        var seenActiveBackground = Set<PageCacheKey>()
+        var activeBackgroundKeys: [PageCacheKey] = []
+        for page in priorityOrder + validAdditional {
+            let key = PageCacheKey(editionKey: editionKey, pageIndex: page)
+            guard !priorityKeySet.contains(key), seenActiveBackground.insert(key).inserted else { continue }
+            activeBackgroundKeys.append(key)
+        }
+
+        var companionBackgroundKeys: [PageCacheKey] = []
+        if let activeCompanionKey {
+            companionBackgroundKeys = validCompanionPages.dropFirst().map {
+                PageCacheKey(editionKey: activeCompanionKey, pageIndex: $0)
+            }
+        }
+
+        // Interleave neighbors so companion lookahead/lookbehind does not starve behind all active neighbors.
+        var orderedCandidates = activePriorityKeys + companionPriorityKeys
+        let maxBackgroundCount = max(activeBackgroundKeys.count, companionBackgroundKeys.count)
+        for index in 0..<maxBackgroundCount {
+            if index < activeBackgroundKeys.count {
+                orderedCandidates.append(activeBackgroundKeys[index])
+            }
+            if index < companionBackgroundKeys.count {
+                orderedCandidates.append(companionBackgroundKeys[index])
+            }
+        }
+
+        var seen = Set<PageCacheKey>()
+        var desiredKeys: [PageCacheKey] = []
+        for key in orderedCandidates {
+            guard seen.insert(key).inserted else { continue }
+            guard !isCached(key) else { continue }
+            desiredKeys.append(key)
+        }
+
+        return DualEditionPrefetchSchedule(
+            keepKeys: keepKeys,
+            desiredKeys: desiredKeys,
+            priorityKeys: priorityKeySet
+        )
+    }
+}
+
 /// Errors produced when loading or decoding page imagery.
 public enum PagePrefetchError: Error, LocalizedError, Sendable {
     case emptyData
@@ -1058,6 +1192,8 @@ public actor PagePrefetchCache {
     /// Pass `additionalPages` (e.g. from `UICollectionViewDataSourcePrefetching`) to warm extra
     /// pages without shifting the `centerPage ± radius` cancellation window. `priorityPages` names
     /// the visible slot's pages (defaulting to `[centerPage]`) that load ahead of background neighbors.
+    /// Pass `companion` in Compare mode to retain and prefetch companion edition pages alongside the
+    /// active window without cross-edition eviction or cancellation.
     public func prefetch(
         around centerPage: Int,
         pageCount: Int,
@@ -1065,66 +1201,54 @@ public actor PagePrefetchCache {
         provider: any PageProvider,
         additionalPages: [Int] = [],
         radius: Int? = nil,
-        priorityPages: [Int]? = nil
+        priorityPages: [Int]? = nil,
+        companion: ComparePrefetchWindow? = nil
     ) async {
         guard !isClosed, pageCount > 0 else { return }
-        let effectiveRadius = radius ?? config.prefetchRadius
-        let windowIndices = SpreadLayoutCalculator.prefetchIndices(
+        let cache = memoryCache
+        let schedule = DualEditionPrefetchSchedule.compute(
             around: centerPage,
             pageCount: pageCount,
-            radius: effectiveRadius
+            editionKey: editionKey,
+            config: config,
+            additionalPages: additionalPages,
+            radius: radius,
+            priorityPages: priorityPages,
+            companionEditionKey: companion?.editionKey,
+            companionPageIndices: companion?.pageIndices ?? [],
+            companionPageCount: companion?.provider.pageCount ?? 0,
+            isCached: { cache.image(for: $0) != nil }
         )
-        let resolvedPriorityPages = (priorityPages ?? [centerPage]).filter { $0 >= 0 && $0 < pageCount }
-        let validAdditional = config.boundedAdditionalPages(
-            additionalPages,
-            windowPages: windowIndices,
-            priorityPages: resolvedPriorityPages,
-            pageCount: pageCount
-        )
-        var keepKeys = Set(windowIndices.map { PageCacheKey(editionKey: editionKey, pageIndex: $0) })
-        for page in validAdditional + resolvedPriorityPages {
-            keepKeys.insert(PageCacheKey(editionKey: editionKey, pageIndex: page))
-        }
-
-        let priorityOrder = SpreadLayoutCalculator.prefetchPriorityOrder(
-            around: centerPage,
-            pageCount: pageCount,
-            radius: effectiveRadius
-        )
-        var seen = Set<PageCacheKey>()
-        var desiredKeys: [PageCacheKey] = []
-        for page in resolvedPriorityPages + priorityOrder + validAdditional {
-            let key = PageCacheKey(editionKey: editionKey, pageIndex: page)
-            guard seen.insert(key).inserted else { continue }
-            guard memoryCache.image(for: key) == nil else { continue }
-            desiredKeys.append(key)
-        }
-        let priorityKeySet = Set(resolvedPriorityPages.map { PageCacheKey(editionKey: editionKey, pageIndex: $0) })
 
         memoryCache.evictStalePagesIfNeeded(
-            keeping: keepKeys,
+            keeping: schedule.keepKeys,
             centerPage: centerPage,
-            incomingPageCount: desiredKeys.count
+            incomingPageCount: schedule.desiredKeys.count
         )
 
         prefetchEpoch &+= 1
         let epoch = prefetchEpoch
-        let cache = memoryCache
         let onDimensions = dimensionsHandler
 
         await coordinator.updatePrefetches(
             epoch: epoch,
             anchorPage: centerPage,
-            keepKeys: keepKeys,
-            desiredKeys: desiredKeys,
-            priorityKeys: priorityKeySet,
+            keepKeys: schedule.keepKeys,
+            desiredKeys: schedule.desiredKeys,
+            priorityKeys: schedule.priorityKeys,
             priority: .utility,
             shouldSkip: { [weak self] key in
                 guard let self, !self.isClosed else { return true }
                 return cache.image(for: key) != nil
             },
             makeOperation: { key in
-                self.loadOperation(for: key, provider: provider)
+                let targetProvider: any PageProvider
+                if let companion, companion.editionKey != editionKey, key.editionKey == companion.editionKey {
+                    targetProvider = companion.provider
+                } else {
+                    targetProvider = provider
+                }
+                return self.loadOperation(for: key, provider: targetProvider)
             },
             onComplete: { completedKey, decoded in
                 cache.setPageImage(decoded, for: completedKey)

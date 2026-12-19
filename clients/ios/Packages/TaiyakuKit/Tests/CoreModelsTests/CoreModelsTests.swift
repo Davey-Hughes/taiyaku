@@ -144,8 +144,21 @@ import Testing
 
     let set: Set<SourceKind> = [.taiyaku, .opds, .local]
     #expect(set.count == 3)
-    let layouts: Set<PageLayoutMode> = [.single, .doubleSpread, .vertical]
-    #expect(layouts.count == 3)
+    let layouts: Set<PageLayoutMode> = [.single, .doubleSpread, .vertical, .compare]
+    #expect(layouts.count == 4)
+}
+
+@Test func pageLayoutModeCompareCodableRoundTrip() throws {
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+
+    #expect(PageLayoutMode.compare.rawValue == "compare")
+    #expect(try decoder.decode(PageLayoutMode.self, from: Data(#""compare""#.utf8)) == .compare)
+    #expect(try String(data: encoder.encode(PageLayoutMode.compare), encoding: .utf8) == #""compare""#)
+
+    var prefs = ReaderPreferences.default
+    prefs.layoutMode = .compare
+    #expect(try decoder.decode(ReaderPreferences.self, from: encoder.encode(prefs)) == prefs)
 }
 
 @Test func bookReaderPreferencesDefaultsThemesFontsAndLegacyDecode() throws {

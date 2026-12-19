@@ -110,6 +110,8 @@ public struct CatalogStore: Sendable {
                 "pending_position_offers",
                 "taiyaku_edition_layouts",
                 "pending_library_marks",
+                "taiyaku_work_details",
+                "companion_editions",
             ] {
                 try db.execute(
                     sql: "DELETE FROM \(table) WHERE sourceID = :sourceID OR \(volumeMatch)",

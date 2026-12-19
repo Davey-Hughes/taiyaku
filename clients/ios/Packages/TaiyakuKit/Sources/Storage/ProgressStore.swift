@@ -979,6 +979,45 @@ public struct ProgressStore: Sendable {
         }
     }
 
+    // MARK: - Sidecar work details
+
+    /// Persists raw UTF-8 work-detail JSON (including edition alignments) for `volumeID`.
+    public func saveWorkDetailJSON(_ data: Data, volumeID: String, sourceID: String) throws {
+        let jsonText = String(decoding: data, as: UTF8.self)
+        let updatedAt = Date().timeIntervalSince1970
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO taiyaku_work_details (volumeID, sourceID, detailJSON, updatedAt)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(volumeID) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    detailJSON = excluded.detailJSON,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [volumeID, sourceID, jsonText, updatedAt]
+            )
+        }
+    }
+
+    /// Fetches persisted raw UTF-8 work-detail JSON for `volumeID`, if any.
+    public func fetchWorkDetailJSON(volumeID: String) throws -> Data? {
+        try database.dbQueue.read { db in
+            guard let jsonText = try String.fetchOne(
+                db,
+                sql: """
+                SELECT detailJSON
+                FROM taiyaku_work_details
+                WHERE volumeID = ?
+                """,
+                arguments: [volumeID]
+            ) else {
+                return nil
+            }
+            return Data(jsonText.utf8)
+        }
+    }
+
     // MARK: - Server read-state reconciliation & edition pruning
 
     /// Summary of local progress rows removed while reconciling server read states.
@@ -1167,7 +1206,13 @@ public struct ProgressStore: Sendable {
         let volumeMatch = SourceVolumeMatch.volumePredicate
 
         try database.dbQueue.write { db in
-            for table in ["position_known_saves", "pending_position_offers", "taiyaku_edition_layouts"] {
+            for table in [
+                "position_known_saves",
+                "pending_position_offers",
+                "taiyaku_edition_layouts",
+                "taiyaku_work_details",
+                "companion_editions",
+            ] {
                 try db.execute(
                     sql: "DELETE FROM \(table) WHERE sourceID = :sourceID OR \(volumeMatch)",
                     arguments: args
