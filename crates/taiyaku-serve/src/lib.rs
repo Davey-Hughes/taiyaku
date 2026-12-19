@@ -34,6 +34,7 @@ mod fingerprint_pass;
 pub mod jxl;
 mod libraries_api;
 pub mod library_api;
+mod library_arrangement;
 mod library_job;
 mod limit;
 pub(crate) mod lru;

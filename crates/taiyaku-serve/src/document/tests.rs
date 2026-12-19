@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use taiyaku_library::{EndObservation, Progress, account, credential, scan, state};
 use tower::ServiceExt as _;
 
+use super::{DocumentRoute, LibraryChip};
 use crate::ServeState;
 use crate::routes::build_router_serving;
 use crate::scan_jobs::{self, JobEnded};
@@ -1139,7 +1140,7 @@ async fn only_html_document_gets_with_a_current_cookie_can_render() {
     assert_eq!(open["grid"], json!({"series": [], "unfiled": []}));
     assert_eq!(
         open["status"],
-        json!({"libraries": [], "restricted": false})
+        json!({"libraries": [], "arrangement": [], "restricted": false})
     );
 
     state
@@ -1154,7 +1155,10 @@ async fn only_html_document_gets_with_a_current_cookie_can_render() {
     let restricted = cookie(&state, 2, "fresh");
     renderer.wait_until_ready().await;
     let open = seed(request(&router, get("/", &restricted)).await).await;
-    assert_eq!(open["status"], json!({"libraries": [], "restricted": true}));
+    assert_eq!(
+        open["status"],
+        json!({"libraries": [], "arrangement": [], "restricted": true})
+    );
 }
 
 #[tokio::test]
@@ -1228,6 +1232,61 @@ async fn library_grant_and_directory_reach_are_distinct() {
     renderer.wait_until_ready().await;
     let denied = request(&router, get(&format!("/?library={}", nested.kids), &cookie)).await;
     assert_eq!(body_string(denied).await, INDEX);
+}
+
+#[tokio::test]
+async fn a_group_address_gets_the_every_library_first_page() {
+    // The web keys its first-page data by `library` alone, so a group's grid
+    // seeded here would stand under every library's address. The group's own
+    // first page moves with the web that reads it (the spec's "A group's scope").
+    const GROUP: i64 = 5;
+    let url = &format!("/?group={GROUP}");
+    assert_eq!(
+        DocumentRoute::from_uri(&url.parse().unwrap()),
+        Some(DocumentRoute::Library {
+            library: None,
+            chip: LibraryChip::All
+        })
+    );
+    let nested = test_support::router_over_a_library_nested_in_another();
+    let fixture = Fixture::new("document-group");
+    let state = &nested.state;
+    // The administrator sees Manga and Kids, so a group of Kids alone would
+    // draw a narrower grid than every library's.
+    let group = json!({"kind": "group", "id": GROUP, "name": "Shelf", "libraries": [nested.kids]});
+    taiyaku_library::test_support::plant_arrangement(
+        &state.library.conn(),
+        1,
+        &json!({"revision": 1, "items": [group]}),
+    );
+    let cookie = cookie(state, 1, "fresh");
+    let (router, renderer) = paired_app(&fixture, state, SUCCESS).await;
+    let every = seed(request(&router, get("/", &cookie)).await).await;
+    assert_eq!(every["grid"]["series"].as_array().unwrap().len(), 2);
+    renderer.wait_until_ready().await;
+    let kids = format!("/?library={}", nested.kids);
+    let kids = seed(request(&router, get(&kids, &cookie)).await).await;
+    assert_eq!(
+        kids["grid"]["series"].as_array().unwrap().len(),
+        1,
+        "the group's own grid would hold Kids Book alone"
+    );
+    renderer.wait_until_ready().await;
+    let mut grouped = seed(request(&router, get(url, &cookie)).await).await;
+    assert_eq!(grouped["url"], *url);
+    assert_eq!(grouped["library"], Value::Null);
+    assert_eq!(
+        grouped["status"]["arrangement"],
+        json!([group, {"kind": "library", "id": nested.manga}]),
+        "the saved group is read"
+    );
+    assert_eq!(
+        grouped["grid"]["series"].as_array().unwrap().len(),
+        2,
+        "every library's grid, not the group's"
+    );
+    grouped["url"] = every["url"].clone();
+    assert_eq!(grouped, every);
 }
 
 fn at_grid(state: &ServeState, action: impl FnOnce() + Send + 'static) {

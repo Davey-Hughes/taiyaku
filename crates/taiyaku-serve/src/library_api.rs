@@ -33,7 +33,7 @@ use axum::{
 };
 use std::sync::Arc;
 use taiyaku_library::browse::{self, CoverTarget};
-use taiyaku_library::{chapter_matches, copies, matches};
+use taiyaku_library::{arrangement, chapter_matches, copies, matches};
 
 pub(crate) mod marks;
 
@@ -265,10 +265,40 @@ fn series_json(s: &browse::SeriesCard) -> serde_json::Value {
     obj
 }
 
-/// The optional `?library=` the home lists carry.
+/// The answer to a list asked for both `?library=` and `?group=`.
+const NARROWED_TWICE: &str = "a list is narrowed by `library` or by `group`, not both";
+
+/// What a list's `?library=` and `?group=` narrow it to: one library, one
+/// of the caller's own groups, or, with neither, all it sees. Both is the 400.
+///
+/// **A group's owner is the caller**: ids are each account's own, so
+/// `?group=G` is the caller's group G, and an id the caller has no group
+/// under narrows to nothing ([`browse::group_scope`]), whether or not another
+/// account has a group of that id.
+#[expect(
+    clippy::result_large_err,
+    reason = "the `Err` is the 400 itself, a handler's refusal path, called once per request"
+)]
+pub(crate) fn scope_of(
+    principal: &Principal,
+    library: Option<i64>,
+    group: Option<i64>,
+) -> Result<browse::Scope, Response> {
+    match (library, group) {
+        (Some(_), Some(_)) => Err((StatusCode::BAD_REQUEST, NARROWED_TWICE).into_response()),
+        (None, Some(id)) => Ok(browse::Scope::Group {
+            owner: principal.user_id,
+            id,
+        }),
+        (library, None) => Ok(library.into()),
+    }
+}
+
+/// The optional `?library=` or `?group=` the home lists and marks carry.
 #[derive(serde::Deserialize)]
 pub(crate) struct HomeQuery {
     library: Option<i64>,
+    group: Option<i64>,
 }
 
 /// `GET /api/library/home` — continue reading, recently added, recently read.
@@ -277,8 +307,12 @@ pub(crate) async fn home(
     Extension(principal): Extension<Principal>,
     Query(query): Query<HomeQuery>,
 ) -> Response {
+    let scope = match scope_of(&principal, query.library, query.group) {
+        Ok(scope) => scope,
+        Err(refused) => return refused,
+    };
     on_the_library(state, "the home lists", move |conn| {
-        match home_body(conn, &principal, query.library) {
+        match home_body(conn, &principal, scope) {
             Ok(home) => Json(home).into_response(),
             Err(why) => failed("the home lists", &why),
         }
@@ -289,9 +323,9 @@ pub(crate) async fn home(
 pub(crate) fn home_body(
     conn: &rusqlite::Connection,
     principal: &Principal,
-    library: Option<i64>,
+    scope: browse::Scope,
 ) -> Result<serde_json::Value, String> {
-    let home = browse::home(conn, &principal.access, principal.user_id, library)?;
+    let home = browse::home(conn, &principal.access, principal.user_id, scope)?;
     Ok(serde_json::json!({
         "continuing": home.continuing.iter().map(work_json).collect::<Vec<_>>(),
         "added": home.added.iter().map(work_json).collect::<Vec<_>>(),
@@ -299,11 +333,12 @@ pub(crate) fn home_body(
     }))
 }
 
-/// The grid's `?library=`, and `?root=`, which is named here
+/// The grid's `?library=` or `?group=`, and `?root=`, which is named here
 /// only to be refused.
 #[derive(serde::Deserialize)]
 pub(crate) struct GridQuery {
     library: Option<i64>,
+    group: Option<i64>,
     root: Option<String>,
 }
 
@@ -327,8 +362,12 @@ pub(crate) async fn series(
         )
             .into_response();
     }
+    let scope = match scope_of(&principal, query.library, query.group) {
+        Ok(scope) => scope,
+        Err(refused) => return refused,
+    };
     on_the_library(state, "the series listing", move |conn| {
-        match grid_body(conn, &principal, query.library) {
+        match grid_body(conn, &principal, scope) {
             Ok(grid) => Json(grid).into_response(),
             Err((what, why)) => failed(what, &why),
         }
@@ -339,14 +378,14 @@ pub(crate) async fn series(
 pub(crate) fn grid_body(
     conn: &rusqlite::Connection,
     principal: &Principal,
-    library: Option<i64>,
+    scope: browse::Scope,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let _snapshot = taiyaku_library::one_snapshot(conn)
         .map_err(|why| ("the series listing", why.to_string()))?;
-    let series = browse::series(conn, &principal.access, principal.user_id, library)
+    let series = browse::series(conn, &principal.access, principal.user_id, scope)
         .map_err(|why| ("the series listing", why))?;
     // Imported works sit under no directory and a narrowed grid excludes them.
-    let unfiled = browse::unfiled(conn, &principal.access, principal.user_id, library)
+    let unfiled = browse::unfiled(conn, &principal.access, principal.user_id, scope)
         .map_err(|why| ("the unfiled works", why))?;
     Ok(serde_json::json!({
         "series": series.iter().map(series_json).collect::<Vec<_>>(),
@@ -354,12 +393,14 @@ pub(crate) fn grid_body(
     }))
 }
 
-/// The optional `?library=` a series page carries: the library whose page it
-/// was opened from (spec §3.6). It narrows the card and the works as it
-/// narrows the grid, and a library holding none of the series is the 404.
+/// The optional `?library=` or `?group=` a series page carries: the library
+/// or group whose page it was opened from (spec §3.6). It narrows the card
+/// and the works as it narrows the grid, and one holding none of the series
+/// is the 404.
 #[derive(serde::Deserialize)]
 pub(crate) struct SeriesQuery {
     library: Option<i64>,
+    group: Option<i64>,
 }
 
 pub(crate) fn one_series_body(
@@ -367,10 +408,10 @@ pub(crate) fn one_series_body(
     principal: &Principal,
     administers: bool,
     id: i64,
-    library: Option<i64>,
+    scope: browse::Scope,
 ) -> Result<Option<serde_json::Value>, (&'static str, String)> {
     let Some((card, works)) =
-        browse::one_series(conn, &principal.access, principal.user_id, id, library)
+        browse::one_series(conn, &principal.access, principal.user_id, id, scope)
             .map_err(|why| ("the series", why))?
     else {
         return Ok(None);
@@ -420,8 +461,12 @@ pub(crate) async fn one_series(
     Query(query): Query<SeriesQuery>,
 ) -> Response {
     let administers = crate::session::administers(&extensions);
+    let scope = match scope_of(&principal, query.library, query.group) {
+        Ok(scope) => scope,
+        Err(refused) => return refused,
+    };
     on_the_library(state, "the series", move |conn| {
-        match one_series_body(conn, &principal, administers, id, query.library) {
+        match one_series_body(conn, &principal, administers, id, scope) {
             Ok(Some(body)) => Json(body).into_response(),
             // **404 rather than 403 for a series the grant hides.** Telling an
             // unauthorised caller which ids are real is the enumeration this
@@ -749,12 +794,13 @@ fn volume_copy_json(entry: &copies::VolumeCopyCard) -> serde_json::Value {
     json
 }
 
-/// The `?q=` a search carries, and its optional `?library=`.
+/// The `?q=` a search carries, and its optional `?library=` or `?group=`.
 #[derive(serde::Deserialize)]
 pub(crate) struct SearchQuery {
     #[serde(default)]
     q: String,
     library: Option<i64>,
+    group: Option<i64>,
 }
 
 fn search_hit_ref_json(hit: &browse::SearchHitRef) -> serde_json::Value {
@@ -770,9 +816,10 @@ fn search_hit_ref_json(hit: &browse::SearchHitRef) -> serde_json::Value {
     }
 }
 
-/// `GET /api/library/search?q=` — `?library=` narrows matches as it narrows
-/// the grid. `searchVersion: 2` tells clients the answer includes all visible
-/// title and author matches, so cached hits cannot override the server's scope.
+/// `GET /api/library/search?q=` — `?library=` or `?group=` narrows matches
+/// as it narrows the grid. `searchVersion: 2` tells clients the answer
+/// includes all visible title and author matches, so cached hits cannot
+/// override the server's scope.
 ///
 /// **The query is echoed back**, because spec C1 §8 wants the empty state to
 /// name what was searched: a reader looking at zero results cannot tell "no
@@ -783,14 +830,12 @@ pub(crate) async fn search(
     Extension(principal): Extension<Principal>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
+    let scope = match scope_of(&principal, query.library, query.group) {
+        Ok(scope) => scope,
+        Err(refused) => return refused,
+    };
     on_the_library(state, "the search", move |conn| {
-        match browse::search(
-            conn,
-            &principal.access,
-            principal.user_id,
-            &query.q,
-            query.library,
-        ) {
+        match browse::search(conn, &principal.access, principal.user_id, &query.q, scope) {
             Ok(hits) => Json(serde_json::json!({
                 "query": query.q,
                 "searchVersion": 2,
@@ -806,8 +851,10 @@ pub(crate) async fn search(
 }
 
 /// `GET /api/library/status` — spec C1 §5.5: the libraries the caller may
-/// see, each with its id, its name and whether it has been scanned,
-/// and whether the caller sees only libraries granted to it (`restricted`).
+/// see, each with its id, its name and whether it has been scanned, in the
+/// account's order; the `arrangement` that order follows, written as
+/// `/api/me/library-arrangement` writes its `items`; and whether the caller
+/// sees only libraries granted to it (`restricted`).
 ///
 /// Read-only. Two of spec C1 §8's first-run states are indistinguishable to
 /// every other route, and a first-run state nobody can render is one that
@@ -829,13 +876,14 @@ pub(crate) fn status_body(
     conn: &rusqlite::Connection,
     principal: &Principal,
 ) -> Result<serde_json::Value, String> {
-    let status = browse::status(conn, &principal.access)?;
+    let status = arrangement::arranged_status(conn, &principal.access, principal.user_id)?;
     Ok(serde_json::json!({
         "libraries": status.libraries.iter().map(|l| serde_json::json!({
             "id": l.id,
             "name": l.name,
             "scanned": l.scanned,
         })).collect::<Vec<_>>(),
+        "arrangement": crate::library_arrangement::items_json(&status.arrangement.items),
         "restricted": status.restricted,
     }))
 }

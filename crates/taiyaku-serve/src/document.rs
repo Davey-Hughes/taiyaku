@@ -555,7 +555,7 @@ fn snapshot(
             if let Some(id) = library {
                 taiyaku_library::browse::library_scope(&conn, &principal.access, id).ok()??;
             }
-            let grid = library_api::grid_body(&conn, principal, library).ok()?;
+            let grid = library_api::grid_body(&conn, principal, library.into()).ok()?;
             let pre = scans.as_mut()?;
             if grid_titles(&grid, chip).next().is_none() {
                 // Draw the current activity, but let the next poll detect any
@@ -568,12 +568,13 @@ fn snapshot(
             PageStart::Library {
                 library,
                 grid,
-                home: library_api::home_body(&conn, principal, library).ok()?,
+                home: library_api::home_body(&conn, principal, library.into()).ok()?,
             }
         }
         DocumentRoute::Series { id, library } => {
             let series =
-                library_api::one_series_body(&conn, principal, administers, id, library).ok()??;
+                library_api::one_series_body(&conn, principal, administers, id, library.into())
+                    .ok()??;
             PageStart::Series {
                 series_id: id,
                 library,

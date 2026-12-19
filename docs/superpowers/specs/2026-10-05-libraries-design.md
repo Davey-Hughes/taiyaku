@@ -654,6 +654,10 @@ The user creates the libraries in the UI before the first scan:
 - **No per-library reading settings** (direction, layout). The reader's
   settings stay per account and per work.
 - **No library ordering or icons.** Libraries list by name.
+  *The library groups design of 2026-12-18 has since replaced the ordering
+  half: each account orders its libraries and puts them in groups of its own,
+  and an account that has arranged nothing still sees them by name. Icons are
+  still not built. See `2026-12-18-library-groups-design.md`.*
 - **No change to how a folder is walked**, or to the nesting rule. Two
   libraries cannot share a folder, and one library's folder cannot sit inside
   another's.

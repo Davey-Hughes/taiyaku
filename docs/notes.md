@@ -43352,3 +43352,137 @@ At 400 ms with 100 ms pages, and at 700 ms with any, no turn was dark either way
 turns onto pairs already loaded, wide pages among them, had none. Kept pages are the
 last ones shown: a reader who outruns the server sees them until a pair they stop on,
 or stay on long enough, has loaded.
+
+## Library groups PR 1: an account with no arrangement against a copy of a real library (2026-12-18)
+
+The server half of library groups (O932) adds `arrangement` to the library
+status every client reads at start, and a merge to `main` deploys to the live
+server. So before the merge, release builds of `main` at #504 (`e79f5eafa`)
+and of the branch rebased onto it, which numbers each account's groups apart
+from every other account's and caps a save at 1000 groups, served their own
+copies of one store side by side, and their answers were compared for
+accounts that have saved no arrangement. The branch's migration was then
+numbered 052; it has been 053 since the rebase onto #510.
+
+### The source
+
+- A `taiyaku library backup` of the live store, taken by the deployed build on
+  2026-12-18 at 16:35 UTC: schema version 50, 25,481,216 bytes,
+  `PRAGMA integrity_check` `ok`. It holds 8 libraries and 3 accounts, one
+  administrator and two readers who see every library; none has an
+  arrangement, since none can be saved before migration 053.
+- Every directory was paused in both copies, so neither server scanned. The
+  archives' paths are the container's and do not exist on this machine, so
+  what was compared is API bodies, not pages or covers. Each build upgraded
+  its own copy when it first opened it, `main`'s to version 51 and the
+  branch's to 52.
+- Both servers still wrote chapter matches: each copy ended with the same 4,
+  where the backup holds 1.
+- The plan's `local` account does not exist in this library, so the checks
+  signed in as its administrator and were repeated for one reader. Passwords
+  were set in the copies only.
+- The plan's `vite build` builds no first-page renderer, and the server
+  seeds the first page only when it finds `dist-renderer` beside `dist`
+  (`web_renderer.rs`, `Pair::discover`). The web was built with
+  `buildRenderer` (`web/scripts/build-renderer.mjs`) instead, which writes
+  both.
+
+### What was compared
+
+For each account, from both servers: `GET /api/library/status`,
+`/api/library/series`, `/api/library/series?library=N` and
+`/api/library/home?library=N` for each of the 8 libraries,
+`/api/library/home`, `/api/library/search` for a word from a series title in
+the copy, `/opds/v1.2/libraries`, `/api/library/series/{id}` for each of the
+166 series (and with `?library=N` for each of the 170 places a library lists
+one), `/api/library/works/{slug}` for each of the 2,512 works, and the
+`document-start` seeds of `/` and of every series page. The seed needs the
+request a browser sends: `Accept: text/html`, the session and a
+`taiyaku_display` cookie. Without that cookie both servers sent the same
+unseeded shell.
+
+#504's chapter curation was compared for the administrator:
+`/api/library/works/{slug}/curation` and the seed of `/works/{slug}` for each
+of the 2,512 works, and `/api/library/proposals` with each of its 34
+proposals. The curation bodies hold 38 chapters in 2 chapter editions, and
+102 editions carry a `set`. For the reader, the proposals and the curation of
+51 of the works answered 403 on both servers, and those 51 works'
+`/works/{slug}` pages the same unseeded shell, since the page is an
+administrator's.
+
+### What differed
+
+- Nothing but `arrangement`, in the API. Every body but the status was
+  identical byte for byte, the OPDS feed included. The status differed only
+  by the branch's `arrangement`: the 8 libraries at the top level, each a
+  `library` item, in the order of `libraries`, which was name order on both.
+- On the branch `GET /api/me/library-arrangement` answered revision 0 with
+  the same 8 items; `main` has no such route and answered 404.
+- The seeds differed in three places, for both accounts and on every seeded
+  page: the status's `arrangement`, and in the build's `about` block the
+  commit and the database schema's version (51 on `main`, 52 on the branch).
+  The commit also changes the build label in the rendered markup. On `/`,
+  `grid`, `home`, `scans`, `presentation`, `account` and `titleOrder` were
+  identical.
+
+### Arranging on the branch
+
+The administrator saved two groups at base 0, each holding 4 of the
+libraries, with neither the groups nor the libraries inside them in name
+order. The save answered revision 1 and numbered the groups 1 and 2; the
+same body sent again answered 409 with the stored arrangement.
+
+- **The status followed**: `libraries` in the saved order, `arrangement`
+  equal to the saved items, and each library's entry unchanged.
+- **A group's grid is the union of its libraries' grids.** The every-library
+  grid has 166 series and 239 books in no series. One group's grid had 3
+  series and 34 books in no series, the other's 163 and 205. Two of the
+  second group's libraries share 4 series, so its four libraries'
+  `?library=` grids list 167 series between them; the group listed each
+  once. Both group grids kept the every-library grid's order and drew each
+  card as it does.
+- **OPDS kept name order**: `/opds/v1.2/libraries` was byte-identical to its
+  answer before the save and to `main`'s.
+- **`/?group=` still seeds the every-library page.** For both groups the seed
+  held the every-library grid and home (166 series, 239 books in no series,
+  `library` null), which neither group's grid is, and the status in the
+  saved order. Apart from `about` and the status, each seed matched `main`'s
+  for the same address, and the rendered sidebar listed the libraries in
+  the saved order.
+- **Another account saw none of it.** The reader's status kept name order and
+  its arrangement stayed at revision 0. `?group=1` and `?group=2`, the
+  administrator's ids, narrowed the reader's grid to nothing (200, both lists
+  empty): an id names a group of the caller's own, and the reader had none.
+
+### Each account's own group ids
+
+The reader then saved a first group of its own, 2 of the libraries, at base
+0. It came back as group 1, the id the administrator's first group already
+had. Each account's `GET /api/me/library-arrangement` and status listed its
+own groups alone, and `?group=1` answered each with its own group's grid:
+the reader's was the union of its two libraries' grids, 25 series and 17
+books in no series, and the administrator's was its first group's 3 and 34,
+byte for byte as before. Four of the group's series also have editions in a
+library outside it, and the group drew them as the `?library=` grid of the
+library inside it does. `?group=2`, an id only the administrator had, still
+narrowed the reader's grid to nothing.
+
+### The cap on groups
+
+After those checks the administrator saved 1001 new empty groups from
+revision 1. It answered 400, `an arrangement holds at most 1000 groups`,
+and the arrangement stayed at revision 1. A save of exactly 1000 was
+accepted as revision 2, its groups numbered 3 to 1002, with the 8 libraries
+after the groups in name order. The two groups saved again from revision 2
+came back as 1003 and 1004: the status matched the first save's but for
+those ids, and both groups' grids were identical byte for byte to the first
+save's. The reader's arrangement did not change.
+
+### No id is given out twice
+
+The administrator's ids had reached 1004 when the reader saved its group 1
+with a second, new group, which came back as 2. A save without group 2
+deleted it, and `?group=2` then narrowed to nothing. The next save's new
+group came back as 3, not 2: `?group=3` held what group 2 had, and
+`?group=2` still narrowed to nothing. In the stopped store the reader's
+`last_group_id` read 3 and the administrator's 1004.

@@ -245,6 +245,74 @@ is unsupported. These preferences leave the catalog's reading direction and
 reading progress untouched. See the [shared JSON examples](../contracts/reading-direction.json)
 for the snapshot, writes and rejected inputs.
 
+## Account library arrangement
+
+`GET /api/me/library-arrangement` returns the signed-in account's own order of
+the libraries it sees, as `{"revision":N,"items":[…]}`. An item is a group,
+`{"kind":"group","id":7,"name":"Manga","libraries":[11,12]}`, or a library in
+no group, `{"kind":"library","id":15}`. A library has one place, in one group
+or at the top level. A library the account sees that no item places comes at
+the end, at the top level, in name order (ASCII case folded, then id), so an
+account that has saved nothing sees its libraries by name. A library the
+account no longer sees is left out wherever it was placed, and a group with
+none left is kept, as an empty one is. The revision is 0 until the account
+first saves, and an administrator adding or removing a library does not move
+it. Any signed-in account reads and saves its own arrangement and no other.
+A group's `id` names it within the account alone: each account numbers its
+groups from 1, and never gives an id to a second group, even once the first is
+deleted.
+
+`PUT /api/me/library-arrangement` takes `{"base":N,"items":[…]}` and replaces
+the whole arrangement. A group the account has is named by its `id`, and a new
+one is sent without one. A group left out of the save is deleted, and a library
+the save does not place goes to the end. The checks run in this order, and the
+first that fails answers:
+
+1. A body that is not a save answers `400` with `invalid library arrangement`:
+   one that does not parse or has a field the save does not take, one over
+   the 2 MiB body limit, one sent without a JSON content type, or one with a
+   `base` below 0, an id below 1 or a `null` group `id`.
+2. A save that breaks a rule of its own answers `400` with one line:
+   `an arrangement holds at most 1000 groups`,
+   `library {id} is placed more than once`,
+   `group {id} is listed more than once`, `a group needs a name`,
+   `a group name is at most 100 characters`, or
+   `` a group is already called `{name}` ``, naming the earlier group. A save
+   holds at most 1000 groups, a name is trimmed as a library's is, and two
+   names clash when they differ only in ASCII case. When a save breaks
+   several, the first item that breaks one answers; for the limit, that item
+   is the 1001st group.
+3. A `base` other than the stored revision answers `409` with the current
+   arrangement, the GET body.
+4. A group `id` the account has no group under, whether or not another
+   account has one, answers `400` with `no group {id}`.
+5. A library the account does not see, or one that does not exist, answers
+   `409` with the current arrangement.
+
+An accepted save answers `200` with the arrangement as it now reads: the next
+revision, the ids given to new groups, and the libraries it did not place at
+the end. A `400` or `409` stores nothing. Send the revision last read as
+`base`, so that a save made from an older copy is refused rather than undoing
+another device's.
+
+`GET /api/library/status` lists `libraries` in the account's order, each
+group's libraries in the group's place, and carries the same `items` as
+`arrangement`, without the revision. OPDS and Configuration → Libraries keep
+listing libraries by name.
+
+`?group=G` narrows `GET /api/library/home`, `/api/library/series`,
+`/api/library/series/{id}`, `/api/library/search` and
+`POST /api/library/marks` as `?library=N` does, to the libraries of the
+caller's group `G` that it sees, taken together: a series in two of them is
+listed once. Sent with `?library=`, it answers `400` with
+`` a list is narrowed by `library` or by `group`, not both ``. An id the
+caller has no group under, whether or not another account has one, or a group
+holding no library it sees, narrows to nothing: the lists come back empty, a
+series page answers `404`, and a mark answers `409`. The server-rendered first
+page does not read `?group=` yet, so a group's address gets every library's
+first page. See the [shared JSON examples](../contracts/library-arrangement.json)
+for the reads, saves and refusals.
+
 ## Behind a reverse proxy
 
 ```sh
