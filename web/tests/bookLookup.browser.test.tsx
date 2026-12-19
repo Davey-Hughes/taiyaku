@@ -1908,6 +1908,95 @@ describe.each(FLOWS)('the word a look-up lights, $flow', (flow) => {
   })
 })
 
+describe('closing a scrolled look-up panel', () => {
+  describe.each([
+    { flow: FLOWS[0], size: NARROW },
+    { flow: FLOWS[2], size: SET_IN },
+  ])('$flow.flow', ({ flow, size }) => {
+    it.each(['tap', 'selection bar'] as const)(
+      'keeps the moved view mid-book when opened from the %s',
+      async (by) => {
+        const { host, text } = await openFlow(flow, size)
+        const spot = await spotToLose(host, text, flow, size)
+        const before = scrolledTo(text)
+        const beforeTop = topOf(text)
+        if (by === 'tap') {
+          await tapSpot(spot, host)
+        } else {
+          await selectSpot(host, text, spot)
+          await pressLookUp(host)
+        }
+        await wait(150)
+        expect(lookUpTitle()).toBeDefined()
+        expect(inSight(text, wordBox(host, spot.block, spot.at))).toEqual({
+          inText: true,
+          clearOfPanel: true,
+        })
+        const opened = scrolledTo(text)
+        const here = topOf(text)
+        if (flow.vertical) {
+          expect(before[0] - opened[0]).toBeGreaterThan(200)
+        } else {
+          expect(opened[1] - before[1]).toBeGreaterThan(20)
+          expect(here).not.toEqual(beforeTop)
+        }
+        await closeLookUp()
+        await wait(200)
+        expect(lookUpTitle()).toBeUndefined()
+        if (flow.vertical) {
+          // Vertical columns keep their height when the panel widens the
+          // scrollport, so the moved scroll offset holds exact mid-book (O933).
+          expect(text.scrollLeft).toBe(opened[0])
+        } else {
+          const now = topOf(text)
+          expect(now.block).toBe(here.block)
+          expect(Math.abs(now.at - here.at)).toBeLessThan(60)
+          expect(text.scrollTop - before[1]).toBeGreaterThan(20)
+        }
+        const screen = text.getBoundingClientRect()
+        const word = wordBox(host, spot.block, spot.at)
+        expect(word.left).toBeGreaterThanOrEqual(screen.left - 0.5)
+        expect(word.right).toBeLessThanOrEqual(screen.right + 0.5)
+        expect(word.top).toBeGreaterThanOrEqual(screen.top - 0.5)
+        expect(word.bottom).toBeLessThanOrEqual(screen.bottom + 0.5)
+      },
+    )
+  })
+
+  it('clamps to the book’s end when vertical scrolled text has no columns ahead', async () => {
+    const flow = FLOWS[2]
+    const { host, text } = await openFlow(flow, SET_IN)
+    const maxClosed = -(text.scrollWidth - text.clientWidth)
+    act(() => {
+      text.scrollTo({ left: maxClosed })
+    })
+    await wait(150)
+    expect(text.scrollLeft).toBe(maxClosed)
+    const spot = await spotToLose(host, text, flow, SET_IN)
+    await selectSpot(host, text, spot)
+    await pressLookUp(host)
+    await wait(150)
+    expect(lookUpTitle()).toBe(PARAGRAPH.slice(spot.at, spot.at + 2))
+    expect(inSight(text, wordBox(host, spot.block, spot.at))).toEqual({
+      inText: true,
+      clearOfPanel: true,
+    })
+    // Narrowed beside the panel, the scrollport reaches past `maxClosed` to
+    // clear the word; closing restores the full width and clamps back (O933).
+    expect(text.scrollLeft).toBeLessThan(maxClosed - 200)
+    await closeLookUp()
+    await wait(200)
+    expect(lookUpTitle()).toBeUndefined()
+    expect(text.scrollLeft).toBe(maxClosed)
+    const screen = text.getBoundingClientRect()
+    const word = wordBox(host, spot.block, spot.at)
+    expect(word.left).toBeGreaterThanOrEqual(screen.left - 0.5)
+    expect(word.right).toBeLessThanOrEqual(screen.right + 0.5)
+    expect(word.top).toBeGreaterThanOrEqual(screen.top - 0.5)
+    expect(word.bottom).toBeLessThanOrEqual(screen.bottom + 0.5)
+  })
+})
+
 describe.each(FLOWS.filter((f) => !(f.vertical && f.paged)))(
   'a word in sight beside the set-in, $flow',
   (flow) => {
