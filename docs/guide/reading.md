@@ -82,7 +82,10 @@ A search runs over the library the page shows, every library on `/`, and
 replaces the grid with its hits while the box holds a query; an old
 `/search?q=` link lands there with its query. Search includes alternate titles
 and authors. A volume’s title or author can bring up its series only where
-that volume is visible to your account in the current library view.
+that volume is visible to your account in the current library view. Results
+are ranked by match quality: exact, prefix, and word-boundary matches appear
+ahead of mid-word and separator-ignoring matches; on ties, series titles
+rank ahead of aliases, volume titles, and authors.
 
 You can omit spaces and common punctuation: `oshinoko` finds `[Oshi no Ko]`.
 Half-width and full-width Japanese text match (`ｶﾞﾗｽ` finds `ガラス`), but

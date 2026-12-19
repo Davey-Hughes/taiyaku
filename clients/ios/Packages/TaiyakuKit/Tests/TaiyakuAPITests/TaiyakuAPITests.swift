@@ -81,6 +81,38 @@ struct TaiyakuAPITests {
         #expect(result.series.map(\.id) == [9])
         #expect(result.unfiled.map(\.slug) == ["kokoro"])
         #expect(result.searchVersion == searchVersion)
+        #expect(result.order == nil)
+    }
+
+    @Test func librarySearchGridDecodesRoundTripsAndSkipsUnknownOrderKinds() throws {
+        let json = """
+        {
+          "searchVersion": 2,
+          "series": [{"id":7,"title":"Oshi no Ko","works":2,"editions":2,"aligned":0,"added":10,"unread":1}],
+          "unfiled": [{"id":9,"slug":"oshi","title":"Oshi","aligned":false,"pages":100,"opens":"jp","unread":true,"editions":[]}],
+          "order": [
+            {"kind": "unfiled", "slug": "oshi"},
+            {"kind": "future", "id": 123},
+            {"kind": "series", "id": 7}
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: Data(json.utf8))
+        #expect(decoded.order == [.unfiled(slug: "oshi"), .series(id: 7)])
+
+        let encoded = try JSONEncoder().encode(decoded)
+        let roundTripped = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: encoded)
+        #expect(roundTripped == decoded)
+
+        let withoutOrder = """
+        {
+          "searchVersion": 2,
+          "series": [],
+          "unfiled": []
+        }
+        """
+        let legacy = try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: Data(withoutOrder.utf8))
+        #expect(legacy.order == nil)
     }
 
     @Test(arguments: [404, 401, 503, 200])

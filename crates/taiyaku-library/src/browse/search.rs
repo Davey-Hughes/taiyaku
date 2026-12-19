@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use caseless::Caseless as _;
@@ -6,16 +6,16 @@ use rusqlite::{Connection, params_from_iter};
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
 use super::{
-    KnownPositions, MEMBER_SCAN, SearchResults, member_clause, narrowed, prepare, root_clause,
-    series_cards, unfiled_cards,
+    KnownPositions, MEMBER_SCAN, SERIES_TITLE, SearchHitRef, SearchResults, member_clause,
+    narrowed, prepare, root_clause, series_cards, unfiled_cards,
 };
 use crate::account::Access;
 
-/// All visible matches in browse order. Series titles and aliases, visible
-/// works' titles, and authors on visible members can match after Unicode
-/// normalization. A filed work contributes its series rather than a separate
-/// result. `library` narrows the search as it does [`super::series`] and
-/// [`super::unfiled`].
+/// All visible matches ranked by match tier, field priority, and natural title
+/// order. Series titles and aliases, visible works' titles, and authors on
+/// visible members can match after Unicode normalization. A filed work
+/// contributes its series rather than a separate result. `library` narrows the
+/// search as it does [`super::series`] and [`super::unfiled`].
 ///
 /// # Errors
 ///
@@ -30,6 +30,7 @@ pub fn search(
     let mut results = SearchResults {
         series: Vec::new(),
         unfiled: Vec::new(),
+        order: Vec::new(),
     };
     let query = q.trim();
     if query.is_empty() {
@@ -42,13 +43,12 @@ pub fn search(
     let hits = collect_hits(conn, &listed, query)?;
 
     if !hits.series.is_empty() {
-        let ids = serde_json::to_string(&hits.series).map_err(|e| format!("encoding hits: {e}"))?;
+        let ids = encode_ids(hits.series.keys())?;
         let newest = crate::finished::newest_positions(conn, user_id)?;
         let done = crate::finished::finished(conn, access, &newest)?;
         results.series = series_cards(conn, &listed, access, user_id, Some(&ids), Some(&done))?;
         if !hits.unfiled.is_empty() {
-            let unfiled_ids =
-                serde_json::to_string(&hits.unfiled).map_err(|e| format!("encoding hits: {e}"))?;
+            let unfiled_ids = encode_ids(hits.unfiled.keys())?;
             results.unfiled = unfiled_cards(
                 conn,
                 &listed,
@@ -62,21 +62,77 @@ pub fn search(
             )?;
         }
     } else if !hits.unfiled.is_empty() {
-        let ids =
-            serde_json::to_string(&hits.unfiled).map_err(|e| format!("encoding hits: {e}"))?;
+        let ids = encode_ids(hits.unfiled.keys())?;
         results.unfiled = unfiled_cards(conn, &listed, access, user_id, Some(&ids), None)?;
     }
+
+    let mut ranked: Vec<(MatchRank, &str, bool, usize, SearchHitRef)> =
+        Vec::with_capacity(results.series.len() + results.unfiled.len());
+    for (idx, card) in results.series.iter().enumerate() {
+        ranked.push((
+            rank_of(&hits.series, card.id),
+            &card.title,
+            false,
+            idx,
+            SearchHitRef::Series(card.id),
+        ));
+    }
+    for (idx, card) in results.unfiled.iter().enumerate() {
+        ranked.push((
+            rank_of(&hits.unfiled, card.id),
+            &card.title,
+            true,
+            idx,
+            SearchHitRef::Unfiled(card.slug.clone()),
+        ));
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| taiyaku_read::digit_run_cmp(a.1, b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    results.order = ranked.into_iter().map(|entry| entry.4).collect();
+    // `series_cards` and `unfiled_cards` already sorted by `digit_run_cmp` with
+    // SQL tiebreaks; stable sorting preserves that order within each rank.
+    results
+        .series
+        .sort_by_key(|card| rank_of(&hits.series, card.id));
+    results
+        .unfiled
+        .sort_by_key(|card| rank_of(&hits.unfiled, card.id));
     Ok(results)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MatchRank {
+    tier: u8,
+    field: u8,
+}
+
+const BEST_POSSIBLE: MatchRank = MatchRank { tier: 0, field: 0 };
+const WORST_RANK: MatchRank = MatchRank {
+    tier: u8::MAX,
+    field: u8::MAX,
+};
+
+fn rank_of(ranks: &HashMap<i64, MatchRank>, id: i64) -> MatchRank {
+    ranks.get(&id).copied().unwrap_or(WORST_RANK)
+}
+
+fn encode_ids<'a>(ids: impl Iterator<Item = &'a i64>) -> Result<String, String> {
+    let ids: Vec<i64> = ids.copied().collect();
+    serde_json::to_string(&ids).map_err(|e| format!("encoding hits: {e}"))
 }
 
 #[derive(Default)]
 struct Hits {
-    series: HashSet<i64>,
-    unfiled: HashSet<i64>,
+    series: HashMap<i64, MatchRank>,
+    unfiled: HashMap<i64, MatchRank>,
 }
 
 impl Hits {
-    fn bucket(&mut self, in_series: bool) -> &mut HashSet<i64> {
+    fn bucket(&mut self, in_series: bool) -> &mut HashMap<i64, MatchRank> {
         if in_series {
             &mut self.series
         } else {
@@ -85,18 +141,128 @@ impl Hits {
     }
 }
 
-/// Stream only the searchable text and ids. Keep the scope on each source of
-/// text: visibility of a series or work does not make all its members visible.
+struct PreparedQuery {
+    literal: String,
+    canonical: String,
+    space_canonical: String,
+    compact: String,
+    ignores_separators: bool,
+}
+
+impl PreparedQuery {
+    fn new(query: &str) -> Option<Self> {
+        let literal = normalize(query);
+        let ignores_separators = literal.chars().any(char::is_alphanumeric);
+        if !ignores_separators {
+            if literal.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                literal,
+                canonical: String::new(),
+                space_canonical: String::new(),
+                compact: String::new(),
+                ignores_separators: false,
+            });
+        }
+        let tokens: Vec<&str> = literal.split(ignored).filter(|t| !t.is_empty()).collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        let canonical = tokens.join(" ");
+        let space_canonical = format!(" {canonical}");
+        let compact = tokens.concat();
+        Some(Self {
+            literal,
+            canonical,
+            space_canonical,
+            compact,
+            ignores_separators: true,
+        })
+    }
+}
+
+/// Assigns the lowest matching tier from `docs/contracts/library-search-ranking.json`,
+/// or `None` when the text does not match.
+fn score_text(query: &PreparedQuery, raw: &str) -> Option<u8> {
+    let text = normalize(raw);
+    if !query.ignores_separators {
+        if text == query.literal {
+            return Some(0);
+        }
+        if text.starts_with(&query.literal) {
+            return Some(2);
+        }
+        if text.contains(&query.literal) {
+            return Some(5);
+        }
+        return None;
+    }
+
+    let tokens: Vec<&str> = text.split(ignored).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let compact = tokens.concat();
+    if !compact.contains(&query.compact) {
+        return None;
+    }
+    let canonical = tokens.join(" ");
+    if canonical == query.canonical {
+        return Some(0);
+    }
+    if canonical
+        .strip_prefix(&query.canonical)
+        .is_some_and(|rest| rest.starts_with(' '))
+    {
+        return Some(1);
+    }
+    if canonical.starts_with(&query.canonical) {
+        return Some(2);
+    }
+    // Check every occurrence so an earlier word-start hit does not hide a later whole-word hit.
+    let mut saw_word_start = false;
+    let mut search_from = 0;
+    while let Some(rel) = canonical[search_from..].find(&query.space_canonical) {
+        let start = search_from + rel;
+        let end = start + query.space_canonical.len();
+        if end == canonical.len() || canonical[end..].starts_with(' ') {
+            return Some(3);
+        }
+        saw_word_start = true;
+        // Advance past the leading ASCII space so overlapping patterns are still checked.
+        search_from = start + 1;
+    }
+    if saw_word_start {
+        return Some(4);
+    }
+    if canonical.contains(&query.canonical) {
+        return Some(5);
+    }
+    if compact == query.compact {
+        return Some(6);
+    }
+    if compact.starts_with(&query.compact) {
+        return Some(7);
+    }
+    let mut offset = 0;
+    for token in tokens.iter().take(tokens.len().saturating_sub(1)) {
+        offset += token.len();
+        if compact[offset..].starts_with(&query.compact) {
+            return Some(8);
+        }
+    }
+    Some(9)
+}
+
+/// Stream only the searchable text, ids, and field priority in one statement.
+/// Keep the scope on each source of text: visibility of a series or work does
+/// not make all its members visible.
 fn collect_hits(conn: &Connection, access: &Access, query: &str) -> Result<Hits, String> {
     let mut hits = Hits::default();
-    let mut needle = normalize(query);
-    let ignores_separators = needle.chars().any(char::is_alphanumeric);
-    if ignores_separators {
-        needle.retain(|ch| !ignored(ch));
-    }
-    if needle.is_empty() {
+    let Some(prepared) = PreparedQuery::new(query) else {
         return Ok(hits);
-    }
+    };
     let work_scope = root_clause(access);
     let author_scope = member_clause(access);
     let sql = format!(
@@ -104,15 +270,27 @@ fn collect_hits(conn: &Connection, access: &Access, query: &str) -> Result<Hits,
              SELECT w.id, w.series_id, w.title FROM work w
               WHERE w.missing_since IS NULL
                 AND EXISTS (SELECT 1 FROM edition e WHERE e.work_id = w.id{work_scope})
+         ),
+         primary_series_title AS (
+             SELECT s.id AS series_id, {SERIES_TITLE} AS title
+               FROM series s
+               LEFT JOIN series_title st ON st.series_id = s.id
+              WHERE s.id IN (SELECT series_id FROM visible_works)
+              GROUP BY s.id
          )
-         SELECT 1, s.id, COALESCE(st.title, s.sort_title)
-           FROM series s LEFT JOIN series_title st ON st.series_id = s.id
-          WHERE s.id IN (SELECT series_id FROM visible_works)
+         SELECT 1, series_id, title, 0
+           FROM primary_series_title
          UNION ALL
-         SELECT w.series_id IS NOT NULL, COALESCE(w.series_id, w.id), w.title
+         SELECT 1, st.series_id, st.title, 1
+           FROM series_title st
+           JOIN primary_series_title pt ON pt.series_id = st.series_id
+          WHERE st.title <> pt.title
+         UNION ALL
+         SELECT w.series_id IS NOT NULL, COALESCE(w.series_id, w.id), w.title,
+                CASE WHEN w.series_id IS NOT NULL THEN 2 ELSE 0 END
            FROM visible_works w
          UNION ALL
-         SELECT DISTINCT w.series_id IS NOT NULL, COALESCE(w.series_id, w.id), se.author
+         SELECT DISTINCT w.series_id IS NOT NULL, COALESCE(w.series_id, w.id), se.author, 3
            FROM visible_works w JOIN edition e ON e.work_id = w.id
            JOIN member m ON m.edition_id = e.id
            {MEMBER_SCAN}
@@ -127,16 +305,18 @@ fn collect_hits(conn: &Connection, access: &Access, query: &str) -> Result<Hits,
         let read = |e| format!("reading search text: {e}");
         let bucket = hits.bucket(row.get(0).map_err(read)?);
         let id = row.get(1).map_err(read)?;
-        if bucket.contains(&id) {
+        // Only (tier 0, field 0) is unbeatable; earlier weaker hits must not mask better rows.
+        if bucket.get(&id) == Some(&BEST_POSSIBLE) {
             continue;
         }
         let raw: String = row.get(2).map_err(read)?;
-        let mut text = normalize(&raw);
-        if ignores_separators {
-            text.retain(|ch| !ignored(ch));
-        }
-        if text.contains(&needle) {
-            bucket.insert(id);
+        let field: u8 = row.get(3).map_err(read)?;
+        if let Some(tier) = score_text(&prepared, &raw) {
+            let rank = MatchRank { tier, field };
+            bucket
+                .entry(id)
+                .and_modify(|best| *best = (*best).min(rank))
+                .or_insert(rank);
         }
     }
     Ok(hits)

@@ -751,6 +751,378 @@ fn dotted_titles_sort_by_separate_digit_runs_in_every_search_hit() {
 }
 
 #[test]
+fn search_ranks_the_shared_contract_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Contract {
+        ranking: Vec<Vector>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Vector {
+        name: String,
+        query: String,
+        candidates: Vec<Candidate>,
+        expected_order: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Candidate {
+        id: String,
+        title: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default)]
+        volumes: Vec<String>,
+        #[serde(default)]
+        authors: Vec<String>,
+    }
+
+    let contract: Contract = serde_json::from_str(include_str!(
+        "../../../../docs/contracts/library-search-ranking.json"
+    ))
+    .expect("reads shared search ranking contract");
+
+    for vector in contract.ranking {
+        let library = Library::open_in_memory().expect("in-memory");
+        let conn = library.conn();
+        conn.execute("INSERT INTO root (id, path) VALUES (1, '/lib')", [])
+            .expect("adds root");
+        let mut series_ids = std::collections::HashMap::new();
+        let mut unfiled_slugs = std::collections::HashMap::new();
+        let mut next_work_id = 1_i64;
+        let mut next_edition_id = 1_i64;
+        let mut next_member_id = 1_i64;
+        let mut next_series_id = 1_i64;
+
+        let mut add_member = |edition_id: i64, author: Option<&str>| {
+            let member_id = next_member_id;
+            next_member_id += 1;
+            let rel_path = format!("m-{member_id}.cbz");
+            let full_path = format!("/lib/{rel_path}");
+            let sha = format!("sha-{member_id}");
+            conn.execute(
+                "INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 2, 1)",
+                rusqlite::params![member_id, edition_id, member_id, full_path, sha],
+            )
+            .expect("inserts member");
+            conn.execute(
+                "INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime, sha256, pages, author)
+                 VALUES (1, ?1, 'file', 10, 0, ?2, 2, ?3)",
+                rusqlite::params![rel_path, sha, author],
+            )
+            .expect("inserts scan_entry");
+        };
+
+        for candidate in &vector.candidates {
+            let is_unfiled = candidate.kind.as_deref() == Some("unfiled");
+            if is_unfiled {
+                let work_id = next_work_id;
+                next_work_id += 1;
+                let edition_id = next_edition_id;
+                next_edition_id += 1;
+                let slug = format!("u-{work_id}");
+                conn.execute(
+                    "INSERT INTO work (id, content_key, slug, title, reading, hub)
+                     VALUES (?1, ?2, ?3, ?4, 'ltr', 'raw')",
+                    rusqlite::params![work_id, format!("ck-{work_id}"), slug, candidate.title],
+                )
+                .expect("inserts unfiled work");
+                conn.execute(
+                    "INSERT INTO edition (id, work_id, key, label)
+                     VALUES (?1, ?2, 'raw', 'raw')",
+                    rusqlite::params![edition_id, work_id],
+                )
+                .expect("inserts unfiled edition");
+                if candidate.authors.is_empty() {
+                    add_member(edition_id, None);
+                } else {
+                    for author in &candidate.authors {
+                        add_member(edition_id, Some(author.as_str()));
+                    }
+                }
+                unfiled_slugs.insert(slug, candidate.id.clone());
+            } else {
+                let series_id = next_series_id;
+                next_series_id += 1;
+                conn.execute(
+                    "INSERT INTO series (id, sort_title) VALUES (?1, ?2)",
+                    rusqlite::params![series_id, format!("zzz{series_id}")],
+                )
+                .expect("inserts series");
+                conn.execute(
+                    "INSERT INTO series_title (series_id, title, kind, is_primary)
+                     VALUES (?1, ?2, 'english', 1)",
+                    rusqlite::params![series_id, candidate.title],
+                )
+                .expect("inserts primary title");
+                for alias in &candidate.aliases {
+                    conn.execute(
+                        "INSERT INTO series_title (series_id, title, kind, is_primary)
+                         VALUES (?1, ?2, 'alt', 0)",
+                        rusqlite::params![series_id, alias],
+                    )
+                    .expect("inserts alias title");
+                }
+                let vol_titles: Vec<String> = if candidate.volumes.is_empty() {
+                    vec![format!("zzz{series_id}")]
+                } else {
+                    candidate.volumes.clone()
+                };
+                let mut first_edition_id = None;
+                for vol_title in &vol_titles {
+                    let work_id = next_work_id;
+                    next_work_id += 1;
+                    let edition_id = next_edition_id;
+                    next_edition_id += 1;
+                    conn.execute(
+                        "INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'ltr', 'raw')",
+                        rusqlite::params![
+                            work_id,
+                            series_id,
+                            format!("ck-{work_id}"),
+                            format!("w-{work_id}"),
+                            vol_title
+                        ],
+                    )
+                    .expect("inserts filed work");
+                    conn.execute(
+                        "INSERT INTO edition (id, work_id, key, label)
+                         VALUES (?1, ?2, 'raw', 'raw')",
+                        rusqlite::params![edition_id, work_id],
+                    )
+                    .expect("inserts filed edition");
+                    if first_edition_id.is_none() {
+                        first_edition_id = Some(edition_id);
+                    }
+                    add_member(edition_id, None);
+                }
+                let author_edition = first_edition_id.expect("at least one edition");
+                for author in &candidate.authors {
+                    add_member(author_edition, Some(author.as_str()));
+                }
+                series_ids.insert(series_id, candidate.id.clone());
+            }
+        }
+
+        let hits = search(&conn, &Access::Every, 1, &vector.query, None).expect("searches");
+        let got_order: Vec<&str> = hits
+            .order
+            .iter()
+            .map(|item| match item {
+                SearchHitRef::Series(id) => series_ids[id].as_str(),
+                SearchHitRef::Unfiled(slug) => unfiled_slugs[slug].as_str(),
+            })
+            .collect();
+        let expected: Vec<&str> = vector.expected_order.iter().map(String::as_str).collect();
+        assert_eq!(got_order, expected, "vector {}", vector.name);
+
+        let series_in_order: Vec<&str> = hits
+            .order
+            .iter()
+            .filter_map(|item| match item {
+                SearchHitRef::Series(id) => Some(series_ids[id].as_str()),
+                SearchHitRef::Unfiled(_) => None,
+            })
+            .collect();
+        let series_vec: Vec<&str> = hits
+            .series
+            .iter()
+            .map(|card| series_ids[&card.id].as_str())
+            .collect();
+        assert_eq!(
+            series_vec, series_in_order,
+            "series relative order for {}",
+            vector.name
+        );
+
+        let unfiled_in_order: Vec<&str> = hits
+            .order
+            .iter()
+            .filter_map(|item| match item {
+                SearchHitRef::Series(_) => None,
+                SearchHitRef::Unfiled(slug) => Some(unfiled_slugs[slug].as_str()),
+            })
+            .collect();
+        let unfiled_vec: Vec<&str> = hits
+            .unfiled
+            .iter()
+            .map(|card| unfiled_slugs[&card.slug].as_str())
+            .collect();
+        assert_eq!(
+            unfiled_vec, unfiled_in_order,
+            "unfiled relative order for {}",
+            vector.name
+        );
+    }
+}
+
+#[test]
+fn search_keeps_best_rank_across_multiple_rows_for_one_series() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute("INSERT INTO root (id, path) VALUES (1, '/lib')", [])
+        .expect("adds root");
+    let seed = |id: i64, primary: &str, alias: &str, vol: &str, author: &str| {
+        conn.execute(
+            "INSERT INTO series (id, sort_title) VALUES (?1, 'zzz')",
+            [id],
+        )
+        .expect("series");
+        // Insert alias before primary so row arrival order puts the weaker title first.
+        conn.execute(
+            "INSERT INTO series_title (series_id, title, kind, is_primary)
+             VALUES (?1, ?2, 'alt', 0)",
+            rusqlite::params![id, alias],
+        )
+        .expect("alias");
+        conn.execute(
+            "INSERT INTO series_title (series_id, title, kind, is_primary)
+             VALUES (?1, ?2, 'english', 1)",
+            rusqlite::params![id, primary],
+        )
+        .expect("primary");
+        conn.execute(
+            "INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+             VALUES (?1, ?1, ?2, ?3, ?4, 'ltr', 'raw')",
+            rusqlite::params![id, format!("ck-{id}"), format!("w-{id}"), vol],
+        )
+        .expect("work");
+        conn.execute(
+            "INSERT INTO edition (id, work_id, key, label) VALUES (?1, ?1, 'raw', 'raw')",
+            [id],
+        )
+        .expect("edition");
+        let rel = format!("s-{id}.cbz");
+        conn.execute(
+            "INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+             VALUES (?1, ?1, 0, ?2, ?3, 2, 1)",
+            rusqlite::params![id, format!("/lib/{rel}"), format!("sha-{id}")],
+        )
+        .expect("member");
+        conn.execute(
+            "INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime, sha256, pages, author)
+             VALUES (1, ?1, 'file', 10, 0, ?2, 2, ?3)",
+            rusqlite::params![rel, format!("sha-{id}"), author],
+        )
+        .expect("scan_entry");
+    };
+
+    seed(4, "Kino - Shiori", "Foo O - Shi", "Hoshi", "Oshi no Ko");
+    seed(3, "Kino - Shiori", "Foo O - Shi", "Oshi no Ko", "Hoshi");
+    seed(
+        2,
+        "Kino - Shiori",
+        "Oshi no Ko",
+        "Kino - Shiori",
+        "Kino - Shiori",
+    );
+    seed(
+        1,
+        "Oshi no Ko",
+        "Kino - Shiori",
+        "Kino - Shiori",
+        "Kino - Shiori",
+    );
+
+    let hits = search(&conn, &Access::Every, 1, "oshi", None).expect("searches");
+    let got: Vec<i64> = hits.series.iter().map(|s| s.id).collect();
+    assert_eq!(got, [1, 2, 3, 4]);
+    assert_eq!(
+        hits.order,
+        [1, 2, 3, 4]
+            .into_iter()
+            .map(SearchHitRef::Series)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn search_rank_ignores_metadata_outside_the_callers_grant() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/visible'), (2, '/hidden');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Alpha'), (2, 'Hoshi');
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+           VALUES (10, 1, 'ck-10', 'w-10', 'Kino - Shiori', 'ltr', 'raw'),
+                  (11, 1, 'ck-11', 'w-11', 'Oshi', 'ltr', 'raw'),
+                  (20, 2, 'ck-20', 'w-20', 'ZZZ', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+           VALUES (10, 10, 'raw', 'raw'),
+                  (11, 11, 'raw', 'raw'),
+                  (12, 10, 'alt', 'alt'),
+                  (20, 20, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+           VALUES (10, 10, 0, '/visible/a.cbz', 'sha-10', 2, 1),
+                  (11, 11, 0, '/hidden/b.cbz', 'sha-11', 2, 2),
+                  (12, 12, 0, '/hidden/a-alt.cbz', 'sha-12', 2, 2),
+                  (20, 20, 0, '/visible/c.cbz', 'sha-20', 2, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime, sha256, pages, author)
+           VALUES (1, 'a.cbz', 'file', 10, 0, 'sha-10', 2, NULL),
+                  (2, 'b.cbz', 'file', 10, 0, 'sha-11', 2, 'Oshi'),
+                  (2, 'a-alt.cbz', 'file', 10, 0, 'sha-12', 2, 'Oshi'),
+                  (1, 'c.cbz', 'file', 10, 0, 'sha-20', 2, NULL);",
+    )
+    .expect("seeds two-root ranking fixture");
+
+    let all = search(&conn, &Access::Every, 1, "oshi", None).expect("searches all");
+    assert_eq!(titles(all.series), ["Alpha", "Hoshi"]);
+
+    let visible =
+        search(&conn, &Access::roots(vec![1]), 1, "oshi", None).expect("searches visible");
+    assert_eq!(titles(visible.series), ["Hoshi", "Alpha"]);
+    assert_eq!(
+        visible.order,
+        [SearchHitRef::Series(2), SearchHitRef::Series(1)]
+    );
+}
+
+#[test]
+fn search_uses_primary_title_fallback_rule_for_field_priority() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/lib');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Fallback 1'), (2, 'Fallback 2');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+           VALUES (1, 'Oshi A', 'alt', 0),
+                  (1, 'Oshi B', 'alt', 0),
+                  (2, 'Oshi B', 'alt', 0),
+                  (2, 'Oshi A', 'alt', 0);
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+           VALUES (1, 1, 'ck-1', 'w-1', 'ZZZ', 'ltr', 'raw'),
+                  (2, 2, 'ck-2', 'w-2', 'ZZZ', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+           VALUES (1, 1, 'raw', 'raw'),
+                  (2, 2, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+           VALUES (1, 1, 0, '/lib/1.cbz', 'sha-1', 2, 1),
+                  (2, 2, 0, '/lib/2.cbz', 'sha-2', 2, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime, sha256, pages)
+           VALUES (1, '1.cbz', 'file', 10, 0, 'sha-1', 2),
+                  (1, '2.cbz', 'file', 10, 0, 'sha-2', 2);",
+    )
+    .expect("seeds fallback primary-title fixture");
+
+    let hits_a = search(&conn, &Access::Every, 1, "Oshi A", None).expect("searches Oshi A");
+    assert_eq!(titles(hits_a.series), ["Oshi A", "Oshi B"]);
+    assert_eq!(
+        hits_a.order,
+        [SearchHitRef::Series(1), SearchHitRef::Series(2)]
+    );
+
+    let hits_b = search(&conn, &Access::Every, 1, "Oshi B", None).expect("searches Oshi B");
+    assert_eq!(titles(hits_b.series), ["Oshi B", "Oshi A"]);
+    assert_eq!(
+        hits_b.order,
+        [SearchHitRef::Series(2), SearchHitRef::Series(1)]
+    );
+}
+
+#[test]
 fn search_matches_the_shared_multilingual_vectors() {
     #[derive(serde::Deserialize)]
     struct Vector {

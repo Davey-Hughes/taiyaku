@@ -53,6 +53,7 @@ import {
   type HomeLists,
   type LibraryStatus,
   libraryParam,
+  searchTilesOf,
   sortedTiles,
   tileKey,
   tileMatchesChip,
@@ -723,8 +724,8 @@ export function Library() {
     )
 
   // Each the same array until what it is made from changes, as a new one
-  // lays an open panel in the grid again. A search takes no sort, so its
-  // hits are in title order.
+  // lays an open panel in the grid again. A search takes no sort: its hits
+  // keep the server's ranked order.
   const visible = useMemo(() => {
     if (gridData === undefined) return []
     const tiles = tilesOf(gridData).filter((tile) =>
@@ -739,7 +740,7 @@ export function Library() {
     return sortedTiles(tiles, sort)
   }, [gridData, chip, sort, initialOrder])
   const hitTiles = useMemo(
-    () => (hits === undefined ? [] : sortedTiles(tilesOf(hits), 'title')),
+    () => (hits === undefined ? [] : searchTilesOf(hits)),
     [hits],
   )
   // Which grid is drawn, the hits or the library's, if either.
