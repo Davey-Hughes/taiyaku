@@ -9,7 +9,13 @@ import {
 } from './documentPreferences'
 import { Gate } from './Gate.tsx'
 import type { Library } from './libraries'
-import type { Grid, HomeLists, LibraryStatus } from './library'
+import type {
+  Grid,
+  HomeLists,
+  LibraryStatus,
+  SeriesDetail,
+  WorkCard,
+} from './library'
 import {
   ABOUT,
   KEYS,
@@ -17,11 +23,14 @@ import {
   LIBRARY_STATUS,
   libraryReads,
   SESSIONS,
+  seriesRead,
+  workCurationRead,
 } from './pageReads'
 import { type PreparedReads, seedReads } from './reads'
 import { preloadDocumentRoute } from './routeChunks'
 import { AppRoutes, type InitialDocument } from './Routes'
 import { type ScanFeed, seedScanFeed } from './scanFeed'
+import type { WorkCuration } from './workCuration'
 
 interface DocumentCommon {
   version: 1
@@ -41,6 +50,22 @@ interface LibraryDocument {
   titleOrder?: string[]
 }
 
+interface SeriesDocument {
+  page: 'series'
+  id: number
+  library: number | null
+  series: SeriesDetail
+  works: WorkCard[]
+  scans?: ScanFeed
+}
+
+interface WorkCurationDocument {
+  page: 'workCuration'
+  slug: string
+  curation: WorkCuration
+  scans?: ScanFeed
+}
+
 interface AccountDocument {
   page: 'account'
   keys: ApiKey[]
@@ -55,7 +80,32 @@ interface ConfigLibrariesDocument {
 }
 
 export type DocumentStart = DocumentCommon &
-  (LibraryDocument | AccountDocument | ConfigLibrariesDocument)
+  (
+    | LibraryDocument
+    | SeriesDocument
+    | WorkCurationDocument
+    | AccountDocument
+    | ConfigLibrariesDocument
+  )
+
+function isSeriesUrl(url: string, id: number): boolean {
+  const path = url.split('?')[0]
+  if (!path.startsWith('/series/')) return false
+  const raw = path.slice('/series/'.length)
+  return /^\d+$/.test(raw) && Number(raw) === id
+}
+
+function isWorkCurationUrl(url: string, slug: string): boolean {
+  const path = url.split('?')[0]
+  if (!path.startsWith('/works/')) return false
+  const raw = path.slice('/works/'.length)
+  if (raw.length === 0 || raw.includes('/')) return false
+  try {
+    return decodeURIComponent(raw) === slug
+  } catch {
+    return false
+  }
+}
 
 export function isDocumentStart(
   start: DocumentStart | null | undefined,
@@ -75,6 +125,29 @@ export function isDocumentStart(
       return (
         (start.url === '/' || start.url.startsWith('/?')) &&
         Boolean(start.grid && start.home)
+      )
+    case 'series':
+      return (
+        typeof start.id === 'number' &&
+        Number.isSafeInteger(start.id) &&
+        start.id >= 0 &&
+        (start.library === null ||
+          (typeof start.library === 'number' &&
+            Number.isSafeInteger(start.library) &&
+            start.library > 0)) &&
+        isSeriesUrl(start.url, start.id) &&
+        Boolean(start.series && Array.isArray(start.works))
+      )
+    case 'workCuration':
+      return (
+        typeof start.slug === 'string' &&
+        start.slug.length > 0 &&
+        isWorkCurationUrl(start.url, start.slug) &&
+        Boolean(
+          start.curation &&
+            start.curation.slug === start.slug &&
+            Array.isArray(start.curation.editions),
+        )
       )
     case 'account':
       return (
@@ -120,6 +193,18 @@ function documentAnswers(start: DocumentStart) {
   if (start.page === 'configLibraries') {
     return [...common, [LIBRARIES, { libraries: start.libraries }]] as const
   }
+  if (start.page === 'series') {
+    return [
+      ...common,
+      [
+        seriesRead(start.id, start.library ?? undefined),
+        { series: start.series, works: start.works },
+      ],
+    ] as const
+  }
+  if (start.page === 'workCuration') {
+    return [...common, [workCurationRead(start.slug), start.curation]] as const
+  }
   const [grid, home] = libraryReads(start.library ?? undefined)
   return [...common, [grid, start.grid], [home, start.home]] as const
 }
@@ -146,7 +231,11 @@ export function initialDocument(
   if (start.page === 'account') {
     return { ...common, catalogOrigin: start.catalogOrigin }
   }
-  if (start.page === 'configLibraries') {
+  if (
+    start.page === 'configLibraries' ||
+    start.page === 'series' ||
+    start.page === 'workCuration'
+  ) {
     return { ...common, scans: start.scans }
   }
   return {

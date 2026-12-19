@@ -43,3 +43,49 @@ export const splitMatch = (
  */
 export const undoSplit = (id: number): Promise<UndoAnswer> =>
   expectBody(sendJson<UndoAnswer>(`/api/library/matches/${id}/split`, 'DELETE'))
+
+/**
+ * Splits chapter match `id` (and any anchoring pairs of its chapter copy set
+ * into the same volume) off that volume and derives synchronously.
+ */
+export const splitChapterMatch = (id: number): Promise<SplitAnswer> =>
+  expectBody(
+    sendJson<SplitAnswer>(`/api/library/chapter-matches/${id}/split`, 'POST'),
+  )
+
+/**
+ * Undoes the chapter Split that set `id` apart, restoring every pair in its
+ * split group and deriving synchronously.
+ */
+export const undoChapterSplit = (id: number): Promise<UndoAnswer> =>
+  expectBody(
+    sendJson<UndoAnswer>(`/api/library/chapter-matches/${id}/split`, 'DELETE'),
+  )
+
+/**
+ * Places chapter `sha256` by hand into single-volume target `(series, volume)`
+ * where `series` is the canonical `series.sort_title`, and derives synchronously.
+ */
+export const putChapterPlacement = (
+  sha256: string,
+  series: string,
+  volume: number,
+): Promise<UndoAnswer> =>
+  expectBody(
+    sendJson<UndoAnswer>(
+      `/api/library/chapters/${encodeURIComponent(sha256)}/placement`,
+      'PUT',
+      { series, volume },
+    ),
+  )
+
+/**
+ * Removes chapter `sha256`'s hand placement and derives synchronously.
+ */
+export const deleteChapterPlacement = (sha256: string): Promise<UndoAnswer> =>
+  expectBody(
+    sendJson<UndoAnswer>(
+      `/api/library/chapters/${encodeURIComponent(sha256)}/placement`,
+      'DELETE',
+    ),
+  )

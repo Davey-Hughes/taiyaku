@@ -33,7 +33,7 @@ use axum::{
 };
 use std::sync::Arc;
 use taiyaku_library::browse::{self, CoverTarget};
-use taiyaku_library::{copies, matches};
+use taiyaku_library::{chapter_matches, copies, matches};
 
 pub(crate) mod marks;
 
@@ -383,58 +383,63 @@ pub(crate) async fn one_series(
 ) -> Response {
     let administers = crate::session::administers(&extensions);
     on_the_library(state, "the series", move |conn| {
-        match browse::one_series(
-            conn,
-            &principal.access,
-            principal.user_id,
-            id,
-            query.library,
-        ) {
-            Ok(Some((card, works))) => {
-                let titles = match taiyaku_library::librarydoc::series_titles(conn, card.id) {
-                    Ok(titles) => titles,
-                    Err(why) => return failed("the series titles", &why),
-                };
-                let mut series = series_json(&card);
-                if administers {
-                    series["custom_cover"] = serde_json::json!(card.custom_cover_sha256.is_some());
-                }
-                series["titles"] = serde_json::json!(
-                    titles
-                        .iter()
-                        .map(|t| serde_json::json!({
-                            "title": t.title,
-                            "kind": t.kind,
-                            "primary": t.primary,
-                        }))
-                        .collect::<Vec<_>>()
-                );
-                Json(serde_json::json!({
-                    "series": series,
-                    "works": works.iter().map(work_json).collect::<Vec<_>>(),
-                }))
-                .into_response()
-            }
+        match one_series_body(conn, &principal, administers, id, query.library) {
+            Ok(Some((series, works))) => Json(serde_json::json!({
+                "series": series,
+                "works": works,
+            }))
+            .into_response(),
             // **404 rather than 403 for a series the grant hides.** Telling an
             // unauthorised caller which ids are real is the enumeration this
             // project refuses elsewhere; `browse` answers `None` for both cases
             // and this route cannot tell them apart either.
             Ok(None) => (StatusCode::NOT_FOUND, format!("no series {id}")).into_response(),
-            Err(why) => failed("the series", &why),
+            Err((what, why)) => failed(what, &why),
         }
     })
     .await
 }
 
+pub(crate) fn one_series_body(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+    administers: bool,
+    id: i64,
+    library: Option<i64>,
+) -> Result<Option<(serde_json::Value, serde_json::Value)>, (&'static str, String)> {
+    let Some((card, works)) =
+        browse::one_series(conn, &principal.access, principal.user_id, id, library)
+            .map_err(|why| ("the series", why))?
+    else {
+        return Ok(None);
+    };
+    let titles = taiyaku_library::librarydoc::series_titles(conn, card.id)
+        .map_err(|why| ("the series titles", why))?;
+    let mut series = series_json(&card);
+    if administers {
+        series["custom_cover"] = serde_json::json!(card.custom_cover_sha256.is_some());
+    }
+    series["titles"] = serde_json::json!(
+        titles
+            .iter()
+            .map(|t| serde_json::json!({
+                "title": t.title,
+                "kind": t.kind,
+                "primary": t.primary,
+            }))
+            .collect::<Vec<_>>()
+    );
+    let works = serde_json::json!(works.iter().map(work_json).collect::<Vec<_>>());
+    Ok(Some((series, works)))
+}
+
 /// `GET /api/library/works/{slug}` — one work.
 ///
 /// An administrator in a browser ([`crate::session::administers`]) is also
-/// sent the content matches of spec §6 ([`with_marks`]), each edition's
-/// copies ([`with_copies`]), each copy edition's set ([`with_sets`]) and
-/// the copy the automatic order would show beside a pick
-/// ([`with_automatic`]); any
-/// other caller none of these keys, since Split, Undo and the pick are an
-/// administrator's, and a spare's path and digest go to no reader.
+/// sent `custom_cover` flags and `"curation": true`, signaling that the admin
+/// curation screen (`/api/library/works/{slug}/curation`) is available; any
+/// other caller receives none of those keys, and heavy match and copy
+/// payloads stay off this route for every caller.
 pub(crate) async fn work(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -467,22 +472,7 @@ pub(crate) async fn work(
                 }));
                 if administers {
                     with_custom_covers(&mut body, &detail.card);
-                    match matches::marks(conn, detail.card.id) {
-                        Ok(marks) => with_marks(&mut body, &marks),
-                        Err(why) => return failed("the work's content matches", &why),
-                    }
-                    match copies::copies_of(conn, detail.card.id) {
-                        Ok(copies) => with_copies(&mut body, &copies),
-                        Err(why) => return failed("the work's copies", &why),
-                    }
-                    match copies::sets_of(conn, detail.card.id) {
-                        Ok(sets) => with_sets(&mut body, &sets),
-                        Err(why) => return failed("the work's copy editions", &why),
-                    }
-                    match copies::automatic_of(conn, detail.card.id) {
-                        Ok(automatic) => with_automatic(&mut body, &automatic),
-                        Err(why) => return failed("the work's automatic copies", &why),
-                    }
+                    body["curation"] = serde_json::json!(true);
                 }
                 Json(body).into_response()
             }
@@ -491,6 +481,64 @@ pub(crate) async fn work(
         }
     })
     .await
+}
+
+/// `GET /api/library/works/{slug}/curation` — admin-only browser curation
+/// payload for one work: editions with volume copies or per-chapter lines and
+/// grouped spares, volume and chapter kept-apart marks, and single-volume
+/// hand-placement targets.
+pub(crate) async fn work_curation(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(slug): AxPath<String>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    on_the_library(
+        state,
+        "the work's curation",
+        move |conn| match work_curation_body(conn, &principal, &slug) {
+            Ok(Some(body)) => Json(body).into_response(),
+            Ok(None) => (StatusCode::NOT_FOUND, format!("no work `{slug}`")).into_response(),
+            Err((what, why)) => failed(what, &why),
+        },
+    )
+    .await
+}
+
+pub(crate) fn work_curation_body(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+    slug: &str,
+) -> Result<Option<serde_json::Value>, (&'static str, String)> {
+    let _snapshot = taiyaku_library::one_snapshot(conn)
+        .map_err(|why| ("the work's curation", why.to_string()))?;
+    let Some(detail) = browse::work(conn, &principal.access, principal.user_id, slug)
+        .map_err(|why| ("the work", why))?
+    else {
+        return Ok(None);
+    };
+    let marks =
+        matches::marks(conn, detail.card.id).map_err(|why| ("the work's content matches", why))?;
+    let chapter_splits = chapter_matches::kept_apart_for_work(conn, detail.card.id)
+        .map_err(|why| ("the work's chapter splits", why))?;
+    let curation = copies::curation_of(conn, detail.card.id)
+        .map_err(|why| ("the work's copies and chapters", why))?;
+    let automatic = copies::automatic_of(conn, detail.card.id)
+        .map_err(|why| ("the work's automatic copies", why))?;
+    let targets =
+        copies::target_volumes(conn, detail.card.id).map_err(|why| ("the target volumes", why))?;
+    Ok(Some(work_curation_json(
+        &detail,
+        &curation,
+        &marks,
+        &chapter_splits,
+        &curation.sets,
+        &automatic,
+        &targets,
+    )))
 }
 
 fn with_custom_covers(body: &mut serde_json::Value, card: &browse::WorkCard) {
@@ -502,107 +550,179 @@ fn with_custom_covers(body: &mut serde_json::Value, card: &browse::WorkCard) {
     }
 }
 
-/// `marks` written into `body`, a work as [`work_json`] renders it: on each
-/// edition `matched`, `{id, score}` or `null`, and on the work `kept_apart`,
-/// each `{id, split, series, volume, volume_end, slug}`.
-fn with_marks(body: &mut serde_json::Value, marks: &matches::Marks) {
-    if let Some(editions) = body["editions"].as_array_mut() {
-        for edition in editions {
-            let matched = edition["key"]
-                .as_str()
-                .and_then(|key| marks.matched.get(key));
-            edition["matched"] = matched.map_or(
-                serde_json::Value::Null,
-                |&(id, score)| serde_json::json!({"id": id, "score": score}),
-            );
-        }
-    }
-    body["kept_apart"] = serde_json::json!(
-        marks
-            .kept_apart
-            .iter()
-            .map(|kept| serde_json::json!({
+fn work_curation_json(
+    detail: &browse::WorkDetail,
+    curation: &copies::WorkCuration,
+    marks: &matches::Marks,
+    chapter_splits: &[chapter_matches::KeptChapterApart],
+    sets: &std::collections::BTreeMap<String, copies::SetCard>,
+    automatic: &std::collections::BTreeMap<String, String>,
+    targets: &[copies::TargetVolume],
+) -> serde_json::Value {
+    let editions: Vec<serde_json::Value> = detail
+        .card
+        .editions
+        .iter()
+        .map(|e| {
+            let ed_curation = curation.editions.get(&e.key);
+            let is_chapter_edition = ed_curation.is_some_and(|c| c.is_chapter_edition);
+            let mut obj = serde_json::json!({
+                "key": e.key,
+                "label": e.label,
+                "is_chapter_edition": is_chapter_edition,
+                "matched": marks.matched.get(&e.key).map(|&(id, score)| {
+                    serde_json::json!({"id": id, "score": score})
+                }),
+                "set": sets.get(&e.key).map(set_json),
+                "automatic": automatic.get(&e.key),
+            });
+            if let Some(copies) = ed_curation.and_then(|c| c.copies.as_ref()) {
+                obj["copies"] =
+                    serde_json::json!(copies.iter().map(volume_copy_json).collect::<Vec<_>>());
+            }
+            if let Some(chapters) = ed_curation.and_then(|c| c.chapters.as_ref()) {
+                obj["chapters"] =
+                    serde_json::json!(chapters.iter().map(chapter_line_json).collect::<Vec<_>>());
+            }
+            obj
+        })
+        .collect();
+
+    let mut kept_apart: Vec<serde_json::Value> = marks
+        .kept_apart
+        .iter()
+        .map(|kept| {
+            serde_json::json!({
+                "kind": "volume",
                 "id": kept.id,
                 "split": kept.split,
                 "series": kept.series,
                 "volume": kept.volume,
                 "volume_end": kept.volume_end,
                 "slug": kept.slug,
-            }))
-            .collect::<Vec<_>>()
-    );
+            })
+        })
+        .collect();
+    kept_apart.extend(chapter_splits.iter().map(|kept| {
+        serde_json::json!({
+            "kind": "chapter",
+            "id": kept.id,
+            "split": kept.split,
+            "chapter_sha256": kept.chapter_sha256,
+            "chapter_path": kept.chapter_path,
+            "series": kept.series,
+            "volume": kept.volume,
+            "volume_end": kept.volume_end,
+            "slug": kept.slug,
+            "is_volume_side": kept.is_volume_side,
+        })
+    }));
+
+    let target_volumes: Vec<serde_json::Value> = targets
+        .iter()
+        .map(|target| {
+            serde_json::json!({
+                "series": target.series,
+                "series_label": target.series_label,
+                "volume": target.volume,
+                "title": target.title,
+                "slug": target.slug,
+                "same_series": target.same_series,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "slug": detail.card.slug,
+        "title": detail.card.title,
+        "volume": detail.card.volume,
+        "volume_end": detail.card.volume_end,
+        "chapter_entry": curation.chapter_entry,
+        "series": detail.series.as_ref().map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "title": s.title,
+            })
+        }),
+        "editions": editions,
+        "kept_apart": kept_apart,
+        "target_volumes": target_volumes,
+    })
 }
 
-/// `copies` written into `body`, a work as [`work_json`] renders it: on each
-/// edition [`copies::copies_of`] lists, one holding a spare or, in a work
-/// that is no chapter entry, one of no set holding a chapter, `copies`, the
-/// shown copy's files and then its spares as [`copy_json`] renders each. Any
-/// other edition gets no key, as it has no copy to choose and no chapter to
-/// account for, or its set's row draws its copy.
-fn with_copies(
-    body: &mut serde_json::Value,
-    copies: &std::collections::BTreeMap<String, Vec<copies::CopyCard>>,
-) {
-    if let Some(editions) = body["editions"].as_array_mut() {
-        for edition in editions {
-            if let Some(listed) = edition["key"].as_str().and_then(|key| copies.get(key)) {
-                edition["copies"] = listed.iter().map(copy_json).collect();
-            }
-        }
+fn set_json(set: &copies::SetCard) -> serde_json::Value {
+    serde_json::json!({
+        "key": set.key,
+        "sha256": set.sha256,
+        "picked": set.picked,
+        "chapter": set.chapter,
+        "path": set.path,
+        "pages": set.pages,
+        "height": set.height,
+        "how": set.how.as_str(),
+        "pair": set.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+    })
+}
+
+fn placement_json(placement: &copies::ChapterPlacement) -> serde_json::Value {
+    match placement {
+        copies::ChapterPlacement::Pages { pair_id, c } => serde_json::json!({
+            "kind": "pages",
+            "pair_id": pair_id,
+            "c": c,
+        }),
+        copies::ChapterPlacement::CopyAnchor { pair_id, c } => serde_json::json!({
+            "kind": "copy_anchor",
+            "pair_id": pair_id,
+            "c": c,
+        }),
+        copies::ChapterPlacement::Hand { series, volume, .. } => serde_json::json!({
+            "kind": "hand",
+            "series": series,
+            "volume": volume,
+        }),
+        copies::ChapterPlacement::Name => serde_json::json!({
+            "kind": "name",
+        }),
     }
 }
 
-/// `sets` written into `body`, a work as [`work_json`] renders it: on each
-/// edition of a set whose copies are each an edition of their own, `set`,
-/// `{key, sha256, picked, chapter, path, height, how, pair}`: the key the set's
-/// best keeps, the digest a pick of this edition's copy names, whether a pick
-/// names it, and its first file's path, its page height and how it came to the
-/// work, `pair` `{id, score}` or `null`, as a copy's row has them.
-fn with_sets(
-    body: &mut serde_json::Value,
-    sets: &std::collections::BTreeMap<String, copies::SetCard>,
-) {
-    if let Some(editions) = body["editions"].as_array_mut() {
-        for edition in editions {
-            if let Some(set) = edition["key"].as_str().and_then(|key| sets.get(key)) {
-                edition["set"] = serde_json::json!({
-                    "key": set.key,
-                    "sha256": set.sha256,
-                    "picked": set.picked,
-                    "chapter": set.chapter,
-                    "path": set.path,
-                    "height": set.height,
-                    "how": set.how.as_str(),
-                    "pair": set.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
-                });
-            }
-        }
-    }
+fn chapter_spare_json(spare: &copies::ChapterSpareCard) -> serde_json::Value {
+    serde_json::json!({
+        "sha256": spare.sha256,
+        "path": spare.path,
+        "pages": spare.pages,
+        "height": spare.height,
+        "how": spare.how.as_str(),
+        "pair": spare.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+        "placed": spare.placed.map(|(id, c)| serde_json::json!({"id": id, "c": c})),
+        "picked": spare.picked,
+        "can_pick": spare.can_pick,
+    })
 }
 
-/// `automatic` written into `body`, a work as [`work_json`] renders it: on
-/// each edition whose set a pick orders, `automatic`, the digest of the
-/// first file of the copy Automatic would show. An edition
-/// showing that copy already gets no key.
-fn with_automatic(
-    body: &mut serde_json::Value,
-    automatic: &std::collections::BTreeMap<String, String>,
-) {
-    if let Some(editions) = body["editions"].as_array_mut() {
-        for edition in editions {
-            if let Some(digest) = edition["key"].as_str().and_then(|key| automatic.get(key)) {
-                edition["automatic"] = serde_json::json!(digest);
-            }
-        }
-    }
+fn chapter_line_json(chapter: &copies::ChapterLine) -> serde_json::Value {
+    serde_json::json!({
+        "sha256": chapter.sha256,
+        "path": chapter.path,
+        "chapter_label": chapter.chapter_label,
+        "pages": chapter.pages,
+        "start_page": chapter.start_page,
+        "height": chapter.height,
+        "picked": chapter.picked,
+        "shown_by": chapter.shown_by.map(copies::ShownBy::as_str),
+        "placement": chapter.placement.as_ref().map(placement_json),
+        "can_split": chapter.can_split,
+        "split_pair_id": chapter.split_pair_id,
+        "can_undo_hand": chapter.can_undo_hand,
+        "hand_sha256": chapter.hand_sha256,
+        "spares": chapter.spares.iter().map(chapter_spare_json).collect::<Vec<_>>(),
+    })
 }
 
-/// One copy:
-/// `{sha256, path, pages, height, shown, chapter, how, pair, placed, picked}`,
-/// with `pair` `{id, score}` or `null`, `placed` the chapter pair placing a
-/// chapter found by its name, `{id, c}`, or `null`, and on a shown file
-/// `shown_by` too.
-fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
+/// One volume copy (or volume-spare chapter) in a volume edition.
+fn volume_copy_json(entry: &copies::VolumeCopyCard) -> serde_json::Value {
+    let copy = &entry.card;
     let mut json = serde_json::json!({
         "sha256": copy.sha256,
         "path": copy.path,
@@ -614,6 +734,13 @@ fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
         "pair": copy.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
         "placed": copy.placed.map(|(id, c)| serde_json::json!({"id": id, "c": c})),
         "picked": copy.picked,
+        "can_pick": entry.can_pick,
+        "chapter_label": entry.chapter_label,
+        "placement": entry.placement.as_ref().map(placement_json),
+        "can_split": entry.can_split,
+        "split_pair_id": entry.split_pair_id,
+        "can_undo_hand": entry.can_undo_hand,
+        "hand_sha256": entry.hand_sha256,
     });
     if copy.shown {
         json["shown_by"] = serde_json::json!(copy.shown_by.map(copies::ShownBy::as_str));

@@ -12,13 +12,19 @@ import {
 import {
   type Location,
   matchPath,
+  matchRoutes,
   NavigationType,
   parsePath,
   UNSAFE_LocationContext,
 } from 'react-router'
 import { beneathAddress } from './back'
 import { readsSeriesUnder } from './browseModule'
-import { ABOUT, LIBRARY_STATUS, seriesPageRead } from './pageReads'
+import {
+  ABOUT,
+  LIBRARY_STATUS,
+  seriesPageRead,
+  workCurationRead,
+} from './pageReads'
 import { drawnAddresses, hold, type Read, readSet } from './reads'
 
 /**
@@ -178,6 +184,7 @@ function pushedOver(
 function keepable(pathname: string, putsUnder: boolean): boolean {
   return (
     matchPath('/series/:id', pathname) !== null ||
+    matchPath('/works/:slug', pathname) !== null ||
     (pathname === '/' && !putsUnder)
   )
 }
@@ -320,8 +327,13 @@ function arrivalAt(at: LocationValue): Arrival {
 function builtReads(address: string): Read<unknown>[] {
   const { pathname = '/', search = '' } = parsePath(address)
   const id = matchPath('/series/:id', pathname)?.params.id
+  // `matchRoutes` decodes `%XX` params identically to `<Routes>` / `useParams()`,
+  // whereas `matchPath` leaves non-slash percent escapes encoded.
+  const slug = matchRoutes([{ path: '/works/:slug' }], pathname)?.[0]?.params
+    .slug
   const reads: (Read<unknown> | undefined)[] = [
     seriesPageRead(id, new URLSearchParams(search)),
+    slug ? workCurationRead(slug) : undefined,
     LIBRARY_STATUS,
     ABOUT,
   ]

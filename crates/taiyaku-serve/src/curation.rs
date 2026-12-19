@@ -1,8 +1,10 @@
 //! The admin-only routes: spec C3 §7's proposals inbox, the
 //! `/api/library/proposals/*` handlers over [`taiyaku_library::proposals`];
 //! content matching's Split and Undo on `/api/library/matches/{id}/split`
-//! (spec 2026-11-19-content-matching-volume-joins §5); and the admin's pick of
-//! the copy an edition shows on `/api/library/copies/{sha256}/pick` (spec
+//! (spec 2026-11-19-content-matching-volume-joins §5) and
+//! `/api/library/chapter-matches/{id}/split`, hand placements on
+//! `/api/library/chapters/{sha256}/placement`, and the admin's pick of the
+//! copy an edition shows on `/api/library/copies/{sha256}/pick` (spec
 //! 2026-11-22-content-matching-copies §7). Private, because every handler in
 //! this module is reached through [`crate::build_router`] and nothing else — a
 //! `pub` here would be surface with no caller.
@@ -84,7 +86,7 @@ use axum::{
 use rusqlite::OptionalExtension;
 use taiyaku_library::derive::{self, DeriveReport};
 use taiyaku_library::proposals::{self, Filter, Offer, ProposedRule};
-use taiyaku_library::{copies, lease, matches};
+use taiyaku_library::{chapter_matches, chapter_placements, copies, lease, matches};
 
 use crate::{ServeState, auth::Principal, proposal_apply};
 
@@ -806,6 +808,168 @@ pub(crate) async fn undo_split(
     }
 }
 
+/// `POST /api/library/chapter-matches/{id}/split` — keep a chapter (and any
+/// copy-set anchors into the same volume) apart from that volume, and derive.
+///
+/// Splits [`chapter_matches::splits_for`] under `split_group = id` and derives
+/// synchronously. 200 `{"split": [ids], "derive": <report>}`, or 404 when `id`
+/// is absent or not `kind = 'volume'`.
+pub(crate) async fn split_chapter_match(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    let by = principal.user_id;
+
+    // `split_match`'s reasoning.
+    let split = tokio::task::spawn_blocking(move || {
+        deriving(&state, "split again", |conn| {
+            let ids = chapter_matches::splits_for(conn, id)
+                .map_err(NoAnswer::Failed)?
+                .ok_or_else(|| {
+                    NoAnswer::Absent(format!("there is no volume chapter match {id}"))
+                })?;
+            chapter_matches::set_state(conn, &ids, matches::State::Split, Some(by))
+                .map_err(NoAnswer::Failed)?;
+            Ok::<_, NoAnswer>(ids)
+        })
+    })
+    .await;
+
+    match split {
+        Ok(Ok((ids, report))) => Json(serde_json::json!({
+            "split": ids,
+            "derive": crate::config_api::derive_report_json(&report),
+        }))
+        .into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("splitting a chapter match", &why),
+    }
+}
+
+/// `DELETE /api/library/chapter-matches/{id}/split` — undo the Split that set
+/// chapter pair `id` apart, restoring every pair in its `split_group` to
+/// `scored` and deriving synchronously.
+///
+/// 404 when `id` is absent or not currently split. 200 `{"derive": <report>}`.
+pub(crate) async fn undo_chapter_split(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+
+    // `split_match`'s reasoning.
+    let undone = tokio::task::spawn_blocking(move || {
+        deriving(&state, "undo again", |conn| {
+            chapter_matched_split(conn, id)?;
+            let together = chapter_matches::split_together(conn, id).map_err(NoAnswer::Failed)?;
+            chapter_matches::set_state(conn, &together, matches::State::Scored, None)
+                .map_err(NoAnswer::Failed)?;
+            Ok::<_, NoAnswer>(())
+        })
+    })
+    .await;
+
+    match undone {
+        Ok(Ok(((), report))) => Json(serde_json::json!({
+            "derive": crate::config_api::derive_report_json(&report),
+        }))
+        .into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("undoing a chapter split", &why),
+    }
+}
+
+/// `PUT /api/library/chapters/{sha256}/placement` — place a chapter by hand
+/// into a single volume `{"series": <sort_title>, "volume": <f64>}` and derive.
+///
+/// Validates that `sha256` is a known chapter and `(series, volume)` resolves
+/// to an existing single-volume work (honoring `volume_hand`). 400 on
+/// malformed/non-finite input, 404 on unknown chapter or nonexistent volume,
+/// 409 on range target volume, 200 `{"derive": <report>}`.
+pub(crate) async fn put_chapter_placement(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(sha256): AxPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    let (series, volume) = match placement_from_json(&body) {
+        Ok(target) => target,
+        Err(why) => return NoAnswer::Unusable(why).into_response(),
+    };
+    let by = principal.user_id;
+
+    // `split_match`'s reasoning.
+    let placed = tokio::task::spawn_blocking(move || {
+        deriving(&state, "place this chapter again", |conn| {
+            known_chapter(conn, &sha256)?;
+            validate_target_volume(conn, &series, volume)?;
+            chapter_placements::put(conn, &sha256, &series, volume, Some(by))
+                .map_err(NoAnswer::Failed)
+        })
+    })
+    .await;
+
+    match placed {
+        Ok(Ok(((), report))) => Json(serde_json::json!({
+            "derive": crate::config_api::derive_report_json(&report),
+        }))
+        .into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("placing a chapter", &why),
+    }
+}
+
+/// `DELETE /api/library/chapters/{sha256}/placement` — remove a chapter's
+/// hand placement and derive synchronously.
+///
+/// 404 when no hand placement names `sha256`. 200 `{"derive": <report>}`.
+pub(crate) async fn delete_chapter_placement(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(sha256): AxPath<String>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+
+    // `split_match`'s reasoning.
+    let removed = tokio::task::spawn_blocking(move || {
+        deriving(&state, "undo the placement again", |conn| {
+            if chapter_placements::delete(conn, &sha256).map_err(NoAnswer::Failed)? {
+                Ok(())
+            } else {
+                Err(NoAnswer::Absent(format!(
+                    "no hand placement names the chapter {sha256}"
+                )))
+            }
+        })
+    })
+    .await;
+
+    match removed {
+        Ok(Ok(((), report))) => Json(serde_json::json!({
+            "derive": crate::config_api::derive_report_json(&report),
+        }))
+        .into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("removing a chapter placement", &why),
+    }
+}
+
 /// The work slug and edition key of a body naming one edition, `what` the
 /// request in the words its refusal uses ("a Split").
 fn edition_from_json(body: &serde_json::Value, what: &str) -> Result<(String, String), String> {
@@ -856,12 +1020,22 @@ pub(crate) async fn pick_copy(
                         "edition {edition} of work {work} holds no copy {sha256}"
                     ))
                 })?;
-            if copies::holds_chapter(conn, work_id, &edition, &sha256).map_err(NoAnswer::Failed)? {
+            if copies::is_chapter_behind_volume(conn, work_id, &edition, &sha256)
+                .map_err(NoAnswer::Failed)?
+            {
                 return Err(NoAnswer::Refused(format!(
                     "copy {sha256} of edition {edition} of work {work} holds a chapter, and a \
                      volume's own file is always the copy shown"
                 )));
             }
+            let others = if copies::holds_chapter(conn, work_id, &edition, &sha256)
+                .map_err(NoAnswer::Failed)?
+            {
+                copies::chapter_copy_set_others(conn, work_id, &edition, &sha256)
+                    .map_err(NoAnswer::Failed)?
+            } else {
+                others
+            };
             copies::put_pick(conn, &sha256, Some(by), &others).map_err(NoAnswer::Failed)
         })
     })
@@ -967,6 +1141,126 @@ fn matched(conn: &rusqlite::Connection, id: i64) -> Result<(), NoAnswer> {
         Ok(())
     } else {
         Err(NoAnswer::Absent(format!("there is no match {id}")))
+    }
+}
+
+/// `Ok` where chapter pair `id` is currently split.
+fn chapter_matched_split(conn: &rusqlite::Connection, id: i64) -> Result<(), NoAnswer> {
+    let state: Option<String> = conn
+        .query_row("SELECT state FROM chapter_match WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| NoAnswer::Failed(format!("reading chapter match {id}: {e}")))?;
+    match state.as_deref() {
+        Some("split") => Ok(()),
+        Some(_) => Err(NoAnswer::Absent(format!("chapter match {id} is not split"))),
+        None => Err(NoAnswer::Absent(format!("there is no chapter match {id}"))),
+    }
+}
+
+/// Target `(series_sort_title, volume)` from a hand-placement body.
+fn placement_from_json(body: &serde_json::Value) -> Result<(String, f64), String> {
+    let series = body
+        .get("series")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "a chapter placement names `series` as a non-empty string".to_owned())?;
+    let volume = body
+        .get("volume")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+        .ok_or_else(|| "a chapter placement names `volume` as a finite number".to_owned())?;
+    Ok((series, volume))
+}
+
+/// `Ok` when `sha256` is held by a member or spare marked as a chapter or
+/// sitting in a chapter entry.
+fn known_chapter(conn: &rusqlite::Connection, sha256: &str) -> Result<(), NoAnswer> {
+    let present: bool = conn
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM member m
+                   JOIN edition e ON e.id = m.edition_id
+                   JOIN work w ON w.id = e.work_id
+                  WHERE m.sha256 = ?1
+                    AND (m.copy_chapter = 1 OR w.chapter_entry = 1)
+                 UNION ALL
+                 SELECT 1 FROM spare s
+                   JOIN edition e ON e.id = s.edition_id
+                   JOIN work w ON w.id = e.work_id
+                  WHERE s.sha256 = ?1
+                    AND (s.copy_chapter = 1 OR w.chapter_entry = 1)
+             )",
+            [sha256],
+            |r| r.get(0),
+        )
+        .map_err(|e| NoAnswer::Failed(format!("reading chapter {sha256}: {e}")))?;
+    if present {
+        Ok(())
+    } else {
+        Err(NoAnswer::Absent(format!("there is no chapter {sha256}")))
+    }
+}
+
+/// Validate `(series, volume)` resolves to an existing single-volume work
+/// (`volume_end IS NULL AND chapter_entry = 0`), honoring `volume_hand`.
+fn validate_target_volume(
+    conn: &rusqlite::Connection,
+    series: &str,
+    volume: f64,
+) -> Result<(), NoAnswer> {
+    let failed =
+        |e: rusqlite::Error| NoAnswer::Failed(format!("checking volume {volume} of {series}: {e}"));
+    let single: bool = conn
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM work w
+                   JOIN series s ON s.id = w.series_id
+                  WHERE s.sort_title = ?1
+                    AND w.chapter_entry = 0
+                    AND w.missing_since IS NULL
+                    AND w.volume_end IS NULL
+                    AND COALESCE(w.volume_hand, w.volume) = ?2
+                    AND EXISTS (SELECT 1 FROM edition e WHERE e.work_id = w.id)
+             )",
+            rusqlite::params![series, volume],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if single {
+        return Ok(());
+    }
+    let range: bool = conn
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM work w
+                   JOIN series s ON s.id = w.series_id
+                  WHERE s.sort_title = ?1
+                    AND w.chapter_entry = 0
+                    AND w.missing_since IS NULL
+                    AND w.volume_end IS NOT NULL
+                    AND COALESCE(w.volume_hand, w.volume) IS NOT NULL
+                    AND COALESCE(w.volume_hand, w.volume) <= ?2
+                    AND w.volume_end >= ?2
+                    AND EXISTS (SELECT 1 FROM edition e WHERE e.work_id = w.id)
+             )",
+            rusqlite::params![series, volume],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if range {
+        Err(NoAnswer::Refused(format!(
+            "volume {volume} of {series} is a range, not a single volume"
+        )))
+    } else {
+        Err(NoAnswer::Absent(format!(
+            "there is no volume {volume} of {series}"
+        )))
     }
 }
 

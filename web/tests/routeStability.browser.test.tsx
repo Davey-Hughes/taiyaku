@@ -25,6 +25,7 @@ import type { Backup } from '../src/backup'
 import * as backupApi from '../src/backup'
 import { type Root, TABS } from '../src/config'
 import * as configApi from '../src/config'
+import * as copiesApi from '../src/copies'
 import * as curationApi from '../src/curation'
 import { GateContext } from '../src/gate'
 import '../src/index.css'
@@ -47,6 +48,8 @@ import type { SplitEdition } from '../src/splitEditions'
 import * as splitEditionsApi from '../src/splitEditions'
 import type { User } from '../src/users'
 import * as usersApi from '../src/users'
+import type { WorkCuration as WorkCurationData } from '../src/workCuration'
+import * as workCurationApi from '../src/workCuration'
 import { ABOUT } from './support/about'
 import { withoutAct } from './support/act'
 import { deferred } from './support/async'
@@ -155,6 +158,14 @@ vi.mock('../src/splitEditions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/splitEditions')>()),
   listSplitEditions: vi.fn(),
 }))
+vi.mock('../src/workCuration', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/workCuration')>()),
+  fetchWorkCuration: vi.fn(),
+}))
+vi.mock('../src/copies', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/copies')>()),
+  copyThumb: vi.fn(),
+}))
 
 const ADMIN = {
   who: {
@@ -235,6 +246,45 @@ const seriesData = (run: string) => ({
   series: { ...makeSeries(1, coverUrl(run, 1)), titles: [] },
   works: [makeWork(1, coverUrl(run, 1)), makeWork(2, coverUrl(run, 2))],
 })
+
+const WORK_CURATION_DATA: WorkCurationData = {
+  slug: 'work-1',
+  title: 'Volume 1',
+  volume: 1,
+  volume_end: null,
+  chapter_entry: false,
+  series: { id: 1, title: 'Series One' },
+  editions: [
+    {
+      key: 'raw',
+      label: 'Raw',
+      is_chapter_edition: true,
+      matched: null,
+      set: null,
+      automatic: null,
+      chapters: [
+        {
+          sha256: 'a'.repeat(64),
+          path: '/srv/manga/series-one/ch001.cbz',
+          chapter_label: 'Chapter 1',
+          pages: 20,
+          start_page: 0,
+          height: 1600,
+          picked: false,
+          shown_by: 'name',
+          placement: { kind: 'name' },
+          can_split: false,
+          split_pair_id: null,
+          can_undo_hand: false,
+          hand_sha256: null,
+          spares: [],
+        },
+      ],
+    },
+  ],
+  kept_apart: [],
+  target_volumes: [],
+}
 
 const OPEN_PROPOSALS_DATA: curationApi.Inbox = {
   proposals: [
@@ -505,6 +555,10 @@ function resetDefaultMocks(run = 'default') {
   vi.mocked(splitEditionsApi.listSplitEditions).mockResolvedValue({
     editions: SPLIT_EDITIONS_DATA,
   })
+  vi.mocked(workCurationApi.fetchWorkCuration).mockResolvedValue(
+    WORK_CURATION_DATA,
+  )
+  vi.mocked(copiesApi.copyThumb).mockReturnValue(coverUrl(run, 1))
 }
 
 const apiListKeys = (await import('../src/api')).listKeys
@@ -553,6 +607,26 @@ const SHELL_ROUTES: readonly ShellRouteSpec[] = [
     settled: (host) =>
       host.querySelector('.page-head h1')?.textContent === 'Series One' &&
       host.querySelectorAll('.volumes > li').length === 2,
+  },
+  {
+    path: '/works/work-1',
+    sibling: '/about',
+    hasBodyLoadingWait: true,
+    holdApis: (runKey) => {
+      const curationD = deferred<WorkCurationData>()
+      vi.mocked(workCurationApi.fetchWorkCuration).mockReturnValue(
+        curationD.promise,
+      )
+      vi.mocked(copiesApi.copyThumb).mockReturnValue(coverUrl(runKey, 1))
+      return {
+        imageRun: runKey,
+        imageIds: [1],
+        resolvePrimary: () => curationD.resolve(WORK_CURATION_DATA),
+      }
+    },
+    settled: (host) =>
+      host.querySelector('.work-curation-head h1')?.textContent ===
+        'Volume 1' && host.querySelectorAll('.chapter-row').length === 1,
   },
   {
     path: '/proposals',
@@ -1079,7 +1153,7 @@ describe('route completeness check', () => {
   })
 })
 
-describe('first visit stability across all 11 top-level shell routes', () => {
+describe('first visit stability across all 12 top-level shell routes', () => {
   it.each(SHELL_ROUTES)(
     'fast path (<200 ms) settles without flash or layout shift on $path',
     async (route) => {
@@ -1133,7 +1207,7 @@ describe('first visit stability across all 11 top-level shell routes', () => {
         if (held.imageRun && held.imageIds) {
           const imgs = [
             ...host.querySelectorAll<HTMLImageElement>(
-              'main .volumes img, main .grid img, main [data-testid="continue"] img',
+              'main .volumes img, main .grid img, main [data-testid="continue"] img, main .work-curation img',
             ),
           ]
           expect(imgs.length).toBeGreaterThan(0)
@@ -1251,7 +1325,7 @@ describe('first visit stability across all 11 top-level shell routes', () => {
       if (held.imageRun && held.imageIds) {
         const imgs = [
           ...host.querySelectorAll<HTMLImageElement>(
-            'main .volumes img, main .grid img, main [data-testid="continue"] img',
+            'main .volumes img, main .grid img, main [data-testid="continue"] img, main .work-curation img',
           ),
         ]
         expect(imgs.length).toBeGreaterThan(0)
@@ -1291,14 +1365,18 @@ describe('first visit stability across all 11 top-level shell routes', () => {
   )
 })
 
-describe('revisit stability from warm read store across all 11 routes', () => {
+describe('revisit stability from warm read store across all 12 routes', () => {
   it.each(SHELL_ROUTES)(
     'draws frame 1 from cache with zero Loading… and CLS === 0 on background re-read for $path',
     async (route) => {
       await prepareViewport()
       const runKey = `revisit-${route.path.replace(/[^a-z0-9]/gi, '-')}`
       resetDefaultMocks(runKey)
-      if (route.path === '/' || route.path === '/series/1') {
+      if (
+        route.path === '/' ||
+        route.path === '/series/1' ||
+        route.path === '/works/work-1'
+      ) {
         await servedImages.serve(runKey, [])
         onTestFinished(() => servedImages.stop(runKey))
       }
@@ -1397,7 +1475,11 @@ describe('revisit stability from warm read store across all 11 routes', () => {
         0,
       )
 
-      if (route.path === '/' || route.path === '/series/1') {
+      if (
+        route.path === '/' ||
+        route.path === '/series/1' ||
+        route.path === '/works/work-1'
+      ) {
         await servedImages.stop(runKey)
       }
     },

@@ -103,11 +103,18 @@ fn valid_locale(locale: &str) -> bool {
     }) && parts.next().is_none()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DocumentRoute {
     Library {
         library: Option<i64>,
         chip: LibraryChip,
+    },
+    Series {
+        id: i64,
+        library: Option<i64>,
+    },
+    WorkCuration {
+        slug: String,
     },
     Account,
     ConfigLibraries,
@@ -120,17 +127,94 @@ pub(crate) enum LibraryChip {
     Unread,
 }
 
+struct ParsedQuery {
+    params: Vec<(String, String)>,
+    library: Option<i64>,
+}
+
+fn query_with_library(uri: &Uri) -> Option<ParsedQuery> {
+    // The browser uses URLSearchParams.get, including when the first
+    // matching value is empty. Query's form decoder also decodes names.
+    let Query(params) = Query::<Vec<(String, String)>>::try_from_uri(uri).ok()?;
+    let library = match params
+        .iter()
+        .find_map(|(name, value)| (name == "library").then_some(value.as_str()))
+    {
+        None => None,
+        Some(value) => {
+            if value.is_empty()
+                || value.starts_with('0')
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let id: i64 = value.parse().ok()?;
+            if id > MAX_LIBRARY_ID {
+                return None;
+            }
+            Some(id)
+        }
+    };
+    Some(ParsedQuery { params, library })
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex_str = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex_str, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 impl DocumentRoute {
+    fn css_route(&self) -> &'static str {
+        match self {
+            Self::Library { .. } | Self::Series { .. } | Self::WorkCuration { .. } => "library",
+            Self::Account => "account",
+            Self::ConfigLibraries => "config-libraries",
+        }
+    }
+
     pub(crate) fn from_uri(uri: &Uri) -> Option<Self> {
-        match uri.path() {
+        let path = uri.path();
+        if let Some(raw_id) = path.strip_prefix("/series/") {
+            if raw_id.is_empty() || !raw_id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let id: i64 = raw_id.parse().ok()?;
+            if id > MAX_LIBRARY_ID {
+                return None;
+            }
+            let ParsedQuery { library, .. } = query_with_library(uri)?;
+            return Some(Self::Series { id, library });
+        }
+        if let Some(raw_slug) = path.strip_prefix("/works/") {
+            if raw_slug.is_empty() || raw_slug.contains('/') {
+                return None;
+            }
+            let slug = percent_decode(raw_slug)?;
+            return (!slug.is_empty()).then_some(Self::WorkCuration { slug });
+        }
+        match path {
             "/account" => return Some(Self::Account),
             "/config/libraries" => return Some(Self::ConfigLibraries),
             "/" => {}
             _ => return None,
         }
-        // The browser uses URLSearchParams.get, including when the first
-        // matching value is empty. Query's form decoder also decodes names.
-        let Query(params) = Query::<Vec<(String, String)>>::try_from_uri(uri).ok()?;
+        let ParsedQuery { params, library } = query_with_library(uri)?;
         let first = |key: &str| {
             params
                 .iter()
@@ -139,18 +223,6 @@ impl DocumentRoute {
         if first("q").is_some_and(|q| !q.is_empty()) {
             return None;
         }
-        let library = if let Some(value) = first("library") {
-            if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let id = value.parse().ok()?;
-            if id > MAX_LIBRARY_ID {
-                return None;
-            }
-            Some(id)
-        } else {
-            None
-        };
         let chip = match first("show") {
             Some("multi") => LibraryChip::Multi,
             Some("unread") => LibraryChip::Unread,
@@ -209,6 +281,19 @@ enum PageStart {
         home: Value,
         scans: Value,
     },
+    Series {
+        id: i64,
+        library: Option<i64>,
+        series: Value,
+        works: Value,
+        scans: Value,
+    },
+    #[serde(rename = "workCuration")]
+    WorkCuration {
+        slug: String,
+        curation: Value,
+        scans: Value,
+    },
     Account {
         keys: Vec<Value>,
         sessions: Vec<Value>,
@@ -250,6 +335,7 @@ pub(crate) async fn render(
     let Some(slot) = renderer.try_reserve() else {
         return (None, None);
     };
+    let css_route = route.css_route();
     let deadline = Instant::now() + budget;
     let url = match uri.query().filter(|q| !q.is_empty()) {
         Some(query) => format!("{}?{query}", uri.path()),
@@ -281,6 +367,10 @@ pub(crate) async fn render(
         let mut extensions = Extensions::new();
         extensions.insert(principal);
         extensions.insert(auth::By::Cookie);
+        let library_chip = match &route {
+            DocumentRoute::Library { chip, .. } => Some(*chip),
+            _ => None,
+        };
         let start = snapshot(
             &state,
             url,
@@ -290,8 +380,8 @@ pub(crate) async fn render(
             &token,
             origin,
         )?;
-        let title_css = match (&start.page, route) {
-            (PageStart::Library { grid, home, .. }, DocumentRoute::Library { chip, .. }) => {
+        let title_css = match (&start.page, library_chip) {
+            (PageStart::Library { grid, home, .. }, Some(chip)) => {
                 let continuing = home["continuing"]
                     .as_array()
                     .filter(|_| start.presentation.continue_strip)
@@ -312,11 +402,6 @@ pub(crate) async fn render(
         // hold the slot captured by their closure.
         work.abort();
         return (None, cookie);
-    };
-    let css_route = match route {
-        DocumentRoute::Library { .. } => "library",
-        DocumentRoute::Account => "account",
-        DocumentRoute::ConfigLibraries => "config-libraries",
     };
     let Some(css) = renderer.css(css_route) else {
         return (None, cookie);
@@ -355,14 +440,20 @@ fn snapshot(
     origin: String,
 ) -> Option<DocumentStart> {
     let principal = extensions.get::<auth::Principal>()?;
-    if route == DocumentRoute::ConfigLibraries && !session::administers(extensions) {
+    let administers = session::administers(extensions);
+    if matches!(
+        route,
+        DocumentRoute::ConfigLibraries | DocumentRoute::WorkCuration { .. }
+    ) && !administers
+    {
         return None;
     }
     // A scan that commits as the grid or list is read must still be
     // observable by the first live poll.
-    let scans = (route != DocumentRoute::Account).then(|| scan_feed::feed_body(state, extensions));
-    let waiting =
-        (route == DocumentRoute::ConfigLibraries).then(|| scan_jobs::waiting_for_a_lock(state));
+    let scans =
+        (!matches!(route, DocumentRoute::Account)).then(|| scan_feed::feed_body(state, extensions));
+    let waiting = matches!(route, DocumentRoute::ConfigLibraries)
+        .then(|| scan_jobs::waiting_for_a_lock(state));
     let conn = state.library.read();
     let _snapshot = taiyaku_library::one_snapshot(&conn).ok()?;
     let page = match route {
@@ -385,6 +476,28 @@ fn snapshot(
                 grid,
                 home: library_api::home_body(&conn, principal, library).ok()?,
                 scans,
+            }
+        }
+        DocumentRoute::Series { id, library } => {
+            let (series, works) =
+                library_api::one_series_body(&conn, principal, administers, id, library).ok()??;
+            PageStart::Series {
+                id,
+                library,
+                series,
+                works,
+                scans: scans?,
+            }
+        }
+        DocumentRoute::WorkCuration { slug } => {
+            if !administers {
+                return None;
+            }
+            let curation = library_api::work_curation_body(&conn, principal, &slug).ok()??;
+            PageStart::WorkCuration {
+                slug,
+                curation,
+                scans: scans?,
             }
         }
         DocumentRoute::Account => {

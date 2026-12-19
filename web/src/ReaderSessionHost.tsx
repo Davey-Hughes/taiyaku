@@ -22,8 +22,10 @@ import {
 import {
   BENEATH,
   BENEATH_ADDRESS,
+  CAME_FROM,
   beneathAddress,
   type Destination,
+  isFromWork,
   useBack,
 } from './back'
 import { readsSeriesUnder } from './browseModule'
@@ -33,7 +35,7 @@ import { BOOK_READER_PATH, COMIC_READER_PATH, ReaderDrawn } from './keptPage'
 import { libraryParam, type WorkDetail } from './library'
 import type { ReaderMediaKind } from './nextVolume'
 import { type LoadFailure, ReaderFailureMessage } from './ReaderFailed'
-import type { VolumeHandoff } from './reading'
+import { parseReaderTarget, type VolumeHandoff } from './reading'
 import type { VolumeTransitionRequest } from './useVolumeBoundary'
 import { LOADING_PILL_DELAY_MS } from './volumeBoundary'
 import { VolumeLoadingPill } from './VolumeBoundaryBanner'
@@ -112,10 +114,13 @@ function ReaderSlots({
   )
   const nextSlotId = useRef(2)
   const [lastEntryKey, setLastEntryKey] = useState(location.key)
+  const [lastSearch, setLastSearch] = useState(location.search)
   const [active, setActive] = useState<ActiveSlot>(() => ({
     id: 1,
     work: urlWork,
-    putsSeriesUnder: readsSeriesUnder(),
+    putsSeriesUnder:
+      readsSeriesUnder() && !isFromWork(location.key, location.state),
+    handoff: parseReaderTarget(location.search),
   }))
   const [staging, setStaging] = useState<StagingSlot>()
   const [loadingVisible, setLoadingVisible] = useState(false)
@@ -128,13 +133,22 @@ function ReaderSlots({
 
   // A queued promotion can be superseded by navigation to the outgoing work.
   const newWork = active.work !== urlWork
+  const nextTarget = parseReaderTarget(location.search)
+  const targetChanged =
+    !newWork &&
+    lastEntryKey !== location.key &&
+    lastSearch !== location.search &&
+    nextTarget !== undefined
   if (newWork || lastEntryKey !== location.key) {
     setLastEntryKey(location.key)
-    if (newWork) {
+    setLastSearch(location.search)
+    if (newWork || targetChanged) {
       setActive({
         id: nextSlotId.current,
         work: urlWork,
-        putsSeriesUnder: readsSeriesUnder(),
+        putsSeriesUnder:
+          readsSeriesUnder() && !isFromWork(location.key, location.state),
+        handoff: nextTarget,
       })
     }
     const attempt = staging ?? handoffError?.slot
@@ -252,7 +266,11 @@ function ReaderSlots({
     if (!from) return
     slot.request.commitOutgoing()
     const { id, work, handoff } = slot
-    const { [BENEATH]: beneath, [BENEATH_ADDRESS]: address } = from.state ?? {}
+    const {
+      [BENEATH]: beneath,
+      [BENEATH_ADDRESS]: address,
+      [CAME_FROM]: cameFrom,
+    } = from.state ?? {}
     // The promoted reader's first draw belongs to the new history entry.
     startTransition(() => {
       stopStaging()
@@ -263,7 +281,11 @@ function ReaderSlots({
         }),
         {
           replace: true,
-          state: { [BENEATH]: beneath, [BENEATH_ADDRESS]: address },
+          state: {
+            [BENEATH]: beneath,
+            [BENEATH_ADDRESS]: address,
+            ...(cameFrom !== undefined ? { [CAME_FROM]: cameFrom } : {}),
+          },
         },
       )
     })

@@ -266,12 +266,13 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
 
     let sets = sets_of(&conn, 7).expect("reads work 7's sets");
 
-    let card = |sha256: &str, path: &str, height, how, pair, picked| SetCard {
+    let card = |sha256: &str, path: &str, pages, height, how, pair, picked| SetCard {
         key: "ja".to_owned(),
         sha256: sha256.to_owned(),
         picked,
         chapter: false,
         path: path.to_owned(),
+        pages,
         height,
         how,
         pair,
@@ -284,6 +285,7 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
                 card(
                     "d-a",
                     "/srv/raw/Foo v01.cbz",
+                    200,
                     Some(1600),
                     How::Name,
                     None,
@@ -297,6 +299,7 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
                     ..card(
                         "d-b1",
                         "/srv/raw/Foo v01b part1.cbz",
+                        40,
                         Some(1500),
                         How::Content,
                         Some((5, 0.93)),
@@ -309,6 +312,7 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
                 card(
                     "d-c",
                     "/srv/raw/Foo v01c.cbz",
+                    190,
                     None,
                     How::Content,
                     None,
@@ -1160,4 +1164,632 @@ fn a_set_edition_holding_a_chapter_and_no_spare_is_not_listed() {
         .collect();
 
     assert_eq!(listed, ["en"]);
+}
+
+#[test]
+fn curation_of_chapter_labels_and_shown_by_steps() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    with_an_admin(&conn);
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, title, reading, hub, chapter_entry)
+         VALUES (7, 'k7', 's-chapters', 1, 'Chapters', 'rtl', 'fan', 1);
+         INSERT INTO edition (id, work_id, key, label) VALUES (70, 7, 'fan', 'Fan');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, chapter_declared, chapter_source, copy_chapter) VALUES
+           (70, 0, '/srv/fan/S - c001 [B].cbz', 'c1-b', 10, NULL, NULL, 1),
+           (70, 1, '/srv/fan/S - c065_extra [B].cbz', 'c65-b', 12, NULL, NULL, 1),
+           (70, 2, '/srv/fan/S - c100.5 [B].cbz', 'c100-b', 8, NULL, NULL, 1),
+           (70, 3, '/srv/fan/S - c182-228.cbz', 'c182', 40, NULL, NULL, 1),
+           (70, 4, '/srv/fan/S (2020) Omake.cbz', 'omake', 5, NULL, NULL, 1),
+           (70, 5, '/srv/fan/weird.cbz', 'hand', 6, 9.0, 'hand', 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, copy_chapter) VALUES
+           (70, 'c1-a', '/srv/fan/S - c001 [A].cbz', 15, 'name', 0, 0, 1),
+           (70, 'c65-a', '/srv/fan/S - c065_extra [A].cbz', 10, 'name', 1, 10, 1),
+           (70, 'c100-a', '/srv/fan/S - c100.5 [A].cbz', 8, 'name', 2, 22, 1);",
+    )
+    .expect("seeds chapter entry");
+    put_height(&conn, "c1-a", Some(1600)).expect("c1-a height");
+    put_height(&conn, "c1-b", Some(1600)).expect("c1-b height");
+    put_pick(&conn, "c1-b", Some(2), &[]).expect("picks c1-b over longer c1-a");
+
+    let curation = curation_of(&conn, 7).expect("reads curation");
+    assert!(curation.chapter_entry);
+    let chapters = curation.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("chapter lines");
+
+    assert_eq!(chapters.len(), 6);
+    assert_eq!(
+        chapters
+            .iter()
+            .map(|c| c.chapter_label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Ch. 1",
+            "Ch. 65 extra",
+            "Ch. 100.5",
+            "Ch. 182–228",
+            "S (2020) Omake",
+            "Ch. 9",
+        ]
+    );
+    assert_eq!(
+        chapters.iter().map(|c| c.start_page).collect::<Vec<_>>(),
+        [0, 10, 22, 30, 70, 75]
+    );
+    assert_eq!(chapters[0].shown_by, Some(ShownBy::Pick));
+    assert!(chapters[0].picked);
+    assert_eq!(chapters[0].spares.len(), 1);
+    assert_eq!(chapters[0].spares[0].sha256, "c1-a");
+    assert!(chapters[0].spares[0].can_pick);
+
+    assert_eq!(chapters[1].shown_by, Some(ShownBy::Pages));
+    assert_eq!(chapters[1].spares[0].sha256, "c65-a");
+
+    assert_eq!(chapters[2].shown_by, Some(ShownBy::Name));
+    assert_eq!(chapters[2].spares[0].sha256, "c100-a");
+
+    assert_eq!(chapters[3].shown_by, None);
+    assert!(chapters.iter().all(|c| c.placement.is_none()));
+}
+
+#[test]
+fn curation_of_cross_edition_copy_anchor_dormant_hand_and_volume_set_can_pick() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name, match_by_content) VALUES (1, 'Manga', 1);
+         INSERT INTO root (id, path) VALUES (1, '/srv');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 1);
+         INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+         VALUES (7, 'k7', 's-v01', 1, 1.0, 'S v01', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label, copy_of) VALUES
+           (70, 7, 'raw', 'Raw', NULL),
+           (71, 7, 'en', 'English', NULL),
+           (72, 7, 'fan', 'Fan', NULL),
+           (73, 7, 'raw-2', 'Raw', 'raw');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id, copy_chapter) VALUES
+           (70, 0, '/srv/raw/S v01.cbz', 'v1', 30, 1, 0),
+           (71, 0, '/srv/en/S - c001 [A].cbz', 'c1-a', 10, 1, 1),
+           (72, 0, '/srv/fan/S - c001 [B].cbz', 'c1-b', 10, 1, 1),
+           (72, 1, '/srv/fan/S - c002.cbz', 'c2', 10, 1, 1),
+           (73, 0, '/srv/raw/S - c003.cbz', 'c3', 10, 1, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, root_id, copy_chapter) VALUES
+           (73, 'c3-b', '/srv/raw/S - c003b.cbz', 10, 'name', 0, 0, 1, 1);
+         INSERT INTO chapter_lookup (sha256, volumes, fingerprint_version, scorer_version) VALUES
+           ('c1-a', 'v', 1, 1),
+           ('c1-b', 'v', 1, 1),
+           ('c2', 'v', 1, 1);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (11, 'volume', 'c1-a', 'v1', 0.95, 10, 10, 10, 30, 10, 30, '[]', 1, 1),
+           (12, 'same_number', 'c1-a', 'c1-b', 0.85, 10, 10, 10, 10, 10, 10, '[]', 1, 1);",
+    )
+    .expect("seeds cross-edition copy anchor");
+    // Dormant hand placement targeting a different volume must NOT claim c2 in v01.
+    crate::chapter_placements::put(&conn, "c2", "S", 9.0, None).expect("dormant placement");
+
+    let curation = curation_of(&conn, 7).expect("reads curation");
+    let fan = curation.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("fan chapters");
+    assert_eq!(
+        fan[0].placement,
+        Some(ChapterPlacement::CopyAnchor {
+            pair_id: 11,
+            c: 0.95,
+        })
+    );
+    assert!(fan[0].can_split);
+    assert_eq!(fan[0].split_pair_id, Some(11));
+    assert_eq!(fan[1].placement, Some(ChapterPlacement::Name));
+    assert!(!fan[1].can_undo_hand);
+
+    // raw-2 has copy_of = 'raw', whose edition holds a volume file, so spare cannot be picked.
+    let raw2 = curation.editions["raw-2"]
+        .chapters
+        .as_ref()
+        .expect("raw-2 chapters");
+    assert!(!raw2[0].spares[0].can_pick);
+    assert!(curation.sets.contains_key("raw"));
+    assert!(curation.sets.contains_key("raw-2"));
+}
+
+#[test]
+fn target_volumes_excludes_missing_empty_range_and_entry_works() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'S'), (2, 'T');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'Series S', 'english', 1);
+         INSERT INTO work (id, content_key, slug, series_id, volume, volume_hand, volume_end, title, reading, hub, chapter_entry, missing_since) VALUES
+           (1, 'k1', 's-v01', 1, 1.0, NULL, NULL, 'S v01', 'rtl', 'raw', 0, NULL),
+           (2, 'k2', 's-v02', 1, 2.0, 4.0, NULL, 'S v02', 'rtl', 'raw', 0, NULL),
+           (3, 'k3', 's-v03-04', 1, 3.0, NULL, 4.0, 'S v03-04', 'rtl', 'raw', 0, NULL),
+           (4, 'k4', 's-chapters', 1, NULL, NULL, NULL, 'Chapters', 'rtl', 'raw', 1, NULL),
+           (5, 'k5', 's-missing', 1, 5.0, NULL, NULL, 'S v05', 'rtl', 'raw', 0, '2026-01-01'),
+           (6, 'k6', 's-empty', 1, 6.0, NULL, NULL, 'S v06', 'rtl', 'raw', 0, NULL),
+           (7, 'k7', 't-v01', 2, 1.0, NULL, NULL, 'T v01', 'rtl', 'raw', 0, NULL);
+         INSERT INTO edition (work_id, key, label) VALUES
+           (1, 'raw', 'Raw'), (2, 'raw', 'Raw'), (3, 'raw', 'Raw'),
+           (4, 'raw', 'Raw'), (5, 'raw', 'Raw'), (7, 'raw', 'Raw');",
+    )
+    .expect("seeds works");
+
+    let targets = target_volumes(&conn, 4).expect("reads targets");
+    assert_eq!(
+        targets,
+        [
+            TargetVolume {
+                series: "S".to_owned(),
+                series_label: "Series S".to_owned(),
+                volume: 1.0,
+                title: "S v01".to_owned(),
+                slug: "s-v01".to_owned(),
+                same_series: true,
+            },
+            TargetVolume {
+                series: "S".to_owned(),
+                series_label: "Series S".to_owned(),
+                volume: 4.0,
+                title: "S v02".to_owned(),
+                slug: "s-v02".to_owned(),
+                same_series: true,
+            },
+            TargetVolume {
+                series: "T".to_owned(),
+                series_label: "T".to_owned(),
+                volume: 1.0,
+                title: "T v01".to_owned(),
+                slug: "t-v01".to_owned(),
+                same_series: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn curation_of_range_and_volumeless_works_report_name_without_anchor_or_hand() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name, match_by_content) VALUES (1, 'Manga', 1);
+         INSERT INTO root (id, path) VALUES (1, '/srv');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 1);
+         INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, volume, volume_end, title, reading, hub, chapter_entry) VALUES
+           (1, 'k1', 's-v01-02', 1, 1.0, 2.0, 'S v01-02', 'rtl', 'raw', 0),
+           (2, 'k2', 's-book', 1, NULL, NULL, 'S Book', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (10, 1, 'raw', 'Raw'),
+           (11, 1, 'fan', 'Fan'),
+           (20, 2, 'raw', 'Raw'),
+           (21, 2, 'fan', 'Fan');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id, copy_chapter) VALUES
+           (10, 0, '/srv/raw/S v01-02.cbz', 'v12', 40, 1, 0),
+           (11, 0, '/srv/fan/S - c001.cbz', 'c1', 12, 1, 1),
+           (20, 0, '/srv/raw/S Book.cbz', 'vbook', 40, 1, 0),
+           (21, 0, '/srv/fan/S - c002.cbz', 'c2', 12, 1, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, root_id, copy_chapter) VALUES
+           (10, 'c1-spare', '/srv/raw/S - c001.cbz', 12, 'name', 0, 0, 1, 1);
+         INSERT INTO chapter_lookup (sha256, volumes, fingerprint_version, scorer_version) VALUES
+           ('c1', 'v', 1, 1),
+           ('c1-spare', 'v', 1, 1),
+           ('c2', 'v', 1, 1);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (101, 'volume', 'c1', 'v12', 0.96, 12, 12, 12, 40, 12, 40, '[]', 1, 1),
+           (102, 'volume', 'c1-spare', 'v12', 0.95, 12, 12, 12, 40, 12, 40, '[]', 1, 1),
+           (103, 'volume', 'c2', 'vbook', 0.94, 12, 12, 12, 40, 12, 40, '[]', 1, 1);",
+    )
+    .expect("seeds range and volume-less works");
+    crate::chapter_placements::put(&conn, "c1", "S", 1.0, None).expect("dormant placement");
+    crate::chapter_placements::put(&conn, "c1-spare", "S", 1.0, None)
+        .expect("dormant spare placement");
+
+    let range = curation_of(&conn, 1).expect("reads range curation");
+    let fan = range.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("fan chapter edition");
+    assert_eq!(fan[0].placement, Some(ChapterPlacement::Name));
+    assert!(!fan[0].can_split);
+    assert_eq!(fan[0].split_pair_id, None);
+    assert!(!fan[0].can_undo_hand);
+    assert_eq!(fan[0].hand_sha256, None);
+
+    let raw = range.editions["raw"]
+        .copies
+        .as_ref()
+        .expect("raw volume copies");
+    assert_eq!(raw[1].card.sha256, "c1-spare");
+    assert_eq!(raw[1].card.placed, None);
+    assert_eq!(raw[1].placement, Some(ChapterPlacement::Name));
+    assert!(!raw[1].can_split);
+    assert_eq!(raw[1].split_pair_id, None);
+    assert!(!raw[1].can_undo_hand);
+
+    let volumeless = curation_of(&conn, 2).expect("reads volumeless curation");
+    let fan_book = volumeless.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("book fan chapters");
+    assert_eq!(fan_book[0].placement, Some(ChapterPlacement::Name));
+    assert!(!fan_book[0].can_split);
+    assert!(!fan_book[0].can_undo_hand);
+}
+
+#[test]
+fn chapter_copy_set_others_scopes_to_one_chapters_set() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name, match_by_content) VALUES (1, 'Manga', 1);
+         INSERT INTO root (id, path) VALUES (1, '/srv');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 1);
+         INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+         VALUES (7, 'k7', 's-v01', 1, 1.0, 'S v01', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (70, 7, 'raw', 'Raw'),
+           (71, 7, 'fan', 'Fan'),
+           (72, 7, 'other', 'Other');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id, copy_chapter) VALUES
+           (70, 0, '/srv/raw/S v01.cbz', 'v1', 40, 1, 0),
+           (71, 0, '/srv/fan/S - c004 [A].cbz', 'c4-a', 10, 1, 1),
+           (71, 1, '/srv/fan/S - c005 [A].cbz', 'c5-a', 12, 1, 1),
+           (72, 0, '/srv/other/S - c005 [D].cbz', 'c5-d', 12, 1, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, root_id, copy_chapter) VALUES
+           (71, 'c4-b', '/srv/fan/S - c004 [B].cbz', 10, 'name', 0, 0, 1, 1),
+           (71, 'c5-b', '/srv/fan/S - c005 [B].cbz', 12, 'name', 1, 10, 1, 1),
+           (71, 'c5-c', '/srv/fan/S - c005 [C].cbz', 12, 'name', 2, 10, 1, 1);
+         INSERT INTO chapter_lookup (sha256, volumes, fingerprint_version, scorer_version) VALUES
+           ('c4-a', 'v', 1, 1), ('c4-b', 'v', 1, 1),
+           ('c5-a', 'v', 1, 1), ('c5-b', 'v', 1, 1), ('c5-c', 'v', 1, 1), ('c5-d', 'v', 1, 1);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (1, 'same_number', 'c4-a', 'c4-b', 0.85, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (2, 'same_number', 'c5-a', 'c5-b', 0.85, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (3, 'same_number', 'c5-a', 'c5-c', 0.82, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (4, 'same_number', 'c5-a', 'c5-d', 0.82, 10, 10, 10, 10, 10, 10, '[]', 1, 1);",
+    )
+    .expect("seeds multi-chapter copy sets");
+
+    let mut c5_b_others =
+        chapter_copy_set_others(&conn, 7, "fan", "c5-b").expect("reads c5-b others");
+    c5_b_others.sort();
+    assert_eq!(c5_b_others, ["c5-a", "c5-c"]);
+
+    let mut c5_a_others =
+        chapter_copy_set_others(&conn, 7, "fan", "c5-a").expect("reads c5-a others");
+    c5_a_others.sort();
+    assert_eq!(c5_a_others, ["c5-b", "c5-c"]);
+
+    assert_eq!(
+        chapter_copy_set_others(&conn, 7, "fan", "c4-b"),
+        Ok(vec!["c4-a".to_owned()])
+    );
+    assert_eq!(
+        chapter_copy_set_others(&conn, 7, "other", "c5-d"),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn is_chapter_behind_volume_distinguishes_volume_spares_from_chapter_editions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+         VALUES (7, 'k7', 's-v01', 1, 1.0, 'S v01', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label, copy_of) VALUES
+           (70, 7, 'raw', 'Raw', NULL),
+           (71, 7, 'raw-2', 'Raw', 'raw'),
+           (72, 7, 'fan', 'Fan', NULL);
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter) VALUES
+           (70, 0, '/srv/raw/S v01.cbz', 'v1', 40, 0),
+           (71, 0, '/srv/raw/S v01 c09.cbz', 'c9', 10, 1),
+           (72, 0, '/srv/fan/S - c001 [A].cbz', 'c1-a', 10, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, copy_chapter) VALUES
+           (70, 'v1-alt', '/srv/raw/S v01b.cbz', 40, 'name', 0, 0, 0),
+           (70, 'c10', '/srv/raw/S v01 c10.cbz', 10, 'name', 1, 0, 1),
+           (72, 'c1-b', '/srv/fan/S - c001 [B].cbz', 10, 'name', 0, 0, 1);",
+    )
+    .expect("seeds volume and chapter editions");
+
+    assert_eq!(is_chapter_behind_volume(&conn, 7, "raw", "c10"), Ok(true));
+    assert_eq!(is_chapter_behind_volume(&conn, 7, "raw-2", "c9"), Ok(true));
+    assert_eq!(
+        is_chapter_behind_volume(&conn, 7, "raw", "v1-alt"),
+        Ok(false)
+    );
+    assert_eq!(is_chapter_behind_volume(&conn, 7, "fan", "c1-a"), Ok(false));
+    assert_eq!(is_chapter_behind_volume(&conn, 7, "fan", "c1-b"), Ok(false));
+    assert_eq!(
+        is_chapter_behind_volume(&conn, 7, "raw", "missing"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn curation_of_handles_hand_placements_volume_copies_and_legacy_rows() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name, match_by_content) VALUES (1, 'Manga', 1);
+         INSERT INTO root (id, path) VALUES (1, '/srv');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 1);
+         INSERT INTO series (id, sort_title) VALUES (1, 'S'), (2, 'Other');
+         INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry) VALUES
+           (1, 'k1', 's-v01', 1, 1.0, 'S v01', 'rtl', 'raw', 0),
+           (2, 'k2', 's-v01-volonly', 1, 1.0, 'S v01 only', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (10, 1, 'raw', 'Raw'),
+           (11, 1, 'fan', 'Fan'),
+           (12, 1, 'behind', 'Behind'),
+           (20, 2, 'raw', 'Raw');
+         -- In work 1:
+         -- - raw has a volume member (can_pick=true), a volume spare (can_pick=true),
+         --   and a hand-placed chapter spare (can_pick=false, can_undo_hand=true).
+         -- - fan uses legacy NULL copy_chapter rows (detected via seeded rules) so
+         --   WorkSnapshot::load, chapter_copy_components, and WorkReach::load legacy
+         --   branches all run.
+         -- - behind is a chapter edition holding a non-chapter spare (copy_chapter=0),
+         --   disabling picking on its chapter spare.
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id, copy_chapter) VALUES
+           (10, 0, '/srv/raw/S v01.cbz', 'v1', 30, 1, 0),
+           (11, 0, '/srv/fan/S - c002.cbz', 'c2-legacy', 10, 1, NULL),
+           (11, 1, '/srv/fan/S - c003.cbz', 'c3', 10, 1, 1),
+           (12, 0, '/srv/behind/S - c004 [A].cbz', 'c4-a', 10, 1, 1),
+           (20, 0, '/srv/volonly/S v01.cbz', 'v2-only', 30, 1, 0);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, root_id, copy_chapter) VALUES
+           (10, 'v1-alt', '/srv/raw/S v01b.cbz', 30, 'name', 0, 0, 1, 0),
+           (10, 'c1-vol-sp', '/srv/raw/S - c001.cbz', 10, 'name', 1, 0, 1, 1),
+           (11, 'c2-legacy-sp', '/srv/fan/S - c002 [Alt].cbz', 10, 'name', 0, 15, 1, NULL),
+           (12, 'v-behind', '/srv/behind/S v01 extra.cbz', 30, 'name', 0, 0, 1, 0),
+           (12, 'c4-b', '/srv/behind/S - c004 [B].cbz', 10, 'name', 1, 0, 1, 1),
+           (20, 'v2-alt', '/srv/volonly/S v01b.cbz', 30, 'name', 0, 0, 1, 0);
+         INSERT INTO chapter_lookup (sha256, volumes, fingerprint_version, scorer_version) VALUES
+           ('c2-legacy', 'v', 1, 1),
+           ('c2-legacy-sp', 'v', 1, 1),
+           ('c3', 'v', 1, 1);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (21, 'same_number', 'c2-legacy', 'c2-legacy-sp', 0.85, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           -- Volume-kind pair pointing at a legacy chapter spare must NOT qualify c3 as Pages.
+           (22, 'volume', 'c3', 'c2-legacy-sp', 0.99, 10, 10, 10, 10, 10, 10, '[]', 1, 1);",
+    )
+    .expect("seeds legacy and volume curation fixture");
+
+    crate::chapter_placements::put(&conn, "c1-vol-sp", "S", 1.0, None).expect("hand places spare");
+    crate::chapter_placements::put(&conn, "c2-legacy", "S", 1.0, None)
+        .expect("hand places legacy member");
+    // Same volume number, different series: must NOT activate on S v01.
+    crate::chapter_placements::put(&conn, "c3", "Other", 1.0, None).expect("places c3 in Other");
+
+    let cur = curation_of(&conn, 1).expect("reads curation");
+    let raw = cur.editions["raw"].copies.as_ref().expect("raw copies");
+    assert!(raw[0].can_pick, "shown volume copy can be picked");
+    assert!(raw[1].can_pick, "volume spare copy can be picked");
+    assert!(
+        !raw[2].can_pick,
+        "chapter spare behind volume cannot be picked"
+    );
+    assert_eq!(
+        raw[2].placement,
+        Some(ChapterPlacement::Hand {
+            series: "S".to_owned(),
+            volume: 1.0,
+            sha256: "c1-vol-sp".to_owned(),
+        })
+    );
+    assert!(raw[2].can_undo_hand);
+    assert_eq!(raw[2].hand_sha256.as_deref(), Some("c1-vol-sp"));
+
+    assert!(cur.editions["fan"].is_chapter_edition);
+    let fan = cur.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("fan legacy chapters");
+    assert_eq!(
+        fan[0].placement,
+        Some(ChapterPlacement::Hand {
+            series: "S".to_owned(),
+            volume: 1.0,
+            sha256: "c2-legacy".to_owned(),
+        })
+    );
+    assert!(fan[0].can_undo_hand);
+    assert_eq!(fan[0].hand_sha256.as_deref(), Some("c2-legacy"));
+    assert_eq!(fan[0].spares[0].sha256, "c2-legacy-sp");
+    assert!(
+        fan[0].spares[0].can_pick,
+        "legacy chapter spare does not look like a volume spare"
+    );
+    assert_eq!(
+        fan[1].placement,
+        Some(ChapterPlacement::Name),
+        "wrong-series hand placement and pair against legacy chapter spare do not qualify"
+    );
+    assert!(!fan[1].can_undo_hand);
+
+    let behind = cur.editions["behind"]
+        .chapters
+        .as_ref()
+        .expect("behind chapters");
+    assert!(
+        !behind[0].spares[1].can_pick,
+        "chapter edition holding a non-chapter spare blocks picking"
+    );
+
+    // Legacy chapter member + legacy chapter spare share a copy set.
+    assert_eq!(
+        chapter_copy_set_others(&conn, 1, "fan", "c2-legacy"),
+        Ok(vec!["c2-legacy-sp".to_owned()])
+    );
+
+    // Work with only volume editions populates copies (none skipped as all-chapter).
+    let vol_only = curation_of(&conn, 2).expect("reads volume-only curation");
+    assert!(!vol_only.editions["raw"].is_chapter_edition);
+    let vol_cards = vol_only.editions["raw"]
+        .copies
+        .as_ref()
+        .expect("volume-only copies");
+    assert_eq!(vol_cards.len(), 2);
+    assert!(vol_cards[0].can_pick);
+    assert!(vol_cards[1].can_pick);
+}
+
+#[test]
+fn curation_of_numberless_label_title_guard_and_pick_precedence() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'Final Chapter'), (2, '86 Chapter 1');
+         INSERT INTO work (id, content_key, slug, series_id, title, reading, hub, chapter_entry) VALUES
+           (1, 'k1', 'final-ch', 1, 'Chapters', 'rtl', 'fan', 1),
+           (2, 'k2', '86-ch', 2, 'Chapters', 'rtl', 'fan', 1);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (10, 1, 'fan', 'Fan'),
+           (20, 2, 'fan', 'Fan');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter) VALUES
+           (10, 0, '/srv/fan/Dr. Stone Omake', 'dir-dot', 5, 1),
+           (10, 1, '/srv/fan/Final Chapter 2 - c005.cbz', 'non-num', 10, 1),
+           (10, 2, '/srv/fan/Final Chapter c010 [B].cbz', 'pick-m', 10, 1),
+           (20, 0, '/srv/fan/86 Chapter 1 - Ch. 3-5.cbz', 'rng', 20, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, copy_chapter) VALUES
+           (10, 'pick-s', '/srv/fan/Final Chapter c010 [A].cbz', 10, 'name', 0, 15, 1);",
+    )
+    .expect("seeds label and pick fixture");
+    put_height(&conn, "pick-m", Some(1600)).expect("pick-m height");
+    put_height(&conn, "pick-s", Some(1600)).expect("pick-s height");
+    // Seed an older pick on the spare first, then a newer pick on the member.
+    put_pick(&conn, "pick-s", None, &[]).expect("older spare pick");
+    put_pick(&conn, "pick-m", None, &[]).expect("newer member pick");
+
+    let cur1 = curation_of(&conn, 1).expect("reads work 1");
+    let ch1 = cur1.editions["fan"].chapters.as_ref().expect("chapters");
+    assert_eq!(ch1[0].chapter_label, "Dr. Stone Omake");
+    assert_eq!(ch1[1].chapter_label, "Ch. 2");
+    assert_eq!(ch1[2].shown_by, Some(ShownBy::Pick));
+
+    let cur2 = curation_of(&conn, 2).expect("reads work 2");
+    let ch2 = cur2.editions["fan"].chapters.as_ref().expect("chapters");
+    assert_eq!(ch2[0].chapter_label, "Ch. 3–5");
+}
+
+#[test]
+fn assign_spares_and_chapter_copy_set_others_boundaries() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name, match_by_content) VALUES (1, 'L1', 1), (2, 'L2', 1);
+         INSERT INTO root (id, path) VALUES (1, '/srv/l1'), (2, '/srv/l2');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 1), (2, 2);
+         INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+         VALUES (1, 'k1', 's-v01', 1, 1.0, 'S v01', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (10, 1, 'raw', 'Raw'),
+           (11, 1, 'fan', 'Fan'),
+           (12, 1, 'alt', 'Alt'),
+           (13, 1, 'spares-only', 'Spares'),
+           (14, 1, 'mixed', 'Mixed');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id, copy_chapter) VALUES
+           (10, 0, '/srv/l1/S - Ch. 1.cbz', 'vol-m', 30, 1, 0),
+           (11, 0, '/srv/l1/S - c001 [A].cbz', 'c1-a', 10, 1, 1),
+           (11, 1, '/srv/l1/S - c002 [A].cbz', 'c2-a', 10, 1, 1),
+           (11, 2, '/srv/l1/S - c003 [Zero].cbz', 'c3-zero', 0, 1, 1),
+           (11, 3, '/srv/l1/S - c004 [A].cbz', 'c4-a', 10, 1, 1),
+           (12, 0, '/srv/l1/S - c004 [Alt].cbz', 'alt-c4', 10, 1, 1),
+           (14, 0, '/srv/l1/S - Ch. 1.cbz', 'mix-vol', 30, 1, 0),
+           (14, 1, '/srv/l1/S - c001 [Mix].cbz', 'mix-c1', 10, 1, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, root_id, copy_chapter) VALUES
+           (10, 'vol-sp', '/srv/l1/S - Ch. 1 (scan).cbz', 30, 'name', 0, 0, 1, 0),
+           -- Offset-grouped inside c2-a (10..20) with no content pair.
+           (11, 's-mid', '/srv/l1/S - c002 [Mid].cbz', 10, 'name', 0, 15, 1, 1),
+           -- Offset-grouped at c3-zero's exact 0-page offset (20) with no content pair.
+           (11, 's-zero', '/srv/l1/S - c003 [Z].cbz', 5, 'name', 1, 20, 1, 1),
+           -- Byte-identical spare for c2-a parked at c1-a's offset (pages_before=0).
+           (11, 'c2-a', '/srv/l1/S - c002 [Alias].cbz', 10, 'bytes', 2, 0, 1, 1),
+           -- Distinct digest linked to c4-a by copy component, parked at c1-a's offset (0).
+           (11, 'c4-b', '/srv/l1/S - c004 [B].cbz', 10, 'name', 3, 0, 1, 1),
+           -- Mismatched chapter number (Ch. 9 vs Ch. 1) with a stored same_number pair.
+           (11, 'c1-diff', '/srv/l1/S - c009.cbz', 10, 'name', 4, 25, 1, 1),
+           -- Same chapter number in disjoint library L2 with a stored same_number pair.
+           (11, 'c1-disjoint', '/srv/l2/S - c001 [L2].cbz', 10, 'name', 5, 25, 2, 1),
+           (13, 'so-c4', '/srv/l1/S - c004 [SO].cbz', 10, 'name', 0, 0, 1, 1),
+           (14, 'mix-vol-sp', '/srv/l1/S - Ch. 1 (alt).cbz', 10, 'name', 0, 5, 1, 0);
+         INSERT INTO chapter_lookup (sha256, volumes, fingerprint_version, scorer_version) VALUES
+           ('vol-m', 'v', 1, 1), ('vol-sp', 'v', 1, 1),
+           ('c1-a', 'v', 1, 1), ('c1-diff', 'v', 1, 1), ('c1-disjoint', 'v', 1, 1),
+           ('c4-a', 'v', 1, 1), ('c4-b', 'v', 1, 1), ('alt-c4', 'v', 1, 1), ('so-c4', 'v', 1, 1),
+           ('mix-vol', 'v', 1, 1), ('mix-vol-sp', 'v', 1, 1), ('mix-c1', 'v', 1, 1);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (1, 'same_number', 'c1-a', 'vol-m', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (2, 'same_number', 'c1-a', 'vol-sp', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (3, 'same_number', 'c1-a', 'c1-diff', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (4, 'same_number', 'c1-a', 'c1-disjoint', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (5, 'same_number', 'c4-a', 'c4-b', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (6, 'same_number', 'alt-c4', 'c4-a', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (7, 'same_number', 'c4-a', 'so-c4', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (8, 'same_number', 'mix-c1', 'mix-vol', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (9, 'same_number', 'mix-c1', 'mix-vol-sp', 0.90, 10, 10, 10, 10, 10, 10, '[]', 1, 1);",
+    )
+    .expect("seeds spare assignment and component boundaries");
+
+    let cur = curation_of(&conn, 1).expect("reads curation");
+    let fan = cur.editions["fan"].chapters.as_ref().expect("fan chapters");
+    let spares_of_ch =
+        |idx: usize| -> Vec<&str> { fan[idx].spares.iter().map(|s| s.sha256.as_str()).collect() };
+    assert_eq!(spares_of_ch(0), Vec::<&str>::new());
+    assert_eq!(spares_of_ch(1), ["s-mid", "c2-a"]);
+    assert_eq!(spares_of_ch(2), ["s-zero"]);
+    assert_eq!(spares_of_ch(3), ["c4-b", "c1-diff", "c1-disjoint"]);
+
+    assert_eq!(
+        chapter_copy_set_others(&conn, 1, "fan", "c1-a"),
+        Ok(vec![]),
+        "non-chapter copies, mismatched chapter numbers, and disjoint libraries do not link"
+    );
+    let mut c2_others =
+        chapter_copy_set_others(&conn, 1, "fan", "c2-a").expect("reads c2-a copy set");
+    c2_others.sort();
+    assert_eq!(c2_others, ["s-mid"]);
+    assert_eq!(
+        chapter_copy_set_others(&conn, 1, "fan", "s-mid"),
+        Ok(vec!["c2-a".to_owned()])
+    );
+    assert_eq!(
+        chapter_copy_set_others(&conn, 1, "fan", "alt-c4"),
+        Ok(vec![]),
+        "digest absent from requested edition with members returns empty"
+    );
+    assert_eq!(
+        chapter_copy_set_others(&conn, 1, "spares-only", "c4-a"),
+        Ok(vec![]),
+        "digest absent from spares-only edition returns empty"
+    );
+    assert_eq!(
+        chapter_copy_set_others(&conn, 1, "mixed", "mix-c1"),
+        Ok(vec![]),
+        "non-chapter member and non-chapter spare in the same edition must not enter chapter copy components"
+    );
 }

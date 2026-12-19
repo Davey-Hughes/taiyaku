@@ -39,6 +39,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useLocation, useNavigate, useNavigationType } from 'react-router'
 import { lastLibraryAddress, RESTORE_SCROLL } from './scrollKeeper'
+import { useDocumentPaint } from './shell'
 
 /** A way back's name: the word its button shows, and the phrase a sentence ends with, `''` for none. */
 export interface Destination {
@@ -98,6 +99,8 @@ export function destination(path: string): Destination {
   }
   if (pathname.startsWith('/series/'))
     return { word: 'Series', phrase: 'the series' }
+  if (pathname.startsWith('/works/'))
+    return { word: 'Work', phrase: 'the work' }
   if (pathname.startsWith('/read/') || pathname.startsWith('/book/'))
     return { word: 'Book', phrase: 'the book' }
   if (pathname === '/proposals')
@@ -155,9 +158,18 @@ function stateText(state: unknown, name: string): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
+/** Whether `key` / `state` shows the entry was pushed from `/works/:slug`. */
+export function isFromWork(key: string, state: unknown): boolean {
+  const from = pushedFrom.get(key) ?? stateText(state, CAME_FROM)
+  return from?.startsWith('/works/') ?? false
+}
+
 /** Whether an entry the app drew comes before the one on screen. */
 function entryBefore(): boolean {
-  const idx = (window.history.state as { idx?: unknown } | null)?.idx
+  const idx =
+    typeof window === 'undefined'
+      ? undefined
+      : (window.history.state as { idx?: unknown } | null)?.idx
   return typeof idx === 'number' && idx > 0
 }
 
@@ -249,6 +261,7 @@ export function useBack(
   const { key, pathname, search, hash, state } = useLocation()
   const arrival = useNavigationType()
   const navigate = useNavigate()
+  const documentPaint = useDocumentPaint()
   const rewritePaused = useRef(inputLocked)
   // Unlocking must not treat the activation from Cancel as the first input.
   useLayoutEffect(() => {
@@ -290,6 +303,8 @@ export function useBack(
     window.addEventListener('popstate', stop)
     return () => window.removeEventListener('popstate', stop)
   }, [])
+  const fromWork = isFromWork(key, state)
+  const effectivePutsUnder = putsUnder && !fromWork
   useEffect(() => {
     const now = reading.current
     if (seriesPage === undefined || now.settled) return
@@ -300,6 +315,10 @@ export function useBack(
       [BENEATH]: seriesPage,
     }
     const from = pushedFrom.get(key)
+    if (fromWork) {
+      now.settled = true
+      return
+    }
     if (from?.split('?')[0] === seriesPage) {
       // A replace: no browser skips one on its Back, input or none.
       now.settled = true
@@ -311,7 +330,7 @@ export function useBack(
     }
     // The route asked for O422's rule where the page is not under the reader:
     // nothing is put there, as the answer lands or at an input.
-    if (!putsUnder) return
+    if (!effectivePutsUnder) return
     // In one step, so the series page is never drawn: React draws only the
     // last of the two.
     const rewrite = () => {
@@ -346,7 +365,17 @@ export function useBack(
     return () => {
       for (const type of INPUTS) window.removeEventListener(type, hear, true)
     }
-  }, [seriesPage, putsUnder, key, pathname, search, hash, state, navigate])
+  }, [
+    seriesPage,
+    effectivePutsUnder,
+    fromWork,
+    key,
+    pathname,
+    search,
+    hash,
+    state,
+    navigate,
+  ])
   // Whether the series page is the entry under the reader, by the mark or the
   // record. A series page's address is its path: `?edition=` and `?library=`
   // pick what it shows, and the step back keeps them.
@@ -363,7 +392,7 @@ export function useBack(
       void navigate(-1)
     // A replace even with no entry before: a push would leave the reader
     // under its series page, for the browser's Back to reopen.
-    else if (seriesPage !== undefined && putsUnder)
+    else if (seriesPage !== undefined && effectivePutsUnder)
       void navigate(seriesPage, { replace: true })
     else if (entryBefore()) void navigate(-1)
     else
@@ -371,9 +400,9 @@ export function useBack(
         state: { [RESTORE_SCROLL]: true },
       })
   }
-  if (seriesPage !== undefined && (putsUnder || under()))
+  if (seriesPage !== undefined && (effectivePutsUnder || under()))
     return { ...destination(seriesPage), go, toSeries: true }
-  if (!entryBefore())
+  if (documentPaint || !entryBefore())
     return { ...destination(lastLibraryAddress() ?? '/'), go, toSeries: false }
   const from = pushedFrom.get(key) ?? stateText(state, CAME_FROM)
   return {

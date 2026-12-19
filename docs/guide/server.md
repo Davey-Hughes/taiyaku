@@ -184,9 +184,9 @@ no PDF.
 
 ## Server-rendered first paint
 
-The image enables server-rendered first paint for signed-in Library, Account
-and Configuration → Libraries pages when it has the browser's presentation
-preferences. Rust still serves HTTP and starts a private Node worker from
+The image enables server-rendered first paint for signed-in Library, Series,
+work curation (`/works/<slug>`, for administrators), Account and Configuration
+→ Libraries pages when it has the browser's presentation preferences. Rust still serves HTTP and starts a private Node worker from
 `/app/web-renderer` alongside the matching assets in `/app/web`. Set
 `TAIYAKU_SSR: "0"` in Compose's `environment` to serve the static app entry
 instead. The app also falls back to that entry if the renderer is missing,

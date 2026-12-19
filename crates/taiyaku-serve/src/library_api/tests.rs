@@ -3624,7 +3624,7 @@ mod content_matches {
     use taiyaku_library::matches::{self, NewPair, State};
     use taiyaku_library::scan::{self, InLibrary, Root};
 
-    use crate::test_support::{self, Fixture, get_json};
+    use crate::test_support::{self, Fixture, get, get_json};
 
     /// The official English volumes: key, edition kind and language.
     pub(super) const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
@@ -3797,15 +3797,19 @@ mod content_matches {
             slugs[0].clone()
         }
 
-        /// A router as the fixture account, an administrator in a browser.
-        pub(super) fn serve(&self) -> axum::Router {
+        /// A router and its state, as the fixture account, an administrator in a browser.
+        pub(super) fn serve_with_state(&self) -> (axum::Router, std::sync::Arc<crate::ServeState>) {
             let works = crate::works::from_library(&self.library).expect("projects the works");
-            let (router, _state) = test_support::router_over(
+            test_support::router_over(
                 std::sync::Arc::clone(&self.library),
                 crate::Works::fixed(works),
                 &self.fixture,
-            );
-            router
+            )
+        }
+
+        /// A router as the fixture account, an administrator in a browser.
+        pub(super) fn serve(&self) -> axum::Router {
+            self.serve_with_state().0
         }
 
         /// The fixture account made a reader of every library, as
@@ -3872,10 +3876,10 @@ mod content_matches {
         (shelf, joined)
     }
 
-    /// Each raw joined its English volume's work: an administrator is sent,
-    /// on each work, the mark of that work's own pair on the raw, `null` on
-    /// the English, and an empty kept-apart list; the same account as a
-    /// reader, who still sees both editions, is sent neither key.
+    /// Each raw joined its English volume's work: `GET /api/library/works/{slug}`
+    /// omits `matched` and `kept_apart` for every caller while emitting
+    /// `"curation": true` for browser admins alone; `GET /api/library/works/{slug}/curation`
+    /// sends the admin each work's mark and kept-apart list and refuses a reader with 403.
     #[tokio::test]
     async fn an_admin_sees_the_mark_and_a_reader_sees_neither_key() {
         let (shelf, joined) = joined("marks-admin-reader");
@@ -3892,7 +3896,25 @@ mod content_matches {
         let router = shelf.serve();
 
         for (slug, volume) in slugs.iter().zip(&joined) {
-            let administered = get_json(&router, &format!("/api/library/works/{slug}")).await;
+            let work = get_json(&router, &format!("/api/library/works/{slug}")).await;
+            assert_eq!(
+                work.get("curation"),
+                Some(&serde_json::json!(true)),
+                "{work}"
+            );
+            assert_eq!(
+                matched(&work),
+                BTreeMap::from([("en".to_owned(), None), ("ja".to_owned(), None)]),
+                "lean work response omits `matched`: {work}"
+            );
+            assert_eq!(
+                work.get("kept_apart"),
+                None,
+                "lean work omits `kept_apart`: {work}"
+            );
+
+            let administered =
+                get_json(&router, &format!("/api/library/works/{slug}/curation")).await;
             assert_eq!(
                 matched(&administered),
                 BTreeMap::from([
@@ -3915,11 +3937,19 @@ mod content_matches {
         for slug in &slugs {
             let read = get_json(&router, &format!("/api/library/works/{slug}")).await;
             assert_eq!(
+                read.get("curation"),
+                None,
+                "a reader does not receive `curation`: {read}"
+            );
+            assert_eq!(
                 matched(&read),
                 BTreeMap::from([("en".to_owned(), None), ("ja".to_owned(), None)]),
                 "a reader sees both editions and no `matched` on either: {read}"
             );
             assert_eq!(read.get("kept_apart"), None, "nor `kept_apart`: {read}");
+
+            let refused = get(&router, &format!("/api/library/works/{slug}/curation")).await;
+            assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
         }
     }
 
@@ -3945,14 +3975,14 @@ mod content_matches {
         for (panel, other) in [
             (
                 &english,
-                serde_json::json!({"id": id, "split": id, "series": "Oshinoko", "volume": 2.0, "volume_end": null, "slug": raw}),
+                serde_json::json!({"kind": "volume", "id": id, "split": id, "series": "Oshinoko", "volume": 2.0, "volume_end": null, "slug": raw}),
             ),
             (
                 &raw,
-                serde_json::json!({"id": id, "split": id, "series": "Oshi", "volume": 1.0, "volume_end": null, "slug": english}),
+                serde_json::json!({"kind": "volume", "id": id, "split": id, "series": "Oshi", "volume": 1.0, "volume_end": null, "slug": english}),
             ),
         ] {
-            let work = get_json(&router, &format!("/api/library/works/{panel}")).await;
+            let work = get_json(&router, &format!("/api/library/works/{panel}/curation")).await;
             assert_eq!(
                 work.get("kept_apart"),
                 Some(&serde_json::json!([other])),
@@ -3981,7 +4011,11 @@ mod content_matches {
         shelf.derive();
         assert_eq!(shelf.slug(&ja), slug, "the fixture: and there they stay");
 
-        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
 
         assert_eq!(
             matched(&work),
@@ -4027,7 +4061,11 @@ mod content_matches {
              with the raw's pair"
         );
 
-        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
 
         assert_eq!(
             matched(&work),
@@ -4105,6 +4143,28 @@ mod spares {
             .get_json(&format!("/api/library/works/{}", spared.slug))
             .await;
         spared.assert_names_no_spare(&work, "/api/library/works/{slug}");
+        assert_eq!(work.get("curation"), None, "reader omits curation: {work}");
+        assert_eq!(work.get("kept_apart"), None, "{work}");
+        for edition in work["editions"].as_array().expect("editions") {
+            for key in ["copies", "set", "automatic", "matched"] {
+                assert_eq!(edition.get(key), None, "{key} on {edition}");
+            }
+        }
+        let admin_resp = spared
+            .admin_get(&format!("/api/library/works/{}", spared.slug))
+            .await;
+        let admin_work: serde_json::Value =
+            serde_json::from_slice(admin_resp.body()).expect("admin work json");
+        assert_eq!(
+            admin_work.get("curation"),
+            Some(&serde_json::json!(true)),
+            "{admin_work}"
+        );
+        for edition in admin_work["editions"].as_array().expect("editions") {
+            for key in ["copies", "set", "automatic", "matched"] {
+                assert_eq!(edition.get(key), None, "{key} on {edition}");
+            }
+        }
         assert_eq!(editions(&spared, &work).await, shown_alone(), "{work}");
     }
 
@@ -4156,8 +4216,9 @@ mod spares {
     }
 }
 
-/// Each edition's copies on the work route: sent to an administrator, the
-/// shown copy first and its spares after it in pick order, and to no reader.
+/// Each edition's copies and chapters on `/api/library/works/{slug}/curation`:
+/// sent to an administrator and refused to any reader, while `/api/library/works/{slug}`
+/// omits `copies`, `set`, `automatic`, `matched`, and `kept_apart` for every caller.
 /// Spec §8 of `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md`.
 mod copies {
     use std::collections::BTreeMap;
@@ -4167,15 +4228,31 @@ mod copies {
     use taiyaku_library::chapter_matches::{self, ChapterMark, Kind, NewChapterPair};
 
     use super::content_matches::{RAW, Shelf, VOLUMES, archive};
-    use crate::test_support::get_json;
+    use crate::test_support::{get, get_json};
 
-    /// Every field a copy is sent with.
-    const FIELDS: [&str; 11] = [
-        "sha256", "path", "pages", "height", "shown", "chapter", "shown_by", "how", "pair",
-        "placed", "picked",
+    /// Every field a volume copy is sent with.
+    const FIELDS: [&str; 18] = [
+        "sha256",
+        "path",
+        "pages",
+        "height",
+        "shown",
+        "chapter",
+        "shown_by",
+        "how",
+        "pair",
+        "placed",
+        "picked",
+        "can_pick",
+        "chapter_label",
+        "placement",
+        "can_split",
+        "split_pair_id",
+        "can_undo_hand",
+        "hand_sha256",
     ];
 
-    /// One copy as the route sends it, each field read on its own:
+    /// One copy as the curation route sends it, each field read on its own:
     /// `shown_by` is `None` where the copy carries no such key, and `pair`
     /// is the pair's id and score, `placed` the chapter pair's id and C.
     #[derive(Debug, PartialEq)]
@@ -4191,6 +4268,13 @@ mod copies {
         pair: Option<(i64, f64)>,
         placed: Option<(i64, f64)>,
         picked: bool,
+        can_pick: bool,
+        chapter_label: Option<String>,
+        placement: Option<serde_json::Value>,
+        can_split: bool,
+        split_pair_id: Option<i64>,
+        can_undo_hand: bool,
+        hand_sha256: Option<String>,
     }
 
     fn copy(value: &serde_json::Value) -> Copy {
@@ -4263,6 +4347,37 @@ mod copies {
                 )),
             },
             picked: flag("picked"),
+            can_pick: flag("can_pick"),
+            chapter_label: match field("chapter_label") {
+                serde_json::Value::Null => None,
+                label => Some(
+                    label
+                        .as_str()
+                        .unwrap_or_else(|| panic!("chapter_label: {value}"))
+                        .to_owned(),
+                ),
+            },
+            placement: match field("placement") {
+                serde_json::Value::Null => None,
+                other => Some(other.clone()),
+            },
+            can_split: flag("can_split"),
+            split_pair_id: match field("split_pair_id") {
+                serde_json::Value::Null => None,
+                id => Some(
+                    id.as_i64()
+                        .unwrap_or_else(|| panic!("split_pair_id: {value}")),
+                ),
+            },
+            can_undo_hand: flag("can_undo_hand"),
+            hand_sha256: match field("hand_sha256") {
+                serde_json::Value::Null => None,
+                sha => Some(
+                    sha.as_str()
+                        .unwrap_or_else(|| panic!("hand_sha256: {value}"))
+                        .to_owned(),
+                ),
+            },
         }
     }
 
@@ -4304,6 +4419,13 @@ mod copies {
             pair: None,
             placed: None,
             picked: false,
+            can_pick: true,
+            chapter_label: None,
+            placement: None,
+            can_split: false,
+            split_pair_id: None,
+            can_undo_hand: false,
+            hand_sha256: None,
         }
     }
 
@@ -4322,11 +4444,26 @@ mod copies {
         }
     }
 
-    /// Three copies of Foo v01 under one key: v01b (5 pages at 1560) shows,
-    /// as its height is within 3% of v01c's 1600 and it holds the most
-    /// pages; v01c (4) is its first spare and v01 (3, at 1580) its second,
-    /// where name order would list v01 first. Each copy's every field is its
-    /// own, so a field read from another copy fails.
+    fn assert_lean_work(work: &serde_json::Value, expect_curation: bool) {
+        assert_eq!(
+            work.get("curation"),
+            expect_curation.then_some(&serde_json::json!(true)),
+            "{work}"
+        );
+        for key in ["copies", "kept_apart"] {
+            assert_eq!(work.get(key), None, "{key} on {work}");
+        }
+        for edition in work["editions"].as_array().expect("editions") {
+            for key in ["copies", "set", "automatic", "matched", "chapters"] {
+                assert_eq!(edition.get(key), None, "{key} on {edition}");
+            }
+        }
+    }
+
+    /// Three copies of Foo v01 under one key: `/api/library/works/{slug}`
+    /// never emits `copies` (and emits `"curation": true` for admins alone);
+    /// `/api/library/works/{slug}/curation` lists v01b shown then v01c and v01
+    /// for admins and refuses a reader with 403.
     #[tokio::test]
     async fn an_admin_sees_each_editions_copies_and_a_reader_sees_no_key() {
         let shelf = Shelf::new("copies-admin-reader");
@@ -4343,8 +4480,10 @@ mod copies {
         let slug = shelf.slug(&shelf.digest(&raw, "Foo/Foo v01b.cbz"));
         let router = shelf.serve();
 
-        let administered = get_json(&router, &format!("/api/library/works/{slug}")).await;
+        let work = get_json(&router, &format!("/api/library/works/{slug}")).await;
+        assert_lean_work(&work, true);
 
+        let administered = get_json(&router, &format!("/api/library/works/{slug}/curation")).await;
         assert_eq!(
             copies(&administered),
             BTreeMap::from([(
@@ -4360,12 +4499,9 @@ mod copies {
 
         shelf.demote();
         let read = get_json(&router, &format!("/api/library/works/{slug}")).await;
-        assert_eq!(
-            copies(&read),
-            BTreeMap::from([("ja".to_owned(), None)]),
-            "a reader sees the edition and no `copies` on it: {read}"
-        );
-        assert_eq!(read.get("copies"), None, "nor on the work: {read}");
+        assert_lean_work(&read, false);
+        let refused = get(&router, &format!("/api/library/works/{slug}/curation")).await;
+        assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -4382,7 +4518,7 @@ mod copies {
         .expect("turns matching off");
         shelf.derive();
         let volume = shelf.digest(&raw, VOLUME);
-        let url = format!("/api/library/works/{}", shelf.slug(&volume));
+        let url = format!("/api/library/works/{}/curation", shelf.slug(&volume));
         let work = get_json(&shelf.serve(), &url).await;
 
         let cards = work["editions"][0]["copies"].as_array().expect("copies");
@@ -4392,6 +4528,7 @@ mod copies {
                 (
                     card["sha256"].as_str().expect("a digest"),
                     card["chapter"].as_bool(),
+                    card["can_pick"].as_bool(),
                 )
             })
             .collect();
@@ -4399,9 +4536,9 @@ mod copies {
         assert_eq!(
             flags,
             [
-                (volume.as_str(), Some(false)),
-                (chapters[0].as_str(), Some(true)),
-                (chapters[1].as_str(), Some(true)),
+                (volume.as_str(), Some(false), Some(true)),
+                (chapters[0].as_str(), Some(true), Some(false)),
+                (chapters[1].as_str(), Some(true), Some(false)),
             ],
             "{work}"
         );
@@ -4416,6 +4553,7 @@ mod copies {
         let work = get_json(&shelf.serve(), &url).await;
         assert_eq!(work["editions"][0]["set"]["chapter"], false, "{work}");
         assert_eq!(work["editions"][1]["set"]["chapter"], true, "{work}");
+        assert_eq!(work["editions"][1]["is_chapter_edition"], true, "{work}");
     }
 
     /// With the copies switch on, Foo v01b (5 pages) keeps `ja` and v01c (4)
@@ -4424,7 +4562,8 @@ mod copies {
     /// it, and that file's path, page height and how it was found, as a copy's
     /// row does. Once a pick shows v01, `ja` names it, picked, and names v01b
     /// as the copy the automatic order would show, which no edition names
-    /// before the pick. A reader is sent no `set` and no `automatic`.
+    /// before the pick. `/api/library/works/{slug}` omits `set` and `automatic`,
+    /// and `/curation` refuses a reader with 403.
     #[tokio::test]
     async fn each_copy_edition_names_its_set_to_an_admin_and_to_no_reader() {
         let shelf = Shelf::new("copies-sets");
@@ -4452,7 +4591,8 @@ mod copies {
             .map(|file| shelf.digest(&raw, file));
         let slug = shelf.slug(&v01b);
         let router = shelf.serve();
-        let address = format!("/api/library/works/{slug}");
+        let lean_address = format!("/api/library/works/{slug}");
+        let address = format!("/api/library/works/{slug}/curation");
         // Each edition's key and its `set`, or null where it has none.
         let sets = |work: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
             work["editions"]
@@ -4468,13 +4608,14 @@ mod copies {
                 .collect()
         };
         let at = |rel: &str| raw.path.join(rel).display().to_string();
-        let set = |sha256: &str, rel: &str, picked: bool| {
+        let set = |sha256: &str, rel: &str, pages: u32, picked: bool| {
             serde_json::json!({
                 "key": "ja",
                 "sha256": sha256,
                 "picked": picked,
                 "chapter": false,
                 "path": at(rel),
+                "pages": pages,
                 "height": 1600,
                 "how": "name",
                 "pair": null,
@@ -4495,15 +4636,26 @@ mod copies {
                 .collect()
         };
 
+        let lean = get_json(&router, &lean_address).await;
+        assert_lean_work(&lean, true);
+
         let administered = get_json(&router, &address).await;
         assert_eq!(
             sets(&administered),
             [
-                ("ja".to_owned(), set(&v01b, "Foo/Foo v01b.cbz", false)),
-                ("ja-2".to_owned(), set(&v01c, "Foo/Foo v01c.cbz", false)),
-                ("ja-3".to_owned(), set(&v01, "Foo/Foo v01.cbz", false)),
+                ("ja".to_owned(), set(&v01b, "Foo/Foo v01b.cbz", 5, false)),
+                ("ja-2".to_owned(), set(&v01c, "Foo/Foo v01c.cbz", 4, false)),
+                ("ja-3".to_owned(), set(&v01, "Foo/Foo v01.cbz", 3, false)),
             ],
             "{administered}"
+        );
+        assert!(
+            administered["editions"]
+                .as_array()
+                .expect("editions")
+                .iter()
+                .all(|edition| edition.get("copies").is_none()),
+            "copy-set editions without spares omit copies while still carrying set.pages: {administered}"
         );
         assert!(
             automatic(&administered).iter().all(|(_, of)| of.is_null()),
@@ -4517,15 +4669,15 @@ mod copies {
         let mut after = sets(&picked);
         assert_eq!(
             after.first(),
-            Some(&("ja".to_owned(), set(&v01, "Foo/Foo v01.cbz", true))),
+            Some(&("ja".to_owned(), set(&v01, "Foo/Foo v01.cbz", 3, true))),
             "{picked}"
         );
         let mut others: Vec<serde_json::Value> =
             after.split_off(1).into_iter().map(|(_, set)| set).collect();
         others.sort_by_key(|set| set["sha256"].as_str().map(str::to_owned));
         let mut expected = vec![
-            set(&v01b, "Foo/Foo v01b.cbz", false),
-            set(&v01c, "Foo/Foo v01c.cbz", false),
+            set(&v01b, "Foo/Foo v01b.cbz", 5, false),
+            set(&v01c, "Foo/Foo v01c.cbz", 4, false),
         ];
         expected.sort_by_key(|set| set["sha256"].as_str().map(str::to_owned));
         assert_eq!(others, expected, "{picked}");
@@ -4540,14 +4692,11 @@ mod copies {
         );
 
         shelf.demote();
-        let read = get_json(&router, &address).await;
-        assert!(
-            sets(&read).iter().all(|(_, set)| set.is_null()),
-            "a reader is sent no `set`: {read}"
-        );
-        assert!(
-            automatic(&read).iter().all(|(_, of)| of.is_null()),
-            "nor any `automatic`: {read}"
+        let read = get_json(&router, &lean_address).await;
+        assert_lean_work(&read, false);
+        assert_eq!(
+            get(&router, &address).await.status(),
+            axum::http::StatusCode::FORBIDDEN
         );
     }
 
@@ -4592,7 +4741,7 @@ mod copies {
         let slug = shelf.slug(&v01c);
         let router = shelf.serve();
 
-        let work = get_json(&router, &format!("/api/library/works/{slug}")).await;
+        let work = get_json(&router, &format!("/api/library/works/{slug}/curation")).await;
 
         let set = work["editions"]
             .as_array()
@@ -4639,7 +4788,11 @@ mod copies {
             "the fixture: names put both editions in one work"
         );
 
-        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
 
         assert_eq!(
             copies(&work),
@@ -4719,7 +4872,7 @@ mod copies {
             ),
         ] {
             let slug = shelf.slug(&shows.sha256);
-            let work = get_json(&router, &format!("/api/library/works/{slug}")).await;
+            let work = get_json(&router, &format!("/api/library/works/{slug}/curation")).await;
             let mut want = vec![shows];
             want.extend(spares);
             assert_eq!(
@@ -4771,7 +4924,11 @@ mod copies {
         shelf.derive();
         let slug = shelf.slug(&host);
 
-        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
 
         let by_content = |copy: Copy, pair: Option<(i64, f64)>| Copy {
             how: "content".to_owned(),
@@ -4811,7 +4968,11 @@ mod copies {
         shelf.derive();
         let slug = shelf.slug(&moved);
 
-        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
 
         assert_eq!(
             copies(&work),
@@ -4858,7 +5019,11 @@ mod copies {
         shelf.derive();
         let slug = shelf.slug(&shelf.digest(&b, &v05(UNDERSCORED, "b")));
 
-        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
 
         assert_eq!(
             copies(&work),
@@ -4924,7 +5089,8 @@ mod copies {
     /// Foo's v01 and its chapter c001 under `Raw`, c001's pages paired with
     /// v01's at 0.95 as a chapter's lookup stores its pair: derive places c001
     /// in v01 by its pages, a spare by name beside v01's own file, and its
-    /// card carries that pair as `placed`, `{id, c}`; v01's carries `null`.
+    /// card carries that pair as `placed`, `{id, c}`, `can_pick: false`, and
+    /// `placement: { kind: "pages", pair_id, c }`; v01's carries `null` and `can_pick: true`.
     #[tokio::test]
     async fn a_chapter_placed_by_its_pages_carries_its_pair_as_placed() {
         const VOLUME: &str = "Foo/Foo v01.cbz";
@@ -4938,7 +5104,7 @@ mod copies {
 
         let work = get_json(
             &shelf.serve(),
-            &format!("/api/library/works/{}", shelf.slug(&volume)),
+            &format!("/api/library/works/{}/curation", shelf.slug(&volume)),
         )
         .await;
 
@@ -4957,6 +5123,15 @@ mod copies {
                     Copy {
                         chapter: true,
                         placed: Some((id, 0.95)),
+                        can_pick: false,
+                        chapter_label: Some("Ch. 1".to_owned()),
+                        placement: Some(serde_json::json!({
+                            "kind": "pages",
+                            "pair_id": id,
+                            "c": 0.95,
+                        })),
+                        can_split: true,
+                        split_pair_id: Some(id),
                         ..spare(&shelf, &raw, CHAPTER, 3, None)
                     },
                 ])
@@ -4967,10 +5142,9 @@ mod copies {
 
     /// Foo's v01 under `Raw` and its chapters c001 and c002 under `Chapters`
     /// (key `chapters`), each paired with v01 by its pages, at 0.95 and 0.93:
-    /// derive places both in v01 under `chapters`, an edition holding no
-    /// spare, which carries `copies` all the same, its members in member
-    /// order, each with the pair that placed it as `placed`; `ja`, holding v01
-    /// alone, carries no key.
+    /// derive places both in v01 under `chapters`, a chapter edition holding no
+    /// spare, which carries `chapters` (and no `copies`) in reading order, each
+    /// with `{ kind: "pages", pair_id, c }`; `ja`, holding v01 alone, carries neither.
     #[tokio::test]
     async fn an_edition_of_placed_chapters_with_no_spare_carries_its_copies() {
         const VOLUME: &str = "Foo/Foo v01.cbz";
@@ -4985,31 +5159,648 @@ mod copies {
         );
         shelf.derive();
         let volume = shelf.digest(&raw, VOLUME);
-        let placed = CHAPTERS.map(|(chapter, c)| Copy {
-            shown: true,
-            shown_by: Some(None),
-            chapter: true,
-            placed: Some((
+        let pairs = CHAPTERS.map(|(chapter, c)| {
+            (
+                chapter,
                 chapter_pair(&shelf, &shelf.digest(&chapters, chapter), &volume, c),
                 c,
-            )),
-            ..spare(&shelf, &chapters, chapter, 3, None)
+            )
         });
         shelf.derive();
 
         let work = get_json(
             &shelf.serve(),
-            &format!("/api/library/works/{}", shelf.slug(&volume)),
+            &format!("/api/library/works/{}/curation", shelf.slug(&volume)),
         )
         .await;
 
         assert_eq!(
             copies(&work),
-            BTreeMap::from([
-                ("chapters".to_owned(), Some(placed.into())),
-                ("ja".to_owned(), None),
-            ]),
+            BTreeMap::from([("chapters".to_owned(), None), ("ja".to_owned(), None),]),
             "{work}"
+        );
+        let chapters_ed = work["editions"]
+            .as_array()
+            .expect("editions")
+            .iter()
+            .find(|ed| ed["key"] == "chapters")
+            .expect("chapters edition");
+        assert_eq!(chapters_ed["is_chapter_edition"], true, "{chapters_ed}");
+        let lines = chapters_ed["chapters"].as_array().expect("chapters array");
+        assert_eq!(lines.len(), 2, "{chapters_ed}");
+        for (line, (rel, id, c)) in lines.iter().zip(pairs) {
+            assert_eq!(line["sha256"], shelf.digest(&chapters, rel));
+            assert_eq!(
+                line["placement"],
+                serde_json::json!({ "kind": "pages", "pair_id": id, "c": c })
+            );
+            assert_eq!(line["can_split"], true);
+            assert_eq!(line["split_pair_id"], id);
+            assert_eq!(line["can_undo_hand"], false);
+            assert_eq!(line["spares"], serde_json::json!([]));
+        }
+    }
+}
+
+mod curation {
+    use super::content_matches::{RAW, Shelf, archive};
+    use super::get_anonymous;
+    use crate::test_support::{self, get, get_json};
+    use taiyaku_library::chapter_matches::{self, ChapterMark, Kind, NewChapterPair};
+    use taiyaku_library::scan::{self, InLibrary};
+
+    fn store_pair(
+        shelf: &Shelf,
+        kind: Kind,
+        chapter: &str,
+        other: &str,
+        c: f64,
+        (chapter_slots, other_slots): (u32, u32),
+    ) -> i64 {
+        let conn = shelf.library.conn();
+        let (a, b) = if kind == Kind::SameNumber && chapter > other {
+            (other, chapter)
+        } else {
+            (chapter, other)
+        };
+        chapter_matches::store(
+            &conn,
+            a,
+            &[NewChapterPair {
+                kind,
+                chapter: a.to_owned(),
+                other: b.to_owned(),
+                c,
+                long_paired: chapter_slots,
+                span: chapter_slots,
+                chapter_slots,
+                other_slots,
+                chapter_pages: 3,
+                other_pages: 3,
+                floor: None,
+                runs: Vec::new(),
+                volume_pages: None,
+            }],
+            &[b],
+            &ChapterMark {
+                reading: None,
+                volumes: "volumes".to_owned(),
+                libraries: None,
+                fingerprint_version: 1,
+                scorer_version: 1,
+            },
+        )
+        .expect("stores chapter pair");
+        if kind == Kind::SameNumber {
+            chapter_matches::store(
+                &conn,
+                b,
+                &[],
+                &[],
+                &ChapterMark {
+                    reading: None,
+                    volumes: "volumes".to_owned(),
+                    libraries: None,
+                    fingerprint_version: 1,
+                    scorer_version: 1,
+                },
+            )
+            .expect("records companion lookup");
+        }
+        conn.query_row(
+            "SELECT id FROM chapter_match WHERE kind = ?1 AND chapter = ?2 AND other = ?3",
+            rusqlite::params![kind.as_str(), a, b],
+            |r| r.get(0),
+        )
+        .expect("pair id")
+    }
+
+    #[tokio::test]
+    async fn curation_refuses_a_reader_with_403() {
+        let shelf = Shelf::new("curation-refuses-reader");
+        let raw = shelf.directory("Raw", RAW, &["Foo/Foo v01.cbz"]);
+        shelf.derive();
+        let slug = shelf.slug(&shelf.digest(&raw, "Foo/Foo v01.cbz"));
+        let path = format!("/api/library/works/{slug}/curation");
+
+        let (_router, state) = shelf.serve_with_state();
+        let unauthenticated = crate::build_router(std::sync::Arc::clone(&state));
+        assert_eq!(
+            get_anonymous(&unauthenticated, &path).await.status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+
+        let key_router = test_support::key_authenticating(crate::build_router(state));
+        assert_eq!(
+            get(&key_router, &path).await.status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        let router = shelf.serve();
+        assert_eq!(
+            get(&router, "/api/library/works/no-such-slug/curation")
+                .await
+                .status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(&router, &path).await.status(),
+            axum::http::StatusCode::OK
+        );
+
+        shelf.demote();
+        assert_eq!(
+            get(&router, &path).await.status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn curation_lists_chapter_lines_with_pages_hand_and_copy_anchor_provenance() {
+        let shelf = Shelf::new("curation-provenance");
+        let raw = shelf.directory("Raw", RAW, &["S/S v01.cbz"]);
+        let fan = shelf.directory_of(
+            "Fan",
+            ("fan", "fan", "en"),
+            &[
+                ("S/S - c001.cbz", &[1600; 3]),
+                ("S/S - c002.cbz", &[1600; 3]),
+                ("S/S - c003 [GroupA].cbz", &[1500; 3]),
+                ("S/S - c003 [GroupB].cbz", &[1800; 3]),
+                ("S/S - c004.cbz", &[1600; 3]),
+            ],
+        );
+        // Add c005 in a matching-off library under the same `fan` edition key so it joins S v01 by name.
+        archive(&shelf.fixture.join("Plain/S/S - v01 c005.cbz"));
+        let plain = {
+            let conn = shelf.library.conn();
+            let root = scan::add_root_in(
+                &conn,
+                &shelf.fixture.join("Plain"),
+                InLibrary::Named("Plain"),
+            )
+            .expect("adds Plain root");
+            taiyaku_library::libraries::set_match_by_content(&conn, root.libraries[0], false)
+                .expect("Plain matching off");
+            conn.execute(
+                "UPDATE root SET edition_key = 'fan', default_kind = 'fan', default_language = 'en'
+                  WHERE id = ?1",
+                [root.id],
+            )
+            .expect("labels Plain");
+            scan::scan_root(&conn, &root).expect("scans Plain");
+            root
+        };
+        shelf.derive();
+
+        let v01 = shelf.digest(&raw, "S/S v01.cbz");
+        let c001 = shelf.digest(&fan, "S/S - c001.cbz");
+        let c002 = shelf.digest(&fan, "S/S - c002.cbz");
+        let c003_a = shelf.digest(&fan, "S/S - c003 [GroupA].cbz");
+        let c003_b = shelf.digest(&fan, "S/S - c003 [GroupB].cbz");
+        let c004 = shelf.digest(&fan, "S/S - c004.cbz");
+        let c005 = shelf.digest(&plain, "S/S - v01 c005.cbz");
+
+        let p_c001 = store_pair(&shelf, Kind::Volume, &c001, &v01, 0.95, (10, 30));
+        let p_c003_anchor = store_pair(&shelf, Kind::Volume, &c003_a, &v01, 0.94, (10, 30));
+        let _p_c003_copy = store_pair(&shelf, Kind::SameNumber, &c003_a, &c003_b, 0.88, (10, 10));
+        // Even with a volume pair present, a hand placement must win.
+        let _p_c002_ignored = store_pair(&shelf, Kind::Volume, &c002, &v01, 0.91, (10, 30));
+        taiyaku_library::chapter_placements::put(&shelf.library.conn(), &c002, "S", 1.0, None)
+            .expect("hand-places c002");
+        shelf.derive();
+
+        let router = shelf.serve();
+        let v01_curation = get_json(
+            &router,
+            &format!("/api/library/works/{}/curation", shelf.slug(&v01)),
+        )
+        .await;
+        let fan_ed = v01_curation["editions"]
+            .as_array()
+            .expect("editions")
+            .iter()
+            .find(|ed| ed["key"] == "fan")
+            .expect("fan edition");
+        assert_eq!(fan_ed["is_chapter_edition"], true, "{fan_ed}");
+        let lines = fan_ed["chapters"].as_array().expect("chapters");
+        let by_sha = |sha: &str| {
+            lines
+                .iter()
+                .find(|line| line["sha256"] == sha)
+                .unwrap_or_else(|| panic!("missing chapter {sha}: {fan_ed}"))
+                .clone()
+        };
+
+        let line1 = by_sha(&c001);
+        assert_eq!(
+            line1["placement"],
+            serde_json::json!({ "kind": "pages", "pair_id": p_c001, "c": 0.95 })
+        );
+        assert_eq!(line1["can_split"], true);
+        assert_eq!(line1["split_pair_id"], p_c001);
+        assert_eq!(line1["can_undo_hand"], false);
+
+        let line2 = by_sha(&c002);
+        assert_eq!(
+            line2["placement"],
+            serde_json::json!({ "kind": "hand", "series": "S", "volume": 1.0 })
+        );
+        assert_eq!(line2["can_split"], false);
+        assert_eq!(line2["split_pair_id"], serde_json::Value::Null);
+        assert_eq!(line2["can_undo_hand"], true);
+        assert_eq!(line2["hand_sha256"], c002);
+
+        let line3 = by_sha(&c003_b);
+        assert_eq!(
+            line3["placement"],
+            serde_json::json!({ "kind": "copy_anchor", "pair_id": p_c003_anchor, "c": 0.94 })
+        );
+        assert_eq!(line3["can_split"], true);
+        assert_eq!(line3["split_pair_id"], p_c003_anchor);
+        assert_eq!(line3["can_undo_hand"], false);
+        assert_eq!(line3["shown_by"], "height");
+        assert_eq!(line3["spares"].as_array().map(Vec::len), Some(1));
+        assert_eq!(line3["spares"][0]["sha256"], c003_a);
+
+        let line5 = by_sha(&c005);
+        assert_eq!(line5["placement"], serde_json::json!({ "kind": "name" }));
+        assert_eq!(line5["can_split"], false);
+        assert_eq!(line5["split_pair_id"], serde_json::Value::Null);
+        assert_eq!(line5["can_undo_hand"], false);
+
+        // Unplaced entry chapter (c004) emits placement: null, never kind: "name".
+        let entry_curation = get_json(
+            &router,
+            &format!("/api/library/works/{}/curation", shelf.slug(&c004)),
+        )
+        .await;
+        assert_eq!(entry_curation["chapter_entry"], true, "{entry_curation}");
+        let entry_line = &entry_curation["editions"][0]["chapters"][0];
+        assert_eq!(entry_line["sha256"], c004);
+        assert_eq!(entry_line["placement"], serde_json::Value::Null);
+        assert_eq!(entry_line["can_split"], false);
+        assert_eq!(entry_line["can_undo_hand"], false);
+    }
+
+    #[tokio::test]
+    async fn curation_groups_chapter_spares_under_their_shown_chapter_with_can_pick_true() {
+        let shelf = Shelf::new("curation-chapter-spares");
+        let fan = shelf.directory_of(
+            "Fan",
+            ("fan", "fan", "en"),
+            &[
+                ("S/S - c004 [GroupA].cbz", &[1400; 3]),
+                ("S/S - c004 [GroupB].cbz", &[1600; 3]),
+                ("S/S - c005 [GroupA].cbz", &[1400; 3]),
+                ("S/S - c005 [GroupB].cbz", &[1600; 3]),
+            ],
+        );
+        shelf.derive();
+        let c4_a = shelf.digest(&fan, "S/S - c004 [GroupA].cbz");
+        let c4_b = shelf.digest(&fan, "S/S - c004 [GroupB].cbz");
+        let c5_a = shelf.digest(&fan, "S/S - c005 [GroupA].cbz");
+        let c5_b = shelf.digest(&fan, "S/S - c005 [GroupB].cbz");
+        let p4 = store_pair(&shelf, Kind::SameNumber, &c4_a, &c4_b, 0.85, (10, 10));
+        let p5 = store_pair(&shelf, Kind::SameNumber, &c5_a, &c5_b, 0.88, (10, 10));
+        shelf.derive();
+
+        let entry = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{}/curation", shelf.slug(&c4_b)),
+        )
+        .await;
+        let chapters = entry["editions"][0]["chapters"]
+            .as_array()
+            .expect("chapters");
+        assert_eq!(chapters.len(), 2, "{entry}");
+
+        assert_eq!(chapters[0]["sha256"], c4_b);
+        assert_eq!(chapters[0]["shown_by"], "height");
+        assert_eq!(chapters[0]["spares"].as_array().map(Vec::len), Some(1));
+        assert_eq!(chapters[0]["spares"][0]["sha256"], c4_a);
+        assert_eq!(chapters[0]["spares"][0]["can_pick"], true);
+        assert_eq!(
+            chapters[0]["spares"][0]["placed"],
+            serde_json::json!({ "id": p4, "c": 0.85 })
+        );
+
+        assert_eq!(chapters[1]["sha256"], c5_b);
+        assert_eq!(chapters[1]["shown_by"], "height");
+        assert_eq!(chapters[1]["spares"].as_array().map(Vec::len), Some(1));
+        assert_eq!(chapters[1]["spares"][0]["sha256"], c5_a);
+        assert_eq!(chapters[1]["spares"][0]["can_pick"], true);
+        assert_eq!(
+            chapters[1]["spares"][0]["placed"],
+            serde_json::json!({ "id": p5, "c": 0.88 })
+        );
+    }
+
+    #[tokio::test]
+    async fn curation_marks_chapter_spare_behind_volume_file_with_can_pick_false() {
+        let shelf = Shelf::new("curation-behind-volume");
+        let raw = shelf.directory("Raw", RAW, &["S/S v01.cbz", "S/S - c001.cbz"]);
+        shelf.derive();
+        let v01 = shelf.digest(&raw, "S/S v01.cbz");
+        let c001 = shelf.digest(&raw, "S/S - c001.cbz");
+        let p = store_pair(&shelf, Kind::Volume, &c001, &v01, 0.95, (10, 30));
+        shelf.derive();
+
+        let curation = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{}/curation", shelf.slug(&v01)),
+        )
+        .await;
+        let ed = &curation["editions"][0];
+        assert_eq!(ed["is_chapter_edition"], false, "{ed}");
+        let copies = ed["copies"].as_array().expect("copies");
+        assert_eq!(copies.len(), 2, "{ed}");
+        assert_eq!(copies[0]["sha256"], v01);
+        assert_eq!(copies[0]["chapter"], false);
+        assert_eq!(copies[0]["can_pick"], true);
+
+        assert_eq!(copies[1]["sha256"], c001);
+        assert_eq!(copies[1]["chapter"], true);
+        assert_eq!(copies[1]["can_pick"], false);
+        assert_eq!(copies[1]["can_split"], true);
+        assert_eq!(copies[1]["split_pair_id"], p);
+        assert_eq!(
+            copies[1]["placement"],
+            serde_json::json!({ "kind": "pages", "pair_id": p, "c": 0.95 })
+        );
+    }
+
+    #[tokio::test]
+    async fn curation_lists_chapter_kept_apart_on_both_volume_and_entry_works() {
+        let shelf = Shelf::new("curation-chapter-kept-apart");
+        let raw = shelf.directory("Raw", RAW, &["S/S v01.cbz"]);
+        let fan = shelf.directory("Fan", ("fan", "fan", "en"), &["S/S - c001.cbz"]);
+        shelf.derive();
+        let v01 = shelf.digest(&raw, "S/S v01.cbz");
+        let c001 = shelf.digest(&fan, "S/S - c001.cbz");
+        let pair_id = store_pair(&shelf, Kind::Volume, &c001, &v01, 0.95, (10, 30));
+        chapter_matches::set_state(
+            &shelf.library.conn(),
+            &[pair_id],
+            taiyaku_library::matches::State::Split,
+            Some(1),
+        )
+        .expect("splits chapter pair");
+        shelf.derive();
+
+        let (v01_slug, entry_slug) = (shelf.slug(&v01), shelf.slug(&c001));
+        let router = shelf.serve();
+
+        let vol_curation =
+            get_json(&router, &format!("/api/library/works/{v01_slug}/curation")).await;
+        assert_eq!(
+            vol_curation["kept_apart"],
+            serde_json::json!([{
+                "kind": "chapter",
+                "id": pair_id,
+                "split": pair_id,
+                "chapter_sha256": c001,
+                "chapter_path": fan.path.join("S/S - c001.cbz").display().to_string(),
+                "series": "S",
+                "volume": null,
+                "volume_end": null,
+                "slug": entry_slug,
+                "is_volume_side": true,
+            }]),
+            "{vol_curation}"
+        );
+
+        let entry_curation = get_json(
+            &router,
+            &format!("/api/library/works/{entry_slug}/curation"),
+        )
+        .await;
+        assert_eq!(
+            entry_curation["kept_apart"],
+            serde_json::json!([{
+                "kind": "chapter",
+                "id": pair_id,
+                "split": pair_id,
+                "chapter_sha256": c001,
+                "chapter_path": fan.path.join("S/S - c001.cbz").display().to_string(),
+                "series": "S",
+                "volume": 1.0,
+                "volume_end": null,
+                "slug": v01_slug,
+                "is_volume_side": false,
+            }]),
+            "{entry_curation}"
+        );
+    }
+
+    #[tokio::test]
+    async fn curation_lists_single_volume_targets_reflecting_volume_hand() {
+        let shelf = Shelf::new("curation-target-volumes");
+        let raw = shelf.directory(
+            "Raw",
+            RAW,
+            &[
+                "Oshi/Oshi v01.cbz",
+                "Oshi/Oshi v02-03.cbz",
+                "Oshi/Oshi v04.cbz",
+                "Oshi/Oshi - c001.cbz",
+                "Other/Other v01.cbz",
+            ],
+        );
+        shelf.derive();
+        let v01_slug = shelf.slug(&shelf.digest(&raw, "Oshi/Oshi v01.cbz"));
+        let v04_slug = shelf.slug(&shelf.digest(&raw, "Oshi/Oshi v04.cbz"));
+        let other_slug = shelf.slug(&shelf.digest(&raw, "Other/Other v01.cbz"));
+        let entry_slug = shelf.slug(&shelf.digest(&raw, "Oshi/Oshi - c001.cbz"));
+        {
+            let conn = shelf.library.conn();
+            let oshi_id: i64 = conn
+                .query_row("SELECT id FROM series WHERE sort_title = 'Oshi'", [], |r| {
+                    r.get(0)
+                })
+                .expect("Oshi series");
+            conn.execute(
+                "INSERT INTO series_title (series_id, title, kind, is_primary)
+                 VALUES (?1, 'Oshi Display', 'english', 1)",
+                [oshi_id],
+            )
+            .expect("display title");
+            conn.execute(
+                "UPDATE work SET volume_hand = 9.0, volume = 9.0 WHERE slug = ?1",
+                [&v04_slug],
+            )
+            .expect("sets volume_hand");
+        }
+
+        let curation = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{entry_slug}/curation"),
+        )
+        .await;
+        assert_eq!(
+            curation["target_volumes"],
+            serde_json::json!([
+                {
+                    "series": "Oshi",
+                    "series_label": "Oshi Display",
+                    "volume": 1.0,
+                    "title": "Oshi v01",
+                    "slug": v01_slug,
+                    "same_series": true,
+                },
+                {
+                    "series": "Oshi",
+                    "series_label": "Oshi Display",
+                    "volume": 9.0,
+                    "title": "Oshi v04",
+                    "slug": v04_slug,
+                    "same_series": true,
+                },
+                {
+                    "series": "Other",
+                    "series_label": "Other",
+                    "volume": 1.0,
+                    "title": "Other v01",
+                    "slug": other_slug,
+                    "same_series": false,
+                },
+            ]),
+            "{curation}"
+        );
+    }
+
+    thread_local! {
+        static CURATION_MUTATOR: std::cell::RefCell<Option<taiyaku_library::Library>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn mutate_curation_on_first_row(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Row(_) = event
+            && let Some(other) = CURATION_MUTATOR.with(|m| m.borrow_mut().take())
+        {
+            let conn = other.conn();
+            conn.execute_batch(
+                "INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+                 VALUES (2, 'k2', 's-v02', 1, 2.0, 'S v02', 'rtl', 'fan', 0);
+                 INSERT INTO edition (id, work_id, key, label) VALUES (20, 2, 'fan', 'Fan');
+                 INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+                 VALUES (2, 20, 0, '/srv/fan/S v02.cbz', 'v2', 20, 1);",
+            )
+            .expect("concurrent writer inserts target volume");
+            taiyaku_library::chapter_placements::put(&conn, "c1", "S", 1.0, None)
+                .expect("concurrent writer places chapter by hand");
+        }
+    }
+
+    #[test]
+    fn curation_reads_all_sections_from_one_snapshot() {
+        let fixture = test_support::Fixture::new("curation-one-snapshot");
+        let db = fixture.path().join("library.db");
+        let a = taiyaku_library::Library::open(&db).expect("first conn");
+        {
+            let conn = a.conn();
+            conn.execute_batch(
+                "INSERT INTO library (id, name, match_by_content) VALUES (1, 'Manga', 1);
+                 INSERT INTO root (id, path) VALUES (1, '/srv');
+                 INSERT INTO library_root (library_id, root_id) VALUES (1, 1);
+                 INSERT INTO series (id, sort_title) VALUES (1, 'S');
+                 INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+                 VALUES (1, 'k1', 's-v01', 1, 1.0, 'S v01', 'rtl', 'fan', 0);
+                 INSERT INTO edition (id, work_id, key, label) VALUES (10, 1, 'fan', 'Fan');
+                 INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id, copy_chapter)
+                 VALUES (1, 10, 0, '/srv/fan/S - c001.cbz', 'c1', 10, 1, 1);",
+            )
+            .expect("seeds initial work");
+        }
+        let b = taiyaku_library::Library::open(&db).expect("second conn");
+        CURATION_MUTATOR.with(|m| *m.borrow_mut() = Some(b));
+
+        let admin = crate::auth::Principal {
+            user_id: 1,
+            role: crate::auth::Role::Admin,
+            can_download: true,
+            can_stream: true,
+            can_stamp: true,
+            access: taiyaku_library::account::Access::Every,
+        };
+        let mut conn = a.conn();
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_ROW,
+            Some(mutate_curation_on_first_row),
+        )
+        .expect("installs trace");
+        let snapshot_body = crate::library_api::work_curation_body(&conn, &admin, "s-v01")
+            .expect("reads curation body")
+            .expect("work exists");
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .expect("clears trace");
+
+        assert!(
+            CURATION_MUTATOR.with(|m| m.borrow().is_none()),
+            "concurrent writer must commit during the read"
+        );
+        assert_eq!(
+            snapshot_body["editions"][0]["chapters"][0]["placement"],
+            serde_json::json!({ "kind": "name" }),
+            "snapshot must keep pre-commit chapter placement: {snapshot_body}"
+        );
+        assert_eq!(
+            snapshot_body["target_volumes"]
+                .as_array()
+                .expect("targets")
+                .len(),
+            1,
+            "snapshot must keep pre-commit target_volumes: {snapshot_body}"
+        );
+
+        let after_body = crate::library_api::work_curation_body(&conn, &admin, "s-v01")
+            .expect("reads post-commit curation")
+            .expect("work exists");
+        assert_eq!(
+            after_body["editions"][0]["chapters"][0]["placement"]["kind"],
+            "hand"
+        );
+        assert_eq!(
+            after_body["target_volumes"]
+                .as_array()
+                .expect("targets")
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn curation_emits_cumulative_start_page_for_multi_chapter_editions() {
+        let shelf = Shelf::new("curation-chapter-start-page");
+        let fan = shelf.directory_of(
+            "Fan",
+            ("fan", "fan", "en"),
+            &[
+                ("S/S - c001.cbz", &[1600; 4]),
+                ("S/S - c002.cbz", &[1600; 7]),
+                ("S/S - c003.cbz", &[1600; 2]),
+            ],
+        );
+        shelf.derive();
+        let slug = shelf.slug(&shelf.digest(&fan, "S/S - c001.cbz"));
+        let curation = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
+        let chapters = curation["editions"][0]["chapters"]
+            .as_array()
+            .expect("chapters");
+        assert_eq!(chapters.len(), 3, "{curation}");
+        assert_eq!(
+            chapters
+                .iter()
+                .map(|line| (line["pages"].as_u64(), line["start_page"].as_u64()))
+                .collect::<Vec<_>>(),
+            [(Some(4), Some(0)), (Some(7), Some(4)), (Some(2), Some(11))]
         );
     }
 }
@@ -5361,6 +6152,7 @@ async fn custom_cover_cascade_and_admin_visibility() {
 
     let work_detail = get_json(&router, &format!("/api/library/works/{manga_slug}")).await;
     assert_eq!(work_detail["custom_cover"], true);
+    assert_eq!(work_detail["curation"], true);
     let editions = work_detail["editions"].as_array().unwrap();
     let en = editions.iter().find(|e| e["key"] == "en").unwrap();
     let raw = editions.iter().find(|e| e["key"] == "raw").unwrap();
@@ -5399,6 +6191,10 @@ async fn custom_cover_cascade_and_admin_visibility() {
             !json.to_string().contains("\"custom_cover\""),
             "admin API key on {path} must omit custom_cover: {json}"
         );
+        assert!(
+            json.get("curation").is_none(),
+            "admin API key on {path} must omit curation: {json}"
+        );
     }
 
     let uid = taiyaku_library::account::add(&state.library.conn(), "viewer", "viewer-pass", "user")
@@ -5416,6 +6212,10 @@ async fn custom_cover_cascade_and_admin_visibility() {
         assert!(
             !json.to_string().contains("\"custom_cover\""),
             "non-admin on {path} must omit custom_cover: {json}"
+        );
+        assert!(
+            json.get("curation").is_none(),
+            "non-admin on {path} must omit curation: {json}"
         );
     }
 }

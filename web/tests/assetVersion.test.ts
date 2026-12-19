@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { assetVersion } from '../src/assetVersion'
+import { assetVersion, copyAssetVersion } from '../src/assetVersion'
 import type { At, Resolver } from '../src/resolver'
 import { fakeResolver, whole } from './support/fixtures'
 
@@ -163,5 +163,31 @@ describe('assetVersion', () => {
     )
     expect(second.memberPage).toHaveBeenCalledTimes(1)
     expect(second.memberPath).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('copyAssetVersion', () => {
+  it('computes copy asset versions with optional ASCII case-insensitive render tags', () => {
+    const tags = { '.pdf': 'xdeadbeef', '.epub': 'xcafebabe' }
+    expect(copyAssetVersion('aaa', 0, undefined, 'a.pdf', tags)).toBeUndefined()
+    expect(copyAssetVersion('aaa', 0, '3-j1', 'v01.cbz', tags)).toBe(
+      'aaa-0-3-j1',
+    )
+    expect(copyAssetVersion('aaa', 0, '3-j1', 'v01.pdf', tags)).toBe(
+      'aaa-0-3-j1-xdeadbeef',
+    )
+    expect(copyAssetVersion('aaa', 4, '4-j1', 'v01.PDF', tags)).toBe(
+      'aaa-4-4-j1-xdeadbeef',
+    )
+    expect(copyAssetVersion('aaa', 0, '3-j1', 'novel.EPUB', tags)).toBe(
+      'aaa-0-3-j1-xcafebabe',
+    )
+    expect(copyAssetVersion('aaa', 0, '3-j1', 'doc.pdf.cbz', tags)).toBe(
+      'aaa-0-3-j1',
+    )
+    expect(copyAssetVersion('aaa', 0, '3-j1')).toBe('aaa-0-3-j1')
+    expect(
+      copyAssetVersion('aaa', 0, '3-j1', 'book.\u212A', { '.k': 'x11111111' }),
+    ).toBe('aaa-0-3-j1')
   })
 })

@@ -21,6 +21,7 @@ import {
   readNow,
   readSet,
   subscribe,
+  writeRead,
 } from '../src/reads'
 import { deferred } from './support/async'
 import { address } from './support/reads'
@@ -1201,5 +1202,36 @@ describe('invalidatePrefix', () => {
     series.requests[1].resolve('series after')
     await done
     expect([whileHeld, applied]).toEqual([[], [['grid after', 'series after']]])
+  })
+})
+
+describe('writeRead', () => {
+  it('updates an entry synchronously, supersedes in-flight reads, and clears stale/failure without changing identical answer identity', async () => {
+    const a = address<{ items: number[] }>('/api/work/curation')
+    const listener = listen(a.read.address)
+
+    const initial = { items: [1, 2] }
+    writeRead(a.read, initial)
+    expect(entryOf(a.read)).toEqual({
+      answer: initial,
+      stale: false,
+      failure: undefined,
+    })
+    expect(listener).toHaveBeenCalledTimes(1)
+
+    // Supersedes an out-of-date in-flight fetch started before the direct write.
+    const slow = readSet([a.read])
+    writeRead(a.read, { items: [3] })
+    a.requests[0].resolve({ items: [999] })
+    await slow
+    expect(entryOf(a.read)?.answer).toEqual({ items: [3] })
+
+    // Preserves object identity on structurally equal JSON while clearing stale state.
+    markStale(a.read)
+    expect(entryOf(a.read)?.stale).toBe(true)
+    const before = entryOf(a.read)!.answer
+    writeRead(a.read, { items: [3] })
+    expect(entryOf(a.read)?.stale).toBe(false)
+    expect(entryOf(a.read)?.answer).toBe(before)
   })
 })

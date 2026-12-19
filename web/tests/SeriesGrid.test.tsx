@@ -91,7 +91,7 @@ const READER: Me = {
   can_stamp: false,
 }
 
-/** An administrator, whose book panel draws its content match marks. */
+/** An administrator, whose book panel draws its editions section and curation link. */
 const ADMIN: Me = { ...READER, admin: true }
 
 beforeEach(() => {
@@ -389,7 +389,6 @@ describe('SeriesGrid, together and apart', () => {
       const state = useGridPanel({
         tiles: mixed,
         library: undefined,
-        onLateRefusal: () => undefined,
       })
       const selection = useCoverSelection('grid', undefined)
       return <SeriesGrid tiles={mixed} state={state} selection={selection} />
@@ -648,124 +647,55 @@ describe('SeriesGrid, a book’s panel', () => {
     ).toBe('This book has one edition, so there is nothing to pair it with.')
   })
 
-  it('asks before a Split in a book’s panel, calling it a book', async () => {
+  it('shows admins "Chapters & copies →" linking to /works/:slug in a book’s panel when curation is true, with no inline copy or split controls', async () => {
     vi.mocked(library.work).mockImplementation(async (slug) => ({
       ...book({
         slug,
-        editions: [
-          edition(slug, 'raw', { matched: null }),
-          edition(slug, 'en', { matched: { id: 5, score: 0.93 } }),
-        ],
+        editions: [edition(slug, 'raw'), edition(slug, 'en')],
       }),
       series: null,
       alignments: [],
-      kept_apart: [],
+      curation: true,
     }))
     const host = await drawn(two, { panel: 'button' }, ADMIN)
     const tile = await openBook(host, 'autumn-lamp')
-    const split = need(
-      tile.querySelector<HTMLButtonElement>(
-        '.match-marks button[name="split"]',
-      ),
-      'Split…',
+    const link = need(
+      tile.querySelector<HTMLAnchorElement>('.tile-panel a.curation-link'),
+      'Chapters & copies link',
     )
-    await flush(() => {
-      split.click()
-    })
-    const question = need(
-      tile.querySelector('.match-marks .split-confirm'),
-      'the question',
-    )
-    expect(question.getAttribute('aria-label')).toBe('Split en off this book')
-    expect(question.querySelector('p')?.textContent).toBe(
-      'Split en off this book? Its file goes back to where its own name puts it, unless it matches another book or volume.',
-    )
+    expect(link.textContent).toBe('Chapters & copies →')
+    expect(link.getAttribute('href')).toBe('/works/autumn-lamp')
+    expect(tile.querySelector('.tile-panel .match-marks')).toBeNull()
+    expect(tile.querySelector('.tile-panel fieldset.copies')).toBeNull()
+    expect(tile.querySelector('.tile-panel input[type="radio"]')).toBeNull()
+    expect(tile.querySelector('.tile-panel button[name="split"]')).toBeNull()
+    expect(
+      tile.querySelector('.tile-panel button[name="undo-split"]'),
+    ).toBeNull()
   })
 
-  /** A copy of a book's edition, its own digest and path. */
-  const copyOf = (sha256: string, shown: boolean): library.CopyCard => ({
-    sha256,
-    path: `/srv/books/${sha256.slice(0, 2)}/Autumn Lamp.cbz`,
-    pages: 180,
-    height: 1600,
-    shown,
-    how: 'name',
-    pair: null,
-    placed: null,
-    picked: false,
-    chapter: false,
-  })
-  /** A copy edition of set `ja`, showing the copy `sha256`. */
-  const setOf = (sha256: string): library.CopySet => ({
-    key: 'ja',
-    sha256,
-    picked: false,
-    chapter: false,
-    path: `/srv/books/${sha256.slice(0, 2)}/Autumn Lamp.cbz`,
-    height: 1600,
-    how: 'name',
-    pair: null,
-  })
+  it('hides the curation link from readers and when curation is omitted', async () => {
+    vi.mocked(library.work).mockImplementation(async (slug) => ({
+      ...book({ slug }),
+      series: null,
+      alignments: [],
+      curation: true,
+    }))
+    const readerHost = await drawn(two, { panel: 'button' }, READER)
+    const readerTile = await openBook(readerHost, 'autumn-lamp')
+    expect(readerTile.querySelector('.tile-panel a.curation-link')).toBeNull()
+    expect(readerTile.querySelector('.tile-panel .edition-group')).toBeNull()
 
-  it.each([
-    [
-      'an edition holding several files',
-      (slug: string) => [
-        edition(slug, 'raw', { matched: null }),
-        edition(slug, 'en', {
-          matched: { id: 5, score: 0.93 },
-          copies: [
-            copyOf('e1'.repeat(32), true),
-            copyOf('e2'.repeat(32), false),
-          ],
-        }),
-      ],
-      'Split en',
-      'Split en off this book? Its 2 files go back to where their names put them, unless they match another book or volume.',
-    ],
-    [
-      'a copy edition',
-      (slug: string) => [
-        edition(slug, 'ja', { matched: null, set: setOf('a1'.repeat(32)) }),
-        edition(slug, 'ja-2', {
-          matched: { id: 5, score: 0.93 },
-          set: setOf('a2'.repeat(32)),
-        }),
-        edition(slug, 'en', { matched: null }),
-      ],
-      'Split ja-2 and ja',
-      'Split ja-2 off this book? ja goes with it, as a copy of the same book: their files go back to where their names put them, unless they match another book or volume.',
-    ],
-  ])(
-    'asks before a Split of %s in a book’s panel, calling it a book',
-    async (_what, editions, names, words) => {
-      vi.mocked(library.work).mockImplementation(async (slug) => ({
-        ...book({ slug, editions: editions(slug) }),
-        series: null,
-        alignments: [],
-        kept_apart: [],
-      }))
-      const host = await drawn(two, { panel: 'button' }, ADMIN)
-      const tile = await openBook(host, 'autumn-lamp')
-      const splits = [
-        ...tile.querySelectorAll<HTMLButtonElement>(
-          '.match-marks button[name="split"]',
-        ),
-      ]
-      expect(splits.map((b) => b.dataset.pair)).toEqual(['5'])
-      await flush(() => {
-        splits[0].click()
-      })
-      const question = need(
-        tile.querySelector('.match-marks .split-confirm'),
-        'the question',
-      )
-      expect([
-        question.getAttribute('aria-label'),
-        question.querySelector('p')?.textContent,
-      ]).toEqual([`${names} off this book`, words])
-    },
-  )
+    vi.mocked(library.work).mockImplementation(async (slug) => ({
+      ...book({ slug }),
+      series: null,
+      alignments: [],
+    }))
+    const adminHost = await drawn(two, { panel: 'button' }, ADMIN)
+    const adminTile = await openBook(adminHost, 'autumn-lamp')
+    expect(adminTile.querySelector('.tile-panel a.curation-link')).toBeNull()
+    expect(adminTile.querySelector('.tile-panel .edition-group')).not.toBeNull()
+  })
 
   it('draws no i and opens no panel with the panel off', async () => {
     const host = await drawn(two, { panel: 'off' })
@@ -885,7 +815,6 @@ describe('SeriesGrid and VolumeTile, missing-cover author wiring', () => {
       const state = useGridPanel({
         tiles: [],
         library: undefined,
-        onLateRefusal: () => undefined,
       })
       return (
         <ul className="volumes">

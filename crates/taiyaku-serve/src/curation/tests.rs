@@ -447,10 +447,16 @@ async fn every_curation_route_refuses_a_reader() {
         (Method::DELETE, "/api/library/proposals/1/accept"),
         (Method::POST, "/api/library/proposals/1/dismiss"),
         (Method::DELETE, "/api/library/proposals/1/dismiss"),
+        (Method::GET, "/api/library/works/w/curation"),
         (Method::POST, "/api/library/matches/1/split"),
         (Method::DELETE, "/api/library/matches/1/split"),
+        (Method::POST, "/api/library/chapter-matches/1/split"),
+        (Method::DELETE, "/api/library/chapter-matches/1/split"),
+        (Method::PUT, "/api/library/chapters/1/placement"),
+        (Method::DELETE, "/api/library/chapters/1/placement"),
         (Method::POST, "/api/library/copies/1/pick"),
         (Method::DELETE, "/api/library/copies/1/pick"),
+        (Method::GET, "/api/library/copies/1/pages/0"),
     ] {
         let response = send_json(&router, method.clone(), path, &body).await;
         assert_eq!(
@@ -2097,6 +2103,71 @@ async fn no_curation_route_stalls_the_runtime() {
         "DELETE /api/library/copies/{{sha256}}/pick ran on the async worker"
     );
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let (stalled, response) = test_support::the_runtime_stalls_on(
+        &library,
+        crate::curation::split_chapter_match(
+            State(Arc::clone(&state)),
+            Extension(an_administrator()),
+            crate::test_support::from_a_browser(),
+            AxPath(9999),
+        ),
+    )
+    .await;
+    assert!(
+        !stalled,
+        "POST /api/library/chapter-matches/{{id}}/split ran on the async worker"
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let (stalled, response) = test_support::the_runtime_stalls_on(
+        &library,
+        crate::curation::undo_chapter_split(
+            State(Arc::clone(&state)),
+            Extension(an_administrator()),
+            crate::test_support::from_a_browser(),
+            AxPath(9999),
+        ),
+    )
+    .await;
+    assert!(
+        !stalled,
+        "DELETE /api/library/chapter-matches/{{id}}/split ran on the async worker"
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let (stalled, response) = test_support::the_runtime_stalls_on(
+        &library,
+        crate::curation::put_chapter_placement(
+            State(Arc::clone(&state)),
+            Extension(an_administrator()),
+            crate::test_support::from_a_browser(),
+            AxPath("0".repeat(64)),
+            axum::Json(serde_json::json!({ "series": "Any", "volume": 1.0 })),
+        ),
+    )
+    .await;
+    assert!(
+        !stalled,
+        "PUT /api/library/chapters/{{sha256}}/placement ran on the async worker"
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let (stalled, response) = test_support::the_runtime_stalls_on(
+        &library,
+        crate::curation::delete_chapter_placement(
+            State(Arc::clone(&state)),
+            Extension(an_administrator()),
+            crate::test_support::from_a_browser(),
+            AxPath("0".repeat(64)),
+        ),
+    )
+    .await;
+    assert!(
+        !stalled,
+        "DELETE /api/library/chapters/{{sha256}}/placement ran on the async worker"
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 // --- Split and Undo ---------------------------------------------------------
@@ -2505,8 +2576,8 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
     );
 
     let (hosts, raws) = (slug(&t.state, host), slug(&t.state, freed));
-    let kept = |id: i64, series: &str, slug: &str| serde_json::json!({ "id": id, "split": official_raw, "series": series, "volume": 1.0, "volume_end": null, "slug": slug });
-    let raw_panel = get_json(&t.router, &format!("/api/library/works/{raws}")).await;
+    let kept = |id: i64, series: &str, slug: &str| serde_json::json!({ "kind": "volume", "id": id, "split": official_raw, "series": series, "volume": 1.0, "volume_end": null, "slug": slug });
+    let raw_panel = get_json(&t.router, &format!("/api/library/works/{raws}/curation")).await;
     assert_eq!(
         raw_panel["kept_apart"],
         serde_json::json!([
@@ -2515,7 +2586,7 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
         ]),
         "the raw's panel lists both pairs kept apart: {raw_panel}"
     );
-    let host_panel = get_json(&t.router, &format!("/api/library/works/{hosts}")).await;
+    let host_panel = get_json(&t.router, &format!("/api/library/works/{hosts}/curation")).await;
     assert_eq!(
         host_panel["kept_apart"],
         serde_json::json!([
@@ -2709,11 +2780,11 @@ async fn the_raw_split_off_a_triangle(t: &Triangle) -> (i64, i64, [i64; 3]) {
     (host, freed, [official_raw, fan_raw, official_fan])
 }
 
-/// The panel of work `work`, through the work API.
+/// The curation view of work `work`, through the curation API.
 async fn panel(t: &Triangle, work: i64) -> serde_json::Value {
     get_json(
         &t.router,
-        &format!("/api/library/works/{}", slug(&t.state, work)),
+        &format!("/api/library/works/{}/curation", slug(&t.state, work)),
     )
     .await
 }
@@ -4601,7 +4672,7 @@ async fn a_gap_in_a_legacy_chapter_copy_does_not_make_a_part_pickable() {
 }
 
 async fn chapter_flag(router: &axum::Router, slug: &str, digest: &str) -> Option<bool> {
-    let work = get_json(router, &format!("/api/library/works/{slug}")).await;
+    let work = get_json(router, &format!("/api/library/works/{slug}/curation")).await;
     work["editions"][0]["copies"]
         .as_array()
         .expect("copies")
@@ -5077,7 +5148,7 @@ async fn copies_listed(
 ) -> Vec<(String, bool, String, Option<i64>)> {
     let panel = get_json(
         &set.router,
-        &format!("/api/library/works/{}", slug(&set.state, work)),
+        &format!("/api/library/works/{}/curation", slug(&set.state, work)),
     )
     .await;
     let edition = panel["editions"]
@@ -5294,7 +5365,7 @@ async fn each_link_of_a_set_joined_through_its_content_spare_keeps_a_split() {
         let work = holder(&state, &en);
         let panel = get_json(
             &router,
-            &format!("/api/library/works/{}", slug(&state, work)),
+            &format!("/api/library/works/{}/curation", slug(&state, work)),
         )
         .await;
         let raw = panel["editions"]
@@ -5336,4 +5407,593 @@ async fn each_link_of_a_set_joined_through_its_content_spare_keeps_a_split() {
             "split english {split_english}: the set left the English work"
         );
     }
+}
+
+// --- Chapter curation: split, hand placement, and scoped chapter-copy pick ----
+
+fn chapter_pair_stored(
+    state: &crate::ServeState,
+    kind: taiyaku_library::chapter_matches::Kind,
+    chapter: &str,
+    other: &str,
+    c: f64,
+    (chapter_slots, other_slots): (u32, u32),
+) -> i64 {
+    use taiyaku_library::chapter_matches::{self, ChapterMark, Kind, NewChapterPair};
+
+    let conn = state.library.conn();
+    let (a, b) = if kind == Kind::SameNumber && chapter > other {
+        (other, chapter)
+    } else {
+        (chapter, other)
+    };
+    let mark = ChapterMark {
+        reading: None,
+        volumes: "volumes".to_owned(),
+        libraries: None,
+        fingerprint_version: crate::fingerprint::VERSION,
+        scorer_version: crate::chapter_match::CHAPTER_SCORER_VERSION,
+    };
+    chapter_matches::store(
+        &conn,
+        a,
+        &[NewChapterPair {
+            kind,
+            chapter: a.to_owned(),
+            other: b.to_owned(),
+            c,
+            long_paired: chapter_slots,
+            span: chapter_slots,
+            chapter_slots,
+            other_slots,
+            chapter_pages: 3,
+            other_pages: 3,
+            floor: None,
+            runs: Vec::new(),
+            volume_pages: None,
+        }],
+        &[b],
+        &mark,
+    )
+    .expect("stores chapter pair");
+    if kind == Kind::SameNumber {
+        chapter_matches::store(&conn, b, &[], &[], &mark).expect("stores companion lookup");
+    }
+    conn.query_row(
+        "SELECT id FROM chapter_match WHERE kind = ?1 AND chapter = ?2 AND other = ?3",
+        rusqlite::params![kind.as_str(), a, b],
+        |r| r.get(0),
+    )
+    .expect("chapter pair id")
+}
+
+fn chapter_pair_states(state: &crate::ServeState) -> Vec<(i64, String, Option<i64>, Option<i64>)> {
+    let conn = state.library.conn();
+    conn.prepare("SELECT id, state, split_by, split_group FROM chapter_match ORDER BY id")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .expect("chapter pair states")
+}
+
+async fn split_chapter(router: &axum::Router, id: i64) -> (StatusCode, String) {
+    let response = send_json(
+        router,
+        Method::POST,
+        &format!("/api/library/chapter-matches/{id}/split"),
+        &serde_json::Value::Null,
+    )
+    .await;
+    let status = response.status();
+    (status, test_support::body_string(response).await)
+}
+
+async fn undo_chapter_split(router: &axum::Router, id: i64) -> (StatusCode, String) {
+    let response = send_json(
+        router,
+        Method::DELETE,
+        &format!("/api/library/chapter-matches/{id}/split"),
+        &serde_json::Value::Null,
+    )
+    .await;
+    let status = response.status();
+    (status, test_support::body_string(response).await)
+}
+
+async fn put_chapter_placement(
+    router: &axum::Router,
+    sha256: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let response = send_json(
+        router,
+        Method::PUT,
+        &format!("/api/library/chapters/{sha256}/placement"),
+        body,
+    )
+    .await;
+    let status = response.status();
+    (status, test_support::body_string(response).await)
+}
+
+async fn delete_chapter_placement(router: &axum::Router, sha256: &str) -> (StatusCode, String) {
+    let response = send_json(
+        router,
+        Method::DELETE,
+        &format!("/api/library/chapters/{sha256}/placement"),
+        &serde_json::Value::Null,
+    )
+    .await;
+    let status = response.status();
+    (status, test_support::body_string(response).await)
+}
+
+fn chapter_entry_work(state: &crate::ServeState, series: &str) -> Option<i64> {
+    use rusqlite::OptionalExtension as _;
+    let conn = state.library.conn();
+    conn.query_row(
+        "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
+          WHERE s.sort_title = ?1 AND w.chapter_entry = 1",
+        [series],
+        |r| r.get(0),
+    )
+    .optional()
+    .expect("queries chapter entry work")
+}
+
+/// Review Focus 2: Copy A (`c_a`) and Copy C (`c_c`) anchor in Vol 1 (`v1`), while
+/// Copy B (`c_b`) has no volume pair of its own, follows via `same_number`, and wins
+/// on height so `c_b` is shown with `placement: copy_anchor` naming `p_a`.
+/// Splitting `p_a` splits `[p_a, p_c]` under `split_group = p_a`, returning all three
+/// copies to the entry, and one Undo restores them together.
+#[tokio::test]
+async fn splitting_a_chapter_match_returns_chapter_and_copy_follower_to_entry_and_undo_replaces_them()
+ {
+    use taiyaku_library::chapter_matches::Kind;
+
+    const V1: &str = "Oshi/v01/Oshi v01.cbz";
+    const C_A: &str = "Oshi/Oshi - c001 [A].cbz";
+    const C_B: &str = "Oshi/Oshi - c001 [B].cbz";
+    const C_C: &str = "Oshi/Oshi - c001 [C].cbz";
+    let heights = |file: &str| -> Option<&'static [u32]> {
+        match file {
+            C_A => Some(&[1500; 3][..]),
+            C_B => Some(&[1600; 3][..]),
+            C_C => Some(&[1400; 3][..]),
+            _ => None,
+        }
+    };
+    let (router, state, _fixture, digests) = shelved_with(
+        "split-chapter-follower",
+        &[("Raw", RAW, &[V1]), ("Fan", FAN, &[C_A, C_B, C_C])],
+        heights,
+    );
+    let v1 = digests[&at("Raw", V1)].clone();
+    let c_a = digests[&at("Fan", C_A)].clone();
+    let c_b = digests[&at("Fan", C_B)].clone();
+    let c_c = digests[&at("Fan", C_C)].clone();
+
+    let vol1 = holder(&state, &v1);
+    let initial_entry = holder(&state, &c_b);
+    assert_ne!(
+        vol1, initial_entry,
+        "the fixture: chapter entry distinct from vol 1"
+    );
+
+    let p_a = chapter_pair_stored(&state, Kind::Volume, &c_a, &v1, 0.95, (10, 30));
+    let p_c = chapter_pair_stored(&state, Kind::Volume, &c_c, &v1, 0.92, (10, 30));
+    let copy_ab = chapter_pair_stored(&state, Kind::SameNumber, &c_a, &c_b, 0.85, (10, 10));
+    let copy_ac = chapter_pair_stored(&state, Kind::SameNumber, &c_a, &c_c, 0.80, (10, 10));
+    derived(&state);
+
+    assert_eq!(
+        (
+            shown(&state, vol1),
+            spared(&state, vol1),
+            chapter_entry_work(&state, "Oshi")
+        ),
+        (
+            vec![c_b.clone(), v1.clone()],
+            vec![c_a.clone(), c_c.clone()],
+            None
+        ),
+        "the fixture: follower c_b shown in vol 1, anchors c_a and c_c as spares"
+    );
+
+    let vol1_slug = slug(&state, vol1);
+    let curation = get_json(&router, &format!("/api/library/works/{vol1_slug}/curation")).await;
+    let fan_ed = curation["editions"]
+        .as_array()
+        .and_then(|eds| eds.iter().find(|ed| ed["key"] == "fan"))
+        .expect("fan edition on vol 1");
+    assert_eq!(
+        fan_ed["chapters"][0]["placement"],
+        serde_json::json!({ "kind": "copy_anchor", "pair_id": p_a, "c": 0.95 }),
+        "{curation}"
+    );
+    assert_eq!(fan_ed["chapters"][0]["can_split"], true);
+    assert_eq!(fan_ed["chapters"][0]["split_pair_id"], p_a);
+
+    // Non-volume pairs and absent pairs cannot be split or unsplit.
+    assert_eq!(
+        split_chapter(&router, copy_ab).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        split_chapter(&router, 999_999).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        undo_chapter_split(&router, p_a).await.0,
+        StatusCode::NOT_FOUND,
+        "an unsplit pair returns 404 on DELETE"
+    );
+
+    let (status, body) = split_chapter(&router, p_a).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json_of(&body)["split"],
+        serde_json::json!([p_a, p_c]),
+        "{body}"
+    );
+    assert_eq!(
+        chapter_pair_states(&state),
+        [
+            (p_a, "split".to_owned(), ADMIN, Some(p_a)),
+            (p_c, "split".to_owned(), ADMIN, Some(p_a)),
+            (copy_ab, "scored".to_owned(), None, None),
+            (copy_ac, "scored".to_owned(), None, None),
+        ]
+    );
+    let entry = chapter_entry_work(&state, "Oshi").expect("chapter entry recreated");
+    let entry_slug = slug(&state, entry);
+    assert_eq!(
+        (
+            shown(&state, vol1),
+            spared(&state, vol1),
+            shown(&state, entry),
+            spared(&state, entry)
+        ),
+        (
+            vec![v1.clone()],
+            vec![],
+            vec![c_b.clone()],
+            vec![c_a.clone(), c_c.clone()]
+        ),
+        "split returns c_b and both spares to the chapter entry"
+    );
+
+    derived(&state);
+    assert_eq!(
+        shown(&state, entry),
+        std::slice::from_ref(&c_b),
+        "a subsequent derive keeps the split copy set in the entry"
+    );
+
+    let entry_curation = get_json(
+        &router,
+        &format!("/api/library/works/{entry_slug}/curation"),
+    )
+    .await;
+    assert_eq!(
+        entry_curation["kept_apart"],
+        serde_json::json!([{
+            "kind": "chapter",
+            "id": p_a,
+            "split": p_a,
+            "chapter_sha256": c_a,
+            "chapter_path": fan_path(&state, &c_a),
+            "series": "Oshi",
+            "volume": 1.0,
+            "volume_end": null,
+            "slug": vol1_slug,
+            "is_volume_side": false,
+        }]),
+        "{entry_curation}"
+    );
+
+    let (status, body) = undo_chapter_split(&router, p_a).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        chapter_pair_states(&state),
+        [
+            (p_a, "scored".to_owned(), None, None),
+            (p_c, "scored".to_owned(), None, None),
+            (copy_ab, "scored".to_owned(), None, None),
+            (copy_ac, "scored".to_owned(), None, None),
+        ]
+    );
+    assert_eq!(
+        (
+            shown(&state, vol1),
+            spared(&state, vol1),
+            chapter_entry_work(&state, "Oshi")
+        ),
+        (vec![c_b, v1], vec![c_a, c_c], None),
+        "undo restores both pairs and puts the copy set back in vol 1"
+    );
+    assert_eq!(
+        undo_chapter_split(&router, p_a).await.0,
+        StatusCode::NOT_FOUND,
+        "a second undo on the already-scored pair returns 404"
+    );
+}
+
+fn fan_path(state: &crate::ServeState, digest: &str) -> String {
+    let conn = state.library.conn();
+    conn.query_row(
+        "SELECT path FROM member WHERE sha256 = ?1
+         UNION ALL
+         SELECT path FROM spare WHERE sha256 = ?1
+         LIMIT 1",
+        [digest],
+        |r| r.get(0),
+    )
+    .expect("stored path for digest")
+}
+
+#[tokio::test]
+async fn putting_a_chapter_in_a_volume_derives_at_once_and_undo_returns_it() {
+    const OSHI_V1: &str = "Oshi/Oshi v01.cbz";
+    const OSHI_V2: &str = "Oshi/Oshi v02.cbz";
+    const OTHER_V1: &str = "Other/Other v01.cbz";
+    const C005: &str = "Oshi/Oshi - c005.cbz";
+    const C006: &str = "Oshi/Oshi - c006.cbz";
+
+    let (router, state, _fixture, digests) = shelved(
+        "put-chapter-placement",
+        &[
+            ("Raw", RAW, &[OSHI_V1, OSHI_V2, OTHER_V1]),
+            ("Fan", FAN, &[C005, C006]),
+        ],
+    );
+    let v2 = digests[&at("Raw", OSHI_V2)].clone();
+    let other_v1 = digests[&at("Raw", OTHER_V1)].clone();
+    let c005 = digests[&at("Fan", C005)].clone();
+    let c006 = digests[&at("Fan", C006)].clone();
+    let vol2 = holder(&state, &v2);
+    let other = holder(&state, &other_v1);
+    let entry = holder(&state, &c005);
+
+    let (status, body) = put_chapter_placement(
+        &router,
+        &c005,
+        &serde_json::json!({ "series": "Oshi", "volume": 2.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json_of(&body)["derive"]["chapters_by_hand"], 1, "{body}");
+    assert_eq!(
+        (shown(&state, vol2), shown(&state, entry)),
+        (vec![c005.clone(), v2.clone()], vec![c006.clone()])
+    );
+
+    let vol2_curation = get_json(
+        &router,
+        &format!("/api/library/works/{}/curation", slug(&state, vol2)),
+    )
+    .await;
+    let fan_ed = vol2_curation["editions"]
+        .as_array()
+        .and_then(|eds| eds.iter().find(|ed| ed["key"] == "fan"))
+        .expect("fan edition on vol 2");
+    assert_eq!(
+        fan_ed["chapters"][0]["placement"],
+        serde_json::json!({ "kind": "hand", "series": "Oshi", "volume": 2.0 })
+    );
+    assert_eq!(fan_ed["chapters"][0]["can_undo_hand"], true);
+    assert_eq!(fan_ed["chapters"][0]["hand_sha256"], c005);
+
+    // Moving across series overwrites the hand placement and derives immediately.
+    let (status, body) = put_chapter_placement(
+        &router,
+        &c005,
+        &serde_json::json!({ "series": "Other", "volume": 1.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (shown(&state, vol2), shown(&state, other)),
+        (vec![v2], vec![c005.clone(), other_v1.clone()])
+    );
+
+    let (status, body) = delete_chapter_placement(&router, &c005).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json_of(&body)["derive"]["chapters_by_hand"], 0, "{body}");
+    let restored_entry = chapter_entry_work(&state, "Oshi").expect("Oshi chapter entry");
+    assert_eq!(
+        (shown(&state, other), shown(&state, restored_entry)),
+        (vec![other_v1], vec![c005.clone(), c006])
+    );
+    assert!(
+        taiyaku_library::chapter_placements::read_all(&state.library.conn())
+            .expect("reads placements")
+            .is_empty()
+    );
+
+    let (status, _) = delete_chapter_placement(&router, &c005).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn putting_a_chapter_in_a_nonexistent_or_range_volume_refuses_with_404_or_409() {
+    const OSHI_V1: &str = "Oshi/Oshi v01.cbz";
+    const OSHI_RANGE: &str = "Oshi/Oshi v03-04.cbz";
+    const C001: &str = "Oshi/Oshi - c001.cbz";
+
+    let (router, state, _fixture, digests) = shelved(
+        "put-chapter-placement-refused",
+        &[("Raw", RAW, &[OSHI_V1, OSHI_RANGE]), ("Fan", FAN, &[C001])],
+    );
+    let v1 = digests[&at("Raw", OSHI_V1)].clone();
+    let c001 = digests[&at("Fan", C001)].clone();
+
+    // Non-chapter or unknown digest -> 404.
+    for sha in ["0".repeat(64), v1.clone()] {
+        let (status, body) = put_chapter_placement(
+            &router,
+            &sha,
+            &serde_json::json!({ "series": "Oshi", "volume": 1.0 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{sha}: {body}");
+    }
+
+    // Nonexistent series or volume -> 404.
+    for body in [
+        serde_json::json!({ "series": "NoSuch", "volume": 1.0 }),
+        serde_json::json!({ "series": "Oshi", "volume": 99.0 }),
+    ] {
+        let (status, text) = put_chapter_placement(&router, &c001, &body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}: {text}");
+    }
+
+    // Range volume -> 409.
+    for vol in [3.0, 4.0] {
+        let (status, text) = put_chapter_placement(
+            &router,
+            &c001,
+            &serde_json::json!({ "series": "Oshi", "volume": vol }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "range vol {vol}: {text}");
+    }
+
+    // Malformed / empty / non-finite body -> 400.
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "series": "", "volume": 1.0 }),
+        serde_json::json!({ "series": "Oshi", "volume": "1" }),
+    ] {
+        let (status, text) = put_chapter_placement(&router, &c001, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {text}");
+    }
+    let overflow = test_support::send_raw(
+        &router,
+        Method::PUT,
+        &format!("/api/library/chapters/{c001}/placement"),
+        r#"{"series":"Oshi","volume":1e999}"#,
+    )
+    .await;
+    assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+
+    assert!(
+        taiyaku_library::chapter_placements::read_all(&state.library.conn())
+            .expect("reads placements")
+            .is_empty(),
+        "no placement written on any refusal"
+    );
+
+    // Honors volume_hand over derived volume.
+    let v1_work = holder(&state, &v1);
+    {
+        let conn = state.library.conn();
+        conn.execute("UPDATE work SET volume_hand = 7.0 WHERE id = ?1", [v1_work])
+            .expect("sets volume_hand");
+    }
+    assert_eq!(
+        put_chapter_placement(
+            &router,
+            &c001,
+            &serde_json::json!({ "series": "Oshi", "volume": 1.0 }),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put_chapter_placement(
+            &router,
+            &c001,
+            &serde_json::json!({ "series": "Oshi", "volume": 7.0 }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+/// Review Focus 3: Picking a copy of Chapter 5 in an edition holding Chapters 4 and 5
+/// must NOT clear an existing `copy_pick` on Chapter 4, and unpicking Chapter 5 restores
+/// Chapter 5 by height while keeping Chapter 4's pick intact.
+#[tokio::test]
+async fn picking_a_chapter_copy_shows_it_without_clearing_another_chapters_pick() {
+    use taiyaku_library::chapter_matches::Kind;
+
+    const C4_A: &str = "Oshi/Oshi - c004 [A].cbz";
+    const C4_B: &str = "Oshi/Oshi - c004 [B].cbz";
+    const C5_A: &str = "Oshi/Oshi - c005 [A].cbz";
+    const C5_B: &str = "Oshi/Oshi - c005 [B].cbz";
+    let heights = |file: &str| -> Option<&'static [u32]> {
+        match file {
+            C4_A | C5_A => Some(&[1600; 3][..]),
+            C4_B | C5_B => Some(&[1500; 3][..]),
+            _ => None,
+        }
+    };
+    let (router, state, _fixture, digests) = shelved_with(
+        "pick-chapter-isolated",
+        &[("Fan", FAN, &[C4_A, C4_B, C5_A, C5_B])],
+        heights,
+    );
+    let c4_a = digests[&at("Fan", C4_A)].clone();
+    let c4_b = digests[&at("Fan", C4_B)].clone();
+    let c5_a = digests[&at("Fan", C5_A)].clone();
+    let c5_b = digests[&at("Fan", C5_B)].clone();
+
+    chapter_pair_stored(&state, Kind::SameNumber, &c4_a, &c4_b, 0.85, (10, 10));
+    chapter_pair_stored(&state, Kind::SameNumber, &c5_a, &c5_b, 0.85, (10, 10));
+    derived(&state);
+
+    let entry = holder(&state, &c4_a);
+    let entry_slug = slug(&state, entry);
+    assert_eq!(
+        (shown(&state, entry), spared(&state, entry)),
+        (
+            vec![c4_a.clone(), c5_a.clone()],
+            vec![c4_b.clone(), c5_b.clone()]
+        ),
+        "the fixture: taller [A] copies shown by height"
+    );
+
+    let (status, body) = show_copy(&router, &c4_b, &entry_slug, "fan").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(picks_stored(&state), [(c4_b.clone(), ADMIN)]);
+    assert_eq!(
+        (shown(&state, entry), spared(&state, entry)),
+        (
+            vec![c4_b.clone(), c5_a.clone()],
+            vec![c4_a.clone(), c5_b.clone()]
+        )
+    );
+
+    let (status, body) = show_copy(&router, &c5_b, &entry_slug, "fan").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        picks_stored(&state),
+        [(c4_b.clone(), ADMIN), (c5_b.clone(), ADMIN)],
+        "picking Chapter 5 must keep Chapter 4's pick"
+    );
+    assert_eq!(
+        (shown(&state, entry), spared(&state, entry)),
+        (
+            vec![c4_b.clone(), c5_b.clone()],
+            vec![c4_a.clone(), c5_a.clone()]
+        ),
+        "both picked chapter copies show"
+    );
+
+    let (status, body) = use_the_automatic_pick(&router, &c5_b).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        picks_stored(&state),
+        [(c4_b.clone(), ADMIN)],
+        "unpicking Chapter 5 keeps Chapter 4's pick"
+    );
+    assert_eq!(
+        (shown(&state, entry), spared(&state, entry)),
+        (vec![c4_b, c5_a], vec![c4_a, c5_b]),
+        "Chapter 5 reverts to height while Chapter 4 stays picked"
+    );
 }

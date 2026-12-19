@@ -325,7 +325,8 @@ impl Looking<'_> {
                 },
             ),
         );
-        if scored.c < FLOOR {
+        let chapter_scored = chapter_match::score_chapter(&scored, kind);
+        if chapter_scored.c < FLOOR {
             return None;
         }
         // The scorer's runs go from the shorter side, so the chapter's own
@@ -338,15 +339,15 @@ impl Looking<'_> {
         };
         let own = (chapters.tables[at].as_slice(), chapters.pages[at]);
         let runs = if chapter_is_a {
-            volume_match::page_runs(&scored.runs, own, (table, pages))
+            volume_match::page_runs(&chapter_scored.runs, own, (table, pages))
         } else {
-            (volume_match::page_runs(&scored.runs, (table, pages), own).into_iter())
+            (volume_match::page_runs(&chapter_scored.runs, (table, pages), own).into_iter())
                 .map(|(volume, chapter)| (chapter, volume))
                 .collect()
         };
         let volume_pages = match kind {
             Kind::Volume => {
-                chapter_match::volume_pages(&scored.runs, !chapter_is_a, (table, pages))
+                chapter_match::volume_pages(&chapter_scored.runs, !chapter_is_a, (table, pages))
             }
             Kind::SameNumber => None,
         };
@@ -354,9 +355,9 @@ impl Looking<'_> {
             kind,
             chapter: chapter.key.clone(),
             other: key.clone(),
-            c: scored.c,
-            long_paired: scored.long_paired,
-            span: scored.span_b,
+            c: chapter_scored.c,
+            long_paired: chapter_scored.long_paired,
+            span: chapter_scored.span_b,
             chapter_slots,
             other_slots,
             chapter_pages: chapters.pages[at],

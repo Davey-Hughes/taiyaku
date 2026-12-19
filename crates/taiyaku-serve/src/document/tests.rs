@@ -1375,3 +1375,252 @@ async fn timed_out_snapshot_keeps_its_slot_and_reissues_a_resolved_cookie() {
     .expect("the replacement can render when the snapshot releases admission");
     seed(rendered).await;
 }
+
+#[test]
+fn document_route_parses_series_and_work_curation_uris() {
+    use super::DocumentRoute;
+    use axum::http::Uri;
+
+    assert_eq!(
+        DocumentRoute::from_uri(&"/series/12".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::Series {
+            id: 12,
+            library: None,
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/series/12?library=3".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::Series {
+            id: 12,
+            library: Some(3),
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(
+            &"/series/12?library=9007199254740991"
+                .parse::<Uri>()
+                .unwrap()
+        ),
+        Some(DocumentRoute::Series {
+            id: 12,
+            library: Some(super::MAX_LIBRARY_ID),
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/?library=9007199254740991".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::Library {
+            library: Some(super::MAX_LIBRARY_ID),
+            chip: super::LibraryChip::All,
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/series/12?library=3&edition=en".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::Series {
+            id: 12,
+            library: Some(3),
+        })
+    );
+    for invalid in [
+        "/series",
+        "/series/",
+        "/series/abc",
+        "/series/12/extra",
+        "/series/9007199254740992",
+        "/series/12?library=0",
+        "/series/12?library=03",
+        "/series/12?library=abc",
+        "/series/12?library=",
+    ] {
+        assert_eq!(
+            DocumentRoute::from_uri(&invalid.parse::<Uri>().unwrap()),
+            None,
+            "{invalid}"
+        );
+    }
+
+    assert_eq!(
+        DocumentRoute::from_uri(&"/works/frieren-v01".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::WorkCuration {
+            slug: "frieren-v01".to_owned(),
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/works/frieren%20v01".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::WorkCuration {
+            slug: "frieren v01".to_owned(),
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/works/bisque%20%E2%99%A1".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::WorkCuration {
+            slug: "bisque ♡".to_owned(),
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/works/a%2Fb".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::WorkCuration {
+            slug: "a/b".to_owned(),
+        })
+    );
+    for invalid in [
+        "/works",
+        "/works/",
+        "/works/a/b",
+        "/works/bad%zz",
+        "/works/%FF",
+    ] {
+        assert_eq!(
+            DocumentRoute::from_uri(&invalid.parse::<Uri>().unwrap()),
+            None,
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn series_document_renders_matching_api_and_respects_library_and_grants() {
+    let (_, state, fixture, ids) = test_support::router_over_a_series_in_two_libraries();
+    let reader_id = {
+        let conn = state.library.conn();
+        let uid = account::add(&conn, "manga-reader", "reader pass", "user").unwrap();
+        account::grant_library(&conn, uid, ids.manga).unwrap();
+        uid
+    };
+    let admin = cookie(&state, 1, "fresh");
+    let reader = cookie(&state, reader_id, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    let all_url = format!("/series/{}", ids.series);
+    let kids_url = format!("/series/{}?library={}", ids.series, ids.kids);
+    let manga_url = format!("/series/{}?library={}", ids.series, ids.manga);
+
+    // Admin sees all 5 works across both libraries, plus custom_cover flag.
+    renderer.wait_until_ready().await;
+    let admin_start = seed(request(&router, get(&all_url, &admin)).await).await;
+    assert_eq!(admin_start["page"], "series");
+    assert_eq!(admin_start["url"], all_url);
+    assert_eq!(admin_start["id"], ids.series);
+    assert_eq!(admin_start["library"], Value::Null);
+    assert_eq!(admin_start["works"].as_array().unwrap().len(), 5);
+    assert_eq!(admin_start["series"]["custom_cover"], false);
+    let api_admin: Value = serde_json::from_str(
+        &body_string(
+            request(
+                &router,
+                get(&format!("/api/library/series/{}", ids.series), &admin),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(admin_start["series"], api_admin["series"]);
+    assert_eq!(admin_start["works"], api_admin["works"]);
+
+    // Admin narrowed to Kids sees only the 1 work in Kids.
+    renderer.wait_until_ready().await;
+    let kids_start = seed(request(&router, get(&kids_url, &admin)).await).await;
+    assert_eq!(kids_start["page"], "series");
+    assert_eq!(kids_start["url"], kids_url);
+    assert_eq!(kids_start["id"], ids.series);
+    assert_eq!(kids_start["library"], ids.kids);
+    assert_eq!(kids_start["works"].as_array().unwrap().len(), 1);
+    let api_kids: Value = serde_json::from_str(
+        &body_string(
+            request(
+                &router,
+                get(
+                    &format!("/api/library/series/{}?library={}", ids.series, ids.kids),
+                    &admin,
+                ),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(kids_start["series"], api_kids["series"]);
+    assert_eq!(kids_start["works"], api_kids["works"]);
+
+    // Reader granted Manga alone sees 4 works and omits custom_cover.
+    renderer.wait_until_ready().await;
+    let reader_start = seed(request(&router, get(&manga_url, &reader)).await).await;
+    assert_eq!(reader_start["page"], "series");
+    assert_eq!(reader_start["id"], ids.series);
+    assert_eq!(reader_start["library"], ids.manga);
+    assert_eq!(reader_start["works"].as_array().unwrap().len(), 4);
+    assert!(reader_start["series"].get("custom_cover").is_none());
+
+    // Reader asking for withheld Kids library, missing series, or invalid id falls back to SPA shell.
+    for fallback_url in [
+        kids_url,
+        "/series/99999".to_owned(),
+        "/series/abc".to_owned(),
+        format!("/series/{}?library=0", ids.series),
+    ] {
+        renderer.wait_until_ready().await;
+        assert_eq!(
+            body_string(request(&router, get(&fallback_url, &reader)).await).await,
+            INDEX,
+            "{fallback_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn work_curation_document_is_admin_only_and_falls_back_cleanly() {
+    let (_, state, fixture) =
+        test_support::router_over_two_scanned_volumes_with_a_non_ascii_title();
+    let reader_id = account::add(&state.library.conn(), "viewer", "viewer pass", "user").unwrap();
+    let admin = cookie(&state, 1, "fresh");
+    let reader = cookie(&state, reader_id, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    let decoded_slug = "kabushikigaisha-magi-lumière-v01";
+    let encoded_slug = "kabushikigaisha-magi-lumi%C3%A8re-v01";
+    let url = format!("/works/{encoded_slug}");
+
+    // Non-admin reader, API key, anonymous, and missing slug all fall back to SPA shell.
+    let mut device = raw_get(&url, &display_cookie(&display()));
+    device.headers_mut().insert(
+        header::AUTHORIZATION,
+        test_support::fixture_authorization().parse().unwrap(),
+    );
+    for (label, req) in [
+        ("reader", get(&url, &reader)),
+        ("api-key", device),
+        ("anonymous", raw_get(&url, &display_cookie(&display()))),
+        ("missing", get("/works/no-such-work", &admin)),
+    ] {
+        renderer.wait_until_ready().await;
+        let html = body_string(request(&router, req).await).await;
+        assert_eq!(
+            html, INDEX,
+            "{label} must receive SPA fallback, not SSR seed"
+        );
+    }
+
+    // Admin browser session receives `page: "workCuration"` with decoded slug & curation matching API.
+    renderer.wait_until_ready().await;
+    let start = seed(request(&router, get(&url, &admin)).await).await;
+    assert_eq!(start["page"], "workCuration");
+    assert_eq!(start["url"], url);
+    assert_eq!(start["slug"], decoded_slug);
+    assert_eq!(start["account"]["admin"], true);
+    let api_curation: Value = serde_json::from_str(
+        &body_string(
+            request(
+                &router,
+                get(
+                    &format!("/api/library/works/{encoded_slug}/curation"),
+                    &admin,
+                ),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(start["curation"], api_curation);
+    assert!(start["scans"].is_object());
+}

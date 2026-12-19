@@ -5,7 +5,6 @@ import type { Me } from '../src/api'
 // **Required**, the same reason `Config.browser.test.tsx` gives.
 import '../src/index.css'
 import * as library from '../src/library'
-import * as matches from '../src/matches'
 import * as metadata from '../src/metadata'
 import { inRowView } from '../src/tilePanel'
 import { ABOUT } from './support/about'
@@ -23,7 +22,6 @@ import {
   titleIn,
 } from './support/continuePanel'
 import { inProgress, seriesCard } from './support/continueRow'
-import { emptyDerive } from './support/derive'
 import { homePage } from './support/homePage'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
@@ -60,11 +58,6 @@ vi.mock('../src/metadata', async (importOriginal) => ({
   patchWork: vi.fn(),
 }))
 
-vi.mock('../src/matches', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/matches')>()),
-  splitMatch: vi.fn(),
-}))
-
 /** The row's first card, the middle one whose panel the cases open, and the last. */
 const ENTRIES = 3
 
@@ -94,17 +87,13 @@ beforeEach(() => {
     series: Array.from({ length: 8 }, (_, i) => seriesCard(i + 1)),
     unfiled: [],
   })
-  // A content match, so an administrator's panel draws a stop between its
-  // Title field and ↓ Download.
+  // `curation: true`, so an administrator's panel draws `Chapters & copies →`
+  // between its cover controls and ↓ Download.
   vi.mocked(library.work).mockImplementation(async (slug) => {
     const card = inProgress(OVERFLOWING).find((w) => w.slug === slug)
     if (card === undefined) throw new Error(`no card ${slug}`)
     return {
       ...card,
-      editions: card.editions.map((e) => ({
-        ...e,
-        matched: { id: 9, score: 0.97 },
-      })),
       series: null,
       alignments: [
         {
@@ -115,7 +104,7 @@ beforeEach(() => {
           paired: 178,
         },
       ],
-      kept_apart: [],
+      curation: true,
     }
   })
   vi.mocked(metadata.patchWork).mockImplementation(async (_, fields) => ({
@@ -200,9 +189,11 @@ const awhile = () =>
  * Whether the `n`th card's panel is drawn whole, asked of its title where
  * the card draws no `i` to say so (`on-select`).
  */
-const panelFor = (host: HTMLElement, n: number) =>
-  titleIn(host) === TITLES[n] &&
-  panelIn(host)?.querySelector('.match-marks') != null
+const panelFor = (host: HTMLElement, n: number) => {
+  if (titleIn(host) !== TITLES[n]) return false
+  const detail = panelIn(host)?.querySelector('.alignment-panel')
+  return detail != null && detail.textContent !== 'Reading…'
+}
 
 /** Whether focus shows its ring. */
 const ringed = () => document.activeElement?.matches(':focus-visible')
@@ -452,56 +443,6 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     expect(focusIn(host), 'Tab from card 3’s i').toBe('the first chip')
   })
 
-  it('goes back by Shift+Tab from the panel itself, where a Split leaves focus, to the card’s i, the panel staying open', async () => {
-    vi.mocked(matches.splitMatch).mockResolvedValue({
-      split: [9],
-      derive: emptyDerive,
-    })
-    const { host, cards } = await drawn(ADMIN)
-    await fromView(host)
-    await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
-    await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    // Split… asks; its confirm, the next stop, sends it.
-    await keys('{Tab}{Tab}{Tab}{Enter}')
-    await waitFor(
-      'the Split’s question',
-      () =>
-        panelIn(host)?.querySelector("button[name='confirm-split']") != null,
-    )
-    await keys('{Tab}')
-    expect(focusIn(host)).toBe('the panel’s Split raw')
-    await keys('{Enter}')
-    // The read after the Split draws no Undo for the pair, so focus stays
-    // on the panel, where the Split's answer put it.
-    await waitFor(
-      'the read after the Split',
-      () =>
-        vi.mocked(library.work).mock.calls.length === 2 &&
-        panelIn(host)?.querySelector("button[name='confirm-split']") == null,
-    )
-    // The fixture tells: focus on the panel itself, the panel open.
-    expect({
-      splits: vi.mocked(matches.splitMatch).mock.calls,
-      focus: focusIn(host),
-      open: iOf(cards[1]).getAttribute('aria-expanded'),
-    }).toEqual({
-      splits: [[9, 'kagami-v02', 'raw']],
-      focus: 'the panel',
-      open: 'true',
-    })
-
-    await keys('{Shift>}{Tab}{/Shift}')
-    await awhile()
-    expect(
-      {
-        focus: focusIn(host),
-        open: iOf(cards[1]).getAttribute('aria-expanded'),
-        drawn: panelIn(host) !== null,
-      },
-      'Shift+Tab from the panel',
-    ).toEqual({ focus: 'card 2’s i', open: 'true', drawn: true })
-  })
-
   it('passes over a reader’s panel, which has no stop: Tab from i goes to the next card’s link', async () => {
     const { host, cards } = await drawn(READER)
     await fromView(host)
@@ -540,9 +481,9 @@ describe('Escape from a Continue card’s panel (O417)', () => {
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
     await keys('{Tab}{Tab}{Tab}')
-    // The fixture tells: focus on the panel's current stop past its Title
+    // The fixture tells: focus on the panel's curation link past its Title
     // and cover controls, whose own Escape puts its title back.
-    expect(focusIn(host)).toBe('the panel’s Split…')
+    expect(focusIn(host)).toBe('the panel’s Chapters & copies →')
 
     await keys('{Escape}')
     await waitFor('the panel closed', () => panelIn(host) === null)
@@ -573,7 +514,7 @@ describe('Escape from a Continue card’s panel (O417)', () => {
     // The fixture tells: focus on a stop in card 1's panel past its Title
     // and cover controls.
     expect({ focus: focusIn(host), panel: titleIn(host) }).toEqual({
-      focus: 'the panel’s Split…',
+      focus: 'the panel’s Chapters & copies →',
       panel: TITLES[0],
     })
 
@@ -610,7 +551,7 @@ describe('A Continue card’s panel in on-select mode by keyboard (O417)', () =>
     await keys('{Tab}{Tab}')
     // The fixture tells: focus on the panel's last stop, an on-select panel
     // offering no ↓ Download.
-    expect(focusIn(host)).toBe('the panel’s Split…')
+    expect(focusIn(host)).toBe('the panel’s Chapters & copies →')
     await keys('{Tab}')
     await waitFor('card 2’s panel', () => panelFor(host, 1))
     expect(

@@ -282,6 +282,8 @@ export interface Derived {
   chapters_in_entries: number
   /** Chapters placed in a volume by their pages, as a member or a spare. */
   chapters_by_pages: number
+  /** Chapters placed in a volume by hand (`chapter_placement`). */
+  chapters_by_hand: number
   chapters_by_name: number
   /**
    * Entries left unread as Tachidesk's covers: a `thumbnails` directory

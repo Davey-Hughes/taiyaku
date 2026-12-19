@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty() {
-    assert_eq!(SCHEMA_VERSION, 50);
+fn the_schema_version_is_fifty_one() {
+    assert_eq!(SCHEMA_VERSION, 51);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3917,7 +3917,7 @@ fn proposal_processing_from_47() {
     assert!(missing.contains("no such table"), "{missing}");
 
     migrate(&conn).expect("upgrade to the current schema");
-    assert_eq!(version(&conn).expect("read schema version"), 50);
+    assert_eq!(version(&conn).expect("read schema version"), SCHEMA_VERSION);
     assert_eq!(
         rows_of(&conn, "SELECT state, created_rule_id FROM proposal"),
         [[r#"Text("accepted")"#.to_owned(), "Integer(100)".to_owned()]]
@@ -4848,22 +4848,6 @@ fn migration_40_marks_no_work_an_entry() {
     assert_eq!(rows_of(&conn, rest), schema, "every other table as it was");
     assert_eq!(rows_of(&conn, progress), before, "the observed end stays");
     assert_eq!(
-        crate::copies::holds_chapter(&conn, 7, "raw", "unknown"),
-        Ok(true),
-        "the rule still reads the old spare while it is present"
-    );
-    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
-        .expect("removes the only source of the old reading");
-    let cards = crate::copies::copies_of(&conn, 7).expect("reads the old copies");
-    let flags: Vec<_> = cards["raw"]
-        .iter()
-        .map(|copy| (copy.sha256.as_str(), copy.chapter))
-        .collect();
-    assert_eq!(
-        flags,
-        [("volume", false), ("chapter", true), ("unknown", false)]
-    );
-    assert_eq!(
         rows_of(
             &conn,
             "SELECT sha256, copy_chapter FROM spare ORDER BY ordinal"
@@ -4890,6 +4874,26 @@ fn migration_40_marks_no_work_an_entry() {
         conn.execute("UPDATE work SET chapter_entry = 2 WHERE id = 7", [])
             .is_err(),
         "a work is an entry or it is not"
+    );
+
+    // Upgrade to the current schema before calling `copies_of` (which queries
+    // current-schema columns such as `chapter_match.state`).
+    migrate(&conn).expect("migrates to current schema");
+    assert_eq!(
+        crate::copies::holds_chapter(&conn, 7, "raw", "unknown"),
+        Ok(true),
+        "the rule still reads the old spare while it is present"
+    );
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("removes the only source of the old reading");
+    let cards = crate::copies::copies_of(&conn, 7).expect("reads the old copies");
+    let flags: Vec<_> = cards["raw"]
+        .iter()
+        .map(|copy| (copy.sha256.as_str(), copy.chapter))
+        .collect();
+    assert_eq!(
+        flags,
+        [("volume", false), ("chapter", true), ("unknown", false)]
     );
 }
 
@@ -6381,4 +6385,91 @@ fn migration_50_gives_every_position_an_id_of_its_own() {
         );
     }
     assert_ne!(ids[0], ids[1], "an id of each position's own");
+}
+
+#[test]
+fn migration_51_adds_chapter_split_columns_and_placement_table() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..50]).expect("migrates to 50");
+    conn.execute_batch(
+        "INSERT INTO user (id, name, password_hash, role) VALUES
+           (4, 'curator', '!', 'admin'),
+           (5, 'placer', '!', 'admin');
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, volume_first, volume_last,
+            fingerprint_version, scorer_version)
+         VALUES
+           (9, 'volume', 'c-1', 'v-1', 0.95, 18, 20, 20, 120, 20, 118, '[]', 10, 29, 3, 3);",
+    )
+    .expect("seeds schema-50 rows");
+
+    migrate_with(&conn, &MIGRATIONS[..51]).expect("migrates to 51");
+
+    assert_eq!(version(&conn).expect("reads the version"), 51);
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, state, split_by, split_at, split_group FROM chapter_match ORDER BY id"
+        ),
+        [["Integer(9)", r#"Text("scored")"#, "Null", "Null", "Null"]],
+        "existing chapter_match rows default to scored with NULL split provenance"
+    );
+    assert_eq!(
+        columns_of(&conn, "chapter_placement"),
+        [
+            "chapter_sha256",
+            "series_title",
+            "volume",
+            "placed_by",
+            "placed_at",
+        ]
+    );
+    conn.execute("UPDATE chapter_match SET state = 'other' WHERE id = 9", [])
+        .expect_err("CHECK refuses states other than scored and split");
+
+    conn.execute_batch(
+        "UPDATE chapter_match
+            SET state = 'split', split_by = 4, split_at = '2026-12-17 00:00:00', split_group = 9
+          WHERE id = 9;
+         INSERT INTO chapter_placement (chapter_sha256, series_title, volume, placed_by)
+         VALUES ('c-2', 'Alpha', 2.0, 5);",
+    )
+    .expect("writes split provenance and a chapter_placement row");
+
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT chapter_sha256, series_title, volume, placed_by, placed_at IS NOT NULL
+               FROM chapter_placement"
+        ),
+        [[
+            r#"Text("c-2")"#,
+            r#"Text("Alpha")"#,
+            "Real(2.0)",
+            "Integer(5)",
+            "Integer(1)",
+        ]]
+    );
+
+    conn.execute_batch("DELETE FROM user WHERE id IN (4, 5);")
+        .expect("deletes users");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT state, split_by, split_group FROM chapter_match WHERE id = 9"
+        ),
+        [[r#"Text("split")"#, "Null", "Integer(9)"]],
+        "deleting user clears split_by to NULL while preserving the split"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT chapter_sha256, series_title, volume, placed_by FROM chapter_placement"
+        ),
+        [[r#"Text("c-2")"#, r#"Text("Alpha")"#, "Real(2.0)", "Null"]],
+        "deleting user clears placed_by to NULL while preserving the hand placement"
+    );
 }
