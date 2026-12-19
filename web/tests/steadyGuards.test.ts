@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import pageReadsSource from '../src/pageReads.ts?raw'
+import routeChunksSource from '../src/routeChunks.ts?raw'
 
 /**
  * Static CI guards (`node` project) paired with the Chromium probe in
@@ -48,12 +49,7 @@ const ROUTE_SCREENS = [
   './Shell.tsx',
 ] as const
 
-// Temporary allowlist while Proposals and Shell migrate to `usePage`
-// (`docs/superpowers/specs/2026-12-17-web-flash-prevention-design.md` §5.2).
-const ALLOWED_DIRECT_READS: Record<string, readonly string[]> = {
-  './Proposals.tsx': ['./curation:listProposals'],
-  './Shell.tsx': ['./curation:listProposals'],
-}
+const ALLOWED_DIRECT_READS: Record<string, readonly string[]> = {}
 
 // `PageLoading`, `WaitWords`, and `VolumeLoadingPill` are the gated wait primitives.
 // `NotePanel` keeps an inline label in the reader review title slot
@@ -513,6 +509,159 @@ function findRawActAssignments(
   return violations
 }
 
+function skipGenericArgs(code: string, start: number): number {
+  let i = start + 1
+  let angleDepth = 1
+  let braceDepth = 0
+  const templateDepths: number[] = []
+  while (i < code.length && angleDepth > 0) {
+    const litEnd = advanceLiteral(code, i, braceDepth, templateDepths)
+    if (litEnd !== undefined) {
+      i = litEnd
+      continue
+    }
+    const ch = code[i]
+    if (ch === '=' && code[i + 1] === '>') {
+      i += 2
+      continue
+    }
+    if (ch === '{') braceDepth += 1
+    else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1)
+    if (ch === '<') angleDepth += 1
+    else if (ch === '>') angleDepth -= 1
+    i += 1
+  }
+  return angleDepth === 0 ? i : -1
+}
+
+function parseCallArgs(code: string, openParen: number): string[] | undefined {
+  const args: string[] = []
+  let i = openParen + 1
+  let argStart = i
+  let depth = 1
+  let braceDepth = 0
+  const templateDepths: number[] = []
+  let prev = '('
+  while (i < code.length && depth > 0) {
+    const litEnd = advanceLiteral(code, i, braceDepth, templateDepths)
+    if (litEnd !== undefined) {
+      i = litEnd
+      prev = 'str'
+      continue
+    }
+    const ch = code[i]
+    if (ch === '/' && opensRegexAfter(prev)) {
+      i = scanRegex(code, i)
+      prev = 'str'
+      continue
+    }
+    if (ch === '=' && code[i + 1] === '>') {
+      prev = '=>'
+      i += 2
+      continue
+    }
+    if (ch === '{') braceDepth += 1
+    else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1)
+
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        args.push(code.slice(argStart, i).trim())
+        break
+      }
+    } else if (ch === ',' && depth === 1) {
+      args.push(code.slice(argStart, i).trim())
+      argStart = i + 1
+    }
+
+    if (IDENT_RE.test(ch)) {
+      WORD_RE.lastIndex = i
+      const word = WORD_RE.exec(code)
+      if (word !== null) {
+        prev = word[0]
+        i = WORD_RE.lastIndex
+        continue
+      }
+    }
+    if (!(ch <= ' ' || /\s/.test(ch))) prev = ch
+    i += 1
+  }
+  return depth === 0 ? args : undefined
+}
+
+function findMissingChunkGrounds(
+  path: string,
+  source: string,
+): { checked: number; violations: string[] } {
+  const code = stripComments(source)
+  let checked = 0
+  const violations: string[] = []
+  let i = 0
+  let prev = ''
+  let braceDepth = 0
+  const templateDepths: number[] = []
+
+  while (i < code.length) {
+    const litEnd = advanceLiteral(code, i, braceDepth, templateDepths)
+    if (litEnd !== undefined) {
+      i = litEnd
+      prev = 'str'
+      continue
+    }
+    const ch = code[i]
+    if (ch === '/' && opensRegexAfter(prev)) {
+      i = scanRegex(code, i)
+      prev = 'str'
+      continue
+    }
+    if (ch === '=' && code[i + 1] === '>') {
+      prev = '=>'
+      i += 2
+      continue
+    }
+    if (ch <= ' ' || /\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    if (IDENT_RE.test(ch)) {
+      WORD_RE.lastIndex = i
+      const word = WORD_RE.exec(code)
+      if (word !== null) {
+        if (word[0] === 'chunk' && prev !== '.' && prev !== 'function') {
+          let j = skipWs(code, WORD_RE.lastIndex)
+          if (code[j] === '<') {
+            j = skipGenericArgs(code, j)
+            if (j >= 0) j = skipWs(code, j)
+          }
+          if (j >= 0 && code[j] === '(') {
+            const args = parseCallArgs(code, j)
+            if (args !== undefined) {
+              checked += 1
+              if (args.length > 0 && args.at(-1) === '') args.pop()
+              if (args.length !== 3 || args.some((arg) => arg === '')) {
+                const line = lineNumberAt(code, i)
+                violations.push(
+                  `${path}:${line}: chunk(...) call without 3 explicit arguments`,
+                )
+              }
+            }
+          }
+        }
+        prev = word[0]
+        i = WORD_RE.lastIndex
+        continue
+      }
+    }
+    if (ch === '{') braceDepth += 1
+    else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1)
+    prev = ch
+    i += 1
+  }
+  return { checked, violations }
+}
+
 describe('steady guards', () => {
   const pageReads = extractPageReads(pageReadsSource)
 
@@ -701,5 +850,65 @@ describe('steady guards', () => {
       findRawActAssignments(path, source),
     )
     expect(violations).toEqual([])
+  })
+
+  it('Guard 4 flags 2-arg chunk calls (with or without generics or trailing commas) and passes 3-arg calls', () => {
+    expect(
+      findMissingChunkGrounds(
+        './routeChunks.ts',
+        [
+          "export const LazyA = chunk(() => import('./A'), PageNotLoaded)",
+          "export const LazyB = chunk<Props>(() => import('./B'), PageNotLoaded)",
+          'export const LazyC = chunk<ComponentProps<typeof C>>(',
+          "  () => import('./C'),",
+          '  PageNotLoaded,',
+          ')',
+          'export const LazyD = chunk(',
+          "  () => import('./D'),",
+          '  PageNotLoaded,',
+          ')',
+        ].join('\n'),
+      ),
+    ).toEqual({
+      checked: 4,
+      violations: [
+        './routeChunks.ts:1: chunk(...) call without 3 explicit arguments',
+        './routeChunks.ts:2: chunk(...) call without 3 explicit arguments',
+        './routeChunks.ts:3: chunk(...) call without 3 explicit arguments',
+        './routeChunks.ts:7: chunk(...) call without 3 explicit arguments',
+      ],
+    })
+
+    expect(
+      findMissingChunkGrounds(
+        './routeChunks.ts',
+        [
+          'function chunk<P extends object>(fetch: P, failed: P, Ground: P) {}',
+          "// chunk(() => import('./Commented'), PageNotLoaded)",
+          'const text = \'chunk(() => import("./Quoted"), PageNotLoaded)\'',
+          'other.chunk(a, b)',
+          'export const LazyE = chunk(',
+          "  () => import('./E'),",
+          '  PageNotLoaded,',
+          '  EGround,',
+          ')',
+          'export const LazyF = chunk<Props>(',
+          "  () => import('./F').then((m) => m.F),",
+          '  PageNotLoaded,',
+          '  FGround',
+          ')',
+        ].join('\n'),
+      ),
+    ).toEqual({ checked: 2, violations: [] })
+  })
+
+  it('Guard 4 enforces every chunk(...) call in routeChunks.ts specifies an explicit ground', () => {
+    expect(routeChunksSource.trim().length).toBeGreaterThan(0)
+    const result = findMissingChunkGrounds(
+      './routeChunks.ts',
+      routeChunksSource,
+    )
+    expect(result.checked).toBeGreaterThanOrEqual(7)
+    expect(result.violations).toEqual([])
   })
 })

@@ -1,9 +1,11 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as curation from '../src/curation'
+import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
+import { OPEN_PROPOSALS } from '../src/pageReads'
 import { Proposals } from '../src/Proposals'
 import { askScanFeed, useScanFeed } from '../src/scanFeed'
-import { InboxRefreshContext } from '../src/shell'
+import { usePage } from '../src/usePage'
 import { deferred, flush } from './support/async'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
@@ -143,6 +145,32 @@ function weakBox(host: HTMLElement): HTMLInputElement {
   return box
 }
 
+/** The state control's buttons, in order. */
+const stateButtons = (host: HTMLElement) => [
+  ...host.querySelectorAll<HTMLElement>('.proposal-states button.state'),
+]
+
+const stateButton = (host: HTMLElement, label: string): HTMLElement => {
+  const found = stateButtons(host).find((b) => b.textContent === label)
+  if (!found) throw new Error(`no state control labelled ${label}`)
+  return found
+}
+
+/** A sibling `OPEN_PROPOSALS` subscriber standing in for `Shell`'s badge. */
+function openCountBadge() {
+  function Badge() {
+    const {
+      answers: [openInbox],
+    } = usePage<[curation.Inbox]>([OPEN_PROPOSALS])
+    return (
+      <span data-testid="badge">
+        {openInbox === undefined ? '' : curation.inboxTotal(openInbox.counts)}
+      </span>
+    )
+  }
+  return <Badge />
+}
+
 /**
  * The filter object the most recent `listProposals` call carried.
  *
@@ -179,6 +207,37 @@ describe('Proposals', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('draws only the title until the first answer lands, and shows Loading… only after 200 ms', async () => {
+    vi.useFakeTimers()
+    const pending = deferred<curation.Inbox>()
+    vi.mocked(curation.listProposals).mockReturnValueOnce(pending.promise)
+
+    const host = mount(<Proposals />)
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals')
+    expect(host.querySelector('.proposal-tabs')).toBeNull()
+    expect(host.querySelector('ul.proposal-list')).toBeNull()
+    expect(host.querySelector('section.empty')).toBeNull()
+    expect(host.querySelector('[role="status"]')).toBeNull()
+
+    await act(async () => vi.advanceTimersByTimeAsync(WAIT_DRAWN_AFTER_MS - 1))
+    expect(host.querySelector('[role="status"]')).toBeNull()
+
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('Loading…')
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals')
+    expect(host.querySelector('.proposal-tabs')).toBeNull()
+    expect(host.querySelector('ul.proposal-list')).toBeNull()
+    expect(host.querySelector('section.empty')).toBeNull()
+
+    await flush(() =>
+      pending.resolve({ proposals: [proposal()], counts: { 'edition-of': 1 } }),
+    )
+    expect(host.querySelector('[role="status"]')).toBeNull()
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 open')
+    expect(host.querySelector('.proposal-tabs')).not.toBeNull()
+    expect(host.querySelector('ul.proposal-list')).not.toBeNull()
   })
 
   it('refresh preserves active draft', async () => {
@@ -591,16 +650,9 @@ describe('Proposals', () => {
 
   it('tells the chrome to re-count when a write moves the inbox', async () => {
     // **The sidebar's badge and this screen's header are the same number, on
-    // screen together.** `Shell` reads the count once when it mounts; a
-    // dismissal here re-reads the list but cannot reach that fetch, so
-    // without this the badge sits at 2 beside a header reading 1 until a
-    // navigation. `Shell.test.tsx` pins that the chrome *has* a count;
-    // nothing there can pin that a write on this screen moves it.
-    //
-    // Driven through a real dismissal rather than by calling `reload`
-    // directly: `reload` is also `Retry`'s handler, and a version that
-    // refreshed on Retry alone — the case where the count did not move —
-    // would pass a test that only pressed Retry.
+    // screen together.** `Shell` and this screen share `OPEN_PROPOSALS` in
+    // the read store, so dismissing a proposal invalidates and updates both
+    // without context plumbing.
     vi.mocked(curation.listProposals)
       .mockResolvedValueOnce({
         proposals: [proposal({ id: 1 }), proposal({ id: 2 })],
@@ -611,30 +663,26 @@ describe('Proposals', () => {
         counts: { 'edition-of': 1 },
       })
 
-    const recounts: number[] = []
     let host: HTMLElement | undefined
     await act(async () => {
       host = mount(
-        <InboxRefreshContext.Provider
-          value={() => {
-            recounts.push(1)
-          }}
-        >
+        <>
+          {openCountBadge()}
           <Proposals />
-        </InboxRefreshContext.Provider>,
+        </>,
       )
       await Promise.resolve()
       await Promise.resolve()
     })
     if (!host) throw new Error('nothing mounted')
 
-    expect(recounts).toHaveLength(1)
+    expect(host.querySelector('[data-testid="badge"]')?.textContent).toBe('2')
 
     const dismiss = host.querySelector('li button.dismiss')
     if (!dismiss) throw new Error('no dismiss control rendered')
     await click(dismiss)
 
-    expect(recounts).toHaveLength(2)
+    expect(host.querySelector('[data-testid="badge"]')?.textContent).toBe('1')
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 open')
   })
 
@@ -703,123 +751,72 @@ describe('Proposals', () => {
   })
 
   it('discards a stale response that lands after a newer filter change', async () => {
-    // `Proposals.tsx` guards its fetch effect with a `cancelled` flag for
-    // exactly this: a request that is no longer the current one must not
-    // overwrite what a later one already set. Every other test here awaits two
-    // microtask flushes between mount and the next assertion, which is enough
-    // time for vitest's default mocked-promise resolution to land in order —
-    // so none of them can tell "discards the stale one" apart from "the stale
-    // one just never arrived late enough to matter". This test controls both
-    // promises by hand and resolves them out of order on purpose.
-    let resolveFirst: ((inbox: curation.Inbox) => void) | undefined
-    let resolveSecond: ((inbox: curation.Inbox) => void) | undefined
+    const initial = deferred<curation.Inbox>()
+    const first = deferred<curation.Inbox>()
+    const second = deferred<curation.Inbox>()
     vi.mocked(curation.listProposals)
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveFirst = resolve
-          }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveSecond = resolve
-          }),
-      )
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
 
     const host = await settle()
-
-    // Nothing has answered yet, and this is the only test that looks at the
-    // screen in that state: an initial `proposals` or `counts` seeded with
-    // anything but empty would draw a row nobody asked for, and every other
-    // fixture here overwrites the seed before it is ever read.
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals')
     expect(host.querySelectorAll('li')).toHaveLength(0)
-    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 0 open')
+    expect(host.querySelector('.proposal-tabs')).toBeNull()
 
-    const weakButton = weakBox(host)
-    // Triggers the second, current request — the effect's dependency
-    // (`showWeak`) changed, which cancels the first and starts this one.
-    await act(async () => {
-      weakButton.click()
-      await Promise.resolve()
-    })
-    if (!resolveSecond) throw new Error('the second request never started')
+    await flush(() => initial.resolve({ proposals: [], counts: {} }))
 
-    // The current request settles first...
-    await act(async () => {
-      resolveSecond?.({
-        proposals: [proposal({ id: 2 })],
+    await click(weakBox(host))
+    await click(stateButton(host, 'Dismissed'))
+
+    await flush(() =>
+      second.resolve({
+        proposals: [proposal({ id: 2, state: 'dismissed' })],
         counts: { 'edition-of': 1 },
-      })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    expect(host.textContent).toContain('1 open')
+      }),
+    )
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 dismissed')
 
-    // ...then the stale one, from before the filter changed, lands late.
-    // Without the cancelled guard this overwrites the correct, current state
-    // with an answer to a question the screen is no longer asking.
-    await act(async () => {
-      resolveFirst?.({
+    await flush(() =>
+      first.resolve({
         proposals: [proposal({ id: 1 }), proposal({ id: 99 })],
         counts: { 'edition-of': 2 },
-      })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    expect(host.textContent).toContain('1 open')
+      }),
+    )
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 dismissed')
     expect(host.querySelectorAll('li')).toHaveLength(1)
   })
 
   it('discards a stale rejection that lands after a newer request already succeeded', async () => {
-    // The `catch` side of the same guard the resolve-path test above pins.
-    // `.then` and `.catch` each carry their own `if (cancelled) return`, and
-    // that test does not reach the `.catch` one.
-    let rejectFirst: ((err: unknown) => void) | undefined
-    let resolveSecond: ((inbox: curation.Inbox) => void) | undefined
+    const initial = deferred<curation.Inbox>()
+    const first = deferred<curation.Inbox>()
+    const second = deferred<curation.Inbox>()
     vi.mocked(curation.listProposals)
-      .mockImplementationOnce(
-        () =>
-          new Promise((_resolve, reject) => {
-            rejectFirst = reject
-          }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveSecond = resolve
-          }),
-      )
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
 
     const host = await settle()
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals')
+    expect(host.querySelectorAll('li')).toHaveLength(0)
+    expect(host.querySelector('.proposal-tabs')).toBeNull()
 
-    const weakButton = weakBox(host)
-    await act(async () => {
-      weakButton.click()
-      await Promise.resolve()
-    })
-    if (!resolveSecond) throw new Error('the second request never started')
+    await flush(() => initial.resolve({ proposals: [], counts: {} }))
 
-    await act(async () => {
-      resolveSecond?.({
-        proposals: [proposal({ id: 2 })],
+    await click(weakBox(host))
+    await click(stateButton(host, 'Dismissed'))
+
+    await flush(() =>
+      second.resolve({
+        proposals: [proposal({ id: 2, state: 'dismissed' })],
         counts: { 'edition-of': 1 },
-      })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+      }),
+    )
     expect(host.querySelector('[role="alert"]')).toBeNull()
 
-    // The stale request's rejection lands after the current one already
-    // succeeded. Without the `.catch` side of the cancelled guard, this
-    // paints a failure banner over a screen that just loaded correctly.
-    await act(async () => {
-      rejectFirst?.(new Error('/api/library/proposals: 500'))
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+    await flush(() => first.reject(new Error('/api/library/proposals: 500')))
     expect(host.querySelector('[role="alert"]')).toBeNull()
-    expect(host.textContent).toContain('1 open')
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 dismissed')
   })
 
   it('says so when the inbox cannot be read', async () => {
@@ -835,6 +832,41 @@ describe('Proposals', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(
       '/api/library/proposals: 500',
     )
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals')
+    expect(host.querySelector('.proposal-tabs')).toBeNull()
+    expect(host.querySelector('ul.proposal-list')).toBeNull()
+    expect(host.querySelector('section.empty')).toBeNull()
+  })
+
+  it('keeps the settled list on screen beside an alert when switching filters fails, and clears it on return', async () => {
+    vi.mocked(curation.listProposals).mockImplementation(
+      async (filter = {}) => {
+        if (filter.state === 'dismissed') {
+          throw new Error('/api/library/proposals: 500')
+        }
+        return {
+          proposals: [proposal({ id: 1 }), proposal({ id: 2 })],
+          counts: { 'edition-of': 2 },
+        }
+      },
+    )
+    const host = await settle()
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 2 open')
+    expect(host.querySelectorAll('li')).toHaveLength(2)
+
+    await click(stateButton(host, 'Dismissed'))
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      '/api/library/proposals: 500',
+    )
+    expect(host.querySelector('button.retry')).not.toBeNull()
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 2 open')
+    expect(host.querySelectorAll('li')).toHaveLength(2)
+
+    await click(stateButton(host, 'Open'))
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(host.querySelector('button.retry')).toBeNull()
+    expect(host.querySelector('h1')?.textContent).toBe('Proposals, 2 open')
+    expect(host.querySelectorAll('li')).toHaveLength(2)
   })
 
   /**
@@ -1000,16 +1032,6 @@ describe('Proposals', () => {
     expect(labels()).toEqual(['All 2', 'Edition Of 2'])
     expect(host.querySelector('section.empty')).toBe(null)
   })
-  /** The state control's buttons, in order. */
-  const stateButtons = (host: HTMLElement) => [
-    ...host.querySelectorAll<HTMLElement>('.proposal-states button.state'),
-  ]
-  const stateButton = (host: HTMLElement, label: string): HTMLElement => {
-    const found = stateButtons(host).find((b) => b.textContent === label)
-    if (!found) throw new Error(`no state control labelled ${label}`)
-    return found
-  }
-
   it('asks for each state through its own control, keeping the kind and the threshold (O72)', async () => {
     // Spec C3 §4: accepted and dismissed proposals "stay listed under their
     // own filters". Every control is pressed, and the whole filter object is
@@ -1151,6 +1173,7 @@ describe('Proposals', () => {
     // looking and hide the rest of the dismissals they were reading — so the
     // second request's state is asserted, not only that there was one.
     let dismissed = [4, 5]
+    let open = 0
     vi.mocked(curation.listProposals).mockImplementation(
       async (filter = {}): Promise<curation.Inbox> =>
         filter.state === 'dismissed'
@@ -1163,28 +1186,29 @@ describe('Proposals', () => {
                   ? {}
                   : { 'edition-of': dismissed.length },
             }
-          : { proposals: [], counts: {} },
+          : {
+              proposals: [],
+              counts: open === 0 ? {} : { 'edition-of': open },
+            },
     )
     vi.mocked(curation.reopenProposal).mockImplementation(async (id) => {
       dismissed = dismissed.filter((d) => d !== id)
+      open += 1
     })
 
-    const recounts: number[] = []
     let host: HTMLElement | undefined
     await act(async () => {
       host = mount(
-        <InboxRefreshContext.Provider
-          value={() => {
-            recounts.push(1)
-          }}
-        >
+        <>
+          {openCountBadge()}
           <Proposals />
-        </InboxRefreshContext.Provider>,
+        </>,
       )
       await Promise.resolve()
       await Promise.resolve()
     })
     if (!host) throw new Error('nothing mounted')
+    expect(host.querySelector('[data-testid="badge"]')?.textContent).toBe('0')
 
     await click(stateButton(host, 'Dismissed'))
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 2 dismissed')
@@ -1195,19 +1219,15 @@ describe('Proposals', () => {
     await click(reopen)
 
     expect(curation.reopenProposal).toHaveBeenCalledWith(4)
-    expect(vi.mocked(curation.listProposals).mock.calls.length).toBe(calls + 1)
-    expect(lastCall().state).toBe('dismissed')
+    const callsAfter = vi.mocked(curation.listProposals).mock.calls.slice(calls)
+    expect(callsAfter.map(([filter]) => filter?.state)).toEqual([
+      'dismissed',
+      'open',
+    ])
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 1 dismissed')
-    expect(recounts).toHaveLength(2)
+    expect(host.querySelector('[data-testid="badge"]')?.textContent).toBe('1')
   })
   it('heads the list with the state it was fetched for, while the next list is on its way', async () => {
-    // Held, not resolved at once: the header, the counts and the empty
-    // state all describe one answer, and the window between pressing a
-    // state and its answer landing is where reading the pressed control
-    // instead would draw "2 dismissed" over two open rows. Both directions,
-    // so the empty state is watched in that window too — choosing its words
-    // from the pressed control would say "Nothing to answer" over an empty
-    // dismissed list.
     const held: Array<(inbox: curation.Inbox) => void> = []
     let first = true
     vi.mocked(curation.listProposals).mockImplementation(() => {
@@ -1237,30 +1257,119 @@ describe('Proposals', () => {
     expect(header()).toBe('Proposals, 2 open')
     expect(host.querySelectorAll('li')).toHaveLength(2)
 
-    await act(async () => {
-      held[0]?.({ proposals: [], counts: {} })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+    await flush(() => held[0]?.({ proposals: [], counts: {} }))
     expect(header()).toBe('Proposals, 0 dismissed')
     expect(empty()).toContain('Nothing dismissed')
+
+    await click(stateButton(host, 'Accepted'))
+    expect(pressed()).toEqual(['Accepted'])
+    expect(lastCall().state).toBe('accepted')
+    expect(header()).toBe('Proposals, 0 dismissed')
+    expect(empty()).toContain('Nothing dismissed')
+    expect(empty()).not.toContain('Nothing accepted')
+    expect(empty()).not.toContain('Nothing to answer')
+
+    await flush(() => held[1]?.({ proposals: [], counts: {} }))
+    expect(header()).toBe('Proposals, 0 accepted')
 
     await click(stateButton(host, 'Open'))
     expect(pressed()).toEqual(['Open'])
-    expect(header()).toBe('Proposals, 0 dismissed')
-    expect(empty()).toContain('Nothing dismissed')
-    expect(empty()).not.toContain('Nothing to answer')
-
-    await act(async () => {
-      held[1]?.({
-        proposals: [proposal({ id: 1 }), proposal({ id: 2 })],
-        counts: { 'edition-of': 2 },
-      })
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+    expect(lastCall().state).toBe('open')
+    expect(held).toHaveLength(3)
     expect(header()).toBe('Proposals, 2 open')
+    expect(host.querySelectorAll('li')).toHaveLength(2)
     expect(host.querySelector('section.empty')).toBeNull()
+
+    await flush(() =>
+      held[2]?.({
+        proposals: [proposal({ id: 1 })],
+        counts: { 'edition-of': 1 },
+      }),
+    )
+    expect(header()).toBe('Proposals, 1 open')
+    expect(host.querySelectorAll('li')).toHaveLength(1)
+  })
+
+  it('keeps settled empty-state copy steady while weak-toggle or kind filters are in flight', async () => {
+    let weakPending: ((inbox: curation.Inbox) => void) | undefined
+    let allPending: ((inbox: curation.Inbox) => void) | undefined
+    let calls = 0
+    vi.mocked(curation.listProposals).mockImplementation((filter = {}) => {
+      calls += 1
+      if (calls === 1) {
+        return Promise.resolve({ proposals: [], counts: {} })
+      }
+      if (filter.min_score === 0 && filter.kind === undefined && calls === 2) {
+        return new Promise<curation.Inbox>((resolve) => {
+          weakPending = resolve
+        })
+      }
+      if (filter.kind === 'same-series') {
+        return Promise.resolve({
+          proposals: [],
+          counts: { 'edition-of': 1 },
+        })
+      }
+      if (filter.state === 'dismissed' && filter.kind === undefined) {
+        return new Promise<curation.Inbox>((resolve) => {
+          allPending = resolve
+        })
+      }
+      return Promise.resolve({
+        proposals: [proposal({ id: 1, kind: 'edition-of' })],
+        counts: { 'edition-of': 1 },
+      })
+    })
+
+    const host = await settle()
+    const emptyText = () => host.querySelector('section.empty')?.textContent
+    expect(emptyText()).toContain('Nothing is open above the score threshold.')
+
+    // Checking "Show weak proposals" while empty keeps inbox-weak-hidden until min_score=0 settles.
+    await click(weakBox(host))
+    expect(weakBox(host).checked).toBe(true)
+    expect(emptyText()).toContain('Nothing is open above the score threshold.')
+    expect(emptyText()).not.toContain('Every proposal this library has raised')
+
+    await flush(() =>
+      weakPending?.({
+        proposals: [
+          proposal({ id: 1, kind: 'edition-of' }),
+          proposal({ id: 2, kind: 'same-series' }),
+        ],
+        counts: { 'edition-of': 1, 'same-series': 1 },
+      }),
+    )
+    expect(host.querySelectorAll('li')).toHaveLength(2)
+
+    const sameSeriesTab = [
+      ...host.querySelectorAll<HTMLElement>('.proposal-tabs button.tab'),
+    ].find((b) => b.textContent?.startsWith('Same Series'))
+    if (!sameSeriesTab) throw new Error('no Same Series tab')
+    await click(sameSeriesTab)
+    expect(emptyText()).toContain('No Same Series proposal is waiting')
+
+    // Switch to Dismissed while Same Series is selected so All for Dismissed is cold,
+    // then click All and hold its response: EmptyState must keep naming Same Series.
+    await click(stateButton(host, 'Dismissed'))
+    expect(emptyText()).toContain('No Same Series proposal has been dismissed.')
+
+    const allTab = host.querySelector<HTMLElement>('.proposal-tabs button.tab')
+    if (!allTab) throw new Error('no All tab')
+    await click(allTab)
+    expect(emptyText()).toContain('No Same Series proposal has been dismissed.')
+    expect(emptyText()).not.toContain('No proposal in this library has been')
+
+    await flush(() =>
+      allPending?.({
+        proposals: [
+          proposal({ id: 1, kind: 'edition-of', state: 'dismissed' }),
+        ],
+        counts: { 'edition-of': 1 },
+      }),
+    )
+    expect(host.querySelector('section.empty')).toBeNull()
+    expect(host.querySelectorAll('li')).toHaveLength(1)
   })
 
   it('names its two filter rows as two groups — O156', async () => {

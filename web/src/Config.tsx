@@ -25,7 +25,7 @@
  */
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router'
 import { Backup } from './Backup.tsx'
-import { TABS } from './config'
+import { activeConfigTab, TABS } from './config'
 import { RuleEditor } from './RuleEditor'
 import { Libraries } from './Libraries.tsx'
 import { SplitEditions } from './SplitEditions.tsx'
@@ -44,13 +44,8 @@ const SCREENS: Record<string, React.ReactNode> = {
 export function Config() {
   // O173: the tab names itself after the configuration tab it shows. A path
   // naming no tab is redirected below, and the title says the app's name
-  // alone until then. Case folded, as the router matches paths.
-  const at = useLocation().pathname.toLowerCase()
-  const under = (path: string) =>
-    at === `/config/${path}` || at.startsWith(`/config/${path}/`)
-  const shown = TABS.find(
-    (tab) => under(tab.path) || (tab.make !== undefined && under(tab.make)),
-  )
+  // alone until then.
+  const shown = activeConfigTab(useLocation().pathname)
   useDocumentTitle(shown?.label)
   return (
     <div className="config">

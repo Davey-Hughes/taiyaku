@@ -293,6 +293,51 @@ describe('RuleEditor', () => {
     expect(report?.parentElement?.className).toContain('rule-editor')
   })
 
+  it('orders actions and save summary before Preview so preview expansion causes zero layout shift', async () => {
+    const host = await render()
+    await clickText(host, 'Save')
+
+    const editor = host.querySelector('section.rule-editor')
+    const panes = host.querySelector('.editor-panes')
+    const actions = host.querySelector('.editor-actions')
+    const saved = host.querySelector('p.saved')
+    const report = host.querySelector('details.save-derive')
+    const previewSection = host
+      .querySelector('.preview')
+      ?.closest('.settings-section')
+
+    expect(editor).not.toBeNull()
+    expect(panes).not.toBeNull()
+    expect(actions).not.toBeNull()
+    expect(saved).not.toBeNull()
+    expect(report).not.toBeNull()
+    expect(previewSection).not.toBeNull()
+
+    expect(saved?.parentElement).toBe(editor)
+    expect(report?.parentElement).toBe(editor)
+
+    expect(
+      panes!.compareDocumentPosition(actions!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      actions!.compareDocumentPosition(saved!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      actions!.compareDocumentPosition(report!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      saved!.compareDocumentPosition(previewSection!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      report!.compareDocumentPosition(previewSection!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
   it('previews on selecting a different rule', async () => {
     // `rows` is scoped to `selected`, so changing which rule is open is the
     // only way to populate Matched files and Provenance for it — and it is one

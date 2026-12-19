@@ -995,7 +995,7 @@ describe('the headings of the Configuration pages, in Chromium’s own tree', ()
   })
 
   it('reads a save’s re-derive report beside the preview, beneath Rules', async () => {
-    // The report is drawn after the preview's box, not in it, so it is not
+    // The report is drawn before the preview's box, not in it, so it is not
     // read as one of the preview's parts.
     answerPages()
     const host = await shown(configAt('/config/rules'))
@@ -1010,12 +1010,12 @@ describe('the headings of the Configuration pages, in Chromium’s own tree', ()
     expect(await treeOf(['heading'])).toEqual([
       { role: 'heading', name: 'Configuration', level: 1 },
       { role: 'heading', name: 'Rules', level: 2 },
-      { role: 'heading', name: 'Preview', level: 3 },
       {
         role: 'heading',
         name: 'What derivation made of every library',
         level: 3,
       },
+      { role: 'heading', name: 'Preview', level: 3 },
     ])
   })
 })

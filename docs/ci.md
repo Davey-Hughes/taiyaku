@@ -1419,18 +1419,16 @@ at its far edge.
 
 Because CI runs `node` and `jsdom` without Playwright, visual stability checks
 split across two halves (`docs/superpowers/specs/2026-12-17-web-flash-prevention-design.md`
-§5.1):
+§5.1–§5.2):
 
 - **The `node` CI half: `web/tests/steadyGuards.test.ts`** loads `web/src/**/*.tsx`
   and `web/tests/**/*.{ts,tsx}` as raw text via `import.meta.glob`, strips
   comments while preserving strings, template literals, regexes, and escapes,
-  and enforces three structural rules on every push:
+  and enforces four structural rules on every push:
   1. **Store-managed page reads:** parses `web/src/pageReads.ts` to find every
-     client reader wrapped inside `read(...)`, and fails if any top-level route
-     screen or `Shell.tsx` imports one (named, aliased, or via namespace) or
-     calls bare `fetch(` directly (`Proposals.tsx` and `Shell.tsx` carry
-     explicit `listProposals` allowlist entries until they move onto `usePage`
-     in §5.2).
+     client reader wrapped inside `read(...)`, and fails if any of the 11 route
+     screens or `Shell.tsx` imports one (named, aliased, or via namespace) or
+     calls bare `fetch(` directly (`ALLOWED_DIRECT_READS` is empty).
   2. **Gated wait copy:** fails on any `Loading…` literal outside
      `settingsLayout.tsx`'s `PageLoading`, `WaitWords.tsx`,
      `VolumeBoundaryBanner.tsx`, and the `NotePanel.tsx` allowlist entry.
@@ -1440,6 +1438,10 @@ split across two halves (`docs/superpowers/specs/2026-12-17-web-flash-prevention
      `web/tests/support/act.test.tsx`, and `web/tests/steadyGuards.test.ts`;
      callers use `withoutAct` (`tests/support/act.ts`) or `byHand`
      (`tests/support/byHand.ts`).
+  4. **Explicit lazy chunk grounds:** fails on any `chunk(...)` call in
+     `web/src/routeChunks.ts` without all three explicit arguments so every
+     lazy screen provides a `Ground` component from `web/src/routeGrounds.tsx`
+     before its chunk lands.
 - **The local Chromium probe: `web/tests/support/steady.ts`** drives real
   renders outside `act()` via `withoutAct` while sampling frames (`rAF` or
   `motion.ts`'s `eachFrame`), optional DOM mutations (`wait.ts`'s `watchDrawn`),
@@ -1449,7 +1451,14 @@ split across two halves (`docs/superpowers/specs/2026-12-17-web-flash-prevention
   Vitest Browser Mode runs inside an iframe where Chromium reports
   `hadRecentInput: false` on `layout-shift` entries even after user clicks, so
   tests measuring intentional click-induced insertions pass `observeShifts: false`
-  or begin observing after the click.
+  or begin observing after the click. `web/tests/routeStability.browser.test.tsx`
+  drives this probe parametrically across all 11 top-level shell routes
+  (checked for completeness against `Routes.tsx` and `config.ts`'s `TABS`),
+  verifying chunk-held grounds and `<= 0.5 px` header/nav geometry swaps on all
+  5 lazy shell routes, fast (`< 200 ms`) and slow (`> 200 ms`) first visits with
+  held cover images (`servedImages`) and delayed `/config/rules` previews
+  (`CLS <= 0.001`), warm `reads.ts` revisits (`CLS === 0`), and `Proposals`
+  filter switches without `EmptyState`, `Loading…`, or zero-count flashes.
 
 ## The one documentation claim a gate can check
 

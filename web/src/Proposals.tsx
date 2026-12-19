@@ -63,21 +63,17 @@
  * for siblings. The whole line is not clickable; the disclosure button is,
  * and it carries the `aria-expanded` that names what it does.
  *
- * **`reloads` is a dependency and nothing else.** Accepting or dismissing a
- * proposal changes both the list and the counts, and neither would move until
- * a filter was touched if the effect only watched the filters. Bumping the
- * counter re-runs the fetch with the filters unchanged; `reload` is what each
- * row is handed as `onChanged`, and the failure banner's Retry is its other
- * caller.
+ * **`reload` invalidates every proposals read in the shared store.**
+ * Accepting, dismissing, or reopening a proposal changes both this list and
+ * Shell's open count (`OPEN_PROPOSALS`), and may make cached tabs stale; `reload`
+ * is what each row is handed as `onChanged`, and the failure banner's Retry is
+ * its other caller.
  *
- * **The list, the counts and the state they were asked for are one piece of
- * state, `undefined` until the first answer lands.** They arrive in one
- * response and describe one moment, so holding them apart lets them be set
- * apart; and an `[]`/`{}` pair cannot be told from an inbox that answered
- * with nothing in it, which is exactly the distinction the empty state below
- * rests on. `searchHits.ts`'s `hits` and `Library.tsx`'s `gridData` are the
- * same shape for the same reason: neither draws an empty state until it has
- * heard back.
+ * **The list, the counts and the state they were asked for arrive together.**
+ * Until the first answer settles, only the page heading and gated loading
+ * indicator render, and a first-load failure renders no empty tabs or zero
+ * counts beside it; once settled, switching filters keeps the last settled
+ * inbox on screen via `usePage`'s `keepPrevious` until the next filter settles.
  *
  * **A kind with nothing open is absent from `counts`, not zero**, because
  * `counts` comes from a SQL `GROUP BY`. Answering the last proposal of the
@@ -102,22 +98,21 @@ import {
   type Inbox,
   inboxTotal,
   kindLabel,
-  listProposals,
   PROPOSAL_STATES,
   type ProposalState,
   retryProposalUpdate,
 } from './curation'
 import { EmptyState } from './EmptyState'
 import { useGate } from './gate'
+import { PROPOSALS_PREFIX, proposalFilterOf, proposalsRead } from './pageReads'
 import { ProposalRow } from './ProposalRow'
+import { invalidate, readsUnder } from './reads'
 import { askScanFeed, type Batch, onScanEnd } from './scanFeed'
-import {
-  ProposalProcessingContext,
-  proposalReportKey,
-  useInboxRefresh,
-} from './shell'
+import { PageLoading } from './settingsLayout'
+import { ProposalProcessingContext, proposalReportKey } from './shell'
 import { messageOf } from './message'
 import { useDocumentTitle } from './title'
+import { usePage } from './usePage'
 
 export function Proposals() {
   useDocumentTitle('Proposals')
@@ -134,73 +129,75 @@ export function Proposals() {
 function ProposalInbox() {
   const processing = useContext(ProposalProcessingContext)
   const reportRef = useRef<HTMLElement>(null)
-  const [loaded, setLoaded] = useState<
-    { inbox: Inbox; state: ProposalState } | undefined
-  >()
   const [state, setState] = useState<ProposalState>('open')
   const [kind, setKind] = useState<string | undefined>(undefined)
   const [showWeak, setShowWeak] = useState(false)
   const [expanded, setExpanded] = useState<number | null>(null)
-  const [failure, setFailure] = useState<string | undefined>()
-  const [reloads, setReloads] = useState(0)
   const [libraryRevision, setLibraryRevision] = useState(0)
 
-  // The badge uses its own score threshold, so ask Shell to reconcile it
-  // on entry and after a decision rather than using the list's filtered count.
-  const refreshInbox = useInboxRefresh()
-  useEffect(() => {
-    refreshInbox()
-  }, [refreshInbox])
+  const currentRead = proposalsRead({
+    state,
+    kind,
+    min_score: showWeak ? 0 : INBOX_MIN_SCORE,
+  })
+  const {
+    ready,
+    answers: [inbox],
+    failures: [readFailure],
+    addresses,
+    loadingDrawn,
+  } = usePage<[Inbox]>([currentRead], { keepPrevious: true })
+
+  useEffect(() => onScanEnd(() => setLibraryRevision((r) => r + 1)), [])
 
   /** Ask the server the same question again — see this file's doc comment. */
   const reload = () => {
-    refreshInbox()
-    setReloads((n) => n + 1)
+    void invalidate(currentRead, ...readsUnder(PROPOSALS_PREFIX))
   }
 
-  // `hooks.ts`'s `useScrollToCurrent` carries the same suppression for the
-  // same shape: a dependency the body never reads, listed because its
-  // *change* is the signal.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `reloads` is a trigger, not a closure read — the body reads only `state`, `kind` and `showWeak`. Removing it, which is what this rule suggests, would leave an accept, a dismiss or a reopen showing a stale list until a filter was touched.
-  useEffect(() => {
-    let cancelled = false
-    let latest = 0
-    const readInbox = () => {
-      const request = ++latest
-      listProposals({
-        state,
-        kind,
-        min_score: showWeak ? 0 : INBOX_MIN_SCORE,
-      })
-        .then((next) => {
-          if (cancelled || request !== latest) return
-          setLoaded({ inbox: next, state })
-          setExpanded((id) =>
-            next.proposals.some((proposal) => proposal.id === id) ? id : null,
-          )
-          setFailure(undefined)
-        })
-        .catch((err: unknown) => {
-          if (cancelled || request !== latest) return
-          setFailure(messageOf(err))
-        })
-    }
-    const stop = onScanEnd(() => {
-      setLibraryRevision((revision) => revision + 1)
-      readInbox()
-    })
-    readInbox()
-    return () => {
-      cancelled = true
-      stop()
-    }
-  }, [state, kind, showWeak, reloads])
+  if (
+    inbox !== undefined &&
+    expanded !== null &&
+    !inbox.proposals.some((p) => p.id === expanded)
+  ) {
+    setExpanded(null)
+  }
 
-  const inbox = loaded?.inbox
+  if (!ready) {
+    return (
+      <div className="proposals">
+        <h1>Proposals</h1>
+        <PageLoading drawn={loadingDrawn} />
+      </div>
+    )
+  }
+
+  const failure = readFailure === undefined ? undefined : messageOf(readFailure)
+  const failureBanner = failure !== undefined && (
+    <div className="failure">
+      <p role="alert">{failure}</p>
+      <button type="button" className="retry" onClick={reload}>
+        Retry
+      </button>
+    </div>
+  )
+
+  if (inbox === undefined) {
+    return (
+      <div className="proposals">
+        <h1>Proposals</h1>
+        {failureBanner}
+      </div>
+    )
+  }
+
   // What the list on screen answers — see this file's doc comment.
-  const shown = loaded?.state ?? state
-  const proposals = inbox?.proposals ?? []
-  const counts = inbox?.counts ?? {}
+  const shownFilter = proposalFilterOf(addresses[0])
+  const shown = shownFilter?.state ?? state
+  const shownKind = shownFilter !== undefined ? shownFilter.kind : kind
+  const shownWeak = shownFilter !== undefined ? shownFilter.showWeak : showWeak
+  const proposals = inbox.proposals
+  const counts = inbox.counts
   const total = inboxTotal(counts)
 
   // The selected kind keeps its tab even once its last proposal is answered
@@ -225,14 +222,7 @@ function ProposalInbox() {
         <span className="visually-hidden">Proposals, </span>
         {total} {shown}
       </h1>
-      {failure !== undefined && (
-        <div className="failure">
-          <p role="alert">{failure}</p>
-          <button type="button" className="retry" onClick={reload}>
-            Retry
-          </button>
-        </div>
-      )}
+      {failureBanner}
       {/* The three states, as C3 §4's "their own filters". A row of its own
           because a state and a kind are two filters, not two values of one —
           and pills rather than tabs because it is the coarser of the two
@@ -282,7 +272,7 @@ function ProposalInbox() {
           It also takes a coupling out of `EmptyState`. That component names
           "Show weak proposals" in its copy, and the two would agree only
           because the branches happen to line up: `inbox-weak-hidden` and
-          `decided-weak-hidden` are chosen on `!showWeak` below, which is
+          `decided-weak-hidden` are chosen on `!shownWeak` below, which is
           exactly when a flipping label would read "Show". An unconditional
           label stays true however those branches move later. */}
       <div className="checks weak-check">
@@ -305,22 +295,22 @@ function ProposalInbox() {
           View update report
         </button>
       </div>
-      {inbox !== undefined && proposals.length === 0 ? (
+      {proposals.length === 0 ? (
         <EmptyState
           kind={
             shown === 'open'
-              ? kind !== undefined && total > 0
+              ? shownKind !== undefined && total > 0
                 ? 'kind-answered'
-                : showWeak
+                : shownWeak
                   ? 'inbox-clear'
                   : 'inbox-weak-hidden'
-              : kind !== undefined && total > 0
+              : shownKind !== undefined && total > 0
                 ? 'decided-kind-none'
-                : showWeak
+                : shownWeak
                   ? 'decided-none'
                   : 'decided-weak-hidden'
           }
-          label={kind === undefined ? undefined : kindLabel(kind)}
+          label={shownKind === undefined ? undefined : kindLabel(shownKind)}
           decided={shown === 'open' ? undefined : shown}
         />
       ) : (

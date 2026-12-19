@@ -200,8 +200,12 @@ const queryString = (filter: ProposalsFilter): string => {
   return parts.length === 0 ? '' : `?${parts.join('&')}`
 }
 
+export function proposalsAddress(filter: ProposalsFilter = {}): string {
+  return `/api/library/proposals${queryString(filter)}`
+}
+
 export const listProposals = (filter: ProposalsFilter = {}) =>
-  getJson<Inbox>(`/api/library/proposals${queryString(filter)}`)
+  getJson<Inbox>(proposalsAddress(filter))
 
 /**
  * §6.1's score threshold, as the inbox arrives at it.

@@ -50,6 +50,15 @@ import {
   subscribe,
 } from './reads'
 
+export interface UsePageOptions {
+  readonly arrival?: PreparedReads
+  /**
+   * Keep returning the last settled answers and addresses while a new
+   * address set loads or settles with no answer, instead of dropping `ready`.
+   */
+  readonly keepPrevious?: boolean
+}
+
 export interface Page<T extends readonly unknown[]> {
   /**
    * The body may be drawn: on arrival every read answered and none stale,
@@ -63,12 +72,55 @@ export interface Page<T extends readonly unknown[]> {
    * has settled; `undefined` before that, whatever the store keeps.
    */
   readonly failures: { readonly [K in keyof T]: unknown }
+  /**
+   * Each slot's address, matching `answers` (which stays on the previous
+   * settled set while `keepPrevious` holds it).
+   */
+  readonly addresses: readonly (string | undefined)[]
   /** `useDrawnWait(!ready)`. */
   readonly loadingDrawn: boolean
 }
 
 type Reads = readonly (Read<unknown> | undefined)[]
 type Entries = readonly (Entry<unknown> | undefined)[]
+
+interface KeptSnapshot {
+  readonly key: string
+  readonly answers: readonly unknown[]
+  readonly addresses: readonly (string | undefined)[]
+  readonly failures: readonly unknown[]
+}
+
+function isPreparedReads(
+  options: PreparedReads | UsePageOptions,
+): options is PreparedReads {
+  return options instanceof Map
+}
+
+function resolveOptions(options: PreparedReads | UsePageOptions | undefined): {
+  readonly arrival: PreparedReads | undefined
+  readonly keepPrevious: boolean
+} {
+  if (options === undefined) return { arrival: undefined, keepPrevious: false }
+  if (isPreparedReads(options)) return { arrival: options, keepPrevious: false }
+  return {
+    arrival: options.arrival,
+    keepPrevious: options.keepPrevious ?? false,
+  }
+}
+
+function snapshotOf(
+  key: string,
+  answers: readonly unknown[],
+  addresses: readonly (string | undefined)[],
+): KeptSnapshot {
+  return {
+    key,
+    answers,
+    addresses,
+    failures: answers.map(() => undefined),
+  }
+}
 
 /** The initial document's entries, independent of the live tab's store. */
 export const DocumentReads = createContext<PreparedReads | undefined>(undefined)
@@ -102,18 +154,25 @@ function addressesIn(key: string): Set<string> {
  */
 export function usePage<T extends readonly unknown[]>(
   reads: { readonly [K in keyof T]: Read<T[K]> | undefined } | readonly [],
-  arrival?: PreparedReads,
+  options?: PreparedReads | UsePageOptions,
 ): Page<T> {
+  const { arrival, keepPrevious } = resolveOptions(options)
   const list = reads as Reads
   const key = keyOf(list)
+  const named = useMemo(() => JSON.parse(key) as (string | null)[], [key])
   const documentReads = useContext(DocumentReads)
   const prepared = arrival ?? documentReads
-  const serverEntries = useMemo(() => {
-    const named = JSON.parse(key) as (string | null)[]
-    return named.map((address) =>
-      address === null ? undefined : documentReads?.get(address),
-    )
-  }, [key, documentReads])
+  const serverEntries = useMemo(
+    () =>
+      named.map((address) =>
+        address === null ? undefined : documentReads?.get(address),
+      ),
+    [named, documentReads],
+  )
+  const currentAddresses = useMemo(
+    () => named.map((address) => (address === null ? undefined : address)),
+    [named],
+  )
 
   const subscribeAll = useCallback(
     (changed: () => void) => {
@@ -231,12 +290,10 @@ export function usePage<T extends readonly unknown[]>(
     setHeld({ key, ready: settledNow })
   }
   const ready = settledNow || (held.key === key && held.ready)
-  const loadingDrawn = useDrawnWait(!ready)
 
   const answers = useMemo(() => entries.map((e) => e?.answer), [entries])
   // biome-ignore lint/correctness/useExhaustiveDependencies: `settles` is a trigger: a settle adds to `settled`, a ref, and draws the page again to hand over the failure it left.
   const failures = useMemo(() => {
-    const named = JSON.parse(key) as (string | null)[]
     return entries.map((e, i) => {
       const address = named[i]
       return address !== null &&
@@ -244,11 +301,51 @@ export function usePage<T extends readonly unknown[]>(
         ? e?.failure
         : undefined
     })
-  }, [entries, key, prepared, settles])
+  }, [entries, named, prepared, settles])
+
+  const hasAnswers =
+    list.length > 0 && settledNow && answers.every((a) => a !== undefined)
+  const [kept, setKept] = useState<KeptSnapshot | undefined>(() =>
+    keepPrevious && hasAnswers
+      ? snapshotOf(key, answers, currentAddresses)
+      : undefined,
+  )
+  if (keepPrevious && list.length === 0 && kept !== undefined) {
+    setKept(undefined)
+  } else if (
+    keepPrevious &&
+    hasAnswers &&
+    (kept?.key !== key || kept.answers !== answers)
+  ) {
+    setKept(snapshotOf(key, answers, currentAddresses))
+  }
+
+  const effectiveReady = ready || (keepPrevious && kept !== undefined)
+  const loadingDrawn = useDrawnWait(!effectiveReady)
+
+  if (
+    keepPrevious &&
+    kept !== undefined &&
+    (!ready ||
+      (answers.some((a) => a === undefined) &&
+        failures.some((f) => f !== undefined)))
+  ) {
+    return {
+      ready: true,
+      answers: kept.answers as unknown as Page<T>['answers'],
+      failures: (ready
+        ? failures
+        : kept.failures) as unknown as Page<T>['failures'],
+      addresses: kept.addresses,
+      loadingDrawn: false,
+    }
+  }
+
   return {
     ready,
     answers: answers as unknown as Page<T>['answers'],
     failures: failures as unknown as Page<T>['failures'],
+    addresses: currentAddresses,
     loadingDrawn,
   }
 }
