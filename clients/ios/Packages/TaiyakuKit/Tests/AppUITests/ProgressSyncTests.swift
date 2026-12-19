@@ -18,6 +18,14 @@ final class ProgressServerStub: @unchecked Sendable {
         let slug: String
         let body: TaiyakuPutProgressRequestDTO
         let status: Int
+        let didWrite: Bool
+
+        init(slug: String, body: TaiyakuPutProgressRequestDTO, status: Int, didWrite: Bool = false) {
+            self.slug = slug
+            self.body = body
+            self.status = status
+            self.didWrite = didWrite
+        }
     }
 
     struct Overwrite: Sendable {
@@ -28,6 +36,7 @@ final class ProgressServerStub: @unchecked Sendable {
         let newSlot: Int
         let newFinish: Bool
         let eclipsedOtherEditionFinish: String?
+        let hadPrevious: Bool
     }
 
     struct StoredPosition: Equatable, Sendable {
@@ -45,6 +54,7 @@ final class ProgressServerStub: @unchecked Sendable {
     private var positions: [String: [String: StoredPosition]] = [:]
     private var nextOrder = 1
     private var failingRoutes: Set<String> = []
+    private var failingStatus = 503
     private var statusByRoute: [String: Int] = [:]
     private var preFlightErrors: [String: URLError.Code] = [:]
     private var unansweredRoutes: [String: LostAnswer] = [:]
@@ -53,7 +63,11 @@ final class ProgressServerStub: @unchecked Sendable {
     private var customSidecarBySlug: [String: String] = [:]
     private var recordedPuts: [Put] = []
     private var recordedOverwrites: [Overwrite] = []
+    private var recordedEvents: [String] = []
     private var listsFrench = false
+    private var booksOnly = false
+    private var usePreciseStamps = false
+    private let recordEvents: Bool
     private var clock: @Sendable () -> Date = { Date() }
     private var onRequest: (@Sendable (String) -> Void)?
     private var onPositionsRead: (@Sendable () -> Void)?
@@ -61,6 +75,8 @@ final class ProgressServerStub: @unchecked Sendable {
 
     init(checkedSaves: Bool = false) {
         self.checkedSaves = checkedSaves
+        let env = ProcessInfo.processInfo.environment
+        self.recordEvents = env["FUZZ_LOG"] != nil || env["Y_LOG"] != nil
         AppUITestURLProtocol.register(host: host) { [weak self] request in
             guard let self else { throw URLError(.cancelled) }
             return try self.answer(request)
@@ -75,12 +91,41 @@ final class ProgressServerStub: @unchecked Sendable {
         lock.withLock { recordedPuts }
     }
 
+    var writePuts: [Put] {
+        lock.withLock { recordedPuts.filter(\.didWrite) }
+    }
+
     var overwrites: [Overwrite] {
         lock.withLock { recordedOverwrites }
     }
 
+    var replacedOverwrites: [Overwrite] {
+        lock.withLock { recordedOverwrites.filter(\.hadPrevious) }
+    }
+
+    var events: [String] {
+        lock.withLock { recordedEvents }
+    }
+
+    func note(_ event: String) {
+        guard recordEvents else { return }
+        lock.withLock { recordedEvents.append(event) }
+    }
+
     func storedPosition(slug: String, edition: String = "raw") -> StoredPosition? {
         lock.withLock { positions[slug]?[edition] }
+    }
+
+    func current(_ edition: String, slug: String = "vol-1") -> Int? {
+        storedPosition(slug: slug, edition: edition)?.slot
+    }
+
+    func isFinished(_ edition: String, slug: String = "vol-1") -> Bool {
+        storedPosition(slug: slug, edition: edition)?.isCompleted ?? false
+    }
+
+    func state(_ slug: String, _ edition: String) -> String {
+        storedPosition(slug: slug, edition: edition).map { "\($0.slot)\($0.isCompleted ? "F" : "")" } ?? "-"
     }
 
     @discardableResult
@@ -135,6 +180,18 @@ final class ProgressServerStub: @unchecked Sendable {
 
     func setFailing(_ routes: Set<String>) {
         lock.withLock { failingRoutes = routes }
+    }
+
+    func setFailingStatus(_ status: Int) {
+        lock.withLock { failingStatus = status }
+    }
+
+    func setPrecise(_ precise: Bool) {
+        lock.withLock { usePreciseStamps = precise }
+    }
+
+    func setBooksOnly(_ booksOnly: Bool) {
+        lock.withLock { self.booksOnly = booksOnly }
     }
 
     func setStatus(_ status: Int, for routes: Set<String>) {
@@ -223,6 +280,9 @@ final class ProgressServerStub: @unchecked Sendable {
         }
         let slug = parts[2]
 
+        if recordEvents {
+            lock.withLock { recordedEvents.append(route) }
+        }
         lock.withLock { onRequest }?(route)
         if let preFlight = lock.withLock({ preFlightErrors[route] }) {
             throw URLError(preFlight)
@@ -230,14 +290,17 @@ final class ProgressServerStub: @unchecked Sendable {
         if let explicitStatus = lock.withLock({ statusByRoute[route] }) {
             return respond(url, explicitStatus)
         }
-        if lock.withLock({ failingRoutes.contains(route) }) {
-            return respond(url, 503)
+        if let status = lock.withLock({ failingRoutes.contains(route) ? failingStatus : nil }) {
+            return respond(url, status)
         }
 
         switch (method, parts.count == 4 ? parts[3] : "") {
         case ("GET", ""):
             if let custom = lock.withLock({ customSidecarBySlug[slug] }) {
                 return respond(url, 200, custom)
+            }
+            if lock.withLock({ booksOnly }) {
+                return respond(url, 200, Self.booksOnlySidecar)
             }
             let french = #""fr": { "label": "Fr", "members": [{ "path": "fr.cbz", "sha256": "fr", "pages": 200 }], "spreads": [] },"#
             return respond(url, 200, Self.sidecar.replacingOccurrences(
@@ -258,7 +321,7 @@ final class ProgressServerStub: @unchecked Sendable {
             let body = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: data)
             let outcome: (status: Int, json: String) = lock.withLock {
                 if rejectStalePutAnchor, let at = body.at {
-                    let sidecarJSON = customSidecarBySlug[slug] ?? Self.sidecar
+                    let sidecarJSON = customSidecarBySlug[slug] ?? (booksOnly ? Self.booksOnlySidecar : Self.sidecar)
                     if let detail = try? JSONDecoder().decode(TaiyakuWorkDetail.self, from: Data(sidecarJSON.utf8)),
                        detail.editions[body.edition]?.slotIndex(forAnchor: at, reading: detail.work.reading) == nil
                     {
@@ -306,7 +369,7 @@ final class ProgressServerStub: @unchecked Sendable {
                         }
                         // Row 5: overtaken by a later write or mark.
                         if overtaken {
-                            let newestKnown = newest.flatMap { n in n.position.save.map { knows(n.edition, $0) } } ?? false
+                            let newestKnown = newest.map { n in n.position.save.map { knows(n.edition, $0) } ?? true } ?? false
                             if ordered.isEmpty || !newestKnown {
                                 recordedPuts.append(Put(slug: slug, body: body, status: 409))
                                 return (409, encodePositionsJSON(ordered))
@@ -320,7 +383,7 @@ final class ProgressServerStub: @unchecked Sendable {
                 let order = nextOrder
                 nextOrder += 1
                 let resolvedSave: String? = checkedSaves ? (body.save ?? PositionSaveID.generate()) : nil
-                recordedPuts.append(Put(slug: slug, body: body, status: 204))
+                recordedPuts.append(Put(slug: slug, body: body, status: 204, didWrite: true))
                 let previous = held[body.edition]
                 let newestFinish = ordered.first.flatMap { entry -> String? in
                     entry.edition != body.edition && entry.position.isCompleted ? entry.edition : nil
@@ -333,7 +396,8 @@ final class ProgressServerStub: @unchecked Sendable {
                         oldFinish: previous.isCompleted,
                         newSlot: body.slot,
                         newFinish: body.end != nil,
-                        eclipsedOtherEditionFinish: newestFinish
+                        eclipsedOtherEditionFinish: newestFinish,
+                        hadPrevious: true
                     ))
                 } else if let newestFinish {
                     recordedOverwrites.append(Overwrite(
@@ -343,12 +407,13 @@ final class ProgressServerStub: @unchecked Sendable {
                         oldFinish: false,
                         newSlot: body.slot,
                         newFinish: body.end != nil,
-                        eclipsedOtherEditionFinish: newestFinish
+                        eclipsedOtherEditionFinish: newestFinish,
+                        hadPrevious: false
                     ))
                 }
                 positions[slug, default: [:]][body.edition] = StoredPosition(
                     slot: body.slot,
-                    updated: Self.stamp(clock()),
+                    updated: usePreciseStamps ? Self.preciseStamp(clock()) : Self.stamp(clock()),
                     isCompleted: body.end != nil,
                     save: resolvedSave,
                     order: order
@@ -386,6 +451,36 @@ final class ProgressServerStub: @unchecked Sendable {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return formatter.string(from: date)
     }
+
+    static func preciseStamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
+    }
+
+    private static let booksOnlySidecar = """
+    {
+      "taiyaku": 1,
+      "work": { "title": "Work", "reading": "ltr" },
+      "editions": {
+        "raw": {
+          "label": "Raw",
+          "members": [{ "path": "raw.epub", "sha256": "book-raw", "pages": 200 }],
+          "spreads": [],
+          "book": true
+        },
+        "en": {
+          "label": "English",
+          "members": [{ "path": "en.epub", "sha256": "book-en", "pages": 200 }],
+          "spreads": [],
+          "book": true
+        }
+      },
+      "hub": "raw",
+      "alignments": []
+    }
+    """
 
     private static let sidecar = """
     {
@@ -452,8 +547,12 @@ struct ProgressSyncTests {
     let localTime = Date(timeIntervalSince1970: 1_797_000_000.6)
 
     init() throws {
+        try self.init(checkedSaves: false)
+    }
+
+    init(checkedSaves: Bool) throws {
         try self.init(
-            server: ProgressServerStub(),
+            server: ProgressServerStub(checkedSaves: checkedSaves),
             database: DatabaseManager.inMemory(),
             ephemeralDefaults: EphemeralUserDefaults()
         )
@@ -476,7 +575,7 @@ struct ProgressSyncTests {
     }
 
     /// The same device after iOS has ended the app, which leaves only what was saved.
-    private func relaunched() throws -> ProgressSyncTests {
+    func relaunched() throws -> ProgressSyncTests {
         try ProgressSyncTests(server: server, database: database, ephemeralDefaults: ephemeralDefaults)
     }
 
@@ -485,6 +584,7 @@ struct ProgressSyncTests {
         edition key: String = "raw",
         mediaKind: MediaKind = .comic,
         otherComics: [String] = [],
+        otherKind: MediaKind = .comic,
         withNovel: Bool = false,
         pageCount: Int = 200,
         from otherSource: Source? = nil
@@ -503,7 +603,7 @@ struct ProgressSyncTests {
             )
         }
         let editions = [edition(key, mediaKind, isDefault: true)]
-            + otherComics.map { edition($0, .comic, isDefault: false) }
+            + otherComics.map { edition($0, otherKind, isDefault: false) }
             + (withNovel ? [edition("novel", .epub, isDefault: false)] : [])
         let series = Series(id: "home:series:\(slug)", sourceID: source.id, title: slug, volumeCount: 1, unreadCount: 1)
         let volume = Volume(
@@ -547,7 +647,7 @@ struct ProgressSyncTests {
         )
     }
 
-    private func stored(_ volume: Volume, edition: String? = nil) throws -> ReadingProgress? {
+    func stored(_ volume: Volume, edition: String? = nil) throws -> ReadingProgress? {
         try env.progressStore.fetchProgress(volumeID: volume.id, editionKey: edition ?? volume.editions[0].key)
     }
 
@@ -795,7 +895,7 @@ struct ProgressSyncTests {
         server.setFailing([])
     }
 
-    private func turn(
+    func turn(
         _ volume: Volume,
         edition: String? = nil,
         to page: Int,
