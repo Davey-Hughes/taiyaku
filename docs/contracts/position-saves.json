@@ -1,7 +1,10 @@
 {
   "wire": {
     "get": {"positions":[{"edition":"en","slot":11,"updated":"2026-12-16 09:00:00","save":"w1"},{"edition":"raw","slot":4,"updated":"2026-12-15 20:30:00","save":"r1"}]},
+    "getClearedEmpty": {"positions":[],"cleared":"c1"},
     "put": {"edition":"en","slot":11,"save":"p1","knew":{"en":["w1"],"raw":["r1"]}},
+    "putWithClear": {"edition":"en","slot":11,"save":"p1","knew":{"en":["w1"]},"knew_clear":"c1"},
+    "putNullClear": {"edition":"en","slot":11,"save":"p1","knew":{},"knew_clear":null},
     "refusedEmpty": {"positions":[]}
   },
   "server": [
@@ -30,7 +33,18 @@
     {"name":"no list, over a place it did not know","stored":[{"edition":"en","save":"w2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2"},"verdict":"write"},
     {"name":"no list, overtaken","stored":[{"edition":"en","save":"w2","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"refuse"},
     {"name":"no list, overtaken by a clear","stored":[],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"refuse"},
-    {"name":"no list, a retry that had landed, overtaken","stored":[{"edition":"en","save":"p2","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"landed"}
+    {"name":"no list, a retry that had landed, overtaken","stored":[{"edition":"en","save":"p2","finished":false}],"overtaken":true,"put":{"edition":"en","save":"p2"},"verdict":"landed"},
+    {"name":"cleared, knew empty and knew_clear null","stored":[],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew":{},"knew_clear":null},"verdict":"refuse"},
+    {"name":"cleared, knew_clear stale","stored":[],"cleared":"c2","overtaken":false,"put":{"edition":"en","save":"p2","knew":{},"knew_clear":"c1"},"verdict":"refuse"},
+    {"name":"cleared, knew_clear matches","stored":[],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew":{},"knew_clear":"c1"},"verdict":"write"},
+    {"name":"cleared, knew_clear omitted (pre-O928 client)","stored":[],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew":{}},"verdict":"write"},
+    {"name":"never cleared, knew_clear stale","stored":[],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{},"knew_clear":"c1"},"verdict":"write"},
+    {"name":"cleared with post-clear reread, knew_clear null","stored":[{"edition":"en","save":"w2","finished":false}],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w2"]},"knew_clear":null},"verdict":"refuse"},
+    {"name":"no list (finish), cleared, knew_clear null","stored":[],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew_clear":null},"verdict":"refuse"},
+    {"name":"no list (finish), cleared with reread, knew_clear null","stored":[{"edition":"en","save":"w2","finished":false}],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew_clear":null},"verdict":"refuse"},
+    {"name":"no list (finish), cleared, knew_clear matches over newer place","stored":[{"edition":"en","save":"w2","finished":false}],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew_clear":"c1"},"verdict":"write"},
+    {"name":"no list (finish), cleared, knew_clear omitted (pre-O928 client)","stored":[],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2"},"verdict":"write"},
+    {"name":"cleared, landed retry","stored":[{"edition":"en","save":"p2","finished":false}],"cleared":"c1","overtaken":false,"put":{"edition":"en","save":"p2","knew":{},"knew_clear":null},"verdict":"landed"}
   ],
   "client": [
     {
@@ -244,6 +258,124 @@
       "openReader": true,
       "isNewest": true,
       "action": {"kind": "resend", "dropEditions": []}
+    },
+    {
+      "name": "unknown clear, waiting turn with empty knew",
+      "answer": [],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": false,
+      "isNewest": true,
+      "action": {"kind": "drop"}
+    },
+    {
+      "name": "unknown clear, waiting turn with only unconfirmed own",
+      "answer": [],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p2", "knew": {"en": ["p1"]}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {"en": ["p1"]},
+      "openReader": false,
+      "isNewest": true,
+      "action": {"kind": "drop"}
+    },
+    {
+      "name": "unknown clear with post-clear reread, waiting turn/offline finish",
+      "answer": [
+        {"edition": "en", "save": "w2", "finished": false, "onScreen": false}
+      ],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": false,
+      "isNewest": true,
+      "action": {"kind": "drop"}
+    },
+    {
+      "name": "second clear after knowing first, waiting turn",
+      "answer": [],
+      "cleared": "c2",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": "c1"},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": false,
+      "isNewest": true,
+      "action": {"kind": "drop"}
+    },
+    {
+      "name": "unknown clear, open reader, empty answer",
+      "answer": [],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "resend", "dropEditions": ["en"]}
+    },
+    {
+      "name": "unknown clear, open reader, empty answer, empty knew",
+      "answer": [],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "resend", "dropEditions": []}
+    },
+    {
+      "name": "unknown clear with post-clear reread, open reader",
+      "answer": [
+        {"edition": "en", "save": "w2", "finished": false, "onScreen": false}
+      ],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "offer", "edition": "en", "save": "w2"}
+    },
+    {
+      "name": "unknown clear with other-edition non-finish, open reader",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false}
+      ],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": null},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "resend", "dropEditions": []}
+    },
+    {
+      "name": "unknown clear with later own save in answer",
+      "answer": [
+        {"edition": "en", "save": "p2", "finished": false, "onScreen": false}
+      ],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p1", "knew": {}, "knewClear": null},
+      "laterOwn": ["p2"],
+      "unconfirmedOwn": {},
+      "openReader": false,
+      "isNewest": false,
+      "action": {"kind": "ignore"}
+    },
+    {
+      "name": "known clear matches, only unconfirmed own gone, waiting turn",
+      "answer": [],
+      "cleared": "c1",
+      "save": {"edition": "en", "id": "p2", "knew": {"en": ["p1"]}, "knewClear": "c1"},
+      "laterOwn": [],
+      "unconfirmedOwn": {"en": ["p1"]},
+      "openReader": false,
+      "isNewest": true,
+      "action": {"kind": "resend", "dropEditions": ["en"]}
     }
   ]
 }

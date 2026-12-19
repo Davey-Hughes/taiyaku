@@ -26,24 +26,34 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
         var editions: [(key: String, label: String, pages: Int, book: Bool)] = [("raw", "Raw", 200, false)]
         var unread: Bool = true
         var finished: Bool? = false
+        var cleared: String? = nil
     }
 
     let host = "taiyaku-marks-\(UUID().uuidString.lowercased()).local"
+    private let checkedSaves: Bool
     private let lock = NSLock()
     private var requestLog: [String] = []
     private var recordedMarks: [RecordedMark] = []
     private var recordedPuts: [RecordedPut] = []
+    private var recordedPutStatuses: [Int] = []
     private var markStatuses: [Int] = []
     private var defaultMarkStatus: Int = 204
     private var markTransportError: URLError.Code?
+    private var putTransportError: URLError.Code?
+    private var loseNextPutResponse: Bool = false
     private var seriesTitle: String = "Test Series"
     private var seriesWorks: [WorkFixture] = []
     private var seriesFinishedOverride: Int?
     private var unfiledWorks: [WorkFixture] = []
     private var positionsBySlug: [String: [TaiyakuPositionDTO]] = [:]
+    private var clearedBySlug: [String: String] = [:]
     private var beforeMarkResponse: (@Sendable (RecordedMark) -> Void)?
+    private var beforeSeriesDetailResponse: (@Sendable () -> Void)?
+    private var beforeProgressGetResponse: (@Sendable () -> Void)?
+    private var beforePutResponse: (@Sendable () -> Void)?
 
-    init() {
+    init(checkedSaves: Bool = false) {
+        self.checkedSaves = checkedSaves
         AppUITestURLProtocol.register(host: host) { [weak self] request in
             guard let self else { throw URLError(.cancelled) }
             return try self.handle(request)
@@ -57,12 +67,77 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
     var requests: [String] { lock.withLock { requestLog } }
     var marks: [RecordedMark] { lock.withLock { recordedMarks } }
     var puts: [RecordedPut] { lock.withLock { recordedPuts } }
+    var putStatuses: [Int] { lock.withLock { recordedPutStatuses } }
 
     func resetLogs() {
         lock.withLock {
             requestLog.removeAll()
             recordedMarks.removeAll()
             recordedPuts.removeAll()
+            recordedPutStatuses.removeAll()
+        }
+    }
+
+    func setPutTransportError(_ code: URLError.Code?) {
+        lock.withLock { putTransportError = code }
+    }
+
+    func setLoseNextPutResponse(_ lose: Bool) {
+        lock.withLock { loseNextPutResponse = lose }
+    }
+
+    func clearedID(forSlug slug: String) -> String? {
+        lock.withLock { clearedBySlug[slug] }
+    }
+
+    func positions(forSlug slug: String) -> [TaiyakuPositionDTO] {
+        lock.withLock { positionsBySlug[slug] ?? [] }
+    }
+
+    @discardableResult
+    func markUnreadOnServer(slug: String, clearID: String = PositionSaveID.generate()) -> String {
+        lock.withLock {
+            positionsBySlug[slug] = nil
+            clearedBySlug[slug] = clearID
+            if let idx = seriesWorks.firstIndex(where: { $0.slug == slug }) {
+                seriesWorks[idx].unread = true
+                seriesWorks[idx].finished = false
+                seriesWorks[idx].cleared = clearID
+            }
+            if let idx = unfiledWorks.firstIndex(where: { $0.slug == slug }) {
+                unfiledWorks[idx].unread = true
+                unfiledWorks[idx].finished = false
+                unfiledWorks[idx].cleared = clearID
+            }
+            return clearID
+        }
+    }
+
+    func setServerPosition(slug: String, edition: String = "raw", slot: Int, isCompleted: Bool = false, save: String? = nil) {
+        lock.withLock {
+            let resolvedSave = checkedSaves ? (save ?? PositionSaveID.generate()) : save
+            let end: TaiyakuEndObservationDTO? = isCompleted
+                ? TaiyakuEndObservationDTO(kind: "comic", at: TaiyakuMemberPageDTO(sha256: "sha-\(slug)-\(edition)", nth: 0, page: slot))
+                : nil
+            let dto = TaiyakuPositionDTO(
+                edition: edition,
+                slot: slot,
+                updated: "2026-12-19 00:00:00",
+                end: end,
+                save: resolvedSave
+            )
+            var existing = positionsBySlug[slug] ?? []
+            existing.removeAll { $0.edition == edition }
+            existing.insert(dto, at: 0)
+            positionsBySlug[slug] = existing
+            if let idx = seriesWorks.firstIndex(where: { $0.slug == slug }) {
+                seriesWorks[idx].unread = false
+                seriesWorks[idx].finished = isCompleted
+            }
+            if let idx = unfiledWorks.firstIndex(where: { $0.slug == slug }) {
+                unfiledWorks[idx].unread = false
+                unfiledWorks[idx].finished = isCompleted
+            }
         }
     }
 
@@ -87,6 +162,18 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
 
     func setBeforeMarkResponse(_ hook: (@Sendable (RecordedMark) -> Void)?) {
         lock.withLock { beforeMarkResponse = hook }
+    }
+
+    func setBeforeSeriesDetailResponse(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { beforeSeriesDetailResponse = hook }
+    }
+
+    func setBeforeProgressGetResponse(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { beforeProgressGetResponse = hook }
+    }
+
+    func setBeforePutResponse(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { beforePutResponse = hook }
     }
 
     func setSeriesWorks(_ works: [WorkFixture], finishedOverride: Int? = nil) {
@@ -130,7 +217,34 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
                 return defaultMarkStatus
             }
             let responseBody: Data
+            var headers: [String: String]? = nil
             switch status {
+            case 204:
+                responseBody = Data()
+                if mark.action == .unread, !mark.works.isEmpty {
+                    let clearID = PositionSaveID.generate()
+                    lock.withLock {
+                        for workID in mark.works {
+                            if let idx = seriesWorks.firstIndex(where: { $0.id == workID }) {
+                                let slug = seriesWorks[idx].slug
+                                positionsBySlug[slug] = nil
+                                clearedBySlug[slug] = clearID
+                                seriesWorks[idx].unread = true
+                                seriesWorks[idx].finished = false
+                                seriesWorks[idx].cleared = clearID
+                            }
+                            if let idx = unfiledWorks.firstIndex(where: { $0.id == workID }) {
+                                let slug = unfiledWorks[idx].slug
+                                positionsBySlug[slug] = nil
+                                clearedBySlug[slug] = clearID
+                                unfiledWorks[idx].unread = true
+                                unfiledWorks[idx].finished = false
+                                unfiledWorks[idx].cleared = clearID
+                            }
+                        }
+                    }
+                    headers = ["Taiyaku-Clear": clearID]
+                }
             case 409:
                 responseBody = Data("work changed concurrently".utf8)
             case 400:
@@ -138,7 +252,7 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
             default:
                 responseBody = Data()
             }
-            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
             return (response, responseBody)
         }
 
@@ -175,6 +289,8 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
         }
 
         if method == "GET", path == "/api/library/series/1" {
+            let hook = lock.withLock { beforeSeriesDetailResponse }
+            hook?()
             let snapshot = lock.withLock { (seriesTitle, seriesWorks, seriesFinishedOverride) }
             let unreadCount = snapshot.1.filter(\.unread).count
             let finishedCount = snapshot.2 ?? snapshot.1.filter { $0.finished == true }.count
@@ -215,11 +331,13 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
             }
             if parts.count == 2, parts[1] == "progress" {
                 if method == "GET" {
-                    let stored = lock.withLock { positionsBySlug[slug] ?? [] }
-                    if stored.isEmpty {
+                    let (stored, cleared) = lock.withLock { (positionsBySlug[slug] ?? [], clearedBySlug[slug]) }
+                    let hook = lock.withLock { beforeProgressGetResponse }
+                    hook?()
+                    if stored.isEmpty && cleared == nil {
                         return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
                     }
-                    let encoded = try JSONEncoder().encode(TaiyakuProgressResponseDTO(positions: stored))
+                    let encoded = try JSONEncoder().encode(TaiyakuProgressResponseDTO(positions: stored, cleared: cleared))
                     return (
                         HTTPURLResponse(
                             url: url,
@@ -233,8 +351,79 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
                 if method == "PUT" {
                     let bodyData = AppUITestURLProtocol.readBody(from: request) ?? Data()
                     let decoded = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: bodyData)
-                    lock.withLock { recordedPuts.append(RecordedPut(slug: slug, body: decoded)) }
-                    return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+                    if let errorCode = lock.withLock({ putTransportError }) {
+                        throw URLError(errorCode)
+                    }
+                    let putHook = lock.withLock { beforePutResponse }
+                    putHook?()
+                    let result: (status: Int, data: Data, lose: Bool) = try lock.withLock {
+                        recordedPuts.append(RecordedPut(slug: slug, body: decoded))
+                        let stored = positionsBySlug[slug] ?? []
+                        let cleared = clearedBySlug[slug]
+                        if checkedSaves {
+                            let thisPos = stored.first(where: { $0.edition == decoded.edition })
+                            let newest = stored.first
+                            if let thisPos, let putSave = decoded.save, thisPos.save == putSave {
+                                recordedPutStatuses.append(204)
+                                return (204, Data(), false)
+                            }
+                            let clearUnknown: Bool = {
+                                switch (decoded.knewClear, cleared) {
+                                case (.id(let known), .some(let active)): return known != active
+                                case (.null, .some): return true
+                                default: return false
+                                }
+                            }()
+                            func refuse() throws -> (Int, Data, Bool) {
+                                recordedPutStatuses.append(409)
+                                let data = try JSONEncoder().encode(TaiyakuProgressResponseDTO(positions: stored, cleared: cleared))
+                                return (409, data, false)
+                            }
+                            if let knew = decoded.knew {
+                                if clearUnknown {
+                                    return try refuse()
+                                }
+                                func knows(_ edition: String, _ id: String) -> Bool {
+                                    knew[edition]?.contains(id) ?? false
+                                }
+                                if let thisPos, let thisSave = thisPos.save, !knows(decoded.edition, thisSave) {
+                                    return try refuse()
+                                }
+                                let clearedThis = thisPos == nil && !(knew[decoded.edition]?.isEmpty ?? true)
+                                let clearedAll = stored.isEmpty && knew.values.contains { !$0.isEmpty }
+                                if clearedThis || clearedAll {
+                                    return try refuse()
+                                }
+                                if let newest, newest.edition != decoded.edition, newest.end != nil,
+                                   let newestSave = newest.save, !knows(newest.edition, newestSave)
+                                {
+                                    return try refuse()
+                                }
+                            } else if clearUnknown {
+                                return try refuse()
+                            }
+                        }
+                        let dto = TaiyakuPositionDTO(
+                            edition: decoded.edition,
+                            slot: decoded.slot,
+                            updated: "2026-12-19 00:00:01",
+                            end: decoded.end,
+                            save: checkedSaves ? (decoded.save ?? PositionSaveID.generate()) : decoded.save
+                        )
+                        var updated = stored
+                        updated.removeAll { $0.edition == decoded.edition }
+                        updated.insert(dto, at: 0)
+                        positionsBySlug[slug] = updated
+                        let lose = loseNextPutResponse
+                        loseNextPutResponse = false
+                        recordedPutStatuses.append(204)
+                        return (204, Data(), lose)
+                    }
+                    if result.lose {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    let headers = result.status == 409 ? ["Content-Type": "application/json"] : nil
+                    return (HTTPURLResponse(url: url, statusCode: result.status, httpVersion: nil, headerFields: headers)!, result.data)
                 }
             }
         }
@@ -257,6 +446,7 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
     private func workCardJSON(_ work: WorkFixture) -> String {
         let volumeJSON = work.volume.map { String($0) } ?? "null"
         let finishedField = work.finished.map { #","finished":\#($0)"# } ?? ""
+        let clearedField = (work.cleared ?? lock.withLock { clearedBySlug[work.slug] }).map { #","cleared":"\#($0)""# } ?? ""
         let opens = work.editions.first?.key ?? "raw"
         let editionsJSON = work.editions.map { ed in
             """
@@ -281,7 +471,7 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
           "aligned": false,
           "pages": \(work.pages),
           "opens": "\(opens)",
-          "unread": \(work.unread)\(finishedField),
+          "unread": \(work.unread)\(finishedField)\(clearedField),
           "editions": [\(editionsJSON)]
         }
         """
@@ -1228,6 +1418,610 @@ struct ReadUnreadMarksTests {
         #expect(server.marks.count == 1)
         #expect(server.puts.isEmpty)
     }
+
+    // MARK: - Server clear tracking (O928)
+
+    private func makeClearTrackingFixture(
+        works: [LibraryMarksServerStub.WorkFixture] = [
+            .init(id: 1, slug: "vol-1", title: "Vol 1", volume: 1)
+        ],
+        unfiled: [LibraryMarksServerStub.WorkFixture] = []
+    ) async throws -> (
+        env: AppEnvironment,
+        server: LibraryMarksServerStub,
+        source: Source,
+        series: Series,
+        volumes: [Volume],
+        cleanup: () -> Void
+    ) {
+        let server = LibraryMarksServerStub(checkedSaves: true)
+        server.setSeriesWorks(works)
+        server.setUnfiledWorks(unfiled)
+        let suiteName = "taiyaku.clears.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: defaults,
+            urlSession: URLSession(configuration: config),
+            progressSyncDebounceInterval: .milliseconds(1)
+        )
+        await env.storedPathRewrite?.value
+        let source = try await env.saveSource(
+            existingID: nil,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://\(server.host)")!,
+            sourceCredentials: nil
+        )
+        try await env.refreshSource(source)
+        let series = try #require(env.series.first)
+        if series.itemKind == .series {
+            await env.refreshSeriesDetail(series: series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        let volumes = try env.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true)
+        return (env, server, source, series, volumes, { defaults.removePersistentDomain(forName: suiteName) })
+    }
+
+    @Test("Offline finish does not undo web mark as unread")
+    func offlineFinishDoesNotUndoMarkAsUnread() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+
+        fix.server.setPutTransportError(.notConnectedToInternet)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+
+        let clearID = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c1")
+        fix.server.setPutTransportError(nil)
+        fix.server.resetLogs()
+
+        await fix.env.syncPendingProgress()
+
+        #expect(fix.server.puts.count == 1)
+        let put = try #require(fix.server.puts.first)
+        #expect(put.body.knew == nil)
+        #expect(put.body.knewClear == .null)
+        #expect(fix.server.putStatuses == [409])
+        #expect(fix.server.positions(forSlug: "vol-1").isEmpty)
+        #expect(try fix.env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "raw") == nil)
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .unread)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+    }
+
+    @Test("Offline finish does not overwrite post-clear reread on another device")
+    func offlineFinishDoesNotOverwritePostClearReread() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+
+        fix.server.setPutTransportError(.notConnectedToInternet)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+
+        let clearID = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c1")
+        fix.server.setServerPosition(slug: "vol-1", edition: "raw", slot: 5, isCompleted: false, save: "web-reread")
+        fix.server.setPutTransportError(nil)
+        fix.server.resetLogs()
+
+        await fix.env.syncPendingProgress()
+
+        #expect(fix.server.puts.count == 1)
+        let put = try #require(fix.server.puts.first)
+        #expect(put.body.knew == nil)
+        #expect(put.body.knewClear == .null)
+        #expect(fix.server.putStatuses == [409])
+        let stored = fix.server.positions(forSlug: "vol-1")
+        #expect(stored.count == 1)
+        #expect(stored.first?.slot == 5)
+        #expect(stored.first?.save == "web-reread")
+        #expect(try fix.env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "raw") == nil)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+    }
+
+    @Test("Offline finish still replaces newer place without mark as unread (Decision 4)")
+    func offlineFinishStillReplacesNewerPlaceWithoutClear() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+
+        fix.server.setPutTransportError(.notConnectedToInternet)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+
+        fix.server.setServerPosition(slug: "vol-1", edition: "raw", slot: 5, isCompleted: false, save: "web-p5")
+        fix.server.setPutTransportError(nil)
+        fix.server.resetLogs()
+
+        await fix.env.syncPendingProgress()
+
+        #expect(fix.server.puts.count == 1)
+        let put = try #require(fix.server.puts.first)
+        #expect(put.body.knew == nil)
+        #expect(put.body.knewClear == .null)
+        #expect(fix.server.putStatuses == [204])
+        let stored = fix.server.positions(forSlug: "vol-1")
+        #expect(stored.count == 1)
+        #expect(stored.first?.slot == 199)
+        #expect(stored.first?.end != nil)
+    }
+
+    @Test("All-offline waiting turn does not undo mark as unread")
+    func allOfflineWaitingTurnDoesNotUndoMarkAsUnread() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+
+        fix.server.setPutTransportError(.notConnectedToInternet)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 12, totalPages: 200, isCompleted: false, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+
+        let clearID = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c1")
+        fix.server.setPutTransportError(nil)
+        fix.server.resetLogs()
+
+        await fix.env.syncPendingProgress()
+
+        #expect(fix.server.puts.count == 1)
+        let put = try #require(fix.server.puts.first)
+        #expect(put.body.knew == [:])
+        #expect(put.body.knewClear == .null)
+        #expect(fix.server.putStatuses == [409])
+        #expect(fix.server.positions(forSlug: "vol-1").isEmpty)
+        #expect(try fix.env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "raw") == nil)
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+    }
+
+    @Test("Single unanswered save waiting turn does not undo mark as unread")
+    func singleUnansweredSaveWaitingTurnDoesNotUndoMarkAsUnread() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+
+        // First save reaches server but its response is lost, leaving save1 in unconfirmedOwn.
+        fix.server.setLoseNextPutResponse(true)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 1, totalPages: 200, isCompleted: false, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+        let firstSaveID = try #require(fix.server.puts.first?.body.save)
+        #expect(fix.server.positions(forSlug: "vol-1").first?.save == firstSaveID)
+
+        // Turn to page 2 offline, then web marks unread (c1).
+        fix.server.setPutTransportError(.notConnectedToInternet)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 2, totalPages: 200, isCompleted: false, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+
+        let clearID = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c1")
+        fix.server.setPutTransportError(nil)
+        fix.server.resetLogs()
+
+        await fix.env.syncPendingProgress()
+
+        #expect(fix.server.puts.count == 1)
+        let put = try #require(fix.server.puts.first)
+        #expect(put.body.knew == ["raw": [firstSaveID]])
+        #expect(put.body.knewClear == .null)
+        #expect(fix.server.putStatuses == [409])
+        #expect(fix.server.positions(forSlug: "vol-1").isEmpty)
+        #expect(try fix.env.progressStore.fetchProgress(volumeID: volume.id, editionKey: "raw") == nil)
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+    }
+
+    @Test("Online and offline self mark as unread followed by offline reread succeeds")
+    func onlineAndOfflineSelfMarkUnreadFollowedByOfflineRereadSucceeds() async throws {
+        // (a) Online Mark as Unread (Taiyaku-Clear: c1) -> offline reread -> reconnect -> 204.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            fix.server.setServerPosition(slug: "vol-1", edition: "raw", slot: 50, isCompleted: true, save: "old-save")
+
+            fix.env.markVolume(volume, completed: false)
+            await fix.env.waitForPendingProgressSyncs()
+            let clearID = try #require(fix.server.clearedID(forSlug: "vol-1"))
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+
+            fix.server.setPutTransportError(.notConnectedToInternet)
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 3, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            fix.server.setPutTransportError(nil)
+            fix.server.resetLogs()
+            await fix.env.syncPendingProgress()
+
+            #expect(fix.server.puts.count == 1)
+            let put = try #require(fix.server.puts.first)
+            #expect(put.body.knewClear == .id(clearID))
+            #expect(fix.server.putStatuses == [204])
+            #expect(fix.server.positions(forSlug: "vol-1").first?.slot == 3)
+        }
+
+        // (b) Offline Mark as Unread + offline reread -> reconnect -> flush receives Taiyaku-Clear -> PUT sends it -> 204.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            fix.server.setServerPosition(slug: "vol-1", edition: "raw", slot: 50, isCompleted: true, save: "old-save")
+
+            fix.server.setMarkTransportError(.notConnectedToInternet)
+            fix.server.setPutTransportError(.notConnectedToInternet)
+            fix.env.markVolume(volume, completed: false)
+            await fix.env.waitForPendingProgressSyncs()
+            #expect(try fix.env.catalogStore.hasPendingLibraryMark(volumeID: volume.id) == true)
+
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 4, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            fix.server.setMarkTransportError(nil)
+            fix.server.setPutTransportError(nil)
+            fix.server.resetLogs()
+            await fix.env.syncPendingProgress()
+
+            let clearID = try #require(fix.server.clearedID(forSlug: "vol-1"))
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+            #expect(fix.server.puts.count == 1)
+            let put = try #require(fix.server.puts.first)
+            #expect(put.body.knewClear == .id(clearID))
+            #expect(fix.server.putStatuses == [204])
+            #expect(fix.server.positions(forSlug: "vol-1").first?.slot == 4)
+        }
+    }
+
+    @Test("Catalog and series refresh seed WorkCard.cleared for clean volumes without altering queued turns")
+    func catalogRefreshSeedsWorkCardClearedForOfflineDownloadRead() async throws {
+        // (a) Clean volume: web marks unread -> refreshSeriesDetail seeds cleared -> offline read/finish succeeds.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            let clearID = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-series")
+
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+
+            fix.server.setPutTransportError(.notConnectedToInternet)
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            fix.server.setPutTransportError(nil)
+            fix.server.resetLogs()
+            await fix.env.syncPendingProgress()
+
+            #expect(fix.server.puts.count == 1)
+            let put = try #require(fix.server.puts.first)
+            #expect(put.body.knew == nil)
+            #expect(put.body.knewClear == .id(clearID))
+            #expect(fix.server.putStatuses == [204])
+            #expect(fix.server.positions(forSlug: "vol-1").first?.end != nil)
+        }
+
+        // (a2) Clean unfiled volume: refreshSource seeds cleared from /api/library/series unfiled cards.
+        do {
+            let fix = try await makeClearTrackingFixture(
+                works: [],
+                unfiled: [.init(id: 2, slug: "vol-1", title: "Vol 1", volume: 1)]
+            )
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            let clearID = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-catalog")
+
+            try await fix.env.refreshSource(fix.source)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+
+            fix.server.resetLogs()
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 9, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            #expect(fix.server.puts.count == 1)
+            let put = try #require(fix.server.puts.first)
+            #expect(put.body.knewClear == .id(clearID))
+            #expect(fix.server.putStatuses == [204])
+        }
+
+        // (b) Sibling: queued pre-clear needsSync = 1 turn before refresh -> refresh does NOT seed clearID -> turn still dropped.
+        do {
+            let fix = try await makeClearTrackingFixture(
+                works: [.init(id: 1, slug: "vol-1", title: "Vol 1", volume: 1)],
+                unfiled: [.init(id: 2, slug: "solo-1", title: "Solo 1", volume: 1)]
+            )
+            defer { fix.cleanup() }
+            let multiSeries = try #require(fix.env.series.first(where: { $0.itemKind == .series }))
+            await fix.env.refreshSeriesDetail(series: multiSeries, taiyakuLibraryID: nil, userInitiated: true)
+            let seriesVol = try #require(try fix.env.catalogStore.fetchVolumes(seriesID: multiSeries.id, includeEPUB: true).first)
+            let soloSeries = try #require(fix.env.series.first(where: { $0.itemKind == .book }))
+            let soloVolID = try #require(soloSeries.standaloneVolumeID)
+            let soloVol = try #require(try fix.env.catalogStore.fetchVolume(id: soloVolID, includeEPUB: true))
+
+            fix.server.setPutTransportError(.notConnectedToInternet)
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: seriesVol.id, editionKey: "raw", pageIndex: 7, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: seriesVol.seriesID,
+                debounceSync: false
+            )
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: soloVol.id, editionKey: "raw", pageIndex: 3, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: soloVol.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            let seriesClear = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-preclear")
+            let soloClear = fix.server.markUnreadOnServer(slug: "solo-1", clearID: "c-preclear-solo")
+            await fix.env.refreshSeriesDetail(series: multiSeries, taiyakuLibraryID: nil, userInitiated: true)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: seriesVol.id) == nil)
+            try await fix.env.refreshSource(fix.source)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: soloVol.id) == nil)
+
+            fix.server.setPutTransportError(nil)
+            fix.server.resetLogs()
+            await fix.env.syncPendingProgress()
+
+            #expect(fix.server.puts.count == 2)
+            #expect(fix.server.puts.allSatisfy { $0.body.knewClear == .null })
+            #expect(fix.server.putStatuses == [409, 409])
+            #expect(fix.server.positions(forSlug: "vol-1").isEmpty)
+            #expect(fix.server.positions(forSlug: "solo-1").isEmpty)
+            #expect(try fix.env.progressStore.fetchProgress(volumeID: seriesVol.id, editionKey: "raw") == nil)
+            #expect(try fix.env.progressStore.fetchProgress(volumeID: soloVol.id, editionKey: "raw") == nil)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: seriesVol.id) == seriesClear)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: soloVol.id) == soloClear)
+        }
+    }
+
+    @Test("Stale overlapping series refresh does not regress a newer clear learned mid-flight")
+    func staleSeriesRefreshDoesNotRegressNewerClear() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+        _ = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-stale")
+
+        let (fetchStarted, fetchStartedCont) = AsyncStream<Void>.makeStream()
+        let releaseFetch = DispatchSemaphore(value: 0)
+        fix.server.setBeforeSeriesDetailResponse {
+            fetchStartedCont.yield()
+            _ = releaseFetch.wait(timeout: .now() + 5)
+        }
+
+        let refreshTask = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        var iter = fetchStarted.makeAsyncIterator()
+        _ = await iter.next()
+
+        // While the series refresh is in flight (having snapshotted seqFloor = 0), another clear lands
+        // and the device learns it via opening the reader.
+        let newerClear = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-newer")
+        let _ = try await fix.env.prepareTaiyakuReader(for: volume, currentEditions: volume.editions)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == newerClear)
+
+        // Note: the stub reads seriesWorks after the semaphore, so seed c-stale back to simulate a stale payload.
+        _ = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-stale")
+        releaseFetch.signal()
+        await refreshTask.value
+
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == newerClear)
+    }
+
+    @Test("Delayed reader open and delayed offer draw do not regress a newer own unread clear")
+    func delayedResponsesDoNotRegressOwnUnreadClear() async throws {
+        // (a) Delayed recordOfferDrawn carrying an older clearID and pre-mark seqFloor must not overwrite own clear.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            let preMarkSeq = try fix.env.progressStore.maxConfirmedSaveSequence(volumeID: volume.id)
+            let staleOffer = PendingPositionOffer(
+                volumeID: volume.id,
+                sourceID: fix.source.id,
+                refusedEditionKey: "raw",
+                offeredPosition: ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 2, totalPages: 200),
+                offeredSaveID: "srv-old",
+                answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "srv-old")],
+                seqFloor: preMarkSeq,
+                offeredClearedID: "c-stale-offer"
+            )
+
+            try fix.env.progressStore.applyOwnUnreadClear(volumeID: volume.id, sourceID: fix.source.id, clearID: "c-own")
+            fix.env.recordOfferDrawn(staleOffer)
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == "c-own")
+        }
+
+        // (b) Delayed prepareTaiyakuReader GET returning c-stale must not overwrite a newer own unread clear.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            _ = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-stale-open")
+
+            let (getRead, getReadCont) = AsyncStream<Void>.makeStream()
+            let releaseGet = DispatchSemaphore(value: 0)
+            fix.server.setBeforeProgressGetResponse {
+                getReadCont.yield()
+                _ = releaseGet.wait(timeout: .now() + 5)
+            }
+
+            let openTask = Task {
+                try await fix.env.prepareTaiyakuReader(for: volume, currentEditions: volume.editions)
+            }
+            var iter = getRead.makeAsyncIterator()
+            _ = await iter.next()
+
+            try fix.env.progressStore.applyOwnUnreadClear(volumeID: volume.id, sourceID: fix.source.id, clearID: "c-own-midflight")
+            releaseGet.signal()
+            _ = try await openTask.value
+
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == "c-own-midflight")
+        }
+
+        // (c) Delayed 409 (.drop) carrying c-stale-409 must not overwrite a newer clear learned mid-flight.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            _ = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-stale-409")
+
+            let (putStarted, putStartedCont) = AsyncStream<Void>.makeStream()
+            let releasePut = DispatchSemaphore(value: 0)
+            fix.server.setBeforePutResponse {
+                putStartedCont.yield()
+                _ = releasePut.wait(timeout: .now() + 5)
+            }
+
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 10, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+            var iter = putStarted.makeAsyncIterator()
+            _ = await iter.next()
+
+            try fix.env.progressStore.applyOwnUnreadClear(volumeID: volume.id, sourceID: fix.source.id, clearID: "c-own-409")
+            releasePut.signal()
+            await fix.env.waitForPendingProgressSyncs()
+
+            #expect(fix.server.putStatuses == [409])
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == "c-own-409")
+        }
+    }
+
+    @Test("On-screen sendSaved offer merges offeredClearedID into pending turn knewClear so closing and syncing returns 204")
+    func onScreenSendSavedOfferMergesClearedID() async throws {
+        // (a) Fresh offer with offeredClearedID updates pending knewClear so sending succeeds with 204 instead of 409 / Row 2 drop.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            let serverClear = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c-server")
+            fix.server.setServerPosition(slug: "vol-1", edition: "raw", slot: 2, isCompleted: false, save: "srv-1")
+
+            let pendingSaveID = PositionSaveID.generate()
+            try fix.env.progressStore.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 10, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                needsSync: true,
+                metadata: PendingProgressSaveMetadata(
+                    saveID: pendingSaveID,
+                    turnKnew: [:],
+                    mayHaveArrived: false,
+                    anchor: nil,
+                    saveSeq: 1,
+                    knewClear: nil
+                )
+            )
+            let offer = PendingPositionOffer(
+                volumeID: volume.id,
+                sourceID: fix.source.id,
+                refusedEditionKey: "raw",
+                offeredPosition: ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 2, totalPages: 200),
+                offeredSaveID: "srv-1",
+                answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "srv-1")],
+                seqFloor: 0,
+                offeredClearedID: serverClear
+            )
+
+            fix.env.recordKnownSaveAndMergeIntoPendingTurn(offer)
+            let merged = try #require(try fix.env.progressStore.fetchUnsyncedStoredProgress(volumeID: volume.id, editionKey: "raw"))
+            #expect(merged.metadata.turnKnew == ["raw": ["srv-1"]])
+            #expect(merged.metadata.knewClear == serverClear)
+
+            await fix.env.syncPendingProgress()
+            #expect(fix.server.putStatuses == [204])
+            #expect(fix.server.puts.last?.body.knewClear == .id(serverClear))
+            #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+            #expect(fix.server.positions(forSlug: "vol-1").first(where: { $0.edition == "raw" })?.slot == 10)
+        }
+
+        // (b) Stale offer carrying an older clearID after a newer own unread clear keeps the newer knewClear.
+        do {
+            let fix = try await makeClearTrackingFixture()
+            defer { fix.cleanup() }
+            let volume = try #require(fix.volumes.first)
+            try fix.env.progressStore.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 10, totalPages: 200, isCompleted: false, updatedAt: Date()),
+                needsSync: true,
+                metadata: PendingProgressSaveMetadata(
+                    saveID: PositionSaveID.generate(),
+                    turnKnew: [:],
+                    mayHaveArrived: false,
+                    anchor: nil,
+                    saveSeq: 1,
+                    knewClear: nil
+                )
+            )
+            try fix.env.progressStore.applyOwnUnreadClear(volumeID: volume.id, sourceID: fix.source.id, clearID: "c-own")
+            let staleOffer = PendingPositionOffer(
+                volumeID: volume.id,
+                sourceID: fix.source.id,
+                refusedEditionKey: "raw",
+                offeredPosition: ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 2, totalPages: 200),
+                offeredSaveID: "srv-old",
+                answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "srv-old")],
+                seqFloor: 0,
+                offeredClearedID: "c-stale"
+            )
+
+            fix.env.recordKnownSaveAndMergeIntoPendingTurn(staleOffer)
+            let merged = try #require(try fix.env.progressStore.fetchUnsyncedStoredProgress(volumeID: volume.id, editionKey: "raw"))
+            #expect(merged.metadata.knewClear == "c-own")
+            #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == "c-own")
+        }
+    }
 }
 
 @Suite("Live server read/unread marks", .serialized)
@@ -1283,7 +2077,7 @@ struct LiveServerReadUnreadMarksTests {
 
         // 2. Web marks Vol 1 Read via POST /api/library/marks -> iOS refreshSeriesDetail reconciles without synthetic progress.
         let webMarkRead = try await webClient.postLibraryMarks(action: .read, works: [vol1ID], series: [])
-        #expect(webMarkRead == .applied)
+        #expect(webMarkRead == .applied(clearID: nil))
 
         await env.refreshSeriesDetail(series: multiSeries, taiyakuLibraryID: nil, userInitiated: true)
         let afterWebRead = try env.catalogStore.fetchVolumes(seriesID: multiSeries.id, includeEPUB: true)
@@ -1341,7 +2135,7 @@ struct LiveServerReadUnreadMarksTests {
         let standaloneVolID = try #require(standaloneSeries.standaloneVolumeID)
         let standaloneVol = try #require(try env.catalogStore.fetchVolume(id: standaloneVolID, includeEPUB: true))
         let standaloneWorkID = try #require(standaloneVol.remoteWorkID)
-        #expect(try await webClient.postLibraryMarks(action: .read, works: [standaloneWorkID], series: []) == .applied)
+        #expect(try await webClient.postLibraryMarks(action: .read, works: [standaloneWorkID], series: []) == .applied(clearID: nil))
 
         try await env.refreshSource(source)
         let standaloneAfterRead = try #require(try env.catalogStore.fetchVolume(id: standaloneVolID, includeEPUB: true))

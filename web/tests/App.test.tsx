@@ -86,6 +86,7 @@ import { mount, rerender, unmount } from './support/mount'
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
   getProgressPositions: vi.fn(),
+  getProgressState: vi.fn(),
   getNotes: vi.fn(),
   putNotes: vi.fn(),
   putProgress: vi.fn(),
@@ -146,6 +147,7 @@ vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getSidecarWithEtag: ports.getSidecarWithEtag,
   getProgressPositions: ports.getProgressPositions,
+  getProgressState: ports.getProgressState,
   getNotes: ports.getNotes,
   putNotes: ports.putNotes,
   putProgress: ports.putProgress,
@@ -355,6 +357,11 @@ beforeEach(() => {
   ports.getProgressPositions.mockResolvedValue([
     { edition: 'raw', slot: 2, updated: 'now' },
   ])
+  ports.getProgressState
+    .mockReset()
+    .mockImplementation(async (work: string) => ({
+      positions: await ports.getProgressPositions(work),
+    }))
   ports.getNotes.mockResolvedValue({ doc: emptyNotes(), etag: 'n1' })
   ports.putProgress.mockResolvedValue({ kind: 'saved' })
   ports.putNotes.mockImplementation(
@@ -8040,6 +8047,62 @@ describe('checked position saves and conflict banner', () => {
     const body = ports.putProgress.mock.calls[0][1]
     expect(body.save).toMatch(SAVE_ID)
     expect('knew' in body).toBe(false)
+    expect('knew_clear' in body).toBe(false)
+  })
+
+  it('seeds cleared from initial progress, resends with updated cleared on 409, and passes cleared through conflict banner', async () => {
+    ports.getProgressState.mockResolvedValue({ positions: [], cleared: 'c1' })
+    let call = 0
+    ports.putProgress.mockImplementation(async () => {
+      call += 1
+      if (call === 2) {
+        return { kind: 'conflict', positions: [], cleared: 'c2' }
+      }
+      if (call === 4) {
+        return {
+          kind: 'conflict',
+          positions: [
+            { edition: 'raw', slot: 4, updated: 't2', save: 's-post-c3' },
+          ],
+          cleared: 'c3',
+        }
+      }
+      return { kind: 'saved' }
+    })
+
+    const host = await open()
+    press('ArrowLeft')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    expect(ports.putProgress.mock.calls[0][1]).toMatchObject({
+      knew: {},
+      knew_clear: 'c1',
+    })
+
+    // Second turn gets 409 with cleared c2 -> resends with knew_clear: c2.
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(3)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      knew_clear: 'c1',
+    })
+    expect(ports.putProgress.mock.calls[2][1]).toMatchObject({
+      knew: {},
+      knew_clear: 'c2',
+    })
+
+    // Third turn gets 409 offer carrying cleared c3 -> Close sends knew_clear: c3.
+    press('ArrowLeft')
+    await advance(400)
+    expect(statusBanner(host)).not.toBeNull()
+    click(closeButton(host)!)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(5)
+    expect(ports.putProgress.mock.calls[4][1]).toMatchObject({
+      knew: { raw: ['s-post-c3'] },
+      knew_clear: 'c3',
+    })
   })
 
   it('409 with another device place shows banner, cancels pending debounce, suppresses saves, and jumping sends nothing', async () => {

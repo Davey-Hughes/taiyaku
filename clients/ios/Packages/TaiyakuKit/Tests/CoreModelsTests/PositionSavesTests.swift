@@ -115,4 +115,44 @@ struct PositionSavesTests {
             #expect(shifted.slotIndex(forAnchor: endAnchor) == 25)
         }
     }
+
+    @Test func testClearFieldsDefaultToNilAndDecodeFromOlderPayloads() throws {
+        let save = PositionSaveRefusalSave(edition: "en", id: "p1", knew: [:])
+        #expect(save.knewClear == nil)
+        let refusal = PositionSaveRefusalCase(
+            answer: [],
+            save: save,
+            laterOwn: [],
+            unconfirmedOwn: [:],
+            openReader: false,
+            isNewest: true
+        )
+        #expect(refusal.cleared == nil)
+        let meta = PendingProgressSaveMetadata(saveID: "p1", turnKnew: [:])
+        #expect(meta.knewClear == nil)
+
+        let legacyOfferJSON = Data(
+            """
+            {
+              "volumeID": "src:work:v1",
+              "sourceID": "src",
+              "refusedEditionKey": "raw",
+              "offeredPosition": {
+                "volumeID": "src:work:v1",
+                "editionKey": "en",
+                "pageIndex": 3,
+                "totalPages": 10,
+                "isCompleted": false,
+                "updatedAt": 0
+              },
+              "offeredSaveID": "w1",
+              "answerPositions": [],
+              "seqFloor": 7
+            }
+            """.utf8
+        )
+        let decodedOffer = try JSONDecoder().decode(PendingPositionOffer.self, from: legacyOfferJSON)
+        #expect(decodedOffer.offeredClearedID == nil)
+        #expect(decodedOffer.seqFloor == 7)
+    }
 }

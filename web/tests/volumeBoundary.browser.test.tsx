@@ -894,6 +894,7 @@ it('finishes a fully drawn comic on an explicit Next after a passive backward la
       at,
       end: { kind: 'comic', at },
       save: expect.any(String),
+      knew_clear: null,
     },
   })
 })

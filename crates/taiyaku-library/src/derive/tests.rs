@@ -16677,7 +16677,8 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP TABLE chapter_placement;
+        "DROP TABLE progress_clear;
+         DROP TABLE chapter_placement;
          ALTER TABLE progress DROP COLUMN save_id;
          DROP TABLE reading_direction_writer;
          DROP TABLE reading_direction_work;

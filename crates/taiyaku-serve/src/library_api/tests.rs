@@ -1390,17 +1390,27 @@ async fn a_reader_marks_a_comic_and_book_then_clears_only_their_own_positions() 
         fixture.join("offline.epub"),
     )
     .expect("the EPUB is unavailable by the time the reader clears it");
+    let mut clear_ids = std::collections::HashMap::new();
     for (work, series) in [(next_id, vec![]), (first_id, vec![book_series])] {
-        assert_eq!(
-            post_marks(
-                &reader,
-                "",
-                json!({"action": "unread", "works": [work], "series": series})
-            )
-            .await
-            .0,
-            StatusCode::NO_CONTENT
-        );
+        let response = test_support::send_json(
+            &reader,
+            axum::http::Method::POST,
+            "/api/library/marks",
+            &json!({"action": "unread", "works": [work], "series": series}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let clear_id = response
+            .headers()
+            .get("taiyaku-clear")
+            .expect("unread mark returns Taiyaku-Clear header")
+            .to_str()
+            .expect("header is ASCII")
+            .to_owned();
+        if work == first_id {
+            clear_ids.insert(first_progress.as_str(), clear_id.clone());
+            clear_ids.insert(book_progress.as_str(), clear_id);
+        }
         let home = get_json(&reader, "/api/library/home").await;
         if work == next_id {
             assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&next));
@@ -1410,7 +1420,15 @@ async fn a_reader_marks_a_comic_and_book_then_clears_only_their_own_positions() 
         }
     }
     for path in [&first_progress, &book_progress] {
-        assert_eq!(get(&reader, path).await.status(), StatusCode::NO_CONTENT);
+        let response = get(&reader, path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body: serde_json::Value =
+            serde_json::from_str(&test_support::body_string(response).await)
+                .expect("progress JSON");
+        assert_eq!(
+            body,
+            json!({"positions": [], "cleared": clear_ids[path.as_str()]})
+        );
     }
     assert_eq!(
         get_json(&reader, &comic_page).await["works"][0]["unread"],
@@ -3123,6 +3141,7 @@ fn a_work_card_carries_the_end_of_its_range() {
         finished: false,
         author: None,
         custom_cover_sha256: None,
+        cleared: None,
     };
     assert_eq!(
         (
@@ -3207,6 +3226,7 @@ fn a_cover_with_no_page_zero_is_null() {
         finished: false,
         author: None,
         custom_cover_sha256: None,
+        cleared: None,
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);
@@ -6429,4 +6449,81 @@ async fn card_endpoints_report_finished_across_progress_and_marks_round_trip() {
     let grid = get_json(&reader, "/api/library/series").await;
     assert_eq!(series_row(&grid)["unread"], 1);
     assert_eq!(series_row(&grid)["finished"], 0);
+}
+
+#[tokio::test]
+async fn unread_mark_returns_204_with_taiyaku_clear_header_and_populates_work_card_cleared() {
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
+
+    let (_, state, _fixture, [first, next]) = two_volumes_with_book(Some("One block."));
+    let reader = marks_reader(&state, "clear header reader", None);
+    let (first_id, comic_series) = mark_work(&state, &first);
+    let series_path = format!("/api/library/series/{comic_series}");
+
+    let work_card = |detail: &serde_json::Value, slug: &str| {
+        detail["works"]
+            .as_array()
+            .expect("works array")
+            .iter()
+            .find(|w| w["slug"] == slug)
+            .cloned()
+            .expect("work card")
+    };
+
+    let before = get_json(&reader, &series_path).await;
+    assert!(
+        work_card(&before, &first).get("cleared").is_none(),
+        "{before}"
+    );
+    assert!(
+        work_card(&before, &next).get("cleared").is_none(),
+        "{before}"
+    );
+
+    put_position(&reader, &first, "raw", 1).await;
+
+    let read_response = test_support::send_json(
+        &reader,
+        Method::POST,
+        "/api/library/marks",
+        &json!({ "action": "read", "works": [first_id], "series": [] }),
+    )
+    .await;
+    assert_eq!(read_response.status(), StatusCode::NO_CONTENT);
+    assert!(read_response.headers().get("taiyaku-clear").is_none());
+
+    let unread_response = test_support::send_json(
+        &reader,
+        Method::POST,
+        "/api/library/marks",
+        &json!({ "action": "unread", "works": [first_id], "series": [] }),
+    )
+    .await;
+    assert_eq!(unread_response.status(), StatusCode::NO_CONTENT);
+    let clear_id = unread_response
+        .headers()
+        .get("taiyaku-clear")
+        .expect("unread mark includes Taiyaku-Clear header")
+        .to_str()
+        .expect("header is ASCII")
+        .to_owned();
+    assert!(
+        taiyaku_library::saves::SaveId::try_from(clear_id.clone()).is_ok(),
+        "clear id matches SaveId grammar: {clear_id}"
+    );
+
+    let after = get_json(&reader, &series_path).await;
+    assert_eq!(work_card(&after, &first)["cleared"], json!(clear_id));
+    assert!(work_card(&after, &next).get("cleared").is_none(), "{after}");
+
+    let progress_response = get(&reader, &format!("/api/works/{first}/progress")).await;
+    assert_eq!(progress_response.status(), StatusCode::OK);
+    let progress_body: serde_json::Value =
+        serde_json::from_str(&test_support::body_string(progress_response).await)
+            .expect("progress JSON");
+    assert_eq!(
+        progress_body,
+        json!({ "positions": [], "cleared": clear_id })
+    );
 }

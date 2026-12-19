@@ -540,8 +540,11 @@ enum NoProgress {
     NotFound(String),
     Failed(String),
     /// A save that was refused over what is stored: the positions its account
-    /// is sent.
-    Refused(Vec<taiyaku_library::Position>),
+    /// is sent and the active mark-as-unread clear id, when one exists.
+    Refused {
+        positions: Vec<taiyaku_library::Position>,
+        cleared: Option<String>,
+    },
 }
 
 impl From<crate::works::NoRow> for NoProgress {
@@ -560,9 +563,9 @@ impl IntoResponse for NoProgress {
             // A save's own connection names the store's path when it cannot
             // open one (O267), and a read's names its statement (O387).
             Self::Failed(message) => store_failed(&message),
-            Self::Refused(positions) => (
+            Self::Refused { positions, cleared } => (
                 StatusCode::CONFLICT,
-                axum::Json(crate::progress::body_sent(&positions)),
+                axum::Json(crate::progress::body_sent(&positions, cleared.as_deref())),
             )
                 .into_response(),
         }
@@ -2218,11 +2221,7 @@ async fn get_progress(
     let loaded = tokio::task::spawn_blocking(move || {
         let found = state.find_blocking(&id).map_err(NoProgress::NotFound)?;
         let conn = state.library.read();
-        let Some(work_id) = crate::works::find_row(&conn, &found).map_err(NoProgress::Failed)?
-        else {
-            return Ok(Vec::new());
-        };
-        crate::progress::sent_in(&conn, work_id, user_id, &view, &account)
+        crate::progress::read_snapshot(&conn, &found, user_id, &view, &account)
             .map_err(NoProgress::Failed)
     })
     .await;
@@ -2230,10 +2229,12 @@ async fn get_progress(
     match loaded {
         // Nothing to send is not an error: a work never opened has no
         // position, and 404 would say the work does not exist. A reader whose
-        // positions are all withheld gets the same answer, and it stays a
-        // status code rather than becoming a document a client has to unpack.
-        Ok(Ok(positions)) if positions.is_empty() => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(positions)) => axum::Json(crate::progress::body_sent(&positions)).into_response(),
+        // positions are all withheld gets the same answer, unless a
+        // mark-as-unread clear id must be carried in a JSON body.
+        Ok(Ok((positions, None))) if positions.is_empty() => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok((positions, cleared))) => {
+            axum::Json(crate::progress::body_sent(&positions, cleared.as_deref())).into_response()
+        }
         Ok(Err(refusal)) => refusal.into_response(),
         Err(e) => panicked("progress read", &e),
     }
@@ -2244,9 +2245,10 @@ async fn get_progress(
 /// (`progress::place`, O240); one without is read by its slot, range-checked
 /// in the document sent (O3).
 ///
-/// A body with `save` or `knew` is judged by the positions a read would answer
-/// (`taiyaku_library::saves`), and a refusal is a 409 that holds them. A body
-/// with neither is never refused over what is stored.
+/// A body with `save`, `knew` or `knew_clear` is judged by the positions and
+/// clear id a read would answer (`taiyaku_library::saves`), and a refusal is a
+/// 409 that holds them. A body with none of the three is never refused over
+/// what is stored.
 async fn put_progress(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
@@ -2284,8 +2286,8 @@ async fn put_progress(
             NoProgress::NotFound(format!("no edition `{}` in work `{id}`", body.edition))
         })?;
         let mint = crate::works::Mint::of(&state.works);
-        let (save, knew) = (body.save.take(), body.knew.take());
-        let judged = save.is_some() || knew.is_some();
+        let (save, knew, knew_clear) = (body.save.take(), body.knew.take(), body.knew_clear.take());
+        let judged = save.is_some() || knew.is_some() || knew_clear.is_some();
         let checked = |put: Put<'_>, end| {
             let answer = crate::progress::store_checked(
                 &state.library,
@@ -2294,6 +2296,7 @@ async fn put_progress(
                 put,
                 save.as_ref(),
                 knew.as_ref(),
+                knew_clear.as_ref(),
                 &view,
                 &account,
                 arrival,
@@ -2302,7 +2305,9 @@ async fn put_progress(
             )?;
             match answer {
                 Checked::Stored => Ok(()),
-                Checked::Refused(positions) => Err(NoProgress::Refused(positions)),
+                Checked::Refused { positions, cleared } => {
+                    Err(NoProgress::Refused { positions, cleared })
+                }
             }
         };
         let sent = match &body.at {

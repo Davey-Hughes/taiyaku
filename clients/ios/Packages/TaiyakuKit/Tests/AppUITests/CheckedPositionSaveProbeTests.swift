@@ -492,7 +492,7 @@ struct CheckedPositionSaveProbeTests {
         clockOffset: TimeInterval,
         total: Int,
         tokens: [String]
-    ) async throws -> (lostFinishes: [String], staleHold: Bool, puts: Int, conflicts: Int) {
+    ) async throws -> (lostFinishes: [String], undoneClears: [String], staleHold: Bool, puts: Int, conflicts: Int) {
         let harness = try await ProbeHarness(clockOffset: clockOffset)
         defer { harness.cleanup() }
         let units = total == 0 ? (isBook ? 1000 : 200) : total
@@ -506,7 +506,10 @@ struct CheckedPositionSaveProbeTests {
         var session: ReaderSession?
         var oldReaders: [ReaderProgressSession] = []
         var checkedOverwrites = 0
+        var checkedWritePuts = 0
+        var activeClearID: String?
         var lostFinishes: [String] = []
+        var undoneClears: [String] = []
         // Tracks explicit user interactions since the other device last wrote each edition.
         var did: [String: Set<String>] = ["raw": [], "en": []]
 
@@ -555,6 +558,19 @@ struct CheckedPositionSaveProbeTests {
                 }
             }
             checkedOverwrites = all.count
+            let writePuts = harness.server.writePuts
+            for put in writePuts[checkedWritePuts...] {
+                if let activeClearID, put.body.knewClear != .id(activeClearID) {
+                    undoneClears.append(
+                        "seed=\(sequenceSeed) wrote \(put.body.edition) slot=\(put.body.slot) with knewClear=\(put.body.knewClear) != \(activeClearID) tokens=[\(tokens.joined(separator: " "))]"
+                    )
+                } else if put.body.knewClear == .absent {
+                    undoneClears.append(
+                        "seed=\(sequenceSeed) wrote \(put.body.edition) slot=\(put.body.slot) with absent knewClear tokens=[\(tokens.joined(separator: " "))]"
+                    )
+                }
+            }
+            checkedWritePuts = writePuts.count
         }
 
         func quiet() async {
@@ -741,7 +757,9 @@ struct CheckedPositionSaveProbeTests {
                 try await harness.relaunch()
             case "M":
                 await quiet()
+                inspectOverwrites()
                 harness.server.clear(slug: "vol-1")
+                activeClearID = harness.server.cleared(slug: "vol-1")
                 did = ["raw": [], "en": []]
             case "K":
                 inspectOverwrites()
@@ -831,7 +849,7 @@ struct CheckedPositionSaveProbeTests {
         let staleHold = harness.server.puts.count == putsBefore
         let allPuts = harness.server.puts
         let conflicts = allPuts.filter { $0.status == 409 }.count
-        return (lostFinishes, staleHold, allPuts.count, conflicts)
+        return (lostFinishes, undoneClears, staleHold, allPuts.count, conflicts)
     }
 
     @Test(
@@ -845,6 +863,7 @@ struct CheckedPositionSaveProbeTests {
         let count = Self.sequencesPerCase
         let pageCounts = [200, 200, 200, 200, 0, 250, 150, 1000]
         var allLostFinishes: [String] = []
+        var allUndoneClears: [String] = []
         var staleHoldSeeds: [Int] = []
         var totalPuts = 0
         var totalConflicts = 0
@@ -864,6 +883,7 @@ struct CheckedPositionSaveProbeTests {
                 tokens: tokens
             )
             allLostFinishes.append(contentsOf: result.lostFinishes)
+            allUndoneClears.append(contentsOf: result.undoneClears)
             if result.staleHold {
                 staleHoldSeeds.append(index)
             }
@@ -873,12 +893,16 @@ struct CheckedPositionSaveProbeTests {
 
         if ProcessInfo.processInfo.environment["TAIYAKU_PROBE_SUMMARY"] == "1" {
             let kind = isBook ? "book" : "comic"
-            print("PROBE_SUMMARY kind=\(kind) clockOffset=\(Int(serverClockOffset))s sequences=\(count) puts=\(totalPuts) conflicts409=\(totalConflicts) lostFinishes=\(allLostFinishes.count) staleHolds=\(staleHoldSeeds.count)")
+            print("PROBE_SUMMARY kind=\(kind) clockOffset=\(Int(serverClockOffset))s sequences=\(count) puts=\(totalPuts) conflicts409=\(totalConflicts) lostFinishes=\(allLostFinishes.count) undoneClears=\(allUndoneClears.count) staleHolds=\(staleHoldSeeds.count)")
         }
 
         #expect(
             allLostFinishes.isEmpty,
             "Lost \(allLostFinishes.count) finishes for isBook=\(isBook) offset=\(serverClockOffset): \(allLostFinishes.prefix(3).joined(separator: "; "))"
+        )
+        #expect(
+            allUndoneClears.isEmpty,
+            "Undid \(allUndoneClears.count) clears for isBook=\(isBook) offset=\(serverClockOffset): \(allUndoneClears.prefix(3).joined(separator: "; "))"
         )
         #expect(
             staleHoldSeeds.isEmpty,
@@ -993,7 +1017,8 @@ struct LiveServerCheckedSaveTests {
         env.reloadFromStore()
 
         // Helper: POST /api/library/marks as web tab to mark a work unread by numeric ID.
-        func markUnreadOnWeb(slug: String) async throws {
+        @discardableResult
+        func markUnreadOnWeb(slug: String) async throws -> String {
             let authHeader = "Basic \(Data("\(username):\(password)".utf8).base64EncodedString())"
             var gridReq = URLRequest(url: baseURL.appendingPathComponent("api/library/series"))
             gridReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
@@ -1035,7 +1060,9 @@ struct LiveServerCheckedSaveTests {
                 "series": [],
             ])
             let (_, markResp) = try await URLSession.shared.data(for: markReq)
-            #expect((markResp as? HTTPURLResponse)?.statusCode == 204)
+            let httpMark = try #require(markResp as? HTTPURLResponse)
+            #expect(httpMark.statusCode == 204)
+            return try #require(httpMark.value(forHTTPHeaderField: "Taiyaku-Clear"))
         }
 
         // 1. Comic conflict: web advances -> iOS turns -> 409 -> Accept sends 0 PUTs -> Dismiss sends 204 with knew.
@@ -1097,6 +1124,7 @@ struct LiveServerCheckedSaveTests {
         #expect(try await webClient.fetchPositions(work: comicSlug).first(where: { $0.edition == edA })?.slot == 13)
 
         // 2. Cross-edition finish: web finishes edB -> iOS on edA gets 409 -> "Finished on another device. Go to the last page".
+        try await Task.sleep(for: .milliseconds(1100))
         #expect(try await webClient.putProgress(
             work: comicSlug,
             edition: edB,
@@ -1153,6 +1181,7 @@ struct LiveServerCheckedSaveTests {
 
         // 4. Background 409 persisted offer survives cold offline relaunch.
         let offlineSeq = try env.progressStore.nextSaveSequence(volumeID: comicID)
+        let knownClearBeforeOffline = try env.progressStore.fetchKnownClear(volumeID: comicID)
         try env.progressStore.saveProgress(
             ReadingProgress(volumeID: comicID, editionKey: edA, pageIndex: 6, totalPages: 20, isCompleted: false, updatedAt: Date()),
             needsSync: true,
@@ -1161,7 +1190,8 @@ struct LiveServerCheckedSaveTests {
                 turnKnew: [edA: ["stale-id-unknown-to-server"]],
                 mayHaveArrived: false,
                 anchor: nil,
-                saveSeq: offlineSeq
+                saveSeq: offlineSeq,
+                knewClear: knownClearBeforeOffline
             )
         )
         await env.syncPendingProgress()
@@ -1190,7 +1220,7 @@ struct LiveServerCheckedSaveTests {
         await offlineEnv.storedPathRewrite?.value
         try env.progressStore.clearPendingOffer(volumeID: comicID)
 
-        // 5. Mark unread on web while iOS has a waiting turn -> live 409 [] -> waiting turn dropped cleanly.
+        // 5. Mark unread on web while iOS has a waiting turn -> live 409 {"positions":[],"cleared":"..."} -> dropped cleanly.
         let currentComic = try await webClient.fetchPositions(work: comicSlug)
         var knownKnew: PositionSaveKnewMap = [:]
         for pos in currentComic {
@@ -1207,13 +1237,87 @@ struct LiveServerCheckedSaveTests {
                 turnKnew: knownKnew,
                 mayHaveArrived: false,
                 anchor: nil,
-                saveSeq: waitingSeq
+                saveSeq: waitingSeq,
+                knewClear: knownClearBeforeOffline
             )
         )
-        try await markUnreadOnWeb(slug: comicSlug)
+        let webClear1 = try await markUnreadOnWeb(slug: comicSlug)
         await env.syncPendingProgress()
-        #expect(try await webClient.fetchPositions(work: comicSlug).isEmpty)
+        let stateAfterWaitingDrop = try await webClient.fetchProgressState(work: comicSlug)
+        #expect(stateAfterWaitingDrop.positions.isEmpty)
+        #expect(stateAfterWaitingDrop.cleared == webClear1)
         #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
         #expect(try env.progressStore.fetchProgress(volumeID: comicID, editionKey: edA) == nil)
+        #expect(try env.progressStore.fetchKnownClear(volumeID: comicID) == webClear1)
+
+        // 6. Offline finish (knew omitted, knew_clear: null) vs web mark-unread -> 409 -> dropped cleanly.
+        let finishSeq = try env.progressStore.nextSaveSequence(volumeID: comicID)
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: comicID, editionKey: edA, pageIndex: 19, totalPages: 20, isCompleted: true, updatedAt: Date()),
+            needsSync: true,
+            metadata: PendingProgressSaveMetadata(
+                saveID: PositionSaveID.generate(),
+                turnKnew: [:],
+                mayHaveArrived: false,
+                anchor: nil,
+                saveSeq: finishSeq,
+                knewClear: nil
+            )
+        )
+        let webClear2 = try await markUnreadOnWeb(slug: comicSlug)
+        await env.syncPendingProgress()
+        let stateAfterFinishDrop = try await webClient.fetchProgressState(work: comicSlug)
+        #expect(stateAfterFinishDrop.positions.isEmpty)
+        #expect(stateAfterFinishDrop.cleared == webClear2)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(try env.progressStore.fetchProgress(volumeID: comicID, editionKey: edA) == nil)
+        #expect(try env.progressStore.fetchKnownClear(volumeID: comicID) == webClear2)
+
+        // 7. All-offline waiting turn (knew: {}, knew_clear: null) vs web mark-unread -> 409 -> dropped cleanly.
+        let allOfflineSeq = try env.progressStore.nextSaveSequence(volumeID: comicID)
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: comicID, editionKey: edA, pageIndex: 3, totalPages: 20, isCompleted: false, updatedAt: Date()),
+            needsSync: true,
+            metadata: PendingProgressSaveMetadata(
+                saveID: PositionSaveID.generate(),
+                turnKnew: [:],
+                mayHaveArrived: false,
+                anchor: nil,
+                saveSeq: allOfflineSeq,
+                knewClear: nil
+            )
+        )
+        let webClear3 = try await markUnreadOnWeb(slug: comicSlug)
+        await env.syncPendingProgress()
+        let stateAfterOfflineDrop = try await webClient.fetchProgressState(work: comicSlug)
+        #expect(stateAfterOfflineDrop.positions.isEmpty)
+        #expect(stateAfterOfflineDrop.cleared == webClear3)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(try env.progressStore.fetchKnownClear(volumeID: comicID) == webClear3)
+
+        // 8. Self mark-unread via iOS refreshes known clear (Taiyaku-Clear), so subsequent reread succeeds with 204.
+        try await env.refreshSource(source)
+        for s in env.series where s.itemKind == .series {
+            await env.refreshSeriesDetail(series: s, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        let refreshedComic = try #require(try env.catalogStore.fetchVolume(id: comicID, includeEPUB: true))
+        env.markVolume(refreshedComic, completed: false)
+        await env.waitForPendingProgressSyncs()
+        let ownClear = try #require(try env.progressStore.fetchKnownClear(volumeID: comicID))
+        #expect(ownClear != webClear3)
+        let stateAfterOwnClear = try await webClient.fetchProgressState(work: comicSlug)
+        #expect(stateAfterOwnClear.cleared == ownClear)
+        #expect(stateAfterOwnClear.positions.isEmpty)
+
+        env.saveProgress(
+            ReadingProgress(volumeID: comicID, editionKey: edA, pageIndex: 5, totalPages: 20, isCompleted: false, updatedAt: Date()),
+            sourceID: source.id,
+            seriesID: refreshedComic.seriesID,
+            debounceSync: false
+        )
+        await env.waitForPendingProgressSyncs()
+        let stateAfterReread = try await webClient.fetchProgressState(work: comicSlug)
+        #expect(stateAfterReread.positions.first(where: { $0.edition == edA })?.slot == 5)
+        #expect(stateAfterReread.cleared == ownClear)
     }
 }

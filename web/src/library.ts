@@ -86,6 +86,8 @@ export interface WorkCard {
    * edition under the account's grant.
    */
   finished?: boolean
+  /** The volume's mark-as-unread clear id, when one exists. */
+  cleared?: string
   /**
    * Whether this work holds a custom cover of its own. Sent to an
    * administrator by `work()` alone, and absent everywhere else.

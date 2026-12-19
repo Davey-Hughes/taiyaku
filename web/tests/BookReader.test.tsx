@@ -11136,6 +11136,63 @@ describe('checked position saves and conflict banner', () => {
     await savedProgress()
     expect(oldServer.puts[0].save).toMatch(SAVE_ID)
     expect('knew' in oldServer.puts[0]).toBe(false)
+    expect('knew_clear' in oldServer.puts[0]).toBe(false)
+  })
+
+  it('seeds cleared from initial 200 empty progress, resends with updated cleared on 409, and passes cleared through conflict banner', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    let call = 0
+    const { host, puts } = await openCheckedBook({
+      getPositions: async () => Response.json({ positions: [], cleared: 'c1' }),
+      onPut: () => {
+        call += 1
+        if (call === 2) {
+          return Response.json(
+            { positions: [], cleared: 'c2' },
+            { status: 409 },
+          )
+        }
+        if (call === 4) {
+          return Response.json(
+            {
+              positions: [
+                { edition: 'en', slot: 3, updated: 't2', save: 's-post-c3' },
+              ] satisfies ServerPosition[],
+              cleared: 'c3',
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toMatchObject({ knew: {}, knew_clear: 'c1' })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(puts).toHaveLength(3)
+    expect(puts[1]).toMatchObject({ knew_clear: 'c1' })
+    expect(puts[2]).toMatchObject({ knew: {}, knew_clear: 'c2' })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowLeft')
+    await savedProgress()
+    expect(statusBanner(host)).not.toBeNull()
+    act(() => closeButton(host)!.click())
+    await land()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(5)
+    expect(puts[4]).toMatchObject({
+      knew: { en: ['s-post-c3'] },
+      knew_clear: 'c3',
+    })
   })
 
   it('409 acceptOnScreen records id without banner, and 409 cleared resends capped at 2 per turn', async () => {

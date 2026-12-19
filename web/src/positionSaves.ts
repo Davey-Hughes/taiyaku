@@ -21,7 +21,13 @@ export interface RefusalCase {
     finished: boolean
     onScreen: boolean
   }>
-  save: { edition: string; id: string; knew: KnewMap }
+  cleared?: string | null
+  save: {
+    edition: string
+    id: string
+    knew: KnewMap
+    knewClear?: string | null
+  }
   laterOwn: readonly string[]
   unconfirmedOwn: KnewMap
   openReader: boolean
@@ -41,14 +47,15 @@ export interface PreparedSave {
   readonly seq: number
   readonly epoch: number
   readonly turnKnew: KnewMap
-  /** Wire fields to attach to the PUT body; `knew` is omitted on first finish send or old server. */
-  readonly wire: { save: string; knew?: KnewMap }
+  readonly turnKnewClear: string | null
+  /** Wire fields to attach to the PUT body; `knew` is omitted on first finish send or old server, `knew_clear` on old server. */
+  readonly wire: { save: string; knew?: KnewMap; knew_clear?: string | null }
 }
 
 export type SessionConflict<P extends { edition: string; save?: string }> =
   | { kind: 'ignore' }
   | { kind: 'acceptOnScreen'; position: P }
-  | { kind: 'offer'; offered: P; answer: readonly P[] }
+  | { kind: 'offer'; offered: P; answer: readonly P[]; cleared?: string }
   | { kind: 'resend'; isRetry: true }
   | { kind: 'drop' }
 
@@ -101,6 +108,15 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
     return { kind: 'ignore' }
   }
 
+  const cleared = input.cleared ?? null
+  const knewClear = save.knewClear ?? null
+  const clearUnknown = cleared !== null && cleared !== knewClear
+
+  // Row 2: a waiting turn or offline finish never undoes an unknown mark-as-unread.
+  if (clearUnknown && !openReader) {
+    return { kind: 'drop' }
+  }
+
   const isKnown = (edition: string, id: string): boolean =>
     id === save.id || (save.knew[edition]?.includes(id) ?? false)
 
@@ -112,8 +128,8 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
     newest.finished &&
     !isKnown(newest.edition, newest.save)
 
-  // Row 2: another device's place in this edition is already on screen,
-  // provided newest is not an unknown finish in another edition (Row 3).
+  // Row 3: another device's place in this edition is already on screen,
+  // provided newest is not an unknown finish in another edition (Row 4).
   if (thisUnknown && thisPos.onScreen && !newestUnknownFinishOther) {
     return {
       kind: 'acceptOnScreen',
@@ -122,7 +138,7 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
     }
   }
 
-  // Row 3: unknown finish in another edition, or another device's place here.
+  // Row 4: unknown finish in another edition, or another device's place here.
   if (newestUnknownFinishOther) {
     return { kind: 'offer', edition: newest.edition, save: newest.save }
   }
@@ -130,7 +146,6 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
     return { kind: 'offer', edition: thisPos.edition, save: thisPos.save }
   }
 
-  // Row 4: cleared in this edition or everywhere (server omits known ids).
   const goneEditions =
     answer.length === 0
       ? Object.entries(save.knew)
@@ -140,6 +155,14 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
         ? [save.edition]
         : []
 
+  // Row 5: open reader learns an unknown clear and resends when still newest.
+  if (clearUnknown) {
+    return isNewest
+      ? { kind: 'resend', dropEditions: goneEditions }
+      : { kind: 'drop' }
+  }
+
+  // Row 6: cleared in this edition or everywhere (server omits known ids).
   if (goneEditions.length > 0) {
     const allGoneUnconfirmedOwn = goneEditions.every((ed) =>
       save.knew[ed].every((id) => unconfirmedOwn[ed]?.includes(id) === true),
@@ -150,7 +173,7 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
     return { kind: 'drop' }
   }
 
-  // Row 5: overtaken by another device's save or mark.
+  // Row 7: overtaken by another device's save or mark.
   return isNewest ? { kind: 'resend', dropEditions: [] } : { kind: 'drop' }
 }
 
@@ -168,6 +191,8 @@ export class PositionSaveSession {
   private offerSeq = 0
   private confirmed = new Map<string, string>()
   private confirmedSeq = new Map<string, number>()
+  private knownClear: string | null = null
+  private knownClearSeq = 0
   private unconfirmed: UnconfirmedSave[] = []
   private ownSaves = new Map<string, number>()
 
@@ -189,10 +214,13 @@ export class PositionSaveSession {
       | { kind: 'atIndex'; index: number }
       | { kind: 'onScreenOnly'; isOnScreen: (p: P) => boolean }
       | { kind: 'none' },
+    cleared?: string,
   ): void {
     if (positions.some((p) => !p.save)) {
       this.oldServer = true
     }
+    this.knownClear = cleared ?? null
+    this.knownClearSeq = 0
     this.confirmed.clear()
     this.confirmedSeq.clear()
     let known: readonly P[]
@@ -223,6 +251,7 @@ export class PositionSaveSession {
     this.seq += 1
     const seq = this.seq
     const turnKnew = this.buildTurnKnew(opts?.reuseId)
+    const turnKnewClear = this.knownClear
     if (this.active) {
       this.ownSaves.set(id, seq)
       this.unconfirmed = this.unconfirmed.filter((u) => u.id !== id)
@@ -230,15 +259,19 @@ export class PositionSaveSession {
     }
     const includeKnew =
       !this.oldServer && !(opts?.isFinish === true && opts?.isRetry !== true)
-    const wire: { save: string; knew?: KnewMap } = includeKnew
-      ? { save: id, knew: cloneKnew(turnKnew) }
-      : { save: id }
+    const wire: { save: string; knew?: KnewMap; knew_clear?: string | null } =
+      this.oldServer
+        ? { save: id }
+        : includeKnew
+          ? { save: id, knew: cloneKnew(turnKnew), knew_clear: turnKnewClear }
+          : { save: id, knew_clear: turnKnewClear }
     return {
       id,
       edition,
       seq,
       epoch: this.epoch,
       turnKnew,
+      turnKnewClear,
       wire,
     }
   }
@@ -262,6 +295,7 @@ export class PositionSaveSession {
     prepared: PreparedSave,
     answer: readonly P[],
     isOnScreen: (p: P) => boolean,
+    cleared?: string,
   ): SessionConflict<P> {
     if (!this.active || prepared.epoch !== this.epoch) {
       return { kind: 'ignore' }
@@ -283,10 +317,12 @@ export class PositionSaveSession {
         finished: p.end !== undefined,
         onScreen: isOnScreen(p),
       })),
+      cleared: cleared ?? null,
       save: {
         edition: prepared.edition,
         id: prepared.id,
         knew: prepared.turnKnew,
+        knewClear: prepared.turnKnewClear,
       },
       laterOwn,
       unconfirmedOwn,
@@ -300,6 +336,7 @@ export class PositionSaveSession {
       case 'ignore':
         return { kind: 'ignore' }
       case 'acceptOnScreen': {
+        this.recordKnownClear(cleared, prepared.seq)
         const position = answer.find((p) => p.edition === action.edition)!
         if (position.save) {
           this.recordKnown(position.edition, position.save, prepared.seq)
@@ -309,9 +346,12 @@ export class PositionSaveSession {
       case 'offer': {
         const offered = answer.find((p) => p.edition === action.edition)!
         this.offerSeq = prepared.seq
-        return { kind: 'offer', offered, answer }
+        return cleared !== undefined
+          ? { kind: 'offer', offered, answer, cleared }
+          : { kind: 'offer', offered, answer }
       }
       case 'resend': {
+        this.recordKnownClear(cleared, prepared.seq)
         for (const edition of action.dropEditions) {
           this.confirmed.delete(edition)
           this.confirmedSeq.delete(edition)
@@ -322,6 +362,7 @@ export class PositionSaveSession {
         return { kind: 'resend', isRetry: true }
       }
       case 'drop':
+        this.recordKnownClear(cleared, prepared.seq)
         return { kind: 'drop' }
     }
   }
@@ -330,9 +371,11 @@ export class PositionSaveSession {
     offered: P,
     answer: readonly P[],
     refusedEdition: string,
+    cleared?: string,
   ): void {
     if (!this.active) return
     const seqFloor = this.offerSeq
+    this.recordKnownClear(cleared, seqFloor)
     const start = answer.findIndex(
       (p) =>
         p === offered ||
@@ -350,6 +393,16 @@ export class PositionSaveSession {
       this.unconfirmed = this.unconfirmed.filter(
         (u) => !(u.edition === refusedEdition && u.seq <= seqFloor),
       )
+    }
+  }
+
+  private recordKnownClear(
+    cleared: string | undefined,
+    seqFloor: number,
+  ): void {
+    if (cleared !== undefined && this.knownClearSeq <= seqFloor) {
+      this.knownClear = cleared
+      this.knownClearSeq = seqFloor
     }
   }
 

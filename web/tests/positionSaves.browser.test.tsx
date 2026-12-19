@@ -25,6 +25,7 @@ import { mount, unmount } from './support/mount'
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
   getProgressPositions: vi.fn(),
+  getProgressState: vi.fn(),
   getNotes: vi.fn(),
   putNotes: vi.fn(),
   putProgress: vi.fn(),
@@ -58,6 +59,7 @@ vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   getSidecarWithEtag: ports.getSidecarWithEtag,
   getProgressPositions: ports.getProgressPositions,
+  getProgressState: ports.getProgressState,
   getNotes: ports.getNotes,
   putNotes: ports.putNotes,
   putProgress: ports.putProgress,
@@ -204,6 +206,11 @@ describe('comic checked position saves', () => {
     ports.getProgressPositions.mockResolvedValue([
       { edition: 'raw', slot: 1, updated: 't1', save: 's-raw-1' },
     ])
+    ports.getProgressState
+      .mockReset()
+      .mockImplementation(async (work: string) => ({
+        positions: await ports.getProgressPositions(work),
+      }))
     ports.getNotes.mockResolvedValue({
       doc: { work: WORK, notes: [] },
       etag: 'n1',
@@ -713,6 +720,31 @@ describe('comic checked position saves', () => {
     await expect
       .poll(() => finalEl!.getBoundingClientRect().top)
       .toBeLessThan(area.getBoundingClientRect().bottom)
+  })
+
+  it('resends a live turn with knew_clear after a 409 from another device marking unread', async () => {
+    await mountComicReader(1200, 800)
+
+    ports.putProgress
+      .mockResolvedValueOnce({
+        kind: 'conflict',
+        positions: [],
+        cleared: 'c1',
+      })
+      .mockResolvedValueOnce({ kind: 'saved' })
+
+    await userEvent.keyboard('{ArrowRight}')
+    await expect.poll(() => ports.putProgress.mock.calls.length).toBe(2)
+
+    expect(ports.putProgress.mock.calls[0][1]).toMatchObject({
+      knew: { raw: ['s-raw-1'] },
+      knew_clear: null,
+    })
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      knew: {},
+      knew_clear: 'c1',
+    })
+    expect(statusBanner()).toBeNull()
   })
 })
 

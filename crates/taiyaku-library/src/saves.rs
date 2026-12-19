@@ -91,6 +91,24 @@ impl TryFrom<BTreeMap<String, Vec<String>>> for Knew {
     }
 }
 
+/// What a save says it knew about prior mark-as-unread clears on this work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnewClear {
+    /// The client knew of no clear (`"knew_clear": null`).
+    None,
+    /// The client knew this clear id (`"knew_clear": "<id>"`).
+    Known(SaveId),
+}
+
+impl KnewClear {
+    fn matches(&self, cleared: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Known(id) => id.as_str() == cleared,
+        }
+    }
+}
+
 /// What to do with a save that sent its id or the ids it knew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -109,21 +127,30 @@ fn landed(own: Option<&Position>, save: Option<&SaveId>) -> bool {
     save.is_some_and(|save| own.and_then(|own| own.save.as_deref()) == Some(save.as_str()))
 }
 
-/// `positions` newest first, as `GET` answers them. `overtaken`: a save or
-/// mark that arrived later is already written.
+/// Whether a clear-aware save did not know the active mark-as-unread clear id.
+/// Omitting `knew_clear` (`None`) skips the check for pre-O928 clients.
+fn clear_unknown(cleared: Option<&str>, knew_clear: Option<&KnewClear>) -> bool {
+    match (knew_clear, cleared) {
+        (Some(known), Some(stored)) => !known.matches(stored),
+        _ => false,
+    }
+}
+
+/// `positions` newest first, as `GET` answers them, with the active `cleared`
+/// id when set. `knew_clear` is `None` when omitted (skip check),
+/// `Some(KnewClear::None)` when no clear was known, or
+/// `Some(KnewClear::Known(id))`.
 ///
-/// A finish is a position's `end` as `GET` sends it, after it was checked
-/// against the catalog, so a caller must not pass raw rows: one with a stale
-/// `end` would refuse a save over a finish `GET` does not show.
-///
-/// A position without an id counts as known: no client could name it, so
-/// refusing would never end.
+/// Pass catalog-checked `end` values as `GET` sends them, never raw rows.
+/// Positions without an id count as known so refusing can always terminate.
 #[must_use]
 pub fn judge(
     positions: &[Position],
+    cleared: Option<&str>,
     edition: &str,
     save: Option<&SaveId>,
     knew: &Knew,
+    knew_clear: Option<&KnewClear>,
     overtaken: bool,
 ) -> Verdict {
     let known = |position: &Position| {
@@ -137,6 +164,9 @@ pub fn judge(
 
     if landed(own, save) {
         return Verdict::Landed;
+    }
+    if clear_unknown(cleared, knew_clear) {
+        return Verdict::Refuse;
     }
     match (own, newest) {
         (Some(own), _) if !known(own) => Verdict::Refuse,
@@ -152,20 +182,22 @@ pub fn judge(
 }
 
 /// As [`judge`], for a save that sent no list, as a finish does: it may
-/// replace a position its client did not know. One that was overtaken is still
-/// refused, since answering it as written would tell its client that it is
-/// the position stored.
+/// replace a position its client did not know. One that did not know the
+/// active mark-as-unread clear or was overtaken is still refused, since
+/// answering it as written would undo the clear or claim it is stored.
 #[must_use]
 pub fn judge_unlisted(
     positions: &[Position],
+    cleared: Option<&str>,
     edition: &str,
     save: Option<&SaveId>,
+    knew_clear: Option<&KnewClear>,
     overtaken: bool,
 ) -> Verdict {
     let own = positions.iter().find(|p| p.edition == edition);
     if landed(own, save) {
         Verdict::Landed
-    } else if overtaken {
+    } else if clear_unknown(cleared, knew_clear) || overtaken {
         Verdict::Refuse
     } else {
         Verdict::Write
