@@ -42976,3 +42976,107 @@ Run against a disposable hard-linked copy of `/home/davey/temp/manga-test`
   - `GET /api/library/copies/487ff5447653.../pages/1?width=1200&v=...` and
     `.../thumb?v=...` answered `200` (`image/jpeg`) with `Cache-Control: private,
     max-age=31536000, immutable` and `ETag` (`304` on `If-None-Match`).
+
+## The selection bar's look-up and a font that lands first (2026-12-18)
+
+`bookLookup.browser.test.tsx`'s "stays in sight when the selection bar opens
+the look-up" failed three times on 2026-12-18 in vertical scrolled text, at
+1000 by 700 and 1366 by 768, each time with other browser files running beside
+it, and never with its file alone: the word looked up was left under the
+docked panel, `{ inText: false, clearOfPanel: false }`.
+
+### The cause
+
+Pressing Look up draws the panel's title (`.reader-panel-title`, Shippori
+Mincho B1 at weight 600), and the reader preloads that face only for `A` and
+the book's title, so the word's own characters start a font load with the
+press. The sight check moves the text at once; the anchor
+follows that move only when its scroll event is heard, a frame later. The
+reader's `loadingdone` handler lays the text out again from the anchor it
+reads as the face lands (`backTo`). When the face lands before that frame,
+the handler takes the anchor from before the move, the scroll event then moves
+the anchor on, and the place put back no longer matches it. The place effect
+counted that mismatch as the reader moving on (`movedOn`), so the sight check
+stood down and the text stayed where the handler put it. In the failing run
+the face took 0.4 ms to load from the cache and landed 1.5 ms before the
+frame. In a test the handler's update waits for the `act` scope to end;
+outside one it waits for React's next render, a task later, so the same order
+is possible in the app, though it was not seen there. A tap's look-up in
+Japanese text does not meet it: its first sight check has no range to bring in
+until the dictionary answers, after the face has landed.
+
+The fix counts no laid-out-again place (`Place.relaid`) as a move. Each one
+is taken from the anchor as it is made or, through `kept` where the anchor has
+left the page, from the page's top: the reader's place at that moment, not a
+place they went to. A reader's own move sets `movedOn` as its scroll is heard.
+
+### What was checked
+
+- **A probe:** a copy of the case with logging in the sight check, the place
+  effect, `onScroll` and the font handler, run 40 times beside twelve browser
+  files (`App`, `bookPages`, `bookTaps`, `bookLookupSeat`, `Filmstrip`,
+  `restyle`, `bookFlows`, `bookCharacters`, `bookPlace`, `positionSaves`,
+  `reseat`, `Library.continue`), the one-minute load 30 as it began and 45 to
+  56 at its end. The face landed before the frame in one run, and that run
+  failed as the case did. With the fix, 80 runs beside the same files, the
+  load 18 as it began and 9 at its end: the face landed first in five, and all
+  five brought the word back into sight.
+- **What did not reproduce it:** the probe alone, CDP CPU throttling at 3, 6
+  and 10 times, a network latency of 150 to 650 ms on the face, and the main
+  thread held 10 to 60 ms after the press each passed every run. None of them
+  puts the face's load ahead of the frame.
+- **The new test**, "stays in sight when a font lands before the selection
+  bar’s move is heard", fires `loadingdone` for a face of the text's family
+  between the press and the next frame. Without the fix it fails in horizontal
+  paged, vertical paged and vertical scrolled text, and passes in horizontal
+  scrolled text, where the handler lays nothing out again.
+- **Hand mutations:** the bar's look-up made to move nothing (`offScreen:
+  true`) fails 15 of the 36 in-sight cases, the four new ones and 11 of the 16
+  bar cases, and no tap case. The `onScroll` check that the sight check's own
+  scroll is not the reader's, taken off the line that sets `movedOn`, fails
+  the new test in the same three flows and no other in-sight case (O374).
+
+### On a scratch server
+
+The test library holds no Japanese text book, so the drive used one made from
+*Botchan* as `web/tests/support/botchan.ts` holds it (its title page and
+chapters 一 and 二, with readings), set as an EPUB tagged `ja` with a
+right-to-left spine in a library of its own, and a `ja` dictionary imported
+from kaikki.org's Japanese extract with `taiyaku dictionary import` (143,973
+entries and 950,609 forms, as on 2026-11-15). The branch's web and its base's
+at the time (b190158e1) were served side by side from one release build, the
+branch changing no Rust, and driven in Chromium at 1000 by 700, vertical,
+scrolled and paged. Each look-up was of the leftmost two kana or kanji in one
+column wholly in sight as that run opened, on the side the docked panel sets
+the text in from.
+
+- **Both look-ups.** From the selection bar, and from a tap with the look-up
+  mode on (the dictionary answering 男 on the branch's build, な and 奮発して
+  on its base's), the word moved clear of the panel: in one run from x 18 to
+  x 416, the panel docked from x 16 to 400.
+- **Re-layouts with the panel open.** Two size steps up and two down, a resize
+  to 1150 by 760 and back, and paged, two pages on and off: after each the
+  word stayed wholly in the text and clear of the panel, on both builds. The
+  two builds did the same, which suggests none of these met a place laid out
+  again away from the anchor, the one case the fix changes.
+- **Closing the panel (O933).** Scrolled, closing straight after a look-up put
+  the view back where it was before the look-up, the text moving about 380 px
+  sideways, in 13 of 14 closes across both builds. All 13 closed from one
+  starting place (the scroll from −11,465 to −11,846 and back); the one that
+  kept the moved view, after a tap on the base's build, was the only close
+  from another (−8,389), so where the look-up starts may decide it. After a
+  re-layout with the panel open, closing kept the moved view on both. Paged,
+  closing showed the page the word started on. The word stayed on screen every
+  time. The owner ruled on 2026-12-18, on the recommendation, that a scrolled
+  close keep the moved view: nothing then moves under the reader's eye, and
+  the room the panel leaves fills with the text ahead. Why the view goes back
+  was not traced.
+- **Not tried by hand.** Synthetic pointer events and key presses took every
+  reading above, and the race the fix answers is too quick to see. To return
+  to it: serve a Japanese book with a right-to-left spine and a `ja`
+  dictionary, at about 1000 by 700; look up a word on the panel's side from
+  the selection bar and from a tap; with the panel open step the text size,
+  resize the window and turn two pages on and off; then close the panel,
+  scrolled and paged, from more than one place in the book, and judge whether
+  the text going back on close, as now, or staying, as O933 rules, reads
+  better.
