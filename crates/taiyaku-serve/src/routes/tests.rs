@@ -16592,3 +16592,154 @@ async fn misnamed_comic_epub_and_book_zip_serve_correct_covers() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(crate::test_support::colour_of(&body), "blue");
 }
+
+#[tokio::test]
+async fn avif_page_with_w_falls_back_to_original_without_avif_dav1d() {
+    use image::ImageEncoder as _;
+
+    let pixels = image::RgbImage::from_pixel(16, 16, image::Rgb([40, 120, 220]));
+    let mut avif = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut avif, 10, 80)
+        .write_image(pixels.as_raw(), 16, 16, image::ExtendedColorType::Rgb8)
+        .unwrap();
+
+    let mut mif1_avif = avif.clone();
+    mif1_avif[8..12].copy_from_slice(b"mif1");
+    let box_end = u32::from_be_bytes(mif1_avif[0..4].try_into().unwrap()) as usize;
+    if !mif1_avif[16..box_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|b| b == b"avif")
+    {
+        mif1_avif[16..20].copy_from_slice(b"avif");
+    }
+
+    let (router, state, _fixture) = crate::test_support::router_over_a_scanned_cbz_holding(
+        "o925-avif-pages",
+        &[
+            ("000.avif", avif.as_slice()),
+            ("001.jpg", mif1_avif.as_slice()),
+            ("002.png", b"not a valid image"),
+        ],
+    );
+
+    let (slug, edition_key, sha) = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.slug, e.key, m.sha256
+               FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .expect("finds scanned work, edition, and member sha256")
+    };
+
+    // Active reading request with iOS-like `?w=2200` (fits 16x16 under both builds).
+    let page_uri = format!("/api/works/{slug}/{edition_key}/pages/0?w=2200");
+    let (status, headers, body) = fetch(&router, &page_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "AVIF page ?w=2200 must not 404");
+    assert_eq!(headers[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(body.as_ref(), avif.as_slice());
+    assert!(
+        headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.eq_ignore_ascii_case("Accept")),
+        "get_page response must carry Vary: Accept"
+    );
+    let page_etag = headers[header::ETAG].to_str().unwrap().to_string();
+    let (status_304, _, body_304) = fetch(&router, &page_uri, Some(&page_etag)).await;
+    assert_eq!(status_304, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
+
+    // Prefetch reading request (`X-Taiyaku-Priority: low`) with `?w=2200`.
+    let prefetch_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&page_uri)
+                .header("x-taiyaku-priority", "low")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prefetch_resp.status(), StatusCode::OK);
+    assert_eq!(prefetch_resp.headers()[header::CONTENT_TYPE], "image/avif");
+    let prefetch_body = axum::body::to_bytes(prefetch_resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(prefetch_body.as_ref(), avif.as_slice());
+
+    // Library cover (`Priority::Background`) via `get_thumb` cover branch (`?w=512`).
+    let cover_uri = format!("/api/works/{slug}/{edition_key}/pages/0/thumb?w=512");
+    let (status, headers, body) = fetch(&router, &cover_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "AVIF cover ?w=512 must not 404");
+    assert_eq!(headers[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(body.as_ref(), avif.as_slice());
+    assert!(
+        headers.get(header::VARY).is_none(),
+        "get_thumb cover branch must not vary on Accept"
+    );
+    let cover_etag = headers[header::ETAG].to_str().unwrap().to_string();
+    let (status_304, _, body_304) = fetch(&router, &cover_uri, Some(&cover_etag)).await;
+    assert_eq!(status_304, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
+
+    // `mif1+avif` page with mislabelled `.jpg` extension still sniffs as `image/avif`.
+    let (status, headers, body) = fetch(
+        &router,
+        &format!("/api/works/{slug}/{edition_key}/pages/1?w=2200"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mif1+avif page ?w=2200 must not 404"
+    );
+    assert_eq!(headers[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(body.as_ref(), mif1_avif.as_slice());
+
+    // Request smaller than the 16x16 AVIF: resizes to JPEG with `avif-dav1d`,
+    // falls back to original AVIF bytes without `avif-dav1d`.
+    let (status, headers, body) = fetch(
+        &router,
+        &format!("/api/works/{slug}/{edition_key}/pages/0?w=8"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "AVIF page ?w=8 must not 404");
+    #[cfg(feature = "avif-dav1d")]
+    {
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(crate::cover::image_dimensions(&body), Ok((8, 8)));
+        assert!(crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, 0, 8, None).exists());
+    }
+    #[cfg(not(feature = "avif-dav1d"))]
+    {
+        assert_eq!(headers[header::CONTENT_TYPE], "image/avif");
+        assert_eq!(body.as_ref(), avif.as_slice());
+        assert!(
+            !crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, 0, 8, None).exists()
+        );
+    }
+
+    // Corrupt non-AVIF page must still return 404.
+    let (status, _, _) = fetch(
+        &router,
+        &format!("/api/works/{slug}/{edition_key}/pages/2?w=2200"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -235,6 +235,35 @@ fn a_riff_that_is_not_webp_and_an_ftyp_that_is_not_avif_are_not_images() {
     avif.extend_from_slice(b"avif");
     assert_eq!(sniffed_type(&avif), Some("image/avif"));
 
+    let mut mif1_avif = Vec::new();
+    mif1_avif.extend_from_slice(&24u32.to_be_bytes());
+    mif1_avif.extend_from_slice(b"ftypmif1\0\0\0\0mif1avif");
+    assert_eq!(sniffed_type(&mif1_avif), Some("image/avif"));
+
+    let mut mif1_heic = Vec::new();
+    mif1_heic.extend_from_slice(&24u32.to_be_bytes());
+    mif1_heic.extend_from_slice(b"ftypmif1\0\0\0\0mif1heic");
+    assert_eq!(sniffed_type(&mif1_heic), None);
+
+    let mut ftyp64_avif = Vec::new();
+    ftyp64_avif.extend_from_slice(&1u32.to_be_bytes());
+    ftyp64_avif.extend_from_slice(b"ftyp");
+    ftyp64_avif.extend_from_slice(&24u64.to_be_bytes());
+    ftyp64_avif.extend_from_slice(b"avif\0\0\0\0");
+    assert_eq!(sniffed_type(&ftyp64_avif), Some("image/avif"));
+
+    let mut ftyp64_mif1_avif = Vec::new();
+    ftyp64_mif1_avif.extend_from_slice(&1u32.to_be_bytes());
+    ftyp64_mif1_avif.extend_from_slice(b"ftyp");
+    ftyp64_mif1_avif.extend_from_slice(&32u64.to_be_bytes());
+    ftyp64_mif1_avif.extend_from_slice(b"mif1\0\0\0\0mif1avif");
+    assert_eq!(sniffed_type(&ftyp64_mif1_avif), Some("image/avif"));
+
+    let mut malformed_ftyp = Vec::new();
+    malformed_ftyp.extend_from_slice(&8u32.to_be_bytes());
+    malformed_ftyp.extend_from_slice(b"ftypavif");
+    assert_eq!(sniffed_type(&malformed_ftyp), None);
+
     // And the brand alone, with no ftyp box, is nothing either.
     let mut bare = vec![0u8; 8];
     bare.extend_from_slice(b"avif");
