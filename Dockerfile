@@ -51,6 +51,12 @@ COPY web/ ./
 # (`web/src/licenceTexts.ts`), which from this WORKDIR is this path: without
 # it the build below fails to resolve the import.
 COPY LICENSE /src/LICENSE
+# `scripts/build-renderer.mjs` reads its routes from
+# `docs/contracts/document-routes.json`, and the `tsc -b` below checks the tests
+# that import it, both through `../docs/contracts/` from this WORKDIR. The
+# whole directory, so that a web build reading another contract needs no
+# change here.
+COPY docs/contracts/ /src/docs/contracts/
 COPY --from=wasm /src/crates/taiyaku-wasm/pkg /src/crates/taiyaku-wasm/pkg
 RUN pnpm run build:renderer
 
