@@ -12,10 +12,14 @@ import {
 } from '../src/api'
 import * as library from '../src/library'
 import {
+  ACCEPTED_PROPOSALS,
   gridRead,
   homeRead,
   invalidateLibraryViews,
   LIBRARY_VIEWS,
+  OPEN_PROPOSALS,
+  PROPOSALS_PREFIX,
+  proposalFilterOf,
   SPLIT_EDITIONS,
   searchRead,
   seriesRead,
@@ -364,4 +368,34 @@ describe('the Library view’s reads', () => {
     expect(split.stale()).toBe(true)
     expect(split.sent()).toBe(1)
   })
+
+  it.each([
+    [undefined, undefined],
+    ['/api/library/proposals', undefined],
+    [
+      '/api/library/proposals?min_score=1',
+      { state: undefined, kind: undefined, showWeak: false },
+    ],
+    [
+      '/api/library/proposals?state=bogus',
+      { state: undefined, kind: undefined, showWeak: false },
+    ],
+    [
+      OPEN_PROPOSALS.address,
+      { state: 'open', kind: undefined, showWeak: false },
+    ],
+    [
+      ACCEPTED_PROPOSALS.address,
+      { state: 'accepted', kind: undefined, showWeak: false },
+    ],
+    [
+      `${PROPOSALS_PREFIX}?kind=edition-of&state=dismissed&min_score=0`,
+      { state: 'dismissed', kind: 'edition-of', showWeak: true },
+    ],
+  ] as const)(
+    'extracts the proposal filter from %s as %o',
+    (address, expected) => {
+      expect(proposalFilterOf(address)).toEqual(expected)
+    },
+  )
 })

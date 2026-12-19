@@ -21,7 +21,15 @@ import {
 import { listBackups } from './backup'
 import { clearBookPreload } from './bookPreload'
 import { listRoots } from './config'
-import { listProposals } from './curation'
+import {
+  INBOX_MIN_SCORE,
+  type Inbox,
+  listProposals,
+  PROPOSAL_STATES,
+  proposalsAddress,
+  type ProposalsFilter,
+  type ProposalState,
+} from './curation'
 import { libraryScanStatus, listLibraries } from './libraries'
 import {
   grid,
@@ -188,15 +196,51 @@ export const RULES = read('/api/library/rules', () => listRules())
 /** Every directory a rule may be scoped to: Rules' choice of root. */
 export const ROOTS = read('/api/library/roots', () => listRoots())
 
+export const PROPOSALS_PREFIX = '/api/library/proposals'
+
+export function proposalsRead(filter: ProposalsFilter): Read<Inbox> {
+  return read(proposalsAddress(filter), () => listProposals(filter))
+}
+
+/**
+ * The open proposals at the inbox's default score threshold: what Shell's
+ * badge reads, and what opening `/proposals` draws first.
+ */
+export const OPEN_PROPOSALS: Read<Inbox> = proposalsRead({
+  state: 'open',
+  min_score: INBOX_MIN_SCORE,
+})
+
+export interface ShownProposalsFilter {
+  state: ProposalState | undefined
+  kind: string | undefined
+  showWeak: boolean
+}
+
+/** Parses the settled filter parameters of a proposals read address. */
+export function proposalFilterOf(
+  address: string | undefined,
+): ShownProposalsFilter | undefined {
+  if (address === undefined) return undefined
+  const query = address.indexOf('?')
+  if (query < 0) return undefined
+  const params = new URLSearchParams(address.slice(query + 1))
+  const rawState = params.get('state')
+  const state = PROPOSAL_STATES.find((entry) => entry.state === rawState)?.state
+  const rawKind = params.get('kind')
+  const kind = rawKind !== null && rawKind !== '' ? rawKind : undefined
+  const showWeak = params.get('min_score') === '0'
+  return { state, kind, showWeak }
+}
+
 /**
  * The accepted proposals, each naming the rule it wrote: what marks a rule
  * on Rules as made from a proposal. A rules write changes which rule each
  * names, or reopens it.
  */
-export const ACCEPTED_PROPOSALS = read(
-  '/api/library/proposals?state=accepted',
-  () => listProposals({ state: 'accepted' }),
-)
+export const ACCEPTED_PROPOSALS: Read<Inbox> = proposalsRead({
+  state: 'accepted',
+})
 
 /** This account's API keys: `/account`'s and the reader panel's key list. */
 export const KEYS = read('/api/keys', () => listKeys())

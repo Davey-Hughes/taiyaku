@@ -71,6 +71,19 @@ export const TABS: Tab[] = [
   { path: 'split-editions', label: 'Split editions' },
 ]
 
+/**
+ * Which tab `pathname` belongs to, including its `make` page, case-folded
+ * as the router matches paths.
+ */
+export function activeConfigTab(pathname: string): Tab | undefined {
+  const at = pathname.toLowerCase()
+  const under = (path: string) =>
+    at === `/config/${path}` || at.startsWith(`/config/${path}/`)
+  return TABS.find(
+    (tab) => under(tab.path) || (tab.make !== undefined && under(tab.make)),
+  )
+}
+
 /** One `root` row, as `GET /api/library/roots` sends it. */
 export interface Root {
   id: number

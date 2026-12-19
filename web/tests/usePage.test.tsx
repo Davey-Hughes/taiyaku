@@ -19,7 +19,8 @@ import { PageHeader, PageLoading } from '../src/settingsLayout'
 import { mount, rerender } from './support/mount'
 import { address } from './support/reads'
 import { holdTheClock, pass, WAIT_DRAWN_AFTER_MS } from './support/wait'
-import { usePage } from '../src/usePage'
+import { type Page, type UsePageOptions, usePage } from '../src/usePage'
+import type { PreparedReads } from '../src/reads'
 
 /** Renders of each part of the body, by its read's address. */
 let renders: Map<string, number>
@@ -606,5 +607,351 @@ describe('usePage', () => {
     )
     expect(a.fetch).toHaveBeenCalledTimes(2)
     expect(host.textContent).toBe('prepared')
+  })
+
+  describe('keepPrevious', () => {
+    function makeProbe() {
+      const seen: Page<readonly unknown[]>[] = []
+      function Probe({
+        reads,
+        options,
+      }: {
+        reads: readonly (Read<unknown> | undefined)[]
+        options?: PreparedReads | UsePageOptions
+      }) {
+        const page = usePage(reads, options)
+        seen.push(page)
+        return (
+          <p>
+            {page.ready ? 'ready' : page.loadingDrawn ? 'loading' : 'waiting'}
+          </p>
+        )
+      }
+      return {
+        Probe,
+        seen,
+        latest: () => {
+          const last = seen.at(-1)
+          if (last === undefined) throw new Error('no renders recorded')
+          return last
+        },
+      }
+    }
+
+    it('first mount still waits and shows loadingDrawn at 200ms', async () => {
+      const a = address<string>('/api/a')
+      const { Probe, latest } = makeProbe()
+      mount(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: false,
+        loadingDrawn: false,
+        answers: [undefined],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      pass(WAIT_DRAWN_AFTER_MS - 1)
+      expect(latest().ready).toBe(false)
+      expect(latest().loadingDrawn).toBe(false)
+
+      pass(1)
+      expect(latest().ready).toBe(false)
+      expect(latest().loadingDrawn).toBe(true)
+
+      a.requests[0].resolve('first')
+      await land()
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['first'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+    })
+
+    it('keeps the last settled answers and addresses while switching to an unread address', async () => {
+      const a = address<string>('/api/a')
+      const b = address<string>('/api/b')
+      const { Probe, seen, latest } = makeProbe()
+      mount(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      a.requests[0].resolve('open')
+      await land()
+      seen.length = 0
+
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['open'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      pass(WAIT_DRAWN_AFTER_MS)
+      expect(latest().loadingDrawn).toBe(false)
+      const beforeRerender = latest()
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      expect(latest().answers).toBe(beforeRerender.answers)
+      expect(latest().failures).toBe(beforeRerender.failures)
+      expect(latest().addresses).toBe(beforeRerender.addresses)
+
+      b.requests[0].resolve('dismissed')
+      await land()
+      expect(seen.every((s) => s.ready && !s.loadingDrawn)).toBe(true)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['dismissed'],
+        failures: [undefined],
+        addresses: [b.read.address],
+      })
+    })
+
+    it('renders immediately when switching to an address already kept in the store', async () => {
+      const a = address<string>('/api/a')
+      const b = address<string>('/api/b')
+      const c = address<string>('/api/c')
+      const { Probe, seen, latest } = makeProbe()
+      mount(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      a.requests[0].resolve('open')
+      await land()
+
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      b.requests[0].resolve('dismissed')
+      await land()
+
+      seen.length = 0
+      rerender(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      expect(seen[0]).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['open'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      a.requests[1].resolve('open updated')
+      await land()
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['open updated'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      rerender(<Probe reads={[c.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: true,
+        answers: ['open updated'],
+        addresses: [a.read.address],
+      })
+    })
+
+    it("surfaces the new key's failure while preserving the last settled answers and addresses", async () => {
+      const a = address<string>('/api/a')
+      const b = address<string>('/api/b')
+      const { Probe, latest } = makeProbe()
+      mount(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      a.requests[0].resolve('open')
+      await land()
+
+      const boom = new Error('boom')
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      b.requests[0].reject(boom)
+      await land()
+
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['open'],
+        addresses: [a.read.address],
+      })
+      expect(latest().failures[0]).toBe(boom)
+
+      rerender(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['open'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+    })
+
+    it('default (keepPrevious omitted/false) still drops ready to false on key change and accepts arrival via UsePageOptions', async () => {
+      const a = address<string>('/api/a')
+      const b = address<string>('/api/b')
+      const reading = readSet([a.read])
+      a.requests[0].resolve('prepared')
+      await reading
+      const entry = entryOf(a.read)
+      if (entry === undefined) throw new Error('no prepared entry')
+      const prepared = new Map([[a.read.address, entry]])
+
+      const { Probe, latest } = makeProbe()
+      const host = mount(
+        <Reveals value={0}>
+          <Probe reads={[a.read]} options={{ arrival: prepared }} />
+        </Reveals>,
+      )
+      expect(latest()).toMatchObject({
+        ready: true,
+        answers: ['prepared'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+      expect(a.fetch).toHaveBeenCalledTimes(1)
+      expect(host.textContent).toBe('ready')
+
+      rerender(
+        <Reveals value={1}>
+          <Probe reads={[a.read]} options={{ arrival: prepared }} />
+        </Reveals>,
+      )
+      expect(a.fetch).toHaveBeenCalledTimes(2)
+
+      rerender(
+        <Reveals value={1}>
+          <Probe reads={[b.read]} options={{ arrival: prepared }} />
+        </Reveals>,
+      )
+      expect(latest()).toMatchObject({
+        ready: false,
+        answers: [undefined],
+        failures: [undefined],
+        addresses: [b.read.address],
+      })
+
+      b.requests[0].resolve('second')
+      await land()
+      expect(latest().ready).toBe(true)
+
+      const c = address<string>('/api/c')
+      rerender(
+        <Reveals value={1}>
+          <Probe reads={[c.read]} options={{ keepPrevious: false }} />
+        </Reveals>,
+      )
+      expect(latest()).toMatchObject({
+        ready: false,
+        answers: [undefined],
+        failures: [undefined],
+        addresses: [c.read.address],
+      })
+    })
+
+    it('renders immediately on warm mount and clears failure when a retry succeeds', async () => {
+      const a = address<string>('/api/a')
+      const b = address<string>('/api/b')
+      const reading = readSet([a.read])
+      a.requests[0].resolve('warm')
+      await reading
+
+      const { Probe, seen, latest } = makeProbe()
+      mount(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      expect(seen).toHaveLength(1)
+      expect(seen[0]).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['warm'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      const boom = new Error('boom')
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      b.requests[0].reject(boom)
+      await land()
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['warm'],
+        addresses: [a.read.address],
+      })
+      expect(latest().failures[0]).toBe(boom)
+
+      const retrying = invalidate(b.read)
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['warm'],
+        addresses: [a.read.address],
+      })
+      expect(latest().failures[0]).toBe(boom)
+
+      b.requests[1].resolve('recovered')
+      await act(() => retrying)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['recovered'],
+        failures: [undefined],
+        addresses: [b.read.address],
+      })
+    })
+
+    it('does not treat an empty read list as a settled snapshot before a real read', async () => {
+      const a = address<string>('/api/a')
+      const b = address<string>('/api/b')
+      const { Probe, latest } = makeProbe()
+
+      mount(<Probe reads={[]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: [],
+        failures: [],
+        addresses: [],
+      })
+
+      rerender(<Probe reads={[a.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: false,
+        loadingDrawn: false,
+        answers: [undefined],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      a.requests[0].resolve('first')
+      await land()
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['first'],
+        failures: [undefined],
+        addresses: [a.read.address],
+      })
+
+      rerender(<Probe reads={[]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: [],
+        failures: [],
+        addresses: [],
+      })
+
+      rerender(<Probe reads={[b.read]} options={{ keepPrevious: true }} />)
+      expect(latest()).toMatchObject({
+        ready: false,
+        loadingDrawn: false,
+        answers: [undefined],
+        failures: [undefined],
+        addresses: [b.read.address],
+      })
+
+      b.requests[0].resolve('second')
+      await land()
+      expect(latest()).toMatchObject({
+        ready: true,
+        loadingDrawn: false,
+        answers: ['second'],
+        failures: [undefined],
+        addresses: [b.read.address],
+      })
+    })
   })
 })
