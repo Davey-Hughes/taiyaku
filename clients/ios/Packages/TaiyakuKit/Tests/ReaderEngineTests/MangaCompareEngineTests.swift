@@ -451,6 +451,114 @@ struct MangaCompareEngineControllerTests {
         #expect(fixture.savedProgress.entries.map(\.pageIndex) == [1])
     }
 
+    private func compareReader(
+        raw: StripProvider,
+        en: StripProvider,
+        omitting omitted: Set<String> = []
+    ) throws -> CompareReaderFixture {
+        try CompareReaderFixture.make(
+            editions: [
+                CompareReaderFixture.makeEdition(key: "raw", label: "Raw", pageCount: 4, isDefault: true),
+                CompareReaderFixture.makeEdition(key: "en", label: "English", pageCount: 4),
+            ],
+            providers: ["raw": raw, "en": en],
+            workDetail: CompareReaderFixture.makeTwoEditionDetail(),
+            omitProviderKeys: omitted
+        )
+    }
+
+    /// Either half is enough to show, since the two are not held for each other as a pair's pages are.
+    @Test(arguments: [MangaPageSide.right, .left])
+    func pagesStayInViewUntilAComparedOneTurnedToHasLoaded(first: MangaPageSide) async throws {
+        // Active page 2, on the right, is aligned to the companion's page 1.
+        let rawProvider = StripProvider(sizes: Self.pageSizes, held: [2])
+        let enProvider = StripProvider(sizes: Self.pageSizes, held: [1])
+        let fixture = try compareReader(raw: rawProvider, en: enProvider)
+        defer { fixture.tearDown() }
+        try await waitUntil("both editions' first pages loaded") {
+            guard let cell = fixture.cell(forActivePage: 0) else { return false }
+            return cell.image(forSide: .right) != nil && cell.image(forSide: .left) != nil
+        }
+
+        fixture.controller.jumpToPage(2)
+        fixture.collectionView.layoutIfNeeded()
+        #expect(fixture.controller.turnCover?.pages == [0])
+
+        if first == .right { rawProvider.release([2]) } else { enProvider.release([1]) }
+        try await waitUntil("the cover was gone") { fixture.controller.turnCover == nil }
+        let cell = try #require(fixture.cell(forActivePage: 2))
+        #expect((cell.image(forSide: .right) != nil) == (first == .right))
+        #expect((cell.image(forSide: .left) != nil) == (first == .left))
+    }
+
+    @Test func aCompanionInViewAloneStaysThroughTheNextTurn() async throws {
+        let rawProvider = StripProvider(sizes: Self.pageSizes, held: [2, 3])
+        let enProvider = StripProvider(sizes: Self.pageSizes, held: [2])
+        let fixture = try compareReader(raw: rawProvider, en: enProvider)
+        defer { fixture.tearDown() }
+        fixture.controller.jumpToPage(2)
+        fixture.collectionView.layoutIfNeeded()
+        try await waitUntil("the companion was in view alone") {
+            guard let cell = fixture.cell(forActivePage: 2) else { return false }
+            return cell.image(forSide: .left) != nil && fixture.controller.turnCover == nil
+        }
+        #expect(fixture.cell(forActivePage: 2)?.image(forSide: .right) == nil)
+
+        fixture.controller.jumpToPage(3)
+        fixture.collectionView.layoutIfNeeded()
+        #expect(fixture.controller.turnCover?.pages == [2])
+    }
+
+    /// An edition that is not on the device shows its error on every turn, and at once.
+    @Test(arguments: [true, false])
+    func aCompanionsErrorDoesNotUncoverAPageStillLoading(isOffline: Bool) async throws {
+        let rawProvider = StripProvider(sizes: Self.pageSizes, held: [2])
+        let enProvider = StripProvider(sizes: Self.pageSizes)
+        enProvider.fail(pages: [1], with: URLError(.timedOut))
+        let fixture = try compareReader(raw: rawProvider, en: enProvider, omitting: isOffline ? ["en"] : [])
+        defer { fixture.tearDown() }
+        try await waitUntil("the first page loaded") {
+            fixture.cell(forActivePage: 0)?.image(forSide: .right) != nil
+        }
+
+        fixture.controller.jumpToPage(2)
+        fixture.collectionView.layoutIfNeeded()
+        try await waitUntil("the companion's error was set") {
+            fixture.cell(forActivePage: 2)?.showsError(forSide: .left) == true
+        }
+        #expect(fixture.controller.turnCover?.pages == [0])
+        // Its Retry button would take a tap meant to turn the page.
+        let retry = try #require(fixture.cell(forActivePage: 2)?.retryButton(forSide: .left))
+        #expect(retry.isHidden)
+
+        rawProvider.release([2])
+        try await waitUntil("the active page loaded") { fixture.controller.turnCover == nil }
+        #expect(fixture.cell(forActivePage: 2)?.image(forSide: .right) != nil)
+        #expect(!retry.isHidden)
+    }
+
+    /// The reader is told at once about the page they read, whatever becomes of the one beside it.
+    @Test(arguments: [true, false])
+    func theActivePagesErrorEndsTheCover(companionFails: Bool) async throws {
+        let rawProvider = StripProvider(sizes: Self.pageSizes, held: [2])
+        let enProvider = StripProvider(sizes: Self.pageSizes, held: companionFails ? [] : [1])
+        rawProvider.fail(pages: [2], with: URLError(.timedOut))
+        if companionFails { enProvider.fail(pages: [1], with: URLError(.timedOut)) }
+        let fixture = try compareReader(raw: rawProvider, en: enProvider)
+        defer { fixture.tearDown() }
+        try await waitUntil("the first page loaded") {
+            fixture.cell(forActivePage: 0)?.image(forSide: .right) != nil
+        }
+
+        fixture.controller.jumpToPage(2)
+        fixture.collectionView.layoutIfNeeded()
+        #expect(fixture.controller.turnCover?.pages == [0])
+
+        rawProvider.release([2])
+        try await waitUntil("the cover was gone") { fixture.controller.turnCover == nil }
+        #expect(fixture.cell(forActivePage: 2)?.showsError(forSide: .right) == true)
+    }
+
     @Test func testCompanionOfflineErrorDoesNotDisruptActiveAndRetryIsCompanionOnlyWhenPageIndicesMatch() async throws {
         struct OfflineError: Error {}
 

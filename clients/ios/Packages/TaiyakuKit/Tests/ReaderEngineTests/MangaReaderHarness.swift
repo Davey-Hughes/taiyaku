@@ -14,6 +14,7 @@ final class StripProvider: PageProvider, @unchecked Sendable {
     private var held: Set<Int>
     private var failure: (any Error)?
     private var pageFailures: [Int: any Error] = [:]
+    private var hangingAfterFailure: Set<Int> = []
     private var requests: [Int] = []
 
     @MainActor
@@ -62,6 +63,12 @@ final class StripProvider: PageProvider, @unchecked Sendable {
         }
     }
 
+    /// Makes the next request for each of `indices` fail, and holds back the ones after it.
+    func failOnceThenHold(_ indices: Set<Int>, with error: any Error) {
+        fail(pages: indices, with: error)
+        lock.withLock { hangingAfterFailure.formUnion(indices) }
+    }
+
     /// Every page asked for so far.
     var requestedPages: Set<Int> {
         Set(requestLog)
@@ -77,7 +84,11 @@ final class StripProvider: PageProvider, @unchecked Sendable {
         while lock.withLock({ held.contains(index) }) {
             try await Task.sleep(for: .milliseconds(5))
         }
-        if let failure = lock.withLock({ pageFailures[index] ?? failure }) { throw failure }
+        let failure = lock.withLock {
+            if hangingAfterFailure.remove(index) != nil { held.insert(index) }
+            return pageFailures[index] ?? failure
+        }
+        if let failure { throw failure }
         return pages[index]
     }
 
@@ -136,6 +147,8 @@ final class Reader {
         readingDirection: ReadingDirection = .ltr,
         cache: PagePrefetchCache = PagePrefetchCache(),
         server: PageServer? = nil,
+        isOtherEditionAvailable: Bool = true,
+        notificationCenter: NotificationCenter = .default,
         editionMapper: @escaping EditionPageMapper = { _, page, _ in page }
     ) async throws {
         let raw = Edition(
@@ -173,10 +186,14 @@ final class Reader {
             initialPage: initialPage,
             preferences: ReaderPreferences(readingDirection: readingDirection, layoutMode: layoutMode),
             initialLandscapePagesByEdition: initialLandscapePagesByEdition,
-            providerFactory: { $0.key == "en" ? enProvider : remoteProvider ?? rawProvider },
+            providerFactory: { edition in
+                guard edition.key == "en" else { return remoteProvider ?? rawProvider }
+                return isOtherEditionAvailable ? enProvider : nil
+            },
             editionMapper: editionMapper,
             prefetchCache: cache
         )
+        controller.notificationCenter = notificationCenter
         window = UIWindow(frame: CGRect(origin: .zero, size: viewport))
         window.rootViewController = controller
         window.makeKeyAndVisible()
@@ -251,6 +268,15 @@ final class Reader {
     func images(of page: Int) -> [UIImage] {
         guard let cell = cell(of: page) else { return [] }
         return Self.descendants(of: cell.contentView).compactMap { ($0 as? UIImageView)?.image }
+    }
+
+    /// Those of them the reader can see: a pair's page that waits for the other one is in the cell, hidden.
+    func visibleImages(of page: Int) -> [UIImage] {
+        guard let cell = cell(of: page) else { return [] }
+        return Self.descendants(of: cell.contentView)
+            .compactMap { $0 as? UIImageView }
+            .filter { !$0.isHidden && $0.alpha > 0 }
+            .compactMap(\.image)
     }
 
     private static func descendants(of view: UIView) -> [UIView] {

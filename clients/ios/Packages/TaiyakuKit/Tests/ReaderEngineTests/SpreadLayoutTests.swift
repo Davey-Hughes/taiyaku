@@ -1290,6 +1290,110 @@ struct SpreadLayoutTests {
         #expect(orderB.loadedSides == [.right])
     }
 
+    @Test func pagesOfNextTwoSlotsFollowTheSlotsAndStopAtTheEnd() {
+        let slots: [PageSlot] = [.single(0), .pair(leading: 1, trailing: 2), .single(3), .pair(leading: 4, trailing: 5)]
+        #expect(SpreadLayoutCalculator.pagesOfNextTwoSlots(after: 0, in: slots) == [1, 2, 3])
+        #expect(SpreadLayoutCalculator.pagesOfNextTwoSlots(after: 1, in: slots) == [3, 4, 5])
+        #expect(SpreadLayoutCalculator.pagesOfNextTwoSlots(after: 2, in: slots) == [4, 5])
+        #expect(SpreadLayoutCalculator.pagesOfNextTwoSlots(after: 3, in: slots) == [])
+        #expect(SpreadLayoutCalculator.pagesOfNextTwoSlots(after: 4, in: slots) == [])
+        #expect(SpreadLayoutCalculator.pagesOfNextTwoSlots(after: 0, in: []) == [])
+    }
+
+    @Test(arguments: [ReadingDirection.ltr, .rtl], [1, 2])
+    func pairIsHeldUntilBothPagesHaveLoadedOrFailed(direction: ReadingDirection, first: Int) throws {
+        let second = 3 - first
+        var pair = PageSlotStatusState()
+        pair.configure(
+            slot: .pair(leading: 1, trailing: 2),
+            readingDirection: direction,
+            hasLeadingImage: false,
+            hasTrailingImage: false
+        )
+        #expect(pair.isHoldingPair)
+
+        // The page that loaded first is not shown yet, and its half keeps its spinner.
+        let firstSide = try #require(pair.side(forPage: first))
+        let secondSide = try #require(pair.side(forPage: second))
+        pair.markLoaded(pageIndex: first)
+        #expect(pair.isHoldingPair)
+        #expect(!pair.isLoading(forPage: first))
+        #expect(pair.showsSpinner(on: firstSide))
+
+        // A partner that fails releases it, and asking for that partner again does not hide it.
+        pair.markFailed("Unable to load page.", pageIndex: second)
+        #expect(!pair.isHoldingPair)
+        #expect(!pair.showsSpinner(on: firstSide))
+        #expect(!pair.showsSpinner(on: secondSide))
+        pair.beginRetry(pageIndex: second)
+        #expect(!pair.isHoldingPair)
+        #expect(!pair.showsSpinner(on: firstSide))
+        #expect(pair.showsSpinner(on: secondSide))
+
+        // Nor does a retry begun before the other page has come hold that page back.
+        pair.configure(
+            slot: .pair(leading: 1, trailing: 2),
+            readingDirection: direction,
+            hasLeadingImage: false,
+            hasTrailingImage: false
+        )
+        pair.markFailed("Unable to load page.", pageIndex: first)
+        pair.beginRetry(pageIndex: first)
+        #expect(pair.isHoldingPair)
+        pair.markLoaded(pageIndex: second)
+        #expect(!pair.isHoldingPair)
+        #expect(pair.showsSpinner(on: firstSide))
+        #expect(!pair.showsSpinner(on: secondSide))
+
+        // A pair with one page at hand is held for the other, and one with both is not held at all.
+        pair.configure(
+            slot: .pair(leading: 1, trailing: 2),
+            readingDirection: direction,
+            hasLeadingImage: first == 1,
+            hasTrailingImage: first == 2
+        )
+        #expect(pair.isHoldingPair)
+        pair.markLoaded(pageIndex: second)
+        #expect(!pair.isHoldingPair)
+        pair.configure(
+            slot: .pair(leading: 1, trailing: 2),
+            readingDirection: direction,
+            hasLeadingImage: true,
+            hasTrailingImage: true
+        )
+        #expect(!pair.isHoldingPair)
+
+        // One that failed before is not waited for, but waits for the other. Two that did wait for each other.
+        func hold(atHand: Bool, failed: Set<Int>) -> PageSlotStatusState {
+            var pair = PageSlotStatusState()
+            pair.configure(
+                slot: .pair(leading: 1, trailing: 2),
+                readingDirection: direction,
+                hasLeadingImage: atHand && first == 1,
+                hasTrailingImage: atHand && first == 2,
+                unreliablePages: failed
+            )
+            return pair
+        }
+        #expect(!hold(atHand: true, failed: [second]).isHoldingPair)
+        for failed in [[second], [first, second]] as [Set<Int>] {
+            var pair = hold(atHand: false, failed: failed)
+            pair.markLoaded(pageIndex: second)
+            #expect(pair.isHoldingPair)
+            pair.markLoaded(pageIndex: first)
+            #expect(!pair.isHoldingPair)
+        }
+        var bothFailed = hold(atHand: false, failed: [first, second])
+        bothFailed.markLoaded(pageIndex: first)
+        #expect(bothFailed.isHoldingPair)
+        bothFailed.stopHoldingPair()
+        #expect(!bothFailed.isHoldingPair)
+
+        // A page by itself has nothing to wait for.
+        pair.configure(slot: .single(1), readingDirection: direction, hasLeadingImage: false, hasTrailingImage: false)
+        #expect(!pair.isHoldingPair)
+    }
+
     @Test func testCellLoadTaskTrackerPerAttemptTokensPreserveReplacementRetry() {
         var tracker = CellLoadTaskTracker<Int>()
         let firstAttempt = UUID()

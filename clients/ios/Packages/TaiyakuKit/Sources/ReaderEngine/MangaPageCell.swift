@@ -40,6 +40,13 @@ struct PageSlotStatusState: Sendable, Equatable {
     private(set) var loadingSides: Set<MangaPageSide> = []
     private(set) var errorsBySide: [MangaPageSide: String] = [:]
     private(set) var placeholdersBySide: [MangaPageSide: String] = [:]
+    /// The sides of a pair that have not loaded or failed yet. One that failed is not among them again when
+    /// it is retried, or the retry would hide the other.
+    private var awaitedSides: Set<MangaPageSide> = []
+
+    /// Whether a pair still waits to be shown. Its pages appear together, once each has loaded or failed:
+    /// one shown as it arrives stands beside an empty half, and the turn flashes.
+    var isHoldingPair: Bool { !awaitedSides.isEmpty }
 
     var showsAnyError: Bool { !errorsBySide.isEmpty }
 
@@ -49,6 +56,22 @@ struct PageSlotStatusState: Sendable, Equatable {
 
     func companionSide(for readingDirection: ReadingDirection) -> MangaPageSide {
         MangaComparePolicy.sideOrder(readingDirection: readingDirection).leftIsCompanion ? .left : .right
+    }
+
+    /// Whether a page has loaded or failed, shown yet or not.
+    var hasSettledSide: Bool { !(loadedSides.isEmpty && errorsBySide.isEmpty) }
+
+    /// Whether a page or an error is in view, and not only spinners.
+    var showsSomething: Bool {
+        guard !isHoldingPair, hasSettledSide else { return false }
+        guard case .compare = slot else { return true }
+        // An edition that is not on the device fails at once on every slot, while the page being read still loads.
+        return !loadedSides.isEmpty || errorsBySide[activeSide(for: readingDirection)] != nil
+    }
+
+    /// Both halves of a pair that is held keep their spinners, so that neither is left blank.
+    func showsSpinner(on side: MangaPageSide) -> Bool {
+        isHoldingPair || loadingSides.contains(side)
     }
 
     func side(forPage pageIndex: Int) -> MangaPageSide? {
@@ -118,13 +141,15 @@ struct PageSlotStatusState: Sendable, Equatable {
         loadingSides.removeAll()
         errorsBySide.removeAll()
         placeholdersBySide.removeAll()
+        awaitedSides.removeAll()
     }
 
     mutating func configure(
         slot: PageSlot,
         readingDirection: ReadingDirection,
         hasLeadingImage: Bool,
-        hasTrailingImage: Bool
+        hasTrailingImage: Bool,
+        unreliablePages: Set<Int> = []
     ) {
         self.slot = slot
         self.readingDirection = readingDirection
@@ -177,6 +202,21 @@ struct PageSlotStatusState: Sendable, Equatable {
                 )
             }
         }
+        guard slot.pageIndices.count > 1 else {
+            awaitedSides = []
+            return
+        }
+        // Waiting for one that failed can take a whole timeout. Two that did are as likely to come as each other.
+        awaitedSides = loadingSides.filter { side in
+            pageIndex(for: side).map { !unreliablePages.contains($0) } ?? false
+        }
+        if awaitedSides.isEmpty, loadedSides.isEmpty {
+            awaitedSides = loadingSides
+        }
+    }
+
+    mutating func stopHoldingPair() {
+        awaitedSides.removeAll()
     }
 
     func isValidSide(_ side: MangaPageSide) -> Bool {
@@ -200,12 +240,14 @@ struct PageSlotStatusState: Sendable, Equatable {
         loadedSides.insert(side)
         loadingSides.remove(side)
         errorsBySide.removeValue(forKey: side)
+        awaitedSides.remove(side)
     }
 
     /// Records a load failure for `side` if that half does not already hold an image or placeholder.
     mutating func markError(_ message: String, side: MangaPageSide) {
         guard isValidSide(side) else { return }
         loadingSides.remove(side)
+        awaitedSides.remove(side)
         guard !loadedSides.contains(side), placeholdersBySide[side] == nil else { return }
         errorsBySide[side] = message
     }
@@ -224,6 +266,7 @@ struct PageSlotStatusState: Sendable, Equatable {
     mutating func markFailed(_ message: String, pageIndex: Int) -> MangaPageSide? {
         guard let side = side(forPage: pageIndex) else { return nil }
         loadingSides.remove(side)
+        awaitedSides.remove(side)
         guard !loadedSides.contains(side), placeholdersBySide[side] == nil else { return nil }
         errorsBySide[side] = message
         return side
@@ -371,6 +414,30 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     private var readingDirection: ReadingDirection { statusState.readingDirection }
     private var pendingCenterTapTask: Task<Void, Never>?
 
+    /// How long a page that has loaded or failed waits for its partner. One that takes longer has stalled, and
+    /// may not end before it times out.
+    static let longestWaitForPartner: Duration = .seconds(2)
+    private var waitForPartner: Task<Void, Never>?
+
+    /// Whether the cell is on screen. A page waits for its partner only there: the partner's load stops when the
+    /// cell leaves, and a cell filled ahead has nobody waiting.
+    var isInView = false {
+        didSet { limitWaitForPartner() }
+    }
+
+    /// Whether an earlier turn's pages are over the cell. Touches go through them, so nothing here may answer one
+    /// that the reader cannot see: no zoom, and no Retry button.
+    var isCovered = false {
+        didSet {
+            scrollView.pinchGestureRecognizer?.isEnabled = !isCovered
+            leftErrorOverlay.retryButton.isHidden = isCovered
+            rightErrorOverlay.retryButton.isHidden = isCovered
+        }
+    }
+
+    /// Invoked with the pages that took too long, when the other of the pair is shown without them.
+    var onStopWaitingForPartner: (([Int]) -> Void)?
+
     /// Monotonic token updated on each `configure` and `prepareForReuse` to fence stale async image loads.
     public private(set) var configurationToken = UUID()
 
@@ -456,10 +523,10 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         onSingleTapPoint = nil
         onRetryPage = nil
         onRetrySide = nil
+        onStopWaitingForPartner = nil
         resetZoom(animated: false)
         leftImageView.image = nil
         rightImageView.image = nil
-        rightImageView.isHidden = true
         statusState.reset()
         syncSideViews()
     }
@@ -487,36 +554,39 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     }
 
     /// Configures the cell for a single page or dual-page spread and returns the new fence token.
+    ///
+    /// The pages of a pair are shown together, but neither waits for one of `unreliablePages` unless both are.
     @discardableResult
     public func configure(
         slot: PageSlot,
         readingDirection: ReadingDirection,
         leadingImage: UIImage?,
-        trailingImage: UIImage?
+        trailingImage: UIImage?,
+        unreliablePages: Set<Int> = []
     ) -> UUID {
         let token = UUID()
         configurationToken = token
+        waitForPartner?.cancel()
+        waitForPartner = nil
 
         resetZoom(animated: false)
         statusState.configure(
             slot: slot,
             readingDirection: readingDirection,
             hasLeadingImage: leadingImage != nil,
-            hasTrailingImage: trailingImage != nil
+            hasTrailingImage: trailingImage != nil,
+            unreliablePages: unreliablePages
         )
 
         switch slot {
         case .single:
             leftImageView.image = leadingImage
             rightImageView.image = nil
-            rightImageView.isHidden = true
 
         case .pair:
-            rightImageView.isHidden = false
             applyPairImages(leading: leadingImage, trailing: trailingImage)
 
         case let .compare(_, companion):
-            rightImageView.isHidden = false
             let companionImage: UIImage?
             if case .aligned = companion {
                 companionImage = trailingImage
@@ -533,6 +603,41 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     }
 
     var pages: [Int] { slot.pageIndices }
+
+    /// What a cell shows, to be shown again by another once this one is reused.
+    struct Contents {
+        fileprivate let statusState: PageSlotStatusState
+        fileprivate let leftImage: UIImage?
+        fileprivate let rightImage: UIImage?
+        fileprivate let zoomState: ZoomState
+    }
+
+    /// Whether a page or an error is in view, and not only spinners.
+    var showsSomething: Bool { statusState.showsSomething }
+
+    /// What is in view, down to the error beside a page, or `nil` when no page is.
+    var contents: Contents? {
+        guard showsSomething, leftImageView.image != nil || rightImageView.image != nil else { return nil }
+        return Contents(
+            statusState: statusState,
+            leftImage: leftImageView.image,
+            rightImage: rightImageView.image,
+            zoomState: currentZoomState
+        )
+    }
+
+    /// Shows them without a Retry button, since nothing here can be tapped.
+    func show(_ contents: Contents) {
+        statusState = contents.statusState
+        leftImageView.image = contents.leftImage
+        rightImageView.image = contents.rightImage
+        syncSideViews()
+        leftErrorOverlay.retryButton.isHidden = true
+        rightErrorOverlay.retryButton.isHidden = true
+        setNeedsLayout()
+        layoutIfNeeded()
+        restoreZoomState(contents.zoomState)
+    }
 
     var showsError: Bool { statusState.showsAnyError }
 
@@ -654,9 +759,12 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     }
 
     private func syncSideViews() {
+        limitWaitForPartner()
         for side in [MangaPageSide.left, MangaPageSide.right] {
+            imageView(for: side).isHidden = statusState.isHoldingPair || statusState.pageIndex(for: side) == nil
+
             let indicator = activityIndicator(for: side)
-            if statusState.loadingSides.contains(side) {
+            if statusState.showsSpinner(on: side) {
                 indicator.startAnimating()
             } else {
                 indicator.stopAnimating()
@@ -672,7 +780,8 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
             }
 
             let overlay = errorOverlay(for: side)
-            if let message = statusState.errorsBySide[side] {
+            // Not on a pair that is held: its Retry button would take touches where nothing shows it.
+            if !statusState.isHoldingPair, let message = statusState.errorsBySide[side] {
                 overlay.messageLabel.text = message
                 if let page = statusState.pageIndex(for: side) {
                     overlay.retryButton.accessibilityLabel = "Retry page \(page + 1)"
@@ -686,6 +795,25 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
                     overlay.removeFromSuperview()
                 }
             }
+        }
+    }
+
+    private func limitWaitForPartner() {
+        guard isInView, statusState.isHoldingPair, statusState.hasSettledSide else {
+            waitForPartner?.cancel()
+            waitForPartner = nil
+            return
+        }
+        guard waitForPartner == nil else { return }
+        waitForPartner = Task { [weak self] in
+            try? await Task.sleep(for: Self.longestWaitForPartner)
+            guard !Task.isCancelled, let self else { return }
+            waitForPartner = nil
+            let latePages = pages.filter(isLoading(forPage:))
+            statusState.stopHoldingPair()
+            syncSideViews()
+            setNeedsLayout()
+            onStopWaitingForPartner?(latePages)
         }
     }
 
@@ -741,7 +869,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     }
 
     /// Applies an asynchronously decoded image if `expectedToken` still matches the cell,
-    /// clearing only that page's loading indicator and error UI without disturbing a sibling page.
+    /// clearing only that page's loading and error state. One half of a pair stays hidden until the other settles.
     public func applyImage(_ image: UIImage, forPage pageIndex: Int, expectedToken: UUID) {
         guard configurationToken == expectedToken,
               let targetSide = statusState.markLoaded(pageIndex: pageIndex)
@@ -924,6 +1052,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
         pendingCenterTapTask?.cancel()
         pendingCenterTapTask = nil
+        guard !isCovered else { return }
         if scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
             scrollView.setZoomScale(scrollView.minimumZoomScale, animated: true)
         } else {
