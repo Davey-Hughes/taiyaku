@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -6,12 +7,17 @@ import { create as readFont } from 'fontkit'
 import { build } from 'vite'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const version = 2
-const routeEntries = {
-  library: 'index.html',
-  account: 'src/Account.tsx',
-  'config-libraries': 'src/Config.tsx',
-}
+const version = 3
+/** @type {{ ssr: Array<{ id: string; entry: string }> }} */
+const routesContract = JSON.parse(
+  readFileSync(
+    new URL('../../docs/contracts/document-routes.json', import.meta.url),
+    'utf8',
+  ),
+)
+const routeEntries = Object.fromEntries(
+  routesContract.ssr.map((route) => [route.id, route.entry]),
+)
 
 const assetHash = (/** @type {string | Buffer} */ bytes) =>
   createHash('sha256').update(bytes).digest('hex').slice(0, 8)

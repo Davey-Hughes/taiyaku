@@ -20,6 +20,7 @@ import {
   useState,
 } from 'react'
 import { matchPath } from 'react-router'
+import type { About } from './About.tsx'
 import type { AppProps } from './App'
 import type { BookReader } from './BookReader'
 import { PageNotLoaded, ReaderNotLoaded } from './ChunkFailed'
@@ -141,7 +142,7 @@ export const LazyAccount = chunk(
   AccountGround,
 )
 
-export const LazyAbout = chunk(
+export const LazyAbout = chunk<NonNullable<ComponentProps<typeof About>>>(
   () => import('./About.tsx').then((module) => module.About),
   PageNotLoaded,
   AboutGround,
@@ -155,8 +156,20 @@ export const LazyLicence = chunk(
 
 /** Make the matched screen available before rendering or hydrating its HTML. */
 export function preloadDocumentRoute(page: DocumentStart['page']) {
-  if (page === 'account') return LazyAccount.load()
-  if (page === 'configLibraries') return LazyConfig.load()
+  switch (page) {
+    case 'proposals':
+      return LazyProposals.load()
+    case 'account':
+      return LazyAccount.load()
+    case 'about':
+      return LazyAbout.load()
+    case 'configLibraries':
+    case 'configRules':
+    case 'configUsers':
+    case 'configBackup':
+    case 'configSplitEditions':
+      return LazyConfig.load()
+  }
 }
 
 /**

@@ -10,9 +10,10 @@ From this directory:
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm run build      # tsc -b && vite build
-pnpm run typecheck  # tsc -b, no bundling — what CI runs
-pnpm run test       # vitest run --project node: the node project alone
+pnpm run build          # tsc -b && vite build
+pnpm run build:renderer # tsc -b && node scripts/build-renderer.mjs
+pnpm run typecheck      # tsc -b, no bundling — what CI runs
+pnpm run test           # vitest run --project node: the node project alone
 ```
 
 From the repository root, the same commands take `-C web` — which is the form
@@ -54,6 +55,8 @@ reader and replaces the URL.
 `Sidebar.tsx` draws the Libraries heading and list; `Shell.tsx` puts the build's label (`VersionLabel.tsx`), More (`AccountMenu.tsx`) and the theme switch at its foot, in that order, wraps every screen but the reader and the `/search` redirect, and owns the one status fetch they need. The browse preferences are behind the View button on the Library view and on a series page (`ViewMenu.tsx`), generated from `browseModule.ts` exactly as `Settings.tsx` is generated from the reader's module registry. Cover selection (`CoverSelect.tsx`, `useCoverSelection.ts`, `coverSelection.ts`) runs on Library (Continue, the grid and search hits) and on a series page's grid layout, entered from a cover's hover ring or the **Select** toggle beside View to mark selected works or series read or unread through `POST /api/library/marks`.
 
 `/proposals`, `/config/*`, `/account`, `/about` and `/about/licence` are the proposals inbox, the configuration screens, the account screen, the about screen and the third-party licences (`Proposals.tsx`, `Config.tsx`, `Account.tsx`, `About.tsx`, `Licence.tsx`), each loaded from a lazy chunk (`routeChunks.ts`) in the shell and drawing a non-blank ground (`routeGrounds.tsx`) while its chunk loads. Any other path redirects to `/`.
+
+`pnpm run build:renderer` runs `scripts/build-renderer.mjs` to build the client (`dist/`) and its paired Node renderer (`dist-renderer/worker.mjs` and `pair.json`, protocol version 3) for the 11 SSR shell routes listed in `docs/contracts/document-routes.json`. Paired serving reads the `taiyaku_display` version 2 cookie written by `documentPreferences.ts` (including `layout` and `editionSelector` alongside the theme, locale, origin and browse preferences) so `/series/:id` and the other 10 SSR routes render their first paint in the browser's chosen layout; older v1 cookies and the 10 `clientOnly` routes fall back to the SPA.
 
 **Every route sits under one sign-in gate**, `Gate.tsx`, which `main.tsx` wraps
 around `AppRoutes`. It asks `/api/me` once per page load, draws nothing until

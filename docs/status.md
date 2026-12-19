@@ -202,8 +202,8 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 7086 tests, plus 7,849 in `web/`'s TypeScript — 2,746 in the `node`
-project and 5,103 in the `jsdom` one — and 4,013 cases run across 92 files
+Six crates, 7094 tests, plus 7,874 in `web/`'s TypeScript — 2,761 in the `node`
+project and 5,113 in the `jsdom` one — and 4,022 cases run across 92 files
 (106 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 62 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,
@@ -293,7 +293,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Twenty-six of the 7086 are standing checks in
+`rayon` exactly as `align` already did. Twenty-six of the 7094 are standing checks in
 the corpus run (`corpus::`) — seventeen in `crates/taiyaku-cli` (ten in `src/corpus.rs`,
 three in `src/corpus/tests.rs` and four in `src/score_corpus.rs`; the three in
 `corpus/tests.rs` and two of `score_corpus.rs`'s, which run on fixtures, need

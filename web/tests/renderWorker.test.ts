@@ -7,6 +7,7 @@ import {
   readdir,
   writeFile,
 } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -31,6 +32,8 @@ const start: DocumentStart = {
     panel: 'button',
     alwaysShowAligned: false,
     showFullGridTitles: false,
+    layout: 'grid',
+    editionSelector: true,
     theme: 'system',
     locale: 'en',
   },
@@ -125,12 +128,21 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
   await expectStartupRecovery(template.toString('utf8'), theme.toString('utf8'))
   const themeSha256 = createHash('sha256').update(theme).digest('hex')
   const pair = JSON.parse(await readFile(join(renderer, 'pair.json'), 'utf8'))
+  const routesContract = JSON.parse(
+    readFileSync(
+      new URL('../../docs/contracts/document-routes.json', import.meta.url),
+      'utf8',
+    ),
+  ) as { ssr: Array<{ id: string; entry: string }> }
   expect(pair).toMatchObject({
-    version: 2,
+    version: 3,
     buildId,
     historyGuard: { version: 1, themeSha256 },
-    css: { library: [] },
+    css: { library: [], series: [] },
   })
+  expect(Object.keys(pair.css).sort()).toEqual(
+    routesContract.ssr.map((route) => route.id).sort(),
+  )
   const original = /<link[^>]*rel="stylesheet"[^>]*href="\/([^"]+)"/.exec(
     template.toString(),
   )?.[1]
@@ -225,10 +237,13 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
   expect(await readFile(join(client, stylesheet), 'utf8')).toContain(
     '--paired-route:account',
   )
-  expect(pair.css['config-libraries']).toHaveLength(1)
-  expect(
-    await readFile(join(client, pair.css['config-libraries'][0]), 'utf8'),
-  ).toContain('--paired-route:config')
+  for (const route of routesContract.ssr) {
+    if (route.entry !== 'src/Config.tsx') continue
+    expect(pair.css[route.id]).toHaveLength(1)
+    expect(
+      await readFile(join(client, pair.css[route.id][0]), 'utf8'),
+    ).toContain('--paired-route:config')
+  }
   expect(await readdir(client)).not.toContain('.vite')
   expect((await readdir(renderer)).sort()).toEqual(['pair.json', 'worker.mjs'])
   expect(
@@ -259,7 +274,7 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
   const write = (line: string) => child.stdin.write(`${line}\n`)
 
   try {
-    expect(await next()).toEqual({ version: 2, buildId })
+    expect(await next()).toEqual({ version: 3, buildId })
     write(JSON.stringify({ id: '1', seed: start }))
     expect(await next()).toEqual({
       id: '1',
@@ -331,28 +346,27 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
       write(JSON.stringify({ id: '8', seed }))
       expect(await next()).toEqual({ id: '8', error: 'invalid_seed' })
     }
-    const seriesSeed = {
+    const series = {
       version: 1,
-      url: '/series/12?library=7',
       page: 'series',
-      id: 12,
-      library: 7,
-      account: { ...start.account, admin: true },
+      url: '/series/1',
+      seriesId: 1,
+      library: null,
+      account: start.account,
       status: start.status,
       about: start.about,
       presentation: start.presentation,
       series: {
-        ...seriesCard(12),
-        title: 'Worker Series',
-        custom_cover: false,
-        titles: [],
+        series: {
+          ...seriesCard(1),
+          title: 'Worker Series',
+          titles: [{ title: 'Worker Series', kind: 'english', primary: true }],
+        },
+        works: [],
       },
-      works: [],
-      scans: waitingLibraryScan,
     }
-    write(JSON.stringify({ id: '9', seed: seriesSeed }))
-    const seriesReply = await next()
-    expect(seriesReply).toEqual({
+    write(JSON.stringify({ id: '9', seed: series }))
+    expect(await next()).toEqual({
       id: '9',
       html: expect.stringContaining('Worker Series'),
     })
@@ -385,13 +399,98 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
       html: expect.stringContaining('class="work-curation"'),
     })
     expect(workReply.html).toContain('Volume 1')
-    write(
-      JSON.stringify({
-        id: '11',
-        seed: { ...workSeed, url: '/works/mismatch-v01' },
-      }),
-    )
-    expect(await next()).toEqual({ id: '11', error: 'invalid_seed' })
+    const proposals = {
+      version: 1,
+      page: 'proposals',
+      url: '/proposals',
+      account: { ...start.account, admin: true },
+      status: start.status,
+      about: start.about,
+      presentation: start.presentation,
+      proposals: {
+        proposals: [
+          {
+            id: 1,
+            kind: 'edition-of',
+            subject_id: 1,
+            target_id: 2,
+            score: 3,
+            reason: 'Matched',
+            state: 'open',
+            created_rule_id: null,
+            subject_title: 'Worker Proposal Subject',
+            target_title: 'Worker Proposal Target',
+          },
+        ],
+        counts: { 'edition-of': 1 },
+      },
+    }
+    write(JSON.stringify({ id: '11', seed: proposals }))
+    expect(await next()).toEqual({
+      id: '11',
+      html: expect.stringContaining('Worker Proposal Subject'),
+    })
+    const about = {
+      version: 1,
+      page: 'about',
+      url: '/about',
+      account: start.account,
+      status: start.status,
+      about: start.about,
+      presentation: start.presentation,
+      catalogOrigin: 'https://about.example',
+    }
+    write(JSON.stringify({ id: '12', seed: about }))
+    expect(await next()).toEqual({
+      id: '12',
+      html: expect.stringContaining('https://about.example/opds/v1.2/catalog'),
+    })
+    const rules = {
+      version: 1,
+      page: 'configRules',
+      url: '/config/rules',
+      account: { ...start.account, admin: true },
+      status: start.status,
+      about: start.about,
+      presentation: start.presentation,
+      rules: {
+        rules: [
+          {
+            id: 3,
+            ordinal: 1,
+            enabled: true,
+            root_id: null,
+            kind: 'prefix',
+            pattern: 'Books/',
+            match_on: 'path',
+            set_series: null,
+            set_edition_key: null,
+            set_kind: null,
+            set_language: null,
+            note: 'Worker shelf rule',
+            kept_seed: false,
+          },
+        ],
+        complaints: [],
+      },
+      roots: { roots: [] },
+      acceptedProposals: { proposals: [], counts: {} },
+    }
+    write(JSON.stringify({ id: '13', seed: rules }))
+    expect(await next()).toEqual({
+      id: '13',
+      html: expect.stringContaining('Worker shelf rule'),
+    })
+    for (const seed of [
+      { ...series, url: '/series/2' },
+      { ...workSeed, url: '/works/mismatch-v01' },
+      { ...proposals, proposals: { proposals: [], counts: null } },
+      { ...about, catalogOrigin: null },
+      { ...rules, roots: null },
+    ]) {
+      write(JSON.stringify({ id: '14', seed }))
+      expect(await next()).toEqual({ id: '14', error: 'invalid_seed' })
+    }
     const longestId = '18446744073709551615'
     const seed = JSON.stringify(start)
     const padding = ' '.repeat(4 * 1024 * 1024 - Buffer.byteLength(seed))

@@ -72,6 +72,16 @@ fn failed(what: &str, why: &str) -> Response {
     )
 }
 
+pub(crate) fn backups_body(state: &ServeState) -> Option<Result<serde_json::Value, String>> {
+    directory(state).map(|dir| {
+        backup::list(&dir).map(|found| {
+            serde_json::json!({
+                "backups": found.iter().map(backup_json).collect::<Vec<_>>(),
+            })
+        })
+    })
+}
+
 /// `GET /api/library/backups` — what exists, newest first.
 pub(crate) async fn list_backups(
     State(state): State<Arc<ServeState>>,
@@ -81,16 +91,11 @@ pub(crate) async fn list_backups(
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
-    let Some(dir) = directory(&state) else {
-        return no_file_to_back_up();
-    };
 
-    match tokio::task::spawn_blocking(move || backup::list(&dir)).await {
-        Ok(Ok(found)) => Json(serde_json::json!({
-            "backups": found.iter().map(backup_json).collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        Ok(Err(why)) => failed("listing backups", &why),
+    match tokio::task::spawn_blocking(move || backups_body(&state)).await {
+        Ok(Some(Ok(body))) => Json(body).into_response(),
+        Ok(Some(Err(why))) => failed("listing backups", &why),
+        Ok(None) => no_file_to_back_up(),
         Err(why) => crate::routes::panicked_as_json("listing backups", &why),
     }
 }

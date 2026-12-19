@@ -121,8 +121,9 @@ function AccountScreen() {
 
 /** About at a URL of its own, reached from the build's label above More. */
 function AboutScreen() {
+  const catalogOrigin = useContext(InitialCatalogOrigin)
   useDocumentTitle('About')
-  return <LazyAbout />
+  return <LazyAbout catalogOrigin={catalogOrigin} />
 }
 
 /** The licence page, beneath About. */
