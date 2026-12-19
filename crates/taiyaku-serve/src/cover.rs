@@ -495,7 +495,7 @@ pub(crate) enum CustomCoverReject {
     InvalidImage(String),
 }
 
-fn is_avif(bytes: &[u8]) -> bool {
+pub(crate) fn is_avif(bytes: &[u8]) -> bool {
     let Some(size_bytes) = bytes.get(..4) else {
         return false;
     };
@@ -719,7 +719,8 @@ pub enum Fitted<P> {
 pub(crate) type Offloaded<T> = Result<Result<T, String>, tokio::task::JoinError>;
 
 /// Read a cached reading-sized page, or make and cache one; an image that
-/// fits is `Fitted::Original` (uncached: archive bytes are cheapest).
+/// fits — or an AVIF page in a build without `avif-dav1d` (O925) — is
+/// `Fitted::Original` (uncached: archive bytes are cheapest).
 /// Returns `Ok(None)` without caching when `page()` yields `Ok(None)`.
 ///
 /// Reading pages take a permit for resizing or probing AVIF dimensions.
@@ -840,6 +841,12 @@ where
             .map(Fitted::Resized)
             .map(Some);
         }
+        #[cfg(not(feature = "avif-dav1d"))]
+        if check_fit && is_avif(fetched.as_ref()) {
+            // Without `avif-dav1d` AVIF cannot be measured or resized; serve the
+            // original bytes without recording dimensions or caching (O925).
+            return Ok(Some(Fitted::Original(fetched)));
+        }
         if check_fit && fits_within(&sha256, offset, fetched.as_ref(), long_edge)? {
             return Ok(Some(Fitted::Original(fetched)));
         }
@@ -879,14 +886,15 @@ fn probed<P: AsRef<[u8]>>(
     let Some(fetched) = page()? else {
         return Ok(Probed::Missing);
     };
-    if cfg!(feature = "avif-dav1d")
-        && sniffed_image_reader(fetched.as_ref())
-            .map_err(|e| format!("fit: undecodable page: {e}"))?
-            .format()
-            == Some(image::ImageFormat::Avif)
-    {
-        Ok(Probed::Avif(fetched))
-    } else if fits_within(sha256, offset, fetched.as_ref(), long_edge)? {
+    if is_avif(fetched.as_ref()) {
+        if cfg!(feature = "avif-dav1d") {
+            return Ok(Probed::Avif(fetched));
+        }
+        // Without `avif-dav1d` AVIF cannot be measured or resized; serve the
+        // original bytes without recording dimensions or caching (O925).
+        return Ok(Probed::Fits(fetched));
+    }
+    if fits_within(sha256, offset, fetched.as_ref(), long_edge)? {
         Ok(Probed::Fits(fetched))
     } else {
         Ok(Probed::NeedsResize(fetched))

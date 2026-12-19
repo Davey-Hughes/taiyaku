@@ -2808,6 +2808,161 @@ async fn a_cold_prefetch_avif_waits_for_a_generation_permit() {
     cold_avif_waits_for_a_generation_permit(Priority::Prefetch).await;
 }
 
+#[tokio::test]
+async fn avif_reading_pages_fall_back_to_original_without_avif_dav1d() {
+    let original = avif_of(16, 16);
+    let mut avis = original.clone();
+    avis[8..12].copy_from_slice(b"avis");
+    let mut mif1_avif = original.clone();
+    mif1_avif[8..12].copy_from_slice(b"mif1");
+    let box_end = u32::from_be_bytes(mif1_avif[0..4].try_into().unwrap()) as usize;
+    if !mif1_avif[16..box_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|b| b == b"avif")
+    {
+        mif1_avif[16..20].copy_from_slice(b"avif");
+    }
+
+    #[cfg(not(feature = "avif-dav1d"))]
+    {
+        use crate::test_support::HeldPermits;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        for (label, bytes) in [
+            ("avif", original.as_slice()),
+            ("avis", avis.as_slice()),
+            ("mif1+avif", mif1_avif.as_slice()),
+        ] {
+            for priority in [Priority::Active, Priority::Prefetch, Priority::Background] {
+                let dir = tempdir_for_test();
+                let sha = format!("o925-{label}-{priority:?}");
+                let payload = bytes.to_vec();
+                let fitted = super::cached_or_generated_page(
+                    dir.path(),
+                    &sha,
+                    0,
+                    8,
+                    None,
+                    priority,
+                    move || Ok(Some(payload)),
+                )
+                .await;
+                assert_eq!(
+                    ran(fitted),
+                    Ok(Some(Fitted::Original(bytes.to_vec()))),
+                    "{label} ({priority:?}) must fall back to original bytes without avif-dav1d"
+                );
+                assert!(
+                    !page_cache_path(dir.path(), &sha, 0, 8, None).exists(),
+                    "{label} ({priority:?}) fallback must not write a resized cache file"
+                );
+                assert!(
+                    !cached_fits_within(&sha, 0, 8),
+                    "{label} ({priority:?}) fallback must not record synthetic dimensions"
+                );
+            }
+        }
+
+        // Active and Prefetch AVIF fallback without avif-dav1d does no decode, so it
+        // must not wait behind held generation permits.
+        let held = HeldPermits::every();
+        for priority in [Priority::Active, Priority::Prefetch] {
+            let dir = tempdir_for_test();
+            let payload = original.clone();
+            let fitted = timeout(
+                Duration::from_secs(2),
+                super::cached_or_generated_page(
+                    dir.path(),
+                    "o925-no-permit",
+                    0,
+                    8,
+                    None,
+                    priority,
+                    move || Ok(Some(payload)),
+                ),
+            )
+            .await
+            .expect("AVIF fallback without avif-dav1d must not block on generation permits");
+            assert_eq!(ran(fitted), Ok(Some(Fitted::Original(original.clone()))));
+        }
+        drop(held);
+
+        // A pre-existing cached resized JPEG still hits the cache without calling `page()`.
+        let cached_jpeg = page_of(8, 8, image::ImageFormat::Jpeg);
+        for priority in [Priority::Active, Priority::Background] {
+            let dir = tempdir_for_test();
+            let sha = format!("o925-cached-{priority:?}");
+            let path = page_cache_path(dir.path(), &sha, 0, 8, None);
+            std::fs::write(&path, &cached_jpeg).expect("writes pre-existing cached JPEG");
+            let fitted = super::cached_or_generated_page(
+                dir.path(),
+                &sha,
+                0,
+                8,
+                None,
+                priority,
+                || -> Result<Option<Vec<u8>>, String> {
+                    panic!("cache hit must not read original page")
+                },
+            )
+            .await;
+            assert_eq!(
+                ran(fitted),
+                Ok(Some(Fitted::Resized(cached_jpeg.clone()))),
+                "{priority:?} must serve pre-existing cached JPEG without avif-dav1d"
+            );
+        }
+
+        // Corrupt non-AVIF pages must still fail.
+        let dir = tempdir_for_test();
+        let err = super::cached_or_generated_page(
+            dir.path(),
+            "o925-corrupt",
+            0,
+            8,
+            None,
+            Priority::Active,
+            || Ok(Some(b"not an image".to_vec())),
+        )
+        .await;
+        assert!(
+            ran(err).is_err(),
+            "corrupt non-AVIF bytes must still fail fit check"
+        );
+    }
+
+    #[cfg(feature = "avif-dav1d")]
+    {
+        for (label, bytes) in [
+            ("avif", original.as_slice()),
+            ("mif1+avif", mif1_avif.as_slice()),
+        ] {
+            for priority in [Priority::Active, Priority::Prefetch, Priority::Background] {
+                let dir = tempdir_for_test();
+                let sha = format!("o925-dav1d-{label}-{priority:?}");
+                let payload = bytes.to_vec();
+                let fitted = super::cached_or_generated_page(
+                    dir.path(),
+                    &sha,
+                    0,
+                    8,
+                    None,
+                    priority,
+                    move || Ok(Some(payload)),
+                )
+                .await;
+                let Some(Fitted::Resized(jpeg)) = ran(fitted).unwrap() else {
+                    panic!("{label} ({priority:?}) must resize under avif-dav1d");
+                };
+                assert_eq!(image_dimensions(&jpeg), Ok((8, 8)));
+            }
+        }
+    }
+}
+
 #[test]
 fn validate_custom_cover_accepts_supported_formats() {
     assert_eq!(MAX_CUSTOM_COVER_BYTES, 16 * 1024 * 1024);
