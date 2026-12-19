@@ -16669,16 +16669,22 @@ fn a_paused_copy_at_the_same_path_keeps_its_held_reading_when_the_others_goes() 
 fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     let tree = crate::tests::tempdir("frozen-backfilled");
     two_file_volume(tree.path());
-    let mut conn = Connection::open_in_memory().expect("open");
-    Library::configure(&mut conn).expect("configure library connection");
-    crate::schema::migrate_to_before_reading_direction(&conn).expect("start at schema 48");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
     let r = scanned_root(&conn, tree.path(), None);
     derive::derive(&conn).expect("derives");
     let a2 = digest_at(&conn, r.id, PART2);
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP TABLE proposal_processing;
+        "DROP TABLE chapter_placement;
+         ALTER TABLE progress DROP COLUMN save_id;
+         DROP TABLE reading_direction_writer;
+         DROP TABLE reading_direction_work;
+         DROP TABLE reading_direction_series;
+         DROP TABLE reading_direction_library;
+         DROP TABLE reading_direction_global;
+         DROP TABLE proposal_processing;
          ALTER TABLE edition DROP COLUMN custom_cover_sha256;
          ALTER TABLE work DROP COLUMN custom_cover_sha256;
          ALTER TABLE series DROP COLUMN custom_cover_sha256;

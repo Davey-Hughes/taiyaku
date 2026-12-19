@@ -10,7 +10,12 @@ import * as aboutApi from '../src/about'
 import * as api from '../src/api'
 import { BENEATH, BENEATH_ADDRESS, CAME_FROM } from '../src/back'
 import * as library from '../src/library'
-import { ABOUT, LIBRARY_STATUS, seriesRead } from '../src/pageReads'
+import {
+  ABOUT,
+  LIBRARY_STATUS,
+  seriesRead,
+  workCurationRead,
+} from '../src/pageReads'
 import {
   drawnAddresses,
   entryOf,
@@ -20,6 +25,7 @@ import {
   readSet,
 } from '../src/reads'
 import { AppRoutes } from '../src/Routes'
+import * as workCurationApi from '../src/workCuration'
 import { ABOUT as ABOUT_ANSWER } from './support/about'
 import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
@@ -103,6 +109,10 @@ vi.mock('../src/library', async (importOriginal) => ({
   home: vi.fn(),
   grid: vi.fn(),
   oneSeries: vi.fn(),
+}))
+vi.mock('../src/workCuration', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/workCuration')>()),
+  fetchWorkCuration: vi.fn(),
 }))
 
 const thumb = (n: number) => `/api/works/v${n}/raw/pages/0/thumb?v=${n}`
@@ -264,6 +274,17 @@ beforeEach(() => {
     unfiled: [],
   })
   vi.mocked(library.oneSeries).mockResolvedValue(SEVEN)
+  vi.mocked(workCurationApi.fetchWorkCuration).mockResolvedValue({
+    slug: 'bisque ♡',
+    title: 'Bisque ♡ v01',
+    volume: 1,
+    volume_end: null,
+    chapter_entry: false,
+    series: { id: 7, title: 'Seven' },
+    editions: [],
+    kept_apart: [],
+    target_volumes: [],
+  })
 })
 
 afterEach(() => {
@@ -419,5 +440,37 @@ describe('the series page a tab never drew, under a reader', () => {
       [seriesRead(7).address, LIBRARY_STATUS.address, ABOUT.address].sort(),
       0,
     ])
+  })
+
+  it('draws a reloaded reader’s /works/:slug page hidden from its mark, decoding percent-escaped slugs cleanly', async () => {
+    const workAddress = '/works/bisque%20%E2%99%A1'
+    const host = await at([
+      workAddress,
+      {
+        pathname: '/read/v1',
+        search: '?edition=raw&page=3',
+        state: {
+          [CAME_FROM]: workAddress,
+          [BENEATH_ADDRESS]: workAddress,
+        },
+      },
+    ])
+    expect(calls(workCurationApi.fetchWorkCuration)).toEqual([])
+    await press(host, 'drawn')
+    const built = need(host, '.work-curation')
+    expect([
+      calls(workCurationApi.fetchWorkCuration),
+      need(host, '.library').style.display,
+      built.querySelector('h1')?.textContent,
+      entryOf(workCurationRead('bisque ♡'))?.answer?.slug,
+    ]).toEqual([[['bisque ♡']], 'none', 'Volume 1', 'bisque ♡'])
+
+    await back()
+    expect([
+      host.querySelector('[data-testid="reader"]'),
+      need(host, '.library').style.display,
+      host.querySelector('.work-curation'),
+      calls(workCurationApi.fetchWorkCuration),
+    ]).toEqual([null, '', built, [['bisque ♡'], ['bisque ♡']]])
   })
 })

@@ -64,20 +64,22 @@ as both do by default (`raw`).
 Of a volume's copies under one key one is shown: an administrator's pick, else
 the taller pages, else the more pages, else the first name. The rest are
 spares, which a reader never sees and an administrator lists and picks from on
-the series page, unless a library reaching one does not reach the copy shown,
-or has "Show each copy as an edition of its own" on, on its page: that copy is
-then an edition of its own (`raw-2`, …), which its readers see. With matching
-by content on, a copy whose series name differs only in case, spaces or
+the work's curation page (`/works/<slug>`, linked from the volume's `i` panel as
+**Chapters & copies →**), unless a library reaching one does not reach the copy
+shown, or has "Show each copy as an edition of its own" on, on its page: that
+copy is then an edition of its own (`raw-2`, …), which its readers see. With
+matching by content on, a copy whose series name differs only in case, spaces or
 punctuation joins its volume's copies too where its pages match. A ranged name
 (`v01-03`) is a book of its own, "Volumes 1–3", listed after volume 1.
 
 With matching by content on, copies of one chapter number whose pages match
 (both at least 8 slots, linked within a library with matching on) show one
 copy per edition — in a series' chapter entry or in a volume's chapter
-edition — chosen by taller pages (within 3% tying), then more pages, then
-name order, with no hand pick; while a copy in the set sits under a paused
-directory and has not been measured yet, the edition keeps showing whichever
-single copy it already shows. The other copies are kept as spares beside the
+edition — chosen by an administrator's pick for that chapter's copy set (choosing
+a copy or returning to **Automatic** leaves every other chapter in the edition
+untouched), else taller pages (within 3% tying), then more pages, then name
+order; while a copy in the set sits under a paused directory and has not been
+measured yet, the edition keeps showing whichever single copy it already shows. The other copies are kept as spares beside the
 shown chapter, and a volume's own file always stays shown where chapters
 share its key. Unlike a volume's spare, a chapter copy that a library
 reaching it would lose as a spare, or that a library with "Show each copy as
@@ -252,17 +254,49 @@ matching settings.
 
 ### Taking a join apart
 
-**An administrator can take a join apart.** On a volume's `i` panel in its
-series, each edition joined by content shows its key and "matched by content ·
-0.93" with **Split…**. Confirming it splits every pair at the bar between that
-file and the work's other files, derives at once, and puts the file back where
-its own name puts it, unless another of its pairs at the bar joins it to a
-volume on another work. Both volumes' panels then show "kept apart from
-RuriDragon v03", say, with **Undo**, which takes back the whole Split, every
-pair it set apart, and derives once; where one Split kept a volume apart from
-several, one line names them all, with one Undo. Readers see neither the mark
-nor Split. Two editions that names already put in one work join nothing, so
-they carry no mark and no Split.
+**An administrator can take a join apart and curate copies and chapters.** On a
+volume's `i` panel (in its series or on the library's Continue strip), the panel
+keeps quick actions — title editing, stamping, custom cover controls and the
+alignment summary — and offers administrators **Chapters & copies →**, which
+opens the work's curation page (`/works/<slug>`). Readers see neither that link
+nor the curation page.
+
+On `/works/<slug>`, each volume edition joined by content shows its key and
+"matched by content · 0.93" with **Split…**. Confirming it splits every pair at
+the bar between that file and the work's other files, derives at once, and puts
+the file back where its own name puts it, unless another of its pairs at the bar
+joins it to a volume on another work. Both works' curation pages then show "kept
+apart from …" with **Undo**, which takes back the whole Split, every pair it set
+apart, and derives once; where one Split kept a volume apart from several, one
+line names them all, with one Undo. Two editions that names already put in one
+work join nothing, so they carry no mark and no Split.
+
+Where a volume or chapter edition has spares, `/works/<slug>` lists them under
+the edition or chapter with **Automatic** and per-copy radio buttons (a
+volume's own file stays shown over any chapter filed as its spare). Clicking any
+copy's thumbnail opens the Page Inspector so an administrator can page through
+it at inspection size before picking.
+
+### Placing and splitting chapters
+
+**An administrator can split a page-placed chapter back to its entry or place a
+chapter into a volume by hand.** On `/works/<slug>`:
+
+- **Split…** on a chapter placed by its pages (or on a copy follower anchored
+  through its set) splits every anchoring volume pair between that chapter's
+  copy set and that volume's files, derives at once, and returns the chapter and
+  its unheld copy followers to their chapter entry (unless their names put them
+  elsewhere). Both the volume and the chapter entry show "kept apart from …" with
+  **Undo**.
+- **Put in a volume…** on a chapter line places that chapter by its content
+  digest into any single-volume work in the same or another series, overriding
+  name joins, page anchors, held-series rules and earlier Splits on that volume,
+  with **Undo** to remove the hand placement. Unanchored copies in its copy set
+  follow into the target volume when libraries allow, and if the target volume
+  later disappears the placement stays dormant until it returns. The scan report
+  counts these under "Chapters placed in a volume by hand".
+- **Read** opens the reader on that edition, and on a chapter line jumps to the
+  cumulative page where that chapter starts.
 
 ### Alignments a scan writes
 
@@ -288,8 +322,9 @@ by name and placed chapters too. A chapter that followed an anchored copy into
 the chapter edition has no volume pair of its own, so where it is the shown
 copy its pages are left unpaired. Any other pair — such as two volume editions
 scored below the bar, chapter files joined to a volume by name rather than
-placed by their pages, two volume editions where either holds several files,
-or a pair in a library where matching is off — is aligned with `taiyaku align`.
+placed by their pages, chapters placed by hand without a volume pair at the bar,
+two volume editions where either holds several files, or a pair in a library
+where matching is off — is aligned with `taiyaku align`.
 A scan's alignment is in whole pages: where one edition holds a spread as one
 image and the other as two pages, that stretch is left unpaired, so a raw made
 of spreads is aligned only in fragments. A scan detects joined spreads from

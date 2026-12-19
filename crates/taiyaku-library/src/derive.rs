@@ -197,6 +197,9 @@ pub struct DeriveReport {
     /// derive, as [`Self::joined`] is: a placement is a standing fact of the
     /// files and their pairs, made anew each derive.
     pub chapters_by_pages: usize,
+    /// Chapters placed in a volume by hand (`chapter_placement`), once per
+    /// primary (`placement::place_chapters`).
+    pub chapters_by_hand: usize,
     /// Chapters placed with their named volume, once per primary, even
     /// when kept as a spare of the whole volume.
     pub chapters_by_name: usize,
@@ -2855,11 +2858,14 @@ struct Staged {
 }
 
 /// Eligible chapters join a volume by name only when a chapter-free primary
-/// will be placed in that volume's group. An alias follows its primary, so its
-/// own volume number cannot hold a group or change what an early pass awaits.
+/// will be placed in that volume's group, unless a hand placement claims that
+/// primary (`chapter_placements::read_all`). An alias follows its primary, so
+/// its own volume number cannot hold a group or change what an early pass
+/// awaits.
 fn join_by_name(
     staged: &mut [Staged],
     is_copy: &[bool],
+    hand_placed: &HashMap<String, crate::chapter_placements::HandPlacement>,
     waiting: &mut BTreeSet<GroupKey>,
     waiting_chapters: &BTreeSet<(GroupKey, Vec<i64>)>,
     reaching: &HashMap<i64, Vec<i64>>,
@@ -2900,7 +2906,7 @@ fn join_by_name(
             continue;
         };
         let key = key_of(entry);
-        if held.contains(&key) {
+        if held.contains(&key) && !hand_placed.contains_key(&entry.candidate.sha256) {
             entry.by_name = true;
         } else {
             if waiting.contains(&key)
@@ -2973,7 +2979,15 @@ fn place(
         }
     }
 
-    join_by_name(&mut staged, &is_copy, waiting, waiting_chapters, reaching);
+    let hand_placed = crate::chapter_placements::read_all(conn)?;
+    join_by_name(
+        &mut staged,
+        &is_copy,
+        &hand_placed,
+        waiting,
+        waiting_chapters,
+        reaching,
+    );
     let mut slots: Vec<Option<Staged>> = staged.into_iter().map(Some).collect();
     let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
     for at in 0..slots.len() {

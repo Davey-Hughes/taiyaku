@@ -77,6 +77,30 @@ export function seedReads(
   }
 }
 
+/**
+ * Replaces `r`'s kept entry with a fresh `answer` and tells its listeners if
+ * anything changed, without sending a request. Supersedes any earlier request
+ * still out for that address.
+ */
+export function writeRead<T>(r: Read<T>, answer: T): void {
+  const slot = slotOf(r)
+  slot.read = r
+  slot.newest = undefined
+  slot.settledBeforeMark = false
+  const text = JSON.stringify(answer)
+  const kept = slot.entry
+  if (kept !== undefined && slot.text !== undefined && text === slot.text) {
+    if (kept.failure !== undefined || kept.stale) {
+      slot.entry = { answer: kept.answer, failure: undefined, stale: false }
+    }
+  } else {
+    slot.entry = { answer, failure: undefined, stale: false }
+    slot.text = text
+  }
+  trim()
+  tell([r.address])
+}
+
 type Outcome =
   | { readonly answered: true; readonly answer: unknown }
   | { readonly answered: false; readonly failure: unknown }

@@ -1340,3 +1340,911 @@ fn a_copy_pair_links_at_the_copy_bar_with_eight_slots_a_side() {
         ]
     );
 }
+
+fn plant_user(conn: &Connection, id: i64, name: &str) {
+    conn.execute(
+        "INSERT INTO user (id, name, password_hash, role) VALUES (?1, ?2, '!', 'admin')",
+        rusqlite::params![id, name],
+    )
+    .unwrap_or_else(|e| panic!("plants user {name}: {e}"));
+}
+
+fn plant_series(conn: &Connection, sort_title: &str, primary_title: Option<&str>) -> i64 {
+    conn.execute("INSERT INTO series (sort_title) VALUES (?1)", [sort_title])
+        .unwrap_or_else(|e| panic!("plants series {sort_title}: {e}"));
+    let id = conn.last_insert_rowid();
+    if let Some(title) = primary_title {
+        conn.execute(
+            "INSERT INTO series_title (series_id, title, is_primary) VALUES (?1, ?2, 1)",
+            rusqlite::params![id, title],
+        )
+        .unwrap_or_else(|e| panic!("plants primary title {title}: {e}"));
+    }
+    id
+}
+
+fn plant_work_with(
+    conn: &Connection,
+    slug: &str,
+    series_id: Option<i64>,
+    volume: Option<f64>,
+    volume_end: Option<f64>,
+    chapter_entry: bool,
+) -> i64 {
+    conn.execute(
+        "INSERT INTO work (content_key, slug, series_id, volume, volume_end, title, reading, hub, chapter_entry)
+         VALUES (?1, ?1, ?2, ?3, ?4, ?1, 'rtl', 'raw', ?5)",
+        rusqlite::params![slug, series_id, volume, volume_end, chapter_entry],
+    )
+    .unwrap_or_else(|e| panic!("plants work {slug}: {e}"));
+    conn.last_insert_rowid()
+}
+
+fn plant_edition(conn: &Connection, work_id: i64, key: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label) VALUES (?1, ?2, ?2)",
+        rusqlite::params![work_id, key],
+    )
+    .unwrap_or_else(|e| panic!("plants edition {key}: {e}"));
+    conn.last_insert_rowid()
+}
+
+fn plant_matching_root(conn: &Connection, name: &str, path: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO library (name, match_by_content) VALUES (?1, 1)",
+        [name],
+    )
+    .unwrap_or_else(|e| panic!("plants library {name}: {e}"));
+    let lib_id = conn.last_insert_rowid();
+    conn.execute("INSERT INTO root (path) VALUES (?1)", [path])
+        .unwrap_or_else(|e| panic!("plants root {path}: {e}"));
+    let root_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO library_root (library_id, root_id) VALUES (?1, ?2)",
+        rusqlite::params![lib_id, root_id],
+    )
+    .unwrap_or_else(|e| panic!("links library {name} to root {path}: {e}"));
+    root_id
+}
+
+fn ensure_default_matching_root(conn: &Connection) -> i64 {
+    conn.query_row("SELECT id FROM root WHERE path = '/default'", [], |r| {
+        r.get(0)
+    })
+    .optional()
+    .expect("queries default root")
+    .unwrap_or_else(|| plant_matching_root(conn, "Default", "/default"))
+}
+
+fn plant_member_in(
+    conn: &Connection,
+    edition_id: i64,
+    ordinal: i64,
+    path: &str,
+    sha256: &str,
+    copy_chapter: Option<bool>,
+    root_id: Option<i64>,
+) {
+    conn.execute(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter, root_id)
+         VALUES (?1, ?2, ?3, ?4, 10, ?5, ?6)",
+        rusqlite::params![edition_id, ordinal, path, sha256, copy_chapter, root_id],
+    )
+    .unwrap_or_else(|e| panic!("plants member {path}: {e}"));
+}
+
+fn plant_member(
+    conn: &Connection,
+    edition_id: i64,
+    ordinal: i64,
+    path: &str,
+    sha256: &str,
+    copy_chapter: Option<bool>,
+) {
+    let root_id = ensure_default_matching_root(conn);
+    plant_member_in(
+        conn,
+        edition_id,
+        ordinal,
+        path,
+        sha256,
+        copy_chapter,
+        Some(root_id),
+    );
+}
+
+fn plant_spare(
+    conn: &Connection,
+    edition_id: i64,
+    ordinal: i64,
+    path: &str,
+    sha256: &str,
+    how: &str,
+    copy_chapter: Option<bool>,
+) {
+    let root_id = ensure_default_matching_root(conn);
+    conn.execute(
+        "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, copy_chapter, root_id)
+         VALUES (?1, ?2, ?3, 10, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            edition_id,
+            sha256,
+            path,
+            how,
+            ordinal,
+            copy_chapter,
+            root_id
+        ],
+    )
+    .unwrap_or_else(|e| panic!("plants spare {path}: {e}"));
+}
+
+fn split_row(conn: &Connection, id: i64) -> (String, Option<i64>, Option<String>, Option<i64>) {
+    conn.query_row(
+        "SELECT state, split_by, split_at, split_group FROM chapter_match WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .unwrap_or_else(|e| panic!("reads split columns of {id}: {e}"))
+}
+
+fn pair_id_of(conn: &Connection, chapter: &str, other: &str) -> i64 {
+    conn.query_row(
+        "SELECT id FROM chapter_match WHERE chapter = ?1 AND other = ?2",
+        [chapter, other],
+        |r| r.get(0),
+    )
+    .unwrap_or_else(|e| panic!("reads pair id ({chapter}, {other}): {e}"))
+}
+
+#[test]
+fn a_split_chapter_pair_survives_rescore_and_version_bump() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_user(&conn, 4, "admin");
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::Volume, "c-a", "v-1", 0.95)],
+        &["v-1"],
+        &a_mark(VERSION - 1, 2),
+    )
+    .expect("stores v2 lookup");
+    let id = pair_id_of(&conn, "c-a", "v-1");
+
+    assert_eq!(
+        set_state(&conn, &[id], matches::State::Split, Some(4)),
+        Ok(1)
+    );
+    let (state, by, split_at, group) = split_row(&conn, id);
+    assert_eq!((state.as_str(), by, group), ("split", Some(4), Some(id)));
+    assert!(split_at.is_some(), "split_at is recorded");
+    assert_eq!(readable(&conn), Ok(vec![]), "readable excludes split pair");
+
+    // Re-score under v3 with the volume in `volumes` and present in `pairs`.
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::Volume, "c-a", "v-1", 0.97)],
+        &["v-1"],
+        &a_mark(VERSION, 3),
+    )
+    .expect("re-scores under v3");
+    assert_eq!(pair_id_of(&conn, "c-a", "v-1"), id, "row id preserved");
+    assert_eq!(
+        split_row(&conn, id),
+        ("split".to_owned(), Some(4), split_at.clone(), Some(id)),
+        "re-score updates metrics while keeping split state and provenance"
+    );
+    assert_eq!(
+        pairs(&conn)
+            .expect("reads pairs")
+            .into_iter()
+            .map(|p| (p.id, p.new.c, p.fingerprint_version, p.scorer_version))
+            .collect::<Vec<_>>(),
+        [(id, 0.97, VERSION, 3)]
+    );
+    assert_eq!(readable(&conn), Ok(vec![]), "still excluded from readable");
+
+    // Re-score under v4 with `v-1` in `volumes` but omitted from `pairs` (e.g., C < FLOOR).
+    store(&conn, "c-a", &[], &["v-1"], &a_mark(VERSION, 4))
+        .expect("re-lookup under v4 with empty pairs");
+    assert_eq!(
+        split_row(&conn, id),
+        ("split".to_owned(), Some(4), split_at.clone(), Some(id)),
+        "first DELETE in replaced preserves split row"
+    );
+    assert_eq!(readable(&conn), Ok(vec![]));
+
+    // Re-lookup under newer fingerprint version omitting `v-1` from `volumes`.
+    store(&conn, "c-a", &[], &[], &a_mark(VERSION + 1, 4))
+        .expect("re-lookup omitting volume from volumes");
+    assert_eq!(
+        split_row(&conn, id),
+        ("split".to_owned(), Some(4), split_at, Some(id)),
+        "second DELETE in replaced preserves split row"
+    );
+    assert_eq!(readable(&conn), Ok(vec![]));
+}
+
+#[test]
+fn replaced_drops_other_version_row_whose_other_is_a_placed_chapter() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let series = plant_series(&conn, "Alpha", None);
+    let vol = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol, "raw");
+    plant_member(&conn, raw, 0, "Alpha/Alpha v01.cbz", "v-real", Some(false));
+    let chap_ed = plant_edition(&conn, vol, "fan");
+    plant_member(
+        &conn,
+        chap_ed,
+        0,
+        "Alpha/Alpha c001.cbz",
+        "c-placed",
+        Some(true),
+    );
+
+    store(
+        &conn,
+        "c-1",
+        &[
+            a_pair(Kind::Volume, "c-1", "v-real", 0.95),
+            a_pair(Kind::Volume, "c-1", "c-placed", 0.96),
+        ],
+        &["v-real", "c-placed"],
+        &a_mark(VERSION - 1, 2),
+    )
+    .expect("stores older version pairs");
+
+    // Re-lookup under new version omitting both from `volumes`: `v-real` stays
+    // because a non-chapter volume member holds it, while `c-placed` (`copy_chapter = 1`) drops.
+    store(&conn, "c-1", &[], &[], &a_mark(VERSION, 2)).expect("re-looks up under current version");
+
+    assert_eq!(
+        stored_pairs(&conn)
+            .into_iter()
+            .map(|(_, kind, ch, other, ..)| (kind, ch, other))
+            .collect::<Vec<_>>(),
+        [(Kind::Volume, "c-1".to_owned(), "v-real".to_owned())],
+        "stale row pointing at placed chapter (copy_chapter = 1) must be deleted"
+    );
+}
+
+#[test]
+fn splits_for_collects_copy_set_anchors_into_one_split_group() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_user(&conn, 4, "admin");
+    let series = plant_series(&conn, "Alpha", None);
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol1, "raw");
+    plant_member(
+        &conn,
+        raw,
+        0,
+        "Alpha/Alpha v01.cbz",
+        "v1-shown",
+        Some(false),
+    );
+    plant_spare(
+        &conn,
+        raw,
+        0,
+        "Alpha/Alpha v01 [alt].cbz",
+        "v1-spare",
+        "name",
+        Some(false),
+    );
+
+    let entry = plant_work_with(&conn, "alpha-chapters", Some(series), None, None, true);
+    let fan = plant_edition(&conn, entry, "fan");
+    plant_member(&conn, fan, 0, "Alpha/Alpha c001 [A].cbz", "c-a", Some(true));
+    plant_spare(
+        &conn,
+        fan,
+        0,
+        "Alpha/Alpha c001 [A] (copy).cbz",
+        "c-a",
+        "bytes",
+        Some(true),
+    );
+    plant_spare(
+        &conn,
+        fan,
+        1,
+        "Alpha/Alpha c001 [B].cbz",
+        "c-b",
+        "name",
+        Some(true),
+    );
+    plant_member(
+        &conn,
+        fan,
+        1,
+        "Alpha/Alpha c002 [C].cbz",
+        "c-other",
+        Some(true),
+    );
+    plant_spare(
+        &conn,
+        fan,
+        2,
+        "Alpha/Alpha c001 [D].cbz",
+        "c-weak",
+        "name",
+        Some(true),
+    );
+
+    let mark = a_mark(VERSION, 3);
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v1-shown", 0.95),
+            a_pair(Kind::Volume, "c-a", "v1-spare", 0.93),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.80),
+            a_pair(Kind::SameNumber, "c-a", "c-other", 0.85),
+            a_pair(Kind::SameNumber, "c-a", "c-weak", 0.40),
+        ],
+        &["v1-shown", "v1-spare"],
+        &mark,
+    )
+    .expect("stores c-a");
+    store(
+        &conn,
+        "c-b",
+        &[
+            a_pair(Kind::Volume, "c-b", "v1-shown", 0.92),
+            a_pair(Kind::Volume, "c-b", "v1-spare", 0.45),
+        ],
+        &["v1-shown", "v1-spare"],
+        &mark,
+    )
+    .expect("stores c-b");
+    store(
+        &conn,
+        "c-other",
+        &[a_pair(Kind::Volume, "c-other", "v1-shown", 0.95)],
+        &["v1-shown"],
+        &mark,
+    )
+    .expect("stores c-other");
+    store(
+        &conn,
+        "c-weak",
+        &[a_pair(Kind::Volume, "c-weak", "v1-shown", 0.95)],
+        &["v1-shown"],
+        &mark,
+    )
+    .expect("stores c-weak");
+
+    let p1 = pair_id_of(&conn, "c-a", "v1-shown");
+    let p3 = pair_id_of(&conn, "c-a", "v1-spare");
+    let p2 = pair_id_of(&conn, "c-b", "v1-shown");
+    let same_copy = pair_id_of(&conn, "c-a", "c-b");
+    let p_other = pair_id_of(&conn, "c-other", "v1-shown");
+
+    assert_eq!(splits_for(&conn, same_copy), Ok(None), "ignores non-volume");
+    assert_eq!(splits_for(&conn, 999_999), Ok(None), "absent pair");
+    assert_eq!(splits_for(&conn, p1), Ok(Some(vec![p1, p3, p2])));
+    assert_eq!(
+        splits_for(&conn, p2),
+        Ok(Some(vec![p2, p1, p3])),
+        "requested pair is always first, rest sorted"
+    );
+
+    let to_split = splits_for(&conn, p1).expect("splits_for").expect("some");
+    assert_eq!(
+        set_state(&conn, &to_split, matches::State::Split, Some(4)),
+        Ok(3)
+    );
+    for id in [p1, p2, p3] {
+        let (state, by, _, group) = split_row(&conn, id);
+        assert_eq!((state.as_str(), by, group), ("split", Some(4), Some(p1)));
+    }
+    assert_eq!(split_row(&conn, p_other).0, "scored");
+
+    let readable_ids: Vec<i64> = readable(&conn)
+        .expect("readable")
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for id in [p1, p2, p3] {
+        assert!(!readable_ids.contains(&id), "pair {id} is excluded");
+    }
+    assert!(readable_ids.contains(&p_other));
+
+    let group_ids = split_together(&conn, p2).expect("split_together");
+    assert_eq!(group_ids, vec![p1, p3, p2]);
+    assert_eq!(split_together(&conn, p_other), Ok(vec![p_other]));
+
+    assert_eq!(
+        set_state(&conn, &group_ids, matches::State::Scored, None),
+        Ok(3)
+    );
+    for id in [p1, p2, p3] {
+        assert_eq!(
+            split_row(&conn, id),
+            ("scored".to_owned(), None, None, None)
+        );
+    }
+    let restored_ids: Vec<i64> = readable(&conn)
+        .expect("readable")
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for id in [p1, p2, p3] {
+        assert!(restored_ids.contains(&id), "pair {id} is restored");
+    }
+}
+
+#[test]
+fn kept_apart_for_work_reports_split_on_both_volume_and_chapter_works() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_user(&conn, 4, "admin");
+    let alpha = plant_series(&conn, "Alpha", Some("Alpha Display"));
+    let beta = plant_series(&conn, "Beta", None);
+
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(alpha), Some(1.0), None, false);
+    let raw1 = plant_edition(&conn, vol1, "raw");
+    plant_member(&conn, raw1, 0, "Alpha/Alpha v01.cbz", "v1", Some(false));
+    plant_spare(
+        &conn,
+        raw1,
+        0,
+        "Alpha/Alpha v01 [alt].cbz",
+        "v1-spare",
+        "name",
+        Some(false),
+    );
+
+    let range_vol = plant_work_with(&conn, "beta-2-4", Some(beta), Some(2.0), Some(4.0), false);
+    let raw_range = plant_edition(&conn, range_vol, "raw");
+    plant_member(
+        &conn,
+        raw_range,
+        0,
+        "Beta/Beta v02-04.cbz",
+        "v-range",
+        Some(false),
+    );
+
+    let entry = plant_work_with(&conn, "alpha-chapters", Some(alpha), None, None, true);
+    let fan = plant_edition(&conn, entry, "fan");
+    plant_member(&conn, fan, 0, "Alpha/Alpha c001 [A].cbz", "c-a", Some(true));
+    plant_spare(
+        &conn,
+        fan,
+        0,
+        "Alpha/Alpha c001 [B].cbz",
+        "c-b",
+        "name",
+        Some(true),
+    );
+
+    let mark = a_mark(VERSION, 3);
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v1", 0.95),
+            a_pair(Kind::Volume, "c-a", "v1-spare", 0.93),
+            a_pair(Kind::Volume, "c-a", "v-range", 0.94),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.80),
+        ],
+        &["v1", "v1-spare", "v-range"],
+        &mark,
+    )
+    .expect("stores c-a");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::Volume, "c-b", "v1", 0.92)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-b");
+    store(
+        &conn,
+        "c-gone",
+        &[a_pair(Kind::Volume, "c-gone", "v1", 0.95)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores orphaned c-gone");
+
+    let p1 = pair_id_of(&conn, "c-a", "v1");
+    let p_range = pair_id_of(&conn, "c-a", "v-range");
+    let p_orphan = pair_id_of(&conn, "c-gone", "v1");
+
+    let group = splits_for(&conn, p1).expect("splits_for").expect("some");
+    assert_eq!(group.len(), 3);
+    set_state(&conn, &group, matches::State::Split, Some(4)).expect("splits group");
+    set_state(&conn, &[p_range], matches::State::Split, Some(4)).expect("splits range");
+    set_state(&conn, &[p_orphan], matches::State::Split, Some(4)).expect("splits orphan");
+
+    assert_eq!(
+        kept_apart_for_work(&conn, vol1),
+        Ok(vec![KeptChapterApart {
+            id: p1,
+            split: p1,
+            chapter_sha256: "c-a".to_owned(),
+            chapter_path: Some("Alpha/Alpha c001 [A].cbz".to_owned()),
+            series: "Alpha Display".to_owned(),
+            volume: None,
+            volume_end: None,
+            slug: "alpha-chapters".to_owned(),
+            is_volume_side: true,
+        }]),
+        "volume side collapses the 3-pair split group and omits orphaned chapters"
+    );
+
+    assert_eq!(
+        kept_apart_for_work(&conn, entry),
+        Ok(vec![
+            KeptChapterApart {
+                id: p1,
+                split: p1,
+                chapter_sha256: "c-a".to_owned(),
+                chapter_path: Some("Alpha/Alpha c001 [A].cbz".to_owned()),
+                series: "Alpha Display".to_owned(),
+                volume: Some(1.0),
+                volume_end: None,
+                slug: "alpha-1".to_owned(),
+                is_volume_side: false,
+            },
+            KeptChapterApart {
+                id: p_range,
+                split: p_range,
+                chapter_sha256: "c-a".to_owned(),
+                chapter_path: Some("Alpha/Alpha c001 [A].cbz".to_owned()),
+                series: "Beta".to_owned(),
+                volume: Some(2.0),
+                volume_end: Some(4.0),
+                slug: "beta-2-4".to_owned(),
+                is_volume_side: false,
+            },
+        ]),
+        "chapter side names each counterpart volume work and collapses the split group"
+    );
+}
+
+#[test]
+fn splits_for_handles_placed_followers_transitive_links_and_declared_mismatch() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let series = plant_series(&conn, "Alpha", None);
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol1, "raw");
+    plant_member(&conn, raw, 0, "Alpha/Alpha v01.cbz", "v1", Some(false));
+    let fan = plant_edition(&conn, vol1, "fan");
+    // Follower `c-b` is shown inside `vol1`; anchor `c-a` sits behind it as a spare.
+    plant_member(&conn, fan, 0, "Alpha/Alpha c001 [B].cbz", "c-b", Some(true));
+    plant_spare(
+        &conn,
+        fan,
+        0,
+        "Alpha/Alpha c001 [A].cbz",
+        "c-a",
+        "name",
+        Some(true),
+    );
+
+    let entry = plant_work_with(&conn, "alpha-chapters", Some(series), None, None, true);
+    let entry_fan = plant_edition(&conn, entry, "fan");
+    // Transitive copy `c-c` in entry, plus `c-hand` whose filename says c001 but
+    // hand declaration moved to chapter 9 (different Place -> excluded).
+    plant_member(
+        &conn,
+        entry_fan,
+        0,
+        "Alpha/Alpha c001 [C].cbz",
+        "c-c",
+        Some(true),
+    );
+    plant_member(
+        &conn,
+        entry_fan,
+        1,
+        "Alpha/Alpha c001 [H].cbz",
+        "c-hand",
+        Some(true),
+    );
+    conn.execute(
+        "UPDATE member SET chapter_declared = 9.0, chapter_source = 'hand' WHERE sha256 = 'c-hand'",
+        [],
+    )
+    .expect("sets hand chapter number");
+
+    let mark = a_mark(VERSION, 3);
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v1", 0.95),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.80),
+            a_pair(Kind::SameNumber, "c-a", "c-hand", 0.85),
+        ],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-a");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::SameNumber, "c-b", "c-c", 0.80)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-b (no direct volume pair)");
+    store(
+        &conn,
+        "c-c",
+        &[a_pair(Kind::Volume, "c-c", "v1", 0.94)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-c");
+    store(
+        &conn,
+        "c-hand",
+        &[a_pair(Kind::Volume, "c-hand", "v1", 0.96)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-hand");
+
+    let p1 = pair_id_of(&conn, "c-a", "v1");
+    let p_c = pair_id_of(&conn, "c-c", "v1");
+
+    assert_eq!(
+        splits_for(&conn, p1),
+        Ok(Some(vec![p1, p_c])),
+        "placed follower c-b bridges c-a to transitive c-c, while c-hand (Place 9) is excluded"
+    );
+}
+
+#[test]
+fn splits_for_resolves_chapter_ranges_and_non_numbered_titles() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let mark = a_mark(VERSION, 3);
+
+    // Non-numbered title (`Final Chapter` has chapter_number == None) must read the
+    // whole filename (`Chapter 2`), not skip past `Final Chapter` to `c005`.
+    let non_num = plant_series(&conn, "Final Chapter", None);
+    let vol_a = plant_work_with(
+        &conn,
+        "final-chapter-1",
+        Some(non_num),
+        Some(1.0),
+        None,
+        false,
+    );
+    let raw_a = plant_edition(&conn, vol_a, "raw");
+    plant_member(
+        &conn,
+        raw_a,
+        0,
+        "Final Chapter/Final Chapter v01.cbz",
+        "va",
+        Some(false),
+    );
+    let entry_a = plant_work_with(
+        &conn,
+        "final-chapter-chapters",
+        Some(non_num),
+        None,
+        None,
+        true,
+    );
+    let fan_a = plant_edition(&conn, entry_a, "fan");
+    plant_member(
+        &conn,
+        fan_a,
+        0,
+        "Final Chapter/Final Chapter 2 - c005.cbz",
+        "fc-a",
+        Some(true),
+    );
+    plant_spare(
+        &conn,
+        fan_a,
+        0,
+        "Final Chapter/Final Chapter c002.cbz",
+        "fc-b",
+        "name",
+        Some(true),
+    );
+
+    // Title containing a chapter phrase (`86 Chapter 1`) followed by a chapter range
+    // (`Ch. 3-5`) must skip the title so the range matches another `Ch. 3-5` copy.
+    let num_title = plant_series(&conn, "86 Chapter 1", None);
+    let vol_b = plant_work_with(&conn, "86-1", Some(num_title), Some(1.0), None, false);
+    let raw_b = plant_edition(&conn, vol_b, "raw");
+    plant_member(&conn, raw_b, 0, "86/86 v01.cbz", "vb", Some(false));
+    let entry_b = plant_work_with(&conn, "86-chapters", Some(num_title), None, None, true);
+    let fan_b = plant_edition(&conn, entry_b, "fan");
+    plant_member(
+        &conn,
+        fan_b,
+        0,
+        "86/86 Chapter 1 - Ch. 3-5 [A].cbz",
+        "rng-a",
+        Some(true),
+    );
+    plant_spare(
+        &conn,
+        fan_b,
+        0,
+        "86/Bonus Ch. 3-5 [B].cbz",
+        "rng-b",
+        "name",
+        Some(true),
+    );
+
+    store(
+        &conn,
+        "fc-a",
+        &[
+            a_pair(Kind::Volume, "fc-a", "va", 0.95),
+            a_pair(Kind::SameNumber, "fc-a", "fc-b", 0.85),
+        ],
+        &["va"],
+        &mark,
+    )
+    .expect("stores fc-a");
+    store(
+        &conn,
+        "fc-b",
+        &[a_pair(Kind::Volume, "fc-b", "va", 0.94)],
+        &["va"],
+        &mark,
+    )
+    .expect("stores fc-b");
+    store(
+        &conn,
+        "rng-a",
+        &[
+            a_pair(Kind::Volume, "rng-a", "vb", 0.95),
+            a_pair(Kind::SameNumber, "rng-a", "rng-b", 0.85),
+        ],
+        &["vb"],
+        &mark,
+    )
+    .expect("stores rng-a");
+    store(
+        &conn,
+        "rng-b",
+        &[a_pair(Kind::Volume, "rng-b", "vb", 0.94)],
+        &["vb"],
+        &mark,
+    )
+    .expect("stores rng-b");
+
+    let p_fc_a = pair_id_of(&conn, "fc-a", "va");
+    let p_fc_b = pair_id_of(&conn, "fc-b", "va");
+    assert_eq!(
+        splits_for(&conn, p_fc_a),
+        Ok(Some(vec![p_fc_a, p_fc_b])),
+        "non-numbered title reads whole filename (Chapter 2) to link with fc-b"
+    );
+
+    let p_rng_a = pair_id_of(&conn, "rng-a", "vb");
+    let p_rng_b = pair_id_of(&conn, "rng-b", "vb");
+    assert_eq!(
+        splits_for(&conn, p_rng_a),
+        Ok(Some(vec![p_rng_a, p_rng_b])),
+        "numbered title skips to trailing chapter range (Ch. 3-5) to link with rng-b"
+    );
+}
+
+#[test]
+fn splits_for_does_not_link_chapters_in_disjoint_matching_libraries() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_a = plant_matching_root(&conn, "LibA", "/lib-a");
+    let root_b = plant_matching_root(&conn, "LibB", "/lib-b");
+
+    let series = plant_series(&conn, "Alpha", None);
+    let vol = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol, "raw");
+    plant_member_in(
+        &conn,
+        raw,
+        0,
+        "Alpha/Alpha v01.cbz",
+        "v1-shared",
+        Some(false),
+        Some(root_a),
+    );
+    let member_id: i64 = conn
+        .query_row(
+            "SELECT id FROM member WHERE sha256 = 'v1-shared'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finds volume member");
+    conn.execute(
+        "INSERT INTO member_root (member_id, root_id) VALUES (?1, ?2)",
+        rusqlite::params![member_id, root_b],
+    )
+    .expect("volume member reached by both libraries");
+
+    let entry_a = plant_work_with(&conn, "alpha-chapters-a", Some(series), None, None, true);
+    let fan_a = plant_edition(&conn, entry_a, "fan-a");
+    plant_member_in(
+        &conn,
+        fan_a,
+        0,
+        "Alpha/Alpha c001 [A].cbz",
+        "c-a",
+        Some(true),
+        Some(root_a),
+    );
+
+    let entry_b = plant_work_with(&conn, "alpha-chapters-b", Some(series), None, None, true);
+    let fan_b = plant_edition(&conn, entry_b, "fan-b");
+    plant_member_in(
+        &conn,
+        fan_b,
+        0,
+        "Alpha/Alpha c001 [B].cbz",
+        "c-b",
+        Some(true),
+        Some(root_b),
+    );
+
+    let mark = a_mark(VERSION, 3);
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v1-shared", 0.95),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.85),
+        ],
+        &["v1-shared"],
+        &mark,
+    )
+    .expect("stores c-a");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::Volume, "c-b", "v1-shared", 0.94)],
+        &["v1-shared"],
+        &mark,
+    )
+    .expect("stores c-b");
+
+    let p_a = pair_id_of(&conn, "c-a", "v1-shared");
+    let p_b = pair_id_of(&conn, "c-b", "v1-shared");
+    assert_eq!(
+        splits_for(&conn, p_a),
+        Ok(Some(vec![p_a])),
+        "disjoint matching-on libraries must not split c-b when splitting c-a"
+    );
+    assert_eq!(
+        splits_for(&conn, p_b),
+        Ok(Some(vec![p_b])),
+        "disjoint matching-on libraries must not split c-a when splitting c-b"
+    );
+
+    // Once both chapters share a matching-on library, the same_number pair links them.
+    let lib_a: i64 = conn
+        .query_row("SELECT id FROM library WHERE name = 'LibA'", [], |r| {
+            r.get(0)
+        })
+        .expect("finds LibA");
+    conn.execute(
+        "INSERT INTO library_root (library_id, root_id) VALUES (?1, ?2)",
+        rusqlite::params![lib_a, root_b],
+    )
+    .expect("links root_b into LibA");
+    assert_eq!(
+        splits_for(&conn, p_a),
+        Ok(Some(vec![p_a, p_b])),
+        "sharing a matching-on library links the same_number copy set"
+    );
+}

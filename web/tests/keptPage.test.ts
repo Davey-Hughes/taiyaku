@@ -102,6 +102,8 @@ describe('arrive', () => {
   it.each([
     ['/series/7?edition=en', true],
     ['/series/7?edition=en', false],
+    ['/works/v1', true],
+    ['/works/v1', false],
     ['/', false],
     ['/?q=kaguya', false],
   ])(
@@ -414,6 +416,7 @@ describe('buildPage', () => {
   it.each([
     [BUILT_AT, '/series/7', '?edition=en&library=2'],
     ['/series/7', '/series/7', ''],
+    ['/works/bisque%20%E2%99%A1', '/works/bisque%20%E2%99%A1', ''],
   ])(
     'G2: builds the page pending hidden, at its whole address %s',
     (address, pathname, search) => {

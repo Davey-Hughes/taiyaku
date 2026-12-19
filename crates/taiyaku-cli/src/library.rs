@@ -929,7 +929,7 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 ///
 /// `series`/`works`/`editions`/`members` print unconditionally — a library that genuinely
 /// derived nothing is exactly as informative a zero as any other.
-/// `chapters_in_entries`, `chapters_by_pages`, `chapters_by_name` and `tachidesk_thumbnails`
+/// `chapters_in_entries`, `chapters_by_pages`, `chapters_by_hand`, `chapters_by_name` and `tachidesk_thumbnails`
 /// print only when non-zero, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`,
 /// `rekeyed`, `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
 /// `dropped_page_flags`, `dropped_alignments`, `unrecognised_kinds`, `emptied_works` and
@@ -990,6 +990,13 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
             line,
             ", {} chapters placed in a volume by their pages",
             report.chapters_by_pages
+        );
+    }
+    if report.chapters_by_hand > 0 {
+        let _ = write!(
+            line,
+            ", {} chapters placed in a volume by hand",
+            report.chapters_by_hand
         );
     }
     if report.chapters_by_name > 0 {

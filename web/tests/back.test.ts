@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { countsAsInput, destination, rewritesAtAnswer } from '../src/back'
+import {
+  CAME_FROM,
+  countsAsInput,
+  destination,
+  isFromWork,
+  rewritesAtAnswer,
+} from '../src/back'
 
 /**
  * What each address is called by a way back to it: the word its button
@@ -15,6 +21,8 @@ describe('destination', () => {
     ['/?library=2&show=unread&sort=added', 'Library', 'the library'],
     ['/series/7', 'Series', 'the series'],
     ['/series/7?library=2', 'Series', 'the series'],
+    ['/works/frieren-v01', 'Work', 'the work'],
+    ['/works', 'Back', ''],
     ['/read/kaguya-v01', 'Book', 'the book'],
     ['/book/harry-potter-1', 'Book', 'the book'],
     ['/proposals', 'Proposals', 'Proposals'],
@@ -84,5 +92,15 @@ describe('rewritesAtAnswer', () => {
     ['drawn just under 5 s ago', true, active, CHROME, 4999],
   ])('%s: %s', (_, at, activation, userAgent, drawnFor) => {
     expect(rewritesAtAnswer(activation, userAgent, drawnFor)).toBe(at)
+  })
+})
+
+describe('isFromWork', () => {
+  it('recognizes entries opened from /works/:slug via CAME_FROM state', () => {
+    expect(isFromWork('missing', { [CAME_FROM]: '/works/frieren-v01' })).toBe(
+      true,
+    )
+    expect(isFromWork('missing', { [CAME_FROM]: '/series/7' })).toBe(false)
+    expect(isFromWork('missing', null)).toBe(false)
   })
 })

@@ -10,14 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rusqlite::Connection;
 
 use super::{Candidate, DeriveReport, Group, GroupKey, Mode, joins, page_order};
-use crate::copies::{How, ShownBy};
+use crate::copies::{How, ShownBy, tall_enough};
 use crate::matches::{BAR, State};
 use crate::progress::Watch;
-
-/// How far below the tallest copy's page height, as a fraction of it, a copy
-/// still ties on height: two scans of one source differ by a few pixels, and
-/// that must not outrank a copy holding more of the pages.
-pub(super) const HEIGHT_MARGIN: f64 = 0.03;
 
 /// A file whose pages its edition shows through another file.
 pub(super) struct Spare {
@@ -938,12 +933,7 @@ fn order_of(
             automatic: None,
         });
     };
-    let mut left: Vec<usize> = (0..facts.len()).filter(|&copy| copy != picked).collect();
-    let mut order = vec![picked];
-    while let Some(next) = best(&facts, &left, by_height) {
-        order.push(next);
-        left.retain(|&copy| copy != next);
-    }
+    let order = by_steps_starting(&facts, Some(picked), by_height);
     // A pick reads no height, so a paused copy measured later cannot move it:
     // the hold in [`unpicked_order`] is for an order that would change once
     // it is measured.
@@ -970,8 +960,15 @@ fn order_of(
 /// The copies of `facts` in the order of §3's steps after the pick, each
 /// ordering only what the steps before it left tied.
 fn by_steps(facts: &[Facts<'_>], by_height: bool) -> Vec<usize> {
-    let mut left: Vec<usize> = (0..facts.len()).collect();
-    let mut order = Vec::new();
+    by_steps_starting(facts, None, by_height)
+}
+
+/// Order `facts` by §3's steps, placing `first` ahead of the rest when picked.
+fn by_steps_starting(facts: &[Facts<'_>], first: Option<usize>, by_height: bool) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..facts.len())
+        .filter(|&copy| Some(copy) != first)
+        .collect();
+    let mut order: Vec<usize> = first.into_iter().collect();
     while let Some(next) = best(facts, &left, by_height) {
         order.push(next);
         left.retain(|&copy| copy != next);
@@ -988,9 +985,9 @@ pub(super) struct ChapterOrder {
     pub waits: bool,
 }
 
-/// Order chapter copies by the height, page count and name steps. A chapter
-/// copy cannot be picked by hand. While a paused copy's height is unknown,
-/// keep the copy the store shows (O320).
+/// Order chapter copies by hand pick first, then height, page count and name.
+/// While unpicked and a paused copy's height is unknown, keep the copy the
+/// store shows (O320).
 ///
 /// # Errors
 ///
@@ -1006,13 +1003,22 @@ pub(super) fn chapter_copy_order(
         .iter()
         .map(|copy| facts_of(candidates, copy, &reading.known, reading.frozen))
         .collect();
-    let mut order = by_steps(&facts, true);
-    if waits_on_a_pause(&facts)
-        && let Some(shown) = shown_chapter_copy(conn, key, &facts)?
-    {
-        order.retain(|&copy| copy != shown);
-        order.insert(0, shown);
-    }
+    let picked = (0..facts.len())
+        .filter_map(|copy| facts[copy].pick.map(|id| (id, copy)))
+        .max()
+        .map(|(_, copy)| copy);
+    let order = if let Some(picked) = picked {
+        by_steps_starting(&facts, Some(picked), true)
+    } else {
+        let mut order = by_steps(&facts, true);
+        if waits_on_a_pause(&facts)
+            && let Some(shown) = shown_chapter_copy(conn, key, &facts)?
+        {
+            order.retain(|&copy| copy != shown);
+            order.insert(0, shown);
+        }
+        order
+    };
     let mut shown_beside = Vec::new();
     if let [shown, rest @ ..] = order.as_slice() {
         shown_beside.extend(rest.iter().copied().filter(|&copy| {
@@ -1021,7 +1027,7 @@ pub(super) fn chapter_copy_order(
                 .spare(candidates, &copies[*shown], &copies[copy])
         }));
     }
-    let waits = waits_on_height(candidates, copies, &reading.known, reading.frozen, false);
+    let waits = waits_on_height(candidates, copies, &reading.known, reading.frozen, true);
     Ok(ChapterOrder {
         order,
         shown_beside,
@@ -1120,15 +1126,6 @@ fn best(facts: &[Facts<'_>], among: &[usize], by_height: bool) -> Option<usize> 
     eligible
         .filter(|copy| tall(copy) && Some(facts[*copy].pages) == most)
         .min_by(|&a, &b| by_name(&facts[a], &facts[b]))
-}
-
-fn tall_enough(height: Option<u32>, tallest: Option<u32>) -> bool {
-    match (height, tallest) {
-        (Some(height), Some(tallest)) => {
-            f64::from(tallest.saturating_sub(height)) <= f64::from(tallest) * HEIGHT_MARGIN
-        }
-        _ => true,
-    }
 }
 
 fn by_name(a: &Facts<'_>, b: &Facts<'_>) -> Ordering {

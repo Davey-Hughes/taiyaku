@@ -1,9 +1,13 @@
 use std::collections::BTreeSet;
 
 use taiyaku_core::{Direction, PageHash, PageRange, Run, Slot, expand};
+use taiyaku_library::chapter_matches::{COPY_BAR, IN_VOLUME_BAR, Kind};
 
-use super::{CHAPTER_LEADERS, ChapterEntry, leaders, volume_pages, volumes_seen};
-use crate::volume_match::Entry;
+use super::{
+    CHAPTER_LEADERS, ChapterEntry, ChapterScored, MAX_BRIDGE_GAP_A, MAX_BRIDGE_GAP_B, leaders,
+    score_chapter, volume_pages, volumes_seen,
+};
+use crate::volume_match::{Entry, Scored};
 
 /// `n` hashes fixed by `seed`, by xorshift, so two fixtures share a page
 /// only where a test puts the same hash in both.
@@ -124,10 +128,10 @@ fn paired(a: (u32, u32), b: (u32, u32)) -> Run {
 }
 
 /// The volume's page 2 is a spread split into two slots, so from page 3 on a
-/// page's slot is one more than its number. As B, the volume's slots 8 to 13
-/// and 15 to 20 are paired by long runs, pages 7 to 12 and 14 to 19, and its
-/// pages 1 and 2 by a run of three before them, too short to count. As A, a
-/// run of three, then slots 8 to 13 and a run of exactly four, 15 to 18.
+/// page's slot is one more than its number. `runs` are the accepted runs from
+/// `score_chapter`: as B, the volume's slots 8 to 13 and 15 to 20 map to pages
+/// 7 to 12 and 14 to 19; as A, slots 8 to 13 and 15 to 18 map to pages 7 to
+/// 17; a gap run alone yields `None`.
 #[test]
 fn volume_pages_name_pages_not_slots() {
     let mut wide = [false; 20];
@@ -136,7 +140,6 @@ fn volume_pages_name_pages_not_slots() {
     assert_eq!(table.len(), 21);
 
     let chapter_first = [
-        paired((0, 2), (1, 3)),
         Run::gap(PageRange::new(3, 4)),
         paired((5, 10), (8, 13)),
         paired((11, 16), (15, 20)),
@@ -147,7 +150,6 @@ fn volume_pages_name_pages_not_slots() {
     );
 
     let volume_first = [
-        paired((4, 6), (0, 2)),
         paired((8, 13), (3, 8)),
         Run::gap(PageRange::new(14, 14)),
         paired((15, 18), (10, 13)),
@@ -157,7 +159,216 @@ fn volume_pages_name_pages_not_slots() {
         Some((7, 17))
     );
 
-    assert_eq!(volume_pages(&chapter_first[..2], false, (&table, 20)), None);
+    assert_eq!(volume_pages(&chapter_first[..1], false, (&table, 20)), None);
+    assert_eq!(volume_pages(&[], false, (&table, 20)), None);
+}
+
+/// Accepted short runs bridged by [`score_chapter`] (such as a chapter's first
+/// page split by inserted volume front matter) are included in the returned
+/// volume page span.
+#[test]
+fn volume_pages_includes_bridged_short_runs() {
+    let table = expand(&[false; 20], Direction::RightToLeft);
+    let accepted = [
+        paired((0, 0), (1, 1)),
+        paired((1, 3), (4, 6)),
+        paired((4, 13), (8, 17)),
+    ];
+    assert_eq!(volume_pages(&accepted, false, (&table, 20)), Some((1, 17)));
+}
+
+fn scored_with(a_slots: u32, runs: Vec<Run>) -> Scored {
+    Scored {
+        v: 0.0,
+        c: 0.0,
+        long_paired: 0,
+        a_slots,
+        b_slots: 190,
+        span_b: 0,
+        runs,
+        floor: Some(0.6),
+        swapped: false,
+    }
+}
+
+/// A 38-slot chapter split `1 + 3 + 34` by two inserted volume pages and one
+/// inserted volume page bridges outward across both gaps (`gap_b = 1` then
+/// `gap_b = 2`), keeping `c >= IN_VOLUME_BAR` and accepting all three runs.
+#[test]
+fn score_chapter_bridges_tight_front_matter_runs_like_frieren_c001() {
+    let runs = vec![
+        paired((0, 0), (0, 0)),
+        paired((1, 3), (3, 5)),
+        paired((4, 37), (7, 40)),
+    ];
+    let scored = scored_with(38, runs.clone());
+    let got = score_chapter(&scored, Kind::Volume);
+    let expected_c = (38.0_f64 / 38.0) * (38.0_f64 / 41.0);
+    assert_eq!(got.long_paired, 38);
+    assert_eq!(got.span_b, 41);
+    assert_eq!(got.c.to_bits(), expected_c.to_bits());
+    assert!(got.c >= IN_VOLUME_BAR, "bridged C crosses bar: {}", got.c);
+    assert_eq!(got.runs, runs);
+}
+
+/// An isolated length-1 stray match 50 slots away in the volume is dropped from
+/// accepted runs and excluded from `long_paired` and `span_b`.
+#[test]
+fn score_chapter_drops_isolated_length_one_stray_runs() {
+    let story = paired((0, 17), (10, 27));
+    let stray = paired((19, 19), (77, 77));
+    let scored = scored_with(
+        20,
+        vec![story.clone(), Run::gap(PageRange::new(18, 18)), stray],
+    );
+    let got = score_chapter(&scored, Kind::Volume);
+    assert_eq!(got.long_paired, 18);
+    assert_eq!(got.span_b, 18);
+    assert_eq!(got.runs, vec![story]);
+}
+
+/// Short runs exceeding `MAX_BRIDGE_GAP_B` (both interior and outer) or
+/// `MAX_BRIDGE_GAP_A` are not bridged even when absorbing them raises `C`.
+#[test]
+fn score_chapter_refuses_short_run_past_gap_bound() {
+    // Interior short run with gap_b = MAX_BRIDGE_GAP_B + 1 on both sides.
+    let left = paired((0, 9), (0, 9));
+    let mid = paired(
+        (10, 11),
+        (10 + MAX_BRIDGE_GAP_B + 1, 11 + MAX_BRIDGE_GAP_B + 1),
+    );
+    let right_b = 11 + MAX_BRIDGE_GAP_B + 1 + MAX_BRIDGE_GAP_B + 2;
+    let right = paired((12, 21), (right_b, right_b + 9));
+    let interior = score_chapter(
+        &scored_with(22, vec![left.clone(), mid, right.clone()]),
+        Kind::Volume,
+    );
+    assert_eq!(interior.long_paired, 20);
+    assert_eq!(interior.runs, vec![left, right]);
+
+    // Outer short run with gap_b = MAX_BRIDGE_GAP_B + 1 where c_next > base_c.
+    let seed_a = paired((0, 4), (0, 4));
+    let seed_b = paired((8, 12), (25, 29));
+    let expected_seeds = vec![seed_a.clone(), seed_b.clone()];
+    let outer_start = 29 + MAX_BRIDGE_GAP_B + 2;
+    let outer = paired((13, 15), (outer_start, outer_start + 2));
+    let outer_scored = score_chapter(
+        &scored_with(16, vec![seed_a.clone(), seed_b.clone(), outer]),
+        Kind::Volume,
+    );
+    assert_eq!(outer_scored.long_paired, 10);
+    assert_eq!(outer_scored.span_b, 30);
+    assert_eq!(outer_scored.runs, expected_seeds);
+
+    // Outer short run with gap_a = MAX_BRIDGE_GAP_A + 1 where c_next > base_c.
+    let gap_a_run = paired(
+        (12 + MAX_BRIDGE_GAP_A + 2, 14 + MAX_BRIDGE_GAP_A + 2),
+        (30, 32),
+    );
+    let gap_a_scored = score_chapter(
+        &scored_with(17, vec![seed_a, seed_b, gap_a_run]),
+        Kind::Volume,
+    );
+    assert_eq!(gap_a_scored.long_paired, 10);
+    assert_eq!(gap_a_scored.span_b, 30);
+    assert_eq!(gap_a_scored.runs, expected_seeds);
+}
+
+/// An outer short run within the gap bounds whose volume gap widens `span_b`
+/// enough to push `C` below `base_c` is rejected, even at a positive volume
+/// offset (`first_b > 0`) and on the exact `+ 1` span boundary.
+#[test]
+fn score_chapter_refuses_outer_short_run_that_lowers_c() {
+    let main = paired((0, 17), (0, 17));
+    let outer = paired(
+        (18, 18),
+        (17 + MAX_BRIDGE_GAP_B + 1, 17 + MAX_BRIDGE_GAP_B + 1),
+    );
+    let got = score_chapter(&scored_with(20, vec![main.clone(), outer]), Kind::Volume);
+    assert_eq!(got.long_paired, 18);
+    assert_eq!(got.span_b, 18);
+    assert_eq!(got.c.to_bits(), (18.0_f64 / 20.0).to_bits());
+    assert_eq!(got.runs, vec![main]);
+
+    // Seed at volume pages 20..=29 (base_c = (10/12)*(10/10) = 0.8333) plus a
+    // trailing 1-page run at 32 (c_next = (11/12)*(11/13) = 0.7756 < base_c),
+    // where dropping `+ 1` on `next_span` or flipping `-` on `base_c` would accept it.
+    let offset_seed = paired((0, 9), (20, 29));
+    let near_tie = paired((10, 10), (32, 32));
+    let offset_got = score_chapter(
+        &scored_with(12, vec![offset_seed.clone(), near_tie]),
+        Kind::Volume,
+    );
+    assert_eq!(offset_got.long_paired, 10);
+    assert_eq!(offset_got.span_b, 10);
+    assert_eq!(offset_got.runs, vec![offset_seed]);
+}
+
+/// A trailing short run after an accepted seed bridges via the preceding accepted
+/// run, and is kept when `c_next >= base_c` on the exact `last_b - first_b + 1` span.
+#[test]
+fn score_chapter_bridges_trailing_short_run_after_seed() {
+    let seed = paired((0, 7), (10, 17));
+    let trailing = paired((8, 9), (19, 20));
+    let got = score_chapter(
+        &scored_with(10, vec![seed.clone(), trailing.clone()]),
+        Kind::Volume,
+    );
+    let expected_c = (10.0_f64 / 10.0) * (10.0_f64 / 11.0);
+    assert_eq!(got.long_paired, 10);
+    assert_eq!(got.span_b, 11);
+    assert_eq!(got.c.to_bits(), expected_c.to_bits());
+    assert_eq!(got.runs, vec![seed, trailing]);
+}
+
+/// Pairs with only short runs (`< LONG_RUN`) yield zero score and empty runs.
+#[test]
+fn score_chapter_returns_zero_without_a_long_run() {
+    let scored = scored_with(
+        7,
+        vec![
+            paired((0, 0), (0, 0)),
+            paired((1, 3), (2, 4)),
+            paired((4, 6), (6, 8)),
+        ],
+    );
+    let empty = ChapterScored {
+        c: 0.0,
+        long_paired: 0,
+        span_b: 0,
+        runs: Vec::new(),
+    };
+    assert_eq!(score_chapter(&scored, Kind::Volume), empty);
+    assert_eq!(score_chapter(&scored, Kind::SameNumber), empty);
+}
+
+/// Same-number chapter pairs never bridge short runs (so noisy interior
+/// chains cannot cross `COPY_BAR`), while `< LONG_RUN` runs are still omitted
+/// from accepted runs.
+#[test]
+fn score_chapter_does_not_bridge_same_number_pairs_while_omitting_short_runs() {
+    let head = paired((0, 3), (0, 3));
+    let tail = paired((12, 16), (15, 19));
+    let runs = vec![
+        head.clone(),
+        paired((4, 4), (5, 5)),
+        paired((5, 6), (7, 8)),
+        paired((7, 8), (10, 11)),
+        paired((10, 11), (12, 13)),
+        tail.clone(),
+        paired((18, 19), (20, 21)),
+    ];
+    let got = score_chapter(&scored_with(20, runs), Kind::SameNumber);
+    let expected_c = (9.0_f64 / 20.0) * (9.0_f64 / 20.0);
+    assert_eq!(got.long_paired, 9);
+    assert_eq!(got.span_b, 20);
+    assert_eq!(got.c.to_bits(), expected_c.to_bits());
+    assert!(
+        got.c < COPY_BAR,
+        "unbridged copy stays below COPY_BAR: {}",
+        got.c
+    );
+    assert_eq!(got.runs, vec![head, tail]);
 }
 
 /// The volume's page 8 is a strip run of three entries, 8 to 10, read as one

@@ -17,36 +17,24 @@ import {
 /**
  * The state of the panel `SeriesGrid` opens on the books among `tiles`,
  * drawn for `library`, held by the page that draws the grid: Library draws
- * it anew at a search and a load while the page stays, and a press out, the
- * choice held behind it and a refusal landing later stay with the page.
- * `drawn`, `onLateRefusal` and `onDetailChanged` are `PanelScreen`'s, but
- * `onLateRefusal` is required here: `SeriesGrid` draws no `late` of its
- * own, so a refusal landing once its panel has closed is said only where the
- * caller says it, and a caller leaving it out would drop it unsaid.
+ * it anew at a search and a load while the page stays, and a press out and
+ * the choice held behind it stay with the page.
  */
 export function useGridPanel({
   tiles,
   library,
   drawn,
-  onLateRefusal,
   onDetailChanged,
   coverWrites,
 }: {
   tiles: readonly Tile[]
   library: number | undefined
   drawn?: unknown
-  onLateRefusal: (sentence: string) => void
   onDetailChanged?: PanelScreen['onDetailChanged']
   coverWrites?: PanelScreen['coverWrites']
 }): PanelState {
   const prefs = useBrowsePrefs()
   const { panel } = prefs
-  // The same array until `tiles` changes: the panel reads a new one as a
-  // new answer (`PanelScreen.works`).
-  const books = useMemo(
-    () => tiles.flatMap((t) => (t.kind === 'book' ? [t.work] : [])),
-    [tiles],
-  )
   const apart = keepsApart(prefs)
   // Laid again when the arrangement changes as well as the tiles: Together
   // and Apart draw other lists, so the open book's tile and panel are drawn
@@ -54,13 +42,11 @@ export function useGridPanel({
   const laidFor = useMemo(() => [tiles, apart], [tiles, apart])
   return useVolumePanel({
     mode: panel,
-    works: books,
     follow: followTile,
     laidFor,
     backTo: (tile) => tileFocusTarget(panel, tile),
     page: library,
     drawn,
-    onLateRefusal,
     onDetailChanged,
     coverWrites,
   })

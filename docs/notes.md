@@ -42856,3 +42856,123 @@ audit- and probe-discovered edge cases across `CoreModels/PositionSaves.swift`,
   and resending from an open reader (`204`), and `Go-Toubun no Hanayome - v14`
   offline finish (`slot=197`, `knew` omitted -> `204`) + cross-edition `"color"`
   finish offer accepted from `"ja"` (`page=216`, `0` `PUT`s).
+
+## Content matching PR 5e-3a: chapter scorer pass and `/works/:slug` curation (2026-12-17)
+
+Implements the `5e-3a` half of `docs/superpowers/specs/2026-12-17-content-matching-5e-3-design.md`
+(`docs/superpowers/plans/2026-12-17-content-matching-5e-3a.md`): raises
+`CHAPTER_SCORER_VERSION` from `2` to `3` (`crates/taiyaku-serve/src/chapter_match.rs`,
+leaving `volume_match::score` and `SCORER_VERSION = 2` untouched), adds schema
+migration `051_chapter_curation.sql` (`chapter_match` split columns and
+digest-keyed `chapter_placement`), preserves chapter splits across version bumps
+and fixes 5e-1 review M4 (`chapter_matches::replaced`), wires hand placements
+and scoped chapter-copy picks in `derive::placement` and `derive::copy_sets`,
+slims `GET /api/library/works/{slug}` and moves curation payloads to admin-only
+`GET /api/library/works/{slug}/curation` (single-snapshot reads), adds
+chapter split/undo, hand placement/undo, copy asset routes (`/pages/{page}` and
+`/thumb` with `immutable` caching) and SSR seeds for `/series/:id` and
+`/works/:slug`, adds `chapters_by_hand` (`"Chapters placed in a volume by
+hand"`), slims `VolumePanel.tsx` to quick actions plus `"Chapters & copies →"`,
+and adds `/works/:slug` (`WorkCuration.tsx` and `CopyPageInspector.tsx`).
+Closes **O911** and **O914** and adds the **O766** admin escape hatch (`Put in a
+volume…`).
+
+### 5a corpus calibration (`chapter_match::score_chapter`)
+
+Evaluated over all **1,047,470** 5a corpus pairs (`341,898` dev, `705,572`
+held-out; `15,614` pairs with `long_paired > 0` across `3,029` unique members,
+yielding `13,203` gated `Kind::Volume` pairs with `a_slots >= 8` and `194` gated
+`Kind::SameNumber` pairs with `min_slots >= 8` under `taiyaku_core::spread_flags`).
+Evidence retained in
+`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-3a/task1-5a-calibration.txt`.
+
+- **Algorithm and `c_next >= base_c` guard.** `score_chapter` seeds on paired
+  runs with `run.a.len() >= LONG_RUN` (`4`), computing `base_c`. For
+  `Kind::Volume`, it bridges adjacent short runs (`1 <= run.a.len() < 4`)
+  outward to fixpoint whenever `(gap_a <= MAX_BRIDGE_GAP_A, gap_b <=
+  MAX_BRIDGE_GAP_B)` and `c_next >= base_c`, then computes `long_paired`,
+  `span_b`, `c`, and stored `runs` solely from accepted runs (omitting unbridged
+  stray runs). Guarding against `base_c` rather than stepwise `current_c` keeps
+  chained opening splits intact: Frieren `c001` (`38` slots) vs `v01` (`190`
+  slots) pairs as `(0..=0, 0..=0)` (`p00`), `(1..=3, 3..=5)` (`gap_b = 2`), and
+  `(4..=37, 7..=40)` (`gap_b = 1`), moving from `C = 0.894737` (`34/38`) to
+  `0.926829 >= 0.90` (`38/38`, `span_b = 41`), whereas stepwise `c_next >=
+  current_c` would stop at `37/38` (`C = 0.948061`) and drop `p00`.
+- **Why `Kind::SameNumber` does not bridge.** Bridging `Kind::SameNumber` pairs
+  pushed two negative pairs above `COPY_BAR` (`0.566667`): held-out `Ore dake
+  Level Up na Ken c116` vs `Spy x Family c116` (`0.202500 -> 0.736364` at
+  `(1, 4)`, `0.640000` even at `(0, 1)`) and dev `Kaguya-sama v5 c50.5` vs
+  `Go-Toubun c050.5` (`0.416667 -> 0.592593` under stepwise `c_next >=
+  current_c` at `(1, 2..4)`). Unbridged `Kind::SameNumber` omits `< LONG_RUN`
+  runs from stored `runs` with `0` false positives at `COPY_BAR` (max negative
+  unchanged at `0.416667`).
+- **Grid sweep on `Kind::Volume` (`c_next >= base_c`) and chosen bounds
+  `(MAX_BRIDGE_GAP_A = 1, MAX_BRIDGE_GAP_B = 4)`.**
+  `(0, 0)` rescued `+0` positives; `(0, 2)` rescued `+11`; `(1, 2)`, `(1, 3)`,
+  `(1, 4)` and `(1, 5)` each rescued `+27` true positives across `IN_VOLUME_BAR`
+  (`0.90`) with `0` dropped positives, `0` negative false positives `>= 0.90`
+  (highest `Kind::Volume` negative unchanged at `0.750000`, Go-Toubun `c068.5` vs
+  Raw `v03`), and `3` unlabelled held-out Spy × Family extras (`4.4`, `4.8`,
+  `5.2` vs `v01`, `0.880000 -> 0.921600`). `(2, 4)` and `(4, 10)` rescued `+282`
+  positives with `0` false positives and max negative `0.750000`; `(1, 4)` was
+  chosen as the tightest bound covering split front matter, with `(2, 4)` noted
+  for future reference.
+
+### Real-material verification (`CHAPTER_SCORER_VERSION = 3` and live curation)
+
+Run against a disposable hard-linked copy of `/home/davey/temp/manga-test`
+(`3,319` archives across `Volumes`, `Raw`, `Chapters`, `Tachidesk`; source
+`library.db` never opened; evidence in
+`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-3a/`).
+
+- **Fingerprints and match pass (`CHAPTER_SCORER_VERSION = 3`).** All `3,476`
+  fingerprints (`fingerprint::VERSION = 2`) came from `3,436` seeded 5a `fp-cache`
+  prints (verified byte-exact against `taiyaku serve` on Frieren `c001`, Frieren
+  `v01`, Tongari `v09`, Tongari Raw `v09`) plus `40` strip-run / near-strip-run
+  files live-fingerprinted by `taiyaku serve` (`27` with `CONTINUED` strip runs,
+  `13` without). The match pass stored `2,468` `chapter_lookup` rows and
+  `2,116` `volume` + `214` `same_number` `chapter_match` rows at `(2, 3)`
+  (`1,328` placing pairs + `209` copy-link pairs stored).
+- **Placement and alignment improvements (`O914` and Frieren `c001`).** Derive
+  produced `79` series, `850` works, `1,120` editions (vs 5e-2's `1,117`),
+  `3,356` members, `120` spares, `2,236` merged, `73` joined, `6` followed,
+  `chapters_by_pages = 595` (up from 5e-2's `583`: `+13` newly placed chapters
+  across Bocchi `v4 c39`, Go-Toubun `c014`/`c024`/`c032`/`c085`, Kaguya `v20
+  c192`, Sono Bisque Doll `c005`/`c007`, Frieren `c001`/`c012`, Spy × Family
+  `4.4`/`4.8`/`5.2`, and `−1` Go-Toubun `c113` tying at `0.909091` between
+  regular and full-color `v13` and returning to its entry),
+  `chapters_in_entries = 1,873` (down from `1,885`), `chapters_by_hand = 0`, and
+  `chapters_by_name = 0`. Frieren `c001` anchored in `sousou-no-frieren-v01`
+  (`chapter_match` id `685`, `c = 0.926829`, `floor = 0.566406`, `runs =
+  [[0,0,0,0],[1,2,3,4],[3,35,6,38]]`), including `p00` (`0..0 → 0..0`) in
+  alignment `264`. `unwritten_alignments` fell from `126` to **`21`**
+  (`dropped_alignments = 0`), eliminating all **108** `O914` length-1 stray-run
+  drops and leaving only `21` genuine multi-chapter overlaps (`16` in
+  `spy-family-v04`, `2` newly placed in `spy-family-v01` for `Chapter 4.8` and
+  `5.2` duplicating `4.4`, `1` in `ruridragon-v02`, `1` in `bocchi-the-rock-v06`,
+  and `1` in `dungeon-meshi-v06` where `c040` overlaps `c039`'s bridged run `[18,18,116,116]`).
+- **Live HTTP curation & asset checks (`live-curation-check.md`).** Over an
+  ephemeral release `taiyaku serve` against a disposable copy of the post-pass
+  database:
+  - `GET /api/library/works/sousou-no-frieren-v01` returned a lean payload with
+    `"curation": true` and no `copies`, `matched`, `kept_apart`, `set`,
+    `automatic`, or `target_volumes`.
+  - `GET /api/library/works/sousou-no-frieren-v01/curation` reported Frieren
+    `c001` with `placement.kind = "pages"`, `start_page = 0`, `can_split = true`,
+    `split_pair_id = 685`.
+  - `POST` / `DELETE /api/library/chapter-matches/685/split`: Split returned
+    `c001` to `sousou-no-frieren-chapters-2` (`chapters_by_pages` `595 -> 594`)
+    with `kept_apart` on both works; Undo restored `c001` to
+    `sousou-no-frieren-v01` (`595`) and cleared both marks.
+  - `PUT` / `DELETE /api/library/chapters/c66ba0a31705.../placement` (`Ch. 5` into
+    `("Sousou no Frieren", 1.0)`): set `chapters_by_hand = 1`, placed `Ch. 5` in
+    `sousou-no-frieren-v01` (`placement.kind = "hand"`, `can_undo_hand = true`);
+    Undo restored `chapters_by_hand = 0` and returned `Ch. 5` to
+    `sousou-no-frieren-chapters-2`.
+  - `POST` / `DELETE /api/library/copies/d6d1f39da681.../pick` (`ruridragon-v02`,
+    `tachidesk` `Ch. 7` from `VIZ` to `Official`): flipped only that chapter row
+    (`picked: true`, `shown_by: "pick"`) while leaving the other `13` chapter
+    rows untouched; Unpick restored all `14` rows identically.
+  - `GET /api/library/copies/487ff5447653.../pages/1?width=1200&v=...` and
+    `.../thumb?v=...` answered `200` (`image/jpeg`) with `Cache-Control: private,
+    max-age=31536000, immutable` and `ETag` (`304` on `If-None-Match`).

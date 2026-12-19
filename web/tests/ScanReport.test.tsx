@@ -27,6 +27,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   members: 1883,
   chapters_in_entries: 0,
   chapters_by_pages: 0,
+  chapters_by_hand: 0,
   chapters_by_name: 0,
   tachidesk_thumbnails: 0,
   unreadable: {
@@ -108,28 +109,34 @@ describe('ScanReport', () => {
   })
 
   it('draws every field of both reports', () => {
-    // Sixty-seven: twelve from the walk, fifty from the derive, and the
-    // five causes drawn under `unreadable`. The derive's fifty-first,
+    // Sixty-eight: twelve from the walk, fifty-one from the derive, and the
+    // five causes drawn under `unreadable`. The derive's fifty-second,
     // `kept_seed_rule`, names a rule rather than counting, and is null here.
     // The walk's thirteenth, `taken_over`, is drawn only when it is not zero,
     // which it is not here.
     // Counted rather than spot-checked, because the failure this guards is a
     // field quietly dropped on the way out.
     const host = mount(<ScanReport outcome={finished()} />)
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(67)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(68)
     expect(
       Array.from(host.querySelectorAll('[data-field*="chapter"]'), (row) =>
         row.getAttribute('data-field'),
       ).sort(),
-    ).toEqual(['chapters_by_name', 'chapters_by_pages', 'chapters_in_entries'])
+    ).toEqual([
+      'chapters_by_hand',
+      'chapters_by_name',
+      'chapters_by_pages',
+      'chapters_in_entries',
+    ])
   })
 
-  it('draws the chapter rows together: placed by their pages, joined by name, then left in an entry', () => {
+  it('draws the chapter rows together: placed by their pages, placed by hand, joined by name, then left in an entry', () => {
     const host = mount(
       <ScanReport
         outcome={finished({
           derive: derived({
             chapters_by_pages: 2,
+            chapters_by_hand: 4,
             chapters_by_name: 1,
             chapters_in_entries: 3,
           }),
@@ -145,8 +152,9 @@ describe('ScanReport', () => {
       ],
     )
     const first = rows.findIndex(([field]) => field === 'chapters_by_pages')
-    expect(rows.slice(first, first + 3)).toEqual([
+    expect(rows.slice(first, first + 4)).toEqual([
       ['chapters_by_pages', 'Chapters placed in a volume by their pages', '2'],
+      ['chapters_by_hand', 'Chapters placed in a volume by hand', '4'],
       ['chapters_by_name', 'Chapters joined to their volume by name', '1'],
       [
         'chapters_in_entries',
@@ -158,6 +166,7 @@ describe('ScanReport', () => {
 
   it.each<[keyof Derived, string, number]>([
     ['chapters_by_pages', 'Chapters placed in a volume by their pages', 2],
+    ['chapters_by_hand', 'Chapters placed in a volume by hand', 4],
     ['chapters_by_name', 'Chapters joined to their volume by name', 1],
     ['chapters_in_entries', "Chapters left in their series' chapter entry", 3],
     ['tachidesk_thumbnails', 'Tachidesk thumbnail(s) left unread', 1],
@@ -191,7 +200,7 @@ describe('ScanReport', () => {
     const row = took.querySelector('[data-field="taken_over"]')
     expect(row?.querySelector('dt')?.textContent).toBe('Taken over')
     expect(row?.querySelector('dd')?.textContent).toBe('4')
-    expect(took.querySelectorAll('[data-field]')).toHaveLength(68)
+    expect(took.querySelectorAll('[data-field]')).toHaveLength(69)
 
     const none = mount(<ScanReport outcome={finished()} />)
     expect(none.querySelector('[data-field="taken_over"]')).toBeNull()
@@ -940,7 +949,7 @@ describe('ScanReport', () => {
     expect(lines[0].previousElementSibling?.className).toBe('report-heading')
     expect(lines[0].nextElementSibling?.tagName).toBe('DL')
     // A sentence and not a row: the rows the report draws are the same.
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(67)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(68)
   })
 
   it('says a kept rule 1 that is off is off', () => {

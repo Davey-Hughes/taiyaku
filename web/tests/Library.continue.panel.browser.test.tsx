@@ -66,16 +66,12 @@ beforeEach(() => {
     series: Array.from({ length: 8 }, (_, i) => seriesCard(i + 1)),
     unfiled: [],
   })
-  // A verdict and a content match, so the panel draws both of its lists.
+  // A verdict and curation link, so the panel draws its list and curation link.
   vi.mocked(library.work).mockImplementation(async (slug) => {
     const card = inProgress(OVERFLOWING).find((w) => w.slug === slug)
     if (card === undefined) throw new Error(`no card ${slug}`)
     return {
       ...card,
-      editions: card.editions.map((e) => ({
-        ...e,
-        matched: { id: 9, score: 0.97 },
-      })),
       series: null,
       alignments: [
         {
@@ -86,7 +82,7 @@ beforeEach(() => {
           paired: 178,
         },
       ],
-      kept_apart: [],
+      curation: true,
     }
   })
 })
@@ -158,12 +154,7 @@ describe('the Continue row’s panel beside the row’s list (O417)', () => {
     await byHand(async () => {
       await pointAt(link)
       await clickAt(iOf(card))
-      await until(
-        'the panel’s match marks',
-        () =>
-          host.querySelector('section.continue > .tile-panel .match-marks') !==
-          null,
-      )
+      await until('the panel', () => openFor(host, card))
     })
     await document.fonts.ready
     const panel = need(host, 'section.continue > .tile-panel')
@@ -179,7 +170,7 @@ describe('the Continue row’s panel beside the row’s list (O417)', () => {
     expect(
       lists.map((ul) => ul.parentElement?.className),
       'the panel’s lists',
-    ).toEqual(['alignment-panel', 'match-marks'])
+    ).toEqual(['alignment-panel'])
     for (const ul of lists) {
       expect(laid(ul), `.${ul.parentElement?.className} ul`).toEqual({
         masked: false,
@@ -209,10 +200,20 @@ describe('the Continue row’s panel beside the row’s list (O417)', () => {
       'the Title field',
     ).toEqual({ face, clamp: 'none', overflow: 'visible' })
 
-    // ↓ Download a row, as the card's link, a column, is not.
+    // ↓ Download and the curation link are rows, as the card's link, a column, is not.
     expect(getComputedStyle(link).flexDirection, 'the card’s link').toBe(
       'column',
     )
+    const curation = need<HTMLAnchorElement>(panel, 'a.curation-link')
+    expect(curation.textContent).toBe('Chapters & copies →')
+    expect(curation.getAttribute('href')).toBe('/works/kagami-v02')
+    expect(getComputedStyle(curation).flexDirection, 'curation link').toBe(
+      'row',
+    )
+    expect(panel.querySelector('.match-marks')).toBeNull()
+    expect(panel.querySelector('fieldset.copies')).toBeNull()
+    expect(panel.querySelector('input[type="radio"]')).toBeNull()
+    expect(panel.querySelector('button[name="split"]')).toBeNull()
     const download = getComputedStyle(need(panel, 'a.get'))
     expect(
       { direction: download.flexDirection, gap: download.rowGap },

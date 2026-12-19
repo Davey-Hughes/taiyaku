@@ -2983,3 +2983,178 @@ fn a_mark_stored_without_libraries_is_due_once() {
         "once marked with its libraries, it is not due again"
     );
 }
+
+/// A chapter with 16 story pages matching volume pages 20..=35 plus 1 isolated
+/// stray page matching volume page 80 omits the length-1 stray run from
+/// `chapter_match.runs` (O914).
+#[test]
+fn a_length_one_stray_match_is_omitted_from_stored_chapter_runs() {
+    let fixture = Fixture::new("match-pass-chapter-stray-run");
+    let story = pool(170_000)[..16].to_vec();
+    let stray = hash(171_000);
+    let chapter_pages = [&story[..], &[stray]].concat();
+    let mid_noise: Vec<PageHash> = (173_000..173_044).map(hash).collect();
+    let vol_pages = [
+        &pool(172_000)[..20],
+        &story[..],
+        &mid_noise[..],
+        &[stray],
+        &pool(174_000)[..10],
+    ]
+    .concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V01, pages(&vol_pages)),
+            (
+                "Chapters",
+                ("en", "official"),
+                "Spy/Spy c001.cbz",
+                pages(&chapter_pages),
+            ),
+        ],
+    );
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let key = (paths["Spy/Spy c001.cbz"].clone(), paths[VOLUME_V01].clone());
+    let pair = chapter_pairs(&library)
+        .remove(&key)
+        .expect("the chapter pairs with volume 1");
+    assert_eq!(
+        pair.runs,
+        vec![(PageRange::new(0, 15), PageRange::new(20, 35))],
+        "only the 16-page story run is stored, omitting the stray length-1 run"
+    );
+    assert_eq!(pair.long_paired, 16);
+    assert_eq!(pair.span, 16);
+    assert_eq!(pair.volume_pages, Some((20, 35)));
+}
+
+/// A 38-page chapter split `1 + 3 + 34` by inserted volume pages bridges all
+/// three runs, crosses `IN_VOLUME_BAR`, anchors in the volume, and sets
+/// `volume_pages` to include the bridged first page.
+#[test]
+fn a_front_matter_split_chapter_bridges_and_anchors() {
+    let fixture = Fixture::new("match-pass-chapter-front-matter-bridge");
+    let art = pool(180_000)[..38].to_vec();
+    let vol_pages = [
+        &art[..1],
+        &pool(181_000)[..2],
+        &art[1..4],
+        &pool(182_000)[..1],
+        &art[4..38],
+        &pool(183_000)[..30],
+    ]
+    .concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V01, pages(&vol_pages)),
+            (
+                "Chapters",
+                ("en", "official"),
+                "Spy/Spy c001.cbz",
+                pages(&art),
+            ),
+        ],
+    );
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let (chapter, volume) = (&paths["Spy/Spy c001.cbz"], &paths[VOLUME_V01]);
+    let pair = chapter_pairs(&library)
+        .remove(&(chapter.clone(), volume.clone()))
+        .expect("the front-matter-split chapter pairs with volume 1");
+    assert!(
+        pair.c >= IN_VOLUME_BAR,
+        "bridged pair crosses IN_VOLUME_BAR: {}",
+        pair.c
+    );
+    assert_eq!(pair.long_paired, 38);
+    assert_eq!(pair.span, 41);
+    assert_eq!(
+        pair.runs,
+        vec![
+            (PageRange::new(0, 0), PageRange::new(0, 0)),
+            (PageRange::new(1, 3), PageRange::new(3, 5)),
+            (PageRange::new(4, 37), PageRange::new(7, 40)),
+        ]
+    );
+    assert_eq!(pair.volume_pages, Some((0, 40)));
+    assert_eq!(
+        held(&library),
+        [
+            in_volume(1.0, "en", "member", volume),
+            in_volume(1.0, "en", "spare", chapter),
+        ],
+        "bridged chapter places into volume 1"
+    );
+}
+
+/// Two same-number chapters with two long runs (`5` and `7`, C = 0.36) and
+/// tight short runs (`1 + 2 + 1`) between them do not bridge across `COPY_BAR`,
+/// and omit the short runs from `chapter_match.runs`.
+#[test]
+fn a_same_number_chapter_pair_does_not_bridge_short_runs() {
+    let fixture = Fixture::new("match-pass-chapter-copy-no-bridge");
+    let shared = pool(190_000);
+    let ch_a = [
+        &shared[0..5],
+        &[hash(191_000)],
+        &shared[5..7],
+        &[hash(191_001)],
+        &shared[7..8],
+        &[hash(191_002)],
+        &shared[8..9],
+        &[hash(191_003)],
+        &shared[9..16],
+    ]
+    .concat();
+    let ch_b = [
+        &shared[0..5],
+        &[hash(192_000)],
+        &shared[5..7],
+        &[hash(192_001)],
+        &shared[7..8],
+        &[hash(192_002)],
+        &shared[8..9],
+        &[hash(192_003)],
+        &shared[9..16],
+        &pool(193_000)[..2],
+    ]
+    .concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Official", ("en", "official"), OFFICIAL_C012, pages(&ch_a)),
+            ("VIZ", ("viz", "official"), VIZ_C012, pages(&ch_b)),
+        ],
+    );
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let (official, viz) = (&paths[OFFICIAL_C012], &paths[VIZ_C012]);
+    let pair = chapter_pairs(&library)
+        .remove(&pair_of(official, viz))
+        .expect("the pair reaches FLOOR and is stored");
+    assert_eq!(pair.kind, Kind::SameNumber);
+    assert!(
+        pair.c < COPY_BAR,
+        "unbridged same-number pair stays below COPY_BAR: {}",
+        pair.c
+    );
+    assert_eq!(pair.long_paired, 12);
+    assert_eq!(pair.span, 20);
+    assert_eq!(
+        pair.runs,
+        vec![
+            (PageRange::new(0, 4), PageRange::new(0, 4)),
+            (PageRange::new(13, 19), PageRange::new(13, 19)),
+        ],
+        "short runs in the gap are neither bridged nor stored"
+    );
+}
