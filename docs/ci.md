@@ -189,7 +189,25 @@ TCP connections: the suites `CredentialScopeTests` and `SourceEditTests`, and
 `testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession`. Such
 a test carries the `.needsLoopback` trait from the package's `TestSupport`
 target. Run `swift test` locally without that variable when sign-ins, redirects,
-cookies (`AuthenticatedSessionPool`) or downloads change. iOS Simulator tests
+cookies (`AuthenticatedSessionPool`) or downloads change. Default `swift test`
+and `ios.yml` always run `ProgressServerStubContractTests` (the 26 `"server"`
+verdicts in `docs/contracts/position-saves.json`) and
+`CheckedPositionSaveProbeTests`, while the longer randomized suites
+`ProgressFuzz` and `YSeqSuite` stay skipped unless
+`TAIYAKU_RUN_PROGRESS_PROBES=1` is set. When a PR touches iOS progress sync,
+`ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run them
+locally in addition to `swift test`:
+
+```bash
+TAIYAKU_RUN_PROGRESS_PROBES=1 swift test --package-path clients/ios/Packages/TaiyakuKit --filter 'ProgressFuzz|YSeqSuite'
+TAIYAKU_RUN_PROGRESS_PROBES=1 FUZZ_BOOK=1 swift test --package-path clients/ios/Packages/TaiyakuKit --filter ProgressFuzz
+TAIYAKU_RUN_PROGRESS_PROBES=1 Y_KIND=spread Y_SKEW=60.0 swift test --package-path clients/ios/Packages/TaiyakuKit --filter YSeqSuite
+TAIYAKU_RUN_PROGRESS_PROBES=1 Y_KIND=book Y_SKEW=-300.0 swift test --package-path clients/ios/Packages/TaiyakuKit --filter YSeqSuite
+```
+
+Use `FUZZ_SKEW`, `FUZZ_RANGE`, `FUZZ_SEEDS`, `FUZZ_LOG`, `Y_KIND`, `Y_SKEW`,
+`Y_RANGE`, `Y_SEQ`, `Y_LOG`, or `TAIYAKU_PROBE_SUMMARY=1` to narrow or log a
+run (`clients/ios/README.md`). iOS Simulator tests
 are not run in CI because the runner's sandbox blocks `CoreSimulatorService`;
 they remain a local check. `ios.yml` is its own workflow, and never a required
 status on `main`, so an offline macOS runner never blocks pull requests or
