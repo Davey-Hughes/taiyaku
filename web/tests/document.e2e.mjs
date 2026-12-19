@@ -4,6 +4,8 @@
 // Grant the restricted account only that empty library.
 // With TAIYAKU_TEST_MULTILINGUAL=1, also scan Synthetic 夜.cbz (three pages).
 // With TAIYAKU_TEST_MULTILINGUAL=reference-mark, use Synthetic ※.cbz instead.
+// Optionally set TAIYAKU_TEST_SERIES_ID to a positive integer id present in the
+// fixture's grid to also probe /series/:id.
 import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -54,10 +56,24 @@ const titleFace = /^\/assets\/title-face-[a-f0-9]{8}\.css$/
 const selectedFont = referenceMark
   ? /^\/assets\/shippori-mincho-b1-113-600-normal-[\w-]+\.woff2$/
   : /^\/assets\/shippori-mincho-b1-108-600-normal-[\w-]+\.woff2$/
+const rawSeriesId = process.env.TAIYAKU_TEST_SERIES_ID
+const requestedSeriesId =
+  rawSeriesId === undefined ? undefined : Number(rawSeriesId)
+assert(
+  requestedSeriesId === undefined ||
+    (/^[1-9]\d*$/.test(rawSeriesId) && Number.isSafeInteger(requestedSeriesId)),
+  'Use a positive safe integer in TAIYAKU_TEST_SERIES_ID',
+)
 const config = '/config/libraries'
 const statusPath = '/api/library/status'
 const listPath = '/api/library/libraries'
 const gridPath = '/api/library/series'
+const proposalsPath = '/api/library/proposals'
+const rulesPath = '/api/library/rules'
+const rootsPath = '/api/library/roots'
+const usersPath = '/api/library/users'
+const backupsPath = '/api/library/backups'
+const splitEditionsPath = '/api/library/split-editions'
 const csp =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self' data:; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const options = {
@@ -99,10 +115,14 @@ async function readJson(context, path) {
   return response.json()
 }
 
-async function checkGrid(context, path, works) {
+async function checkGrid(context, path, works, expectedSeriesId = undefined) {
   const { series, unfiled } = await readJson(context, path)
+  const seriesMatches =
+    expectedSeriesId === undefined
+      ? series.length === 0
+      : series.some((entry) => entry.id === expectedSeriesId)
   assert(
-    series.length === 0 &&
+    seriesMatches &&
       unfiled.length === works.length &&
       works.every(([slug, title]) =>
         unfiled.some(
@@ -148,9 +168,32 @@ async function verifyFixture(adminContext, restrictedContext, readerPage) {
     ['synthetic-lantern', volume],
   ]
   if (multilingual) works.push([multilingualSlug, multilingualTitle])
-  await checkGrid(adminContext, gridPath, works)
-  await checkGrid(adminContext, `${gridPath}?library=${full.id}`, works)
+  await checkGrid(adminContext, gridPath, works, requestedSeriesId)
+  await checkGrid(
+    adminContext,
+    `${gridPath}?library=${full.id}`,
+    works,
+    requestedSeriesId,
+  )
   await checkGrid(adminContext, `${gridPath}?library=${empty.id}`, [])
+  let seriesInfo
+  if (requestedSeriesId !== undefined) {
+    const detail = await readJson(
+      adminContext,
+      `${gridPath}/${requestedSeriesId}`,
+    )
+    const marker = referenceMark ? '※' : '夜'
+    const hasMultilingual =
+      multilingual &&
+      [detail.series.title, ...detail.works.map((work) => work.title)].some(
+        (title) => title.includes(marker),
+      )
+    seriesInfo = {
+      id: requestedSeriesId,
+      title: detail.series.title,
+      expectTitleFace: hasMultilingual,
+    }
+  }
   const { libraries } = await readJson(adminContext, listPath)
   assert(
     libraries.length === 2 &&
@@ -188,7 +231,7 @@ async function verifyFixture(adminContext, restrictedContext, readerPage) {
     ).status(),
     403,
   )
-  return { fullId: full.id, emptyId: empty.id }
+  return { fullId: full.id, emptyId: empty.id, seriesInfo }
 }
 
 async function expectText(locator, value) {
@@ -247,6 +290,16 @@ async function scanPollingStarted(page) {
   await finishedRead(page, '/api/library/scans')
 }
 
+async function rulesStarted(page) {
+  const preview = page.waitForResponse(
+    (reply) =>
+      new URL(reply.url()).pathname === '/api/library/rules/preview' &&
+      reply.request().method() === 'POST',
+  )
+  const [, reply] = await Promise.all([scanPollingStarted(page), preview])
+  assert.equal(reply.status(), 200)
+}
+
 async function accountStarted(page) {
   // The server omits the active Copy button. Let hydration enable it, verify
   // the actual write, and keep observing reads until its feedback clears.
@@ -303,10 +356,7 @@ async function hydrate(context, route, entryCss) {
     const initialTitles = (await stylesheets(page)).filter((path) =>
       titleFace.test(path),
     )
-    assert.equal(
-      initialTitles.length,
-      multilingual && route.name === 'library' ? 1 : 0,
-    )
+    assert.equal(initialTitles.length, route.expectTitleFace ? 1 : 0)
     await node.evaluate((element) => {
       window.firstPaintNode = element
     })
@@ -360,7 +410,7 @@ try {
   await login(adminPage, admin)
   const restricted = await contextFor(browser)
   const readerPage = await restricted.newPage()
-  const { fullId, emptyId } = await verifyFixture(
+  const { fullId, emptyId, seriesInfo } = await verifyFixture(
     adminContext,
     restricted,
     readerPage,
@@ -407,13 +457,14 @@ try {
     0,
   )
   const template = await staticEntry.body()
-  const common = ['/api/me', '/api/about', statusPath]
-  const libraryReads = [...common, '/api/library/series', '/api/library/home']
+  const common = ['/api/me', '/api/about', statusPath, proposalsPath]
+  const libraryReads = [...common, gridPath, '/api/library/home']
   const routes = [
     {
       name: 'library',
       path: '/',
       selector: '.grid',
+      expectTitleFace: multilingual,
       afterHydration: scanPollingStarted,
       async content(page) {
         await expectText(page.locator('.grid'), volume)
@@ -428,6 +479,7 @@ try {
       name: 'empty-library',
       path: `/?library=${emptyId}`,
       selector: '.empty > h2',
+      expectTitleFace: false,
       afterHydration: scanPollingStarted,
       async content(page) {
         await page
@@ -437,10 +489,48 @@ try {
       },
       seeded: libraryReads,
     },
+    ...(seriesInfo === undefined
+      ? []
+      : [
+          {
+            name: 'series',
+            path: `/series/${seriesInfo.id}`,
+            selector: '.page-back',
+            expectTitleFace: seriesInfo.expectTitleFace,
+            afterHydration: scanPollingStarted,
+            async content(page) {
+              await page
+                .getByRole('heading', { level: 1, name: seriesInfo.title })
+                .waitFor({ timeout: 1500 })
+              assert.equal(
+                (await page.locator('.page-back').textContent())?.trim(),
+                'Library',
+              )
+              await page.locator('ul.volumes, table.editions').first().waitFor()
+            },
+            seeded: [...common, `${gridPath}/${seriesInfo.id}`],
+          },
+        ]),
+    {
+      name: 'proposals',
+      path: '/proposals',
+      selector: '.proposals',
+      adminOnly: true,
+      expectTitleFace: false,
+      afterHydration: scanPollingStarted,
+      async content(page) {
+        await page
+          .getByRole('heading', { level: 1, name: /\d+ open/ })
+          .waitFor({ timeout: 1500 })
+        await page.locator('.proposal-states').waitFor()
+      },
+      seeded: common,
+    },
     {
       name: 'account',
       path: '/account',
       selector: '.catalog-address-text',
+      expectTitleFace: false,
       afterHydration: accountStarted,
       async content(page) {
         await page
@@ -455,9 +545,29 @@ try {
       seeded: [...common, '/api/keys', '/api/sessions'],
     },
     {
+      name: 'about',
+      path: '/about',
+      selector: '.catalog-address-text',
+      expectTitleFace: false,
+      afterHydration: accountStarted,
+      async content(page) {
+        await page
+          .getByRole('heading', { name: 'This build' })
+          .waitFor({ timeout: 1500 })
+        await page.getByRole('heading', { name: 'Formats' }).waitFor()
+        assert.match(
+          await page.locator('.catalog-address-text').textContent(),
+          /\/opds\//,
+        )
+      },
+      seeded: common,
+    },
+    {
       name: 'configuration',
       path: config,
       selector: 'table.config-table',
+      adminOnly: true,
+      expectTitleFace: false,
       afterHydration: scanPollingStarted,
       async content(page) {
         const table = page.locator('table.config-table')
@@ -466,7 +576,75 @@ try {
       },
       seeded: [...common, listPath],
     },
+    {
+      name: 'config-rules',
+      path: '/config/rules',
+      selector: '.rule-editor',
+      adminOnly: true,
+      expectTitleFace: false,
+      afterHydration: rulesStarted,
+      async content(page) {
+        await page
+          .getByRole('heading', { name: 'Rules' })
+          .waitFor({ timeout: 1500 })
+        await page.locator('.editor-actions').waitFor()
+        await page.getByRole('heading', { name: 'Preview' }).waitFor()
+      },
+      seeded: [...common, rulesPath, rootsPath],
+    },
+    {
+      name: 'config-users',
+      path: '/config/users',
+      selector: 'table.config-table',
+      adminOnly: true,
+      expectTitleFace: false,
+      afterHydration: scanPollingStarted,
+      async content(page) {
+        const table = page.locator('table.config-table')
+        await expectText(table, admin.name)
+        await expectText(table, reader.name)
+      },
+      seeded: [...common, usersPath, listPath],
+    },
+    {
+      name: 'config-backup',
+      path: '/config/backup',
+      selector: '.backup',
+      adminOnly: true,
+      expectTitleFace: false,
+      afterHydration: scanPollingStarted,
+      async content(page) {
+        await page
+          .getByRole('heading', { name: 'Backup' })
+          .waitFor({ timeout: 1500 })
+        await page.getByRole('heading', { name: 'Backups' }).waitFor()
+      },
+      seeded: [...common, backupsPath],
+    },
+    {
+      name: 'config-split-editions',
+      path: '/config/split-editions',
+      selector: '.split-editions',
+      adminOnly: true,
+      expectTitleFace: false,
+      afterHydration: scanPollingStarted,
+      async content(page) {
+        await page
+          .getByRole('heading', { name: 'Split editions' })
+          .waitFor({ timeout: 1500 })
+        await page
+          .locator('table.config-table, .split-editions p.empty')
+          .first()
+          .waitFor()
+      },
+      seeded: [...common, splitEditionsPath],
+    },
   ]
+  if (seriesInfo === undefined) {
+    console.log(
+      'series: skipped (set TAIYAKU_TEST_SERIES_ID to probe /series/:id)',
+    )
+  }
 
   // A preference cookie from the regular browser must not authorize HTML.
   const readerCookies = await restricted.cookies()
@@ -485,7 +663,12 @@ try {
   assert.match(entryCss, /^\/assets\/[\w-]+\.css$/)
   await readableAsset(blocked, entryCss)
   await blocked.addCookies(readerCookies)
-  await staticDocument(await documentResponse(blockedPage, config), template)
+  for (const route of routes.filter((entry) => entry.adminOnly)) {
+    await staticDocument(
+      await documentResponse(blockedPage, route.path),
+      template,
+    )
+  }
   await staticDocument(
     await documentResponse(blockedPage, `/?library=${fullId}`),
     template,
@@ -544,7 +727,10 @@ try {
         entryCss,
         `${route}: entry stylesheet must come first`,
       )
-      const count = multilingual && route === 'library' ? 1 : 0
+      const count = routes.find((entry) => entry.name === route)
+        ?.expectTitleFace
+        ? 1
+        : 0
       const [overlay] = rest.slice(count)
       assert.match(overlay, /^\/assets\/first-paint-[a-f0-9]{8}\.css$/)
       await readableAsset(blocked, overlay)

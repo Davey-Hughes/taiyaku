@@ -1,4 +1,6 @@
 import { act } from 'react'
+import { hydrateRoot } from 'react-dom/client'
+import { renderToString } from 'react-dom/server'
 import {
   type InitialEntry,
   type Location,
@@ -7,6 +9,8 @@ import {
   type NavigationType,
   UNSAFE_createMemoryHistory as createMemoryHistory,
   unstable_HistoryRouter as HistoryRouter,
+  Router,
+  StaticRouter,
   useLocation,
   useNavigate,
   useNavigationType,
@@ -198,6 +202,83 @@ describe('the way back', () => {
       '/series/8',
       '/series/7',
     ])
+  })
+
+  it('renders Library without window during SSR and updates to Back after hydration without warnings', async () => {
+    function Button() {
+      const back = useBack()
+      return <button type="button">{back.word}</button>
+    }
+    const html = (() => {
+      vi.stubGlobal('window', undefined)
+      try {
+        return renderToString(
+          <StaticRouter location="/series/7">
+            <Button />
+          </StaticRouter>,
+        )
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })()
+    expect(html).toContain('>Library<')
+
+    window.history.replaceState({ idx: 2 }, '')
+    const host = document.createElement('div')
+    host.innerHTML = html
+    document.body.append(host)
+    const errors = vi.spyOn(console, 'error')
+    let root: ReturnType<typeof hydrateRoot> | undefined
+    try {
+      await act(async () => {
+        root = hydrateRoot(
+          host,
+          <MemoryRouter initialEntries={['/series/7']}>
+            <Button />
+          </MemoryRouter>,
+        )
+      })
+      expect(errors).not.toHaveBeenCalled()
+      expect(host.querySelector('button')?.textContent).toBe('Back')
+    } finally {
+      if (root !== undefined) await act(async () => root!.unmount())
+      host.remove()
+      errors.mockRestore()
+    }
+  })
+
+  it('falls back to the library when go runs without window', async () => {
+    const push = vi.fn()
+    const step = vi.fn()
+    const navigator = {
+      createHref: (to: string | { pathname?: string }) =>
+        typeof to === 'string' ? to : (to.pathname ?? '/'),
+      push,
+      replace: vi.fn(),
+      go: step,
+    }
+    let captured: (() => void) | undefined
+    function Probe() {
+      captured = useBack().go
+      return null
+    }
+    mount(
+      <Router location="/read/work-1" navigator={navigator}>
+        <Probe />
+      </Router>,
+    )
+    vi.stubGlobal('window', undefined)
+    try {
+      captured?.()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(step).not.toHaveBeenCalled()
+    expect(push).toHaveBeenCalledWith(
+      { pathname: '/', search: '', hash: '' },
+      { [RESTORE_SCROLL]: true },
+      { state: { [RESTORE_SCROLL]: true } },
+    )
   })
 })
 

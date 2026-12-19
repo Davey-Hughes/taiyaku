@@ -1,10 +1,24 @@
-import { expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
+  documentAnswers,
   type DocumentStart,
   isDocumentStart,
   prepareDocument,
 } from '../src/documentStart'
-import { gridRead } from '../src/pageReads'
+import {
+  ABOUT as ABOUT_READ,
+  ACCEPTED_PROPOSALS,
+  BACKUPS,
+  gridRead,
+  LIBRARIES,
+  LIBRARY_STATUS,
+  OPEN_PROPOSALS,
+  ROOTS,
+  RULES,
+  seriesRead,
+  SPLIT_EDITIONS,
+  USERS,
+} from '../src/pageReads'
 import { entryOf } from '../src/reads'
 import { renderDocument } from '../src/renderDocument'
 import { ABOUT } from './support/about'
@@ -22,6 +36,8 @@ const start: DocumentStart = {
     panel: 'button',
     alwaysShowAligned: false,
     showFullGridTitles: false,
+    layout: 'grid',
+    editionSelector: true,
     theme: 'system',
     locale: 'en',
   },
@@ -219,153 +235,553 @@ it('renders_the_existing_configuration_table_and_scan_line', async () => {
   })
 })
 
-it('renders_series_and_work_curation_without_browser_globals', async () => {
-  expect(typeof window).toBe('undefined')
-  expect(typeof document).toBe('undefined')
-
-  const seriesSeed: DocumentStart = {
-    version: start.version,
-    page: 'series',
-    url: '/series/12?library=7&edition=en',
-    id: 12,
-    library: 7,
-    account: start.account,
-    status: start.status,
-    about: start.about,
-    presentation: start.presentation,
+const seriesSeed = {
+  version: 1 as const,
+  page: 'series' as const,
+  url: '/series/3?library=7&edition=en',
+  seriesId: 3,
+  library: 7,
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  series: {
     series: {
-      id: 12,
-      title: 'Manga <Series>',
+      id: 3,
+      title: 'Blue <Sky>',
       works: 1,
-      editions: 1,
-      aligned: 0,
-      added: 1,
+      editions: 2,
+      aligned: 1,
+      added: 3,
       unread: 1,
       cover: null,
       custom_cover: false,
-      titles: [],
+      titles: [
+        { title: 'Blue <Sky>', kind: 'english' as const, primary: true },
+      ],
     },
-    works: [start.home.continuing[0]],
-    scans: waitingLibraryScan,
-  }
-  const seriesHtml = await renderDocument(seriesSeed)
-  expect(seriesHtml).toContain('Manga &lt;Series&gt;')
-  expect(seriesHtml).toContain('<ul class="volumes"')
-  expect(seriesHtml).toContain('Next up')
-  expect(seriesHtml).toContain('Library')
-  expect(seriesHtml).not.toContain('role="progressbar"')
-  expect(
-    prepareDocument(seriesSeed).get('/api/library/series/12?library=7')?.answer,
-  ).toEqual({
-    series: seriesSeed.series,
-    works: seriesSeed.works,
+    works: [
+      {
+        id: 21,
+        slug: 'blue-sky-1',
+        title: 'Volume One',
+        volume: 1,
+        aligned: true,
+        pages: 20,
+        editions: [
+          {
+            key: 'raw',
+            label: 'Japanese',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+          {
+            key: 'en',
+            label: 'English',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            cover: null,
+          },
+        ],
+        opens: 'en',
+        unread: true,
+      },
+    ],
+  },
+}
+
+const decodedSlug = 'kabushikigaisha-magi-lumière-v01'
+const encodedSlug = 'kabushikigaisha-magi-lumi%C3%A8re-v01'
+const workCurationSeed: DocumentStart = {
+  version: 1,
+  page: 'workCuration',
+  url: `/works/${encodedSlug}`,
+  slug: decodedSlug,
+  account: {
+    ...start.account,
+    asset_versions: {
+      page: '4-j1',
+      tile: '3-j1',
+      jxl: '1',
+      render_tags: { '.pdf': 'xdeadbeef', '.epub': 'xcafebabe' },
+    },
+  },
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  curation: {
+    slug: decodedSlug,
+    title: 'Magi <Lumiere> v01',
+    volume: 1,
+    volume_end: null,
+    chapter_entry: false,
+    series: { id: 12, title: 'Manga <Series>' },
+    editions: [
+      {
+        key: 'raw',
+        label: 'Raw',
+        is_chapter_edition: true,
+        matched: null,
+        set: null,
+        automatic: null,
+        chapters: [
+          {
+            sha256: 'a'.repeat(64),
+            path: '/manga/Magi/ch001.cbz',
+            chapter_label: 'Chapter 1',
+            pages: 22,
+            start_page: 24,
+            height: 1400,
+            picked: false,
+            shown_by: null,
+            placement: null,
+            can_split: false,
+            split_pair_id: null,
+            can_undo_hand: false,
+            hand_sha256: null,
+            spares: [],
+          },
+        ],
+      },
+    ],
+    kept_apart: [],
+    target_volumes: [],
+  },
+  scans: waitingLibraryScan,
+}
+
+const proposalsSeed = {
+  version: 1 as const,
+  page: 'proposals' as const,
+  url: '/proposals',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  proposals: {
+    proposals: [
+      {
+        id: 42,
+        kind: 'edition-of',
+        subject_id: 10,
+        target_id: 3,
+        score: 3,
+        reason: 'Matches title and volume count',
+        state: 'open',
+        created_rule_id: null,
+        subject_title: 'Blue Sky EN',
+        target_title: 'Blue Sky',
+      },
+    ],
+    counts: { 'edition-of': 1 },
+  },
+}
+
+const aboutSeed = {
+  version: 1 as const,
+  page: 'about' as const,
+  url: '/about',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  catalogOrigin: 'https://catalog.example:9443',
+}
+
+const configRulesSeed = {
+  version: 1 as const,
+  page: 'configRules' as const,
+  url: '/config/rules',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  rules: {
+    rules: [
+      {
+        id: 11,
+        ordinal: 1,
+        enabled: true,
+        root_id: 1,
+        kind: 'prefix',
+        pattern: 'Manga/',
+        match_on: 'path',
+        set_series: 'Blue Sky',
+        set_edition_key: 'raw',
+        set_kind: null,
+        set_language: 'ja',
+        note: 'Primary shelf rule',
+        kept_seed: false,
+      },
+    ],
+    complaints: [],
+  },
+  roots: {
+    roots: [
+      {
+        id: 1,
+        path: '/srv/manga',
+        edition_key: 'raw',
+        default_kind: null,
+        default_language: 'ja',
+        exclude_globs: null,
+        scan_interval_secs: null,
+        keeps_documents: false,
+        last_scan_at: null,
+        last_scan_status: null,
+        paused_at: null,
+        next_scan_at: null,
+      },
+    ],
+  },
+  acceptedProposals: {
+    proposals: [
+      {
+        id: 99,
+        kind: 'edition-of',
+        subject_id: 10,
+        target_id: 3,
+        score: 3,
+        reason: 'Accepted earlier',
+        state: 'accepted',
+        created_rule_id: 11,
+        subject_title: 'Blue Sky EN',
+        target_title: 'Blue Sky',
+      },
+    ],
+    counts: { 'edition-of': 1 },
+  },
+}
+
+const configUsersSeed = {
+  version: 1 as const,
+  page: 'configUsers' as const,
+  url: '/config/users',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  users: {
+    users: [
+      {
+        id: 5,
+        name: 'reader-one',
+        role: 'user',
+        can_download: true,
+        can_stream: true,
+        can_log_in: true,
+        wrong_passwords: 0,
+        wrong_password_alarm: false,
+        sessions: [],
+        keys: [],
+        every_library: false,
+        libraries: [{ id: 7, name: 'Manga' }],
+        can_stamp: false,
+      },
+    ],
+  },
+  libraries: [waitingLibrary],
+}
+
+const configBackupSeed = {
+  version: 1 as const,
+  page: 'configBackup' as const,
+  url: '/config/backup',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  backups: {
+    backups: [
+      {
+        name: 'taiyaku-20261218T120000Z.db',
+        bytes: 4096,
+        taken: '20261218T120000Z',
+      },
+    ],
+  },
+}
+
+const configSplitEditionsSeed = {
+  version: 1 as const,
+  page: 'configSplitEditions' as const,
+  url: '/config/split-editions',
+  account: start.account,
+  status: start.status,
+  about: start.about,
+  presentation: start.presentation,
+  splitEditions: {
+    editions: [
+      {
+        work: 'blue-sky-1',
+        title: 'Blue Sky Vol. 1',
+        edition: 'en',
+        pages: 20,
+        members: [
+          {
+            path: 'Blue Sky/01.cbz',
+            root: 1,
+            pages: 20,
+            directories: [{ root: 1, path: '/srv/manga', libraries: [7] }],
+          },
+        ],
+        libraries: [{ id: 7, name: 'Manga', members: 1, pages: 20 }],
+      },
+    ],
+  },
+}
+
+describe('all 11 SSR document routes', () => {
+  it.each([
+    {
+      layout: 'grid' as const,
+      library: 7,
+      url: '/series/3?library=7&edition=en',
+    },
+    { layout: 'table' as const, library: null, url: '/series/3' },
+  ])(
+    'renders_series ($layout, library: $library)',
+    async ({ layout, library, url }) => {
+      const seed = {
+        ...seriesSeed,
+        url,
+        library,
+        presentation: { ...start.presentation, layout },
+      }
+      expect(isDocumentStart(seed)).toBe(true)
+      const html = await renderDocument(seed)
+      expect(html).toContain('Blue &lt;Sky&gt;')
+      expect(html).toContain('Volume One')
+      if (layout === 'grid') {
+        expect(html).toContain('<ul class="volumes"')
+      } else {
+        expect(html).toContain('<table class="editions"')
+        expect(html).not.toContain('<ul class="volumes"')
+      }
+      expect(html).not.toContain('role="progressbar"')
+      expect(html).toMatch(/>Library</)
+      expect(
+        prepareDocument(seed).get(seriesRead(3, library ?? undefined).address)
+          ?.answer,
+      ).toEqual(seed.series)
+    },
+  )
+
+  it('renders_work_curation_without_browser_globals', async () => {
+    expect(typeof window).toBe('undefined')
+    expect(typeof document).toBe('undefined')
+    expect(isDocumentStart(workCurationSeed)).toBe(true)
+    const html = await renderDocument(workCurationSeed)
+    expect(html).toContain('<div class="work-curation"')
+    expect(html).toContain('Manga &lt;Series&gt;')
+    expect(html).toContain('Volume 1')
+    expect(html).toContain('Chapter 1')
+    expect(html).toContain(
+      `src="/api/library/copies/${'a'.repeat(64)}/thumb?v=${'a'.repeat(64)}-0-3-j1"`,
+    )
+    expect(html).toContain('loading="eager"')
+    expect(html).not.toContain('decoding="async"')
+    expect(html).toContain(
+      `href="/read/${encodedSlug}?edition=raw&amp;page=24"`,
+    )
+    expect(html).toContain('Library')
+    expect(
+      prepareDocument(workCurationSeed).get(
+        `/api/library/works/${encodedSlug}/curation`,
+      )?.answer,
+    ).toEqual(workCurationSeed.curation)
+    expect(
+      isDocumentStart({
+        ...workCurationSeed,
+        slug: 'a/b',
+        url: '/works/a%2Fb?from=test',
+        curation: { ...workCurationSeed.curation, slug: 'a/b' },
+      }),
+    ).toBe(true)
   })
 
-  const decodedSlug = 'kabushikigaisha-magi-lumière-v01'
-  const encodedSlug = 'kabushikigaisha-magi-lumi%C3%A8re-v01'
-  const curationSeed: DocumentStart = {
-    version: start.version,
-    page: 'workCuration',
-    url: `/works/${encodedSlug}`,
-    slug: decodedSlug,
-    account: {
-      ...start.account,
-      asset_versions: {
-        page: '4-j1',
-        tile: '3-j1',
-        jxl: '1',
-        render_tags: { '.pdf': 'xdeadbeef', '.epub': 'xcafebabe' },
-      },
-    },
-    status: start.status,
-    about: start.about,
-    presentation: start.presentation,
-    curation: {
-      slug: decodedSlug,
-      title: 'Magi <Lumiere> v01',
-      volume: 1,
-      volume_end: null,
-      chapter_entry: false,
-      series: { id: 12, title: 'Manga <Series>' },
-      editions: [
-        {
-          key: 'raw',
-          label: 'Raw',
-          is_chapter_edition: true,
-          matched: null,
-          set: null,
-          automatic: null,
-          chapters: [
-            {
-              sha256: 'a'.repeat(64),
-              path: '/manga/Magi/ch001.cbz',
-              chapter_label: 'Chapter 1',
-              pages: 22,
-              start_page: 24,
-              height: 1400,
-              picked: false,
-              shown_by: null,
-              placement: null,
-              can_split: false,
-              split_pair_id: null,
-              can_undo_hand: false,
-              hand_sha256: null,
-              spares: [],
-            },
-          ],
-        },
-      ],
-      kept_apart: [],
-      target_volumes: [],
-    },
-    scans: waitingLibraryScan,
-  }
-  const curationHtml = await renderDocument(curationSeed)
-  expect(curationHtml).toContain('<div class="work-curation"')
-  expect(curationHtml).toContain('Manga &lt;Series&gt;')
-  expect(curationHtml).toContain('Volume 1')
-  expect(curationHtml).toContain('Chapter 1')
-  expect(curationHtml).toContain(
-    `src="/api/library/copies/${'a'.repeat(64)}/thumb?v=${'a'.repeat(64)}-0-3-j1"`,
-  )
-  expect(curationHtml).toContain('loading="eager"')
-  expect(curationHtml).not.toContain('decoding="async"')
-  expect(curationHtml).toContain(
-    `href="/read/${encodedSlug}?edition=raw&amp;page=24"`,
-  )
-  expect(curationHtml).toContain('Library')
-  expect(
-    prepareDocument(curationSeed).get(
-      `/api/library/works/${encodedSlug}/curation`,
-    )?.answer,
-  ).toEqual(curationSeed.curation)
+  it('renders_proposals_immediately_without_duplicate_open_proposals_entry', async () => {
+    const withCommon = {
+      ...proposalsSeed,
+      openProposals: { proposals: [], counts: { 'same-series': 9 } },
+    }
+    expect(isDocumentStart(withCommon)).toBe(true)
+    const html = await renderDocument(withCommon)
+    expect(html).toContain('Blue Sky EN')
+    expect(html).not.toContain('0 open')
+    expect(html).not.toContain('Loading…')
+    expect(documentAnswers(withCommon).map(([read]) => read.address)).toEqual([
+      LIBRARY_STATUS.address,
+      ABOUT_READ.address,
+      OPEN_PROPOSALS.address,
+    ])
+    const prepared = prepareDocument(withCommon)
+    expect(prepared.size).toBe(3)
+    expect(prepared.get(OPEN_PROPOSALS.address)?.answer).toEqual(
+      proposalsSeed.proposals,
+    )
+  })
 
-  expect(
-    isDocumentStart({
-      ...curationSeed,
-      slug: 'a/b',
-      url: '/works/a%2Fb?from=test',
-      curation: { ...curationSeed.curation, slug: 'a/b' },
-    }),
-  ).toBe(true)
-  expect(
-    isDocumentStart({
-      ...curationSeed,
-      slug: 'a/b',
-      url: '/works/a/b',
-      curation: { ...curationSeed.curation, slug: 'a/b' },
-    }),
-  ).toBe(false)
-  expect(
-    isDocumentStart({
-      ...seriesSeed,
-      url: '/series/12/extra',
-    }),
-  ).toBe(false)
-  expect(
-    isDocumentStart({
-      ...seriesSeed,
-      library: 0,
-    }),
-  ).toBe(false)
+  it('renders_about_with_catalog_origin_without_location', async () => {
+    expect(typeof window).toBe('undefined')
+    expect(isDocumentStart(aboutSeed)).toBe(true)
+    const html = await renderDocument(aboutSeed)
+    expect(html).toMatch(
+      /<code[^>]*class="catalog-address-text"[^>]*>https:\/\/catalog\.example:9443\/opds\/v1\.2\/catalog<\/code>/,
+    )
+    expect(html).toContain('5ee5159')
+    expect(html).toContain(ABOUT.formats[0].name)
+  })
+
+  it('renders_config_rules_with_roots_accepted_marker_and_actions_above_preview', async () => {
+    expect(isDocumentStart(configRulesSeed)).toBe(true)
+    const html = await renderDocument(configRulesSeed)
+    expect(html).toContain('Primary shelf rule')
+    expect(html).toContain('from a proposal')
+    expect(html).toContain(encodeURIComponent('/srv/manga'))
+    const actionsAt = html.indexOf('class="editor-actions"')
+    const previewAt = html.indexOf('Preview')
+    expect(actionsAt).toBeGreaterThan(-1)
+    expect(previewAt).toBeGreaterThan(actionsAt)
+    const prepared = prepareDocument(configRulesSeed)
+    expect(prepared.get(RULES.address)?.answer).toEqual(configRulesSeed.rules)
+    expect(prepared.get(ROOTS.address)?.answer).toEqual(configRulesSeed.roots)
+    expect(prepared.get(ACCEPTED_PROPOSALS.address)?.answer).toEqual(
+      configRulesSeed.acceptedProposals,
+    )
+  })
+
+  it('renders_config_users_with_users_and_libraries_seeded', async () => {
+    expect(isDocumentStart(configUsersSeed)).toBe(true)
+    const html = await renderDocument(configUsersSeed)
+    expect(html).toContain('reader-one')
+    const prepared = prepareDocument(configUsersSeed)
+    expect(prepared.get(USERS.address)?.answer).toEqual(configUsersSeed.users)
+    expect(prepared.get(LIBRARIES.address)?.answer).toEqual({
+      libraries: configUsersSeed.libraries,
+    })
+  })
+
+  it('renders_config_backup_with_backups_seeded', async () => {
+    expect(isDocumentStart(configBackupSeed)).toBe(true)
+    const html = await renderDocument(configBackupSeed)
+    expect(html).toContain('taiyaku-20261218T120000Z.db')
+    expect(
+      prepareDocument(configBackupSeed).get(BACKUPS.address)?.answer,
+    ).toEqual(configBackupSeed.backups)
+  })
+
+  it('renders_config_split_editions_with_editions_seeded', async () => {
+    expect(isDocumentStart(configSplitEditionsSeed)).toBe(true)
+    const html = await renderDocument(configSplitEditionsSeed)
+    expect(html).toContain('Blue Sky Vol. 1')
+    expect(
+      prepareDocument(configSplitEditionsSeed).get(SPLIT_EDITIONS.address)
+        ?.answer,
+    ).toEqual(configSplitEditionsSeed.splitEditions)
+  })
+
+  it('seeds_open_proposals_badge_from_document_common', async () => {
+    const openProposals = {
+      proposals: proposalsSeed.proposals.proposals,
+      counts: { 'edition-of': 3 },
+    }
+    const seed = {
+      ...start,
+      openProposals,
+    }
+    expect(isDocumentStart(seed)).toBe(true)
+    const html = await renderDocument(seed)
+    expect(html).toContain('aria-label="More, 3 open proposals"')
+    expect(html).toContain(
+      '<span class="account-name">More</span><span class="count">3</span>',
+    )
+    expect(prepareDocument(seed).get(OPEN_PROPOSALS.address)?.answer).toEqual(
+      openProposals,
+    )
+  })
+
+  it('rejects_malformed_seeds_for_every_route_and_optional_common_field', () => {
+    const invalid: unknown[] = [
+      { ...seriesSeed, url: '/series/4' },
+      { ...seriesSeed, url: '/series/3/extra' },
+      { ...seriesSeed, seriesId: 0, url: '/series/0' },
+      { ...seriesSeed, seriesId: -1, url: '/series/-1' },
+      { ...seriesSeed, seriesId: 1.5, url: '/series/1.5' },
+      {
+        ...seriesSeed,
+        seriesId: Number.MAX_SAFE_INTEGER + 1,
+        url: `/series/${Number.MAX_SAFE_INTEGER + 1}`,
+      },
+      { ...seriesSeed, library: 0 },
+      { ...seriesSeed, library: -1 },
+      { ...seriesSeed, series: null },
+      { ...seriesSeed, series: { series: null, works: [] } },
+      {
+        ...seriesSeed,
+        series: { series: seriesSeed.series.series, works: null },
+      },
+      {
+        ...workCurationSeed,
+        slug: 'a/b',
+        url: '/works/a/b',
+        curation: { ...workCurationSeed.curation, slug: 'a/b' },
+      },
+      { ...workCurationSeed, url: '/works/other-slug' },
+      {
+        ...workCurationSeed,
+        curation: { ...workCurationSeed.curation, editions: null },
+      },
+      { ...proposalsSeed, url: '/proposals/extra' },
+      { ...proposalsSeed, proposals: null },
+      { ...proposalsSeed, proposals: { proposals: null, counts: {} } },
+      { ...proposalsSeed, proposals: { proposals: [], counts: null } },
+      { ...proposalsSeed, proposals: { proposals: [], counts: [] } },
+      { ...aboutSeed, url: '/about/licence' },
+      { ...aboutSeed, catalogOrigin: 123 },
+      { ...configRulesSeed, url: '/config/rule' },
+      { ...configRulesSeed, rules: { rules: null, complaints: [] } },
+      { ...configRulesSeed, rules: { rules: [], complaints: null } },
+      { ...configRulesSeed, roots: { roots: null } },
+      {
+        ...configRulesSeed,
+        acceptedProposals: { proposals: [], counts: null },
+      },
+      { ...configUsersSeed, url: '/config/users/5' },
+      { ...configUsersSeed, users: { users: null } },
+      { ...configUsersSeed, libraries: null },
+      { ...configBackupSeed, url: '/config/backups' },
+      { ...configBackupSeed, backups: { backups: null } },
+      { ...configSplitEditionsSeed, url: '/config/split' },
+      { ...configSplitEditionsSeed, splitEditions: { editions: null } },
+      { ...start, scans: null },
+      { ...start, scans: { ended: '0', libraries: [] } },
+      { ...start, scans: { ended: 0, libraries: null } },
+      { ...start, openProposals: null },
+      { ...start, openProposals: { proposals: null, counts: {} } },
+      { ...start, openProposals: { proposals: [], counts: null } },
+      { ...start, openProposals: { proposals: [], counts: [] } },
+    ]
+    for (const candidate of invalid) {
+      expect(
+        isDocumentStart(candidate as DocumentStart),
+        JSON.stringify(candidate),
+      ).toBe(false)
+    }
+    expect(
+      isDocumentStart({
+        version: 1,
+        url: '/config/libraries',
+        page: 'configLibraries',
+        account: start.account,
+        status: start.status,
+        about: start.about,
+        presentation: start.presentation,
+        libraries: [waitingLibrary],
+      }),
+    ).toBe(true)
+  })
 })

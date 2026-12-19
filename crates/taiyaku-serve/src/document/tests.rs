@@ -31,13 +31,15 @@ const FIRST_CSS: &str = "assets/first-paint-73a57cd0.css";
 const LATIN_SOURCE: &str = "assets/shippori-mincho-b1-latin-600-normal-AbCd1234.woff2";
 const LATIN_RULE: &str = r#"@font-face{font-family:Shippori Mincho B1;font-style:normal;font-display:swap;font-weight:600;src:url(/assets/shippori-mincho-b1-latin-600-normal-AbCd1234.woff2)format("woff2");unicode-range:U+??,U+2000-206F}"#;
 const THEME: &str = include_str!("../../../../web/public/theme.js");
+const ROUTES_CONTRACT: &str = include_str!("../../../../docs/contracts/document-routes.json");
 const TITLE: &str = "Second </script> & <Shelf>";
 const SUCCESS: &str = r#""html":"<main>rendered</main>""#;
 
 fn display() -> Value {
     json!({
-        "version": 1, "coverSize": 104, "seriesAndBooks": "apart",
+        "version": 2, "coverSize": 104, "seriesAndBooks": "apart",
         "continueStrip": false, "panel": "off", "alwaysShowAligned": true,
+        "layout": "grid", "editionSelector": true,
         "theme": "ink", "locale": "sv-SE", "origin": "http://books.example:8080"
     })
 }
@@ -132,9 +134,21 @@ async fn paired_title_app(
     fs::write(
         companion.join("pair.json"),
         json!({
-            "version": 2,
+            "version": 3,
             "buildId": build_id,
-            "css": {"library": [CSS], "account": [ACCOUNT_CSS], "config-libraries": [CONFIG_CSS]},
+            "css": {
+                "library": [CSS],
+                "series": [CSS],
+                "work-curation": [CSS],
+                "proposals": [CONFIG_CSS],
+                "account": [ACCOUNT_CSS],
+                "about": [ACCOUNT_CSS],
+                "config-libraries": [CONFIG_CSS],
+                "config-rules": [CONFIG_CSS],
+                "config-users": [CONFIG_CSS],
+                "config-backup": [CONFIG_CSS],
+                "config-split-editions": [CONFIG_CSS],
+            },
             "historyGuard": {"version": 1, "themeSha256": theme_sha},
             "firstCss": {"original": APP_CSS, "overlay": FIRST_CSS},
             "titleFaces": title_faces,
@@ -147,7 +161,7 @@ async fn paired_title_app(
         companion.join("worker.mjs"),
         format!(
             r#"printf '%s\n' "$$" > "$0.pid"
-               printf '%s\n' '{{"version":2,"buildId":"{build_id}"}}'
+               printf '%s\n' '{{"version":3,"buildId":"{build_id}"}}'
                while IFS= read -r message; do
                  id=${{message#'{{"id":"'}}
                  id=${{id%%'"'*}}
@@ -369,18 +383,26 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
     let url = "/?show=unread&sort=title";
     let mut invalid = vec!["".into(), "; taiyaku_display=malformed".into()];
     for (key, value) in [
-        ("version", json!(2)),
+        ("version", json!(1)),
+        ("version", json!(3)),
         ("coverSize", json!(145)),
         ("coverSize", json!(242)),
         ("continueStrip", json!("false")),
         ("showFullGridTitles", json!("true")),
         ("panel", json!("unexpected")),
+        ("layout", json!("masonry")),
+        ("editionSelector", json!("true")),
         ("locale", json!("en<script>")),
         ("locale", json!("zh-Hant-TW-other")),
         ("account", json!({"admin": true})),
     ] {
         let mut display = display();
         display[key] = value;
+        invalid.push(format!("; {}", display_cookie(&display)));
+    }
+    for key in ["layout", "editionSelector"] {
+        let mut display = display();
+        display.as_object_mut().expect("display object").remove(key);
         invalid.push(format!("; {}", display_cookie(&display)));
     }
     let valid = display_cookie(&display());
@@ -398,14 +420,19 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
         json!({
             "coverSize": 104, "seriesAndBooks": "apart", "continueStrip": false,
             "panel": "off", "alwaysShowAligned": true, "showFullGridTitles": false,
+            "layout": "grid", "editionSelector": true,
             "theme": "ink", "locale": "sv-SE"
         })
     );
-    let mut full_titles = display();
-    full_titles["showFullGridTitles"] = json!(true);
-    let req = raw_get(url, &format!("{session}; {}", display_cookie(&full_titles)));
+    let mut updated = display();
+    updated["showFullGridTitles"] = json!(true);
+    updated["layout"] = json!("table");
+    updated["editionSelector"] = json!(false);
+    let req = raw_get(url, &format!("{session}; {}", display_cookie(&updated)));
     let start = seed(request(&router, req).await).await;
     assert_eq!(start["presentation"]["showFullGridTitles"], true);
+    assert_eq!(start["presentation"]["layout"], "table");
+    assert_eq!(start["presentation"]["editionSelector"], false);
     renderer.shutdown().await;
 }
 
@@ -481,7 +508,6 @@ async fn renders_only_the_authorized_canonical_libraries_list() {
         "/config/libraries/",
         "/config/libraries/Kids",
         "/config/libraries/Kids/dirs/1",
-        "/config/users",
     ] {
         assert_eq!(
             body_string(request(&router, get(path, &admin)).await).await,
@@ -528,6 +554,10 @@ async fn renders_only_the_authorized_canonical_libraries_list() {
         (list, "libraries"),
         ("/api/library/status", "status"),
         ("/api/library/scans", "scans"),
+        (
+            "/api/library/proposals?state=open&min_score=1",
+            "openProposals",
+        ),
     ] {
         let response = request(&router, get(path, &admin)).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1376,6 +1406,18 @@ async fn timed_out_snapshot_keeps_its_slot_and_reissues_a_resolved_cookie() {
     seed(rendered).await;
 }
 
+fn contract() -> Value {
+    serde_json::from_str(ROUTES_CONTRACT).unwrap()
+}
+
+fn document_session_id(token: &str) -> String {
+    let stored = credential::token_sha256(token);
+    let reference =
+        Sha256::digest([b"taiyaku:document-session-id:v1\0", stored.as_bytes()].concat());
+    let hex: String = reference.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("document-{hex}")
+}
+
 #[test]
 fn document_route_parses_series_and_work_curation_uris() {
     use super::DocumentRoute;
@@ -1423,6 +1465,7 @@ fn document_route_parses_series_and_work_curation_uris() {
     for invalid in [
         "/series",
         "/series/",
+        "/series/0",
         "/series/abc",
         "/series/12/extra",
         "/series/9007199254740992",
@@ -1477,6 +1520,40 @@ fn document_route_parses_series_and_work_curation_uris() {
     }
 }
 
+#[test]
+fn document_routes_match_contract() {
+    let contract = contract();
+    let ssr = contract["ssr"].as_array().unwrap();
+    assert_eq!(ssr.len(), 11);
+    for entry in ssr {
+        let path = entry["path"]
+            .as_str()
+            .unwrap()
+            .replace(":id", "1")
+            .replace(":slug", "work-1");
+        let uri: axum::http::Uri = path.parse().unwrap();
+        let route = super::DocumentRoute::from_uri(&uri)
+            .unwrap_or_else(|| panic!("expected SSR route for {path}"));
+        assert_eq!(route.css_route(), entry["id"].as_str().unwrap(), "{path}");
+        assert_eq!(
+            route.is_admin_only(),
+            entry["adminOnly"].as_bool().unwrap(),
+            "{path}"
+        );
+    }
+    let client_only = contract["clientOnly"].as_array().unwrap();
+    assert_eq!(client_only.len(), 10);
+    for entry in client_only {
+        let path = entry["path"]
+            .as_str()
+            .unwrap()
+            .replace(":work", "1")
+            .replace('*', "extra");
+        let uri: axum::http::Uri = path.parse().unwrap();
+        assert_eq!(super::DocumentRoute::from_uri(&uri), None, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn series_document_renders_matching_api_and_respects_library_and_grants() {
     let (_, state, fixture, ids) = test_support::router_over_a_series_in_two_libraries();
@@ -1499,10 +1576,10 @@ async fn series_document_renders_matching_api_and_respects_library_and_grants() 
     let admin_start = seed(request(&router, get(&all_url, &admin)).await).await;
     assert_eq!(admin_start["page"], "series");
     assert_eq!(admin_start["url"], all_url);
-    assert_eq!(admin_start["id"], ids.series);
+    assert_eq!(admin_start["seriesId"], ids.series);
     assert_eq!(admin_start["library"], Value::Null);
-    assert_eq!(admin_start["works"].as_array().unwrap().len(), 5);
-    assert_eq!(admin_start["series"]["custom_cover"], false);
+    assert_eq!(admin_start["series"]["works"].as_array().unwrap().len(), 5);
+    assert_eq!(admin_start["series"]["series"]["custom_cover"], false);
     let api_admin: Value = serde_json::from_str(
         &body_string(
             request(
@@ -1514,17 +1591,16 @@ async fn series_document_renders_matching_api_and_respects_library_and_grants() 
         .await,
     )
     .unwrap();
-    assert_eq!(admin_start["series"], api_admin["series"]);
-    assert_eq!(admin_start["works"], api_admin["works"]);
+    assert_eq!(admin_start["series"], api_admin);
 
     // Admin narrowed to Kids sees only the 1 work in Kids.
     renderer.wait_until_ready().await;
     let kids_start = seed(request(&router, get(&kids_url, &admin)).await).await;
     assert_eq!(kids_start["page"], "series");
     assert_eq!(kids_start["url"], kids_url);
-    assert_eq!(kids_start["id"], ids.series);
+    assert_eq!(kids_start["seriesId"], ids.series);
     assert_eq!(kids_start["library"], ids.kids);
-    assert_eq!(kids_start["works"].as_array().unwrap().len(), 1);
+    assert_eq!(kids_start["series"]["works"].as_array().unwrap().len(), 1);
     let api_kids: Value = serde_json::from_str(
         &body_string(
             request(
@@ -1539,17 +1615,20 @@ async fn series_document_renders_matching_api_and_respects_library_and_grants() 
         .await,
     )
     .unwrap();
-    assert_eq!(kids_start["series"], api_kids["series"]);
-    assert_eq!(kids_start["works"], api_kids["works"]);
+    assert_eq!(kids_start["series"], api_kids);
 
     // Reader granted Manga alone sees 4 works and omits custom_cover.
     renderer.wait_until_ready().await;
     let reader_start = seed(request(&router, get(&manga_url, &reader)).await).await;
     assert_eq!(reader_start["page"], "series");
-    assert_eq!(reader_start["id"], ids.series);
+    assert_eq!(reader_start["seriesId"], ids.series);
     assert_eq!(reader_start["library"], ids.manga);
-    assert_eq!(reader_start["works"].as_array().unwrap().len(), 4);
-    assert!(reader_start["series"].get("custom_cover").is_none());
+    assert_eq!(reader_start["series"]["works"].as_array().unwrap().len(), 4);
+    assert!(
+        reader_start["series"]["series"]
+            .get("custom_cover")
+            .is_none()
+    );
 
     // Reader asking for withheld Kids library, missing series, or invalid id falls back to SPA shell.
     for fallback_url in [
@@ -1565,6 +1644,7 @@ async fn series_document_renders_matching_api_and_respects_library_and_grants() 
             "{fallback_url}"
         );
     }
+    renderer.shutdown().await;
 }
 
 #[tokio::test]
@@ -1623,4 +1703,406 @@ async fn work_curation_document_is_admin_only_and_falls_back_cleanly() {
     .unwrap();
     assert_eq!(start["curation"], api_curation);
     assert!(start["scans"].is_object());
+    renderer.shutdown().await;
+}
+
+#[tokio::test]
+async fn all_admin_only_routes_fall_back_for_readers_and_device_credentials() {
+    let fixture = Fixture::new("document-admin-only");
+    let state = Arc::new(test_support::state(&fixture));
+    let reader_id = {
+        let conn = state.library.conn();
+        account::add(&conn, "reader", "test password", "user").unwrap()
+    };
+    let reader = cookie(&state, reader_id, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let contract = contract();
+    for entry in contract["ssr"].as_array().unwrap() {
+        if entry["adminOnly"] != true {
+            continue;
+        }
+        let path = entry["path"].as_str().unwrap().replace(":slug", "work-1");
+        let mut device = raw_get(&path, &display_cookie(&display()));
+        device.headers_mut().insert(
+            header::AUTHORIZATION,
+            test_support::fixture_authorization().parse().unwrap(),
+        );
+        for req in [
+            get(&path, &reader),
+            device,
+            raw_get(&path, &display_cookie(&display())),
+        ] {
+            assert_eq!(
+                body_string(request(&router, req).await).await,
+                INDEX,
+                "{path}"
+            );
+        }
+    }
+    renderer.shutdown().await;
+}
+
+#[tokio::test]
+async fn renders_series_and_respects_layout_for_work_title_fonts() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let (series_a, series_b, work_a, reader_id) = {
+        let conn = state.library.conn();
+        let series_a: i64 = conn
+            .query_row(
+                "SELECT id FROM series WHERE id = (SELECT series_id FROM series_title WHERE title = 'Series A')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let series_b: i64 = conn
+            .query_row(
+                "SELECT id FROM series WHERE id = (SELECT series_id FROM series_title WHERE title = 'Series B')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let work_a: i64 = conn
+            .query_row(
+                "SELECT id FROM work WHERE series_id = ?1 LIMIT 1",
+                [series_a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE series_title SET title = 'Series A Я' WHERE series_id = ?1",
+            [series_a],
+        )
+        .unwrap();
+        conn.execute("UPDATE work SET title = 'Work 雨' WHERE id = ?1", [work_a])
+            .unwrap();
+        let reader_id = account::add(&conn, "reader", "test password", "user").unwrap();
+        account::grant_library(&conn, reader_id, 1).unwrap();
+        (series_a, series_b, work_a, reader_id)
+    };
+    let admin = cookie(&state, 1, "fresh");
+    let reader = cookie(&state, reader_id, "fresh");
+    let (router, renderer, files) =
+        paired_title_app(&fixture, &state, SUCCESS, &["U+042F", "U+96E8"], 0).await;
+
+    for path in [
+        "/series/999".to_owned(),
+        "/series/0".to_owned(),
+        "/series/01".to_owned(),
+        format!("/series/{series_a}?library=bad"),
+        format!("/series/{series_a}/extra"),
+    ] {
+        assert_eq!(
+            body_string(request(&router, get(&path, &admin)).await).await,
+            INDEX,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        body_string(request(&router, get(&format!("/series/{series_b}"), &reader)).await).await,
+        INDEX,
+        "a series hidden by a library grant must fall back"
+    );
+
+    let scoped_url = format!("/series/{series_a}?library=1&edition=EN");
+    renderer.wait_until_ready().await;
+    let admin_html = body_string(request(&router, get(&scoped_url, &admin)).await).await;
+    assert!(admin_html.contains(&files[0]), "series title font in grid");
+    assert!(admin_html.contains(&files[1]), "work title font in grid");
+    let (_, tail) = admin_html
+        .split_once(r#"<script id="document-start" type="application/json">"#)
+        .unwrap();
+    let admin_start: Value = serde_json::from_str(tail.split_once("</script>").unwrap().0).unwrap();
+    let api_scoped: Value = serde_json::from_str(
+        &body_string(
+            request(
+                &router,
+                get(&format!("/api/library/series/{series_a}?library=1"), &admin),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(admin_start["page"], "series");
+    assert_eq!(admin_start["seriesId"], series_a);
+    assert_eq!(admin_start["library"], 1);
+    assert_eq!(admin_start["url"], scoped_url);
+    assert_eq!(admin_start["series"], api_scoped);
+    assert!(admin_start.get("openProposals").is_some());
+    assert!(admin_start.get("scans").is_some());
+
+    let mut table = display();
+    table["layout"] = json!("table");
+    renderer.wait_until_ready().await;
+    let table_html = body_string(
+        request(
+            &router,
+            raw_get(
+                &format!("/series/{series_a}"),
+                &format!("{reader}; {}", display_cookie(&table)),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(table_html.contains(&files[0]), "series title font in table");
+    assert!(
+        !table_html.contains(&files[1]),
+        "work-only font omitted in table"
+    );
+    let (_, tail) = table_html
+        .split_once(r#"<script id="document-start" type="application/json">"#)
+        .unwrap();
+    let reader_start: Value =
+        serde_json::from_str(tail.split_once("</script>").unwrap().0).unwrap();
+    assert_eq!(reader_start["library"], Value::Null);
+    assert!(reader_start.get("openProposals").is_none());
+    assert!(reader_start.get("scans").is_none());
+    assert_eq!(reader_start["series"]["works"][0]["id"], work_a);
+    renderer.shutdown().await;
+}
+
+#[tokio::test]
+async fn renders_proposals_and_about_documents() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let reader_id = {
+        let conn = state.library.conn();
+        conn.execute(
+            "INSERT INTO proposal (kind, subject_id, target_id, score, reason, state)
+             VALUES ('same-series', 1, 2, 1.5, 'open match', 'open')",
+            [],
+        )
+        .unwrap();
+        account::add(&conn, "reader", "test password", "user").unwrap()
+    };
+    let admin = cookie(&state, 1, "fresh");
+    let reader = cookie(&state, reader_id, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    let proposals = rendered_seed(
+        request(&router, get("/proposals", &admin)).await,
+        CONFIG_CSS,
+    )
+    .await;
+    let api_proposals: Value = serde_json::from_str(
+        &body_string(
+            request(
+                &router,
+                get("/api/library/proposals?state=open&min_score=1", &admin),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(proposals["page"], "proposals");
+    assert_eq!(proposals["url"], "/proposals");
+    assert_eq!(proposals["proposals"], api_proposals);
+    assert!(proposals.get("scans").is_some());
+    assert!(
+        proposals.get("openProposals").is_none(),
+        "proposals route must omit duplicate openProposals"
+    );
+
+    renderer.wait_until_ready().await;
+    let reader_about =
+        rendered_seed(request(&router, get("/about", &reader)).await, ACCOUNT_CSS).await;
+    assert_eq!(reader_about["page"], "about");
+    assert_eq!(reader_about["url"], "/about");
+    assert_eq!(reader_about["catalogOrigin"], "http://books.example:8080");
+    assert!(reader_about.get("scans").is_none());
+    assert!(reader_about.get("openProposals").is_none());
+
+    renderer.wait_until_ready().await;
+    let admin_about =
+        rendered_seed(request(&router, get("/about", &admin)).await, ACCOUNT_CSS).await;
+    assert_eq!(admin_about["page"], "about");
+    assert!(admin_about.get("scans").is_some());
+    assert!(admin_about.get("openProposals").is_some());
+    renderer.shutdown().await;
+}
+
+#[tokio::test]
+async fn renders_config_rules_users_backup_and_split_editions() {
+    let (_base_router, state, fixture) = test_support::router_over_a_file_backed_library();
+    let second_token = credential::mint_token();
+    let expired_token = credential::mint_token();
+    let admin_token = credential::mint_token();
+    let (second_id, second_key) = {
+        let conn = state.library.conn();
+        let db = state.library.path().unwrap().to_path_buf();
+        taiyaku_library::backup::take_named(
+            &conn,
+            &taiyaku_library::backup::directory_for(&db),
+            "library-20261110T120000Z-before-v19.db",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series, note)
+             VALUES (1, 'prefix', 'Scanned/', 'path', 'Scanned', 'fixture rule')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proposal (kind, subject_id, target_id, score, reason, state)
+             VALUES ('same-series', 1, 1, 1.5, 'open fixture', 'open'),
+                    ('align', 1, NULL, 1.0, 'accepted fixture', 'accepted')",
+            [],
+        )
+        .unwrap();
+        let second_id = account::add(&conn, "second", "test password", "user").unwrap();
+        let second_key = account::create_key(&conn, second_id, "Second key").unwrap();
+        account::open_session(&conn, 1, &admin_token, Some("Admin browser"), None).unwrap();
+        account::open_session(
+            &conn,
+            second_id,
+            &second_token,
+            Some("Second browser"),
+            None,
+        )
+        .unwrap();
+        account::open_session(
+            &conn,
+            second_id,
+            &expired_token,
+            Some("Expired browser"),
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE session SET expires = datetime('now', '-1 day') WHERE token_sha256 = ?1",
+            [credential::token_sha256(&expired_token)],
+        )
+        .unwrap();
+        (second_id, second_key)
+    };
+    let admin = format!("{}={admin_token}", crate::session::COOKIE_NAME);
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    let rules_start = rendered_seed(
+        request(&router, get("/config/rules", &admin)).await,
+        CONFIG_CSS,
+    )
+    .await;
+    assert_eq!(rules_start["page"], "configRules");
+    for (path, field) in [
+        ("/api/library/rules", "rules"),
+        ("/api/library/roots", "roots"),
+        ("/api/library/proposals?state=accepted", "acceptedProposals"),
+        (
+            "/api/library/proposals?state=open&min_score=1",
+            "openProposals",
+        ),
+    ] {
+        let answer: Value =
+            serde_json::from_str(&body_string(request(&router, get(path, &admin)).await).await)
+                .unwrap();
+        assert_eq!(rules_start[field], answer, "{path}");
+    }
+    assert!(rules_start.get("scans").is_some());
+
+    renderer.wait_until_ready().await;
+    let users_response = request(&router, get("/config/users", &admin)).await;
+    assert_eq!(users_response.status(), StatusCode::OK);
+    let users_html = body_string(users_response).await;
+    let stored_hashes: Vec<String> = {
+        let conn = state.library.conn();
+        let mut stmt = conn.prepare("SELECT token_sha256 FROM session").unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert!(stored_hashes.len() >= 3);
+    for secret in [&admin_token, &second_token, &expired_token, &second_key] {
+        assert!(!users_html.contains(secret));
+        assert!(!users_html.contains(&credential::token_sha256(secret)));
+    }
+    for hash in &stored_hashes {
+        assert!(!users_html.contains(hash));
+    }
+    assert!(!users_html.contains("Expired browser"));
+    let (_, tail) = users_html
+        .split_once(r#"<script id="document-start" type="application/json">"#)
+        .unwrap();
+    let users_json = tail.split_once("</script>").unwrap().0;
+    for secret in [&admin_token, &second_token, &expired_token, &second_key] {
+        assert!(!users_json.contains(secret));
+        assert!(!users_json.contains(&credential::token_sha256(secret)));
+    }
+    for hash in &stored_hashes {
+        assert!(!users_json.contains(hash));
+    }
+    let users_start: Value = serde_json::from_str(users_json).unwrap();
+    assert_eq!(users_start["page"], "configUsers");
+    assert!(users_start.get("openProposals").is_some());
+    assert!(users_start.get("scans").is_some());
+    let api_libs: Value = serde_json::from_str(
+        &body_string(request(&router, get("/api/library/libraries", &admin)).await).await,
+    )
+    .unwrap();
+    assert_eq!(users_start["libraries"], api_libs["libraries"]);
+    let users = users_start["users"]["users"].as_array().unwrap();
+    let admin_user = users.iter().find(|u| u["id"] == 1).unwrap();
+    let admin_sessions = admin_user["sessions"].as_array().unwrap();
+    let current_sessions: Vec<_> = admin_sessions
+        .iter()
+        .filter(|s| s["current"] == true)
+        .collect();
+    assert_eq!(current_sessions.len(), 1);
+    assert_eq!(current_sessions[0]["user_agent"], "Admin browser");
+    assert_eq!(current_sessions[0]["id"], document_session_id(&admin_token));
+    let second_user = users.iter().find(|u| u["id"] == second_id).unwrap();
+    assert_eq!(second_user["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        second_user["sessions"][0]["id"],
+        document_session_id(&second_token)
+    );
+    assert_eq!(second_user["sessions"][0]["current"], false);
+
+    renderer.wait_until_ready().await;
+    let backup_start = rendered_seed(
+        request(&router, get("/config/backup", &admin)).await,
+        CONFIG_CSS,
+    )
+    .await;
+    let api_backups: Value = serde_json::from_str(
+        &body_string(request(&router, get("/api/library/backups", &admin)).await).await,
+    )
+    .unwrap();
+    assert_eq!(backup_start["page"], "configBackup");
+    assert_eq!(backup_start["backups"], api_backups);
+    assert_eq!(
+        backup_start["backups"]["backups"].as_array().unwrap().len(),
+        1
+    );
+    assert!(backup_start.get("openProposals").is_some());
+    assert!(backup_start.get("scans").is_some());
+
+    renderer.wait_until_ready().await;
+    let split_start = rendered_seed(
+        request(&router, get("/config/split-editions", &admin)).await,
+        CONFIG_CSS,
+    )
+    .await;
+    let api_split: Value = serde_json::from_str(
+        &body_string(request(&router, get("/api/library/split-editions", &admin)).await).await,
+    )
+    .unwrap();
+    assert_eq!(split_start["page"], "configSplitEditions");
+    assert_eq!(split_start["splitEditions"], api_split);
+    assert!(split_start.get("openProposals").is_some());
+    assert!(split_start.get("scans").is_some());
+    renderer.shutdown().await;
+
+    let mem_fixture = Fixture::new("document-backup-memory");
+    let mem_state = Arc::new(test_support::state(&mem_fixture));
+    let mem_admin = cookie(&mem_state, 1, "fresh");
+    let (mem_router, mem_renderer) = paired_app(&mem_fixture, &mem_state, SUCCESS).await;
+    assert_eq!(
+        body_string(request(&mem_router, get("/config/backup", &mem_admin)).await).await,
+        INDEX,
+        "in-memory DB has no backup directory"
+    );
+    mem_renderer.shutdown().await;
 }

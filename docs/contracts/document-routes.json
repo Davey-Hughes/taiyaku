@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "ssr": [
+    {
+      "id": "library",
+      "page": "library",
+      "path": "/",
+      "entry": "index.html",
+      "adminOnly": false,
+      "titleFonts": true,
+      "reads": ["status", "about", "grid", "home"]
+    },
+    {
+      "id": "series",
+      "page": "series",
+      "path": "/series/:id",
+      "entry": "index.html",
+      "adminOnly": false,
+      "titleFonts": true,
+      "reads": ["status", "about", "series"]
+    },
+    {
+      "id": "work-curation",
+      "page": "workCuration",
+      "path": "/works/:slug",
+      "entry": "index.html",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "workCuration"]
+    },
+    {
+      "id": "proposals",
+      "page": "proposals",
+      "path": "/proposals",
+      "entry": "src/Proposals.tsx",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "proposals"]
+    },
+    {
+      "id": "account",
+      "page": "account",
+      "path": "/account",
+      "entry": "src/Account.tsx",
+      "adminOnly": false,
+      "titleFonts": false,
+      "reads": ["status", "about", "keys", "sessions"]
+    },
+    {
+      "id": "about",
+      "page": "about",
+      "path": "/about",
+      "entry": "src/About.tsx",
+      "adminOnly": false,
+      "titleFonts": false,
+      "reads": ["status", "about"]
+    },
+    {
+      "id": "config-libraries",
+      "page": "configLibraries",
+      "path": "/config/libraries",
+      "entry": "src/Config.tsx",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "libraries"]
+    },
+    {
+      "id": "config-rules",
+      "page": "configRules",
+      "path": "/config/rules",
+      "entry": "src/Config.tsx",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "rules", "roots", "acceptedProposals"]
+    },
+    {
+      "id": "config-users",
+      "page": "configUsers",
+      "path": "/config/users",
+      "entry": "src/Config.tsx",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "users", "libraries"]
+    },
+    {
+      "id": "config-backup",
+      "page": "configBackup",
+      "path": "/config/backup",
+      "entry": "src/Config.tsx",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "backups"]
+    },
+    {
+      "id": "config-split-editions",
+      "page": "configSplitEditions",
+      "path": "/config/split-editions",
+      "entry": "src/Config.tsx",
+      "adminOnly": true,
+      "titleFonts": false,
+      "reads": ["status", "about", "splitEditions"]
+    }
+  ],
+  "clientOnly": [
+    {
+      "path": "/read/:work",
+      "reason": "Comic reader (WASM/sidecar/page decode)"
+    },
+    {
+      "path": "/book/:work",
+      "reason": "EPUB reader (chapter layout/fonts)"
+    },
+    {
+      "path": "/about/licence",
+      "reason": "Large bundled licence text chunk"
+    },
+    {
+      "path": "/search",
+      "reason": "Client redirect to /?q="
+    },
+    {
+      "path": "/config",
+      "reason": "Client redirect to leading configuration tab"
+    },
+    {
+      "path": "/config/new-library",
+      "reason": "Admin library creation form"
+    },
+    {
+      "path": "/config/new-account",
+      "reason": "Admin account creation form"
+    },
+    {
+      "path": "/config/libraries/*",
+      "reason": "Admin library detail and directory sub-routes"
+    },
+    {
+      "path": "/config/users/*",
+      "reason": "Admin account detail sub-routes"
+    },
+    {
+      "path": "/config/roots",
+      "reason": "Legacy redirect to /config/libraries"
+    }
+  ]
+}

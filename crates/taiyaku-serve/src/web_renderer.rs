@@ -23,9 +23,21 @@ use tokio::{
     time::{self, Instant},
 };
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HISTORY_GUARD_VERSION: u32 = 1;
-const ROUTES: [&str; 3] = ["library", "account", "config-libraries"];
+const ROUTES: [&str; 11] = [
+    "library",
+    "series",
+    "work-curation",
+    "proposals",
+    "account",
+    "about",
+    "config-libraries",
+    "config-rules",
+    "config-users",
+    "config-backup",
+    "config-split-editions",
+];
 const MAX_SEED: usize = 4 * 1024 * 1024;
 const MAX_REPLY: usize = 8 * 1024 * 1024;
 const MAX_TITLE_FACES: usize = 12;

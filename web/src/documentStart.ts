@@ -3,6 +3,9 @@ import { hydrateRoot, type Root } from 'react-dom/client'
 import { BrowserRouter } from 'react-router'
 import type { About } from './about'
 import type { ApiKey, Me, SessionRow } from './api'
+import type { Backup } from './backup'
+import type { Root as LibraryRoot } from './config'
+import type { Inbox } from './curation'
 import {
   DocumentPreferences,
   type DocumentPresentation,
@@ -18,18 +21,28 @@ import type {
 } from './library'
 import {
   ABOUT,
+  ACCEPTED_PROPOSALS,
+  BACKUPS,
   KEYS,
   LIBRARIES,
   LIBRARY_STATUS,
   libraryReads,
+  OPEN_PROPOSALS,
+  ROOTS,
+  RULES,
   SESSIONS,
+  SPLIT_EDITIONS,
   seriesRead,
+  USERS,
   workCurationRead,
 } from './pageReads'
-import { type PreparedReads, seedReads } from './reads'
+import { type PreparedReads, type Read, seedReads } from './reads'
 import { preloadDocumentRoute } from './routeChunks'
 import { AppRoutes, type InitialDocument } from './Routes'
+import type { Rule } from './rules'
 import { type ScanFeed, seedScanFeed } from './scanFeed'
+import type { SplitEdition } from './splitEditions'
+import type { User } from './users'
 import type { WorkCuration } from './workCuration'
 
 interface DocumentCommon {
@@ -39,6 +52,8 @@ interface DocumentCommon {
   status: LibraryStatus
   about: About
   presentation: DocumentPresentation
+  scans?: ScanFeed
+  openProposals?: Inbox
 }
 
 interface LibraryDocument {
@@ -46,24 +61,25 @@ interface LibraryDocument {
   library: number | null
   grid: Grid
   home: HomeLists
-  scans?: ScanFeed
   titleOrder?: string[]
 }
 
 interface SeriesDocument {
   page: 'series'
-  id: number
+  seriesId: number
   library: number | null
-  series: SeriesDetail
-  works: WorkCard[]
-  scans?: ScanFeed
+  series: { series: SeriesDetail; works: WorkCard[] }
 }
 
 interface WorkCurationDocument {
   page: 'workCuration'
   slug: string
   curation: WorkCuration
-  scans?: ScanFeed
+}
+
+interface ProposalsDocument {
+  page: 'proposals'
+  proposals: Inbox
 }
 
 interface AccountDocument {
@@ -73,10 +89,37 @@ interface AccountDocument {
   catalogOrigin: string
 }
 
+interface AboutDocument {
+  page: 'about'
+  catalogOrigin: string
+}
+
 interface ConfigLibrariesDocument {
   page: 'configLibraries'
   libraries: Library[]
-  scans: ScanFeed
+}
+
+interface ConfigRulesDocument {
+  page: 'configRules'
+  rules: { rules: Rule[]; complaints: string[] }
+  roots: { roots: LibraryRoot[] }
+  acceptedProposals: Inbox
+}
+
+interface ConfigUsersDocument {
+  page: 'configUsers'
+  users: { users: User[] }
+  libraries: Library[]
+}
+
+interface ConfigBackupDocument {
+  page: 'configBackup'
+  backups: { backups: Backup[] }
+}
+
+interface ConfigSplitEditionsDocument {
+  page: 'configSplitEditions'
+  splitEditions: { editions: SplitEdition[] }
 }
 
 export type DocumentStart = DocumentCommon &
@@ -84,15 +127,18 @@ export type DocumentStart = DocumentCommon &
     | LibraryDocument
     | SeriesDocument
     | WorkCurationDocument
+    | ProposalsDocument
     | AccountDocument
+    | AboutDocument
     | ConfigLibrariesDocument
+    | ConfigRulesDocument
+    | ConfigUsersDocument
+    | ConfigBackupDocument
+    | ConfigSplitEditionsDocument
   )
 
-function isSeriesUrl(url: string, id: number): boolean {
-  const path = url.split('?')[0]
-  if (!path.startsWith('/series/')) return false
-  const raw = path.slice('/series/'.length)
-  return /^\d+$/.test(raw) && Number(raw) === id
+function hasPath(url: string, path: string): boolean {
+  return url === path || url.startsWith(`${path}?`)
 }
 
 function isWorkCurationUrl(url: string, slug: string): boolean {
@@ -107,6 +153,24 @@ function isWorkCurationUrl(url: string, slug: string): boolean {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isValidScanFeed(scans: unknown): boolean {
+  return (
+    isRecord(scans) &&
+    typeof scans.ended === 'number' &&
+    Array.isArray(scans.libraries)
+  )
+}
+
+function isValidInbox(inbox: unknown): boolean {
+  return (
+    isRecord(inbox) && Array.isArray(inbox.proposals) && isRecord(inbox.counts)
+  )
+}
+
 export function isDocumentStart(
   start: DocumentStart | null | undefined,
 ): start is DocumentStart {
@@ -116,27 +180,25 @@ export function isDocumentStart(
     !start.account ||
     !start.status ||
     !start.about ||
-    !start.presentation
+    !start.presentation ||
+    (start.scans !== undefined && !isValidScanFeed(start.scans)) ||
+    (start.openProposals !== undefined && !isValidInbox(start.openProposals))
   ) {
     return false
   }
   switch (start.page) {
     case 'library':
-      return (
-        (start.url === '/' || start.url.startsWith('/?')) &&
-        Boolean(start.grid && start.home)
-      )
+      return hasPath(start.url, '/') && Boolean(start.grid && start.home)
     case 'series':
       return (
-        typeof start.id === 'number' &&
-        Number.isSafeInteger(start.id) &&
-        start.id >= 0 &&
+        Number.isSafeInteger(start.seriesId) &&
+        start.seriesId > 0 &&
         (start.library === null ||
-          (typeof start.library === 'number' &&
-            Number.isSafeInteger(start.library) &&
-            start.library > 0)) &&
-        isSeriesUrl(start.url, start.id) &&
-        Boolean(start.series && Array.isArray(start.works))
+          (Number.isSafeInteger(start.library) && start.library > 0)) &&
+        hasPath(start.url, `/series/${start.seriesId}`) &&
+        isRecord(start.series) &&
+        isRecord(start.series.series) &&
+        Array.isArray(start.series.works)
       )
     case 'workCuration':
       return (
@@ -149,20 +211,47 @@ export function isDocumentStart(
             Array.isArray(start.curation.editions),
         )
       )
+    case 'proposals':
+      return hasPath(start.url, '/proposals') && isValidInbox(start.proposals)
     case 'account':
       return (
-        (start.url === '/account' || start.url.startsWith('/account?')) &&
+        hasPath(start.url, '/account') &&
         Array.isArray(start.keys) &&
         Array.isArray(start.sessions) &&
         typeof start.catalogOrigin === 'string'
       )
+    case 'about':
+      return (
+        hasPath(start.url, '/about') && typeof start.catalogOrigin === 'string'
+      )
     case 'configLibraries':
       return (
-        (start.url === '/config/libraries' ||
-          start.url.startsWith('/config/libraries?')) &&
-        Array.isArray(start.libraries) &&
-        typeof start.scans?.ended === 'number' &&
-        Array.isArray(start.scans.libraries)
+        hasPath(start.url, '/config/libraries') &&
+        Array.isArray(start.libraries)
+      )
+    case 'configRules':
+      return (
+        hasPath(start.url, '/config/rules') &&
+        Array.isArray(start.rules?.rules) &&
+        Array.isArray(start.rules.complaints) &&
+        Array.isArray(start.roots?.roots) &&
+        isValidInbox(start.acceptedProposals)
+      )
+    case 'configUsers':
+      return (
+        hasPath(start.url, '/config/users') &&
+        Array.isArray(start.users?.users) &&
+        Array.isArray(start.libraries)
+      )
+    case 'configBackup':
+      return (
+        hasPath(start.url, '/config/backup') &&
+        Array.isArray(start.backups?.backups)
+      )
+    case 'configSplitEditions':
+      return (
+        hasPath(start.url, '/config/split-editions') &&
+        Array.isArray(start.splitEditions?.editions)
       )
     default:
       return false
@@ -182,31 +271,54 @@ export function AppTree({ initial }: { initial?: InitialDocument }) {
   )
 }
 
-function documentAnswers(start: DocumentStart) {
-  const common = [
+export function documentAnswers(
+  start: DocumentStart,
+): ReadonlyArray<readonly [Read<unknown>, unknown]> {
+  const common: Array<readonly [Read<unknown>, unknown]> = [
     [LIBRARY_STATUS, start.status],
     [ABOUT, start.about],
-  ] as const
-  if (start.page === 'account') {
-    return [...common, [KEYS, start.keys], [SESSIONS, start.sessions]] as const
+  ]
+  if (start.openProposals !== undefined && start.page !== 'proposals') {
+    common.push([OPEN_PROPOSALS, start.openProposals])
   }
-  if (start.page === 'configLibraries') {
-    return [...common, [LIBRARIES, { libraries: start.libraries }]] as const
+  switch (start.page) {
+    case 'library': {
+      const [grid, home] = libraryReads(start.library ?? undefined)
+      return [...common, [grid, start.grid], [home, start.home]]
+    }
+    case 'series':
+      return [
+        ...common,
+        [seriesRead(start.seriesId, start.library ?? undefined), start.series],
+      ]
+    case 'workCuration':
+      return [...common, [workCurationRead(start.slug), start.curation]]
+    case 'proposals':
+      return [...common, [OPEN_PROPOSALS, start.proposals]]
+    case 'account':
+      return [...common, [KEYS, start.keys], [SESSIONS, start.sessions]]
+    case 'about':
+      return common
+    case 'configLibraries':
+      return [...common, [LIBRARIES, { libraries: start.libraries }]]
+    case 'configRules':
+      return [
+        ...common,
+        [RULES, start.rules],
+        [ROOTS, start.roots],
+        [ACCEPTED_PROPOSALS, start.acceptedProposals],
+      ]
+    case 'configUsers':
+      return [
+        ...common,
+        [USERS, start.users],
+        [LIBRARIES, { libraries: start.libraries }],
+      ]
+    case 'configBackup':
+      return [...common, [BACKUPS, start.backups]]
+    case 'configSplitEditions':
+      return [...common, [SPLIT_EDITIONS, start.splitEditions]]
   }
-  if (start.page === 'series') {
-    return [
-      ...common,
-      [
-        seriesRead(start.id, start.library ?? undefined),
-        { series: start.series, works: start.works },
-      ],
-    ] as const
-  }
-  if (start.page === 'workCuration') {
-    return [...common, [workCurationRead(start.slug), start.curation]] as const
-  }
-  const [grid, home] = libraryReads(start.library ?? undefined)
-  return [...common, [grid, start.grid], [home, start.home]] as const
 }
 
 /** Builds a snapshot without accessing the tab's read store. */
@@ -223,29 +335,25 @@ export function initialDocument(
   start: DocumentStart,
   reads = prepareDocument(start),
 ): InitialDocument {
-  const common = {
+  const common: InitialDocument = {
     account: start.account,
     reads,
     presentation: start.presentation,
+    scans: start.scans,
   }
-  if (start.page === 'account') {
+  if (start.page === 'account' || start.page === 'about') {
     return { ...common, catalogOrigin: start.catalogOrigin }
   }
-  if (
-    start.page === 'configLibraries' ||
-    start.page === 'series' ||
-    start.page === 'workCuration'
-  ) {
-    return { ...common, scans: start.scans }
+  if (start.page === 'library') {
+    return {
+      ...common,
+      libraryOrder: start.titleOrder && {
+        grid: start.grid,
+        keys: start.titleOrder,
+      },
+    }
   }
-  return {
-    ...common,
-    scans: start.scans,
-    libraryOrder: start.titleOrder && {
-      grid: start.grid,
-      keys: start.titleOrder,
-    },
-  }
+  return common
 }
 
 export async function hydrateDocument(
@@ -258,7 +366,7 @@ export async function hydrateDocument(
     reads,
     documentAnswers(start).map(([read]) => read),
   )
-  if (start.page !== 'account' && start.scans !== undefined) {
+  if (start.scans !== undefined) {
     seedScanFeed(start.scans)
   }
   return hydrateRoot(

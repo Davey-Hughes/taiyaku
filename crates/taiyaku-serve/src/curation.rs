@@ -361,6 +361,36 @@ pub(crate) struct InboxQuery {
     min_score: f64,
 }
 
+pub(crate) fn list_body(
+    conn: &rusqlite::Connection,
+    state: Option<&str>,
+    kind: Option<&str>,
+    min_score: f64,
+) -> Result<serde_json::Value, String> {
+    let filter = Filter {
+        state: state.map(str::to_owned),
+        kind: kind.map(str::to_owned),
+        min_score,
+    };
+    let listed = proposals::list(conn, &filter)?;
+    // **Counted within the state being viewed and above the same
+    // `min_score`, not within `open` at no threshold always.** The tabs
+    // count kinds, and a person reading the dismissed tab is asking how
+    // many dismissed proposals of each kind there are; a threshold that
+    // filtered the list and not the counts would leave a tab with a count
+    // over an empty list.
+    //
+    // `kind` is the one parameter deliberately not applied — a tab cannot
+    // count itself out of existence, which is the ordinary faceted shape:
+    // each facet counted with its own filter removed.
+    let counted_state = state.unwrap_or(DEFAULT_COUNTED_STATE);
+    let counts = proposals::counts_by_kind(conn, counted_state, min_score)?;
+    Ok(serde_json::json!({
+        "proposals": listed.iter().map(listed_proposal_json).collect::<Vec<_>>(),
+        "counts": counts,
+    }))
+}
+
 /// `GET /api/library/proposals` — the inbox, and the counts its tabs carry.
 pub(crate) async fn list(
     State(state): State<Arc<ServeState>>,
@@ -383,29 +413,13 @@ pub(crate) async fn list(
     // already passes through.
     let built = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        let filter = Filter {
-            state: query.state.clone(),
-            kind: query.kind.clone(),
-            min_score: query.min_score,
-        };
-        let listed = proposals::list(&conn, &filter).map_err(NoAnswer::Failed)?;
-        // **Counted within the state being viewed and above the same
-        // `min_score`, not within `open` at no threshold always.** The tabs
-        // count kinds, and a person reading the dismissed tab is asking how
-        // many dismissed proposals of each kind there are; a threshold that
-        // filtered the list and not the counts would leave a tab with a count
-        // over an empty list.
-        //
-        // `kind` is the one parameter deliberately not applied — a tab cannot
-        // count itself out of existence, which is the ordinary faceted shape:
-        // each facet counted with its own filter removed.
-        let counted_state = query.state.as_deref().unwrap_or(DEFAULT_COUNTED_STATE);
-        let counts = proposals::counts_by_kind(&conn, counted_state, query.min_score)
-            .map_err(NoAnswer::Failed)?;
-        Ok::<_, NoAnswer>(serde_json::json!({
-            "proposals": listed.iter().map(listed_proposal_json).collect::<Vec<_>>(),
-            "counts": counts,
-        }))
+        list_body(
+            &conn,
+            query.state.as_deref(),
+            query.kind.as_deref(),
+            query.min_score,
+        )
+        .map_err(NoAnswer::Failed)
     })
     .await;
 

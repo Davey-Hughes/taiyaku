@@ -1267,7 +1267,7 @@ fn sessions_body(
 
 /// A document can name a session for revocation without handing its stored
 /// token hash to the renderer. Ordinary API listings still use the legacy ID.
-fn document_session_id(stored_id: &str) -> String {
+pub(crate) fn document_session_id(stored_id: &str) -> String {
     let digest = taiyaku_library::credential::token_sha256(&format!(
         "taiyaku:document-session-id:v1\0{stored_id}"
     ));
@@ -1287,6 +1287,29 @@ fn resolve_document_session_id(
     )
 }
 
+/// Resolves a revocation target to a stored session ID.
+///
+/// Ordinary API callers pass the stored token hash directly. Document-seeded
+/// callers pass `document-<64 lowercase hex>`, which resolves only against live
+/// sessions of `user_id`; malformed or unmatched references answer `Ok(None)`.
+pub(crate) fn resolve_revocation_session_id(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    if let Some(digest) = session_id.strip_prefix("document-") {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Ok(None);
+        }
+        return resolve_document_session_id(conn, user_id, &session_id);
+    }
+    Ok(Some(session_id))
+}
+
 pub(crate) async fn revoke_session(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
@@ -1300,20 +1323,8 @@ pub(crate) async fn revoke_session(
     }
     let revoked = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        let id = if let Some(digest) = id.strip_prefix("document-") {
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return Ok(false);
-            }
-            match resolve_document_session_id(&conn, user_id, &id)? {
-                Some(stored_id) => stored_id,
-                None => return Ok(false),
-            }
-        } else {
-            id
+        let Some(id) = resolve_revocation_session_id(&conn, user_id, id)? else {
+            return Ok(false);
         };
         taiyaku_library::account::revoke_session(&conn, user_id, &id)
     })

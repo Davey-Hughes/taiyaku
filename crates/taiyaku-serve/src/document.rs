@@ -14,7 +14,10 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use crate::web_renderer::WebRenderer;
-use crate::{ServeState, about, auth, libraries_api, library_api, scan_feed, scan_jobs, session};
+use crate::{
+    ServeState, about, auth, backup_api, config_api, curation, libraries_api, library_api,
+    scan_feed, scan_jobs, session, users_api,
+};
 
 pub(crate) const BUDGET: Duration = Duration::from_millis(150);
 const MAX_LIBRARY_ID: i64 = (1 << 53) - 1;
@@ -22,6 +25,10 @@ const DISPLAY_COOKIE: &str = "taiyaku_display";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the boolean flags in the taiyaku_display v2 JSON cookie"
+)]
 pub(crate) struct DocumentPresentation {
     #[serde(skip_serializing)]
     version: u8,
@@ -34,8 +41,17 @@ pub(crate) struct DocumentPresentation {
     continue_strip: bool,
     panel: Panel,
     always_show_aligned: bool,
+    layout: Layout,
+    edition_selector: bool,
     theme: Theme,
     locale: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Layout {
+    Grid,
+    Table,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,7 +92,7 @@ impl DocumentPresentation {
         }
         let bytes = URL_SAFE_NO_PAD.decode(value).ok()?;
         let prefs: Self = serde_json::from_slice(&bytes).ok()?;
-        (prefs.version == 1
+        (prefs.version == 2
             && (96..=240).contains(&prefs.cover_size)
             && (prefs.cover_size <= 144 || prefs.cover_size.is_multiple_of(2))
             && valid_locale(&prefs.locale))
@@ -116,8 +132,14 @@ pub(crate) enum DocumentRoute {
     WorkCuration {
         slug: String,
     },
+    Proposals,
     Account,
+    About,
     ConfigLibraries,
+    ConfigRules,
+    ConfigUsers,
+    ConfigBackup,
+    ConfigSplitEditions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,37 +147,6 @@ pub(crate) enum LibraryChip {
     All,
     Multi,
     Unread,
-}
-
-struct ParsedQuery {
-    params: Vec<(String, String)>,
-    library: Option<i64>,
-}
-
-fn query_with_library(uri: &Uri) -> Option<ParsedQuery> {
-    // The browser uses URLSearchParams.get, including when the first
-    // matching value is empty. Query's form decoder also decodes names.
-    let Query(params) = Query::<Vec<(String, String)>>::try_from_uri(uri).ok()?;
-    let library = match params
-        .iter()
-        .find_map(|(name, value)| (name == "library").then_some(value.as_str()))
-    {
-        None => None,
-        Some(value) => {
-            if value.is_empty()
-                || value.starts_with('0')
-                || !value.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            let id: i64 = value.parse().ok()?;
-            if id > MAX_LIBRARY_ID {
-                return None;
-            }
-            Some(id)
-        }
-    };
-    Some(ParsedQuery { params, library })
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -179,56 +170,107 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+fn parse_positive_id(value: &str) -> Option<i64> {
+    if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = value.parse().ok()?;
+    (id > 0 && id <= MAX_LIBRARY_ID).then_some(id)
+}
+
+fn parse_query(uri: &Uri) -> Option<Vec<(String, String)>> {
+    // The browser uses URLSearchParams.get, including when the first
+    // matching value is empty. Query's form decoder also decodes names.
+    Query::<Vec<(String, String)>>::try_from_uri(uri)
+        .ok()
+        .map(|Query(params)| params)
+}
+
+fn first_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find_map(|(name, value)| (name == key).then_some(value.as_str()))
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "outer None rejects an invalid library query; inner None means no filter"
+)]
+fn parse_library_query(params: &[(String, String)]) -> Option<Option<i64>> {
+    match first_param(params, "library") {
+        Some(value) => parse_positive_id(value).map(Some),
+        None => Some(None),
+    }
+}
+
 impl DocumentRoute {
-    fn css_route(&self) -> &'static str {
-        match self {
-            Self::Library { .. } | Self::Series { .. } | Self::WorkCuration { .. } => "library",
-            Self::Account => "account",
-            Self::ConfigLibraries => "config-libraries",
+    pub(crate) fn from_uri(uri: &Uri) -> Option<Self> {
+        match uri.path() {
+            "/" => {
+                let params = parse_query(uri)?;
+                if first_param(&params, "q").is_some_and(|q| !q.is_empty()) {
+                    return None;
+                }
+                let library = parse_library_query(&params)?;
+                let chip = match first_param(&params, "show") {
+                    Some("multi") => LibraryChip::Multi,
+                    Some("unread") => LibraryChip::Unread,
+                    _ => LibraryChip::All,
+                };
+                Some(Self::Library { library, chip })
+            }
+            "/proposals" => Some(Self::Proposals),
+            "/account" => Some(Self::Account),
+            "/about" => Some(Self::About),
+            "/config/libraries" => Some(Self::ConfigLibraries),
+            "/config/rules" => Some(Self::ConfigRules),
+            "/config/users" => Some(Self::ConfigUsers),
+            "/config/backup" => Some(Self::ConfigBackup),
+            "/config/split-editions" => Some(Self::ConfigSplitEditions),
+            path => {
+                if let Some(raw_id) = path.strip_prefix("/series/") {
+                    let id = parse_positive_id(raw_id)?;
+                    let params = parse_query(uri)?;
+                    let library = parse_library_query(&params)?;
+                    return Some(Self::Series { id, library });
+                }
+                let raw_slug = path.strip_prefix("/works/")?;
+                if raw_slug.is_empty() || raw_slug.contains('/') {
+                    return None;
+                }
+                let slug = percent_decode(raw_slug)?;
+                (!slug.is_empty()).then_some(Self::WorkCuration { slug })
+            }
         }
     }
 
-    pub(crate) fn from_uri(uri: &Uri) -> Option<Self> {
-        let path = uri.path();
-        if let Some(raw_id) = path.strip_prefix("/series/") {
-            if raw_id.is_empty() || !raw_id.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let id: i64 = raw_id.parse().ok()?;
-            if id > MAX_LIBRARY_ID {
-                return None;
-            }
-            let ParsedQuery { library, .. } = query_with_library(uri)?;
-            return Some(Self::Series { id, library });
+    pub(crate) fn css_route(&self) -> &'static str {
+        match self {
+            Self::Library { .. } => "library",
+            Self::Series { .. } => "series",
+            Self::WorkCuration { .. } => "work-curation",
+            Self::Proposals => "proposals",
+            Self::Account => "account",
+            Self::About => "about",
+            Self::ConfigLibraries => "config-libraries",
+            Self::ConfigRules => "config-rules",
+            Self::ConfigUsers => "config-users",
+            Self::ConfigBackup => "config-backup",
+            Self::ConfigSplitEditions => "config-split-editions",
         }
-        if let Some(raw_slug) = path.strip_prefix("/works/") {
-            if raw_slug.is_empty() || raw_slug.contains('/') {
-                return None;
-            }
-            let slug = percent_decode(raw_slug)?;
-            return (!slug.is_empty()).then_some(Self::WorkCuration { slug });
-        }
-        match path {
-            "/account" => return Some(Self::Account),
-            "/config/libraries" => return Some(Self::ConfigLibraries),
-            "/" => {}
-            _ => return None,
-        }
-        let ParsedQuery { params, library } = query_with_library(uri)?;
-        let first = |key: &str| {
-            params
-                .iter()
-                .find_map(|(name, value)| (name == key).then_some(value.as_str()))
-        };
-        if first("q").is_some_and(|q| !q.is_empty()) {
-            return None;
-        }
-        let chip = match first("show") {
-            Some("multi") => LibraryChip::Multi,
-            Some("unread") => LibraryChip::Unread,
-            _ => LibraryChip::All,
-        };
-        Some(Self::Library { library, chip })
+    }
+
+    pub(crate) fn is_admin_only(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkCuration { .. }
+                | Self::Proposals
+                | Self::ConfigLibraries
+                | Self::ConfigRules
+                | Self::ConfigUsers
+                | Self::ConfigBackup
+                | Self::ConfigSplitEditions
+        )
     }
 
     fn from_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Self> {
@@ -261,6 +303,7 @@ fn accepts_html(value: &HeaderValue) -> bool {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DocumentStart {
     version: u8,
     url: String,
@@ -268,40 +311,64 @@ struct DocumentStart {
     status: Value,
     about: Value,
     presentation: DocumentPresentation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scans: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_proposals: Option<Value>,
     #[serde(flatten)]
     page: PageStart,
 }
 
 #[derive(Serialize)]
-#[serde(tag = "page", rename_all = "kebab-case")]
+#[serde(
+    tag = "page",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum PageStart {
     Library {
         library: Option<i64>,
         grid: Value,
         home: Value,
-        scans: Value,
     },
     Series {
-        id: i64,
+        series_id: i64,
         library: Option<i64>,
         series: Value,
-        works: Value,
-        scans: Value,
     },
-    #[serde(rename = "workCuration")]
     WorkCuration {
         slug: String,
         curation: Value,
-        scans: Value,
+    },
+    Proposals {
+        proposals: Value,
     },
     Account {
         keys: Vec<Value>,
         sessions: Vec<Value>,
-        #[serde(rename = "catalogOrigin")]
         catalog_origin: String,
     },
-    #[serde(rename = "configLibraries")]
-    ConfigLibraries { libraries: Vec<Value>, scans: Value },
+    About {
+        catalog_origin: String,
+    },
+    ConfigLibraries {
+        libraries: Vec<Value>,
+    },
+    ConfigRules {
+        rules: Value,
+        roots: Value,
+        accepted_proposals: Value,
+    },
+    ConfigUsers {
+        users: Value,
+        libraries: Vec<Value>,
+    },
+    ConfigBackup {
+        backups: Value,
+    },
+    ConfigSplitEditions {
+        split_editions: Value,
+    },
 }
 
 #[expect(
@@ -390,6 +457,16 @@ pub(crate) async fn render(
                     .filter_map(|work| work["title"].as_str());
                 snapshot_renderer.title_css(grid_titles(grid, chip).chain(continuing))?
             }
+            (PageStart::Series { series, .. }, _) => {
+                let series_title = series["series"]["title"].as_str().into_iter();
+                let work_titles = series["works"]
+                    .as_array()
+                    .filter(|_| start.presentation.layout == Layout::Grid)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|work| work["title"].as_str());
+                snapshot_renderer.title_css(series_title.chain(work_titles))?
+            }
             _ => Vec::new(),
         };
         let seed = serde_json::to_string(&start).ok()?;
@@ -441,79 +518,104 @@ fn snapshot(
 ) -> Option<DocumentStart> {
     let principal = extensions.get::<auth::Principal>()?;
     let administers = session::administers(extensions);
-    if matches!(
-        route,
-        DocumentRoute::ConfigLibraries | DocumentRoute::WorkCuration { .. }
-    ) && !administers
+    if route.is_admin_only() && !administers {
+        return None;
+    }
+    if matches!(route, DocumentRoute::Account)
+        && session::refuse_a_device_credential(extensions).is_some()
     {
         return None;
     }
+    let backups = if matches!(route, DocumentRoute::ConfigBackup) {
+        Some(backup_api::backups_body(state)?.ok()?)
+    } else {
+        None
+    };
     // A scan that commits as the grid or list is read must still be
     // observable by the first live poll.
-    let scans =
-        (!matches!(route, DocumentRoute::Account)).then(|| scan_feed::feed_body(state, extensions));
-    let waiting = matches!(route, DocumentRoute::ConfigLibraries)
-        .then(|| scan_jobs::waiting_for_a_lock(state));
+    let mut scans = (administers
+        || matches!(
+            route,
+            DocumentRoute::Library { .. }
+                | DocumentRoute::ConfigLibraries
+                | DocumentRoute::Proposals
+                | DocumentRoute::WorkCuration { .. }
+        ))
+    .then(|| scan_feed::feed_body(state, extensions));
+    let waiting = matches!(
+        route,
+        DocumentRoute::ConfigLibraries | DocumentRoute::ConfigRules | DocumentRoute::ConfigUsers
+    )
+    .then(|| scan_jobs::waiting_for_a_lock(state));
     let conn = state.library.read();
     let _snapshot = taiyaku_library::one_snapshot(&conn).ok()?;
+    let is_proposals = matches!(route, DocumentRoute::Proposals);
     let page = match route {
         DocumentRoute::Library { library, chip } => {
             if let Some(id) = library {
                 taiyaku_library::browse::library_scope(&conn, &principal.access, id).ok()??;
             }
             let grid = library_api::grid_body(&conn, principal, library).ok()?;
-            let mut scans = scans?;
+            let pre = scans.as_mut()?;
             if grid_titles(&grid, chip).next().is_none() {
                 // Draw the current activity, but let the next poll detect any
                 // writes or completions that overtook the catalog snapshot.
                 let mut active = scan_feed::feed_body(state, extensions);
-                active["ended"] = scans["ended"].take();
-                active["written"] = scans["written"].take();
-                scans = active;
+                active["ended"] = pre["ended"].take();
+                active["written"] = pre["written"].take();
+                *pre = active;
             }
             PageStart::Library {
                 library,
                 grid,
                 home: library_api::home_body(&conn, principal, library).ok()?,
-                scans,
             }
         }
         DocumentRoute::Series { id, library } => {
-            let (series, works) =
+            let series =
                 library_api::one_series_body(&conn, principal, administers, id, library).ok()??;
             PageStart::Series {
-                id,
+                series_id: id,
                 library,
                 series,
-                works,
-                scans: scans?,
             }
         }
         DocumentRoute::WorkCuration { slug } => {
-            if !administers {
-                return None;
-            }
             let curation = library_api::work_curation_body(&conn, principal, &slug).ok()??;
-            PageStart::WorkCuration {
-                slug,
-                curation,
-                scans: scans?,
-            }
+            PageStart::WorkCuration { slug, curation }
         }
-        DocumentRoute::Account => {
-            if session::refuse_a_device_credential(extensions).is_some() {
-                return None;
-            }
-            PageStart::Account {
-                keys: session::keys_body(&conn, principal.user_id).ok()?,
-                sessions: session::document_sessions_body(&conn, principal.user_id, token).ok()?,
-                catalog_origin: origin,
-            }
-        }
-        DocumentRoute::ConfigLibraries => PageStart::ConfigLibraries {
-            libraries: libraries_api::libraries_json(&conn, &waiting?).ok()?,
-            scans: scans?,
+        DocumentRoute::Proposals => PageStart::Proposals {
+            proposals: curation::list_body(&conn, Some("open"), None, 1.0).ok()?,
         },
+        DocumentRoute::Account => PageStart::Account {
+            keys: session::keys_body(&conn, principal.user_id).ok()?,
+            sessions: session::document_sessions_body(&conn, principal.user_id, token).ok()?,
+            catalog_origin: origin,
+        },
+        DocumentRoute::About => PageStart::About {
+            catalog_origin: origin,
+        },
+        DocumentRoute::ConfigLibraries => PageStart::ConfigLibraries {
+            libraries: libraries_api::libraries_json(&conn, waiting.as_ref()?).ok()?,
+        },
+        DocumentRoute::ConfigRules => PageStart::ConfigRules {
+            rules: config_api::rules_body(&conn).ok()?,
+            roots: config_api::roots_body(&conn, waiting.as_ref()?).ok()?,
+            accepted_proposals: curation::list_body(&conn, Some("accepted"), None, 0.0).ok()?,
+        },
+        DocumentRoute::ConfigUsers => PageStart::ConfigUsers {
+            users: users_api::document_users_body(&conn, Some(token)).ok()?,
+            libraries: libraries_api::libraries_json(&conn, waiting.as_ref()?).ok()?,
+        },
+        DocumentRoute::ConfigBackup => PageStart::ConfigBackup { backups: backups? },
+        DocumentRoute::ConfigSplitEditions => PageStart::ConfigSplitEditions {
+            split_editions: libraries_api::split_editions_body(&conn).ok()?,
+        },
+    };
+    let open_proposals = if administers && !is_proposals {
+        Some(curation::list_body(&conn, Some("open"), None, 1.0).ok()?)
+    } else {
+        None
     };
     let status = library_api::status_body(&conn, principal).ok()?;
     Some(DocumentStart {
@@ -523,6 +625,8 @@ fn snapshot(
         status,
         about: about::current_about(),
         presentation,
+        scans,
+        open_proposals,
         page,
     })
 }

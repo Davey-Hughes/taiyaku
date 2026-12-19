@@ -1470,13 +1470,46 @@ split across two halves (`docs/superpowers/specs/2026-12-17-web-flash-prevention
   `hadRecentInput: false` on `layout-shift` entries even after user clicks, so
   tests measuring intentional click-induced insertions pass `observeShifts: false`
   or begin observing after the click. `web/tests/routeStability.browser.test.tsx`
-  drives this probe parametrically across all 11 top-level shell routes
-  (checked for completeness against `Routes.tsx` and `config.ts`'s `TABS`),
+  drives this probe parametrically across all 12 top-level shell routes
+  (checked for completeness against `docs/contracts/document-routes.json` plus
+  `/about/licence`),
   verifying chunk-held grounds and `<= 0.5 px` header/nav geometry swaps on all
   5 lazy shell routes, fast (`< 200 ms`) and slow (`> 200 ms`) first visits with
   held cover images (`servedImages`) and delayed `/config/rules` previews
   (`CLS <= 0.001`), warm `reads.ts` revisits (`CLS === 0`), and `Proposals`
   filter switches without `EmptyState`, `Loading…`, or zero-count flashes.
+
+### The document-routes contract
+
+`docs/contracts/document-routes.json` is the single inventory of all 11 SSR
+shell routes (`ssr`) and the 10 routes left to the SPA (`clientOnly`). Four
+places enforce or consume it so the renderer bundle, client router, browser
+probe, and Rust server cannot drift apart:
+
+- **`web/scripts/build-renderer.mjs`** reads `ssr` entries to build
+  `routeEntries`, emitting `dist-renderer/pair.json` (protocol `version: 3`)
+  with a CSS list for each route ID.
+- **`web/tests/contracts.test.ts`** validates the contract's schema and
+  uniqueness, checks exact parity between `ssr` + `clientOnly` and the routes
+  declared in `Routes.tsx` (`PAGE_ROUTES`, `READER_ROUTES`), `config.ts`
+  (`TABS`), and `Config.tsx` (`<Routes>`), verifies
+  `routeStability.browser.test.tsx` covers every `ssr` route plus
+  `/about/licence`, and checks every `ssr` `page` is present in
+  `documentStart.ts` and mapped to its lazy chunk loader in `routeChunks.ts`'s
+  `preloadDocumentRoute` (`web/tests/renderWorker.test.ts` and
+  `web/tests/routeStability.browser.test.tsx` also assert against the contract
+  directly).
+- **`crates/taiyaku-serve/src/web_renderer/tests.rs`** embeds the contract in
+  `routes_match_document_routes_contract` (asserting `ROUTES` matches every
+  `ssr[*].id` in order) and in `requires_css_metadata_for_each_route`
+  (removing each `ssr[*].id` from `pair.json`'s `css` map and asserting
+  `Pair::discover` rejects it).
+- **`crates/taiyaku-serve/src/document/tests.rs`** embeds the contract in
+  `document_routes_match_contract` (asserting `DocumentRoute::from_uri`,
+  `css_route()`, and `is_admin_only()` match every `ssr` entry and return
+  `None` for every `clientOnly` entry) and drives
+  `all_admin_only_routes_fall_back_for_readers_and_device_credentials` over
+  every `adminOnly` entry.
 
 ## The one documentation claim a gate can check
 

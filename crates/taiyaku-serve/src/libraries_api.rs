@@ -290,6 +290,13 @@ pub(crate) async fn list_libraries(
     }
 }
 
+pub(crate) fn split_editions_body(
+    conn: &rusqlite::Connection,
+) -> Result<serde_json::Value, String> {
+    let editions = libraries::split_editions(conn)?;
+    Ok(serde_json::json!({ "editions": editions }))
+}
+
 /// `GET /api/library/split-editions`: every edition some library holds part
 /// of and not all of, which an account granted that library alone sees
 /// narrowed (spec §3.8), as [`libraries::split_editions`] lists them.
@@ -303,12 +310,12 @@ pub(crate) async fn list_split_editions(
     }
     let built = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        libraries::split_editions(&conn).map_err(AdminAnswer::Failed)
+        split_editions_body(&conn).map_err(AdminAnswer::Failed)
     })
     .await;
 
     match built {
-        Ok(Ok(editions)) => Json(serde_json::json!({ "editions": editions })).into_response(),
+        Ok(Ok(body)) => Json(body).into_response(),
         Ok(Err(no_answer)) => no_answer.into_response(),
         Err(why) => admin_panicked("listing the split editions", &why),
     }

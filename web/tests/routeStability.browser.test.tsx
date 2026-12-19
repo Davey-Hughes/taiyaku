@@ -3,7 +3,6 @@ import { createRoot, type Root as ReactRoot } from 'react-dom/client'
 import {
   Link,
   MemoryRouter,
-  matchPath,
   type NavigateFunction,
   useLocation,
   useNavigate,
@@ -19,11 +18,12 @@ import {
   vi,
 } from 'vitest'
 import { page } from 'vitest/browser'
+import documentRoutes from '../../docs/contracts/document-routes.json'
 import * as aboutApi from '../src/about'
 import type { ApiKey, SessionRow } from '../src/api'
 import type { Backup } from '../src/backup'
 import * as backupApi from '../src/backup'
-import { type Root, TABS } from '../src/config'
+import type { Root } from '../src/config'
 import * as configApi from '../src/config'
 import * as copiesApi from '../src/copies'
 import * as curationApi from '../src/curation'
@@ -40,7 +40,6 @@ import type {
 } from '../src/library'
 import * as libraryApi from '../src/library'
 import { AppRoutes } from '../src/Routes'
-import routesSource from '../src/Routes.tsx?raw'
 import type { Impact, Preview, Rule } from '../src/rules'
 import * as rulesApi from '../src/rules'
 import type { ScanFeed } from '../src/scanFeed'
@@ -1119,34 +1118,16 @@ describe('chunk-held navigation across all 5 lazy shell routes', () => {
 })
 
 describe('route completeness check', () => {
-  it('covers every top-level shell route declared in Routes.tsx and TABS', () => {
-    const pageRoutesBlock = /const PAGE_ROUTES\s*=\s*\(([\s\S]*?)\n\)/.exec(
-      routesSource,
-    )?.[1]
-    expect(pageRoutesBlock).toBeDefined()
-
-    const declaredPaths = [
-      ...(pageRoutesBlock ?? '').matchAll(/<Route\b[^>]*\bpath="([^"]+)"/g),
-    ].map((match) => match[1])
-
-    const expectedRoutes: string[] = []
-    for (const rawPath of declaredPaths) {
-      if (rawPath === '/search' || rawPath === '*') {
-        continue
-      }
-      if (rawPath === '/config/*') {
-        for (const tab of TABS) {
-          expectedRoutes.push(`/config/${tab.path}`)
-        }
-        continue
-      }
-      expectedRoutes.push(rawPath)
-    }
+  it('covers every top-level shell route declared in document-routes.json', () => {
+    const expectedRoutes = [
+      ...documentRoutes.ssr.map((route) =>
+        route.path.replace(':id', '1').replace(':slug', 'work-1'),
+      ),
+      '/about/licence',
+    ]
 
     for (const expected of expectedRoutes) {
-      const matched = SHELL_ROUTES.some(
-        (route) => matchPath(expected, route.path) !== null,
-      )
+      const matched = SHELL_ROUTES.some((route) => route.path === expected)
       expect(matched, `missing route in SHELL_ROUTES: ${expected}`).toBe(true)
     }
     expect(SHELL_ROUTES).toHaveLength(expectedRoutes.length)

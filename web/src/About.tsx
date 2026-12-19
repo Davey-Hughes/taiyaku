@@ -45,7 +45,7 @@ import {
 } from './spdx'
 import { usePage } from './usePage'
 
-export function About() {
+export function About({ catalogOrigin }: { catalogOrigin?: string } = {}) {
   const {
     ready,
     answers: [answer],
@@ -92,7 +92,11 @@ export function About() {
               <div>
                 <dt>OPDS catalog</dt>
                 <dd>
-                  <CatalogAddress catalog={answer.catalog} />
+                  <CatalogAddress
+                    catalog={answer.catalog}
+                    origin={catalogOrigin}
+                    keepsButtonRoom
+                  />
                 </dd>
               </div>
             </dl>
