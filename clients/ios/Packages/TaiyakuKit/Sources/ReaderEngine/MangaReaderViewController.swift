@@ -305,6 +305,19 @@ public final class MangaReaderViewController: UIViewController {
     private var suppressedInitialIndexPaths: Set<IndexPath> = []
     private var hasReportedFirstContentReady = false
     private var settledInitialSlotPages: Set<Int> = []
+    /// Pages whose last load for a cell failed, or took too long. The other half of their pair does not wait for
+    /// them again until they have loaded, since that can take a whole timeout.
+    private var unreliablePages: Set<PageCacheKey> = []
+    /// Read once, as the view loads.
+    var notificationCenter: NotificationCenter = .default
+    /// Over the pages turned to while they load. Without it an instant turn shows the black behind them, and the
+    /// whole view flashes.
+    private(set) var turnCover: TurnCoverView? {
+        didSet {
+            for cell in mangaCellsInView { cell.isCovered = turnCover != nil }
+        }
+    }
+    private var isAppInBackground = false
     private var isProgrammaticScroll = false
     private var isUserScrollSessionActive = false
     private var isAnimatingHorizontalScroll = false
@@ -578,10 +591,17 @@ public final class MangaReaderViewController: UIViewController {
             await cache.setStripHandler(stripHandler)
         }
 
-        NotificationCenter.default.addObserver(
+        notificationCenter.addObserver(
             self,
             selector: #selector(handleReturnToApp),
             name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+
+        notificationCenter.addObserver(
+            self,
+            selector: #selector(handleLeavingApp),
+            name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
 
@@ -589,7 +609,15 @@ public final class MangaReaderViewController: UIViewController {
         emitState()
     }
 
+    /// A suspended app loads nothing, so a page's wait for its partner begins again on the way back.
+    @objc private func handleLeavingApp() {
+        isAppInBackground = true
+        for cell in mangaCellsInView { cell.isInView = false }
+    }
+
     @objc private func handleReturnToApp() {
+        isAppInBackground = false
+        for cell in mangaCellsInView { cell.isInView = true }
         let cache = prefetchCache
         Task { await cache.retryAfterAppWasAway() }
     }
@@ -641,6 +669,7 @@ public final class MangaReaderViewController: UIViewController {
         guard boundsSize.width > 0, boundsSize.height > 0 else { return }
 
         if boundsSize != lastLayoutSize {
+            removeTurnCover()
             lastLayoutSize = boundsSize
             needsVerticalRelayout = false
             isUserScrollSessionActive = false
@@ -1029,6 +1058,7 @@ public final class MangaReaderViewController: UIViewController {
         swapTask?.cancel()
         swapTask = nil
         cancelCellLoadTasks()
+        removeTurnCover()
         prefetchCache.close()
     }
 
@@ -1048,6 +1078,7 @@ public final class MangaReaderViewController: UIViewController {
         let clamped = min(max(pageIndex, 0), total - 1)
         saveUnsavedPage(beforeGoingTo: clamped)
         let isTurn = clamped != currentPageIndex
+        let contentsInView = cellInView?.contents
         let needsSaving = isTurn || isCurrentPageUnsaved
         let wasEndOfVolumeOpen = isEndOfVolumeOpen
         if isTurn {
@@ -1055,6 +1086,7 @@ public final class MangaReaderViewController: UIViewController {
         }
         currentPageIndex = clamped
         scrollToSlotContaining(pageIndex: clamped, animated: animated)
+        cover(with: animated ? nil : contentsInView)
         if !isTurn {
             // The finish that a step left open is still to be saved.
             isEndOfVolumeOpen = wasEndOfVolumeOpen
@@ -1376,22 +1408,32 @@ public final class MangaReaderViewController: UIViewController {
            case let .pair(leading, trailing) = candidateSlots[targetSlotIndex]
         {
             let companion = leading == targetPage ? trailing : leading
-            if let companionImage = try? await prefetchCache.image(
-                for: companion,
+            let companionImage = try? await Self.loadImage(
+                forPage: companion,
                 editionKey: edition.key,
                 provider: provider,
-                priority: .userInitiated
-            ) {
-                if SpreadLayoutCalculator.isLandscape(
-                    width: Int(companionImage.size.width),
-                    height: Int(companionImage.size.height)
-                ) {
-                    landscapePages.insert(companion)
-                }
-            }
+                cache: prefetchCache,
+                blocksPrefetches: true
+            ).get()
             try Task.checkCancellation()
+            noteLoad(ofPage: companion, editionKey: edition.key, hasSucceeded: companionImage != nil)
+            if let companionImage, SpreadLayoutCalculator.isLandscape(
+                width: Int(companionImage.size.width),
+                height: Int(companionImage.size.height)
+            ) {
+                landscapePages.insert(companion)
+            }
         }
         return primaryImage
+    }
+
+    private func noteLoad(ofPage page: Int, editionKey: String, hasSucceeded: Bool) {
+        let key = PageCacheKey(editionKey: editionKey, pageIndex: page)
+        if hasSucceeded {
+            unreliablePages.remove(key)
+        } else {
+            unreliablePages.insert(key)
+        }
     }
 
     /// Returns once no finger or fling moves the pages. A swipe counts as a page turn only when it
@@ -1410,6 +1452,7 @@ public final class MangaReaderViewController: UIViewController {
         slots: [PageSlot],
         primaryAspectRatio: CGFloat?
     ) {
+        let contentsInView = cellInView?.contents
         clearPendingDoubleSpreadRelayout()
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
@@ -1449,6 +1492,7 @@ public final class MangaReaderViewController: UIViewController {
                 scrollToSlotContaining(pageIndex: targetPage, animated: false)
             }
         }
+        cover(with: contentsInView)
 
         prefetchAroundCurrentPage()
         if swappedWithCompanion {
@@ -1512,6 +1556,8 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func applyEffectiveLayoutModeTransition(to nextMode: PageLayoutMode, reloadIfLoaded: Bool) {
+        // Before the mode changes, which decides where to look for them.
+        let contentsInView = cellInView?.contents
         layoutMode = nextMode
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
@@ -1527,7 +1573,7 @@ public final class MangaReaderViewController: UIViewController {
         let hasReachedEnd = isEndOfVolumeOpen && slots.last?.contains(page: currentPageIndex) == true
         if reloadIfLoaded {
             if isViewLoaded {
-                reloadKeepingCurrentPage()
+                reloadKeepingCurrentPage(contentsInView: contentsInView)
             }
             prefetchAroundCurrentPage()
             emitState()
@@ -1582,6 +1628,10 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func reloadKeepingCurrentPage() {
+        reloadKeepingCurrentPage(contentsInView: cellInView?.contents)
+    }
+
+    private func reloadKeepingCurrentPage(contentsInView: MangaPageCell.Contents?) {
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
         suppressedInitialIndexPaths.removeAll()
@@ -1595,6 +1645,7 @@ public final class MangaReaderViewController: UIViewController {
                 scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
             }
         }
+        cover(with: contentsInView)
     }
 
     /// Runs `body` with scroll events ignored. Calls nest: an inner one must not end the outer one's cover.
@@ -1608,6 +1659,7 @@ public final class MangaReaderViewController: UIViewController {
     private func navigateToSlot(_ slotIndex: Int, animated: Bool) {
         guard slots.indices.contains(slotIndex) else { return }
         let page = slots[slotIndex].primaryPageIndex
+        let contentsInView = cellInView?.contents
         saveUnsavedPage(beforeGoingTo: page)
         currentPageIndex = page
         currentPageBegan = turnClock.began
@@ -1618,9 +1670,68 @@ public final class MangaReaderViewController: UIViewController {
             mode: layoutMode
         )
         scrollToDisplayIndex(displayIdx, animated: animated)
+        cover(with: animated ? nil : contentsInView)
         prefetchAroundCurrentPage()
         emitState()
         emitProgress()
+    }
+
+    // MARK: - Keeping pages in view
+
+    private var mangaCellsInView: [MangaPageCell] {
+        collectionView.visibleCells.compactMap { $0 as? MangaPageCell }
+    }
+
+    /// The cell the reader is looking at, which holds its own pages whatever the slots have become.
+    private var cellInView: MangaPageCell? {
+        guard layoutMode != .vertical else {
+            return collectionView.visibleCells.lazy.compactMap { $0 as? MangaPageCell }
+                .first { $0.pages.contains(self.currentPageIndex) }
+        }
+        let offset = collectionView.contentOffset.x
+        // In the middle of a slide, the one that fills most of the view.
+        return collectionView.visibleCells.min { abs($0.frame.minX - offset) < abs($1.frame.minX - offset) } as? MangaPageCell
+    }
+
+    private var cellOfCurrentSlot: MangaPageCell? {
+        guard layoutMode != .vertical,
+              let slotIndex = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots)
+        else { return nil }
+        let displayIndex = SpreadLayoutCalculator.displayIndex(
+            forSlot: slotIndex,
+            slotCount: slots.count,
+            direction: readingDirection,
+            mode: layoutMode
+        )
+        return collectionView.cellForItem(at: IndexPath(item: displayIndex, section: 0)) as? MangaPageCell
+    }
+
+    /// Called after every change that puts other pages in view at once, with what `cellInView` held before it.
+    /// Keeps that over the new pages until they have something to show. A cover there already stays, since the
+    /// pages under it were never in view.
+    private func cover(with contents: MangaPageCell.Contents?) {
+        guard contents != nil || turnCover != nil else { return }
+        guard layoutMode != .vertical, !isAnimatingHorizontalScroll, currentProvider != nil, !slots.isEmpty else {
+            removeTurnCover()
+            return
+        }
+        performProgrammaticScroll { collectionView.layoutIfNeeded() }
+        if turnCover == nil, let contents, cellOfCurrentSlot?.showsSomething != true {
+            let cover = TurnCoverView(frame: collectionView.frame, contents: contents)
+            view.insertSubview(cover, aboveSubview: collectionView)
+            turnCover = cover
+        }
+        removeTurnCoverIfLoaded()
+    }
+
+    private func removeTurnCoverIfLoaded() {
+        guard turnCover != nil, cellOfCurrentSlot?.showsSomething == true else { return }
+        removeTurnCover()
+    }
+
+    private func removeTurnCover() {
+        turnCover?.removeFromSuperview()
+        turnCover = nil
     }
 
     private func scrollToSlotContaining(pageIndex: Int, animated: Bool) {
@@ -2094,8 +2205,16 @@ public final class MangaReaderViewController: UIViewController {
     private func prefetchAroundCurrentPage(additionalPages: [Int] = []) {
         guard let provider = currentProvider, activePageCount > 0 else { return }
         let ownSlotPages: [Int]
+        var additionalPages = additionalPages
         if let slotIdx = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) {
             ownSlotPages = slots[slotIdx].pageIndices
+            if layoutMode == .doubleSpread, !prefetchCache.holdsStrips {
+                // First, since the cache takes only as many as it has room for.
+                additionalPages.insert(
+                    contentsOf: SpreadLayoutCalculator.pagesOfNextTwoSlots(after: slotIdx, in: slots),
+                    at: 0
+                )
+            }
         } else {
             ownSlotPages = [currentPageIndex]
         }
@@ -2207,6 +2326,8 @@ public final class MangaReaderViewController: UIViewController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isReportingPagesOnScreen = false
+            // A cell can come into view with its pages, and then no load ends that would uncover it.
+            self.removeTurnCoverIfLoaded()
             // Out of the window nobody is reading, and `viewDidAppear` reports again.
             guard let provider = self.currentProvider,
                   self.activePageCount > 0,
@@ -2252,6 +2373,7 @@ public final class MangaReaderViewController: UIViewController {
                 cell.replaceImage(image, forPage: pageIndex)
             }
         }
+        removeTurnCoverIfLoaded()
     }
 
     private func recordDecodedImageMetrics(_ image: UIImage, editionKey: String, pageIndex: Int) {
@@ -2448,6 +2570,7 @@ public final class MangaReaderViewController: UIViewController {
                 retryPage(page, in: refreshedCell)
             }
         }
+        removeTurnCoverIfLoaded()
     }
 
     private static func aspectRatio(for image: UIImage) -> CGFloat? {
@@ -2665,11 +2788,18 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             }
         }
 
+        for (page, image) in zip(slot.pageIndices, [leadingImage, trailingImage]) where image != nil {
+            // The prefetch may have loaded it since it failed.
+            noteLoad(ofPage: page, editionKey: editionKey, hasSucceeded: true)
+        }
         let token = cell.configure(
             slot: slot,
             readingDirection: readingDirection,
             leadingImage: leadingImage,
-            trailingImage: trailingImage
+            trailingImage: trailingImage,
+            unreliablePages: Set(slot.pageIndices.filter {
+                unreliablePages.contains(PageCacheKey(editionKey: editionKey, pageIndex: $0))
+            })
         )
         if leadingImage != nil || trailingImage != nil {
             initialLoadTracker.markPageRendered()
@@ -2683,6 +2813,12 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             self.handleTap(normalizedX: normalizedX, anchor: anchor)
         }
         cell.onRetrySide = nil
+        cell.onStopWaitingForPartner = { [weak self] latePages in
+            for page in latePages {
+                self?.noteLoad(ofPage: page, editionKey: editionKey, hasSucceeded: false)
+            }
+            self?.removeTurnCoverIfLoaded()
+        }
         cell.onRetryPage = { [weak self, weak cell] page in
             guard let self, let cell else { return }
             self.retryPage(page, in: cell)
@@ -2718,6 +2854,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                         guard !Task.isCancelled else { return }
                         switch result {
                         case let .success(image):
+                            self?.noteLoad(ofPage: page, editionKey: editionKey, hasSucceeded: true)
                             self?.initialLoadTracker.markPageRendered()
                             if let self, self.currentEdition.key == editionKey {
                                 self.singlePageCompletion.markPageDisplayed(
@@ -2736,6 +2873,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                             self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
                             self?.notifyFirstContentReadyIfNeeded()
                         case .failure:
+                            self?.noteLoad(ofPage: page, editionKey: editionKey, hasSucceeded: false)
                             cell?.showError("Unable to load page \(page + 1).", forPage: page, expectedToken: token)
                             self?.settleEndOfVolume()
                             if let self,
@@ -2751,6 +2889,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                                 self.notifyFirstContentReadyIfNeeded()
                             }
                         }
+                        self?.removeTurnCoverIfLoaded()
                     }
                 }
             }
@@ -2831,6 +2970,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             self.handleTap(normalizedX: normalizedX, anchor: anchor)
         }
         cell.onRetryPage = nil
+        cell.onStopWaitingForPartner = nil
         cell.onRetrySide = { [weak self, weak cell] side in
             guard let self, let cell else { return }
             self.retryCompareSide(side, in: cell)
@@ -2894,6 +3034,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
 
                 for await (side, editionKey, page, isActive, result) in group {
                     guard !Task.isCancelled else { return }
+                    defer { self?.removeTurnCoverIfLoaded() }
                     switch result {
                     case let .success(image):
                         cell?.setImage(image, forSide: side, token: token)
@@ -3012,6 +3153,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             case .failure:
                 cell?.showError("Unable to load page \(page + 1).", forSide: side, token: cellToken)
             }
+            self?.removeTurnCoverIfLoaded()
         }
         pageRetryTasks.register(for: retryKey, token: attemptToken, task: retryTask)
     }
@@ -3071,6 +3213,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             guard !Task.isCancelled else { return }
             switch result {
             case let .success(image):
+                self?.noteLoad(ofPage: page, editionKey: editionKey, hasSucceeded: true)
                 self?.initialLoadTracker.markPageRendered()
                 self?.settledInitialSlotPages.insert(page)
                 cell?.applyImage(image, forPage: page, expectedToken: cellToken)
@@ -3082,9 +3225,11 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                 self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
                 self?.notifyFirstContentReadyIfNeeded()
             case .failure:
+                self?.noteLoad(ofPage: page, editionKey: editionKey, hasSucceeded: false)
                 cell?.showError("Unable to load page \(page + 1).", forPage: page, expectedToken: cellToken)
                 self?.settleEndOfVolume()
             }
+            self?.removeTurnCoverIfLoaded()
         }
         pageRetryTasks.register(for: retryKey, token: attemptToken, task: retryTask)
     }
@@ -3180,7 +3325,10 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         willDisplay cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
-        guard !isAwaitingInitialScrollPosition, let mangaCell = cell as? MangaPageCell else { return }
+        guard let mangaCell = cell as? MangaPageCell else { return }
+        mangaCell.isInView = !isAppInBackground
+        mangaCell.isCovered = turnCover != nil
+        guard !isAwaitingInitialScrollPosition else { return }
         reportPagesOnScreen()
         if cellNeedsReloadOnWillDisplay(mangaCell, at: indexPath),
            cellLoadTasks.activeToken(for: indexPath) != mangaCell.configurationToken
@@ -3217,6 +3365,8 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         forItemAt indexPath: IndexPath
     ) {
         if let mangaCell = cell as? MangaPageCell {
+            // The report can come late, once the cell is in view again for another slot.
+            mangaCell.isInView = !isAppInBackground && collectionView.visibleCells.contains(mangaCell)
             cellLoadTasks.cancelIfMatching(for: indexPath, token: mangaCell.configurationToken)
             if !isPreservingZoomDuringSlotUpdate {
                 let token = mangaCell.configurationToken
@@ -3238,6 +3388,8 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         if scrollView === collectionView {
             isUserScrollSessionActive = true
             isAnimatingHorizontalScroll = false
+            // The pages under it have to follow the finger.
+            removeTurnCover()
         }
         pendingLandAtEnd = false
         isAnimatingToVerticalPlace = false

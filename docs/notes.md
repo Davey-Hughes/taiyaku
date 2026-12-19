@@ -43293,3 +43293,62 @@ fill the room the panel leaves.
   selection bar at `130` vs `< 60`; vertical tap and selection bar at `−2732`
   vs `−3131`). Setting `offScreen: true` in `SelectionBar`'s `onLookUp` failed
   the end-of-book clamping case (`{ inText: false, clearOfPanel: false }`).
+
+## iOS pairs: shown together, two ahead (2026-12-18)
+
+O934. A temporary probe drove `MangaReaderViewController` in double-page,
+right-to-left mode in the iPhone 17 Pro simulator (iOS 26.5): 20 turns without
+animation at each speed, over 60 pages that each took 80 to 240 ms to answer,
+set by the page number. Every 2 ms it read how many images the current cell held,
+which is what the cell showed before O934, and how many it showed. With the hold
+alone, and the page window reaching one pair ahead:
+
+| a turn every | pair ready at the turn | one page alone, before | after | both held / both shown, mean |
+|---|---|---|---|---|
+| 120 ms | 1 of 20 | 210 ms | 0 | 23 / 23 ms |
+| 200 ms | 2 of 20 | 1,067 ms | 0 | 69 / 69 ms |
+| 300 ms | 18 of 20 | 219 ms | 0 | 13 / 13 ms |
+| 500 ms | 18 of 20 | 218 ms | 0 | 14 / 14 ms |
+
+"One page alone" is the total over the 20 turns. The means are over the pairs
+complete before the next turn, 2 of 20 at 120 ms and all of them at the other
+speeds. The hold does not delay a whole pair. With the next two slots loaded ahead
+as well:
+
+| a turn every | pair ready at the turn | complete before the next | both shown, mean |
+|---|---|---|---|
+| 120 ms | 4 of 20 | 5 of 20 | 23 ms |
+| 200 ms | 18 of 20 | 20 of 20 | 15 ms |
+| 300 ms | 20 of 20 | 20 of 20 | 3 ms |
+| 500 ms | 20 of 20 | 20 of 20 | 5 ms |
+
+The slowest turn took 5 ms in the first run and 8 ms in the second. The first run
+shared the simulator with the book reader's suites and the second had it alone, so
+small differences between the tables mean little. Not measured: a device, a real
+server, or decoding full-size pages.
+
+Beside long strips the second pair cost more than it gave. Over 25 turns through 60
+pages, strips and ordinary pages in runs of 8 and of 20, with a 16 MB cache and
+pages of 800 px, loading it there had 7 and 2 pages fetched twice. Strips at reading
+width take the memory the window leaves, and `NSCache` then drops a page of its own
+choosing. So nothing is loaded past the window while strips are held
+(`PagePrefetchCache.holdsStrips`). That run had one page fetched twice over both
+patterns, as did the one without any reading ahead.
+
+Hiding the pair made a late one worse in another way: the owner, with instant turns
+on an iPad Pro, saw the whole view go dark between pages. A second probe took 14
+instant turns at each speed, with pages whose answers took 70 to 130 % of the time
+given, and read every 3 ms whether any page was in view:
+
+| a turn every | a page takes about | turns with a dark view, pair hidden | with the pages before kept |
+|---|---|---|---|
+| 250 ms | 100 ms | 0 of 14 | 0 of 14 |
+| 250 ms | 250 ms | 8 of 14, 224 ms each | 0 of 14 |
+| 250 ms | 500 ms | 12 of 14, 240 ms each | 0 of 14 |
+| 400 ms | 250 ms | 4 of 14, 353 ms each | 0 of 14 |
+| 400 ms | 500 ms | 10 of 14, 374 ms each | 0 of 14 |
+
+At 400 ms with 100 ms pages, and at 700 ms with any, no turn was dark either way. 35
+turns onto pairs already loaded, wide pages among them, had none. Kept pages are the
+last ones shown: a reader who outruns the server sees them until a pair they stop on,
+or stay on long enough, has loaded.

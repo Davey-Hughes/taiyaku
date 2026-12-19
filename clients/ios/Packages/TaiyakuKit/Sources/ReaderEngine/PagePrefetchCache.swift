@@ -956,6 +956,16 @@ private final class DecodedImageMemoryCache: @unchecked Sendable {
         lock.withLock { strips[key, default: HeldStrip()].encoded = data }
     }
 
+    var holdsStrips: Bool {
+        lock.withLock { !strips.isEmpty }
+    }
+
+    #if DEBUG
+    func dropPagesNotHeld() {
+        cache.removeAllObjects()
+    }
+    #endif
+
     /// Memory left for strips beside the pages in `window`, which are fetched again if they do not fit.
     func roomForStrips(besides window: [PageCacheKey]) -> Int {
         max(0, budget - lock.withLock { pageCost(of: window) })
@@ -970,9 +980,12 @@ private final class DecodedImageMemoryCache: @unchecked Sendable {
         onScreen: Set<PageCacheKey>,
         besides window: [PageCacheKey]
     ) {
-        let limit = lock.withLock {
+        lock.withLock {
+            // Held here, a page can be the only copy, and one still near the reader would be fetched again.
+            var returned: [PageCacheKey: UIImage] = [:]
             for key in Set(strips.keys).union(pages) {
                 let strip = strips[key]
+                if !pages.contains(key), window.contains(key) { returned[key] = strip?.page }
                 let kept = HeldStrip(
                     page: pages.contains(key) ? strip?.page ?? cache.object(forKey: key.storageKey as NSString) : nil,
                     encoded: encoded.contains(key) ? strip?.encoded : nil,
@@ -983,10 +996,14 @@ private final class DecodedImageMemoryCache: @unchecked Sendable {
             stripsOnScreen = onScreen
             stripsWithPageKept = pages
             let held = strips.values.reduce(0) { $0 + $1.cost }
-            return min(budget, max(budget - held, pageCost(of: window.filter { !pages.contains($0) })))
+            let limit = min(budget, max(budget - held, pageCost(of: window.filter { !pages.contains($0) })))
+            // A limit of zero means none.
+            if cache.totalCostLimit != max(1, limit) { cache.totalCostLimit = max(1, limit) }
+            // Before the lock goes, or a page could be looked for while it is in neither place.
+            for (key, page) in returned {
+                cache.setObject(page, forKey: key.storageKey as NSString, cost: Self.cost(of: page))
+            }
         }
-        // A limit of zero means none.
-        if cache.totalCostLimit != max(1, limit) { cache.totalCostLimit = max(1, limit) }
     }
 
     /// Evicts cached pages outside `keepKeys` (furthest from `centerPage` first) only when the budget
@@ -1151,6 +1168,19 @@ public actor PagePrefetchCache {
     /// The page as `pageData` gave it, a strip included.
     nonisolated public func cachedPage(editionKey: String, pageIndex: Int) -> UIImage? {
         memoryCache.pageImage(for: PageCacheKey(editionKey: editionKey, pageIndex: pageIndex))
+    }
+
+    #if DEBUG
+    /// Does what an `NSCache` may do by itself at any time, so that a test need not wait for it.
+    nonisolated func dropPagesNotHeld() {
+        memoryCache.dropPagesNotHeld()
+    }
+    #endif
+
+    /// Whether any strip is held. Strips fill the memory, and a page loaded past the prefetch window then pushes
+    /// out others, which have to be fetched again.
+    nonisolated var holdsStrips: Bool {
+        memoryCache.holdsStrips
     }
 
     /// The page at reading width, if it is a strip and held so.
@@ -1406,7 +1436,10 @@ public actor PagePrefetchCache {
 
     /// Lets go of the strips the reader has left behind and takes the next step for the ones ahead.
     private func advanceStrips() {
-        guard !isClosed, let reading, let readerPage = reading.pages.first, !strips.isEmpty else { return }
+        // The last record can go while the memory still holds its page, which is let go of below.
+        guard !isClosed, let reading, let readerPage = reading.pages.first,
+              !strips.isEmpty || memoryCache.holdsStrips
+        else { return }
         let window = SpreadLayoutCalculator.prefetchIndices(
             around: readerPage,
             pageCount: reading.pageCount,
