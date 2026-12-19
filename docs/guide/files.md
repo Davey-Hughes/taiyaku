@@ -48,9 +48,10 @@ cargo build --release --locked -p taiyaku-cli --features rar-libarchive,pdf-hayr
 `pkg-config` on Debian and Ubuntu, `libarchive` and `pkgconf` on Arch).
 `avif-dav1d` needs dav1d 1.3.0 or newer, its development headers, and
 `pkg-config` (`libdav1d-dev` on Debian and Ubuntu, `dav1d` on Arch).
-It enables AVIF decoding for covers and for reader pages that need
-resizing or conversion. Full-size AVIF pages can still be served in
-their original format without the feature.
+It enables AVIF decoding for custom covers, JPEG thumbnails, and resizing AVIF
+reader pages. Without the feature, AVIF page requests (including `?w=`) and
+page-0 library covers (`?w=256`, `512`, `768`) fall back to the original AVIF
+bytes.
 
 ## PDF
 

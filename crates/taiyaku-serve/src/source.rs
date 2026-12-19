@@ -131,9 +131,7 @@ pub(crate) fn sniffed_type(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if starts(b"II*\x00") || starts(b"MM\x00*") {
         Some("image/tiff")
-    } else if bytes.get(4..8) == Some(b"ftyp")
-        && matches!(bytes.get(8..12), Some(b"avif" | b"avis"))
-    {
+    } else if crate::cover::is_avif(bytes) {
         Some("image/avif")
     } else if starts(JXL_CONTAINER) {
         Some("image/jxl")
