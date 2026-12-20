@@ -13,6 +13,7 @@ import * as config from '../src/config'
 import * as curation from '../src/curation'
 import { useFitsPair } from '../src/fitsPair'
 import { GateContext } from '../src/gate'
+import { ENDING_DOT } from '../src/joiningDot'
 import { emptyDerive } from './support/derive'
 import { Libraries } from '../src/Libraries.tsx'
 import * as api from '../src/libraries'
@@ -621,7 +622,7 @@ describe('Libraries, the table', () => {
     const table = host.querySelector('.library-table table') as HTMLElement
     expect(
       [...table.querySelectorAll('thead th')].map((th) => [
-        th.textContent,
+        cellValue(th),
         th.getAttribute('scope'),
       ]),
     ).toEqual([
@@ -690,8 +691,8 @@ describe('Libraries, the table', () => {
     ].map(cellValue)
     expect(lastScans).toEqual([
       '2026-10-03 09:00:00 UTC',
-      '2026-10-04 08:00:00 UTC\u00a0·\u00a0failed: disk gone',
-      '2026-10-05 07:00:00 UTC\u00a0·\u00a0outcome unrecorded',
+      '2026-10-04 08:00:00 UTC\u00a0· failed: disk gone',
+      '2026-10-05 07:00:00 UTC\u00a0· outcome unrecorded',
       'Never',
     ])
   })
@@ -714,7 +715,9 @@ describe('Libraries, the table', () => {
         await vi.advanceTimersByTimeAsync(5000)
       })
       expect(lastScans()).toEqual([
-        'Scanning · Reading files · 120 of 2,097 · directory 1 of 1',
+        ['Scanning', 'Reading files', '120 of 2,097', 'directory 1 of 1'].join(
+          `${ENDING_DOT} `,
+        ),
         'Never',
       ])
     } finally {

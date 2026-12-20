@@ -1205,6 +1205,10 @@ fieldset.settings-group:has(
     flex-basis: 100%;
   }
 
+  .split-pair .config-table td.last-scan.scanning {
+    block-size: auto;
+  }
+
   .split-pair .config-table td:not(.lead) {
     color: var(--muted);
     font-size: var(--text-meta);

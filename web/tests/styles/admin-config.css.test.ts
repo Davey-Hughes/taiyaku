@@ -322,3 +322,35 @@ describe('admin.css draws the directory browser while a listing is read', () => 
     )
   })
 })
+
+/**
+ * The Libraries table's Last scan column keeps one width as a scan's line
+ * changes (`LibraryTable.tsx`). The browser project measures it, and CI
+ * never runs that project, so these are the declarations that hold it.
+ */
+describe('admin.css holds the Libraries table’s Last scan column to its heading’s held time', () => {
+  const declares = (selector: string, declaration: RegExp) =>
+    rules(adminSource).some(
+      ({ prelude, body }) =>
+        selectors(prelude).includes(selector) && declaration.test(body),
+    )
+
+  it.each([
+    ['.config-table th.last-scan', /(?:^|;)\s*width:\s*1px\s*(?:;|$)/],
+    ['.config-table td.last-scan', /(?:^|;)\s*white-space:\s*normal/],
+    ['.config-table td.last-scan', /(?:^|;)\s*overflow-wrap:\s*anywhere/],
+    ['.config-table .scan-part', /(?:^|;)\s*display:\s*inline-block/],
+    [
+      '.config-table .scan-part[data-ends-line] > .joint',
+      /(?:^|;)\s*color:\s*transparent/,
+    ],
+    [
+      '.config-table .scan-part[data-ends-line] > .joint',
+      /(?:^|;)\s*forced-color-adjust:\s*none/,
+    ],
+    ['.library-table .held-words', /(?:^|;)\s*height:\s*0\s*(?:;|$)/],
+    ['.config-table td.last-scan.scanning', /(?:^|;)\s*block-size:\s*3lh/],
+  ])('gives %s %s', (selector, declaration) => {
+    expect(declares(selector, declaration)).toBe(true)
+  })
+})

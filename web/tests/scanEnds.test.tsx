@@ -11,7 +11,7 @@ import type { Library } from '../src/libraries'
 import { Libraries } from '../src/Libraries.tsx'
 import { Library as LibraryView } from '../src/Library.tsx'
 import type { Grid, LibraryStatus, SeriesCard } from '../src/library'
-import { JOINING_DOT } from '../src/joiningDot'
+import { ENDING_DOT, JOINING_DOT } from '../src/joiningDot'
 import { FEED_IDLE_MS, type ScanFeed } from '../src/scanFeed'
 import { inUtc } from '../src/utc'
 import { dir, idle, manga } from './support/libraries'
@@ -587,7 +587,11 @@ describe('as a scan ends, a page draws no frame of the reads from before it (O25
       const feed = serveFeed(scanningBoth)
       const host = await mountAt('/config/libraries')
       const comicsRow = ['Comics', '5 works', inUtc('2026-11-10 08:00:00')]
-      const scanningRow = ['Manga', '0 works', `Scanning${JOINING_DOT}${STEP}`]
+      const scanningRow = [
+        'Manga',
+        '0 works',
+        ['Scanning', ...STEP.split(' · ')].join(`${ENDING_DOT} `),
+      ]
       const mangaRow = (rows: string[][]) =>
         rows.find(([name]) => name === 'Manga')
       expect(mangaRow(tableRows(host))).toEqual(scanningRow)

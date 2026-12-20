@@ -2145,13 +2145,54 @@
    end can give it, kept beside what it says until the page is left (O253):
    their width and no height, unseen and unselectable, so the column, and the
    paths beside it, keep, as a scan drawn there ends, the size they took
-   when the row was first drawn scanning (`LibraryPage.tsx`). */
-.dir-table .held-words {
+   when the row was first drawn scanning (`LibraryPage.tsx`). The Libraries
+   table's Last scan heading holds the widest time a scan's end writes the
+   same way (`LibraryTable.tsx`). */
+.dir-table .held-words,
+.library-table .held-words {
   display: block;
   height: 0;
   overflow: hidden;
   visibility: hidden;
   user-select: none;
+}
+
+/* The Libraries table's Last scan column (`LibraryTable.tsx`) is as wide as
+   its heading's held time and no wider: `width: 1px` asks for no more than
+   what cannot wrap, as Overlaps does, and a cell's words can, anywhere they
+   must. So neither the column nor the names beside it change width as a
+   scan's step and figures do, and the names take the room the other columns
+   leave. */
+.config-table th.last-scan {
+  width: 1px;
+}
+
+.config-table td.last-scan {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* A scanning row is held at three lines, the most a scan's line takes in
+   this column, so the rows below move as a scan starts and ends and not as
+   its figures cross a line's end. A table cell's height is the least its row
+   takes; the two-line rows, where a cell is a block, take it back. */
+.config-table td.last-scan.scanning {
+  block-size: 3lh;
+}
+
+/* A part goes to the next line whole, with its dot, and breaks inside only
+   where it alone is wider than the column: between its words, or inside a
+   word, a failed scan's path, that no space breaks. Its dot is unseen where
+   it ends a line (`lineEnds.ts`), so that no line ends with one, and is
+   still read out, so what is heard does not hang on where lines break. */
+.config-table .scan-part {
+  display: inline-block;
+}
+
+/* Forced colours would draw it in the system's text colour. */
+.config-table .scan-part[data-ends-line] > .joint {
+  color: transparent;
+  forced-color-adjust: none;
 }
 
 .config-table .mark {
@@ -2226,6 +2267,10 @@
   .config-table td.lead {
     flex-basis: 100%;
     min-width: 0;
+  }
+
+  .config-table td.last-scan.scanning {
+    block-size: auto;
   }
 
   .config-table td:not(.lead) {

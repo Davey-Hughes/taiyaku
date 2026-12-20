@@ -577,10 +577,10 @@ export function stepWord(step: ScanStep): string {
 
 const figure = (n: number) => n.toLocaleString('en')
 
-/** " · 41 volumes ready", or nothing before a pass has written a volume. */
-function volumesReady(ready: number | null): string {
-  if (ready === null || ready <= 0) return ''
-  return ` · ${figure(ready)} ${ready === 1 ? 'volume' : 'volumes'} ready`
+/** "41 volumes ready", or no part before a pass has written a volume. */
+function volumesReady(ready: number | null): string[] {
+  if (ready === null || ready <= 0) return []
+  return [`${figure(ready)} ${ready === 1 ? 'volume' : 'volumes'} ready`]
 }
 
 /** `done of of`, or `done` alone while the total is not known. */
@@ -589,41 +589,50 @@ function outOf(done: number, of: number | null, unit: (n: number) => string) {
 }
 
 /**
- * A job's step and its count, as an administrator is shown it: "Reading
- * files · 120 of 2,097 · directory 2 of 5".
+ * A job's step and its count, part by part, for a line that may wrap
+ * between them: ["Reading files", "120 of 2,097", "directory 2 of 5"].
  */
-export function stepLine(job: FeedJob): string {
+export function stepParts(job: FeedJob): string[] {
   const word = stepWord(job.step)
   const done = job.done ?? 0
-  const onDir = (line: string) =>
+  const onDir = (parts: string[]) =>
     job.dir === null
-      ? line
-      : `${line} · directory ${job.dir.at} of ${job.dir.of}`
+      ? parts
+      : [...parts, `directory ${job.dir.at} of ${job.dir.of}`]
   switch (job.step) {
     case 'listing':
-      return onDir(
-        `${word} · ${figure(done)} ${done === 1 ? 'file' : 'files'} found`,
-      )
+      return onDir([
+        word,
+        `${figure(done)} ${done === 1 ? 'file' : 'files'} found`,
+      ])
     case 'resolving':
-      return onDir(`${word} · ${outOf(done, job.of, figure)}`)
+      return onDir([word, outOf(done, job.of, figure)])
     case 'hashing':
       // Folders are sized before the first byte is hashed.
       return job.of === null
-        ? `${word} · sizing files`
-        : `${word} · ${outOf(done, job.of, humanBytes)}${volumesReady(job.ready)}`
+        ? [word, 'sizing files']
+        : [word, outOf(done, job.of, humanBytes), ...volumesReady(job.ready)]
     case 'writing':
     // The step's word names what its figures count.
     case 'matching':
-      return `${word} · ${outOf(done, job.of, figure)}`
+      return [word, outOf(done, job.of, figure)]
     case 'fingerprinting': {
       // The step's word names pages and its figures count files, so the noun
       // says which, agreeing with the figure it follows.
       const files = (job.of ?? done) === 1 ? 'file' : 'files'
-      return `${word} · ${outOf(done, job.of, figure)} ${files}`
+      return [word, `${outOf(done, job.of, figure)} ${files}`]
     }
     default:
-      return word
+      return [word]
   }
+}
+
+/**
+ * A job's step and its count, as an administrator is shown it: "Reading
+ * files · 120 of 2,097 · directory 2 of 5".
+ */
+export function stepLine(job: FeedJob): string {
+  return stepParts(job).join(' · ')
 }
 
 /**

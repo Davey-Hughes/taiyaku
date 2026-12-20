@@ -1,14 +1,16 @@
 /**
  * Which items of a wrapping row end a line, for the separators drawn after
- * them: a two-line row's cells (`admin.css`, `settings.css`) and a
- * directory's facts under its title. Each separator is drawn after the item
- * it follows, so no line starts with one; an item that ends a line is marked
- * `data-ends-line`, and its separator is hidden there, so no line ends with
- * one either. Only a browser knows where a line breaks, so it is measured.
+ * them: a two-line row's cells (`admin.css`, `settings.css`), a
+ * directory's facts under its title, and the parts of what a Libraries
+ * table's Last scan cell says (`LibraryTable.tsx`). Each separator is drawn
+ * after the item it follows, so no line starts with one; an item that ends
+ * a line is marked `data-ends-line`, and its separator is hidden there, so
+ * no line ends with one either. Only a browser knows where a line breaks,
+ * so it is measured.
  *
  * **Marking cannot move a break.** A hidden separator keeps its box
- * (`visibility`), so the line it ends is as wide as before and nothing
- * re-wraps under the mark.
+ * (`visibility`, or a transparent colour), so the line it ends is as wide
+ * as before and nothing re-wraps under the mark.
  *
  * Measured after every draw of the caller, whenever the element holding the
  * items is resized (a narrower window, a list beside an opened page), and
