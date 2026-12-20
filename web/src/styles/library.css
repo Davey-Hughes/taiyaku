@@ -2296,6 +2296,11 @@
   max-width: none;
   box-sizing: border-box;
   block-size: calc(1.5em + 2 * var(--space-2) + 2px);
+  transition: box-shadow 150ms ease;
+}
+
+.page-head .search-box input:focus-visible {
+  outline-offset: 0;
 }
 
 /* Keep table-layout Cover and View together so the title can use a whole row if they do not fit. */
@@ -2487,6 +2492,83 @@
   visibility: hidden;
 }
 
+.floating-search-form {
+  display: contents;
+}
+
+/* Detached into a floating bar when invoked by `/` while scrolled past the top
+ * search field, while focused or searching on scroll, or from another browse
+ * screen. Aligned with `.page-head .search-box` with no outer frame.
+ * `[data-pinned]` holds the same fixed geometry at the desktop dock before
+ * scrolling starts so the compositor never scrolls the input up for a frame
+ * before `[data-floating]` engages. */
+.search-box[data-floating] {
+  position: fixed;
+  top: var(--floating-search-top, 1rem);
+  left: var(
+    --floating-search-left,
+    calc(14rem + 1.5rem + env(safe-area-inset-left, 0px))
+  );
+  /* Below `.phone-bar` (10), `.view-panel` (15), `.scrim` (20) and drawer (30),
+   * above `.select-error` (6), `.tile-panel` (5) and `.cover-dot` (1). */
+  z-index: 9;
+  box-sizing: border-box;
+  width: min(
+    var(--floating-search-width, 32rem),
+    calc(
+      100vw -
+      14rem -
+      3rem -
+      env(safe-area-inset-left, 0px) -
+      env(safe-area-inset-right, 0px)
+    )
+  );
+  max-width: none;
+  margin: 0;
+}
+
+@media (width >= 900px) and (height >= 500px) {
+  .search-box[data-pinned] {
+    position: fixed;
+    top: var(--floating-search-top, 1rem);
+    left: var(
+      --floating-search-left,
+      calc(14rem + 1.5rem + env(safe-area-inset-left, 0px))
+    );
+    z-index: 2;
+    box-sizing: border-box;
+    width: min(
+      var(--floating-search-width, 32rem),
+      calc(
+        100vw -
+        14rem -
+        3rem -
+        env(safe-area-inset-left, 0px) -
+        env(safe-area-inset-right, 0px)
+      )
+    );
+    max-width: none;
+    margin: 0;
+  }
+}
+
+.search-box[data-floating] input {
+  max-width: none;
+  box-sizing: border-box;
+  block-size: calc(1.5em + 2 * var(--space-2) + 2px);
+  box-shadow: 0 6px 20px var(--scrim);
+}
+
+.search-box[data-floating] input:focus-visible {
+  outline-offset: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-head .search-box input {
+    transition: none;
+  }
+}
+
 /* 44 px targets for a finger (spec 2026-09-17 §7.1). */
 @media (pointer: coarse) {
   .library-chips button {
@@ -2514,7 +2596,8 @@
   .work-curation button,
   .work-curation a.read-link,
   .work-curation .placement-combobox-input,
-  .copy-inspector-dialog button {
+  .copy-inspector-dialog button,
+  .search-box[data-floating] input {
     min-height: 44px;
   }
 
@@ -2576,5 +2659,12 @@
 
   .page-back ~ .page-head h1 {
     margin-block: 0;
+  }
+
+  .search-box[data-floating] {
+    top: var(--floating-search-top, var(--space-3));
+    left: calc(var(--space-4) + env(safe-area-inset-left, 0px));
+    right: calc(var(--space-4) + env(safe-area-inset-right, 0px));
+    width: auto;
   }
 }

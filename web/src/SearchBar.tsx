@@ -8,19 +8,65 @@
  *
  * The label is visually hidden: the box sits alone in the page's heading row,
  * where its placeholder names the scope, and a screen reader is told "Search".
+ * When invoked by `/` while scrolled past the top of the page, `Shell` marks
+ * this same box `data-floating` so it detaches to the top of the viewport
+ * without scrolling or mounting a second search field.
  */
-import { useEffect, useRef, useState } from 'react'
+import {
+  type CSSProperties,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import { useLocation, useSearchParams } from 'react-router'
 import { boxStateOf, SEARCH_BOX_ID } from './searchHits'
+import { isEscapeBlur } from './searchHotkey'
+import { useFloatingSearch } from './shell'
 
 /** The tag a navigation the box made carries in its state, if it has one. */
 const tagOf = (state: unknown): string | undefined =>
   boxStateOf(state)?.searchBox
 
-export function SearchBar({ placeholder }: { placeholder: string }) {
+export function SearchBar({
+  placeholder,
+  onQueryEdit,
+}: {
+  placeholder: string
+  /** Called synchronously before `?q=` updates when the user edits the field. */
+  onQueryEdit?: (previous: string, next: string) => void
+}) {
   const [params, setParams] = useSearchParams()
   const location = useLocation()
   const q = params.get('q') ?? ''
+  const floatingSearch = useFloatingSearch()
+  const floating = floatingSearch?.floating === true
+  const pinned = !floating && floatingSearch?.pinned === true
+  const positioned = floating || pinned
+  const floatingStyle: CSSProperties | undefined =
+    positioned &&
+    (floatingSearch.top !== undefined ||
+      floatingSearch.left !== undefined ||
+      floatingSearch.width !== undefined)
+      ? ({
+          ...(floatingSearch.top !== undefined
+            ? { '--floating-search-top': `${floatingSearch.top}px` }
+            : {}),
+          ...(floatingSearch.left !== undefined
+            ? { '--floating-search-left': `${floatingSearch.left}px` }
+            : {}),
+          ...(floatingSearch.width !== undefined
+            ? { '--floating-search-width': `${floatingSearch.width}px` }
+            : {}),
+        } as CSSProperties)
+      : undefined
+
+  const syncPinned = floatingSearch?.syncPinned
+  // Re-sync desktop dock pinning when SearchBar mounts (e.g. exiting Select
+  // mode on `/?q=…` at the top of the page).
+  useLayoutEffect(() => {
+    syncPinned?.()
+  }, [syncPinned])
 
   // **The box draws its own text, not the URL's.** `BrowserRouter` commits a
   // location inside `startTransition`, so the URL's `q` lags the keystroke
@@ -56,15 +102,50 @@ export function SearchBar({ placeholder }: { placeholder: string }) {
     setText(q)
   }, [location, q])
   return (
-    <label className="search-box">
+    <label
+      className="search-box"
+      data-floating={floating ? '' : undefined}
+      data-pinned={pinned ? '' : undefined}
+      style={floatingStyle}
+      onBlur={(event) => {
+        if (
+          floating &&
+          text === '' &&
+          q === '' &&
+          !event.currentTarget.contains(event.relatedTarget as Node | null)
+        ) {
+          floatingSearch.stopFloating()
+        }
+      }}
+    >
       <span className="visually-hidden">Search</span>
       <input
         id={SEARCH_BOX_ID}
         type="search"
         value={text}
         placeholder={placeholder}
+        onKeyDown={(event) => {
+          if (
+            !isEscapeBlur({
+              key: event.key,
+              isComposing: event.nativeEvent.isComposing,
+              keyCode: event.nativeEvent.keyCode,
+            })
+          ) {
+            return
+          }
+          // Keep the query text intact (`<input type="search">` clears on
+          // Escape by default), drop the cursor from the box, and dismiss a
+          // floating bar.
+          event.preventDefault()
+          event.currentTarget.blur()
+          if (floating) floatingSearch.dismissFloating()
+        }}
         onChange={(e) => {
-          setText(e.target.value)
+          const previous = text
+          const value = e.target.value
+          onQueryEdit?.(previous, value)
+          setText(value)
           issued.current += 1
           const tag = `${instance}:${issued.current}`
           pending.current.push(tag)
@@ -73,8 +154,8 @@ export function SearchBar({ placeholder }: { placeholder: string }) {
           // of the params rather than `{ q }`, so the library the search is
           // narrowed to stays in the URL while the box changes.
           const next = new URLSearchParams(params)
-          if (e.target.value === '') next.delete('q')
-          else next.set('q', e.target.value)
+          if (value === '') next.delete('q')
+          else next.set('q', value)
           setParams(next, { replace: true, state: { searchBox: tag } })
         }}
       />

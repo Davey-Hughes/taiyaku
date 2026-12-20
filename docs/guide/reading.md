@@ -80,7 +80,14 @@ app starts.
 
 A search runs over the library the page shows, every library on `/`, and
 replaces the grid with its hits while the box holds a query; an old
-`/search?q=` link lands there with its query. Search includes alternate titles
+`/search?q=` link lands there with its query. Pressing `/` focuses the search
+field when it is visible, or floats that same search bar at the top of the page
+when scrolled past it or on another library screen without scrolling (`Enter`
+opens `/?q=` from another screen, clearing the query restores where you were
+scrolled). While the search field is focused or a search is active, scrolling
+past the top of the page also floats the search bar; pressing `Escape` removes
+focus from the search field (without clearing the text) and hides the floating
+bar until you press `/` again or scroll back to the top. Search includes alternate titles
 and authors. A volume’s title or author can bring up its series only where
 that volume is visible to your account in the current library view. Results
 are ranked by match quality: exact, prefix, and word-boundary matches appear
