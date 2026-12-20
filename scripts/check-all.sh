@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The local mirror of CI (.forgejo/workflows/ci.yml). Run it yourself before pushing a branch —
-# nothing runs it for you, and the forge runs the same five jobs after the push rather than before.
+# nothing runs it for you, and the forge runs its jobs after the push rather than before. This runs all
+# five whatever the branch changed, where a pull request runs only those its changes need.
 #
 #   scripts/check-all.sh                 # everything CI runs, plus the corpus checks
 #   scripts/check-all.sh --no-wasm       # skip the whole `wasm` job
@@ -337,9 +338,17 @@ else
   run node --test scripts/forge-commit-message.test.mjs
 fi
 
+# --- the tests of the script that picks a pull request's jobs ---
+# A step of CI's `changes` job, mirrored here. This script runs every job itself, whatever changed.
+if ! command -v node >/dev/null 2>&1; then
+  note_skip "the job-picking script's tests (node not on PATH)"
+else
+  run node --test scripts/ci-changes.test.mjs
+fi
+
 # --- the comment guard ---
-# The last step of CI's `test` job, mirrored here. It reads the tree and the branch's diff against
-# its merge base with origin/main, so unlike the step above it needs node and git alone, and runs
+# The last step of CI's `changes` job, mirrored here. It reads the tree and the branch's diff against
+# its merge base with origin/main, so it needs node and git alone, and runs
 # whether or not the coverage tools are installed.
 if ! command -v node >/dev/null 2>&1; then
   note_skip "the comment guard (node not on PATH)"

@@ -7,12 +7,13 @@ to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
 
 | Job | Runs |
 | --- | ---- |
+| `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs` — see "What a pull request runs" and "The comment guard" |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
-| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the comment guard, `scripts/check-comments.mjs` |
+| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the commit-message script's tests |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
-| `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after the five above pass**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when its commit is main's tip (a refresh re-pushes, with patched packages, the `sha-<7>` of the commit it built and, at the tip, `:latest`) — see "The image job" |
+| `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after every job above passes**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when its commit is main's tip (a refresh re-pushes, with patched packages, the `sha-<7>` of the commit it built and, at the tip, `:latest`) — see "The image job" |
 
 The `test` job's tests run with `TAIYAKU_COMMIT` set to the commit under test,
 so `about`'s route test compares the commit `/api/about` reports with a real
@@ -23,7 +24,7 @@ script read from git: HEAD, with `dirty` true when tracked files differed from
 it, or `null` and `false` where it read no commit.
 
 The `test` job installs node for its three node steps: the per-file floor, the
-test count and the comment guard. `rust:1-trixie` carries none, and the
+test count and the commit-message script's tests. `rust:1-trixie` carries none, and the
 per-file floor is a node script because it is the *same*
 script the `web` job runs — see "The other half" below for why one file rather
 than two.
@@ -34,6 +35,50 @@ native shell, and that property is easy to destroy accidentally — a single
 dependency that assumes threads or links a native library will do it. Without a
 gate, the breakage stays invisible until the reader is being built, by which
 point the offending dependency is load-bearing.
+
+### What a pull request runs
+
+**A pull request into `main` runs the jobs that read what it changed; every
+other event runs them all, and so does a pull request into another branch.**
+Retargeting a pull request starts no run of `ci.yml` and keeps its statuses, so
+skips earned against another branch would pass on `main` for a diff nobody
+judged. The `changes` job gives the paths to `scripts/ci-changes.mjs`:
+
+| Changed | Runs |
+| --- | --- |
+| `clients/ios/`, `ios.yml` | none of the five, or `web` for `Resources/AppIcon/`, whose light icon `web/tests/favicons.test.ts` reads |
+| `web/` | `web`, and the Rust jobs too for `web/public/theme.js`, which `taiyaku-serve`'s tests read |
+| `crates/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.config/nextest.toml` | the Rust jobs: `lint`, `test`, `default-features` and `wasm` |
+| `docs/contracts/` | all five |
+| the rest of `docs/`, and Markdown at the root | none |
+| `docs/status.md` | the Rust jobs, only when a test count it states moved, since `test` checks that count |
+| anything else | all five |
+
+A moved file counts under both its paths. `ios.yml` and `advisories.yml` pick
+their own pull requests, with a `paths:` filter.
+
+**The five jobs skip on a condition, not a `paths:` filter, because they are
+required checks.** A workflow its filter leaves out posts no status, and a
+required check with no status holds the merge for good. A skipped job does post
+one, `skipped`, and Forgejo 17.0.2 ranks that above `success`
+(`modules/structs/commit_status.go`), so a required check passes on it.
+
+**That is also what makes a broken `changes` dangerous.** A job whose `needs`
+failed is skipped by default, and the skips would pass. So each condition is
+`always() && needs.changes.outputs.<flag> != 'false'`: a job skips only when told
+`false`, and a `changes` that fails at any step runs all five, since the runner
+publishes no outputs from a failed job. A re-run whose pull request has moved on
+fails there too, because its skips would be posted on the commit it left.
+`changes` is itself a required check, `CI / changes (pull_request)`, since a
+comment failure would otherwise block nothing. A branch from before `changes` existed never
+reports it and waits until it is rebased.
+
+**A test that starts reading a file outside its own tree needs a rule**, or the
+pull request that breaks that file skips the test. `scripts/ci-changes.test.mjs`
+looks for `../` paths in `crates/` and `web/` that reach a name at the
+repository's root, and fails when no rule runs the job for one. It does not see a
+path built another way, such as `join("../..")` and then a name, and it can
+mistake one split across lines from its `CARGO_MANIFEST_DIR` for a file beside it.
 
 ### The doc-link check, and why it denies one lint rather than warnings
 
@@ -150,7 +195,7 @@ volume was cleared.
 `pr-title.yml` runs when a PR is opened, edited, reopened or pushed to, and fails when
 the title plus ` (#N)` is over 72 columns. It is a workflow of its own because
 `ci.yml` lists no `types:` under `pull_request`, so it runs on opened, reopened and
-pushed to, never on `edited`; adding `edited` there would start all five jobs on every
+pushed to, never on `edited`; adding `edited` there would start its jobs on every
 description edit. `pr-title.yml` costs a clone and one request. Its status,
 `pr-title / check (pull_request)`, becomes a required check on `main` once added to
 branch protection — that step is separate, since the check's status does not exist
@@ -178,7 +223,7 @@ dispatch, a weekly schedule, and pull requests that touch the lockfile, the
 manifests or its own configuration. Nothing in `ci.yml` waits on it, so a newly
 published advisory cannot hold up the image. See "The advisory check" below.
 
-`ios.yml` runs on the optional `macos` host runner on pushes to `main` and pull
+`ios.yml` runs on the optional `macos` host runner on every push to `main` and on pull
 requests that touch `clients/ios/**`, `docs/contracts/**`, `LICENSE` or itself,
 plus `workflow_dispatch`. Its single `test` job runs the `TaiyakuKit` SwiftPM
 unit tests on macOS (`swift test --package-path clients/ios/Packages/TaiyakuKit`)
@@ -216,8 +261,9 @@ request or branch so pushes made while the Mac is offline do not pile up.
 
 ## The local mirror, and the one thing it cannot mirror
 
-`scripts/check-all.sh` reproduces all five jobs above, in the same order with
-the same flags, so the local gate and the CI gate cannot drift. That claim was
+`scripts/check-all.sh` reproduces the five gate jobs above, in the same order with
+the same flags, whatever the branch changed, and the `changes` job's tests and
+comment guard, so the local gate and the CI gate cannot drift. That claim was
 false between M5a and 2026-08-07: the script said "three jobs" and reproduced
 three while CI had grown a fourth, so **a TypeScript change could take the local
 gate green having had nothing run against it at all**. The `wasm` job had
@@ -376,7 +422,7 @@ which is what makes a `slow-timeout` advisory rather than a kill:
 minutes, and a global kill would destroy that measurement every time
 someone ran one.
 
-`timeout-minutes: 20` on all five jobs bounds a **job** — the only thing that
+`timeout-minutes: 20` on every job but `docker` bounds a **job** — the only thing that
 can catch a hang outside a test, such as a stalled `curl` in one of the six
 tool-install steps across this file or a `cargo build` that never finishes.
 It is 20 minutes by the owner's ruling of 2026-12-08, applied uniformly
@@ -1609,12 +1655,12 @@ docs or are dropped, and a comment may point at a notes section or an O-number.
 Trimming the comments that break the rule is a clean-up; this gate keeps them
 from growing back.
 
-`scripts/check-comments.mjs` runs last in the `test` job, and in
-`scripts/check-all.sh` straight after the test count. Each run is preceded by
+`scripts/check-comments.mjs` runs last in the `changes` job, and in
+`scripts/check-all.sh` after the test count. Each run is preceded by
 `--self-test`, which runs the lexer and all three rules over fixed cases, and
 reads a diff from a scratch repository it makes under the temp directory. It
 needs node and git and nothing else, so `check-all.sh` runs it whether or not
-the coverage tools are installed. In CI it is the `test` job's last step, so
+the coverage tools are installed. In CI it is the `changes` job's last step, so
 a step that fails before it skips it.
 
 **It lexes before it judges.** Each source file (`.rs`, `.ts`, `.tsx`, `.mjs`,
@@ -1731,8 +1777,8 @@ tree too, for the comment lines each area had there.
 
 - **Locally**, the base is the merge base of HEAD and `origin/main`, which is
   how `check-all.sh` runs it.
-- **In CI**, the checkout is a `--depth 1` fetch with no history, so the step
-  deepens it first. Whenever the run has a target branch
+- **In CI**, the checkout is a `--depth 1` fetch with no history, so the job's
+  `Find the base` step deepens it first. Whenever the run has a target branch
   (`FORGEJO_BASE_REF`, which a pull request's run has), it fetches that branch
   and the pull request's ref at depth 50, then 500, then 5,000, stopping once
   `git merge-base` resolves, and passes `--base refs/remotes/origin/<target>`.
@@ -1919,28 +1965,25 @@ or `ci.yml` changing, and nothing pins the `web` job to 26.7.0 the way the
 `wasm` job's own node install does. Exact agreement holds only there — see
 that job's section below.
 
-**Five places name a Node version, and nothing keeps them in step.** This
-paragraph said "three" and then, four lines later, called `.node-version` "a
-fourth place" — it disagreed with itself, and it was written before the `test`
-job grew a node install of its own. Counted afresh on 2026-08-10, by grepping the
-tree rather than from memory:
+**Several places name a Node version, and nothing keeps them in step:**
 
 | place | what it says | how it can drift |
 | ----- | ------------ | ---------------- |
 | `.node-version`, repository root | `26` | read by nothing here; drifts unnoticed |
 | `web/package.json` | `@types/node` at `^26.2.0` | a types package tracking the runtime major, by convention only |
-| `ci.yml`, `web` job | image tag `node:26-trixie` | a floating tag: picks up 26.8.0 without any file changing |
+| `ci.yml`, `web` and `changes` jobs | image tag `node:26-trixie`, once each | a floating tag: picks up 26.8.0 without any file changing |
 | `ci.yml`, `test` job | `26.7.0` **twice** — download URL and symlink target | the two halves can disagree with each other |
 | `ci.yml`, `wasm` job | `26.7.0` **twice** — download URL and symlink target | the same |
+| `mutants.yml`, `sweep` job | `26.7.0` **twice** — download URL and symlink target | the same |
+| `pr-title.yml` and `merge-message.yml` | image tag `node:26-trixie`, once each | the same floating tag |
+| `Dockerfile`, `web` stage | `FROM node:26-trixie` | the same floating tag |
 
-Five places, **seven literal occurrences**. `.node-version` is read by nothing in
-this repository — no document, script or workflow references it — so it is not a
+`.node-version` is read by nothing in this repository, so it is not a
 single stated source for the pin, only one more thing that can drift. Bump all of
 them together if any one moves, the same discipline `ci.yml` already asks of
 `wasm-pack`'s version.
 
-*`ci.yml`'s own comment on the `wasm` job's node step names the same five
-places and points here for the count.*
+*`ci.yml`'s own comment on the `wasm` job's node step points here for the list.*
 
 **The `wasm` job was on Node 18 and nothing said so.** It installed node with
 `apt-get install -y nodejs`, and Debian bookworm's `nodejs` package is
@@ -2548,11 +2591,11 @@ clone URL from the variable instead of hard-coding either name.
 
 ## The image job
 
-`docker` runs on `main` only, and only once `lint`, `test`, `default-features`,
-`wasm` and `web` have passed: on a push, on a dispatch, and every Sunday at
+`docker` runs on `main` only, and only once `changes`, `lint`, `test`,
+`default-features`, `wasm` and `web` have passed: on a push, on a dispatch, and every Sunday at
 10:45 UTC (03:45 PDT / 02:45 PST). The weekly run and a dispatch on `main` are
 refreshes, there so a week with no merge still ships patched Debian packages; a
-dispatch on another branch runs the five checks and skips this job. A refresh
+dispatch on another branch runs every other job and skips this one. A refresh
 builds with `--no-cache-filter runtime`, which reruns the `runtime` stage's
 `apt-get upgrade` and `apt-get install`; the job's isolated builder resolves
 the base images on every build, so the compiled stages stay cached only while

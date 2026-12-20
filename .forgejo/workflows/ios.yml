@@ -10,11 +10,6 @@ name: ios
 on:
   push:
     branches: [main]
-    paths:
-      - "clients/ios/**"
-      - "docs/contracts/**"
-      - "LICENSE"
-      - ".forgejo/workflows/ios.yml"
   pull_request:
     paths:
       - "clients/ios/**"

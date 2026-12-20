@@ -6,8 +6,8 @@ on:
   pull_request:
   # **Weekly, Sundays 10:45 UTC (03:45 PDT / 02:45 PST), so the image picks
   # up patched Debian packages in a week when nothing merges.** A dispatch on
-  # `main` refreshes the same way; one on another branch runs the five
-  # checks and skips `docker`. A push that lands during a refresh does not
+  # `main` refreshes the same way; one on another branch runs every
+  # other job and skips `docker`. A push that lands during a refresh does not
   # cancel it, since this workflow has no `concurrency:` block; see "Build,
   # and load it" for what a refresh changes and what an overlap risks.
   schedule:
@@ -49,11 +49,99 @@ env:
 # below, or a `cargo build` that never finishes. Neither subsumes the other.
 #
 # 20 minutes is the owner's ruling, sized to the NAS runner's Rust jobs; see
-# docs/ci.md, "Bounding a test's runtime". Uniform across the five jobs rather
+# docs/ci.md, "Bounding a test's runtime". Uniform across those jobs rather
 # than tuned per job, because a per-job number has to be re-tuned as jobs shift.
 
 jobs:
+  # Picks the jobs below that the changes of a pull request into `main` need.
+  # Anything else runs them all. Each one skips only on an explicit `false`, under `always()`,
+  # because the forge passes a required check whose job was skipped, and a job
+  # whose `needs` failed is skipped by default: without both, a failure here
+  # would skip the gate and leave the pull request mergeable. This job is a
+  # required check for the same reason. See docs/ci.md, "What a pull request runs".
+  changes:
+    runs-on: docker
+    timeout-minutes: 20
+    container:
+      image: node:26-trixie
+    outputs:
+      rust: ${{ steps.pick.outputs.rust }}
+      web: ${{ steps.pick.outputs.web }}
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+      # The depth-1 checkout is deepened to a base first: with a target branch,
+      # back to the merge base; on a push, schedule or dispatch, the parent commit,
+      # deepened from the commit checked out, which a later push cannot move.
+      # Any other event stops here rather than judge a guessed base. So does a
+      # re-run whose pull request has moved on: its skips would land on the old commit.
+      - name: Find the base
+        id: base
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "${FORGEJO_BASE_REF:-}" ]; then
+            head=$(git rev-parse HEAD)
+            if [ "$head" != "$HEAD_SHA" ]; then
+              echo "The pull request has moved to $head, and this run reports on $HEAD_SHA." >&2
+              exit 1
+            fi
+            base="refs/remotes/origin/$FORGEJO_BASE_REF"
+            for depth in 50 500 5000; do
+              git fetch -q --depth "$depth" origin "$FORGEJO_REF" "+refs/heads/$FORGEJO_BASE_REF:$base"
+              git merge-base HEAD "$base" >/dev/null && break
+            done
+          else
+            case "${FORGEJO_EVENT_NAME:-}" in
+              push | schedule | workflow_dispatch) ;;
+              *)
+                echo "A '${FORGEJO_EVENT_NAME:-}' run with no FORGEJO_BASE_REF has no base to judge against." >&2
+                exit 1
+                ;;
+            esac
+            git fetch -q --deepen 1 origin "$FORGEJO_REF"
+            base=HEAD^
+          fi
+          echo "rev=$base" >> "$GITHUB_OUTPUT"
+      # Before the pick, so rules that fail their own tests pick nothing and every job runs.
+      - name: Test the script that picks the jobs
+        run: node --test scripts/ci-changes.test.mjs
+      # Picks only for a pull request into `main`. Retargeting one starts no run of
+      # this workflow, so skips earned against another branch would still pass on `main`.
+      - name: Pick the jobs
+        id: pick
+        env:
+          BASE: ${{ steps.base.outputs.rev }}
+        run: |
+          if [ "${FORGEJO_BASE_REF:-}" = main ]; then
+            picked=$(node scripts/ci-changes.mjs "$BASE")
+          else
+            picked=$(printf 'rust=true\nweb=true')
+          fi
+          echo "$picked" | tee -a "$GITHUB_OUTPUT"
+      # Keeps comments from growing back once trimmed; see
+      # scripts/check-comments.mjs. Here rather than in a job below, so that it
+      # reads every pull request's comments. The runner publishes no outputs from
+      # a failed job, so a comment failure runs every job. Mirrored in
+      # scripts/check-all.sh.
+      - name: Comment guard
+        env:
+          BASE: ${{ steps.base.outputs.rev }}
+        run: |
+          node scripts/check-comments.mjs --self-test
+          node scripts/check-comments.mjs --base "$BASE"
+
   lint:
+    needs: changes
+    if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
     timeout-minutes: 20
     container:
@@ -147,6 +235,8 @@ jobs:
         run: cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 
   test:
+    needs: changes
+    if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
     timeout-minutes: 20
     container:
@@ -359,35 +449,6 @@ jobs:
       # network. Mirrored in scripts/check-all.sh.
       - name: Test the commit-message script
         run: node --test scripts/forge-commit-message.test.mjs
-      # Keeps comments from growing back once trimmed; see
-      # scripts/check-comments.mjs. Last in this job so that a comment failure
-      # never hides a test result. Mirrored in scripts/check-all.sh.
-      # Two of its rules judge only what the branch adds, so the depth-1
-      # checkout is deepened to a base first: with a target branch, back to
-      # the merge base; on a push, schedule or dispatch, the parent commit,
-      # deepened from the commit checked out, which a later push cannot move.
-      # Any other event stops here rather than judge a guessed base.
-      - name: Comment guard
-        run: |
-          if [ -n "${FORGEJO_BASE_REF:-}" ]; then
-            base="refs/remotes/origin/$FORGEJO_BASE_REF"
-            for depth in 50 500 5000; do
-              git fetch -q --depth "$depth" origin "$FORGEJO_REF" "+refs/heads/$FORGEJO_BASE_REF:$base"
-              git merge-base HEAD "$base" >/dev/null && break
-            done
-          else
-            case "${FORGEJO_EVENT_NAME:-}" in
-              push | schedule | workflow_dispatch) ;;
-              *)
-                echo "Comment guard: a '${FORGEJO_EVENT_NAME:-}' run with no FORGEJO_BASE_REF has no base to judge against." >&2
-                exit 1
-                ;;
-            esac
-            git fetch -q --deepen 1 origin "$FORGEJO_REF"
-            base=HEAD^
-          fi
-          node scripts/check-comments.mjs --self-test
-          node scripts/check-comments.mjs --base "$base"
 
   # The jobs above turn every feature on, so this is the one that builds and
   # tests what a plain `cargo build` makes: no RAR or PDF backend, where
@@ -398,6 +459,8 @@ jobs:
   # build would notice. `scripts/check-all.sh` mirrors it. See docs/ci.md,
   # "The default-features job, and why RAR and PDF are features".
   default-features:
+    needs: changes
+    if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
     timeout-minutes: 20
     container:
@@ -493,6 +556,8 @@ jobs:
   # `cargo install`ed, since the latter is a multi-minute compile for a tool
   # this job only runs, never links against.
   wasm:
+    needs: changes
+    if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
     timeout-minutes: 20
     container:
@@ -529,15 +594,8 @@ jobs:
         # for `wasm-pack`. The checksum is from nodejs.org's own
         # SHASUMS256.txt for this file.
         #
-        # Five places name a Node version and nothing keeps them in step:
-        # this pin (below, twice — the download URL and the symlink target),
-        # the identical pin in the `test` job above, which fetches node for
-        # the per-file coverage floor, the `web` job's `node:26-trixie`
-        # image tag below, `.node-version` at the repository root, which
-        # nothing reads, and `web/package.json`'s `@types/node`, which tracks
-        # the runtime major by convention rather than by any check.
-        # `docs/ci.md` enumerates all five in a table, so the count can be
-        # argued with there rather than re-derived. Bump them together.
+        # Nothing keeps the places that name a Node version in step. `docs/ci.md`
+        # lists them in a table. Bump them together.
         run: |
           curl -fsSL -o /tmp/node.tar.xz \
             https://nodejs.org/dist/v26.7.0/node-v26.7.0-linux-x64.tar.xz
@@ -575,6 +633,8 @@ jobs:
   # job rather than failing the build — see docs/ci.md for what that leaves
   # ungated.
   web:
+    needs: changes
+    if: always() && needs.changes.outputs.web != 'false'
     runs-on: docker
     timeout-minutes: 20
     container:
@@ -630,12 +690,12 @@ jobs:
         run: node scripts/coverage-floor.mjs
 
   # Builds the image, runs it until its health check passes, and pushes it —
-  # on `main` only, after the five jobs above pass, for a push, the weekly
+  # on `main` only, after every job above passes, for a push, the weekly
   # schedule or a dispatch. Never a required status: branch protection names
   # only `(pull_request)` contexts, and this job does not run on a pull
   # request. See docs/ci.md, "The image job".
   docker:
-    needs: [lint, test, default-features, wasm, web]
+    needs: [changes, lint, test, default-features, wasm, web]
     if: >-
       (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'

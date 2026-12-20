@@ -7,7 +7,7 @@ name: advisories
 # its own. Advisories only — not licenses, bans or sources.
 #
 # **Its own workflow rather than another job in `ci.yml`, and that is the
-# point of it.** `docker` there runs only once the five gate jobs pass, so a
+# point of it.** `docker` there runs only once its other jobs pass, so a
 # job that fails whenever an advisory is published would hold up the image
 # build, the Sunday rebuild included, whose purpose is to ship fixes. Nothing in
 # `ci.yml` needs this workflow and nothing here needs `ci.yml`. Nor is it a

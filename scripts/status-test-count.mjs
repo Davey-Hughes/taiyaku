@@ -50,24 +50,10 @@
 // closed, at exit 2, rather than matching loosely.
 
 import { readFileSync } from 'node:fs'
+import { CLAIMS } from './status-claims.mjs'
 
 const JUNIT_XML = process.argv[2]
 const STATUS_MD = process.argv[3] ?? 'docs/status.md'
-
-// Each live claim, with the prose that identifies it. Anchored on distinctive
-// wording rather than on a line number, which every edit above them shifts.
-const CLAIMS = [
-  // The leading count word is matched as `\w+` rather than spelled out, for
-  // the same reason the comment on the next claim gives: it is exactly the
-  // thing that drifts.
-  { name: 'the crate summary', pattern: /\w+ crates, ([\d,]+) tests/ },
-  // The leading count word is matched as `\w+` rather than spelled out.
-  // That word is exactly the thing that drifts — `status.md`'s own open-items
-  // section records the same word going wrong — so anchoring on it makes this
-  // check fail with "claim not found" every time the number of standing checks
-  // changes, which is a false alarm about the wrong thing.
-  { name: 'the corpus-check sentence', pattern: /\w+ of the ([\d,]+) are standing checks/ },
-]
 
 function fail(code, lines) {
   for (const line of lines) console.error(line)
@@ -158,7 +144,7 @@ if (missing.length > 0) {
   fail(2, [
     `status-test-count: ${missing.length} claim(s) not found in ${STATUS_MD}:`,
     ...missing.map((c) => `  ${c.name} — expected a line matching ${c.pattern}`),
-    'Either the wording changed (update CLAIMS above) or the sentence went away.',
+    'Either the wording changed (update CLAIMS in scripts/status-claims.mjs) or the sentence went away.',
   ])
 }
 

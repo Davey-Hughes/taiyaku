@@ -16,7 +16,8 @@ the only way in.
     forge-merge <N>
 
 Run `scripts/check-all.sh` before pushing anyway, even though CI runs the same
-five jobs on the PR. It is the same gate several minutes earlier, and it is
+five jobs on the PR, less any that read nothing it changes (`docs/ci.md`, "What
+a pull request runs"). It is the same gate several minutes earlier, and it is
 the reason a red PR is unusual rather than routine. It prints what it did
 **not** measure as its last line rather than a bare `all green`, so a skipped
 corpus, a missing `wasm-pack` or an absent `web/node_modules` is stated rather
