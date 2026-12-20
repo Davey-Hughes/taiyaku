@@ -55,6 +55,19 @@ struct MangaVerticalModeTests {
         #expect(reader.savedPages == [])
     }
 
+    /// On a tall screen both pages 26 and 27 start in view at guessed heights before page 25 grows and pushes
+    /// them off screen. Holding them back must not stall pages 22 to 24 behind the reader.
+    @Test func slowPagesAheadDoNotStarvePagesBehindOnATallScreen() async throws {
+        let reader = try await Reader(
+            pages: Array(repeating: Self.longStrip, count: 60),
+            initialPage: 25,
+            heldPages: Set(26..<60),
+            viewport: CGSize(width: 375, height: 1366)
+        )
+        try await reader.waitForHeights(of: 22...25)
+        #expect(reader.page == 25)
+    }
+
     // MARK: - Pages that load under the reader
 
     private nonisolated static let longStrip = CGSize(width: 80, height: 1200)

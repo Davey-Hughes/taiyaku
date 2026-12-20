@@ -432,6 +432,9 @@ public actor PageLoadCoordinator<Value: Sendable> {
     ) {
         if let existing = inFlight[key], !existing.task.isCancelled {
             inFlight[key]?.isPrefetch = true
+            if !existing.blocksBackgroundPrefetches {
+                inFlight[key]?.occupiesPrefetchSlot = true
+            }
             return
         }
         if pendingPrefetches.contains(where: { $0.key == key }) {
@@ -477,6 +480,8 @@ public actor PageLoadCoordinator<Value: Sendable> {
                     inFlight.removeValue(forKey: key)
                 } else {
                     inFlight[key]?.isPrefetch = false
+                    inFlight[key]?.occupiesPrefetchSlot = false
+                    inFlight[key]?.blocksBackgroundPrefetches = !entry.blockingWaiterIDs.isEmpty
                 }
             }
         }
@@ -489,7 +494,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
                 entry.occupiesPrefetchSlot = false
             } else {
                 entry.blocksBackgroundPrefetches = false
-                entry.occupiesPrefetchSlot = entry.waiters.isEmpty
+                entry.occupiesPrefetchSlot = true
             }
             inFlight[key] = entry
         }
@@ -520,6 +525,9 @@ public actor PageLoadCoordinator<Value: Sendable> {
         for key in keys {
             if let existing = inFlight[key], !existing.task.isCancelled {
                 inFlight[key]?.isPrefetch = true
+                if !existing.blocksBackgroundPrefetches {
+                    inFlight[key]?.occupiesPrefetchSlot = true
+                }
             }
         }
     }
@@ -536,6 +544,8 @@ public actor PageLoadCoordinator<Value: Sendable> {
                 inFlight.removeValue(forKey: key)
             } else {
                 inFlight[key]?.isPrefetch = false
+                inFlight[key]?.occupiesPrefetchSlot = false
+                inFlight[key]?.blocksBackgroundPrefetches = !entry.blockingWaiterIDs.isEmpty
             }
         }
         drainPendingPrefetches()
@@ -681,8 +691,7 @@ public actor PageLoadCoordinator<Value: Sendable> {
             index += 1
         }
 
-        while !hasBlockingLoad && activePrefetchCount < maxConcurrentPrefetches && !pendingPrefetches.isEmpty {
-            let nextIndex = nextBackgroundPrefetchIndex()
+        while !hasBlockingLoad, let nextIndex = nextBackgroundPrefetchIndex() {
             let item = pendingPrefetches.remove(at: nextIndex)
             if inFlight[item.key] != nil || item.shouldSkip?() == true {
                 continue
@@ -701,23 +710,38 @@ public actor PageLoadCoordinator<Value: Sendable> {
         }
     }
 
-    /// Balances background prefetch slots between pages ahead of and behind `prefetchAnchorPage` so a slow
-    /// request in one direction cannot occupy every prefetch slot while the other side waits.
-    private func nextBackgroundPrefetchIndex() -> Int {
-        guard let anchor = prefetchAnchorPage else { return 0 }
+    private func prefetchDirection(of key: PageCacheKey, from anchor: Int) -> Int {
+        key.pageIndex > anchor ? 1 : (key.pageIndex < anchor ? -1 : 0)
+    }
+
+    /// Picks the next queued background prefetch to start, or `nil` when concurrency is full.
+    ///
+    /// Within `maxConcurrentPrefetches`, balances slots between pages ahead of and behind `prefetchAnchorPage`.
+    /// When `maxConcurrentPrefetches >= 2` and every occupied slot lies on one side of `prefetchAnchorPage`
+    /// (such as adopted cell loads or a shifted anchor), grants one slot to the opposite side so slow pages in
+    /// one direction cannot starve the other.
+    private func nextBackgroundPrefetchIndex() -> Int? {
+        guard !pendingPrefetches.isEmpty else { return nil }
+        let underLimit = activePrefetchCount < maxConcurrentPrefetches
+        guard let anchor = prefetchAnchorPage else {
+            return underLimit ? 0 : nil
+        }
+        guard underLimit || maxConcurrentPrefetches >= 2 else { return nil }
+
         var activeDirections = Set<Int>()
         for (key, entry) in inFlight where entry.occupiesPrefetchSlot {
-            let dir = key.pageIndex > anchor ? 1 : (key.pageIndex < anchor ? -1 : 0)
+            let dir = prefetchDirection(of: key, from: anchor)
             if dir != 0 { activeDirections.insert(dir) }
         }
-        guard activeDirections.count == 1 else { return 0 }
-        if let balancedIndex = pendingPrefetches.firstIndex(where: { item in
-            let dir = item.key.pageIndex > anchor ? 1 : (item.key.pageIndex < anchor ? -1 : 0)
-            return dir != 0 && !activeDirections.contains(dir)
-        }) {
-            return balancedIndex
+        if activeDirections.count == 1,
+           let oppositeIndex = pendingPrefetches.firstIndex(where: { item in
+               let dir = prefetchDirection(of: item.key, from: anchor)
+               return dir != 0 && !activeDirections.contains(dir)
+           })
+        {
+            return oppositeIndex
         }
-        return 0
+        return underLimit ? 0 : nil
     }
 
     private func cancelWaiter(waiterID: UUID, key: PageCacheKey) {
