@@ -1745,11 +1745,19 @@ export function BookReader({
         saveRef.current?.flush()
         saveSessionRef.current?.dispose()
         const posSession = new PositionSaveSession()
+        const mappedSpan =
+          !sameEdition && resumed
+            ? span(loaded, saved.edition, key, saved.slot)
+            : undefined
         const landedAtStored =
           !endsOnOpening &&
           resumed &&
-          sameEdition &&
-          opening.block === saved.slot
+          (sameEdition
+            ? opening.block === saved.slot
+            : mappedSpan !== undefined &&
+              mappedSpan[1] > mappedSpan[0] &&
+              opening.block >= mappedSpan[0] &&
+              opening.block < mappedSpan[1])
         if (positions.length === 0) {
           posSession.seed(positions, { kind: 'none' }, cleared)
         } else if (landedAtStored) {
@@ -1958,20 +1966,33 @@ export function BookReader({
               )
                 ? currentBook.editions[offered.edition]
                 : undefined
+              const detailEdition = detailRef.current?.editions?.find(
+                (e) => e.key === offered.edition,
+              )
+              const editionLabel =
+                offeredEdition?.label.trim() ||
+                detailEdition?.label.trim() ||
+                offered.edition
               let copy: ConflictOfferCopy
               if (offered.end !== undefined) {
                 copy = { kind: 'finished' }
+              } else if (!offeredEdition) {
+                copy = { kind: 'other-edition', editionLabel }
               } else {
-                const blocks = offeredEdition?.blocks
-                const at = blocks ? starts(blocks) : undefined
-                const clamped = blocks
-                  ? Math.max(
-                      0,
-                      Math.min(offered.slot, Math.max(0, blocks.length - 1)),
-                    )
-                  : 0
-                const percent = at ? Math.round(through(at, clamped) * 100) : 0
-                copy = { kind: 'book-percent', percent }
+                const blocks = offeredEdition.blocks
+                const at = starts(blocks)
+                const clamped = Math.max(
+                  0,
+                  Math.min(offered.slot, Math.max(0, blocks.length - 1)),
+                )
+                const percent = Math.round(through(at, clamped) * 100)
+                copy = {
+                  kind: 'book-percent',
+                  percent,
+                  ...(offered.edition !== placeRef.current?.edition
+                    ? { editionLabel }
+                    : {}),
+                }
               }
               const existing = conflictBannerRef.current
               if (
@@ -3569,11 +3590,10 @@ export function BookReader({
       const detailEdition = detailRef.current?.editions?.find(
         (e) => e.key === offered.edition,
       )
-      const isComicFinish =
-        offered.end !== undefined &&
-        (offered.end.kind === 'comic' ||
-          (detailEdition !== undefined && detailEdition.book !== true))
-      if (isComicFinish && navContext?.navigator) {
+      const isComicOffer =
+        offered.end?.kind === 'comic' ||
+        (detailEdition !== undefined && detailEdition.book !== true)
+      if (isComicOffer && navContext?.navigator) {
         navContext.navigator.push(`/read/${encodeURIComponent(work)}`)
       } else if (restoreFocus) {
         restoreBannerFocus()

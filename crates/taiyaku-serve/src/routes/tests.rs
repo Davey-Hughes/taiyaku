@@ -1199,6 +1199,209 @@ mod a_checked_save {
     }
 
     #[tokio::test]
+    async fn put_progress_refuses_unknown_newer_non_finish_in_another_edition_and_accepts_once_known()
+     {
+        let served = Served::new();
+        served
+            .saves(&json!({ "edition": "en", "slot": 1, "save": "w1" }))
+            .await;
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "r2" }))
+            .await;
+        let before = served.stored();
+
+        let refused = served
+            .refuses(&json!({
+                "edition": "en", "slot": 2, "save": "p1", "knew": { "en": ["w1"] }
+            }))
+            .await;
+        assert_eq!(
+            refused["positions"]
+                .as_array()
+                .expect("positions")
+                .iter()
+                .map(|p| (
+                    p["edition"].as_str(),
+                    p["slot"].as_u64(),
+                    p["save"].as_str(),
+                    p.get("end").is_none(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (Some("raw"), Some(2), Some("r2"), true),
+                (Some("en"), Some(1), Some("w1"), true),
+            ],
+            "{refused}"
+        );
+        assert_eq!(served.stored(), before, "a refusal writes nothing");
+
+        served
+            .saves(&json!({
+                "edition": "en",
+                "slot": 2,
+                "save": "p2",
+                "knew": { "en": ["w1"], "raw": ["r2"] }
+            }))
+            .await;
+        let sent = served.sent().await;
+        assert_eq!(
+            (
+                sent["positions"][0]["edition"].as_str(),
+                sent["positions"][0]["slot"].as_u64(),
+                sent["positions"][0]["save"].as_str(),
+            ),
+            (Some("en"), Some(2), Some("p2")),
+            "{sent}"
+        );
+        assert_eq!(
+            (
+                sent["positions"][1]["edition"].as_str(),
+                sent["positions"][1]["save"].as_str(),
+            ),
+            (Some("raw"), Some("r2")),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_progress_accepts_save_when_hidden_edition_is_newer_for_narrowed_grant() {
+        let (router, state, _fixture, slug) =
+            test_support::router_over_a_work_granted_through_its_other_edition();
+        let raw_root: i64 = {
+            let conn = state.library.conn();
+            let roots: Vec<(String, i64)> = conn
+                .prepare(
+                    "SELECT e.key, m.root_id FROM edition e
+                       JOIN work w ON w.id = e.work_id
+                       JOIN member m ON m.edition_id = e.id
+                      WHERE w.slug = ?1 ORDER BY e.key",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([&slug], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect()
+                })
+                .expect("lists edition roots");
+            assert_eq!(roots.len(), 2, "{roots:?}");
+            assert_eq!(roots[0].0, "en");
+            assert_eq!(roots[1].0, "raw");
+            test_support::grant_root(&conn, roots[0].1);
+            roots[1].1
+        };
+        let uri = format!("/api/works/{slug}/progress");
+        let put = |body: Value| {
+            let (router, uri) = (router.clone(), uri.clone());
+            async move {
+                Answer::of(
+                    test_support::send_raw(&router, Method::PUT, &uri, &body.to_string()).await,
+                )
+                .await
+            }
+        };
+
+        let saved_raw = put(json!({ "edition": "raw", "slot": 0, "save": "r1", "knew": {} })).await;
+        assert_eq!(
+            saved_raw.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            saved_raw.body
+        );
+        let saved_en = put(json!({
+            "edition": "en", "slot": 0, "save": "e2", "knew": { "raw": ["r1"] }
+        }))
+        .await;
+        assert_eq!(saved_en.status, StatusCode::NO_CONTENT, "{}", saved_en.body);
+
+        let before_narrow = test_support::get_json(&router, &uri).await;
+        assert_eq!(
+            (
+                before_narrow["positions"][0]["edition"].as_str(),
+                before_narrow["positions"][0]["save"].as_str(),
+                before_narrow["positions"][0].get("end").is_none(),
+            ),
+            (Some("en"), Some("e2"), true),
+            "{before_narrow}"
+        );
+
+        {
+            let conn = state.library.conn();
+            conn.execute("DELETE FROM user_library WHERE user_id = 1", [])
+                .expect("clears grants before narrowing");
+            test_support::grant_root(&conn, raw_root);
+        }
+        let narrowed_get = test_support::get_json(&router, &uri).await;
+        assert_eq!(
+            narrowed_get["positions"]
+                .as_array()
+                .expect("positions")
+                .len(),
+            1,
+            "{narrowed_get}"
+        );
+        assert_eq!(narrowed_get["positions"][0]["edition"], "raw");
+        assert_eq!(narrowed_get["positions"][0]["save"], "r1");
+
+        let after_narrow = put(json!({
+            "edition": "raw", "slot": 1, "save": "r2", "knew": { "raw": ["r1"] }
+        }))
+        .await;
+        assert_eq!(
+            after_narrow.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            after_narrow.body
+        );
+        let stored_editions: Vec<(String, String)> = state
+            .library
+            .conn()
+            .prepare("SELECT edition, save_id FROM progress ORDER BY edition")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .expect("stored positions");
+        assert_eq!(
+            stored_editions,
+            [
+                ("en".to_owned(), "e2".to_owned()),
+                ("raw".to_owned(), "r2".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn put_progress_accepts_first_send_finish_over_newer_non_finish_in_another_edition() {
+        let served = Served::new();
+        served
+            .saves(&json!({ "edition": "en", "slot": 1, "save": "e1" }))
+            .await;
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "r2" }))
+            .await;
+
+        served
+            .saves(&json!({ "edition": "en", "slot": 3, "save": "f1" }))
+            .await;
+        let sent = served.sent().await;
+        assert_eq!(
+            (
+                sent["positions"][0]["edition"].as_str(),
+                sent["positions"][0]["slot"].as_u64(),
+                sent["positions"][0]["save"].as_str(),
+            ),
+            (Some("en"), Some(3), Some("f1")),
+            "{sent}"
+        );
+        assert_eq!(
+            (
+                sent["positions"][1]["edition"].as_str(),
+                sent["positions"][1]["save"].as_str(),
+            ),
+            (Some("raw"), Some("r2")),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
     async fn get_progress_reads_positions_and_clear_in_one_snapshot() {
         thread_local! {
             static CLEAR_MUTATOR: std::cell::RefCell<Option<(taiyaku_library::Library, i64, i64)>> =

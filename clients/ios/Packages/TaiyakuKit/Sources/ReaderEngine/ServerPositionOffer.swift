@@ -11,11 +11,12 @@ public struct ServerPositionOffer {
 
     public init(
         position: ReadingProgress,
+        editionLabel: String? = nil,
         onAccept: @escaping @MainActor () -> Void,
         onDismiss: @escaping @MainActor () -> Void,
         onDrawn: (@MainActor () -> Void)? = nil
     ) {
-        let title = Self.title(for: position)
+        let title = Self.title(for: position, editionLabel: editionLabel)
         self.title = title
         self.drawnIdentity = "\(position.volumeID)\0\(position.editionKey)\0\(position.pageIndex)\0\(position.isCompleted)\0\(position.updatedAt.timeIntervalSince1970)\0\(title)"
         self.onAccept = onAccept
@@ -24,17 +25,23 @@ public struct ServerPositionOffer {
     }
 
     /// A book's pages depend on the screen and type size, so its offer names the share read, as its
-    /// footer does.
-    static func title(for position: ReadingProgress) -> String {
+    /// footer does. Cross-edition non-finish offers append the trimmed edition label when non-empty.
+    static func title(for position: ReadingProgress, editionLabel: String? = nil) -> String {
         // A finished volume has nothing left to continue.
         guard !position.isCompleted else {
             return "Finished on another device. Go to the last page"
         }
-        guard let locator = position.bookLocator else {
-            return "Continue from page \(max(0, position.pageIndex) + 1)"
+        let base: String
+        if let locator = position.bookLocator {
+            let progress = locator.bookProgress.isFinite ? min(max(locator.bookProgress, 0.0), 1.0) : 0.0
+            base = "Continue from \(Int((progress * 100.0).rounded()))%"
+        } else {
+            base = "Continue from page \(max(0, position.pageIndex) + 1)"
         }
-        let progress = locator.bookProgress.isFinite ? min(max(locator.bookProgress, 0.0), 1.0) : 0.0
-        return "Continue from \(Int((progress * 100.0).rounded()))%"
+        if let trimmed = editionLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return "\(base) (\(trimmed))"
+        }
+        return base
     }
 }
 

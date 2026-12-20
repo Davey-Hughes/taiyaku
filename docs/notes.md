@@ -43662,3 +43662,200 @@ Full triage retained in
   `renumbered_epub` entry/between arm (`book.is_chapter()` rejects those
   members), `waits_for`'s `has_other_between` short-circuit before its SQL
   query, and two `merge_unanchored_copy_series` DFS guards.
+
+## Cross-edition opening check and iOS adopted-finish notice (O930, 2026-12-19)
+
+O930 closes two user-facing gaps from `docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`
+and iOS sweep PR 1 (`#479`) while keeping Decision 4 (first-send finish without
+`knew` over a newer non-clear place) and same-screen waiting-turn handling
+settled by-design (`docs/superpowers/specs/2026-12-19-o930-cross-edition-and-adopted-finish-design.md`).
+No SQLite schema migrations and no new wire fields were added on
+`PUT /api/works/{work}/progress`.
+
+### Shared contract and implementations
+
+- **Contract (`docs/contracts/position-saves.json`):** `40` `server` vectors
+  (up from `37`: changed `"a newer place in another edition"` to `refuse`, added
+  known newer, older unknown, and first-save-over-unknown-other cases), `35`
+  `client` vectors (up from `28`: replaced `newestUnknownFinishOther` with
+  `newestUnknownOther`, updated 5 vectors, added known-other companions for
+  Rows 6–7, plus unknown-other and older-unknown-other cases), and `6` `wire`
+  samples.
+- **Rust (`taiyaku-library::saves::judge`):** removed `newest.end.is_some() &&`
+  and the subsumed overtaken arm; left `saves::judge_unlisted` unchanged
+  (Decision 4). Added 3 `tokio::test` route tests under `a_checked_save` in
+  `crates/taiyaku-serve/src/routes/tests.rs` (non-finish cross-edition `409`
+  then `204`, narrowed grant hiding a newer edition, and Decision 4 first-send
+  finish over a newer non-finish in another edition).
+- **Web (`web/src/`):** `positionSaves.ts` uses `newestUnknownOther`;
+  `PositionConflictBanner.tsx` formats `Continue from page N (<label>)`,
+  `Continue from N% (<label>)`, and `Continue in <label>` (falling back to
+  `Continue in another edition` on a blank `other-edition` label, omitting blank
+  or whitespace labels on page/percent copy, and leaving finish copy
+  unchanged); `App.tsx` and
+  `BookReader.tsx` resolve edition labels, route cross-media non-finish offers
+  (`isComicOffer` dropped `offered.end !== undefined &&`), and `BookReader.tsx`
+  updates `landedAtStored` to require a non-empty `span` match covering
+  `opening.block` when `!sameEdition` (matching `opening.block === saved.slot`
+  on same-edition opens) so an aligned `carriedEdition` counterpart handoff
+  seeds `atIndex: 0` while unaligned fallback to block `0` does not. Updated
+  `contracts.test.ts` (`35`) and 5 pre-O930 unit tests in
+  `positionSaves.test.ts`; added `16` `jsdom` cases (`PositionConflictBanner`:
+  `+8`, `App`: `+4`, `BookReader`: `+4`, including unaligned `carriedEdition`
+  not seeding `positions[0]`) and `1` browser test in
+  `positionSaves.browser.test.tsx`.
+- **iOS (`TaiyakuKit`):** `CoreModels/PositionSaves.swift` and
+  `ProgressServerStub` enforce `newestUnknownOther` / refuse unknown newer
+  non-finish in another edition. `ServerPositionOffer` accepts optional
+  `editionLabel` (wired from `ReconciledOfferDestination.offerEditionLabel` in
+  `ReaderPresentationView.serverPositionOffer`, falling back to
+  `catalogStore.fetchVolume(..., includeEPUB: true)` editions when
+  `workDetail == nil` and returning `nil` when `currentEditionKey == nil`). `AppRouter.swift` drops
+  `newest.end != nil` in `readServerPosition` and `prepareTaiyakuReader`, guards
+  adoption skipping by `offeredPosition.editionKey != refusedEditionKey`, scopes
+  `persistedPendingOffer` by `refusedEditionKey`'s media kind, and captures
+  `priorServerReadState` with `fetchVolume(id: volume.id, includeEPUB: true)`
+  (fixing EPUB reread suppression caught by TDD, and synced back into the spec
+  snippet) to populate `priorWasFinished`, `adoptedFinishPosition`, and
+  non-persisted `adoptedFinishOffer`. `ReaderProgressSession.swift` adds
+  `ReaderPositionGate.dismiss(keepServer:now:)`, `isAdoptedFinishNotice`,
+  `reopenedUndrawnOffer` (storing `(offer, isAdoptedFinishNotice,
+  isUnpersistedAdoptedFinish)` across a same-session re-prepare after `prep1`
+  set `serverReadState = .finished`, matching `adoptedProgress` by the offered
+  edition key so cross-edition finishes survive too, recording the opened
+  edition's position known when `follows` and restoring
+  `isAdoptedFinishNotice: priorUndrawn.isAdoptedFinishNotice && follows`),
+  `isUnpersistedAdoptedFinishOffer` so closing a drawn late-open adopted finish
+  still calls `acceptCheckedOffer`, opened-edition
+  `recordOpenedServerPositions` before delivering a cross-edition
+  `adoptedFinishOffer`, and
+  `deliverCheckedOffer(_:persist:isAdoptedFinishNotice:isUnpersistedAdoptedFinish:)`
+  so a replacement conflict offer clears the adopted-finish flags and uses
+  standard dismiss.
+
+### Test counts and probes
+
+- **Rust:** `7,116` workspace tests expected on Linux CI (`7,113 + 3`; `7,104`
+  run, `13` skipped (`7,117` total listed on macOS)). O930 suites passed `29/29`
+  (`saves::*`, `a_checked_save::*`, `put_progress*`), alongside `cargo fmt`,
+  both `clippy` passes (`--all-targets` and `--lib --bins` pedantic),
+  `cargo doc --workspace --no-deps --all-features --document-private-items`, and
+  `cargo +1.92 check --workspace --all-targets --all-features --locked`.
+  `scripts/check-all.sh` stopped on macOS inside `cargo llvm-cov nextest` at
+  `taiyaku-cli::cli` (`/private/var` vs `/var` temp path assertions); a
+  `--no-fail-fast` run (`6,824` passed, `280` failed, `13` skipped) broke down
+  as `241` path/derive/scan/lease/proposals/stamp/finished/matches/scan_jobs
+  failures (`214` `taiyaku-library derive::*`, `8` `scan::*`, `4` `lease::*`,
+  `4` `proposals::*`, `4` `stamp::*`, `1` `finished::*`, `1` `matches::*`,
+  `2` `taiyaku-cli::cli library_scan_*`, `1` `taiyaku-cli::bin/taiyaku library::tests::importing_the_same_file_under_a_different_spelling_reuses_the_placeholder_row`,
+  `2` `taiyaku-serve scan_jobs::tests::*`), `3` other `taiyaku-library`
+  failures (`2` `watch::tests::*` — missing `/proc/sys/fs/inotify/max_user_watches`
+  and `"no event arrived within 2s"` — and `1`
+  `tests::a_directory_can_time_out_or_starve_its_pdf_opens` with `starved: Ok(5)`),
+  `8` `rar`/`libarchive` failures in `taiyaku-read` (`3` `pages::rar_tests::*`,
+  `5` `rar::tests::*`, e.g. macOS libarchive NFD/NFC normalization
+  `ヘ\u{309a}ーシ\u{3099}05.png` vs `ページ05.png`), `23` `rlimit`/helper
+  subprocess tests (`19` `taiyaku-read pdf::process_tests::*`, `3`
+  `taiyaku-serve jxl::process_tests::*`, `1` `taiyaku-cli::cli the_binary_holds_a_page_to_its_memory_limit`),
+  `4` `taiyaku-serve dirs_api::tests::*`, and `1`
+  `taiyaku-serve match_pass::tests::the_pass_derive_runs_at_the_servers_priority`.
+- **Web:** `pnpm -C web run test:coverage` passed `245` files / `7,914` tests
+  (`2,781` `node` in `128` files, `5,133` `jsdom` in `117` files; lines `98.43%`,
+  statements `97.21%`, branches `93.55%`, functions `98.8%`).
+  `tests/positionSaves.browser.test.tsx` passed `14/14` in Chromium.
+- **iOS SwiftPM (macOS, loopback enabled):** `1,348` tests in `88` suites
+  passed (`7 + 49 + 90 + 0 + 221 + 48 + 40 + 39 + 60 + 794`), including
+  `PositionSaveContractTests` (`35` client vectors),
+  `ProgressServerStubContractTests` (`40` server vectors),
+  `CrossEditionOfferTests.swift` (`11` `@Test` functions), and
+  `AdoptedFinishNoticeTests.swift` (`15` `@Test` functions).
+- **Checked-save probes:** `TAIYAKU_RUN_PROGRESS_PROBES=1 swift test --package-path clients/ios/Packages/TaiyakuKit --filter CheckedPositionSaveProbeTests`
+  passed `9/9` tests in `3` suites (including all `6` randomized multi-device
+  sequence cases, `16.178s`).
+- **iOS Simulator (`iPhone 17 Pro`, `<simulator-id>`):**
+  `ReaderOnScreenTests` passed `18/18` in `3` suites (`80.410s`, including
+  `crossEditionOfferIsClearOfTheComicsControls(size:)`), and `AppUITests`
+  passed `807/807` in `42` suites (`161.353s`).
+
+### Hand-mutations
+
+1. **Rust `saves::judge`:** restoring `newest.end.is_some() &&` failed
+   `saves::tests::every_contract_case_is_judged_as_written` (`Write != Refuse`
+   on `"a newer place in another edition"`) and
+   `put_progress_refuses_unknown_newer_non_finish_in_another_edition_and_accepts_once_known`
+   (`204 != 409`).
+2. **Web `BookReader.tsx`:** reverting `(!sameEdition || opening.block === saved.slot)`
+   to `sameEdition && opening.block === saved.slot` failed the `carriedEdition`
+   seed test (`knew: {}` instead of `{ raw: ['r2'] }`). Re-adding
+   `offered.end !== undefined &&` to `isComicOffer` failed the cross-media comic
+   offer navigation test (`'/book/w'` instead of `'/read/w'`).
+3. **iOS `AppRouter.swift`:** restoring `&& $0.offeredPosition.isCompleted` in
+   `prepareTaiyakuReader` failed
+   `testPrepareTaiyakuReaderOffersUnknownNewerNonFinishInOtherEdition`
+   (`storedRows.first(where: { $0.editionKey == "raw" }) == nil`).
+4. **iOS `ReaderProgressSession.swift`:** changing
+   `gate.dismiss(keepServer: keepServerOnLanding)` to `keepServer: false` failed
+   with `7` issues across unmoved dismiss and old-server adopted-finish tests;
+   disabling `if preparation.priorWasFinished` failed with `10` issues across
+   Subcases B, C, and D of `testAlreadyFinishedVolumeSuppressesBannerAcrossAllRereadPaths`;
+   replacing `self.isAdoptedFinishNotice = isAdoptedFinishNotice` with a
+   sticky `if isAdoptedFinishNotice { self.isAdoptedFinishNotice = true }`
+   failed `testConflictOfferReplacingAdoptedFinishNoticeUsesStandardDismiss`
+   (`fix.server.puts.count == 1`).
+5. **Final review fixes (RED + hand-mutation):** before the fixes,
+   `testCrossEditionNewlyAdoptedFinishRecordsOpenedEditionPositionKnown`
+   failed (`raw/r5` unknown, `409` and bogus offer on slot 5 when turning to
+   slot 6),
+   `testTryAgainRePreparePreservesUndrawnAdoptedFinishNoticeWhenFollowing`
+   failed (`reader.offer == nil`), and the unaligned `carriedEdition` test in
+   `BookReader.test.tsx` failed (`3` PUTs instead of `1`). After applying the
+   fixes, dropping `&& follows` from the `reopenedUndrawnOffer` redelivery
+   failed
+   `testTryAgainRePreparePreservesUndrawnAdoptedFinishNoticeWithStandardDismissWhenNotFollowing`
+   (`0` PUTs instead of `1`). `cargo test -p taiyaku-library saves` passed
+   `11/11` after updating the stale `end` doc line in `saves.rs`.
+
+### Live `taiyaku serve --web web/dist` check (scratch CBZ + EPUB library)
+
+`TAIYAKU_CORPUS` was unset, so `taiyaku serve --web web/dist` was run on a
+free localhost port against a scratch library holding `en.cbz` (6 PNG pages,
+label `English`), `raw.cbz` (6 PNG pages, label `Japanese`), and `novel.epub`
+(2 XHTML chapters, label `Novel`), scanned with `taiyaku library scan --add`
+and imported via `taiyaku library import` (with `member.root_id = 1` set on
+`en` and `novel` in the scratch DB after deleting the duplicate standalone scan
+works so `GET /api/library/works/raw` exposed `novel.book: true`, matching a
+scanned mixed-media work).
+
+- **HTTP (`Basic` auth):**
+  - `PUT /api/works/raw/progress` `en/e1` (`slot: 1, knew: {}`) -> `204`
+  - `PUT` `raw/r2` (`slot: 4, knew: {"en":["e1"]}`) -> `204`
+  - `PUT` stale `en/e2` (`slot: 2, knew: {"en":["e1"]}`) -> `409` with
+    `positions[0] = raw/r2` (no `end`) and `positions[1] = en/e1`; `GET`
+    unchanged
+  - `PUT` `en/e2` (`slot: 2, knew: {"en":["e1"],"raw":["r2"]}`) -> `204`; `GET`
+    now shows `en/e2` first
+- **Playwright Chromium against live `taiyaku serve --web web/dist` (`http://127.0.0.1:59391`):**
+  - Opened `/read/raw` at `/api/works/raw/en/pages/1?...` (`en/e5` newest).
+  - Out-of-band `PUT raw/rbrowser3` (`slot: 4`) -> `204`; pressing `ArrowLeft`
+    sent `PUT` (`409`), rendered `"Continue from page 5 (Japanese)"`, and
+    clicking it switched to `/api/works/raw/raw/pages/4?...` with `0` extra
+    `PUT`s.
+  - Out-of-band `PUT novel/nbrowser3` (`slot: 0`) -> `204`; pressing
+    `ArrowRight` sent `PUT` (`409`), rendered `"Continue in Novel"`, and
+    clicking it navigated to `/book/raw` with `0` extra `PUT`s.
+  - Server process exited cleanly with return code `0`.
+
+### Not tested here
+
+- `scripts/status-test-count.mjs` against `7,116`, full Linux `scripts/check-all.sh`
+  (Linux CI covers both, plus the `12` extra Linux Rust tests and the `280`
+  macOS environment failures above).
+- Full Linux Playwright `browser` recount (`4,027` in `docs/status.md` remains
+  the Linux baseline): on macOS, `pnpm -C web run test:browser` passed
+  `positionSaves.browser.test.tsx` (`14/14`), while `9` unrelated files (`40`
+  assertions plus `1` `Filmstrip.browser.test.tsx` 60 s connect timeout across
+  `49` completed of `106` engine runs) hit host font/scrollbar differences and
+  browser contention.
+- `TAIYAKU_CORPUS` standing checks (unset).
+- Physical iOS device run, `LiveServerCheckedSaveTests` (requires
+  `TAIYAKU_LIVE_SERVER_URL`), `YSeqSuite`, and `ProgressFuzz`.

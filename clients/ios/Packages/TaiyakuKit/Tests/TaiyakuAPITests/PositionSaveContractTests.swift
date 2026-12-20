@@ -91,7 +91,7 @@ struct PositionSaveContractTests {
         let data = try Data(contentsOf: positionSavesContractURL())
         let fixture = try JSONDecoder().decode(PositionSavesContractFixture.self, from: data)
 
-        #expect(fixture.client.count == 28)
+        #expect(fixture.client.count == 35)
         for vector in fixture.client {
             let input = PositionSaveRefusalCase(
                 answer: vector.answer,

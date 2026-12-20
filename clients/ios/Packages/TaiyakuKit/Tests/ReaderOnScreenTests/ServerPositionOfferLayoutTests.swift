@@ -27,12 +27,18 @@ extension ReaderOnScreenTests {
             .accessibilityExtraExtraExtraLarge,
         ]
 
-        private func offer(_ locator: BookLocator? = nil, isFinished: Bool) -> ServerPositionOffer {
+        private func offer(
+            _ locator: BookLocator? = nil,
+            pageIndex: Int = 1_149,
+            isFinished: Bool,
+            editionLabel: String? = nil
+        ) -> ServerPositionOffer {
             ServerPositionOffer(
                 position: ReadingProgress(
-                    volumeID: "v1", editionKey: "raw", pageIndex: 1_149, totalPages: 1_200, isCompleted: isFinished,
+                    volumeID: "v1", editionKey: "raw", pageIndex: pageIndex, totalPages: 1_200, isCompleted: isFinished,
                     bookLocator: locator
                 ),
+                editionLabel: editionLabel,
                 onAccept: {},
                 onDismiss: {}
             )
@@ -232,6 +238,37 @@ extension ReaderOnScreenTests {
                 hosting,
                 model: model,
                 offer: offer(isFinished: isFinished),
+                toggleBars: { reader.onToggleHUD?() },
+                showNotice: { reader.onNotice?("Could not load 'Raw'. Check your connection.") }
+            )
+        }
+
+        @Test(arguments: [portrait, landscape])
+        func crossEditionOfferIsClearOfTheComicsControls(size: CGSize) async throws {
+            let editions = editions(.comic)
+            let volume = Volume(
+                id: "v1", sourceID: "s1", seriesID: "ser1", title: "A Long Title, Volume 12", editions: editions
+            )
+            let model = Model()
+            let view = Host(model: model) { offer in
+                MangaReaderView(
+                    volume: volume,
+                    editions: editions,
+                    initialPage: 9,
+                    serverPositionOffer: offer,
+                    providerFactory: { _ in StubProvider(pageCount: 1_200) }
+                )
+            }
+            let (window, hosting) = show(view, size: size)
+            defer { window.isHidden = true }
+            try await settle(hosting)
+            let reader = try #require(controller(MangaReaderViewController.self, in: hosting))
+            let crossEditionOffer = offer(pageIndex: 89, isFinished: false, editionLabel: "Japanese")
+            #expect(crossEditionOffer.title == "Continue from page 90 (Japanese)")
+            try await checkEveryTextSize(
+                hosting,
+                model: model,
+                offer: crossEditionOffer,
                 toggleBars: { reader.onToggleHUD?() },
                 showNotice: { reader.onNotice?("Could not load 'Raw'. Check your connection.") }
             )

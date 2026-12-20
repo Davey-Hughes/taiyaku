@@ -141,7 +141,7 @@ fn clear_unknown(cleared: Option<&str>, knew_clear: Option<&KnewClear>) -> bool 
 /// `Some(KnewClear::None)` when no clear was known, or
 /// `Some(KnewClear::Known(id))`.
 ///
-/// Pass catalog-checked `end` values as `GET` sends them, never raw rows.
+/// `end` is not inspected by `judge`.
 /// Positions without an id count as known so refusing can always terminate.
 #[must_use]
 pub fn judge(
@@ -172,11 +172,11 @@ pub fn judge(
         (Some(own), _) if !known(own) => Verdict::Refuse,
         // The position this edition's client knew was cleared.
         (None, _) if knew.names_any(edition) => Verdict::Refuse,
-        (_, Some(newest)) if newest.end.is_some() && !known(newest) => Verdict::Refuse,
+        // The client did not know the volume's newest position in another edition (O930).
+        (_, Some(newest)) if !known(newest) => Verdict::Refuse,
         // Nothing is stored. What the client knew in another edition was
         // cleared, or a mark that arrived later cleared the volume.
         (_, None) if overtaken || !knew.is_empty() => Verdict::Refuse,
-        (_, Some(newest)) if overtaken && !known(newest) => Verdict::Refuse,
         _ => Verdict::Write,
     }
 }

@@ -21,7 +21,10 @@
     {"name":"an empty list names nothing that was cleared","stored":[],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"raw":[]}},"verdict":"write"},
     {"name":"cleared, then read in another edition","stored":[{"edition":"raw","save":"r2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
     {"name":"first save in an edition","stored":[{"edition":"raw","save":"r1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"raw":["r1"]}},"verdict":"write"},
-    {"name":"a newer place in another edition","stored":[{"edition":"raw","save":"r2","finished":false},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r1"]}},"verdict":"write"},
+    {"name":"a newer place in another edition","stored":[{"edition":"raw","save":"r2","finished":false},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r1"]}},"verdict":"refuse"},
+    {"name":"a known newer place in another edition","stored":[{"edition":"raw","save":"r2","finished":false},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r2"]}},"verdict":"write"},
+    {"name":"an older unknown place in another edition","stored":[{"edition":"en","save":"w1","finished":false},{"edition":"raw","save":"r2","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"write"},
+    {"name":"first save in an edition over unknown place in another edition","stored":[{"edition":"raw","save":"r1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{}},"verdict":"refuse"},
     {"name":"an unknown finish in another edition","stored":[{"edition":"raw","save":"r2","finished":true},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"refuse"},
     {"name":"a known finish in another edition","stored":[{"edition":"raw","save":"r2","finished":true},{"edition":"en","save":"w1","finished":false}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"],"raw":["r2"]}},"verdict":"write"},
     {"name":"an older unknown finish in another edition","stored":[{"edition":"en","save":"w1","finished":false},{"edition":"raw","save":"r2","finished":true}],"overtaken":false,"put":{"edition":"en","save":"p2","knew":{"en":["w1"]}},"verdict":"write"},
@@ -160,11 +163,62 @@
       "action": {"kind": "resend", "dropEditions": []}
     },
     {
+      "name": "unknown non-finish in another edition while this edition is known",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false},
+        {"edition": "en", "save": "w1", "finished": false, "onScreen": false}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
+    },
+    {
+      "name": "unknown non-finish in another edition while this edition is also unknown on screen",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false},
+        {"edition": "en", "save": "w2", "finished": false, "onScreen": true}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
+    },
+    {
+      "name": "older unknown non-finish in another edition, this edition known",
+      "answer": [
+        {"edition": "en", "save": "w1", "finished": false, "onScreen": false},
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "resend", "dropEditions": []}
+    },
+    {
       "name": "cleared this edition, open reader",
       "answer": [
         {"edition": "raw", "save": "r2", "finished": false, "onScreen": false}
       ],
       "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
+    },
+    {
+      "name": "cleared this edition with known other edition, open reader",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"], "raw": ["r2"]}},
       "laterOwn": [],
       "unconfirmedOwn": {},
       "openReader": true,
@@ -177,6 +231,18 @@
         {"edition": "raw", "save": "r2", "finished": false, "onScreen": false}
       ],
       "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": false,
+      "isNewest": true,
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
+    },
+    {
+      "name": "cleared this edition with known other edition, waiting turn",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"], "raw": ["r2"]}},
       "laterOwn": [],
       "unconfirmedOwn": {},
       "openReader": false,
@@ -234,7 +300,7 @@
       "unconfirmedOwn": {},
       "openReader": true,
       "isNewest": true,
-      "action": {"kind": "resend", "dropEditions": []}
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
     },
     {
       "name": "overtaken, no longer newest",
@@ -243,6 +309,32 @@
         {"edition": "en", "save": "w1", "finished": false, "onScreen": false}
       ],
       "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": false,
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
+    },
+    {
+      "name": "overtaken while newest in another edition is known, still newest",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false},
+        {"edition": "en", "save": "w1", "finished": false, "onScreen": false}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"], "raw": ["r2"]}},
+      "laterOwn": [],
+      "unconfirmedOwn": {},
+      "openReader": true,
+      "isNewest": true,
+      "action": {"kind": "resend", "dropEditions": []}
+    },
+    {
+      "name": "overtaken while newest in another edition is known, no longer newest",
+      "answer": [
+        {"edition": "raw", "save": "r2", "finished": false, "onScreen": false},
+        {"edition": "en", "save": "w1", "finished": false, "onScreen": false}
+      ],
+      "save": {"edition": "en", "id": "p1", "knew": {"en": ["w1"], "raw": ["r2"]}},
       "laterOwn": [],
       "unconfirmedOwn": {},
       "openReader": true,
@@ -351,7 +443,7 @@
       "unconfirmedOwn": {},
       "openReader": true,
       "isNewest": true,
-      "action": {"kind": "resend", "dropEditions": []}
+      "action": {"kind": "offer", "edition": "raw", "save": "r2"}
     },
     {
       "name": "unknown clear with later own save in answer",

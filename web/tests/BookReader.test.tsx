@@ -10943,7 +10943,12 @@ describe('checked position saves and conflict banner', () => {
   }
 
   interface CheckedBookHarnessOpts {
-    bookData?: typeof percentBook
+    bookData?: {
+      title: string
+      hub: string
+      editions: Record<string, (typeof percentBook)['editions']['en']>
+      alignments: (typeof percentBook)['alignments']
+    }
     getPositions?: () => Promise<Response>
     onPut?: (
       body: Record<string, unknown>,
@@ -12451,5 +12456,247 @@ describe('checked position saves and conflict banner', () => {
     expect(statusBanner(host)).toBeNull()
     expect(document.activeElement).toBe(bookText)
     expect(document.activeElement).not.toBe(document.body)
+  })
+
+  it('shows cross-edition non-finish book offer with label, jumps with 0 extra PUTs, and carries refused id on dismiss', async () => {
+    const labeledBook = {
+      ...percentBook,
+      editions: {
+        en: percentBook.editions.en,
+        raw: { ...percentBook.editions.ko, label: 'Japanese' },
+      },
+      alignments: [{ ...percentBook.alignments[0], to: 'raw' }],
+    }
+    paged()
+    paging([0, 1, 2, 3])
+    const acceptRun = await openCheckedBook({
+      bookData: labeledBook,
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              { edition: 'raw', slot: 3, updated: 't2', save: 's-raw-75' },
+              { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(offerButton(acceptRun.host)?.textContent).toBe(
+      'Continue from 75% (Japanese)',
+    )
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    act(() => offerButton(acceptRun.host)!.click())
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(statusBanner(acceptRun.host)).toBeNull()
+    const acceptText = acceptRun.host.querySelector<HTMLElement>('.book-text')!
+    expect(acceptText.dataset.edition).toBe('raw')
+    expect(acceptText.scrollLeft).toBe(3 * 600)
+    await act(async () => vi.advanceTimersByTime(1500))
+    vi.useRealTimers()
+    await land()
+    expect(acceptRun.puts).toHaveLength(1)
+    unmount(acceptRun.host)
+
+    paged()
+    paging([0, 1, 2, 3])
+    let putCount = 0
+    const dismissRun = await openCheckedBook({
+      bookData: labeledBook,
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () => {
+        putCount += 1
+        if (putCount === 1) {
+          return Response.json(
+            {
+              positions: [
+                { edition: 'raw', slot: 3, updated: 't2', save: 's-raw-75' },
+                { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+              ] satisfies ServerPosition[],
+            },
+            { status: 409 },
+          )
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(offerButton(dismissRun.host)?.textContent).toBe(
+      'Continue from 75% (Japanese)',
+    )
+    act(() => closeButton(dismissRun.host)!.click())
+    await progressSaved()
+    expect(statusBanner(dismissRun.host)).toBeNull()
+    expect(dismissRun.puts).toHaveLength(2)
+    expect(dismissRun.puts[1]).toMatchObject({
+      edition: 'en',
+      knew: {
+        en: ['s-en-0'],
+        raw: ['s-raw-75'],
+      },
+    })
+  })
+
+  it('shows Continue in <label> for non-finish comic offer and navigates to /read/<work>', async () => {
+    const comicOffer = await openCheckedBook({
+      withRouter: true,
+      detail: {
+        series: null,
+        editions: [
+          {
+            key: 'en',
+            label: 'English',
+            members: 1,
+            pages: 4,
+            missing: 0,
+            book: true,
+            cover: null,
+          },
+          {
+            key: 'comic',
+            label: 'Manga',
+            members: 1,
+            pages: 20,
+            missing: 0,
+            book: false,
+            cover: null,
+          },
+        ],
+      },
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              { edition: 'comic', slot: 8, updated: 't2', save: 's-comic-8' },
+              { edition: 'en', slot: 0, updated: 't1', save: 's-en-0' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    scrolledPast(1)
+    const text = comicOffer.host.querySelector<HTMLElement>('.book-text')!
+    act(() => {
+      text.scrollTop = 100
+      text.dispatchEvent(new Event('scroll'))
+    })
+    await savedProgress()
+
+    expect(offerButton(comicOffer.host)?.textContent).toBe('Continue in Manga')
+    act(() => offerButton(comicOffer.host)!.click())
+    await land()
+    expect(statusBanner(comicOffer.host)).toBeNull()
+    expect(comicOffer.location()).toBe('/read/w')
+    expect(comicOffer.puts).toHaveLength(1)
+  })
+
+  it('seeds positions[0] as known when carriedEdition resumes via counterpart', async () => {
+    const labeledBook = {
+      ...percentBook,
+      editions: {
+        en: percentBook.editions.en,
+        raw: { ...percentBook.editions.ko, label: 'Japanese' },
+      },
+      alignments: [{ ...percentBook.alignments[0], to: 'raw' }],
+    }
+    paged()
+    paging([0, 1, 2, 3])
+    const { host, puts } = await openCheckedBook({
+      bookData: labeledBook,
+      props: { handoff: { carriedEdition: 'en' } },
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'raw', slot: 2, updated: 't1', save: 'r2' },
+          ] satisfies ServerPosition[],
+        }),
+    })
+
+    expect(host.querySelector<HTMLElement>('.book-text')?.dataset.edition).toBe(
+      'en',
+    )
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(statusBanner(host)).toBeNull()
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toMatchObject({
+      edition: 'en',
+      knew: { raw: ['r2'] },
+    })
+  })
+
+  it('does not seed positions[0] as known when unaligned carriedEdition falls back to block 0', async () => {
+    const unalignedBook = {
+      ...percentBook,
+      editions: {
+        en: percentBook.editions.en,
+        raw: { ...percentBook.editions.ko, label: 'Japanese' },
+      },
+      alignments: [],
+    }
+    paged()
+    paging([0, 1, 2, 3])
+    const { host, puts } = await openCheckedBook({
+      bookData: unalignedBook,
+      props: { handoff: { carriedEdition: 'en' } },
+      getPositions: async () =>
+        Response.json({
+          positions: [
+            { edition: 'raw', slot: 2, updated: 't1', save: 'r2' },
+          ] satisfies ServerPosition[],
+        }),
+      onPut: () =>
+        Response.json(
+          {
+            positions: [
+              { edition: 'raw', slot: 2, updated: 't1', save: 'r2' },
+            ] satisfies ServerPosition[],
+          },
+          { status: 409 },
+        ),
+    })
+
+    expect(host.querySelector<HTMLElement>('.book-text')?.dataset.edition).toBe(
+      'en',
+    )
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toMatchObject({
+      edition: 'en',
+      knew: {},
+    })
+    expect(offerButton(host)?.textContent).toBe('Continue from 50% (Japanese)')
   })
 })

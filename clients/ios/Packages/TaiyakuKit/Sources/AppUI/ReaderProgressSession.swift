@@ -220,8 +220,12 @@ struct ReaderPositionGate: Equatable, Sendable {
         return server
     }
 
-    mutating func dismiss(now: Date = Date()) -> Action {
+    mutating func dismiss(keepServer: Bool = false, now: Date = Date()) -> Action {
         guard offer != nil else { return .none }
+        if keepServer {
+            settle()
+            return .none
+        }
         guard var kept = place else {
             settle()
             return phase == .settled ? .sendSaved : .none
@@ -411,6 +415,17 @@ final class ReaderProgressSession {
     @ObservationIgnored private(set) var serverCheck: Task<Void, Never>?
     @ObservationIgnored private var activePendingOffer: PendingPositionOffer?
     @ObservationIgnored private var hasDrawnCurrentOffer = false
+    /// True while showing an adopted-finish notice on an unmoved open that follows the server.
+    @ObservationIgnored private var isAdoptedFinishNotice = false
+    /// True while `activePendingOffer` is an in-memory adopted-finish offer never persisted to disk.
+    @ObservationIgnored private var isUnpersistedAdoptedFinishOffer = false
+    /// Undrawn offer standing before a same-session `open()` re-prepare; prevents the first prep's
+    /// `serverReadState = .finished` write from suppressing the same offer on the second prep.
+    @ObservationIgnored private var reopenedUndrawnOffer: (
+        offer: PendingPositionOffer,
+        isAdoptedFinishNotice: Bool,
+        isUnpersistedAdoptedFinish: Bool
+    )?
 
     var isClosed: Bool {
         gate.phase == .closed || gate.phase == .closing
@@ -462,6 +477,8 @@ final class ReaderProgressSession {
         activePendingOffer = offer
         if !isSameActiveOffer {
             hasDrawnCurrentOffer = false
+            isAdoptedFinishNotice = false
+            isUnpersistedAdoptedFinishOffer = false
         }
         _ = gate.refused(.conflicting(offer.offeredPosition), isOnScreen: false)
     }
@@ -486,6 +503,8 @@ final class ReaderProgressSession {
         }
         activePendingOffer = nil
         hasDrawnCurrentOffer = false
+        isAdoptedFinishNotice = false
+        isUnpersistedAdoptedFinishOffer = false
         gate.clearOffer()
     }
 
@@ -494,6 +513,7 @@ final class ReaderProgressSession {
         if activePendingOffer?.refusedEditionKey == edition {
             activePendingOffer = nil
             hasDrawnCurrentOffer = false
+            isUnpersistedAdoptedFinishOffer = false
         }
     }
 
@@ -544,6 +564,22 @@ final class ReaderProgressSession {
         if readsServer {
             environment.registerActiveReader(self, volumeID: volume.id, owner: holdOwner)
         }
+        let priorUndrawnOffer: (
+            offer: PendingPositionOffer,
+            isAdoptedFinishNotice: Bool,
+            isUnpersistedAdoptedFinish: Bool
+        )?
+        if readsServer, !gate.hasMoved, gate.phase != .closing, gate.phase != .closed,
+           gate.offer != nil, !hasDrawnCurrentOffer, let activePendingOffer
+        {
+            priorUndrawnOffer = (
+                offer: activePendingOffer,
+                isAdoptedFinishNotice: isAdoptedFinishNotice,
+                isUnpersistedAdoptedFinish: isUnpersistedAdoptedFinishOffer
+            )
+        } else {
+            priorUndrawnOffer = nil
+        }
         gate.open()
         // A downloaded comic is on screen before `show` is called, and its reader can change edition.
         if gate.place == nil, let openingPlace {
@@ -552,6 +588,9 @@ final class ReaderProgressSession {
         guard gate.phase == .opening else { return }
         activePendingOffer = nil
         hasDrawnCurrentOffer = false
+        isAdoptedFinishNotice = false
+        isUnpersistedAdoptedFinishOffer = false
+        reopenedUndrawnOffer = priorUndrawnOffer
         // The opening asks for itself, and can end in another edition than the one a check is about.
         serverCheck?.cancel()
         serverCheck = nil
@@ -565,6 +604,8 @@ final class ReaderProgressSession {
 
     func opened(with preparation: TaiyakuReaderPreparation, followsServer: Bool = true) {
         guard gate.phase == .opening else { return }
+        let priorUndrawn = reopenedUndrawnOffer
+        reopenedUndrawnOffer = nil
         let editionKey = gate.place?.editionKey ?? preparation.resolvedEditionKey
         guard preparation.didReadServerPosition(in: editionKey) else {
             if preparation.usesCheckedSaves,
@@ -579,16 +620,91 @@ final class ReaderProgressSession {
             }
             return settleOpening(.unknown)
         }
+        let follows = followsServer && !opensAtOwnPlace && !hasBeenScrolled() && !gate.hasMoved
         if preparation.usesCheckedSaves {
             if let pendingOffer = editionKey.flatMap({ preparation.pendingOffersByEdition[$0] }) {
                 deliverCheckedOffer(pendingOffer)
                 return
             }
-            let follows = followsServer && !opensAtOwnPlace && !hasBeenScrolled() && !gate.hasMoved
-            if !follows, let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }) {
-                let sameEdition = gate.place?.editionKey == server.editionKey
-                if sameEdition && isPositionOnScreen(server) {
-                    if let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }) {
+            if preparation.priorWasFinished {
+                if !follows, let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }), !server.isCompleted {
+                    handleNonFollowingAdopted(server, editionKey: editionKey, preparation: preparation)
+                    return
+                }
+                if let priorUndrawn,
+                   let server = preparation.adoptedProgress[priorUndrawn.offer.offeredPosition.editionKey],
+                   server.isCompleted,
+                   let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }),
+                   dto.save == priorUndrawn.offer.offeredSaveID,
+                   !(gate.place?.editionKey == server.editionKey && isPositionOnScreen(server))
+                {
+                    if follows,
+                       let editionKey,
+                       editionKey != server.editionKey,
+                       preparation.adoptedProgress[editionKey] != nil,
+                       let openPosition = preparation.remotePositions.first(where: { $0.edition == editionKey })
+                    {
+                        environment.recordOpenedServerPositions(
+                            [openPosition],
+                            volumeID: volume.id,
+                            sourceID: volume.sourceID,
+                            seqFloor: preparation.observationSeqFloor
+                        )
+                    }
+                    deliverCheckedOffer(
+                        priorUndrawn.offer,
+                        persist: false,
+                        isAdoptedFinishNotice: priorUndrawn.isAdoptedFinishNotice && follows,
+                        isUnpersistedAdoptedFinish: priorUndrawn.isUnpersistedAdoptedFinish
+                    )
+                    return
+                }
+                var positionsToRecord = preparation.remotePositions.first.flatMap {
+                    $0.end != nil ? [$0] : nil
+                } ?? []
+                if follows {
+                    if let editionKey,
+                       let openPosition = preparation.remotePositions.first(where: { $0.edition == editionKey }),
+                       !positionsToRecord.contains(where: { $0.edition == openPosition.edition })
+                    {
+                        positionsToRecord.append(openPosition)
+                    }
+                } else if let editionKey {
+                    for pos in preparation.remotePositions where pos.edition == editionKey {
+                        guard let mapped = preparation.mappedProgress(for: pos, volumeID: volume.id),
+                              isPositionOnScreen(mapped)
+                        else { continue }
+                        if !positionsToRecord.contains(where: { $0.edition == pos.edition }) {
+                            positionsToRecord.append(pos)
+                        }
+                    }
+                }
+                if !positionsToRecord.isEmpty {
+                    environment.recordOpenedServerPositions(
+                        positionsToRecord,
+                        volumeID: volume.id,
+                        sourceID: volume.sourceID,
+                        seqFloor: preparation.observationSeqFloor
+                    )
+                }
+                if let editionKey {
+                    environment.clearCheckedOffer(volumeID: volume.id, refusedEditionKey: editionKey)
+                }
+                if !follows,
+                   let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }),
+                   server.isCompleted
+                {
+                    settleOpening(.notNewer, followsServer: false)
+                } else if let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }) {
+                    settleOpening(.newer(server), followsServer: followsServer)
+                } else {
+                    settleOpening(.notNewer, followsServer: followsServer)
+                }
+                return
+            }
+            if let finish = preparation.adoptedFinishPosition {
+                if gate.place?.editionKey == finish.editionKey && isPositionOnScreen(finish) {
+                    if let dto = preparation.remotePositions.first(where: { $0.edition == finish.editionKey }) {
                         environment.recordOpenedServerPositions(
                             [dto],
                             volumeID: volume.id,
@@ -599,30 +715,36 @@ final class ReaderProgressSession {
                     if let editionKey {
                         environment.clearCheckedOffer(volumeID: volume.id, refusedEditionKey: editionKey)
                     }
-                    settleOpening(.newer(server), followsServer: false)
-                } else if let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }),
-                          let saveID = dto.save
-                {
-                    let answerEntries = preparation.remotePositions.compactMap { pos in
-                        pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
+                    settleOpening(.newer(finish), followsServer: false)
+                } else if let finishOffer = preparation.adoptedFinishOffer {
+                    // Record the opened edition's older place without marking the undrawn finish known.
+                    if follows,
+                       let editionKey,
+                       editionKey != finish.editionKey,
+                       preparation.adoptedProgress[editionKey] != nil,
+                       let openPosition = preparation.remotePositions.first(where: { $0.edition == editionKey })
+                    {
+                        environment.recordOpenedServerPositions(
+                            [openPosition],
+                            volumeID: volume.id,
+                            sourceID: volume.sourceID,
+                            seqFloor: preparation.observationSeqFloor
+                        )
                     }
-                    let offer = PendingPositionOffer(
-                        volumeID: volume.id,
-                        sourceID: volume.sourceID,
-                        refusedEditionKey: editionKey ?? server.editionKey,
-                        offeredPosition: server,
-                        offeredSaveID: saveID,
-                        answerPositions: answerEntries,
-                        seqFloor: preparation.observationSeqFloor,
-                        offeredClearedID: preparation.remoteClearedID
+                    deliverCheckedOffer(
+                        finishOffer,
+                        persist: false,
+                        isAdoptedFinishNotice: follows,
+                        isUnpersistedAdoptedFinish: true
                     )
-                    deliverCheckedOffer(offer)
                 } else {
-                    if let editionKey {
-                        environment.clearCheckedOffer(volumeID: volume.id, refusedEditionKey: editionKey)
-                    }
-                    settleOpening(.newer(server), followsServer: false)
+                    isAdoptedFinishNotice = follows
+                    settleOpening(.newer(finish), followsServer: false)
                 }
+                return
+            }
+            if !follows, let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }) {
+                handleNonFollowingAdopted(server, editionKey: editionKey, preparation: preparation)
                 return
             }
             if follows {
@@ -670,6 +792,19 @@ final class ReaderProgressSession {
         )
         if let server = editionKey.flatMap({ preparation.conflictingProgress[$0] }) {
             settleOpening(.conflicting(server), followsServer: followsServer)
+        } else if preparation.priorWasFinished,
+                  !follows,
+                  let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }),
+                  server.isCompleted
+        {
+            settleOpening(.notNewer, followsServer: false)
+        } else if let finish = preparation.adoptedFinishPosition {
+            if gate.place?.editionKey == finish.editionKey && isPositionOnScreen(finish) {
+                settleOpening(.newer(finish), followsServer: false)
+            } else {
+                isAdoptedFinishNotice = follows
+                settleOpening(.newer(finish), followsServer: false)
+            }
         } else if let server = editionKey.flatMap({ preparation.adoptedProgress[$0] }) {
             settleOpening(.newer(server), followsServer: followsServer)
         } else {
@@ -679,6 +814,7 @@ final class ReaderProgressSession {
 
     func openedWithoutAnswer() {
         guard gate.phase == .opening else { return }
+        reopenedUndrawnOffer = nil
         if let persisted = environment.persistedPendingOffer(
             for: volume.id,
             editionKey: gate.place?.editionKey,
@@ -690,7 +826,54 @@ final class ReaderProgressSession {
         settleOpening(.unknown)
     }
 
-    private func deliverCheckedOffer(_ offer: PendingPositionOffer) {
+    private func handleNonFollowingAdopted(
+        _ server: ReadingProgress,
+        editionKey: String?,
+        preparation: TaiyakuReaderPreparation
+    ) {
+        let sameEdition = gate.place?.editionKey == server.editionKey
+        if sameEdition && isPositionOnScreen(server) {
+            if let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }) {
+                environment.recordOpenedServerPositions(
+                    [dto],
+                    volumeID: volume.id,
+                    sourceID: volume.sourceID,
+                    seqFloor: preparation.observationSeqFloor
+                )
+            }
+            if let editionKey {
+                environment.clearCheckedOffer(volumeID: volume.id, refusedEditionKey: editionKey)
+            }
+            settleOpening(.newer(server), followsServer: false)
+        } else if let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }),
+                  let saveID = dto.save
+        {
+            let answerEntries = preparation.remotePositions.saveAnswerEntries
+            let offer = PendingPositionOffer(
+                volumeID: volume.id,
+                sourceID: volume.sourceID,
+                refusedEditionKey: editionKey ?? server.editionKey,
+                offeredPosition: server,
+                offeredSaveID: saveID,
+                answerPositions: answerEntries,
+                seqFloor: preparation.observationSeqFloor,
+                offeredClearedID: preparation.remoteClearedID
+            )
+            deliverCheckedOffer(offer)
+        } else {
+            if let editionKey {
+                environment.clearCheckedOffer(volumeID: volume.id, refusedEditionKey: editionKey)
+            }
+            settleOpening(.newer(server), followsServer: false)
+        }
+    }
+
+    private func deliverCheckedOffer(
+        _ offer: PendingPositionOffer,
+        persist: Bool = true,
+        isAdoptedFinishNotice: Bool = false,
+        isUnpersistedAdoptedFinish: Bool = false
+    ) {
         let hasReturnedSinceAsking = gate.isOutOfDate && !leftForeground
         let sameEdition = gate.place?.editionKey == offer.offeredPosition.editionKey
         let onScreen = sameEdition && isPositionOnScreen(offer.offeredPosition)
@@ -701,6 +884,10 @@ final class ReaderProgressSession {
                 isOnScreen: isShowing(offer.offeredPosition),
                 followsServer: false
             )
+            if gate.offer == nil {
+                self.isAdoptedFinishNotice = false
+                self.isUnpersistedAdoptedFinishOffer = false
+            }
             switch action {
             case .sendSaved, .saveAndSend:
                 environment.recordKnownSaveAndMergeIntoPendingTurn(offer)
@@ -710,6 +897,7 @@ final class ReaderProgressSession {
                 )
                 activePendingOffer = nil
                 hasDrawnCurrentOffer = false
+                isUnpersistedAdoptedFinishOffer = false
                 if case .saveAndSend = action {
                     perform(action, answeringOffer: true)
                 } else if gate.phase == .settled || gate.phase == .closed {
@@ -722,6 +910,7 @@ final class ReaderProgressSession {
                 environment.acceptCheckedOffer(offer, preservingExactBookLocator: gate.place?.bookLocator)
                 activePendingOffer = nil
                 hasDrawnCurrentOffer = false
+                isUnpersistedAdoptedFinishOffer = false
                 if gate.phase == .settled || gate.phase == .closed {
                     release(sendingSaved: false)
                 } else if hasReturnedSinceAsking {
@@ -741,7 +930,11 @@ final class ReaderProgressSession {
         }
         activePendingOffer = offer
         hasDrawnCurrentOffer = false
-        environment.persistCheckedOffer(offer)
+        self.isAdoptedFinishNotice = isAdoptedFinishNotice
+        self.isUnpersistedAdoptedFinishOffer = isUnpersistedAdoptedFinish
+        if persist {
+            environment.persistCheckedOffer(offer)
+        }
         _ = gate.answered(.conflicting(offer.offeredPosition), isOnScreen: false, followsServer: false)
         if gate.phase == .closed {
             release(sendingSaved: false)
@@ -753,6 +946,7 @@ final class ReaderProgressSession {
     /// Opens a reader whose pages do not come from the server, so there is no position to wait for.
     func openedWithoutServer() {
         guard gate.phase == .opening else { return }
+        reopenedUndrawnOffer = nil
         settle(.notNewer)
     }
 
@@ -783,6 +977,7 @@ final class ReaderProgressSession {
         }
         activePendingOffer = nil
         hasDrawnCurrentOffer = false
+        isUnpersistedAdoptedFinishOffer = false
     }
 
     /// `began` is the system uptime at which the gesture that turned the page began.
@@ -802,6 +997,7 @@ final class ReaderProgressSession {
         let action = gate.moved(to: progress, began: began)
         let isAnsweringOffer = offered != nil && gate.offer == nil && action != .askAgain
         if let offered, gate.offer == nil {
+            isAdoptedFinishNotice = false
             consumeActivePendingOffer(clearingStore: action != .askAgain)
             if case .saveAndAskAgain(let finished) = action {
                 markShown(in: finished.editionKey)
@@ -822,7 +1018,10 @@ final class ReaderProgressSession {
             environment.acceptCheckedOffer(activeOffer, preservingExactBookLocator: nil)
             activePendingOffer = nil
             hasDrawnCurrentOffer = false
+            isUnpersistedAdoptedFinishOffer = false
         }
+        isAdoptedFinishNotice = false
+        reopenedUndrawnOffer = nil
         guard let server = gate.accept() else { return nil }
         if gate.phase == .settled {
             release(sendingSaved: false)
@@ -831,10 +1030,16 @@ final class ReaderProgressSession {
     }
 
     func dismissOffer() {
+        let keepServerOnLanding = isAdoptedFinishNotice && !gate.hasMoved && !hasBeenScrolled()
         let hadOffer = gate.offer != nil || activePendingOffer != nil
         consumeActivePendingOffer(clearingStore: true)
         markShown(in: gate.offer?.editionKey)
-        perform(gate.dismiss(), answeringOffer: hadOffer)
+        isAdoptedFinishNotice = false
+        reopenedUndrawnOffer = nil
+        perform(gate.dismiss(keepServer: keepServerOnLanding), answeringOffer: hadOffer && !keepServerOnLanding)
+        if keepServerOnLanding && gate.phase == .settled {
+            release(sendingSaved: false)
+        }
     }
 
     func sceneLeftForeground() {
@@ -866,8 +1071,13 @@ final class ReaderProgressSession {
         }
         let pendingOffer = activePendingOffer
         let wasOfferDrawn = hasDrawnCurrentOffer
+        let wasAdoptedFinishNotice = isAdoptedFinishNotice
+        let wasUnpersistedAdoptedFinish = isUnpersistedAdoptedFinishOffer
         activePendingOffer = nil
         hasDrawnCurrentOffer = false
+        isAdoptedFinishNotice = false
+        isUnpersistedAdoptedFinishOffer = false
+        reopenedUndrawnOffer = nil
 
         let hadOffer = gate.offer != nil || pendingOffer != nil
         let action = gate.close()
@@ -882,7 +1092,9 @@ final class ReaderProgressSession {
                     refusedEditionKey: pendingOffer.refusedEditionKey
                 )
                 savedInResponseToOffer = true
-            } else if wasOfferDrawn, environment.isPendingOfferStillActive(pendingOffer) {
+            } else if wasOfferDrawn,
+                      wasAdoptedFinishNotice || wasUnpersistedAdoptedFinish || environment.isPendingOfferStillActive(pendingOffer)
+            {
                 environment.acceptCheckedOffer(pendingOffer, preservingExactBookLocator: nil)
             }
             // When the offer was never drawn, keep both the waiting turn and persisted offer on disk
@@ -975,6 +1187,7 @@ final class ReaderProgressSession {
         )
         let answeredOffer = offered != nil && gate.offer == nil
         if answeredOffer {
+            isAdoptedFinishNotice = false
             consumeActivePendingOffer(clearingStore: true)
         }
         perform(action, answeringOffer: answeredOffer)
