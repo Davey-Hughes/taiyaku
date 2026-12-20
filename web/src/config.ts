@@ -661,10 +661,10 @@ export function keptSchedule(
 const untilPressed = (
   root: Pick<Root, 'last_scan_status'> &
     Partial<Pick<Root, 'scan_interval_secs'>>,
-) =>
+): string[] =>
   isOff(root.scan_interval_secs ?? null) && root.last_scan_status !== 'waiting'
-    ? `${JOINING_DOT}until Scan is pressed`
-    : ''
+    ? ['until Scan is pressed']
+    : []
 
 /**
  * When a directory is next scanned: `off`, `due` where the server sends no
@@ -681,17 +681,30 @@ export function nextScan(
 }
 
 /**
- * When a directory was last scanned, for a table cell: the time alone where the
- * scan went well, and its outcome after it where it did not.
+ * When a directory was last scanned, part by part, for a cell whose line may
+ * wrap between them: the time alone where the scan went well, and its
+ * outcome after it where it did not.
+ */
+export function lastScanParts(
+  root: Pick<Root, 'last_scan_at' | 'last_scan_status'> &
+    Partial<Pick<Root, 'scan_interval_secs'>>,
+): string[] {
+  if (root.last_scan_at === null) return ['Never', ...untilPressed(root)]
+  return root.last_scan_status === 'ok'
+    ? [inUtc(root.last_scan_at)]
+    : [inUtc(root.last_scan_at), root.last_scan_status ?? 'outcome unrecorded']
+}
+
+/**
+ * `lastScanParts` as one piece of text, its dots held to the words either
+ * side (`JOINING_DOT`), so that a line wrapping in it neither starts nor
+ * ends with one.
  */
 export function lastScan(
   root: Pick<Root, 'last_scan_at' | 'last_scan_status'> &
     Partial<Pick<Root, 'scan_interval_secs'>>,
 ) {
-  if (root.last_scan_at === null) return `Never${untilPressed(root)}`
-  return root.last_scan_status === 'ok'
-    ? inUtc(root.last_scan_at)
-    : `${inUtc(root.last_scan_at)}${JOINING_DOT}${root.last_scan_status ?? 'outcome unrecorded'}`
+  return lastScanParts(root).join(JOINING_DOT)
 }
 
 /**
@@ -737,7 +750,7 @@ export function regimeFacts(
       // a first scan's `never` would deny the scan the line shows (O455).
       'scanning…'
     : root.last_scan_at === null
-      ? `never${untilPressed(root)}`
+      ? ['never', ...untilPressed(root)].join(JOINING_DOT)
       : `${inUtc(root.last_scan_at)}${JOINING_DOT}${root.last_scan_status ?? 'outcome unrecorded'}`
 
   return [

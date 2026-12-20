@@ -46,6 +46,7 @@ import { boxOf, expectKept } from './support/kept'
 import { buttonSaying, byRole } from './support/located'
 import { mount, rerender } from './support/mount'
 import { feedJob, serveFeed } from './support/scanFeed'
+import { cellValue } from './support/table'
 import {
   areaOf,
   coarseRulesOn,
@@ -1418,9 +1419,7 @@ function expectStacked(table: HTMLElement, rows: string[][], short: string) {
   expect(
     (table.querySelector('thead') as HTMLElement).getBoundingClientRect().width,
   ).toBeLessThanOrEqual(1)
-  const headings = [...table.querySelectorAll('thead th')].map(
-    (th) => th.textContent,
-  )
+  const headings = [...table.querySelectorAll('thead th')].map(cellValue)
   for (const tr of table.querySelectorAll('tbody tr')) {
     const [lead, ...values] = [...tr.querySelectorAll('td')]
     values.forEach((td, i) => {
@@ -1706,7 +1705,7 @@ describe('the Libraries pages at a phone’s width', () => {
           'Manga',
           '2 directories',
           '340 works',
-          'Last scan: 2026-10-01 10:00:00 UTC\u00a0·\u00a0failed',
+          'Last scan: 2026-10-01 10:00:00 UTC\u00a0· failed',
         ],
         ['Comics', '1 directory', '1 work', 'Last scan: Never'],
       ],

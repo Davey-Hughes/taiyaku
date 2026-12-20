@@ -12,6 +12,7 @@ import * as librariesApi from '../src/libraries'
 import * as library from '../src/library'
 import { LibraryPage } from '../src/LibraryPage'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
+import { FEED_IDLE_MS, type FeedJob } from '../src/scanFeed'
 import { Shell } from '../src/Shell.tsx'
 import { withoutAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
@@ -27,6 +28,7 @@ import { holdOf } from './support/held'
 import { press, submit, typeInto } from './support/input'
 import { boxOf, expectKept } from './support/kept'
 import { feedJob, serveFeed } from './support/scanFeed'
+import { cellValue } from './support/table'
 import { mount, rerender } from './support/mount'
 import { watchFrames } from './support/steady'
 import {
@@ -1777,6 +1779,295 @@ describe('the Libraries screen in the real Shell', () => {
       barBottom(),
     )
   })
+})
+
+/**
+ * The Libraries table beside a scan's line: names of one to three words,
+ * each library's last scan a time but Manga's, which a scan holds.
+ */
+describe('the Libraries table while a scan runs, in the real Shell', () => {
+  const NAMES = [
+    'Game Art & Companions',
+    'Light Novels',
+    'Literature',
+    'Manga',
+    'Miscellaneous',
+    'Poetry',
+    'Programming Books',
+    'Science & Nonfiction',
+  ]
+  const SHELVES = NAMES.map(
+    (name, i): librariesApi.Library => ({
+      id: 50 + i,
+      name,
+      works: name === 'Manga' ? 1904 : 14,
+      books: 0,
+      match_by_content: true,
+      dirs: [
+        dir(50 + i, `/srv/${name}`, {
+          libraries: [{ id: 50 + i, name }],
+          last_scan_at: '2026-12-08 12:19:01',
+          last_scan_status: 'ok',
+        }),
+      ],
+    }),
+  )
+  const MANGA_SHELF = SHELVES[NAMES.indexOf('Manga')] as librariesApi.Library
+  /** `color: transparent` as `getComputedStyle` gives it. */
+  const TRANSPARENT = 'rgba(0, 0, 0, 0)'
+  const GIB = 1024 ** 3
+
+  /** The feed while a job of the step and figures `over` gives holds Manga. */
+  const scanning = (over: Partial<FeedJob>) => ({
+    ended: 0,
+    libraries: [{ id: MANGA_SHELF.id, step: over.step ?? 'resolving' }],
+    jobs: [
+      feedJob({
+        id: 4,
+        dirs: MANGA_SHELF.dirs.map(({ id, path }) => ({ id, path })),
+        libraries: [{ id: MANGA_SHELF.id, name: 'Manga' }],
+        ...over,
+      }),
+    ],
+  })
+
+  /** Hashing, its bytes known and some volumes written. */
+  const HASHING: Partial<FeedJob> = {
+    step: 'hashing',
+    done: Math.round(11.8 * GIB),
+    of: Math.round(19.7 * GIB),
+    dir: null,
+    ready: 10,
+  }
+
+  const rowOf = (host: HTMLElement, name: string) =>
+    [...host.querySelectorAll<HTMLElement>('.library-table tbody tr')].find(
+      (tr) => tr.querySelector('td.lead')?.textContent === name,
+    ) as HTMLElement
+
+  /** What `name`'s Last scan cell says, its spaces drawn as one. */
+  const lastScanOf = (host: HTMLElement, name: string) =>
+    cellValue(rowOf(host, name).querySelectorAll('td')[3] as Element)
+      .replace(/\s+/g, ' ')
+      .trim()
+
+  /** Waits for Manga's Last scan to read `said`, a poll away at most. */
+  async function drawnScanning(
+    host: HTMLElement,
+    said: string,
+    within = 3 * config.SCAN_POLL_MS,
+  ) {
+    await settleUntil(
+      `Manga's Last scan reads ${said}`,
+      () => lastScanOf(host, 'Manga') === said,
+      within,
+    )
+    await settle()
+  }
+
+  for (const [width, height] of SIZES) {
+    it(`never breaks a library’s name inside a word while a scan’s line is drawn beside it, at ${width}`, async () => {
+      serveFeed(scanning(HASHING))
+      vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+        libraries: SHELVES,
+      })
+      const host = await shell(width, height)
+      await drawnScanning(
+        host,
+        'Scanning · Hashing · 11.8 GiB of 19.7 GiB · 10 volumes ready',
+      )
+      for (const link of host.querySelectorAll('.library-table td.lead a')) {
+        const text = link.firstChild as Text
+        for (const at of text.data.matchAll(/\S+/g)) {
+          const range = document.createRange()
+          range.setStart(text, at.index)
+          range.setEnd(text, at.index + at[0].length)
+          // A word broken across two lines is drawn as two boxes.
+          expect
+            .soft(range.getClientRects().length, `${text.data}: ${at[0]}`)
+            .toBe(1)
+        }
+      }
+    })
+
+    it(`draws a scan’s line on as many lines as it needs, breaking it only after a part’s dot and hiding the dot that ends a line, at ${width}`, async () => {
+      serveFeed(scanning(HASHING))
+      vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+        libraries: SHELVES,
+      })
+      const host = await shell(width, height)
+      await drawnScanning(
+        host,
+        'Scanning · Hashing · 11.8 GiB of 19.7 GiB · 10 volumes ready',
+      )
+      const parts = [
+        ...rowOf(host, 'Manga').querySelectorAll<HTMLElement>(
+          'td:last-child .scan-part',
+        ),
+      ]
+      expect(
+        parts.map((part) => part.textContent?.replace(/\s+/g, ' ')),
+      ).toEqual([
+        'Scanning ·',
+        'Hashing ·',
+        '11.8 GiB of 19.7 GiB ·',
+        '10 volumes ready',
+      ])
+      const tops = parts.map((part) => part.getBoundingClientRect().top)
+      // A two-line row's cell is as tall as its own lines: the three a
+      // scanning row is held at in the table are not reserved there.
+      if (width === 390) {
+        const cell = rowOf(host, 'Manga').querySelector(
+          'td:last-child',
+        ) as HTMLElement
+        const last = parts.at(-1) as HTMLElement
+        expect(
+          Math.abs(
+            cell.getBoundingClientRect().bottom -
+              last.getBoundingClientRect().bottom,
+          ),
+        ).toBeLessThan(2)
+      }
+      // Wrapped at either width, beside the time's narrow column at 1280 and
+      // after the row's other cells at 390.
+      expect(new Set(tops).size).toBeGreaterThan(1)
+      for (const [i, part] of parts.entries()) {
+        // Each part's words are drawn on one line: none is wider than the
+        // column.
+        const words = document.createRange()
+        words.selectNodeContents(part.firstChild as Text)
+        expect
+          .soft(words.getClientRects().length, part.textContent ?? '')
+          .toBe(1)
+        const next = tops[i + 1]
+        if (next === undefined) continue
+        const endsLine = next > (tops[i] as number) + 0.5
+        const dot = part.querySelector('.joint') as Element
+        // Unseen, and still read out, where it ends a line.
+        expect
+          .soft(
+            getComputedStyle(dot).color === TRANSPARENT,
+            part.textContent ?? '',
+          )
+          .toBe(endsLine)
+        expect(getComputedStyle(dot).visibility).toBe('visible')
+      }
+    })
+  }
+
+  it('keeps each column of the Libraries table as wide, each time on one line, and a scanning row as tall, from before a scan, through each of its steps and figures, to its failed end, at 1280', async () => {
+    const feed = serveFeed(NO_SCAN)
+    vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+      libraries: SHELVES,
+    })
+    const host = await shell(1280, 800)
+    const columns = () =>
+      [...host.querySelectorAll('.library-table thead th')].map(
+        (th) => th.getBoundingClientRect().width,
+      )
+    /** How many lines each time a Last scan cell says is drawn on. */
+    const timeLines = () =>
+      [...host.querySelectorAll('.library-table tbody td:last-child')].map(
+        (cell) => {
+          const walk = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT)
+          while (walk.nextNode()) {
+            const text = walk.currentNode as Text
+            if (!/ UTC$/.test(text.data)) continue
+            const range = document.createRange()
+            range.selectNodeContents(text)
+            return range.getClientRects().length
+          }
+          return 0
+        },
+      )
+    const before = columns()
+    expect(timeLines()).toEqual(SHELVES.map(() => 1))
+    const steps: [Partial<FeedJob>, string][] = [
+      [
+        { step: 'listing', done: 812, dir: { at: 1, of: 4 } },
+        'Listing · 812 files found · directory 1 of 4',
+      ],
+      [
+        { step: 'listing', done: 123456, dir: { at: 4, of: 4 } },
+        'Listing · 123,456 files found · directory 4 of 4',
+      ],
+      [
+        { step: 'resolving', done: 120, of: 2097, dir: { at: 2, of: 4 } },
+        'Reading files · 120 of 2,097 · directory 2 of 4',
+      ],
+      [
+        { step: 'resolving', done: 98765, of: 123456, dir: { at: 4, of: 4 } },
+        'Reading files · 98,765 of 123,456 · directory 4 of 4',
+      ],
+      [
+        { step: 'hashing', done: 0, of: null, dir: null },
+        'Hashing · sizing files',
+      ],
+      [HASHING, 'Hashing · 11.8 GiB of 19.7 GiB · 10 volumes ready'],
+      [
+        {
+          ...HASHING,
+          done: Math.round(987.6 * GIB),
+          of: Math.round(1.2 * 1024 * GIB),
+          ready: 12345,
+        },
+        'Hashing · 987.6 GiB of 1.2 TiB · 12,345 volumes ready',
+      ],
+      [
+        { step: 'writing', done: 1234, of: 12345, dir: null },
+        'Writing works · 1,234 of 12,345',
+      ],
+      [{ step: 'waiting', dir: null }, 'Waiting for another job'],
+      [{ step: 'finishing', dir: null }, 'Finishing'],
+    ]
+    const mangaHeight = () =>
+      rowOf(host, 'Manga').getBoundingClientRect().height
+    /** The height Manga's row is held at while its first step is drawn. */
+    let held: number | undefined
+    for (const [i, [job, said]] of steps.entries()) {
+      feed.answer(scanning(job))
+      // The first is an idle poll away, the rest a running job's.
+      await drawnScanning(
+        host,
+        `Scanning · ${said}`,
+        i === 0 ? FEED_IDLE_MS + 3 * config.SCAN_POLL_MS : undefined,
+      )
+      expect.soft(columns(), said).toEqual(before)
+      held ??= mangaHeight()
+      expect.soft(mangaHeight(), `Manga's row at ${said}`).toBe(held)
+    }
+    // The scan ends failed, at words a path with no space in it makes wider
+    // than the column.
+    const FAILED =
+      'failed: cannot read /mnt/user/media/Manga/Volumes/Kaguya-sama_Love_Is_War_v01.cbz'
+    vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+      libraries: SHELVES.map((one) =>
+        one.id === MANGA_SHELF.id
+          ? {
+              ...one,
+              dirs: one.dirs.map((d) => ({
+                ...d,
+                last_scan_at: '2026-12-20 05:40:55',
+                last_scan_status: FAILED,
+              })),
+            }
+          : one,
+      ),
+    })
+    feed.answer(SCAN_ENDED)
+    await settleUntil(
+      'the scan’s end',
+      () => !lastScanOf(host, 'Manga').startsWith('Scanning'),
+      3 * config.SCAN_POLL_MS,
+    )
+    await settle()
+    expect(lastScanOf(host, 'Manga')).toBe(
+      `2026-12-20 05:40:55 UTC · ${FAILED}`,
+    )
+    expect(columns()).toEqual(before)
+    expect(timeLines()).toEqual(SHELVES.map(() => 1))
+    // An idle poll, a running job's poll for each of ten steps, and the end.
+  }, 60_000)
 })
 
 /**
