@@ -5,6 +5,7 @@ import {
   compareCopyOrder,
   type EditionCuration,
   fetchWorkCuration,
+  filterTargetVolumes,
   type KeptApartItem,
   placementText,
   readerCurationUrl,
@@ -12,6 +13,8 @@ import {
   shortName,
   spareHow,
   splitWords,
+  type TargetVolume,
+  targetVolumeOptionLabel,
   volumeCopyHow,
   volumeTag,
   workLabel,
@@ -44,6 +47,11 @@ describe('workCuration client and helpers', () => {
       volume: 1,
       volume_end: null,
       chapter_entry: false,
+      between_volume: 14,
+      between_side: 1,
+      between_order: 100.5,
+      between_extra: true,
+      between_end: null,
       series: { id: 3, title: 'Frieren' },
       editions: [],
       kept_apart: [],
@@ -386,5 +394,63 @@ describe('workCuration client and helpers', () => {
         { path: '/a.cbz', sha256: 'a' },
       ),
     ).toBe(0)
+  })
+
+  it('formats same-series and other-series target volume option labels', () => {
+    const same: TargetVolume = {
+      series: 'frieren-sort-key',
+      series_label: 'Frieren',
+      volume: 3,
+      title: 'Frieren v03',
+      slug: 'frieren-v03',
+      same_series: true,
+    }
+    const other: TargetVolume = {
+      series: 'spin-off-sort-key',
+      series_label: 'Spin-off',
+      volume: 2.5,
+      title: 'Side Story',
+      slug: 'spinoff-v02-5',
+      same_series: false,
+    }
+    expect(targetVolumeOptionLabel(same)).toBe('v03 — Frieren v03')
+    expect(targetVolumeOptionLabel(other)).toBe('Spin-off · v02.5 — Side Story')
+  })
+
+  it('filters target volumes by empty, multi-token case-insensitive, and title queries', () => {
+    const frieren1: TargetVolume = {
+      series: 'frieren-sort-key',
+      series_label: 'Frieren',
+      volume: 1,
+      title: 'Beyond Journey',
+      slug: 'frieren-v01',
+      same_series: true,
+    }
+    const frieren3: TargetVolume = {
+      series: 'frieren-sort-key',
+      series_label: 'Frieren',
+      volume: 3,
+      title: 'Northern Plateau',
+      slug: 'frieren-v03',
+      same_series: true,
+    }
+    const other2: TargetVolume = {
+      series: 'kagami-sort',
+      series_label: 'Kagami no Kuni',
+      volume: 2,
+      title: 'Harisugawa Mirror',
+      slug: 'kagami-v02',
+      same_series: false,
+    }
+    const targets = [frieren1, frieren3, other2]
+
+    expect(filterTargetVolumes(targets, '')).toEqual(targets)
+    expect(filterTargetVolumes(targets, '   ')).toEqual(targets)
+    expect(filterTargetVolumes(targets, 'frieren 3')).toEqual([frieren3])
+    expect(filterTargetVolumes(targets, 'FRIEREN   v03')).toEqual([frieren3])
+    expect(filterTargetVolumes(targets, 'sort-key 1')).toEqual([frieren1])
+    expect(filterTargetVolumes(targets, 'mirror')).toEqual([other2])
+    expect(filterTargetVolumes(targets, 'frieren missing')).toEqual([])
+    expect(filterTargetVolumes(targets, 'kagami 3')).toEqual([])
   })
 })

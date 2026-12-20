@@ -1856,11 +1856,74 @@
   min-width: 0;
 }
 
-.work-curation .placement-field select {
+.work-curation .placement-combobox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.work-curation .placement-combobox-input {
+  box-sizing: border-box;
   width: 100%;
   min-width: 0;
   max-width: 100%;
   padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-ui);
+}
+
+.work-curation .placement-listbox {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 16rem;
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--field);
+}
+
+.work-curation .placement-group-label {
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--text-badge);
+  overflow-wrap: anywhere;
+}
+
+.work-curation .placement-option {
+  padding: var(--space-1) var(--space-2);
+  color: var(--text);
+  font-size: var(--text-ui);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.work-curation .placement-option:hover {
+  background: var(--surface);
+}
+
+.work-curation .placement-option[aria-selected="true"] {
+  font-weight: 500;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.work-curation .placement-option[data-active="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.work-curation .placement-option-empty {
+  padding: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-ui);
 }
 
 .work-curation .chapter-copies {
@@ -2450,7 +2513,15 @@
   .tile-panel a.curation-link,
   .work-curation button,
   .work-curation a.read-link,
+  .work-curation .placement-combobox-input,
   .copy-inspector-dialog button {
+    min-height: 44px;
+  }
+
+  .work-curation .placement-option {
+    display: flex;
+    align-items: center;
+    min-width: 0;
     min-height: 44px;
   }
 

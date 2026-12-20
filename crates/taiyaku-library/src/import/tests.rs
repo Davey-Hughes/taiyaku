@@ -1433,7 +1433,7 @@ fn a_slug_base_is_the_series_and_the_volume() {
         .map(|&(series, volume, title, _)| {
             (
                 series,
-                slug_base(Some(series), Some(volume), None, false, title),
+                slug_base(Some(series), Some(volume), None, false, false, title),
             )
         })
         .collect();
@@ -1473,7 +1473,14 @@ fn a_ranges_slug_base_is_the_series_and_both_ends() {
         .map(|&(volume, end, title, _)| {
             (
                 title,
-                slug_base(Some("Oshinoko"), Some(volume), Some(end), false, title),
+                slug_base(
+                    Some("Oshinoko"),
+                    Some(volume),
+                    Some(end),
+                    false,
+                    false,
+                    title,
+                ),
             )
         })
         .collect();
@@ -1507,7 +1514,9 @@ fn a_book_without_a_usable_series_or_volume_keeps_the_title_rule() {
     ];
     let got: Vec<(&str, String)> = cases
         .iter()
-        .map(|&(series, volume, title, _)| (title, slug_base(series, volume, None, false, title)))
+        .map(|&(series, volume, title, _)| {
+            (title, slug_base(series, volume, None, false, false, title))
+        })
         .collect();
     let expected: Vec<(&str, String)> = cases
         .iter()
@@ -1517,6 +1526,18 @@ fn a_book_without_a_usable_series_or_volume_keeps_the_title_rule() {
         got, expected,
         "no series, no volume, a series with no letter or digit, or a \
          non-finite volume: the slug comes from the title"
+    );
+    assert_eq!(
+        slug_base(Some("Series"), None, None, false, true, "Extra 100.5"),
+        "series-extra-100-5"
+    );
+    assert_eq!(
+        slug_base(Some("Series"), None, None, false, true, "Chapters 182–228"),
+        "series-chapters-182-228"
+    );
+    assert_eq!(
+        slug_base(Some("???"), None, None, false, true, "Extra 100.5"),
+        "extra-100-5"
     );
 }
 

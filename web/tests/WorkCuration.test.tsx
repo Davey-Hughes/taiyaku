@@ -105,12 +105,48 @@ const baseCuration = (
   volume: 1,
   volume_end: null,
   chapter_entry: false,
+  between_volume: null,
+  between_side: null,
+  between_order: null,
+  between_extra: false,
+  between_end: null,
   series: { id: 3, title: 'Frieren' },
   editions: [],
   kept_apart: [],
   target_volumes: [],
   ...over,
 })
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    'value',
+  )?.set
+  setter?.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function optionTexts(root: ParentNode): string[] {
+  return [...root.querySelectorAll('[role="option"]')].map(
+    (el) => el.textContent ?? '',
+  )
+}
+
+function chooseTargetOption(root: ParentNode, text: string) {
+  const opt = [...root.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (el) => el.textContent === text,
+  )
+  if (opt === undefined) {
+    throw new Error(`missing target option ${JSON.stringify(text)}`)
+  }
+  opt.click()
+}
+
+function pressKey(el: Element, key: string) {
+  el.dispatchEvent(
+    new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+  )
+}
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -903,11 +939,11 @@ describe('WorkCuration screen', () => {
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="put-in-volume"]').click(),
     )
-    const select = need<HTMLSelectElement>(host, '.placement-picker select')
-    await act(async () => {
-      select.value = 'frieren-v01'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    const combobox = need<HTMLInputElement>(
+      host,
+      '.placement-picker input[role="combobox"]',
+    )
+    await flush(() => chooseTargetOption(host, 'v01 — Frieren v01'))
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="confirm-placement"]').click(),
     )
@@ -915,14 +951,13 @@ describe('WorkCuration screen', () => {
     // Both mutation and refresh are out: picker stays open without Loading flash,
     // and held/disabled wait states stay clear until WAIT_DRAWN_AFTER_MS elapses.
     expect(host.querySelector('.placement-picker')).not.toBeNull()
-    expect(
-      need<HTMLSelectElement>(host, '.placement-picker select').disabled,
-    ).toBe(false)
+    expect(combobox.disabled).toBe(false)
     expect(host.querySelector('.loading')).toBeNull()
 
     pass(WAIT_DRAWN_AFTER_MS)
     expect(
-      need<HTMLSelectElement>(host, '.placement-picker select').disabled,
+      need<HTMLInputElement>(host, '.placement-picker input[role="combobox"]')
+        .disabled,
     ).toBe(true)
 
     // Resolve PUT; GET curation is STILL in flight -> picker STILL visible, no Loading flash!
@@ -1496,11 +1531,11 @@ describe('WorkCuration screen', () => {
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="put-in-volume"]').click(),
     )
-    const select = need<HTMLSelectElement>(host, '.placement-picker select')
-    await act(async () => {
-      select.value = 'frieren-v01'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    const combobox = need<HTMLInputElement>(
+      host,
+      '.placement-picker input[role="combobox"]',
+    )
+    await flush(() => chooseTargetOption(host, 'v01 — Frieren v01'))
     const confirmBtn = need<HTMLButtonElement>(
       host,
       'button[name="confirm-placement"]',
@@ -1523,21 +1558,20 @@ describe('WorkCuration screen', () => {
       expect(confirmBtn.getAttribute('aria-disabled')).toBe('false')
       expect(cancelBtn.getAttribute('aria-disabled')).toBe('false')
       expect(splitBtn.getAttribute('aria-disabled')).toBe('false')
-      expect(select.disabled).toBe(false)
+      expect(combobox.disabled).toBe(false)
     }
 
-    // Immediate 0ms guard rejects double-submit, Cancel, Put-in-volume reopen, select change, and Split… while in flight.
+    // Immediate 0ms guard rejects double-submit, Cancel, Put-in-volume reopen, combobox edits, and Split… while in flight.
     await flush(() => confirmBtn.click())
     await flush(() => cancelBtn.click())
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="put-in-volume"]').click(),
     )
     await act(async () => {
-      select.value = ''
-      select.dispatchEvent(new Event('change', { bubbles: true }))
+      setInputValue(combobox, '')
     })
     await flush(() => splitBtn.click())
-    expect(select.value).toBe('frieren-v01')
+    expect(combobox.value).toBe('v01 — Frieren v01')
     expect(requests.filter((r) => r.url.endsWith('/placement'))).toHaveLength(1)
     expect(host.querySelector('.placement-picker')).not.toBeNull()
     expect(host.querySelector('.split-confirm')).toBeNull()
@@ -1548,7 +1582,7 @@ describe('WorkCuration screen', () => {
     expect(confirmBtn.getAttribute('aria-disabled')).toBe('true')
     expect(cancelBtn.getAttribute('aria-disabled')).toBe('true')
     expect(splitBtn.getAttribute('aria-disabled')).toBe('true')
-    expect(select.disabled).toBe(true)
+    expect(combobox.disabled).toBe(true)
 
     // Complete placement and verify fast radio pick does NOT dim buttons before WAIT_DRAWN_AFTER_MS.
     await flush(() => putDeferred.resolve(jsonResponse({ derive: {} })))
@@ -3824,14 +3858,16 @@ describe('WorkCuration chapters, chapter Split…, Put in a volume…, and chapt
     // Unplaced chapter in entry has no .chapter-placement badge.
     expect(host.querySelector('.chapter-placement')).toBeNull()
 
-    // Open Put in a volume… -> check optgroups, Cancel focus return, confirm guard when empty.
+    // Open Put in a volume… -> check grouped listbox, Cancel focus return, confirm guard when empty.
     const putBtn = need<HTMLButtonElement>(host, 'button[name="put-in-volume"]')
     await flush(() => putBtn.click())
-    const optgroups = [...host.querySelectorAll('.placement-picker optgroup')]
-    expect(optgroups.map((g) => g.getAttribute('label'))).toEqual([
-      'Frieren',
-      'Other series',
-    ])
+    const groupLabels = [
+      ...host.querySelectorAll('.placement-picker [role="group"]'),
+    ].map((g) => {
+      const id = g.getAttribute('aria-labelledby')
+      return id ? (document.getElementById(id)?.textContent ?? '') : ''
+    })
+    expect(groupLabels).toEqual(['Frieren', 'Other series'])
     // Confirm while no target selected does nothing.
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="confirm-placement"]').click(),
@@ -3845,11 +3881,8 @@ describe('WorkCuration chapters, chapter Split…, Put in a volume…, and chapt
 
     // Reopen, pick same-series target -> sends canonical sort_title.
     await flush(() => putBtn.click())
-    const select = need<HTMLSelectElement>(host, '.placement-picker select')
-    await act(async () => {
-      select.value = 'frieren-v01'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    need<HTMLInputElement>(host, '.placement-picker input[role="combobox"]')
+    await flush(() => chooseTargetOption(host, 'v01 — Frieren v01'))
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="confirm-placement"]').click(),
     )
@@ -3885,14 +3918,13 @@ describe('WorkCuration chapters, chapter Split…, Put in a volume…, and chapt
         'button[name="put-in-volume"]',
       ).click(),
     )
-    const select2 = need<HTMLSelectElement>(
+    need<HTMLInputElement>(
       hostRetire,
-      '.placement-picker select',
+      '.placement-picker input[role="combobox"]',
     )
-    await act(async () => {
-      select2.value = 'spinoff-v02'
-      select2.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    await flush(() =>
+      chooseTargetOption(hostRetire, 'Spin-off · v02 — Spin-off v02'),
+    )
     await flush(() =>
       need<HTMLButtonElement>(
         hostRetire,
@@ -4099,11 +4131,8 @@ describe('WorkCuration chapters, chapter Split…, Put in a volume…, and chapt
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="put-in-volume"]').click(),
     )
-    const select = need<HTMLSelectElement>(host, '.placement-picker select')
-    await act(async () => {
-      select.value = 'frieren-v02'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    need<HTMLInputElement>(host, '.placement-picker input[role="combobox"]')
+    await flush(() => chooseTargetOption(host, 'Frieren · v02 — Frieren v02'))
     await flush(() =>
       need<HTMLButtonElement>(host, 'button[name="confirm-placement"]').click(),
     )
@@ -4111,6 +4140,233 @@ describe('WorkCuration chapters, chapter Split…, Put in a volume…, and chapt
     const retiredBox = need(host, '.work-curation-retired')
     expect(retiredBox.textContent).toContain('No files remain in this work')
     expect(retiredBox.textContent).not.toContain('Back to')
+  })
+
+  it('filters target volumes live in the ARIA combobox, clears targetSlug on edit, supports keyboard navigation, and closes on Escape without losing state', async () => {
+    const targets = [
+      {
+        series: 'spin-off-sort',
+        series_label: 'Spin-off',
+        volume: 2,
+        title: 'Side Quest',
+        slug: 'spinoff-v02',
+        same_series: false,
+      },
+      {
+        series: 'frieren-sort',
+        series_label: 'Frieren',
+        volume: 1,
+        title: 'Journey Starts',
+        slug: 'frieren-v01',
+        same_series: true,
+      },
+      {
+        series: 'frieren-sort',
+        series_label: 'Frieren',
+        volume: 3,
+        title: 'Northern Plateau',
+        slug: 'frieren-v03',
+        same_series: true,
+      },
+    ]
+    const data = baseCuration({
+      slug: 'frieren-chapters',
+      title: 'Frieren Chapters',
+      volume: null,
+      chapter_entry: true,
+      series: { id: 3, title: 'Frieren' },
+      target_volumes: targets,
+      editions: [
+        {
+          key: 'raw',
+          label: 'raw',
+          is_chapter_edition: true,
+          matched: null,
+          set: null,
+          automatic: null,
+          chapters: [
+            makeChapter({
+              sha256: SHA_A,
+              path: '/srv/raw/ch001.cbz',
+              chapter_label: 'Chapter 1',
+              placement: null,
+            }),
+          ],
+        },
+      ],
+    })
+    const sent: { method?: string; url: string; body?: unknown }[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push({
+          method: init?.method,
+          url: String(input),
+          ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}),
+        })
+        return Promise.resolve(jsonResponse({ derive: {} }))
+      }),
+    )
+
+    const host = mountWork('/works/frieren-chapters', seedFor(data))
+    const putBtn = need<HTMLButtonElement>(host, 'button[name="put-in-volume"]')
+    await flush(() => putBtn.click())
+
+    const combobox = need<HTMLInputElement>(
+      host,
+      '.placement-picker input[role="combobox"]',
+    )
+    const confirmBtn = need<HTMLButtonElement>(
+      host,
+      'button[name="confirm-placement"]',
+    )
+    const listboxId = combobox.getAttribute('aria-controls')
+    expect(listboxId).toBeTruthy()
+    expect(combobox.getAttribute('aria-autocomplete')).toBe('list')
+    expect(combobox.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(combobox)
+
+    // Same-series group renders ahead of Other series even though API sent other-series first.
+    const groups = [
+      ...host.querySelectorAll('.placement-picker [role="group"]'),
+    ]
+    expect(
+      groups.map((g) => {
+        const labelId = g.getAttribute('aria-labelledby')
+        return labelId ? document.getElementById(labelId)?.textContent : null
+      }),
+    ).toEqual(['Frieren', 'Other series'])
+    expect(optionTexts(host)).toEqual([
+      'v01 — Journey Starts',
+      'v03 — Northern Plateau',
+      'Spin-off · v02 — Side Quest',
+    ])
+
+    // Multi-token live filtering keeps matching option and supports ArrowDown + Enter.
+    await act(async () => {
+      setInputValue(combobox, 'frieren 3')
+    })
+    expect(optionTexts(host)).toEqual(['v03 — Northern Plateau'])
+    expect(holdOf(confirmBtn)).toBe('held')
+
+    await act(async () => {
+      pressKey(combobox, 'ArrowDown')
+    })
+    const activeId = combobox.getAttribute('aria-activedescendant')
+    expect(activeId).toBeTruthy()
+    expect(document.getElementById(activeId!)?.textContent).toBe(
+      'v03 — Northern Plateau',
+    )
+
+    await act(async () => {
+      pressKey(combobox, 'Enter')
+    })
+    expect(combobox.value).toBe('v03 — Northern Plateau')
+    expect(combobox.getAttribute('aria-expanded')).toBe('false')
+    expect(combobox.getAttribute('aria-controls')).toBeNull()
+    expect(host.querySelector('[role="listbox"]')).toBeNull()
+    expect(holdOf(confirmBtn)).toBe('free')
+
+    // Reopening while selected shows all options (not filtered out by `—`).
+    await act(async () => {
+      combobox.click()
+    })
+    expect(optionTexts(host)).toHaveLength(3)
+    const selectedOpt = [...host.querySelectorAll('[role="option"]')].find(
+      (el) => el.getAttribute('aria-selected') === 'true',
+    )
+    expect(selectedOpt?.textContent).toBe('v03 — Northern Plateau')
+
+    // Escape closes the open listbox without losing input text or targetSlug.
+    await act(async () => {
+      pressKey(combobox, 'Escape')
+    })
+    expect(combobox.getAttribute('aria-expanded')).toBe('false')
+    expect(combobox.getAttribute('aria-controls')).toBeNull()
+    expect(combobox.value).toBe('v03 — Northern Plateau')
+    expect(holdOf(confirmBtn)).toBe('free')
+
+    // Typing after selection clears targetSlug and disables Put in volume.
+    await act(async () => {
+      setInputValue(combobox, 'zzz-no-match')
+    })
+    expect(combobox.getAttribute('aria-expanded')).toBe('true')
+    expect(optionTexts(host)).toEqual([])
+    expect(host.querySelector('[role="listbox"]')?.textContent).toContain(
+      'No matching volumes',
+    )
+    expect(holdOf(confirmBtn)).toBe('held')
+    await flush(() => confirmBtn.click())
+    expect(sent).toEqual([])
+
+    // Clearing the query and navigating with End / Home / ArrowUp selects the expected option.
+    await act(async () => {
+      setInputValue(combobox, '')
+    })
+    expect(optionTexts(host)).toHaveLength(3)
+    await act(async () => {
+      pressKey(combobox, 'End')
+    })
+    expect(
+      document.getElementById(combobox.getAttribute('aria-activedescendant')!)
+        ?.textContent,
+    ).toBe('Spin-off · v02 — Side Quest')
+    await act(async () => {
+      pressKey(combobox, 'ArrowDown')
+    })
+    expect(
+      document.getElementById(combobox.getAttribute('aria-activedescendant')!)
+        ?.textContent,
+    ).toBe('v01 — Journey Starts')
+    await act(async () => {
+      pressKey(combobox, 'Home')
+    })
+    expect(
+      document.getElementById(combobox.getAttribute('aria-activedescendant')!)
+        ?.textContent,
+    ).toBe('v01 — Journey Starts')
+    await act(async () => {
+      pressKey(combobox, 'ArrowUp')
+    })
+    expect(
+      document.getElementById(combobox.getAttribute('aria-activedescendant')!)
+        ?.textContent,
+    ).toBe('Spin-off · v02 — Side Quest')
+    await act(async () => {
+      pressKey(combobox, 'Enter')
+    })
+    expect(combobox.value).toBe('Spin-off · v02 — Side Quest')
+    expect(holdOf(confirmBtn)).toBe('free')
+
+    // Option keydown (Enter / Space) picks the option and returns focus to the combobox input.
+    await act(async () => {
+      combobox.click()
+    })
+    const firstOpt = need<HTMLElement>(host, '[role="option"]')
+    await act(async () => {
+      firstOpt.focus()
+      pressKey(firstOpt, 'Enter')
+    })
+    expect(combobox.value).toBe('v01 — Journey Starts')
+    expect(document.activeElement).toBe(combobox)
+    await act(async () => {
+      combobox.click()
+    })
+    const secondOpt = host.querySelectorAll<HTMLElement>('[role="option"]')[1]
+    expect(secondOpt).toBeDefined()
+    await act(async () => {
+      secondOpt!.focus()
+      pressKey(secondOpt!, ' ')
+    })
+    expect(combobox.value).toBe('v03 — Northern Plateau')
+    expect(document.activeElement).toBe(combobox)
+
+    // Pressing Escape when listbox is already closed cancels the picker and returns focus.
+    await act(async () => {
+      pressKey(combobox, 'Escape')
+    })
+    expect(host.querySelector('.placement-picker')).toBeNull()
+    expect(document.activeElement).toBe(putBtn)
   })
 
   it('marks other cached work curation reads stale on mutation without sending a duplicate GET for the current work', async () => {

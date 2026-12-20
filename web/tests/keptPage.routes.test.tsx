@@ -233,6 +233,11 @@ beforeEach(() => {
     volume: 1,
     volume_end: null,
     chapter_entry: false,
+    between_volume: null,
+    between_side: null,
+    between_order: null,
+    between_extra: false,
+    between_end: null,
     series: { id: 7, title: 'Seven' },
     editions: [
       {

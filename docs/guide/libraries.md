@@ -93,7 +93,14 @@ placed into one series' volumes more often than any other, that directory's
 other unheld loose chapters follow into that series' chapter entry for the
 libraries reaching their directory, unless an administrator set a series by
 hand on the source or destination entry — leaving them in their own entry
-rather than following into an entry held by hand. A reader's place on a
+rather than following into an entry held by hand. When unanchored directories
+share only `same_number` chapter copy links (no volume anchors), they merge
+into one winning series' chapter entry before copies fold — preferring a sole
+volume-bearing series, then a strict majority of cross-series copy links among
+volume-bearing series, then a sole rule-held series, then the larger
+loose-chapter count (breaking ties lexically) — unless a rule conflict or an
+administrator's series holds an entry back, while each directory keeps its own
+reaching library set. A reader's place on a
 chapter copy set aside opens the shown copy's page (clamped to that chapter's
 last page when the shown copy is shorter), and a chapter filed as a spare of
 its volume's shown copy opens the volume page its pair found.
@@ -288,13 +295,27 @@ chapter into a volume by hand.** On `/works/<slug>`:
   its unheld copy followers to their chapter entry (unless their names put them
   elsewhere). Both the volume and the chapter entry show "kept apart from …" with
   **Undo**.
-- **Put in a volume…** on a chapter line places that chapter by its content
-  digest into any single-volume work in the same or another series, overriding
-  name joins, page anchors, held-series rules and earlier Splits on that volume,
-  with **Undo** to remove the hand placement. Unanchored copies in its copy set
-  follow into the target volume when libraries allow, and if the target volume
-  later disappears the placement stays dormant until it returns. The scan report
+- **Put in a volume…** on a chapter line opens a type-to-filter combobox
+  (`Search volumes…`, matching series, volume tag, number, and title with
+  keyboard navigation) that places that chapter by its content digest into any
+  single-volume work in the same or another series (excluding chapter entries,
+  volume ranges, and between-volume works), overriding name joins, page
+  anchors, held-series rules and earlier Splits on that volume, with **Undo**
+  to remove the hand placement. Unanchored copies in its copy set follow into
+  the target volume when libraries allow, and if the target volume later
+  disappears the placement stays dormant until it returns. The scan report
   counts these under "Chapters placed in a volume by hand".
+- **Between-volume extras and ranges:** unplaced extra chapters (`Extra N`) and
+  chapter ranges (`Chapters N–M`) whose nearest sibling below (or above, when
+  none sits below) in the same directory and series is placed in a single volume
+  are listed as works of their own immediately after that sibling (or before it
+  when none sits below), in series order and **Continue**,
+  while keeping plain single chapters and numberless chapters in the chapter
+  entry. They never stand as the series cover while a regular volume has art,
+  keep their own reading state across derives, allow **Put in a volume…** and
+  chapter-copy picks on `/works/<slug>` without showing `"Found by its name"`,
+  and are counted in the scan report under "Extras and ranges listed between
+  volumes".
 - **Read** opens the reader on that edition, and on a chapter line jumps to the
   cumulative page where that chapter starts.
 

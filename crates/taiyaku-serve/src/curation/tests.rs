@@ -5997,3 +5997,168 @@ async fn picking_a_chapter_copy_shows_it_without_clearing_another_chapters_pick(
         "Chapter 5 reverts to height while Chapter 4 stays picked"
     );
 }
+
+#[tokio::test]
+async fn put_chapter_placement_accepts_between_volume_chapter_and_rejects_between_volume_target() {
+    use taiyaku_library::chapter_matches::Kind;
+
+    const OSHI_V14: &str = "Oshi/Oshi v14.cbz";
+    const C100: &str = "Oshi/Oshi - c100.cbz";
+    const C100_5: &str = "Oshi/Oshi - c100.5.cbz";
+
+    let (router, state, _fixture, digests) = shelved(
+        "put-chapter-placement-between",
+        &[("Raw", RAW, &[OSHI_V14]), ("Fan", FAN, &[C100, C100_5])],
+    );
+    let v14 = digests[&at("Raw", OSHI_V14)].clone();
+    let c100 = digests[&at("Fan", C100)].clone();
+    let c100_5 = digests[&at("Fan", C100_5)].clone();
+
+    chapter_pair_stored(&state, Kind::Volume, &c100, &v14, 0.9, (10, 30));
+    derived(&state);
+
+    let extra_work = holder(&state, &c100_5);
+    {
+        let conn = state.library.conn();
+        let between: Option<f64> = conn
+            .query_row(
+                "SELECT between_volume FROM work WHERE id = ?1",
+                [extra_work],
+                |r| r.get(0),
+            )
+            .expect("reads between_volume");
+        assert_eq!(between, Some(14.0), "fixture creates a between-volume work");
+        // Set volume_hand (and later volume_end) so only the between_volume guard rejects it.
+        conn.execute(
+            "UPDATE work SET volume_hand = 14.5 WHERE id = ?1",
+            [extra_work],
+        )
+        .expect("sets volume_hand on between-volume work");
+    }
+
+    let (status, body) = put_chapter_placement(
+        &router,
+        &c100_5,
+        &serde_json::json!({ "series": "Oshi", "volume": 14.5 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("there is no volume"),
+        "expected missing target volume refusal, got: {body}"
+    );
+
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "UPDATE work SET volume_end = 15.5 WHERE id = ?1",
+            [extra_work],
+        )
+        .expect("sets volume_end on between-volume work");
+    }
+    let (status, body) = put_chapter_placement(
+        &router,
+        &c100_5,
+        &serde_json::json!({ "series": "Oshi", "volume": 15.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("there is no volume"),
+        "expected missing target volume refusal rather than range conflict, got: {body}"
+    );
+
+    // Clear copy_chapter so acceptance exercises the between_volume clause in known_chapter.
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "UPDATE member SET copy_chapter = 0 WHERE sha256 = ?1",
+            [&c100_5],
+        )
+        .expect("clears copy_chapter");
+    }
+    let (status, body) = put_chapter_placement(
+        &router,
+        &c100_5,
+        &serde_json::json!({ "series": "Oshi", "volume": 14.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn put_chapter_placement_accepts_between_volume_spare_with_cleared_copy_chapter() {
+    use taiyaku_library::chapter_matches::Kind;
+
+    const OSHI_V14: &str = "Oshi/Oshi v14.cbz";
+    const C100: &str = "Oshi/Oshi - c100.cbz";
+    const C100_5_A: &str = "Oshi/Oshi - c100.5 (a).cbz";
+    const C100_5_B: &str = "Oshi/Oshi - c100.5 (b).cbz";
+
+    let (router, state, _fixture, digests) = shelved(
+        "put-chapter-placement-between-spare",
+        &[
+            ("Raw", RAW, &[OSHI_V14]),
+            ("Fan", FAN, &[C100, C100_5_A, C100_5_B]),
+        ],
+    );
+    let v14 = digests[&at("Raw", OSHI_V14)].clone();
+    let c100 = digests[&at("Fan", C100)].clone();
+    let c100_5_a = digests[&at("Fan", C100_5_A)].clone();
+    let c100_5_b = digests[&at("Fan", C100_5_B)].clone();
+
+    chapter_pair_stored(&state, Kind::Volume, &c100, &v14, 0.9, (10, 30));
+    chapter_pair_stored(
+        &state,
+        Kind::SameNumber,
+        &c100_5_a,
+        &c100_5_b,
+        0.95,
+        (10, 10),
+    );
+    derived(&state);
+
+    let extra_work = holder(&state, &c100_5_a);
+    let spare_sha = {
+        let conn = state.library.conn();
+        let between: Option<f64> = conn
+            .query_row(
+                "SELECT between_volume FROM work WHERE id = ?1",
+                [extra_work],
+                |r| r.get(0),
+            )
+            .expect("reads between_volume");
+        assert_eq!(between, Some(14.0), "fixture creates a between-volume work");
+        let spare_sha: String = conn
+            .query_row(
+                "SELECT s.sha256 FROM spare s
+                   JOIN edition e ON e.id = s.edition_id
+                  WHERE e.work_id = ?1",
+                [extra_work],
+                |r| r.get(0),
+            )
+            .expect("fixture has a spare row in the between-volume work");
+        let member_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM member WHERE sha256 = ?1",
+                [&spare_sha],
+                |r| r.get(0),
+            )
+            .expect("counts member rows for spare digest");
+        assert_eq!(member_count, 0, "digest must sit only as a spare");
+        conn.execute(
+            "UPDATE spare SET copy_chapter = 0 WHERE sha256 = ?1",
+            [&spare_sha],
+        )
+        .expect("clears copy_chapter on spare row");
+        spare_sha
+    };
+
+    let (status, body) = put_chapter_placement(
+        &router,
+        &spare_sha,
+        &serde_json::json!({ "series": "Oshi", "volume": 14.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

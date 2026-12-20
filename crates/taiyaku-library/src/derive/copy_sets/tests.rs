@@ -2143,6 +2143,7 @@ fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
         volume: Some(1.0),
         through: None,
         entry: false,
+        between: None,
         entry_address: None,
         editions: editions
             .into_iter()

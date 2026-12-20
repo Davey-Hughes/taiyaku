@@ -96,6 +96,11 @@ const baseCuration = (
   volume: 1,
   volume_end: null,
   chapter_entry: false,
+  between_volume: null,
+  between_side: null,
+  between_order: null,
+  between_extra: false,
+  between_end: null,
   series: { id: 7, title: 'Kagami no Kuni no Harisugawa' },
   editions: [],
   kept_apart: [],
@@ -678,8 +683,12 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
 
     // Put in a volume… -> select volume -> confirm -> 404 retirement focuses .work-curation-retired.
     await real(() => userEvent.click(named(host, 'put-in-volume')))
-    const select = need<HTMLSelectElement>(host, '.placement-picker select')
-    await real(() => userEvent.selectOptions(select, 'kagami-v02'))
+    const combobox = need<HTMLInputElement>(
+      host,
+      '.placement-picker input[role="combobox"]',
+    )
+    await real(() => userEvent.type(combobox, 'kagami 2'))
+    await real(() => userEvent.keyboard('{ArrowDown}{Enter}'))
     await real(() => userEvent.click(named(host, 'confirm-placement')))
     await settleUntil(
       'retired screen focused',
@@ -1306,7 +1315,7 @@ describe('WorkCuration browser layout geometry, Page Inspector, and phone viewpo
   })
 
   it.each([1280, 390])(
-    'keeps zero horizontal reflow when opening <select> in Put in a volume… with long option titles at %i px',
+    'keeps zero horizontal reflow when opening combobox in Put in a volume… with long option titles at %i px',
     async (width) => {
       onTestFinished(pointerRulesAs('mouse'))
       const longTitle =
@@ -1362,13 +1371,20 @@ describe('WorkCuration browser layout geometry, Page Inspector, and phone viewpo
       await real(() =>
         userEvent.click(need(chapterRow, 'button[name="put-in-volume"]')),
       )
-      const select = need<HTMLSelectElement>(
+      const combobox = need<HTMLInputElement>(
         chapterRow,
-        '.placement-picker select',
+        '.placement-picker input[role="combobox"]',
+      )
+      const listbox = need<HTMLElement>(
+        chapterRow,
+        '.placement-picker [role="listbox"]',
       )
       expect(rect(workCuration).width).toBeCloseTo(curationWidthBefore, 0)
       expect(rect(chapterRow).width).toBeCloseTo(rowWidthBefore, 0)
-      expect(rect(select).right).toBeLessThanOrEqual(
+      expect(rect(combobox).right).toBeLessThanOrEqual(
+        rect(chapterRow).right + 0.5,
+      )
+      expect(rect(listbox).right).toBeLessThanOrEqual(
         rect(chapterRow).right + 0.5,
       )
       expect(pastTheEdgeOf(chapterRow)).toEqual([])
@@ -1376,7 +1392,7 @@ describe('WorkCuration browser layout geometry, Page Inspector, and phone viewpo
         window.innerWidth,
       )
 
-      await real(() => userEvent.selectOptions(select, 'long-v01'))
+      await real(() => userEvent.click(need(listbox, '[role="option"]')))
       expect(holdOf(need(chapterRow, 'button[name="confirm-placement"]'))).toBe(
         'free',
       )
@@ -1595,5 +1611,104 @@ describe('WorkCuration browser layout geometry, Page Inspector, and phone viewpo
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       window.innerWidth,
     )
+  })
+
+  it('navigates, filters, clicks, and closes the Put in a volume combobox in a real browser', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/library/works/kagami-v01/curation') {
+          return json(
+            baseCuration({
+              chapter_entry: true,
+              volume: null,
+              series: { id: 1, title: 'Kagami' },
+              target_volumes: [
+                {
+                  series: 'other-sort',
+                  series_label: 'Other Manga',
+                  volume: 5,
+                  title: 'Extra Story',
+                  slug: 'other-v05',
+                  same_series: false,
+                },
+                {
+                  series: 'kagami-sort',
+                  series_label: 'Kagami',
+                  volume: 2,
+                  title: 'Kagami v02',
+                  slug: 'kagami-v02',
+                  same_series: true,
+                },
+              ],
+              editions: [
+                {
+                  key: 'raw',
+                  label: 'Raw',
+                  is_chapter_edition: true,
+                  matched: null,
+                  set: null,
+                  automatic: null,
+                  chapters: [
+                    makeChapter({
+                      sha256: SHA_A,
+                      path: '/m/raw/ch001.cbz',
+                      chapter_label: 'Chapter 1',
+                    }),
+                  ],
+                },
+              ],
+            }),
+          )
+        }
+        return new Response(null, { status: 404 })
+      }),
+    )
+
+    const host = await mountWorkPage({ width: 1024 })
+    const putBtn = need<HTMLButtonElement>(host, 'button[name="put-in-volume"]')
+    await real(() => userEvent.click(putBtn))
+
+    const combobox = need<HTMLInputElement>(
+      host,
+      '.placement-picker input[role="combobox"]',
+    )
+    const confirmBtn = need<HTMLButtonElement>(
+      host,
+      'button[name="confirm-placement"]',
+    )
+    expect(document.activeElement).toBe(combobox)
+    expect(combobox.getAttribute('aria-expanded')).toBe('true')
+
+    // Click selection works without blur closing the listbox first.
+    const options = [...host.querySelectorAll<HTMLElement>('[role="option"]')]
+    expect(options.map((el) => el.textContent)).toEqual([
+      'v02 — Kagami v02',
+      'Other Manga · v05 — Extra Story',
+    ])
+    await real(() => userEvent.click(options[1]))
+    expect(combobox.value).toBe('Other Manga · v05 — Extra Story')
+    expect(combobox.getAttribute('aria-expanded')).toBe('false')
+    expect(holdOf(confirmBtn)).toBe('free')
+
+    // Keyboard filtering + ArrowDown + Enter updates selection.
+    await real(() => userEvent.click(combobox))
+    await real(() => userEvent.fill(combobox, 'kagami 2'))
+    expect(holdOf(confirmBtn)).toBe('held')
+    await real(() => userEvent.keyboard('{ArrowDown}{Enter}'))
+    expect(combobox.value).toBe('v02 — Kagami v02')
+    expect(holdOf(confirmBtn)).toBe('free')
+
+    // Escape closes an open listbox while keeping the selection; second Escape cancels.
+    await real(() => userEvent.click(combobox))
+    expect(combobox.getAttribute('aria-expanded')).toBe('true')
+    await real(() => userEvent.keyboard('{Escape}'))
+    expect(combobox.getAttribute('aria-expanded')).toBe('false')
+    expect(combobox.value).toBe('v02 — Kagami v02')
+    expect(holdOf(confirmBtn)).toBe('free')
+    await real(() => userEvent.keyboard('{Escape}'))
+    expect(host.querySelector('.placement-picker')).toBeNull()
+    expect(document.activeElement).toBe(putBtn)
   })
 })

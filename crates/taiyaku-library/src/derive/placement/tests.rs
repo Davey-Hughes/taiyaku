@@ -1324,13 +1324,30 @@ fn an_extra_a_range_and_a_numberless_chapter_anchor_by_their_pages() {
     assert_eq!(
         held(&conn),
         [
+            (
+                None,
+                false,
+                "fan".to_owned(),
+                "member".to_owned(),
+                "S - c013.5.cbz".to_owned(),
+            ),
             in_volume(2.0, "fan", "S - c010.5.cbz"),
             in_volume(2.0, "fan", "S - c011-012.cbz"),
             in_volume(2.0, "fan", "Oneshot.cbz"),
             in_volume(2.0, "raw", "S v02.cbz"),
-            in_entry("fan", "S - c013.5.cbz"),
         ]
     );
+    let between: (Option<f64>, Option<i8>) = conn
+        .query_row(
+            "SELECT w.between_volume, w.between_side FROM work w
+               JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id
+              WHERE m.path LIKE '%/S - c013.5.cbz'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("between row");
+    assert_eq!(between, (Some(2.0), Some(1)));
     assert_eq!(
         chapter_of(&conn, "S - c011-012.cbz"),
         (None, None),
@@ -7891,5 +7908,933 @@ fn hand_placement_resolves_volume_hand_on_joined_volume_where_same_key_guest_won
     assert!(
         entry_of(&conn, SPACED).is_empty(),
         "c001 leaves its chapter entry"
+    );
+}
+
+fn write_unanchored_chapter(tree: &std::path::Path, rel_path: &str, height: u32, seed: u32) {
+    write_sized(&tree.join(rel_path), &[(100, height); 3], seed * 10);
+}
+
+fn link_copy(conn: &Connection, a: &str, b: &str) {
+    copy_pair(
+        conn,
+        a,
+        b,
+        chapter_matches::COPY_BAR,
+        chapter_matches::MIN_SLOTS,
+        chapter_matches::MIN_SLOTS,
+    );
+}
+
+fn library_id_named(conn: &Connection, name: &str) -> i64 {
+    conn.query_row("SELECT id FROM library WHERE name = ?1", [name], |r| {
+        r.get(0)
+    })
+    .expect("reads library id")
+}
+
+#[test]
+fn unanchored_copy_link_merges_two_series_into_larger_loose_count_and_folds_copy() {
+    let tree = crate::tests::tempdir("unanchored-copy-merge-larger");
+    write_unanchored_chapter(
+        tree.path(),
+        "a/Series Alpha/Series Alpha - c001.cbz",
+        180,
+        1,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "a/Series Alpha/Series Alpha - c002.cbz",
+        160,
+        2,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "a/Series Alpha/Series Alpha - c003.cbz",
+        160,
+        3,
+    );
+    write_unanchored_chapter(tree.path(), "b/Series Beta/Series Beta - c001.cbz", 160, 4);
+
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Series Alpha - c001.cbz", "Series Beta - c001.cbz");
+    let report = derive::derive(&conn).expect("derives merged unanchored copy");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Series Alpha", None, "fan", "Series Alpha - c001.cbz"),
+            on_work("Series Alpha", None, "fan", "Series Alpha - c002.cbz"),
+            on_work("Series Alpha", None, "fan", "Series Alpha - c003.cbz"),
+        ],
+        "all chapters land in Series Alpha's entry with c001 folded to one shown member"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [("Series Beta - c001.cbz".to_owned(), "name".to_owned(), None)],
+        "Series Beta's c001 folds as a spare of Series Alpha's taller c001"
+    );
+    assert!(entry_of(&conn, "Series Beta").is_empty());
+    assert_eq!(report.chapters_in_entries, 4);
+    assert_eq!((report.merged, report.spares), (2, 1));
+
+    let (commits, second) = commits_during(&mut conn, derive::derive);
+    assert_eq!(second.expect("second derive").chapters_in_entries, 4);
+    assert_eq!(commits, 0, "second derive writes nothing");
+}
+
+#[test]
+fn unanchored_copy_link_tie_breaks_lexicographically_by_series_name() {
+    let tree = crate::tests::tempdir("unanchored-copy-lex-tie");
+    write_unanchored_chapter(tree.path(), "a/Zeta Series/Zeta Series - c001.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "a/Zeta Series/Zeta Series - c002.cbz", 160, 2);
+    write_unanchored_chapter(
+        tree.path(),
+        "b/Alpha Series/Alpha Series - c001.cbz",
+        180,
+        3,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "b/Alpha Series/Alpha Series - c002.cbz",
+        160,
+        4,
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Zeta Series - c001.cbz", "Alpha Series - c001.cbz");
+    derive::derive(&conn).expect("derives lexicographical tie-break");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Alpha Series", None, "fan", "Alpha Series - c001.cbz"),
+            on_work("Alpha Series", None, "fan", "Alpha Series - c002.cbz"),
+            on_work("Alpha Series", None, "fan", "Zeta Series - c002.cbz"),
+        ],
+        "lexicographically smallest series name wins a loose-count tie"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [("Zeta Series - c001.cbz".to_owned(), "name".to_owned(), None)]
+    );
+    assert!(entry_of(&conn, "Zeta Series").is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_prefers_single_volume_bearing_series_over_larger_loose_count() {
+    let tree = crate::tests::tempdir("unanchored-copy-vol-wins");
+    write_unanchored_chapter(
+        tree.path(),
+        "raw/Small Vol Series/Small Vol Series v01.cbz",
+        160,
+        1,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "a/Small Vol Series/Small Vol Series - c050.cbz",
+        180,
+        2,
+    );
+    for (idx, chapter) in (50..=54).enumerate() {
+        write_unanchored_chapter(
+            tree.path(),
+            &format!("b/Big Loose Series/Big Loose Series - c{chapter:03}.cbz"),
+            160,
+            10 + idx as u32,
+        );
+    }
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(
+        &conn,
+        "Small Vol Series - c050.cbz",
+        "Big Loose Series - c050.cbz",
+    );
+    derive::derive(&conn).expect("derives volume-bearing merge");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work(
+                "Small Vol Series",
+                None,
+                "fan",
+                "Big Loose Series - c051.cbz"
+            ),
+            on_work(
+                "Small Vol Series",
+                None,
+                "fan",
+                "Big Loose Series - c052.cbz"
+            ),
+            on_work(
+                "Small Vol Series",
+                None,
+                "fan",
+                "Big Loose Series - c053.cbz"
+            ),
+            on_work(
+                "Small Vol Series",
+                None,
+                "fan",
+                "Big Loose Series - c054.cbz"
+            ),
+            on_work(
+                "Small Vol Series",
+                None,
+                "fan",
+                "Small Vol Series - c050.cbz"
+            ),
+            on_work(
+                "Small Vol Series",
+                Some(1.0),
+                "raw",
+                "Small Vol Series v01.cbz"
+            ),
+        ],
+        "single volume-bearing series wins over larger loose-only series"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [(
+            "Big Loose Series - c050.cbz".to_owned(),
+            "name".to_owned(),
+            None
+        )]
+    );
+    assert!(entry_of(&conn, "Big Loose Series").is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_two_volume_bearing_series_uses_strict_majority_and_skips_tie() {
+    // (a) Strict majority: Series A has 2 cross-origin linked chapters (one to B, one to C) vs B's 1.
+    let tree = crate::tests::tempdir("unanchored-copy-two-vol-majority");
+    write_unanchored_chapter(tree.path(), "raw/Series A/Series A v01.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "raw/Series B/Series B v01.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "a/Series A/Series A - c001.cbz", 180, 3);
+    write_unanchored_chapter(tree.path(), "a/Series A/Series A - c002.cbz", 180, 4);
+    write_unanchored_chapter(tree.path(), "b/Series B/Series B - c001.cbz", 160, 5);
+    write_unanchored_chapter(tree.path(), "c/Series C/Series C - c002.cbz", 160, 6);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "c", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Series A - c001.cbz", "Series B - c001.cbz");
+    link_copy(&conn, "Series A - c002.cbz", "Series C - c002.cbz");
+    derive::derive(&conn).expect("derives strict majority merge");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Series A", None, "fan", "Series A - c001.cbz"),
+            on_work("Series A", None, "fan", "Series A - c002.cbz"),
+            on_work("Series A", Some(1.0), "raw", "Series A v01.cbz"),
+            on_work("Series B", Some(1.0), "raw", "Series B v01.cbz"),
+        ],
+        "volume-bearing series with strict majority of cross-origin linked chapters wins"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [
+            ("Series B - c001.cbz".to_owned(), "name".to_owned(), None),
+            ("Series C - c002.cbz".to_owned(), "name".to_owned(), None),
+        ]
+    );
+    assert!(entry_of(&conn, "Series B").is_empty());
+    assert!(entry_of(&conn, "Series C").is_empty());
+
+    // (b) 1 vs 1 tie between two volume-bearing series skips the merge.
+    let tree = crate::tests::tempdir("unanchored-copy-two-vol-tie");
+    write_unanchored_chapter(tree.path(), "raw/Series A/Series A v01.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "raw/Series B/Series B v01.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "a/Series A/Series A - c001.cbz", 180, 3);
+    write_unanchored_chapter(tree.path(), "b/Series B/Series B - c001.cbz", 160, 4);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Series A - c001.cbz", "Series B - c001.cbz");
+    derive::derive(&conn).expect("derives tied volume-bearing component");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Series A", None, "fan", "Series A - c001.cbz"),
+            on_work("Series A", Some(1.0), "raw", "Series A v01.cbz"),
+            on_work("Series B", None, "fan", "Series B - c001.cbz"),
+            on_work("Series B", Some(1.0), "raw", "Series B v01.cbz"),
+        ],
+        "1 vs 1 tie between volume-bearing series moves nothing"
+    );
+    assert!(spares_found(&conn).is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_respects_rule_hold_and_skips_conflicting_rule_holds() {
+    // (a) Unique held_by_rule series wins even with fewer loose chapters.
+    let tree = crate::tests::tempdir("unanchored-copy-rule-wins");
+    write_unanchored_chapter(tree.path(), "a/Held Series/Held Series - c001.cbz", 180, 1);
+    write_unanchored_chapter(tree.path(), "b/Free Series/Free Series - c001.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "b/Free Series/Free Series - c002.cbz", 160, 3);
+    write_unanchored_chapter(tree.path(), "b/Free Series/Free Series - c003.cbz", 160, 4);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_a = shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_series)
+         VALUES (10, ?1, 'prefix', 'Held Series/Held Series - c001.cbz', 'path', 'Held Series')",
+        [root_a.id],
+    )
+    .expect("inserts literal series rule");
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Held Series - c001.cbz", "Free Series - c001.cbz");
+    derive::derive(&conn).expect("derives rule-held merge");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Held Series", None, "fan", "Free Series - c002.cbz"),
+            on_work("Held Series", None, "fan", "Free Series - c003.cbz"),
+            on_work("Held Series", None, "fan", "Held Series - c001.cbz"),
+        ],
+        "unique rule-held series wins even with fewer loose chapters"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [("Free Series - c001.cbz".to_owned(), "name".to_owned(), None)]
+    );
+    assert!(entry_of(&conn, "Free Series").is_empty());
+
+    // (b) Two origins carrying different held_by_rule series skip the merge.
+    let tree = crate::tests::tempdir("unanchored-copy-rule-conflict");
+    write_unanchored_chapter(tree.path(), "a/Held Alpha/Held Alpha - c001.cbz", 180, 1);
+    write_unanchored_chapter(tree.path(), "a/Held Alpha/Held Alpha - c002.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "b/Held Beta/Held Beta - c001.cbz", 160, 3);
+    write_unanchored_chapter(tree.path(), "b/Held Beta/Held Beta - c002.cbz", 160, 4);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_a = shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    let root_b = shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_series)
+         VALUES (10, ?1, 'prefix', 'Held Alpha/Held Alpha - c001.cbz', 'path', 'Held Alpha'),
+                (11, ?2, 'prefix', 'Held Beta/Held Beta - c001.cbz', 'path', 'Held Beta')",
+        rusqlite::params![root_a.id, root_b.id],
+    )
+    .expect("inserts conflicting literal series rules");
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Held Alpha - c001.cbz", "Held Beta - c001.cbz");
+    derive::derive(&conn).expect("derives conflicting rule-held component");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Held Alpha", None, "fan", "Held Alpha - c001.cbz"),
+            on_work("Held Alpha", None, "fan", "Held Alpha - c002.cbz"),
+            on_work("Held Beta", None, "fan", "Held Beta - c001.cbz"),
+            on_work("Held Beta", None, "fan", "Held Beta - c002.cbz"),
+        ],
+        "conflicting rule-held origins skip the merge including unheld siblings"
+    );
+    assert!(spares_found(&conn).is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_refuses_admin_held_source_and_destination_entries() {
+    // (a) Chapters in a series_id_hand entry never move and never act as magnets.
+    let tree = crate::tests::tempdir("unanchored-copy-admin-source");
+    write_unanchored_chapter(tree.path(), "a/Held Big/Held Big - c001.cbz", 180, 1);
+    write_unanchored_chapter(tree.path(), "a/Held Big/Held Big - c002.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "a/Held Big/Held Big - c003.cbz", 160, 3);
+    write_unanchored_chapter(
+        tree.path(),
+        "b/Unheld Small/Unheld Small - c001.cbz",
+        160,
+        4,
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    // Place Unheld Small in a different reaching library set so ("Held Big", "1,2")
+    // does not exist in held_addresses and only step 2's kept_by_hand check blocks pulling it.
+    shelved_in(&conn, tree.path(), "a", &["Lib1"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Lib1", "Lib2"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+    assert_eq!(
+        conn.execute(
+            "UPDATE work SET series_id_hand = series_id
+              WHERE chapter_entry = 1
+                AND series_id = (SELECT id FROM series WHERE sort_title = 'Held Big')",
+            [],
+        )
+        .expect("marks Held Big entry by hand"),
+        1
+    );
+    link_copy(&conn, "Held Big - c001.cbz", "Unheld Small - c001.cbz");
+    derive::derive(&conn).expect("derives with admin-held larger entry");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Held Big", None, "fan", "Held Big - c001.cbz"),
+            on_work("Held Big", None, "fan", "Held Big - c002.cbz"),
+            on_work("Held Big", None, "fan", "Held Big - c003.cbz"),
+            on_work("Unheld Small", None, "fan", "Unheld Small - c001.cbz"),
+        ],
+        "admin-held entry neither moves nor pulls another series into itself"
+    );
+    assert!(spares_found(&conn).is_empty());
+
+    // Admin-held smaller entry linked to a volume-bearing series must not move either.
+    let tree = crate::tests::tempdir("unanchored-copy-admin-source-vs-vol");
+    write_unanchored_chapter(tree.path(), "raw/Vol Series/Vol Series v01.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "a/Vol Series/Vol Series - c001.cbz", 180, 2);
+    write_unanchored_chapter(tree.path(), "b/Held Small/Held Small - c001.cbz", 160, 3);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    let root_b = shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+    assert_eq!(
+        conn.execute(
+            "UPDATE work SET series_id_hand = series_id
+              WHERE chapter_entry = 1
+                AND series_id = (SELECT id FROM series WHERE sort_title = 'Held Small')",
+            [],
+        )
+        .expect("marks Held Small entry by hand"),
+        1
+    );
+    // Add a chapter after marking the entry so it is absent from hands.series
+    // and only step 2's entry-level kept_by_hand guard keeps it from moving.
+    write_unanchored_chapter(tree.path(), "b/Held Small/Held Small - c002.cbz", 160, 4);
+    crate::scan::scan_root(&conn, &root_b).expect("scans new chapter into Held Small");
+    link_copy(&conn, "Vol Series - c001.cbz", "Held Small - c001.cbz");
+    derive::derive(&conn).expect("derives with admin-held smaller entry");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Held Small", None, "fan", "Held Small - c001.cbz"),
+            on_work("Held Small", None, "fan", "Held Small - c002.cbz"),
+            on_work("Vol Series", None, "fan", "Vol Series - c001.cbz"),
+            on_work("Vol Series", Some(1.0), "raw", "Vol Series v01.cbz"),
+        ],
+        "admin-held entry never moves its held or newly scanned chapters into a volume-bearing series"
+    );
+
+    // (b) Unheld chapters refuse to move into a destination chapter entry with series_id_hand IS NOT NULL.
+    let tree = crate::tests::tempdir("unanchored-copy-admin-dest");
+    write_unanchored_chapter(tree.path(), "a/Alpha/Alpha - c001.cbz", 180, 1);
+    write_unanchored_chapter(tree.path(), "a/Alpha/Alpha - c002.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "a/Alpha/Alpha - c003.cbz", 160, 3);
+    write_unanchored_chapter(tree.path(), "b/Beta/Beta - c001.cbz", 160, 4);
+    write_unanchored_chapter(tree.path(), "b/Alpha/Alpha - c099.cbz", 160, 5);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "a", &["Lib1"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Lib1", "Lib2"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    let lib1 = library_id_named(&conn, "Lib1");
+    let lib2 = library_id_named(&conn, "Lib2");
+    let both = format!("{lib1},{lib2}");
+    assert_eq!(
+        conn.execute(
+            "UPDATE work SET series_id_hand = series_id
+              WHERE chapter_entry = 1
+                AND entry_libraries = ?1
+                AND series_id = (SELECT id FROM series WHERE sort_title = 'Alpha')",
+            [&both],
+        )
+        .expect("marks Alpha's Lib1+Lib2 entry by hand"),
+        1
+    );
+    link_copy(&conn, "Alpha - c001.cbz", "Beta - c001.cbz");
+    derive::derive(&conn).expect("derives with admin-held destination entry");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Alpha", None, "fan", "Alpha - c001.cbz"),
+            on_work("Alpha", None, "fan", "Alpha - c002.cbz"),
+            on_work("Alpha", None, "fan", "Alpha - c003.cbz"),
+            on_work("Alpha", None, "fan", "Alpha - c099.cbz"),
+            on_work("Beta", None, "fan", "Beta - c001.cbz"),
+        ],
+        "unheld chapter refuses to move into an admin-held destination entry"
+    );
+    assert!(spares_found(&conn).is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_preserves_reaching_library_sets_per_directory() {
+    let tree = crate::tests::tempdir("unanchored-copy-reaching-libs");
+    write_unanchored_chapter(tree.path(), "a/Big Alpha/Big Alpha - c001.cbz", 180, 1);
+    write_unanchored_chapter(tree.path(), "a/Big Alpha/Big Alpha - c002.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "b/Small Beta/Small Beta - c001.cbz", 160, 3);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "a", &["Lib1"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Lib1", "Lib2"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    let lib1 = library_id_named(&conn, "Lib1");
+    let lib2 = library_id_named(&conn, "Lib2");
+    link_copy(&conn, "Big Alpha - c001.cbz", "Small Beta - c001.cbz");
+    derive::derive(&conn).expect("derives merge across library sets");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Big Alpha", None, "fan", "Big Alpha - c001.cbz"),
+            on_work("Big Alpha", None, "fan", "Big Alpha - c002.cbz"),
+            on_work("Big Alpha", None, "fan", "Small Beta - c001.cbz"),
+        ],
+        "both directories merge into Big Alpha"
+    );
+    assert_eq!(
+        entry_libraries_by_member(&conn),
+        vec![
+            ("Big Alpha - c001.cbz".to_owned(), Some(lib1.to_string())),
+            ("Big Alpha - c002.cbz".to_owned(), Some(lib1.to_string())),
+            (
+                "Small Beta - c001.cbz".to_owned(),
+                Some(format!("{lib1},{lib2}"))
+            ),
+        ],
+        "each directory lands in the entry addressed by its own reaching library set"
+    );
+    assert!(entry_of(&conn, "Small Beta").is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_ignores_intra_series_duplicate_dirs_in_volume_tie_break() {
+    let tree = crate::tests::tempdir("unanchored-copy-intra-series-vol-tie");
+    write_unanchored_chapter(tree.path(), "raw/Series A/Series A v01.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "raw/Series B/Series B v01.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "a1/Series A/Series A - c001 [A1].cbz", 180, 3);
+    write_unanchored_chapter(tree.path(), "a2/Series A/Series A - c001 [A2].cbz", 160, 4);
+    write_unanchored_chapter(tree.path(), "a1/Series A/Series A - c002.cbz", 180, 5);
+    write_unanchored_chapter(tree.path(), "b/Series B/Series B - c002.cbz", 160, 6);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a1", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "a2", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(
+        &conn,
+        "Series A - c001 [A1].cbz",
+        "Series A - c001 [A2].cbz",
+    );
+    link_copy(&conn, "Series A - c002.cbz", "Series B - c002.cbz");
+    derive::derive(&conn).expect("derives with intra-series duplicate directories");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Series A", None, "fan", "Series A - c001 [A1].cbz"),
+            on_work("Series A", None, "fan", "Series A - c002.cbz"),
+            on_work("Series A", Some(1.0), "raw", "Series A v01.cbz"),
+            on_work("Series B", None, "fan", "Series B - c002.cbz"),
+            on_work("Series B", Some(1.0), "raw", "Series B v01.cbz"),
+        ],
+        "intra-series duplicate directories must not break a 1-to-1 cross-series tie"
+    );
+    assert_eq!(
+        spares_found(&conn),
+        [(
+            "Series A - c001 [A2].cbz".to_owned(),
+            "name".to_owned(),
+            None
+        )],
+        "only Series A's intra-series c001 copy folds as a spare"
+    );
+}
+
+#[test]
+fn unanchored_copy_link_merges_into_lexicographically_later_larger_series() {
+    let tree = crate::tests::tempdir("unanchored-copy-zeta-larger");
+    write_unanchored_chapter(tree.path(), "a/Zeta Series/Zeta Series - c001.cbz", 180, 1);
+    write_unanchored_chapter(tree.path(), "a/Zeta Series/Zeta Series - c002.cbz", 160, 2);
+    write_unanchored_chapter(tree.path(), "a/Zeta Series/Zeta Series - c003.cbz", 160, 3);
+    write_unanchored_chapter(
+        tree.path(),
+        "b/Alpha Series/Alpha Series - c001.cbz",
+        160,
+        4,
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Zeta Series - c001.cbz", "Alpha Series - c001.cbz");
+    derive::derive(&conn).expect("derives merged into larger later-named series");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Zeta Series", None, "fan", "Zeta Series - c001.cbz"),
+            on_work("Zeta Series", None, "fan", "Zeta Series - c002.cbz"),
+            on_work("Zeta Series", None, "fan", "Zeta Series - c003.cbz"),
+        ],
+        "larger loose count must win over lexicographically earlier name"
+    );
+    assert!(entry_of(&conn, "Alpha Series").is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_ignores_volume_less_standalone_work() {
+    let tree = crate::tests::tempdir("unanchored-copy-volumeless-standalone");
+    write_unanchored_chapter(
+        tree.path(),
+        "raw/Alpha Series/Alpha Series (Oneshot).cbz",
+        160,
+        1,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "a/Alpha Series/Alpha Series - c001.cbz",
+        160,
+        2,
+    );
+    write_unanchored_chapter(tree.path(), "b/Zeta Series/Zeta Series - c001.cbz", 180, 3);
+    write_unanchored_chapter(tree.path(), "b/Zeta Series/Zeta Series - c002.cbz", 160, 4);
+    write_unanchored_chapter(tree.path(), "b/Zeta Series/Zeta Series - c003.cbz", 160, 5);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_raw = shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_series)
+         VALUES (10, ?1, 'prefix', 'Alpha Series/', 'path', 'Alpha Series')",
+        [root_raw.id],
+    )
+    .expect("gives the volume-less standalone work Alpha Series");
+    derive::derive(&conn).expect("initial derive");
+
+    let standalone_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work w
+               JOIN series s ON s.id = w.series_id
+              WHERE s.sort_title = 'Alpha Series'
+                AND w.chapter_entry = 0 AND w.volume IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("counts volume-less standalone work");
+    let works_dbg: Vec<(Option<String>, Option<f64>, bool)> = conn
+        .prepare(
+            "SELECT s.sort_title, w.volume, w.chapter_entry FROM work w
+               LEFT JOIN series s ON s.id = w.series_id ORDER BY 1, 2, 3",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .expect("debug works");
+    assert_eq!(
+        standalone_count, 1,
+        "fixture needs a volume-less non-entry work: {works_dbg:?}"
+    );
+
+    link_copy(&conn, "Alpha Series - c001.cbz", "Zeta Series - c001.cbz");
+    derive::derive(&conn).expect("derives with volume-less standalone work");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Alpha Series", None, "raw", "Alpha Series (Oneshot).cbz"),
+            on_work("Zeta Series", None, "fan", "Zeta Series - c001.cbz"),
+            on_work("Zeta Series", None, "fan", "Zeta Series - c002.cbz"),
+            on_work("Zeta Series", None, "fan", "Zeta Series - c003.cbz"),
+        ],
+        "a volume-less standalone work must not make Alpha Series volume-bearing"
+    );
+}
+
+#[test]
+fn unanchored_copy_link_counts_volume_less_standalone_with_volume_hand_as_volume_bearing() {
+    let tree = crate::tests::tempdir("unanchored-copy-volumeless-volume-hand");
+    write_unanchored_chapter(
+        tree.path(),
+        "raw/Alpha Series/Alpha Series (Oneshot).cbz",
+        160,
+        1,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "a/Alpha Series/Alpha Series - c001.cbz",
+        160,
+        2,
+    );
+    write_unanchored_chapter(tree.path(), "b/Zeta Series/Zeta Series - c001.cbz", 180, 3);
+    write_unanchored_chapter(tree.path(), "b/Zeta Series/Zeta Series - c002.cbz", 160, 4);
+    write_unanchored_chapter(tree.path(), "b/Zeta Series/Zeta Series - c003.cbz", 160, 5);
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_raw = shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_series)
+         VALUES (10, ?1, 'prefix', 'Alpha Series/', 'path', 'Alpha Series')",
+        [root_raw.id],
+    )
+    .expect("gives the volume-less standalone work Alpha Series");
+    derive::derive(&conn).expect("initial derive");
+
+    let standalone_id: i64 = conn
+        .query_row(
+            "SELECT w.id FROM work w
+               JOIN series s ON s.id = w.series_id
+              WHERE s.sort_title = 'Alpha Series'
+                AND w.chapter_entry = 0 AND w.volume IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("finds volume-less standalone work");
+    conn.execute(
+        "UPDATE work SET volume_hand = 1.0 WHERE id = ?1",
+        [standalone_id],
+    )
+    .expect("sets volume_hand on standalone work while leaving work.volume NULL");
+
+    link_copy(&conn, "Alpha Series - c001.cbz", "Zeta Series - c001.cbz");
+    derive::derive(&conn).expect("derives with volume_hand on volume-less standalone work");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Alpha Series", None, "fan", "Zeta Series - c001.cbz"),
+            on_work("Alpha Series", None, "fan", "Zeta Series - c002.cbz"),
+            on_work("Alpha Series", None, "fan", "Zeta Series - c003.cbz"),
+            on_work(
+                "Alpha Series",
+                Some(1.0),
+                "raw",
+                "Alpha Series (Oneshot).cbz"
+            ),
+        ],
+        "volume_hand on a volume-less standalone work must make Alpha Series volume-bearing"
+    );
+    assert!(entry_of(&conn, "Zeta Series").is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_merges_three_origins_sharing_one_copy_set() {
+    let tree = crate::tests::tempdir("unanchored-copy-three-origins");
+    write_unanchored_chapter(tree.path(), "a/Series One/Series One - c001.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "b/Series Two/Series Two - c001.cbz", 160, 2);
+    write_unanchored_chapter(
+        tree.path(),
+        "c/Series Three/Series Three - c001.cbz",
+        180,
+        3,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "c/Series Three/Series Three - c002.cbz",
+        160,
+        4,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "c/Series Three/Series Three - c003.cbz",
+        160,
+        5,
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "a", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Manga"], Some("fan"));
+    shelved_in(&conn, tree.path(), "c", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    link_copy(&conn, "Series One - c001.cbz", "Series Two - c001.cbz");
+    link_copy(&conn, "Series Two - c001.cbz", "Series Three - c001.cbz");
+    derive::derive(&conn).expect("derives three-origin copy set");
+
+    assert_eq!(
+        members_by_work(&conn),
+        [
+            on_work("Series Three", None, "fan", "Series Three - c001.cbz"),
+            on_work("Series Three", None, "fan", "Series Three - c002.cbz"),
+            on_work("Series Three", None, "fan", "Series Three - c003.cbz"),
+        ],
+        "all three origins sharing one copy set merge into Series Three"
+    );
+    assert!(entry_of(&conn, "Series One").is_empty());
+    assert!(entry_of(&conn, "Series Two").is_empty());
+}
+
+#[test]
+fn unanchored_copy_link_refuses_empty_admin_held_destination_address() {
+    let tree = crate::tests::tempdir("unanchored-copy-empty-held-dest");
+    write_unanchored_chapter(tree.path(), "raw/Held Dest/Held Dest v01.cbz", 160, 1);
+    write_unanchored_chapter(tree.path(), "a/Held Dest/Held Dest - c001.cbz", 180, 2);
+    write_unanchored_chapter(tree.path(), "a/Keeper/Keeper v01.cbz", 160, 5);
+    write_unanchored_chapter(
+        tree.path(),
+        "b/Held Dest/Held Dest - c001 [Lib2].cbz",
+        160,
+        3,
+    );
+    write_unanchored_chapter(
+        tree.path(),
+        "c/Unheld Source/Unheld Source - c001.cbz",
+        160,
+        4,
+    );
+
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Lib1", "Lib2", "Lib3"], None);
+    let root_a = shelved_in(&conn, tree.path(), "a", &["Lib1", "Lib3"], Some("fan"));
+    shelved_in(&conn, tree.path(), "b", &["Lib2", "Lib3"], Some("fan"));
+    shelved_in(&conn, tree.path(), "c", &["Lib1", "Lib3"], Some("fan"));
+    derive::derive(&conn).expect("initial derive");
+
+    let held_address = crate::chapter_entry::address(&[
+        library_id_named(&conn, "Lib1"),
+        library_id_named(&conn, "Lib3"),
+    ]);
+    assert_eq!(
+        conn.execute(
+            "UPDATE work SET series_id_hand = series_id
+              WHERE chapter_entry = 1
+                AND entry_libraries = ?1
+                AND series_id = (SELECT id FROM series WHERE sort_title = 'Held Dest')",
+            [&held_address],
+        )
+        .expect("holds Held Dest Lib1,Lib3 entry by hand"),
+        1
+    );
+    std::fs::remove_file(tree.path().join("a/Held Dest/Held Dest - c001.cbz"))
+        .expect("empties Held Dest Lib1 entry");
+    crate::scan::scan_root(&conn, &root_a).expect("rescans emptied root");
+    link_copy(
+        &conn,
+        "Held Dest - c001 [Lib2].cbz",
+        "Unheld Source - c001.cbz",
+    );
+    derive::derive(&conn).expect("derives with empty admin-held destination address");
+
+    let live_members: Vec<(String, Option<f64>, String, String)> = conn
+        .prepare(
+            "SELECT s.sort_title, w.volume, e.key, m.path FROM member m
+               JOIN edition e ON e.id = m.edition_id
+               JOIN work w ON w.id = e.work_id
+               JOIN series s ON s.id = w.series_id
+              WHERE w.missing_since IS NULL
+              ORDER BY 1, 2, 3, 4",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                let path: String = r.get(3)?;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    super::super::chapter_tests::file_name(&path),
+                ))
+            })?
+            .collect()
+        })
+        .expect("lists live members");
+    assert_eq!(
+        live_members,
+        [
+            on_work("Held Dest", None, "fan", "Held Dest - c001 [Lib2].cbz"),
+            on_work("Held Dest", Some(1.0), "raw", "Held Dest v01.cbz"),
+            on_work("Keeper", Some(1.0), "fan", "Keeper v01.cbz"),
+            on_work("Unheld Source", None, "fan", "Unheld Source - c001.cbz"),
+        ],
+        "held_addresses alone must block moving into an emptied admin-held destination entry"
+    );
+}
+
+#[test]
+fn candidate_place_fallback_treats_integer_chapter_as_plain_not_extra() {
+    let candidate = |chapter: f64| super::super::Candidate {
+        path: String::new(),
+        rel_path: String::new(),
+        root_id: 1,
+        sha256: String::new(),
+        pages: 1,
+        format: taiyaku_read::Format::Zip,
+        chapter: Some(chapter),
+        place: None,
+        layout: None,
+        part: None,
+        title: None,
+        kind: None,
+        language: None,
+        copies: Vec::new(),
+        spares: Vec::new(),
+        frozen: false,
+        held_by_rule: false,
+        volume_hint: None,
+        joined_by: None,
+    };
+    assert_eq!(
+        super::candidate_place(&candidate(12.0)),
+        Some(Place::Numbered {
+            number: 12.0,
+            extra: false,
+        })
+    );
+    assert_eq!(
+        super::candidate_place(&candidate(12.5)),
+        Some(Place::Numbered {
+            number: 12.5,
+            extra: true,
+        })
     );
 }

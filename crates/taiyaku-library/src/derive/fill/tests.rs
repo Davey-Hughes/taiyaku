@@ -6815,3 +6815,68 @@ fn an_early_pass_writes_no_chapter_placement() {
         "the full derive placed c001 in v01, as its spare by name"
     );
 }
+
+#[test]
+fn an_early_pass_writes_between_volume_work_when_unrelated_entry_waits() {
+    let tree = crate::tests::tempdir("fill-early-between-unrelated-entry");
+    write_archive(&tree.path().join("raw/S/S - v14.cbz"), 4);
+    write_archive(&tree.path().join("fan/S/S - c100.cbz"), 2);
+    write_archive(&tree.path().join("fan/S/S - c100.5.cbz"), 2);
+    write_archive(&tree.path().join("fan/T/T - c001.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let raw = super::super::chapter_tests::shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    let fan =
+        super::super::chapter_tests::shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    hash_now(&conn, &raw, "S/S - v14.cbz");
+    hash_now(&conn, &fan, "S/S - c100.cbz");
+    hash_now(&conn, &fan, "S/S - c100.5.cbz");
+    let sha = |rel: &str| -> String {
+        conn.query_row(
+            "SELECT sha256 FROM scan_entry WHERE rel_path = ?1",
+            [rel],
+            |r| r.get(0),
+        )
+        .expect(rel)
+    };
+    let (c100, v14) = (sha("S/S - c100.cbz"), sha("S/S - v14.cbz"));
+    crate::chapter_matches::store(
+        &conn,
+        &c100,
+        &[crate::chapter_matches::NewChapterPair {
+            kind: crate::chapter_matches::Kind::Volume,
+            chapter: c100.clone(),
+            other: v14.clone(),
+            c: 0.9,
+            long_paired: 10,
+            span: 10,
+            chapter_slots: 10,
+            other_slots: 30,
+            chapter_pages: 2,
+            other_pages: 4,
+            floor: None,
+            runs: Vec::new(),
+            volume_pages: None,
+        }],
+        &[v14.as_str()],
+        &crate::chapter_matches::ChapterMark {
+            reading: None,
+            volumes: "volumes".to_owned(),
+            libraries: None,
+            fingerprint_version: 1,
+            scorer_version: 1,
+        },
+    )
+    .expect("stores volume pair");
+    // Leave T's chapter unhashed while S's between-volume extra is ready.
+    let _outcome = pass(&conn);
+
+    let written_between: i64 = scalar(
+        &conn,
+        "SELECT COUNT(*) FROM work WHERE between_volume IS NOT NULL",
+    );
+    assert_eq!(
+        written_between, 1,
+        "a waiting entry in an unrelated series T must not defer S's between-volume work"
+    );
+}

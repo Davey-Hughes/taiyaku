@@ -1191,7 +1191,7 @@ fn placement_from_json(body: &serde_json::Value) -> Result<(String, f64), String
 }
 
 /// `Ok` when `sha256` is held by a member or spare marked as a chapter or
-/// sitting in a chapter entry.
+/// sitting in a chapter entry or between-volume work.
 fn known_chapter(conn: &rusqlite::Connection, sha256: &str) -> Result<(), NoAnswer> {
     let present: bool = conn
         .query_row(
@@ -1200,13 +1200,13 @@ fn known_chapter(conn: &rusqlite::Connection, sha256: &str) -> Result<(), NoAnsw
                    JOIN edition e ON e.id = m.edition_id
                    JOIN work w ON w.id = e.work_id
                   WHERE m.sha256 = ?1
-                    AND (m.copy_chapter = 1 OR w.chapter_entry = 1)
+                    AND (m.copy_chapter = 1 OR w.chapter_entry = 1 OR w.between_volume IS NOT NULL)
                  UNION ALL
                  SELECT 1 FROM spare s
                    JOIN edition e ON e.id = s.edition_id
                    JOIN work w ON w.id = e.work_id
                   WHERE s.sha256 = ?1
-                    AND (s.copy_chapter = 1 OR w.chapter_entry = 1)
+                    AND (s.copy_chapter = 1 OR w.chapter_entry = 1 OR w.between_volume IS NOT NULL)
              )",
             [sha256],
             |r| r.get(0),
@@ -1220,7 +1220,8 @@ fn known_chapter(conn: &rusqlite::Connection, sha256: &str) -> Result<(), NoAnsw
 }
 
 /// Validate `(series, volume)` resolves to an existing single-volume work
-/// (`volume_end IS NULL AND chapter_entry = 0`), honoring `volume_hand`.
+/// (`volume_end IS NULL AND chapter_entry = 0 AND between_volume IS NULL`),
+/// honoring `volume_hand`.
 fn validate_target_volume(
     conn: &rusqlite::Connection,
     series: &str,
@@ -1236,6 +1237,7 @@ fn validate_target_volume(
                    JOIN series s ON s.id = w.series_id
                   WHERE s.sort_title = ?1
                     AND w.chapter_entry = 0
+                    AND w.between_volume IS NULL
                     AND w.missing_since IS NULL
                     AND w.volume_end IS NULL
                     AND COALESCE(w.volume_hand, w.volume) = ?2
@@ -1256,6 +1258,7 @@ fn validate_target_volume(
                    JOIN series s ON s.id = w.series_id
                   WHERE s.sort_title = ?1
                     AND w.chapter_entry = 0
+                    AND w.between_volume IS NULL
                     AND w.missing_since IS NULL
                     AND w.volume_end IS NOT NULL
                     AND COALESCE(w.volume_hand, w.volume) IS NOT NULL

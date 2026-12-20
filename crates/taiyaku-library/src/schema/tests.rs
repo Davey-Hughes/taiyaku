@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_three() {
-    assert_eq!(SCHEMA_VERSION, 53);
+fn the_schema_version_is_fifty_four() {
+    assert_eq!(SCHEMA_VERSION, 54);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -6521,5 +6521,78 @@ fn progress_clear_cascades_on_work_and_user_delete() {
         )
         .is_empty(),
         "deleting user cascades to progress_clear"
+    );
+}
+
+#[test]
+fn migration_54_adds_between_volume_columns_and_address_index() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..53]).expect("migrates to 53");
+    conn.execute(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 's-vol-1', 'S Vol. 1', 'rtl', 'en')",
+        [],
+    )
+    .expect("seeds a schema-53 work row");
+
+    migrate_with(&conn, &MIGRATIONS[..54]).expect("migrates to 54");
+
+    assert_eq!(version(&conn), Ok(54));
+    let work_columns = columns_of(&conn, "work");
+    for col in [
+        "between_volume",
+        "between_side",
+        "between_order",
+        "between_extra",
+        "between_end",
+    ] {
+        assert!(
+            work_columns.iter().any(|c| c == col),
+            "work columns should include {col}: {work_columns:?}"
+        );
+    }
+
+    let row: (Option<f64>, Option<i64>, Option<f64>, i64, Option<f64>) = conn
+        .query_row(
+            "SELECT between_volume, between_side, between_order, between_extra, between_end
+               FROM work WHERE id = 7",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("reads seeded work row");
+    assert_eq!(row, (None, None, None, 0, None));
+
+    for valid in [
+        "UPDATE work SET between_side = -1 WHERE id = 7",
+        "UPDATE work SET between_side = 1 WHERE id = 7",
+        "UPDATE work SET between_side = NULL WHERE id = 7",
+    ] {
+        conn.execute(valid, []).expect(valid);
+    }
+    for invalid in [
+        "UPDATE work SET between_side = 0 WHERE id = 7",
+        "UPDATE work SET between_side = 2 WHERE id = 7",
+    ] {
+        conn.execute(invalid, [])
+            .expect_err("CHECK refuses between_side values other than -1 and 1");
+    }
+
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'work'
+                AND name = 'work_between_address'"
+        ),
+        [[r#"Text("work_between_address")"#]]
     );
 }

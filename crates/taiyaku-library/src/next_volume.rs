@@ -1,13 +1,15 @@
 //! The item Continue offers once a series' furthest-read volume is finished
 //! (O809): the next volume, or after the last one the chapter entry.
 //!
-//! A series' **furthest read** is its positioned work with the greatest last
-//! volume (`volume_end`, else `volume`), a tie going to the later in series
-//! order. Only when that work is finished does the series have a next: the
-//! first work in series order whose `volume` is above that last volume. So a
-//! skipped volume stays skipped, and a range counts as every volume it holds.
-//! A next volume holds no position, since its volume is above every
-//! positioned work's last.
+//! A series' **furthest read** is its positioned work with the greatest
+//! [`SERIES_ORDER`] position (a regular volume using `volume_end`, else
+//! `volume`, at `side = 0`; a between-volume work using its `between_*`
+//! columns), a tie going to the later in series order. Only when that work is
+//! finished does the series have a next: the first work in series order whose
+//! starting position is strictly above that furthest position. So a skipped
+//! volume stays skipped, and a range counts as every volume it holds. A next
+//! work holds no position, since its start is above every positioned work's
+//! furthest.
 //!
 //! **A chapter entry is next where no volume lies above**, and only while
 //! the reader holds no position on any of the series' entries: one they hold
@@ -25,8 +27,9 @@
 //! as a series' newest read: present, and holding an edition its grant shows.
 //! The grant is the account's, never a listing's library: what the reader has
 //! read is about the reader, and the page decides only whether the card shows.
-//! A work with no volume dates its series without being eligible as its
-//! furthest read or next.
+//! Between-volume works participate in series order alongside numbered
+//! volumes; a work with neither dates its series without being eligible as
+//! its furthest read or next.
 //!
 //! The two statements that list works return them in [`SERIES_ORDER`], so a
 //! tie, "the first above" and the entry's place after every volume are read
@@ -34,6 +37,7 @@
 
 // Imported rather than written inline, so that a `cargo-mutants` body
 // replacement naming `BTreeMap::new()` compiles (see `browse`'s imports).
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, ToSql};
@@ -79,11 +83,85 @@ pub(crate) fn next_volumes(
     first_above(conn, account, waiting)
 }
 
-/// A series whose furthest read is finished: that work's last volume, the
-/// series' newest read, and whether the reader holds a position on any of its
-/// chapter entries.
+/// A work's position in [`SERIES_ORDER`], without `volume_end` or `id`.
+///
+/// Regular volumes sit at `side = 0` with empty between-volume fields;
+/// between-volume works sit at `side = -1` (before) or `+1` (after) their
+/// anchor volume. `None < Some` matches SQLite's NULL-first ordering.
+#[derive(Clone, Copy, Debug)]
+struct SeriesPos {
+    volume: f64,
+    side: i8,
+    order: Option<f64>,
+    extra: bool,
+    end: Option<f64>,
+}
+
+impl SeriesPos {
+    fn volume(volume: f64) -> Self {
+        Self {
+            volume,
+            side: 0,
+            order: None,
+            extra: false,
+            end: None,
+        }
+    }
+}
+
+fn cmp_opt_f64(a: Option<f64>, b: Option<f64>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(x), Some(y)) => x.total_cmp(&y),
+    }
+}
+
+impl PartialEq for SeriesPos {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SeriesPos {}
+
+impl PartialOrd for SeriesPos {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SeriesPos {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.volume
+            .total_cmp(&other.volume)
+            .then_with(|| self.side.cmp(&other.side))
+            .then_with(|| cmp_opt_f64(self.order, other.order))
+            .then_with(|| self.extra.cmp(&other.extra))
+            .then_with(|| cmp_opt_f64(self.end, other.end))
+    }
+}
+
+/// Reads the five `between_*` columns starting at `start` into a [`SeriesPos`].
+fn between_pos(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Option<SeriesPos>> {
+    let Some(volume) = row.get::<_, Option<f64>>(start)? else {
+        return Ok(None);
+    };
+    Ok(Some(SeriesPos {
+        volume,
+        side: row.get::<_, Option<i8>>(start + 1)?.unwrap_or(0),
+        order: row.get(start + 2)?,
+        extra: row.get(start + 3)?,
+        end: row.get(start + 4)?,
+    }))
+}
+
+/// A series whose furthest read is finished: that work's furthest position,
+/// the series' newest read, and whether the reader holds a position on any of
+/// its chapter entries.
 struct Waiting {
-    last: f64,
+    furthest: SeriesPos,
     read_at: String,
     in_an_entry: bool,
 }
@@ -94,8 +172,8 @@ struct Waiting {
 struct SeriesRead {
     /// The series' newest read.
     read_at: String,
-    /// The furthest read so far, as (work id, last volume).
-    furthest: Option<(i64, f64)>,
+    /// The furthest read so far, as (work id, position).
+    furthest: Option<(i64, SeriesPos)>,
     /// Whether one of the series' chapter entries is positioned.
     in_an_entry: bool,
 }
@@ -121,7 +199,8 @@ fn waiting_series(
 ) -> Result<BTreeMap<i64, Waiting>, String> {
     let works: Vec<i64> = newest.keys().copied().collect();
     let sql = format!(
-        "SELECT w.id, w.series_id, w.volume, w.volume_end, w.chapter_entry
+        "SELECT w.id, w.series_id, w.volume, w.volume_end, w.chapter_entry,
+                w.between_volume, w.between_side, w.between_order, w.between_extra, w.between_end
            FROM work w
           WHERE w.series_id IS NOT NULL AND w.id IN ({}) AND {}
           ORDER BY w.series_id, {SERIES_ORDER}",
@@ -135,19 +214,30 @@ fn waiting_series(
         prepare(conn, &sql).map_err(|e| format!("preparing the positioned works: {e}"))?;
     let rows = stmt
         .query_map(params.as_slice(), |row| {
+            let volume = row.get::<_, Option<f64>>(2)?;
+            let volume_end = row.get::<_, Option<f64>>(3)?;
+            let chapter_entry = row.get::<_, bool>(4)?;
+            // A hand-numbered entry still contributes only its reading time.
+            let pos = if chapter_entry {
+                None
+            } else if let Some(mut pos) = between_pos(row, 5)? {
+                pos.volume = volume_end.or(volume).unwrap_or(pos.volume);
+                Some(pos)
+            } else {
+                volume.map(|volume| SeriesPos::volume(volume_end.unwrap_or(volume)))
+            };
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, Option<f64>>(2)?,
-                row.get::<_, Option<f64>>(3)?,
-                row.get::<_, bool>(4)?,
+                chapter_entry,
+                pos,
             ))
         })
         .map_err(|e| format!("listing the positioned works: {e}"))?;
 
     let mut series: BTreeMap<i64, SeriesRead> = BTreeMap::new();
     for row in rows {
-        let (work_id, series_id, volume, volume_end, chapter_entry) =
+        let (work_id, series_id, chapter_entry, pos) =
             row.map_err(|e| format!("reading the positioned works: {e}"))?;
         let SeriesRead {
             read_at,
@@ -161,15 +251,14 @@ fn waiting_series(
         }
         if chapter_entry {
             *in_an_entry = true;
+            continue;
         }
-        // A hand-numbered entry still contributes only its reading time.
-        let Some(volume) = volume.filter(|_| !chapter_entry) else {
+        let Some(pos) = pos else {
             continue;
         };
-        let last = volume_end.unwrap_or(volume);
         // `>=` over rows in series order, so a tie goes to the later work.
-        if furthest.is_none_or(|(_, best)| last >= best) {
-            *furthest = Some((work_id, last));
+        if furthest.is_none_or(|(_, best)| pos >= best) {
+            *furthest = Some((work_id, pos));
         }
     }
     Ok(series
@@ -180,11 +269,11 @@ fn waiting_series(
                 furthest,
                 in_an_entry,
             } = read;
-            let (work_id, last) = furthest?;
+            let (work_id, furthest) = furthest?;
             finished.contains(&work_id).then_some((
                 series_id,
                 Waiting {
-                    last,
+                    furthest,
                     read_at,
                     in_an_entry,
                 },
@@ -194,12 +283,12 @@ fn waiting_series(
 }
 
 /// Each waiting series' next, by series id: its first work in series order
-/// whose volume is above its furthest read's last, else its first chapter
+/// whose starting position is above its furthest read, else its first chapter
 /// entry, where the reader holds a position on none of its entries.
 ///
 /// The entry is read off the same order: [`SERIES_ORDER`] lists it after
-/// every volume, so a series still waiting at its entry's row has no volume
-/// above its last.
+/// every volume and between-volume work, so a series still waiting at its
+/// entry's row has none above its furthest read.
 fn first_above(
     conn: &Connection,
     account: &Access,
@@ -207,10 +296,12 @@ fn first_above(
 ) -> Result<Vec<Next>, String> {
     let series: Vec<i64> = waiting.keys().copied().collect();
     let sql = format!(
-        "SELECT w.id, w.series_id, w.volume, w.chapter_entry, datetime(w.imported)
+        "SELECT w.id, w.series_id, w.volume, w.chapter_entry, datetime(w.imported),
+                w.between_volume, w.between_side, w.between_order, w.between_extra, w.between_end
            FROM work w
           WHERE w.series_id IN ({})
-            AND (w.chapter_entry = 1 OR w.volume IS NOT NULL) AND {}
+            AND (w.chapter_entry = 1 OR w.volume IS NOT NULL OR w.between_volume IS NOT NULL)
+            AND {}
           ORDER BY w.series_id, {SERIES_ORDER}",
         holes(series.len()),
         exists_for(account)
@@ -221,13 +312,23 @@ fn first_above(
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the next volumes: {e}"))?;
     let rows = stmt
         .query_map(params.as_slice(), |row| {
+            let volume = row.get::<_, Option<f64>>(2)?;
+            let chapter_entry = row.get::<_, bool>(3)?;
+            let start = if chapter_entry {
+                None
+            } else if let Some(mut pos) = between_pos(row, 5)? {
+                pos.volume = volume.unwrap_or(pos.volume);
+                Some(pos)
+            } else {
+                volume.map(SeriesPos::volume)
+            };
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, Option<f64>>(2)?,
-                row.get::<_, bool>(3)?,
+                chapter_entry,
                 // NULL when `datetime` cannot read the time: the earliest.
                 row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                start,
             ))
         })
         .map_err(|e| format!("listing the next volumes: {e}"))?;
@@ -237,7 +338,7 @@ fn first_above(
     // read, dated once all are known so one statement reads every arrival.
     let mut entries = Vec::new();
     for row in rows {
-        let (work_id, series_id, volume, chapter_entry, imported) =
+        let (work_id, series_id, chapter_entry, imported, start) =
             row.map_err(|e| format!("reading the next volumes: {e}"))?;
         let Some(at) = waiting.get(&series_id) else {
             continue;
@@ -246,7 +347,7 @@ fn first_above(
         let qualifies = if chapter_entry {
             !at.in_an_entry
         } else {
-            volume.is_some_and(|volume| volume > at.last)
+            start.is_some_and(|pos| pos > at.furthest)
         };
         // A series leaves `waiting` once named, so only its first row that
         // qualifies is taken.

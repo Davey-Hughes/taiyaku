@@ -71,7 +71,7 @@ pub(crate) fn place_in(file_name: &str, series: Option<&str>, declared: Option<f
 /// chapter last, since nothing says where it falls. Ties go by
 /// `natural_cmp` of the paths so that two derives give one order.
 pub(crate) fn place_order(a: &Place, a_rel_path: &str, b: &Place, b_rel_path: &str) -> Ordering {
-    match (position(a), position(b)) {
+    match (place_position(a), place_position(b)) {
         (Some((x, x_rank)), Some((y, y_rank))) => x.total_cmp(&y).then(x_rank.cmp(&y_rank)),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
@@ -82,11 +82,25 @@ pub(crate) fn place_order(a: &Place, a_rel_path: &str, b: &Place, b_rel_path: &s
 
 /// The number a place sits at and its rank among the places at that number;
 /// `None` for a numberless chapter.
-fn position(place: &Place) -> Option<(f64, u8)> {
+pub(crate) fn place_position(place: &Place) -> Option<(f64, u8)> {
     match *place {
         Place::Numbered { number, extra } => Some((number, u8::from(extra))),
         Place::Range { first, .. } => Some((first, 2)),
         Place::Numberless => None,
+    }
+}
+
+/// Title for a between-volume work (`Extra N` for an extra, `Chapters N–M`
+/// for a range); plain single chapters and numberless chapters do not form
+/// between-volume works.
+pub(crate) fn between_title(place: &Place) -> Option<String> {
+    match *place {
+        Place::Numbered {
+            number,
+            extra: true,
+        } => Some(format!("Extra {number}")),
+        Place::Range { first, last } => Some(format!("Chapters {first}–{last}")),
+        Place::Numbered { extra: false, .. } | Place::Numberless => None,
     }
 }
 

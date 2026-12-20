@@ -804,8 +804,8 @@ fn aligned_clause(access: &Access, account: &Access) -> String {
 /// [`series`] and [`cover_target`] share this order so the grid and `307`
 /// agree for one grant. Among editions with a visible member, the hand-set
 /// work ranks first, then editions with art: a custom cover or a first paged
-/// visible member that is not a known-coverless EPUB. [`SERIES_ORDER`] then
-/// keeps the chapter entry behind the other works.
+/// visible member that is not a known-coverless EPUB, then regular volumes
+/// before chapter entries and between-volume works, then [`SERIES_ORDER`].
 ///
 /// Within the work, an edition holding no chapter comes before key order, so
 /// a chapter joined to a volume by name never stands for the volume's own
@@ -837,6 +837,7 @@ fn cover_edition(access: &Access) -> String {
                                        ORDER BY fm.ordinal
                                         LIMIT 1), 1)
                    END,
+                   (w.chapter_entry = 1 OR w.between_volume IS NOT NULL),
                    {SERIES_ORDER},
                    EXISTS (SELECT 1 FROM member cm
                             WHERE cm.edition_id = e.id AND cm.copy_chapter = 1),
@@ -1918,13 +1919,24 @@ pub(crate) fn opening_editions(
 }
 
 /// Sort the chapter entry last, since its missing volume would sort it first.
-/// A range follows the volume it starts at, even if it was written first.
+/// Between-volume works share their anchor volume's number and sort before
+/// (`between_side = -1`) or after (`+1`) it, keeping real half-volumes between
+/// anchors. A range follows the volume it starts at, even if it was written
+/// first.
 ///
 /// **The one spelling:** [`one_series`] lists a series in it, [`cover_edition`]
 /// falls back to its first work, and [`crate::next_volume`] takes Continue's
 /// next volume from it.
-pub(crate) const SERIES_ORDER: &str =
-    "w.chapter_entry, w.volume, w.volume_end IS NOT NULL, w.volume_end, w.id";
+pub(crate) const SERIES_ORDER: &str = "\
+    w.chapter_entry, \
+    COALESCE(w.volume, w.between_volume), \
+    COALESCE(w.between_side, 0), \
+    w.between_order, \
+    w.between_extra, \
+    w.between_end, \
+    w.volume_end IS NOT NULL, \
+    w.volume_end, \
+    w.id";
 
 /// One work by slug, or `None` if this caller cannot see it.
 ///

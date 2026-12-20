@@ -8169,3 +8169,134 @@ fn a_group_with_no_visible_library_narrows_to_nothing() {
         "the group of 80 has a scope for an account that sees 80"
     );
 }
+
+#[test]
+fn one_series_orders_between_volume_extras_and_ranges_around_real_half_volumes() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Ordered Series');
+         INSERT INTO work (
+             id, series_id, volume, chapter_entry,
+             between_volume, between_side, between_order, between_extra, between_end,
+             content_key, slug, title, reading, hub
+         ) VALUES
+             (1, 1, NULL, 1, NULL, NULL, NULL, 0, NULL, 'ck-entry', 's-entry', 'Chapter entry', 'ltr', 'raw'),
+             (2, 1, 2.0,  0, NULL, NULL, NULL, 0, NULL, 'ck-v2',    's-v2',    'Vol 2',         'ltr', 'raw'),
+             (3, 1, 1.5,  0, NULL, NULL, NULL, 0, NULL, 'ck-v15',   's-v15',   'Vol 1.5',       'ltr', 'raw'),
+             (4, 1, NULL, 0, 1.0,  1,    8.0,  0, 10.0, 'ck-ch8',   's-ch8',   'Chapters 8-10', 'ltr', 'raw'),
+             (5, 1, NULL, 0, 1.0,  1,    7.5,  1, NULL, 'ck-e75',   's-e75',   'Extra 7.5',     'ltr', 'raw'),
+             (6, 1, 1.0,  0, NULL, NULL, NULL, 0, NULL, 'ck-v1',    's-v1',    'Vol 1',         'ltr', 'raw'),
+             (7, 1, NULL, 0, 1.0, -1,    0.1,  1, NULL, 'ck-e01',   's-e01',   'Extra 0.1',     'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label) VALUES
+             (1, 1, 'raw', 'raw'),
+             (2, 2, 'raw', 'raw'),
+             (3, 3, 'raw', 'raw'),
+             (4, 4, 'raw', 'raw'),
+             (5, 5, 'raw', 'raw'),
+             (6, 6, 'raw', 'raw'),
+             (7, 7, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id) VALUES
+             (1, 1, 0, '/library/entry.cbz', 'sha-1', 2, 1),
+             (2, 2, 0, '/library/v2.cbz',    'sha-2', 2, 1),
+             (3, 3, 0, '/library/v15.cbz',   'sha-3', 2, 1),
+             (4, 4, 0, '/library/ch8.cbz',   'sha-4', 2, 1),
+             (5, 5, 0, '/library/e75.cbz',   'sha-5', 2, 1),
+             (6, 6, 0, '/library/v1.cbz',    'sha-6', 2, 1),
+             (7, 7, 0, '/library/e01.cbz',   'sha-7', 2, 1);",
+    )
+    .expect("seeding");
+
+    let (_, works) = one_series(&conn, &Access::Every, 1, 1, None)
+        .expect("one_series")
+        .expect("series exists");
+    let titles: Vec<&str> = works.iter().map(|w| w.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Extra 0.1",
+            "Vol 1",
+            "Extra 7.5",
+            "Chapters 8-10",
+            "Vol 1.5",
+            "Vol 2",
+            "Chapter entry",
+        ]
+    );
+}
+
+#[test]
+fn series_cover_never_picks_before_v1_or_between_volume_extra_while_volume_can() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/extras'), (2, '/volumes');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Cover Series');
+         INSERT INTO work (
+             id, series_id, volume, chapter_entry,
+             between_volume, between_side, between_order, between_extra, between_end,
+             content_key, slug, title, reading, hub
+         ) VALUES
+             (1, 1, NULL, 0, 1.0, -1, 0.1, 1, NULL, 'ck-e01', 'c-e01', 'Extra 0.1', 'ltr', 'raw'),
+             (2, 1, NULL, 0, 1.0,  1, 7.5, 1, NULL, 'ck-e75', 'c-e75', 'Extra 7.5', 'ltr', 'raw'),
+             (3, 1, 1.0,  0, NULL, NULL, NULL, 0, NULL, 'ck-v1', 'c-v1', 'Vol 1', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label) VALUES
+             (1, 1, 'raw', 'raw'),
+             (2, 2, 'raw', 'raw'),
+             (3, 3, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id) VALUES
+             (1, 1, 0, '/extras/e01.cbz',  'sha-e01', 2, 1),
+             (2, 2, 0, '/extras/e75.cbz',  'sha-e75', 2, 1),
+             (3, 3, 0, '/volumes/v1.cbz',  'sha-v1',  2, 2);",
+    )
+    .expect("seeding");
+
+    assert_grid_covers(&conn, &Access::Every, &[(1, Some((3, "raw")))]);
+    assert_grid_covers(&conn, &Access::roots(vec![1]), &[(1, Some((1, "raw")))]);
+
+    conn.execute(
+        "UPDATE work SET missing_since = datetime('now') WHERE id = 3",
+        [],
+    )
+    .expect("marks Vol 1 missing");
+    assert_grid_covers(&conn, &Access::Every, &[(1, Some((1, "raw")))]);
+
+    conn.execute("UPDATE work SET missing_since = NULL WHERE id = 3", [])
+        .expect("restores Vol 1");
+    hand_set_cover(&conn, 1, 1);
+    assert_grid_covers(&conn, &Access::Every, &[(1, Some((1, "raw")))]);
+}
+
+#[test]
+fn one_series_breaks_equal_between_order_ties_by_extra_then_end() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Tie Series');
+         INSERT INTO work (
+             id, series_id, volume, chapter_entry,
+             between_volume, between_side, between_order, between_extra, between_end,
+             content_key, slug, title, reading, hub
+         ) VALUES
+             (1, 1, NULL, 0, 1.0, 1, 8.0, 1, NULL, 'ck-extra', 't-extra', 'Extra 8',        'ltr', 'raw'),
+             (2, 1, NULL, 0, 1.0, 1, 8.0, 0, 12.0, 'ck-r12',   't-r12',   'Chapters 8-12',  'ltr', 'raw'),
+             (3, 1, NULL, 0, 1.0, 1, 8.0, 0, 10.0, 'ck-r10',   't-r10',   'Chapters 8-10',  'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label) VALUES
+             (1, 1, 'raw', 'raw'),
+             (2, 2, 'raw', 'raw'),
+             (3, 3, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id) VALUES
+             (1, 1, 0, '/library/extra.cbz', 'sha-e',  2, 1),
+             (2, 2, 0, '/library/r12.cbz',   'sha-12', 2, 1),
+             (3, 3, 0, '/library/r10.cbz',   'sha-10', 2, 1);",
+    )
+    .expect("seeding");
+
+    let (_, works) = one_series(&conn, &Access::Every, 1, 1, None)
+        .expect("one_series")
+        .expect("series exists");
+    let titles: Vec<&str> = works.iter().map(|w| w.title.as_str()).collect();
+    assert_eq!(titles, ["Chapters 8-10", "Chapters 8-12", "Extra 8"]);
+}

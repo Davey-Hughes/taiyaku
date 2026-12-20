@@ -623,35 +623,46 @@ fn unique_slug(conn: &Connection, title: &str) -> Result<String, String> {
 /// set by hand are there, and nowhere else. The row's own slug is not counted
 /// as taken, since it is the one being replaced.
 pub(crate) fn mint_slug(conn: &Connection, work_id: i64) -> Result<String, String> {
-    mint_slug_with_end(conn, work_id, "volume_end", "chapter_entry")
+    mint_slug_with_end(
+        conn,
+        work_id,
+        "volume_end",
+        "chapter_entry",
+        "between_volume IS NOT NULL",
+    )
 }
 
 /// [`mint_slug`] for migration 23's re-make, which runs before migration 34
-/// adds `work.volume_end` and migration 40 `work.chapter_entry`: reading
-/// either column there fails the migration, and no work has a range or is an
-/// entry yet.
+/// adds `work.volume_end`, migration 40 `work.chapter_entry`, and migration 52
+/// `work.between_volume`: reading any of those columns there fails the
+/// migration, and no work has a range, is an entry, or sits between volumes.
 pub(crate) fn mint_slug_before_ranges(conn: &Connection, work_id: i64) -> Result<String, String> {
-    mint_slug_with_end(conn, work_id, "NULL", "0")
+    mint_slug_with_end(conn, work_id, "NULL", "0", "0")
 }
 
-/// [`mint_slug`], the range's end read as `end` and whether the work is its
-/// series' chapter entry as `entry`: each a column or a literal, always one
-/// of the pairs above, never caller text.
+/// [`mint_slug`], the range's end read as `end`, whether the work is its
+/// series' chapter entry as `entry`, and whether it sits between volumes as
+/// `between`: each a column expression or a literal, always one of the tuples
+/// above, never caller text.
 fn mint_slug_with_end(
     conn: &Connection,
     work_id: i64,
     end: &str,
     entry: &str,
+    between: &str,
 ) -> Result<String, String> {
-    let (series_id, volume, through, entry, title): (
+    let (series_id, volume, through, entry, between, title): (
         Option<i64>,
         Option<f64>,
         Option<f64>,
         bool,
+        bool,
         String,
     ) = conn
         .query_row(
-            &format!("SELECT series_id, volume, {end}, {entry}, title FROM work WHERE id = ?1"),
+            &format!(
+                "SELECT series_id, volume, {end}, {entry}, {between}, title FROM work WHERE id = ?1"
+            ),
             [work_id],
             |row| {
                 Ok((
@@ -660,6 +671,7 @@ fn mint_slug_with_end(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -668,7 +680,7 @@ fn mint_slug_with_end(
         Some(id) => series_name(conn, id)?,
         None => None,
     };
-    let base = slug_base(series.as_deref(), volume, through, entry, &title);
+    let base = slug_base(series.as_deref(), volume, through, entry, between, &title);
     let slug = first_free(conn, &base, Some(work_id))?;
     conn.execute(
         "UPDATE work SET slug = ?1 WHERE id = ?2",
@@ -737,11 +749,15 @@ pub(crate) fn slug_base(
     volume: Option<f64>,
     through: Option<f64>,
     entry: bool,
+    between: bool,
     title: &str,
 ) -> String {
     match (series, volume) {
         (Some(series), None) if entry && !slug_token(series).is_empty() => {
             slug_token(&format!("{series} chapters"))
+        }
+        (Some(series), None) if between && !slug_token(series).is_empty() => {
+            slug_token(&format!("{series} {title}"))
         }
         (Some(series), Some(volume))
             if volume.is_finite()
