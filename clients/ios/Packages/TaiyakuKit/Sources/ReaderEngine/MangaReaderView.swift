@@ -62,19 +62,23 @@ public struct ReconciledReaderTarget: Equatable, Sendable {
     public let landAtEnd: Bool
     /// Where to go in a book, which has no fixed pages.
     public let bookProgress: Double?
+    /// Exact block index when reconciling a `/book`-backed EPUB.
+    public let blockIndex: Int?
 
     public init(
         token: UUID = UUID(),
         editionKey: String,
         pageIndex: Int,
         landAtEnd: Bool = false,
-        bookProgress: Double? = nil
+        bookProgress: Double? = nil,
+        blockIndex: Int? = nil
     ) {
         self.token = token
         self.editionKey = editionKey
         self.pageIndex = pageIndex
         self.landAtEnd = landAtEnd
         self.bookProgress = bookProgress
+        self.blockIndex = blockIndex
     }
 }
 

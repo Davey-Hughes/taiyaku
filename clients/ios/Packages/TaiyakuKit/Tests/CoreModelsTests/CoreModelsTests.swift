@@ -652,3 +652,78 @@ func bookThemesAndFontsMatchContract() throws {
     #expect(Set(ServerReadState.allCases) == [.unread, .inProgress, .finished])
     #expect(Set(LibraryMarkAction.allCases) == [.read, .unread])
 }
+
+@Test func testBookEditionViewModeDefaultsAndLegacyDecode() throws {
+    let defaults = BookReaderPreferences.default
+    #expect(defaults.editionViewMode == .oneEdition)
+    #expect(defaults.hideInterlinearTranslation == false)
+
+    #expect(BookEditionViewMode.allCases == [.oneEdition, .compare, .interlinear])
+    #expect(BookEditionViewMode.oneEdition.displayName == "One edition")
+    #expect(BookEditionViewMode.compare.displayName == "Compare editions")
+    #expect(BookEditionViewMode.interlinear.displayName == "Interlinear")
+
+    let legacyJSON = """
+    {"theme":"sepia","fontFamily":"charter","fontSize":20,"lineSpacing":1.6,"marginSize":"wide","textAlignment":"justified","pageTransition":"fade","layoutMode":"paged","twoColumnOnWideScreens":true,"overridePublisherColors":false,"writingDirection":"vertical","showFurigana":false}
+    """
+    let legacy = try JSONDecoder().decode(BookReaderPreferences.self, from: Data(legacyJSON.utf8))
+    #expect(legacy.editionViewMode == .oneEdition)
+    #expect(legacy.hideInterlinearTranslation == false)
+    #expect(legacy.writingDirection == .vertical)
+    #expect(legacy.showFurigana == false)
+
+    let custom = BookReaderPreferences(
+        editionViewMode: .compare,
+        hideInterlinearTranslation: true
+    )
+    let encoded = try JSONEncoder().encode(custom)
+    let decoded = try JSONDecoder().decode(BookReaderPreferences.self, from: encoded)
+    #expect(decoded == custom)
+    #expect(decoded.editionViewMode == .compare)
+    #expect(decoded.hideInterlinearTranslation == true)
+
+    let interlinear = BookReaderPreferences(editionViewMode: .interlinear)
+    let interlinearDecoded = try JSONDecoder().decode(
+        BookReaderPreferences.self,
+        from: JSONEncoder().encode(interlinear)
+    )
+    #expect(interlinearDecoded.editionViewMode == .interlinear)
+}
+
+@Test func testBookLocatorBlockIndexBackwardCompatibility() throws {
+    let legacyJSON = #"{"chapterIndex":2,"chapterProgress":0.25,"bookProgress":0.5}"#
+    let legacy = try JSONDecoder().decode(BookLocator.self, from: Data(legacyJSON.utf8))
+    #expect(legacy.chapterIndex == 2)
+    #expect(legacy.chapterProgress == 0.25)
+    #expect(legacy.bookProgress == 0.5)
+    #expect(legacy.blockIndex == nil)
+    #expect(legacy.charOffsetInBlock == nil)
+
+    let precise = BookLocator(
+        chapterIndex: 0,
+        chapterProgress: 0,
+        bookProgress: 0.4,
+        blockIndex: 42,
+        charOffsetInBlock: 17
+    )
+    let encoded = try JSONEncoder().encode(precise)
+    let decoded = try JSONDecoder().decode(BookLocator.self, from: encoded)
+    #expect(decoded == precise)
+    #expect(decoded.blockIndex == 42)
+    #expect(decoded.charOffsetInBlock == 17)
+
+    let negative = BookLocator(
+        chapterIndex: 0,
+        chapterProgress: 0,
+        bookProgress: 0.1,
+        blockIndex: -5,
+        charOffsetInBlock: -3
+    )
+    #expect(negative.blockIndex == 0)
+    #expect(negative.charOffsetInBlock == 0)
+
+    let negativeJSON = #"{"chapterIndex":0,"chapterProgress":0,"bookProgress":0.1,"blockIndex":-9,"charOffsetInBlock":-1}"#
+    let negativeDecoded = try JSONDecoder().decode(BookLocator.self, from: Data(negativeJSON.utf8))
+    #expect(negativeDecoded.blockIndex == 0)
+    #expect(negativeDecoded.charOffsetInBlock == 0)
+}

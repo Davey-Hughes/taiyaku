@@ -211,6 +211,29 @@ public struct TaiyakuClient: Sendable {
         return buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/\(encodedEdition)/download")
     }
 
+    /// Book image URL (`/api/works/{work}/{edition}/book/images/{index}` with optional `?v=`).
+    public func bookImageURL(
+        work: String,
+        edition: String,
+        index: Int,
+        imageVersion: String? = nil
+    ) throws -> URL {
+        guard index >= 0 else {
+            throw TaiyakuAPIError.invalidURL("Book image index must be non-negative: \(index)")
+        }
+        guard URLComponents(url: baseURL, resolvingAgainstBaseURL: true) != nil else {
+            throw TaiyakuAPIError.invalidURL(baseURL.absoluteString)
+        }
+        let encodedWork = Self.percentEncodePathSegment(work)
+        let encodedEdition = Self.percentEncodePathSegment(edition)
+        let queryItems: [URLQueryItem] = imageVersion
+            .flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "v", value: $0)] } ?? []
+        return buildEndpointURL(
+            encodedPath: "/api/works/\(encodedWork)/\(encodedEdition)/book/images/\(index)",
+            queryItems: queryItems
+        )
+    }
+
     /// Builds a source-scoped `Volume.id` so multiple Taiyaku servers with identical slugs never collide.
     public static func volumeID(sourceID: String, slug: String) -> String {
         "\(sourceID):work:\(slug)"
@@ -449,10 +472,14 @@ public struct TaiyakuClient: Sendable {
                     rawBookProgress = position.slot > 0 ? 1.0 : 0.0
                 }
                 let clampedBookProgress = min(max(rawBookProgress, 0.0), 1.0)
+                let clampedSlot = totalPages > 0
+                    ? min(max(position.slot, 0), totalPages - 1)
+                    : max(0, position.slot)
                 bookLocator = BookLocator(
                     chapterIndex: 0,
                     chapterProgress: 0,
-                    bookProgress: clampedBookProgress
+                    bookProgress: clampedBookProgress,
+                    blockIndex: clampedSlot
                 )
             } else {
                 bookLocator = nil
@@ -636,6 +663,91 @@ public struct TaiyakuClient: Sendable {
             authorizedRequest(for: url, timeoutInterval: pageTimeout)
         )
         return data
+    }
+
+    /// Fetches the structured book document (`GET /api/works/{work}/book`).
+    ///
+    /// Rejects cross-origin redirects so a login redirect or foreign 403/404 cannot masquerade
+    /// as an unsupported endpoint or leak credentials.
+    public func fetchBook(
+        work: String,
+        etag: String? = nil
+    ) async throws -> TaiyakuBookFetchResult {
+        let encodedWork = Self.percentEncodePathSegment(work)
+        let url = buildEndpointURL(encodedPath: "/api/works/\(encodedWork)/book")
+        var request = metadataRequest(for: url, method: "GET")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let (data, response) = try await performRawRequest(request, rejectForeignRedirect: true)
+        if let authorization {
+            guard let finalURL = response.url, authorization.covers(finalURL) else {
+                throw TaiyakuAPIError.invalidResponse
+            }
+        }
+        switch response.statusCode {
+        case 200:
+            let document = try JSONDecoder().decode(TaiyakuBookDocument.self, from: data)
+            let responseETag = response.value(forHTTPHeaderField: "ETag")
+            return .document(document, rawJSON: data, etag: responseETag)
+        case 304:
+            return .notModified(etag: response.value(forHTTPHeaderField: "ETag") ?? etag)
+        case 401:
+            throw TaiyakuAPIError.unauthorized
+        case 403:
+            return .unavailable(.streamingNotAllowed)
+        case 404:
+            return .unavailable(.endpointUnsupported)
+        default:
+            try validateSuccess(response, data: data)
+            throw TaiyakuAPIError.invalidResponse
+        }
+    }
+
+    /// Fetches an embedded book image (`GET /api/works/{work}/{edition}/book/images/{index}`).
+    public func fetchBookImageData(
+        work: String,
+        edition: String,
+        index: Int,
+        imageVersion: String? = nil,
+        etag: String? = nil
+    ) async throws -> TaiyakuBookImageFetchResult {
+        let url = try bookImageURL(
+            work: work,
+            edition: edition,
+            index: index,
+            imageVersion: imageVersion
+        )
+        var request = authorizedRequest(for: url, timeoutInterval: pageTimeout)
+        if let etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let (data, response) = try await performRawRequest(request, rejectForeignRedirect: true)
+        if let authorization {
+            guard let finalURL = response.url, authorization.covers(finalURL) else {
+                throw TaiyakuAPIError.invalidResponse
+            }
+        }
+        switch response.statusCode {
+        case 200:
+            let mimeType = response
+                .value(forHTTPHeaderField: "Content-Type")?
+                .split(separator: ";", maxSplits: 1)
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedMIME = (mimeType?.isEmpty == false) ? mimeType : nil
+            return .image(
+                data: data,
+                mimeType: normalizedMIME,
+                etag: response.value(forHTTPHeaderField: "ETag")
+            )
+        case 304:
+            return .notModified(etag: response.value(forHTTPHeaderField: "ETag") ?? etag)
+        default:
+            try validateSuccess(response, data: data)
+            throw TaiyakuAPIError.invalidResponse
+        }
     }
 
     /// Mints a new API key (`POST /api/keys`) using the client's configured credentials.

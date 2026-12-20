@@ -179,6 +179,15 @@ You can choose **Compare Editions** as the global default under **Settings → R
 - **Selecting and swapping editions:** When comparing, the edition pill shows `Active ⇄ Companion` and offers **Swap Editions** (moving to the aligned page and transferring progress ownership to the newly active edition), **Active Edition**, and—on volumes with three or more comic editions—**Companion Edition**.
 - **Offline alignment caching:** Fetched `TaiyakuWorkDetail` sidecar JSON (including alignments) and each volume's chosen companion edition key persist locally so compare mode stays aligned offline after a relaunch. Editing a Taiyaku source's address or sign-in details, or deleting the source, clears its cached work detail JSON and companion choices.
 
+## EPUB books (/book engine)
+
+For Taiyaku sources that serve `/api/works/{work}/book`, EPUB volumes open in the structured `/book`-first reader instead of unpacking the raw `.epub` archive:
+
+- **Single edition, Compare editions, and Interlinear:** Volumes with two or more selectable EPUB editions offer **Compare editions** (side-by-side aligned columns at `760 pt` or wider, falling back cleanly on narrower viewports) and **Interlinear** (aligned translations displayed beneath each sentence). **Hide translation** masks each interlinear translation until tapped to reveal it.
+- **Exact block progress sync:** Progress saves carry the active block index (`slot`) directly with `at: null` and, on completion, an `epub` end observation carrying the edition's `progress_revision`. Cross-edition server position offers translate block indices through the alignment map while `/book` is loaded.
+- **Two-tier caching and offline pinning:** Opening a book serves cached `/book` JSON immediately and revalidates its `ETag` in the background. Completing an EPUB download pins `/book` JSON and that edition's referenced inline and figure images under the downloads directory (`BookPinned`) so the book stays readable offline; offline mode restricts edition switching and multi-edition modes to editions downloaded locally. **Clear Cache** removes only streamed book data (`BookCache`) and keeps pinned downloads intact. Changing a source's address or sign-in details, or deleting the source, purges both tiers.
+- **Download-only, older server, and archive fallback:** Download-only accounts (`403`) and older servers without `/book` (`404`) skip `/book` pinning cleanly when downloads finish and open through the local `EPUBArchive` reader with a notice explaining why book alignment is unavailable. Unpinned offline downloads, OPDS books, and local EPUB imports also stay on the `EPUBArchive` reader.
+
 ## UI & Liquid Glass Design Conventions
 
 All new iOS/iPadOS screens (including the upcoming EPUB reader) must carry forward Taiyaku's iOS 26 Liquid Glass design system via the shared `TaiyakuDesign` module:

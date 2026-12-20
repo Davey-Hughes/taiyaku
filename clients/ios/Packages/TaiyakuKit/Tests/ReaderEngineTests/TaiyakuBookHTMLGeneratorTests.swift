@@ -1,0 +1,849 @@
+import Foundation
+import JavaScriptCore
+import Testing
+@testable import CoreModels
+@testable import ReaderEngine
+@testable import TaiyakuAPI
+
+struct TaiyakuBookHTMLGeneratorTests {
+    @Test func testUTF16SurrogatePairsAndTrailingZeroWidthImageMark() {
+        let block = TaiyakuBookBlock(
+            text: "😀漢字",
+            heading: false,
+            sentences: [[0, 4]],
+            marks: [
+                .italic(start: 0, end: 2),
+                .ruby(start: 2, end: 4, reading: "かんじ"),
+                .image(start: 4, end: 4, image: 7, alt: "fig", link: nil),
+            ]
+        )
+
+        let html = TaiyakuBookHTMLGenerator.renderBlockHTML(
+            block: block,
+            editionKey: "ja",
+            blockIndex: 0,
+            firstSentenceIndex: 0,
+            schemeHost: "host",
+            isVertical: false,
+            interlinearProvider: nil
+        )
+
+        #expect(html.contains("<i>😀</i>"))
+        #expect(html.contains("<ruby>漢字<rt data-aside>かんじ</rt></ruby>"))
+        #expect(html.contains("src=\"taiyaku-book://host/image/ja/7\""))
+        #expect(html.contains("alt=\"fig\""))
+
+        // Trailing image appears after the ruby closing tag.
+        let rubyEnd = html.range(of: "</ruby>")?.upperBound
+        let imgStart = html.range(of: "<img ")?.lowerBound
+        #expect(rubyEnd != nil && imgStart != nil && imgStart! >= rubyEnd!)
+
+        // Misaligned surrogate-interior offsets must never crash.
+        let misaligned = TaiyakuBookBlock(
+            text: "😀漢字",
+            heading: false,
+            sentences: [[1, 3]],
+            marks: [.bold(start: 1, end: 3)]
+        )
+        let safeHTML = TaiyakuBookHTMLGenerator.renderBlockHTML(
+            block: misaligned,
+            editionKey: "ja",
+            blockIndex: 1,
+            firstSentenceIndex: 1,
+            schemeHost: "host",
+            isVertical: false,
+            interlinearProvider: nil
+        )
+        #expect(safeHTML.contains("<b>😀漢</b>"))
+    }
+
+    @Test func testMarkNestingOrderMatchesWeb() {
+        let block = TaiyakuBookBlock(
+            text: "word",
+            heading: false,
+            sentences: [[0, 4]],
+            marks: [
+                .ruby(start: 0, end: 4, reading: "r"),
+                .sub(start: 0, end: 4),
+                .sup(start: 0, end: 4),
+                .italic(start: 0, end: 4),
+                .bold(start: 0, end: 4),
+                .link(start: 0, end: 4, target: TaiyakuBookLinkTarget(note: true, block: 9, url: nil)),
+            ]
+        )
+
+        let html = TaiyakuBookHTMLGenerator.renderBlockHTML(
+            block: block,
+            editionKey: "en",
+            blockIndex: 2,
+            firstSentenceIndex: 0,
+            schemeHost: "host",
+            isVertical: false,
+            interlinearProvider: nil
+        )
+
+        #expect(html.contains("<b><i><sup><sub><ruby>word<rt data-aside>r</rt></ruby></sub></sup></i></b></a>"))
+        #expect(html.contains("data-link-block=\"9\""))
+        #expect(html.contains("data-link-edition=\"en\""))
+        #expect(html.contains("data-link-note=\"1\""))
+    }
+
+    @Test func testHTMLInjectionEscapingAndStrictCSP() {
+        let payload = "<script>alert(1)</script>"
+        let book = TaiyakuBookDocument(
+            title: payload,
+            hub: "en",
+            editions: [
+                "en": TaiyakuBookEdition(
+                    label: "English",
+                    language: "en\" onclick=\"evil",
+                    blocks: [
+                        TaiyakuBookBlock(
+                            text: payload,
+                            heading: false,
+                            sentences: [[0, payload.utf16.count]],
+                            marks: [
+                                .ruby(start: 0, end: payload.utf16.count, reading: payload),
+                                .link(
+                                    start: 0,
+                                    end: 8,
+                                    target: TaiyakuBookLinkTarget(note: false, block: nil, url: "javascript:alert(1)")
+                                ),
+                            ]
+                        ),
+                    ],
+                    documentStarts: [0],
+                    figures: [
+                        TaiyakuBookFigure(before: 0, image: 1, alt: payload, isFullPage: false),
+                    ]
+                ),
+            ],
+            alignments: []
+        )
+
+        let html = TaiyakuBookHTMLGenerator.renderDocument(
+            book: book,
+            mode: .oneEdition,
+            activeEditionKey: "en",
+            companionEditionKey: nil,
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 390, height: 844),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+
+        #expect(html.contains("<meta http-equiv=\"Content-Security-Policy\" content=\""))
+        #expect(html.contains("script-src 'none'"))
+        #expect(html.contains("img-src taiyaku-book: data:"))
+        #expect(!html.contains("<script>alert(1)</script>"))
+        #expect(!html.contains("<script"))
+        #expect(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        #expect(html.contains("alt=\"&lt;script&gt;alert(1)&lt;/script&gt;\""))
+        #expect(!html.contains("href=\"javascript:"))
+        #expect(!html.contains("data-link-url=\"javascript:"))
+        #expect(!html.contains("src=\"http://"))
+        #expect(!html.contains("src=\"https://"))
+        #expect(html.contains("src=\"taiyaku-book://host/image/en/1\""))
+    }
+
+    @Test func testCompareModeRendersAlignedRowsAndResponsiveGridCSS() {
+        let book = TaiyakuBookDocument(
+            title: "Aligned",
+            hub: "ja",
+            editions: [
+                "ja": TaiyakuBookEdition(
+                    label: "Japanese",
+                    language: "ja",
+                    blocks: [
+                        TaiyakuBookBlock(text: "一。", heading: false, sentences: [[0, 2]]),
+                        TaiyakuBookBlock(text: "二。", heading: false, sentences: [[0, 2]]),
+                    ],
+                    documentStarts: [0],
+                    figures: [
+                        TaiyakuBookFigure(before: 0, image: 3, alt: "ja-fig"),
+                    ]
+                ),
+                "en": TaiyakuBookEdition(
+                    label: "English",
+                    language: "en",
+                    blocks: [
+                        TaiyakuBookBlock(text: "One.", heading: false, sentences: [[0, 4]]),
+                    ],
+                    documentStarts: [0],
+                    figures: []
+                ),
+            ],
+            alignments: [
+                TaiyakuBookAlignment(
+                    to: "en",
+                    links: [
+                        [0, 1, 0, 1],
+                        [1, 2, 1, 1],
+                    ],
+                    sentences: [
+                        [0, 1, 0, 1],
+                        [1, 2, 1, 1],
+                    ]
+                ),
+            ]
+        )
+
+        let expectedRows = TaiyakuBookEngine.alignedRows(in: book, primary: "ja", companion: "en")
+        #expect(expectedRows.count == 2)
+
+        let wideHTML = TaiyakuBookHTMLGenerator.renderDocument(
+            book: book,
+            mode: .compare,
+            activeEditionKey: "ja",
+            companionEditionKey: "en",
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 760, height: 1024),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+
+        let rowMatches = wideHTML.components(separatedBy: "class=\"taiyaku-row\"").count - 1
+        #expect(rowMatches == expectedRows.count)
+        #expect(wideHTML.contains("data-column=\"active\""))
+        #expect(wideHTML.contains("data-column=\"companion\""))
+        #expect(wideHTML.contains("<div class=\"taiyaku-cell\" data-column=\"companion\" data-edition=\"en\" lang=\"en\"></div>"))
+        #expect(wideHTML.contains("src=\"taiyaku-book://host/image/ja/3\""))
+        #expect(wideHTML.contains("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)"))
+
+        let narrowCSS = TaiyakuBookHTMLGenerator.makeStyleCSS(
+            mode: .compare,
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 759.9, height: 844),
+            isVertical: false,
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        #expect(!narrowCSS.contains("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)"))
+        #expect(narrowCSS.contains(".taiyaku-row {\n  display: block;"))
+    }
+
+    @Test func testInterlinearRendersSharedTranslationOnceAndRespectsHideTranslation() {
+        let book = TaiyakuBookDocument(
+            title: "Interlinear",
+            hub: "ja",
+            editions: [
+                "ja": TaiyakuBookEdition(
+                    label: "Japanese",
+                    language: "ja",
+                    blocks: [
+                        TaiyakuBookBlock(
+                            text: "一。二。",
+                            heading: false,
+                            sentences: [[0, 2], [2, 4]]
+                        ),
+                    ],
+                    documentStarts: [0]
+                ),
+                "en": TaiyakuBookEdition(
+                    label: "English",
+                    language: "en",
+                    blocks: [
+                        TaiyakuBookBlock(
+                            text: "One and two.",
+                            heading: false,
+                            sentences: [[0, 12]]
+                        ),
+                    ],
+                    documentStarts: [0]
+                ),
+            ],
+            alignments: [
+                TaiyakuBookAlignment(
+                    to: "en",
+                    links: [[0, 1, 0, 1]],
+                    sentences: [[0, 2, 0, 1]]
+                ),
+            ]
+        )
+
+        let shownHTML = TaiyakuBookHTMLGenerator.renderDocument(
+            book: book,
+            mode: .interlinear,
+            activeEditionKey: "ja",
+            companionEditionKey: "en",
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 390, height: 844),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        let shownBody = shownHTML.components(separatedBy: "</head>").last ?? shownHTML
+        #expect(shownBody.components(separatedBy: "class=\"taiyaku-interlinear\"").count - 1 == 1)
+        #expect(shownBody.contains("data-interlinear=\"1\""))
+        #expect(!shownBody.contains("data-interlinear=\"0\""))
+        #expect(shownBody.contains("One and two."))
+        #expect(!shownBody.contains("data-hidden=\"1\""))
+
+        let hiddenHTML = TaiyakuBookHTMLGenerator.renderDocument(
+            book: book,
+            mode: .interlinear,
+            activeEditionKey: "ja",
+            companionEditionKey: "en",
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 390, height: 844),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: true,
+            reduceMotion: true
+        )
+        let hiddenBody = hiddenHTML.components(separatedBy: "</head>").last ?? hiddenHTML
+        #expect(hiddenBody.components(separatedBy: "class=\"taiyaku-interlinear\"").count - 1 == 1)
+        #expect(hiddenBody.contains("data-hidden=\"1\""))
+        #expect(hiddenHTML.contains("transition: none"))
+    }
+
+    @Test func testOneEditionFullPageFigureVerseLineAndVerticalTateChuYoko() {
+        let block = TaiyakuBookBlock(
+            text: "12月123日",
+            heading: false,
+            line: 15,
+            sentences: [[0, 7]],
+            marks: [.bold(start: 0, end: 2)]
+        )
+        let book = TaiyakuBookDocument(
+            title: "Verse",
+            hub: "ja",
+            editions: [
+                "ja": TaiyakuBookEdition(
+                    label: "Japanese",
+                    language: "ja",
+                    pageProgressionDirection: "rtl",
+                    blocks: [block],
+                    documentStarts: [0],
+                    figures: [
+                        TaiyakuBookFigure(before: 0, image: 2, alt: "Cover", isFullPage: true),
+                    ]
+                ),
+            ],
+            alignments: []
+        )
+
+        let prefs = BookReaderPreferences(layoutMode: .paged, showFurigana: false)
+        let html = TaiyakuBookHTMLGenerator.renderDocument(
+            book: book,
+            mode: .oneEdition,
+            activeEditionKey: "ja",
+            companionEditionKey: nil,
+            preferences: prefs,
+            viewport: BookViewportMetrics(width: 390, height: 844),
+            isVertical: true,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+
+        #expect(html.contains("data-page-image=\"1\""))
+        #expect(html.contains("class=\"taiyaku-line-num\""))
+        #expect(html.contains(">15</span>"))
+        #expect(html.contains("<b><span class=\"taiyaku-upright\">12</span></b>"))
+        #expect(!html.contains("<span class=\"taiyaku-upright\">123</span>"))
+        #expect(!html.contains("<span class=\"taiyaku-upright\">12</span>3"))
+        #expect(html.contains("ruby rt, ruby rp { display: none !important; }"))
+        #expect(html.contains("writing-mode: vertical-rl !important"))
+    }
+
+    @Test func testBridgeScriptParsesAndExposesExpectedAPI() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 390, scrollHeight: 844, appendChild: function() {} },
+          body: { scrollWidth: 390, scrollHeight: 844, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function() { return []; },
+          elementFromPoint: function() { return null; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 390;
+        window.innerHeight = 844;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+
+        let expectedMethods = [
+            "prepare",
+            "computeAnchor",
+            "scrollToBlock",
+            "applyStyle",
+            "highlightSentencePair",
+            "clearSentenceHighlight",
+            "toggleInterlinearReveal",
+            "setHideTranslation",
+            "highlightSearchMatch",
+            "clearSearchHighlight",
+            "handleTapAt",
+        ]
+        for method in expectedMethods {
+            let kind = context.evaluateScript("typeof window.__taiyakuBookBridge.\(method)")?.toString()
+            #expect(kind == "function", "Expected bridge method \(method) to be a function, got \(kind ?? "nil")")
+        }
+
+        // Exercise interactive bridge state transitions against a minimal DOM stub.
+        context.evaluateScript("""
+        var interlinearEl = {
+          attrs: { 'data-interlinear': '1', 'data-hidden': '1' },
+          getAttribute: function(k) { return this.attrs[k] || null; },
+          setAttribute: function(k, v) { this.attrs[k] = String(v); },
+          removeAttribute: function(k) { delete this.attrs[k]; }
+        };
+        var sentEl = {
+          attrs: { 'data-sentence': '1' },
+          getAttribute: function(k) { return this.attrs[k] || null; },
+          setAttribute: function(k, v) { this.attrs[k] = String(v); },
+          removeAttribute: function(k) { delete this.attrs[k]; }
+        };
+        document.querySelectorAll = function(sel) {
+          if (sel.indexOf('data-interlinear="1"') !== -1 || sel === '.taiyaku-interlinear') { return [interlinearEl]; }
+          if (sel.indexOf('data-sentence="1"') !== -1) { return [sentEl]; }
+          if (sel === '[data-lit]') { return sentEl.attrs['data-lit'] ? [sentEl] : []; }
+          return [];
+        };
+        """)
+        let litCount = context.evaluateScript("window.__taiyakuBookBridge.highlightSentencePair('ja', 1, null, 0, 0)")?.toInt32()
+        #expect(litCount == 1)
+        #expect(context.evaluateScript("sentEl.getAttribute('data-lit')")?.toString() == "1")
+        context.evaluateScript("window.__taiyakuBookBridge.clearSentenceHighlight()")
+        #expect(context.evaluateScript("sentEl.getAttribute('data-lit') == null")?.toBool() == true)
+
+        let afterReveal = context.evaluateScript("window.__taiyakuBookBridge.toggleInterlinearReveal(1)")?.toBool()
+        #expect(afterReveal == false)
+        #expect(context.evaluateScript("interlinearEl.getAttribute('data-hidden') == null")?.toBool() == true)
+        context.evaluateScript("window.__taiyakuBookBridge.setHideTranslation(true)")
+        #expect(context.evaluateScript("interlinearEl.getAttribute('data-hidden')")?.toString() == "1")
+        let pageTap = context.evaluateScript("window.__taiyakuBookBridge.handleTapAt(10, 10).kind")?.toString()
+        #expect(pageTap == "page")
+        #expect(jsError == nil, "JS exception during runtime smoke test: \(jsError ?? "")")
+    }
+
+    @Test func testBridgeAnchorAndScrollIgnoreCompareRowDivs() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        var lastScrollY = null;
+        var queriedSelectors = [];
+        var styleEl = { textContent: '' };
+
+        function makeEl(tag, attrs, docRect) {
+          return {
+            tagName: tag,
+            attrs: attrs,
+            docRect: docRect,
+            getAttribute: function(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+            getBoundingClientRect: function() {
+              return {
+                top: this.docRect.top - window.scrollY,
+                bottom: this.docRect.bottom - window.scrollY,
+                left: this.docRect.left - window.scrollX,
+                right: this.docRect.right - window.scrollX,
+                width: this.docRect.width,
+                height: this.docRect.height
+              };
+            },
+            querySelector: function() { return null; }
+          };
+        }
+
+        // Row 0 is a companion-only gap row with row data-block="1" (primary range 1..<1),
+        // colliding with active block 1 in Row 1 (which is a multi-block row holding blocks 0, 1, 2).
+        var gapRowDiv = makeEl('DIV', { 'class': 'taiyaku-row', 'data-row': '0', 'data-block': '1' }, { top: 0, bottom: 100, left: 0, right: 760, width: 760, height: 100 });
+        var gapCompanionBlock = makeEl('P', { 'data-block': '0', 'data-edition': 'en' }, { top: 0, bottom: 90, left: 400, right: 760, width: 360, height: 90 });
+        var multiRowDiv = makeEl('DIV', { 'class': 'taiyaku-row', 'data-row': '1', 'data-block': '0' }, { top: 100, bottom: 400, left: 0, right: 760, width: 760, height: 300 });
+        var activeBlock0 = makeEl('P', { 'data-block': '0', 'data-edition': 'ja' }, { top: 100, bottom: 180, left: 0, right: 360, width: 360, height: 80 });
+        var activeBlock1 = makeEl('P', { 'data-block': '1', 'data-edition': 'ja' }, { top: 200, bottom: 320, left: 0, right: 360, width: 360, height: 120 });
+        var companionBlock1 = makeEl('P', { 'data-block': '1', 'data-edition': 'en' }, { top: 210, bottom: 330, left: 400, right: 760, width: 360, height: 120 });
+
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 760, scrollHeight: 1000, appendChild: function() {} },
+          body: { scrollWidth: 760, scrollHeight: 1000, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function(id) { return id === 'taiyaku-book-style' ? styleEl : null; },
+          querySelectorAll: function(sel) {
+            queriedSelectors.push(sel);
+            if (sel === '[data-block]') { return [gapRowDiv, gapCompanionBlock, multiRowDiv, activeBlock0, activeBlock1, companionBlock1]; }
+            if (sel === 'p[data-block], h2[data-block]') { return [gapCompanionBlock, activeBlock0, activeBlock1, companionBlock1]; }
+            if (sel === 'p[data-edition="ja"][data-block="1"], h2[data-edition="ja"][data-block="1"]') { return [activeBlock1]; }
+            if (sel === 'p[data-edition="en"][data-block="1"], h2[data-edition="en"][data-block="1"]') { return [companionBlock1]; }
+            if (sel === '[data-column="active"] p[data-block="1"], [data-column="active"] h2[data-block="1"]') { return [activeBlock1]; }
+            if (sel === 'p[data-block="1"], h2[data-block="1"]') { return [activeBlock1, companionBlock1]; }
+            return [];
+          },
+          elementFromPoint: function() { return null; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 760;
+        window.innerHeight = 800;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function(x, y) { lastScrollY = y; };
+        window.addEventListener = function() {};
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+
+        // At scroll position 220 (inside multi-block row 1, past block 0), anchor must report block 1 of 'ja'.
+        context.evaluateScript("window.__taiyakuBookBridge.prepare({ viewportWidth: 760, viewportHeight: 800, isPaged: false, isVertical: false, mode: 'compare' });")
+        context.evaluateScript("window.scrollY = 220;")
+        let anchorBlock = context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().blockIndex")?.toInt32()
+        let anchorEdition = context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().editionKey")?.toString()
+        #expect(anchorBlock == 1)
+        #expect(anchorEdition == "ja")
+
+        // applyStyle must restore using savedAnchor.editionKey ('ja') and target activeBlock1 (top 200 -> scroll 176),
+        // never gapRowDiv (top 0 -> scroll 0).
+        context.evaluateScript("window.__taiyakuBookBridge.applyStyle('body{}', 760, 800, false, false, false);")
+        let restoredScroll = context.evaluateScript("lastScrollY")?.toDouble()
+        #expect(restoredScroll == 176.0)
+
+        // scrollToBlock without editionKey must prefer [data-column="active"] p[data-block="1"] over gapRowDiv.
+        context.evaluateScript("lastScrollY = null; window.__taiyakuBookBridge.scrollToBlock(1, 0, null);")
+        #expect(context.evaluateScript("lastScrollY")?.toDouble() == 176.0)
+
+        // scrollToBlock with explicit companion editionKey targets companionBlock1 (top 210 -> scroll 186).
+        context.evaluateScript("lastScrollY = null; window.__taiyakuBookBridge.scrollToBlock(1, 0, { editionKey: 'en' });")
+        #expect(context.evaluateScript("lastScrollY")?.toDouble() == 186.0)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
+    @Test func testBridgeHighlightSentencePairLightsBothSidesAndClears() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        function makeSent(edition, index) {
+          return {
+            edition: edition,
+            index: index,
+            attrs: { 'data-sentence': String(index) },
+            getAttribute: function(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+            setAttribute: function(k, v) { this.attrs[k] = String(v); },
+            removeAttribute: function(k) { delete this.attrs[k]; }
+          };
+        }
+        var allSents = [
+          makeSent('ja', 0),
+          makeSent('ja', 1),
+          makeSent('en', 1),
+          makeSent('en', 2),
+          makeSent('en', 3)
+        ];
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 760, scrollHeight: 844, appendChild: function() {} },
+          body: { scrollWidth: 760, scrollHeight: 844, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function(sel) {
+            if (sel === '[data-lit]') {
+              return allSents.filter(function(s) { return s.attrs['data-lit'] === '1'; });
+            }
+            var m = sel.match(/^\\[data-edition="([^"]+)"\\] \\[data-sentence="([0-9]+)"\\]$/);
+            if (m) {
+              var ed = m[1];
+              var idx = parseInt(m[2], 10);
+              return allSents.filter(function(s) { return s.edition === ed && s.index === idx; });
+            }
+            return [];
+          },
+          elementFromPoint: function() { return null; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 760;
+        window.innerHeight = 844;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+
+        // Seed an older highlight on ja:0 and verify highlightSentencePair replaces it while lighting ja:1 + en:2..4.
+        context.evaluateScript("allSents[0].setAttribute('data-lit', '1');")
+        let count = context.evaluateScript("window.__taiyakuBookBridge.highlightSentencePair('ja', 1, 'en', 2, 4)")?.toInt32()
+        #expect(count == 3)
+        #expect(context.evaluateScript("allSents.map(function(s) { return s.attrs['data-lit'] === '1' ? s.edition + ':' + s.index : null; }).filter(Boolean).join(',')")?.toString() == "ja:1,en:2,en:3")
+
+        // Empty target range lights only source.
+        let singleCount = context.evaluateScript("window.__taiyakuBookBridge.highlightSentencePair('ja', 0, 'en', 2, 2)")?.toInt32()
+        #expect(singleCount == 1)
+        #expect(context.evaluateScript("allSents.map(function(s) { return s.attrs['data-lit'] === '1' ? s.edition + ':' + s.index : null; }).filter(Boolean).join(',')")?.toString() == "ja:0")
+
+        // clearSentenceHighlight removes all lit markers.
+        context.evaluateScript("window.__taiyakuBookBridge.clearSentenceHighlight();")
+        #expect(context.evaluateScript("document.querySelectorAll('[data-lit]').length")?.toInt32() == 0)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
+    @Test func testVerticalPagedAndScrollFigureCSSUsesHorizontalWidthAsBlockLimit() {
+        let viewport = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
+        let pagedPrefs = BookReaderPreferences(marginSize: .normal, layoutMode: .paged)
+        let pagedCSS = TaiyakuBookHTMLGenerator.makeStyleCSS(
+            mode: .oneEdition,
+            preferences: pagedPrefs,
+            viewport: viewport,
+            isVertical: true,
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        // Phone 390pt - 2*24pt margin = 342.00px horizontal width (block-size in vertical-rl);
+        // 844pt - 52 - 44 - 16 = 732.00px vertical height (inline-size in vertical-rl).
+        #expect(pagedCSS.contains("max-inline-size: 732.00px;"))
+        #expect(pagedCSS.contains("max-block-size: 342.00px;"))
+        #expect(!pagedCSS.contains("max-block-size: 732.00px;"))
+        #expect(pagedCSS.contains("block-size: 342.00px;"))
+        #expect(pagedCSS.contains("calc(342.00px / var(--figure-ratio))"))
+
+        let scrollPrefs = BookReaderPreferences(marginSize: .normal, layoutMode: .scroll)
+        let scrollCSS = TaiyakuBookHTMLGenerator.makeStyleCSS(
+            mode: .oneEdition,
+            preferences: scrollPrefs,
+            viewport: viewport,
+            isVertical: true,
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        #expect(scrollCSS.contains("max-inline-size: 732.00px;"))
+        #expect(scrollCSS.contains("max-block-size: 342.00px;"))
+        #expect(!scrollCSS.contains("max-block-size: 732.00px;"))
+    }
+
+    @Test func testRubySplitAcrossSentencesRendersReadingOnceAndEncodesEditionURLSegment() {
+        let block = TaiyakuBookBlock(
+            text: "漢字",
+            heading: false,
+            sentences: [[0, 1], [1, 2]],
+            marks: [.ruby(start: 0, end: 2, reading: "かんじ"), .image(start: 2, end: 2, image: 4, alt: "ok", link: nil)]
+        )
+        let html = TaiyakuBookHTMLGenerator.renderBlockHTML(
+            block: block,
+            editionKey: "ja/v2?x=1",
+            blockIndex: 0,
+            firstSentenceIndex: 0,
+            schemeHost: "host/evil",
+            isVertical: false,
+            interlinearProvider: nil
+        )
+        #expect(html.components(separatedBy: "<rt data-aside>").count - 1 == 1)
+        #expect(html.contains("src=\"taiyaku-book://hostevil/image/ja%2Fv2%3Fx%3D1/4\""))
+    }
+
+    @Test func testBridgeCompareFirstBlockOnScreenScopesToActiveColumn() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        var hasActiveColumn = true;
+        function makeEl(attrs, docRect) {
+          return {
+            tagName: 'P',
+            attrs: attrs,
+            docRect: docRect,
+            getAttribute: function(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+            getBoundingClientRect: function() {
+              return {
+                top: this.docRect.top - window.scrollY,
+                bottom: this.docRect.bottom - window.scrollY,
+                left: this.docRect.left - window.scrollX,
+                right: this.docRect.right - window.scrollX,
+                width: this.docRect.width,
+                height: this.docRect.height
+              };
+            },
+            querySelector: function() { return null; }
+          };
+        }
+
+        // Row 0's active cell ends at y=80 (above scrollY=120), while its companion cell runs to y=220.
+        var activeBlock0 = makeEl({ 'data-block': '0', 'data-edition': 'ja' }, { top: 0, bottom: 80, left: 0, right: 360, width: 360, height: 80 });
+        var companionBlock0 = makeEl({ 'data-block': '0', 'data-edition': 'en' }, { top: 0, bottom: 220, left: 400, right: 760, width: 360, height: 220 });
+        var activeBlock1 = makeEl({ 'data-block': '1', 'data-edition': 'ja' }, { top: 240, bottom: 360, left: 0, right: 360, width: 360, height: 120 });
+        var companionBlock1 = makeEl({ 'data-block': '1', 'data-edition': 'en' }, { top: 240, bottom: 360, left: 400, right: 760, width: 360, height: 120 });
+
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 760, scrollHeight: 1000, appendChild: function() {} },
+          body: { scrollWidth: 760, scrollHeight: 1000, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function(sel) {
+            if (sel === '[data-column="active"] p[data-block], [data-column="active"] h2[data-block]') {
+              return hasActiveColumn ? [activeBlock0, activeBlock1] : [];
+            }
+            if (sel === 'p[data-block], h2[data-block]') {
+              return [activeBlock0, companionBlock0, activeBlock1, companionBlock1];
+            }
+            return [];
+          },
+          elementFromPoint: function() { return null; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 760;
+        window.innerHeight = 800;
+        window.scrollX = 0;
+        window.scrollY = 120;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+        context.evaluateScript("window.__taiyakuBookBridge.prepare({ viewportWidth: 760, viewportHeight: 800, isPaged: false, isVertical: false, mode: 'compare' });")
+
+        #expect(context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().editionKey")?.toString() == "ja")
+        #expect(context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().blockIndex")?.toInt32() == 1)
+
+        // When no active column elements match, fall back to all blocks.
+        context.evaluateScript("hasActiveColumn = false;")
+        #expect(context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().editionKey")?.toString() == "en")
+        #expect(context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().blockIndex")?.toInt32() == 0)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
+    @Test func testLiteralPercentInEditionKeyIsEncodedAndUnsafeLinksOmitDataLinkURL() {
+        let block = TaiyakuBookBlock(
+            text: "bad",
+            heading: false,
+            sentences: [[0, 3]],
+            marks: [
+                .link(start: 0, end: 3, target: TaiyakuBookLinkTarget(note: false, block: nil, url: "javascript:alert(1)")),
+                .image(start: 3, end: 3, image: 2, alt: "fig", link: nil),
+            ]
+        )
+
+        let html = TaiyakuBookHTMLGenerator.renderBlockHTML(
+            block: block,
+            editionKey: "ja%20v2",
+            blockIndex: 0,
+            firstSentenceIndex: 0,
+            schemeHost: "host",
+            isVertical: false,
+            interlinearProvider: nil
+        )
+
+        #expect(html.contains("src=\"taiyaku-book://host/image/ja%2520v2/2\""))
+        #expect(html.contains("<a data-link=\"1\">bad</a>"))
+        #expect(!html.contains("data-link-url="))
+        #expect(!html.contains("href="))
+
+        let routeURL = TaiyakuBookRoute.imageURL(host: "host", editionKey: "ja%20v2", imageIndex: 2)
+        #expect(routeURL.absoluteString == "taiyaku-book://host/image/ja%2520v2/2")
+        #expect(TaiyakuBookRoute.parse(routeURL) == .image(editionKey: "ja%20v2", imageIndex: 2))
+    }
+
+    @Test func testBridgeHandleTapAtPrioritizesHiddenInterlinearAndRevealedInterlinearLinks() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        var interlinearHidden = '1';
+        var tapOnLink = true;
+        var interlinearNode = {
+          getAttribute: function(k) {
+            if (k === 'data-interlinear') return '3';
+            if (k === 'data-hidden') return interlinearHidden;
+            return null;
+          }
+        };
+        var linkNode = {
+          getAttribute: function(k) {
+            if (k === 'data-link-url') return 'https://example.org';
+            if (k === 'data-link-block') return null;
+            if (k === 'data-link-edition') return null;
+            if (k === 'data-link-note') return null;
+            return null;
+          }
+        };
+        var hitTarget = {
+          tagName: 'A',
+          closest: function(sel) {
+            if (sel === '.taiyaku-interlinear') return interlinearNode;
+            if (sel === 'a[data-link]') return tapOnLink ? linkNode : null;
+            return null;
+          }
+        };
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 400, scrollHeight: 800, appendChild: function() {} },
+          body: { scrollWidth: 400, scrollHeight: 800, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function() { return []; },
+          elementFromPoint: function() { return hitTarget; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 400;
+        window.innerHeight = 800;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+
+        // Hidden interlinear translation takes priority over links inside it.
+        let hiddenTap = context.evaluateScript("window.__taiyakuBookBridge.handleTapAt(10, 10)")?.toDictionary()
+        #expect(hiddenTap?["kind"] as? String == "interlinear")
+        #expect((hiddenTap?["sentenceIndex"] as? NSNumber)?.intValue == 3)
+        #expect(hiddenTap?["hidden"] as? Bool == true)
+
+        // Revealed interlinear follows a tapped link inside it.
+        context.evaluateScript("interlinearHidden = '0';")
+        let revealedLinkTap = context.evaluateScript("window.__taiyakuBookBridge.handleTapAt(10, 10)")?.toDictionary()
+        #expect(revealedLinkTap?["kind"] as? String == "link")
+        #expect(revealedLinkTap?["url"] as? String == "https://example.org")
+
+        // Revealed interlinear outside a link still returns interlinear so hideInterlinear can re-hide it.
+        context.evaluateScript("tapOnLink = false;")
+        let revealedBodyTap = context.evaluateScript("window.__taiyakuBookBridge.handleTapAt(10, 10)")?.toDictionary()
+        #expect(revealedBodyTap?["kind"] as? String == "interlinear")
+        #expect((revealedBodyTap?["sentenceIndex"] as? NSNumber)?.intValue == 3)
+        #expect(revealedBodyTap?["hidden"] as? Bool == false)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+}

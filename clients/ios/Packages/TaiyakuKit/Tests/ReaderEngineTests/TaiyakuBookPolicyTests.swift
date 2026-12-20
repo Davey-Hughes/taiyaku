@@ -1,0 +1,232 @@
+import Testing
+@testable import CoreModels
+@testable import ReaderEngine
+@testable import TaiyakuAPI
+
+struct TaiyakuBookPolicyTests {
+    private static func edition(
+        _ key: String,
+        label: String? = nil,
+        mediaKind: MediaKind = .epub,
+        downloadState: DownloadState = .remote
+    ) -> Edition {
+        Edition(
+            id: key,
+            key: key,
+            label: label ?? key,
+            pageCount: 0,
+            isDefault: false,
+            mediaKind: mediaKind,
+            downloadState: downloadState
+        )
+    }
+
+    private static func bookEdition(
+        label: String,
+        language: String? = nil,
+        direction: String? = nil,
+        sampleText: String = "Hello world."
+    ) -> TaiyakuBookEdition {
+        TaiyakuBookEdition(
+            label: label,
+            language: language,
+            pageProgressionDirection: direction,
+            blocks: [TaiyakuBookBlock(text: sampleText, heading: false)],
+            documentStarts: [0]
+        )
+    }
+
+    private static func makeBook(editions: [String: TaiyakuBookEdition]) -> TaiyakuBookDocument {
+        TaiyakuBookDocument(
+            title: "Sample Book",
+            hub: editions.keys.sorted().first,
+            editions: editions,
+            alignments: []
+        )
+    }
+
+    @Test func testOfflinePerEditionGatingFallsBackWithoutClobberingPreference() {
+        let editions = [
+            Self.edition("ja", label: "Japanese", downloadState: .completed(localPath: "/tmp/ja.epub", byteSize: 100)),
+            Self.edition("en", label: "English", downloadState: .remote),
+            Self.edition("fr", label: "French", downloadState: .queued),
+            Self.edition("cbz", label: "Manga", mediaKind: .comic, downloadState: .completed(localPath: "/tmp/m.cbz", byteSize: 50)),
+            Self.edition("extra", label: "NotInBook", mediaKind: .epub, downloadState: .completed(localPath: "/tmp/x.epub", byteSize: 50)),
+        ]
+        let book = Self.makeBook(editions: [
+            "ja": Self.bookEdition(label: "Japanese", language: "ja", direction: "rtl", sampleText: "こんにちは。"),
+            "en": Self.bookEdition(label: "English", language: "en"),
+            "fr": Self.bookEdition(label: "French", language: "fr"),
+        ])
+
+        let prefs = BookReaderPreferences(editionViewMode: .compare)
+        let eligible = TaiyakuBookPolicy.eligibleEditions(from: editions, in: book)
+        let selectableOffline = TaiyakuBookPolicy.selectableEditions(from: editions, in: book, isOffline: true)
+        let effectiveOffline = TaiyakuBookPolicy.effectiveViewMode(
+            preferred: prefs.editionViewMode,
+            selectableEditions: selectableOffline,
+            hasBookDocument: true
+        )
+        let offlineMessage = TaiyakuBookPolicy.unavailableModeMessage(
+            isOffline: true,
+            eligibleCount: eligible.count,
+            selectableCount: selectableOffline.count,
+            fallbackReason: nil
+        )
+
+        #expect(eligible.map(\.key) == ["ja", "en", "fr"])
+        #expect(selectableOffline.map(\.key) == ["ja"])
+        #expect(effectiveOffline == .oneEdition)
+        #expect(prefs.editionViewMode == .compare)
+        #expect(offlineMessage?.localizedCaseInsensitiveContains("download") == true)
+        #expect(offlineMessage?.localizedCaseInsensitiveContains("offline") == true)
+        #expect(offlineMessage?.localizedCaseInsensitiveContains("compare") == true)
+
+        let selectableOnline = TaiyakuBookPolicy.selectableEditions(from: editions, in: book, isOffline: false)
+        #expect(selectableOnline.map(\.key) == ["ja", "en", "fr"])
+        #expect(TaiyakuBookPolicy.effectiveViewMode(
+            preferred: prefs.editionViewMode,
+            selectableEditions: selectableOnline,
+            hasBookDocument: true
+        ) == .compare)
+        #expect(TaiyakuBookPolicy.effectiveViewMode(
+            preferred: .interlinear,
+            selectableEditions: selectableOnline,
+            hasBookDocument: false
+        ) == .oneEdition)
+        #expect(TaiyakuBookPolicy.unavailableModeMessage(
+            isOffline: false,
+            eligibleCount: eligible.count,
+            selectableCount: selectableOnline.count,
+            fallbackReason: nil
+        ) == nil)
+    }
+
+    @Test func testWideViewportThresholdMatches760pt() {
+        #expect(TaiyakuBookPolicy.wideViewportMinWidth == BookThemeCSSGenerator.twoColumnMinWidth)
+        #expect(TaiyakuBookPolicy.wideViewportMinWidth == 760.0)
+        #expect(TaiyakuBookPolicy.usesSideBySideColumns(mode: .compare, viewportWidth: 760.0) == true)
+        #expect(TaiyakuBookPolicy.usesSideBySideColumns(mode: .compare, viewportWidth: 759.9) == false)
+        #expect(TaiyakuBookPolicy.usesSideBySideColumns(mode: .compare, viewportWidth: .nan) == false)
+        #expect(TaiyakuBookPolicy.usesSideBySideColumns(mode: .interlinear, viewportWidth: 1024.0) == false)
+        #expect(TaiyakuBookPolicy.usesSideBySideColumns(mode: .oneEdition, viewportWidth: 1024.0) == false)
+    }
+
+    @Test func testVerticalForcedHorizontalInCompareAndInterlinear() {
+        let japaneseRTL = Self.bookEdition(
+            label: "Japanese",
+            language: "ja",
+            direction: "rtl",
+            sampleText: "これは日本語の文章です。"
+        )
+        let japaneseLTR = Self.bookEdition(
+            label: "Japanese LTR",
+            language: "ja",
+            direction: "ltr",
+            sampleText: "これは日本語の文章です。"
+        )
+        let english = Self.bookEdition(label: "English", language: "en", direction: "ltr")
+
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .auto, activeEdition: japaneseRTL) == true)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .vertical, activeEdition: japaneseRTL) == true)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .horizontal, activeEdition: japaneseRTL) == false)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .auto, activeEdition: japaneseLTR) == false)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .vertical, activeEdition: japaneseLTR) == true)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .vertical, activeEdition: english) == false)
+
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .compare, writingDirection: .auto, activeEdition: japaneseRTL) == false)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .compare, writingDirection: .vertical, activeEdition: japaneseRTL) == false)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .interlinear, writingDirection: .auto, activeEdition: japaneseRTL) == false)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .interlinear, writingDirection: .vertical, activeEdition: japaneseRTL) == false)
+    }
+
+    @Test func testFuriganaToggleVisibleWhenEitherShownEditionIsJapanese() {
+        let japanese = Self.bookEdition(label: "Japanese", language: "ja", sampleText: "漢字を読む。")
+        let english = Self.bookEdition(label: "English", language: "en")
+        let french = Self.bookEdition(label: "French", language: "fr", sampleText: "Bonjour.")
+
+        #expect(TaiyakuBookPolicy.showsFuriganaToggle(mode: .oneEdition, activeEdition: english, companionEdition: japanese) == false)
+        #expect(TaiyakuBookPolicy.showsFuriganaToggle(mode: .oneEdition, activeEdition: japanese, companionEdition: nil) == true)
+        #expect(TaiyakuBookPolicy.showsFuriganaToggle(mode: .compare, activeEdition: english, companionEdition: japanese) == true)
+        #expect(TaiyakuBookPolicy.showsFuriganaToggle(mode: .interlinear, activeEdition: english, companionEdition: japanese) == true)
+        #expect(TaiyakuBookPolicy.showsFuriganaToggle(mode: .compare, activeEdition: english, companionEdition: french) == false)
+    }
+
+    @Test func testTwoColumnGatingAndReasons() {
+        #expect(TaiyakuBookPolicy.allowsTwoColumnOnWideScreens(mode: .oneEdition, layoutMode: .paged) == true)
+        #expect(TaiyakuBookPolicy.allowsTwoColumnOnWideScreens(mode: .oneEdition, layoutMode: .scroll) == false)
+        #expect(TaiyakuBookPolicy.allowsTwoColumnOnWideScreens(mode: .compare, layoutMode: .paged) == false)
+        #expect(TaiyakuBookPolicy.allowsTwoColumnOnWideScreens(mode: .interlinear, layoutMode: .paged) == false)
+
+        #expect(TaiyakuBookPolicy.twoColumnDisabledReason(mode: .oneEdition) == nil)
+        #expect(TaiyakuBookPolicy.twoColumnDisabledReason(mode: .compare) == "Not available while comparing editions")
+        #expect(TaiyakuBookPolicy.twoColumnDisabledReason(mode: .interlinear) == "Not available in interlinear mode")
+    }
+
+    @Test func testResolvedCompanionEditionRespectsPreferenceAndWraps() {
+        let editions = [
+            Self.edition("ja"),
+            Self.edition("en"),
+            Self.edition("fr"),
+        ]
+        #expect(TaiyakuBookPolicy.resolvedCompanionEdition(activeEditionKey: "ja", preferredCompanionKey: "fr", selectableEditions: editions)?.key == "fr")
+        #expect(TaiyakuBookPolicy.resolvedCompanionEdition(activeEditionKey: "ja", preferredCompanionKey: "ja", selectableEditions: editions)?.key == "en")
+        #expect(TaiyakuBookPolicy.resolvedCompanionEdition(activeEditionKey: "fr", preferredCompanionKey: nil, selectableEditions: editions)?.key == "ja")
+        #expect(TaiyakuBookPolicy.resolvedCompanionEdition(activeEditionKey: "ja", preferredCompanionKey: "en", selectableEditions: [Self.edition("ja")]) == nil)
+    }
+
+    @Test func testResetPreservesEditionViewModeAndHideInterlinearTranslation() {
+        let customized = BookReaderPreferences(
+            theme: .oledBlack,
+            fontFamily: .sfMono,
+            fontSize: 28.0,
+            lineSpacing: 2.0,
+            marginSize: .extraWide,
+            textAlignment: .justified,
+            pageTransition: .fade,
+            layoutMode: .scroll,
+            twoColumnOnWideScreens: false,
+            overridePublisherColors: false,
+            writingDirection: .vertical,
+            showFurigana: false,
+            editionViewMode: .interlinear,
+            hideInterlinearTranslation: true
+        )
+
+        let reset = TaiyakuBookPolicy.preferencesAfterReset(customized)
+        #expect(reset.theme == BookReaderPreferences.default.theme)
+        #expect(reset.fontFamily == BookReaderPreferences.default.fontFamily)
+        #expect(reset.fontSize == BookReaderPreferences.default.fontSize)
+        #expect(reset.lineSpacing == BookReaderPreferences.default.lineSpacing)
+        #expect(reset.marginSize == BookReaderPreferences.default.marginSize)
+        #expect(reset.textAlignment == BookReaderPreferences.default.textAlignment)
+        #expect(reset.pageTransition == BookReaderPreferences.default.pageTransition)
+        #expect(reset.layoutMode == BookReaderPreferences.default.layoutMode)
+        #expect(reset.twoColumnOnWideScreens == BookReaderPreferences.default.twoColumnOnWideScreens)
+        #expect(reset.overridePublisherColors == BookReaderPreferences.default.overridePublisherColors)
+        #expect(reset.writingDirection == BookReaderPreferences.default.writingDirection)
+        #expect(reset.showFurigana == BookReaderPreferences.default.showFurigana)
+        #expect(reset.editionViewMode == .interlinear)
+        #expect(reset.hideInterlinearTranslation == true)
+    }
+
+    @Test func testFallbackReasonMessages() {
+        let streaming = TaiyakuBookPolicy.unavailableModeMessage(
+            isOffline: false,
+            eligibleCount: 2,
+            selectableCount: 2,
+            fallbackReason: .streamingNotAllowed
+        )
+        #expect(streaming?.localizedCaseInsensitiveContains("account") == true)
+        #expect(streaming?.localizedCaseInsensitiveContains("streaming") == true)
+
+        let unsupported = TaiyakuBookPolicy.unavailableModeMessage(
+            isOffline: false,
+            eligibleCount: 2,
+            selectableCount: 2,
+            fallbackReason: .endpointUnsupported
+        )
+        #expect(unsupported?.localizedCaseInsensitiveContains("server") == true)
+        #expect(unsupported?.localizedCaseInsensitiveContains("book alignment") == true)
+    }
+}

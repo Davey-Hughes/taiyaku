@@ -2846,6 +2846,7 @@ struct TaiyakuAPITests {
         let midLocator = try #require(midProgress.bookLocator)
         #expect(midLocator.chapterIndex == 0)
         #expect(midLocator.chapterProgress == 0.0)
+        #expect(midLocator.blockIndex == 73)
         #expect(abs(midLocator.bookProgress - (73.0 / 199.0)) < 1e-9)
 
         let shortCompleted = fetched[1]
@@ -2853,7 +2854,7 @@ struct TaiyakuAPITests {
         #expect(shortCompleted.pageIndex == 0)
         #expect(shortCompleted.totalPages == 1)
         #expect(shortCompleted.isCompleted == true)
-        #expect(shortCompleted.bookLocator == BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.0))
+        #expect(shortCompleted.bookLocator == BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.0, blockIndex: 0))
 
         // Boundary clamping on readingProgress(from:detail:volumeID:).
         let overshootDTO = TaiyakuPositionDTO(edition: "epub", slot: 500, updated: "2026-12-13 09:00:00")

@@ -206,6 +206,7 @@ public struct BookReaderView: View {
     private let currentVolumeShortLabel: String
     private let nextVolumeHint: NextVolumeHint?
     private let previousVolumeHint: NextVolumeHint?
+    private let bookModeUnavailableMessage: String?
     private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
     private let onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)?
     private let onSelectEdition: (@MainActor (Edition) -> Void)?
@@ -295,6 +296,7 @@ public struct BookReaderView: View {
         currentVolumeShortLabel: String = "",
         nextVolumeHint: NextVolumeHint? = nil,
         previousVolumeHint: NextVolumeHint? = nil,
+        bookModeUnavailableMessage: String? = nil,
         onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)? = nil,
         onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)? = nil,
         onSelectEdition: (@MainActor (Edition) -> Void)? = nil,
@@ -317,6 +319,7 @@ public struct BookReaderView: View {
         self.currentVolumeShortLabel = currentVolumeShortLabel
         self.nextVolumeHint = nextVolumeHint
         self.previousVolumeHint = previousVolumeHint
+        self.bookModeUnavailableMessage = bookModeUnavailableMessage
         self.onProgressChange = onProgressChange
         self.onPreferencesChange = onPreferencesChange
         self.onSelectEdition = onSelectEdition
@@ -530,6 +533,7 @@ public struct BookReaderView: View {
             BookEditionSwitcherSheet(
                 editions: editions,
                 activeEditionKey: activeEditionKey,
+                unavailableMessage: bookModeUnavailableMessage,
                 onSelect: { edition in
                     showEditionSheet = false
                     onSelectEdition?(edition)
@@ -1488,7 +1492,7 @@ private struct BookAppearanceSheet: View {
 // MARK: - Font Picker View
 
 @MainActor
-private struct BookFontPickerView: View {
+struct BookFontPickerView: View {
     @Binding var selectedFont: BookFontFamily
     var onClose: (() -> Void)? = nil
 
@@ -1575,7 +1579,7 @@ private struct BookFontPickerView: View {
 }
 
 @MainActor
-private func previewFont(for font: BookFontFamily, size: CGFloat) -> Font {
+func previewFont(for font: BookFontFamily, size: CGFloat) -> Font {
     if let customName = font.previewFontName {
         return .custom(customName, size: size)
     }
@@ -1646,34 +1650,43 @@ private struct BookTOCSheet: View {
 private struct BookEditionSwitcherSheet: View {
     let editions: [Edition]
     let activeEditionKey: String
+    var unavailableMessage: String? = nil
     let onSelect: (Edition) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            List(editions) { edition in
-                Button {
-                    onSelect(edition)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(edition.label)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text(edition.downloadState.isCompleted ? "Downloaded" : "Streams on demand")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            List {
+                Section {
+                    ForEach(editions) { edition in
+                        Button {
+                            onSelect(edition)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(edition.label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(edition.downloadState.isCompleted ? "Downloaded" : "Streams on demand")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                if edition.key == activeEditionKey {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(TaiyakuTheme.accent)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        Spacer(minLength: 8)
-                        if edition.key == activeEditionKey {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(TaiyakuTheme.accent)
-                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                } footer: {
+                    if let unavailableMessage, !unavailableMessage.isEmpty {
+                        Text(unavailableMessage)
+                    }
                 }
-                .buttonStyle(.plain)
             }
             .navigationTitle("Switch Edition")
             .navigationBarTitleDisplayMode(.inline)
@@ -1688,7 +1701,7 @@ private struct BookEditionSwitcherSheet: View {
     }
 }
 
-private struct ConditionalBookSystemChrome: ViewModifier {
+struct ConditionalBookSystemChrome: ViewModifier {
     let enabled: Bool
     let isChromeVisible: Bool
 

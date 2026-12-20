@@ -96,6 +96,7 @@ import {
   sentenceExcerpts,
   sentenceSpan,
   sentenceTexts,
+  setUnder,
   span,
   starts,
   through,
@@ -5060,23 +5061,6 @@ interface Paired {
 /** A compared row's name, each column's first block, or none for no row. */
 const rowKey = (row: [number, number][] | undefined) =>
   row?.map(([start]) => start).join('-') ?? ''
-
-/**
- * The next edition's sentences `[start, end)` interlinear sets after
- * sentence `n`, or none: a translation the sentence after shares is set
- * once, after the last of the sentences sharing it.
- */
-function setUnder(
-  map: [number, number][],
-  n: number,
-): [number, number] | undefined {
-  const [start, end] = map[n] ?? [0, 0]
-  const next = map[n + 1]
-  if (start >= end || (next && next[0] === start && next[1] === end)) {
-    return undefined
-  }
-  return [start, end]
-}
 
 /**
  * The units of what interlinear sets under block `block`'s sentences, which

@@ -1709,6 +1709,9 @@ struct CredentialScopeTests {
             guard request.headers["cookie"]?.contains("GATE=open") == true else {
                 return (302, ["Location": request.path, "Set-Cookie": "GATE=open; Path=/"], Data())
             }
+            if request.path.hasSuffix("/book") {
+                return (404, [:], Data())
+            }
             if request.path.hasPrefix("/api/works/") {
                 return (200, ["Content-Type": "application/zip"], archive)
             }
@@ -1747,8 +1750,8 @@ struct CredentialScopeTests {
             return
         }
         let warmRequests = Array(gate.requests.dropFirst(beforeWarm))
-        #expect(warmRequests.count == 1)
-        #expect(warmRequests.first?.headers["cookie"] == "GATE=open")
+        #expect(warmRequests.filter { $0.path == "/api/works/demo/raw/download" }.count == 1)
+        #expect(warmRequests.allSatisfy { $0.headers["cookie"] == "GATE=open" })
         #expect(HTTPCookieStorage.shared.cookies(for: gate.url("/"))?.contains { $0.name == "GATE" } != true)
     }
 
