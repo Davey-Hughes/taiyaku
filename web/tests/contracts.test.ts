@@ -1,7 +1,16 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
-import type { Edition } from '../src/book'
+import {
+  type Book,
+  counterpart,
+  type Edition,
+  rows,
+  sentenceMap,
+  sentenceSpan,
+  setUnder,
+  span,
+} from '../src/book'
 import { isJapanese } from '../src/bookSearch'
 import {
   PAGE_TRANSITION_WORDS,
@@ -110,6 +119,43 @@ interface BookAppearanceContract {
   pageTransitions: Array<{
     id: string
     label: string
+  }>
+}
+
+interface BookAlignmentLayoutContract {
+  book: Book
+  blockSpans: Array<{
+    from: string
+    to: string
+    block: number
+    expected: [number, number]
+  }>
+  counterparts: Array<{
+    from: string
+    to: string
+    block: number
+    expected: number
+  }>
+  alignedRows: Array<{
+    primary: string
+    companion: string
+    expected: Array<[number, number, number, number]>
+  }>
+  sentenceMaps: Array<{
+    from: string
+    to: string
+    expected: Array<[number, number]>
+  }>
+  sentenceSpans: Array<{
+    from: string
+    to: string
+    sentence: number
+    expected: [number, number]
+  }>
+  interlinearGroups: Array<{
+    from: string
+    to: string
+    expected: Array<[number, number] | null>
   }>
 }
 
@@ -464,6 +510,57 @@ function editionWith(language: string | null, text: string): Edition {
     blocks: [{ text, heading: false, sentences: [[0, text.length]] }],
   }
 }
+
+describe('book-alignment-layout contract', () => {
+  it('matches docs/contracts/book-alignment-layout.json across spans, counterparts, rows, sentences, and interlinear grouping', () => {
+    const contract = loadContract<BookAlignmentLayoutContract>(
+      'book-alignment-layout',
+    )
+
+    for (const vector of contract.blockSpans) {
+      expect(
+        span(contract.book, vector.from, vector.to, vector.block),
+        `span ${vector.from}->${vector.to} block ${vector.block}`,
+      ).toEqual(vector.expected)
+    }
+
+    for (const vector of contract.counterparts) {
+      expect(
+        counterpart(contract.book, vector.from, vector.to, vector.block),
+        `counterpart ${vector.from}->${vector.to} block ${vector.block}`,
+      ).toBe(vector.expected)
+    }
+
+    for (const vector of contract.alignedRows) {
+      expect(
+        rows(contract.book, vector.primary, vector.companion),
+        `rows ${vector.primary}/${vector.companion}`,
+      ).toEqual(vector.expected)
+    }
+
+    for (const vector of contract.sentenceMaps) {
+      expect(
+        sentenceMap(contract.book, vector.from, vector.to),
+        `sentenceMap ${vector.from}->${vector.to}`,
+      ).toEqual(vector.expected)
+    }
+
+    for (const vector of contract.sentenceSpans) {
+      expect(
+        sentenceSpan(contract.book, vector.from, vector.to, vector.sentence),
+        `sentenceSpan ${vector.from}->${vector.to} sentence ${vector.sentence}`,
+      ).toEqual(vector.expected)
+    }
+
+    for (const vector of contract.interlinearGroups) {
+      const map = sentenceMap(contract.book, vector.from, vector.to)
+      const actual = map.map((_, n) => setUnder(map, n) ?? null)
+      expect(actual, `interlinearGroups ${vector.from}->${vector.to}`).toEqual(
+        vector.expected,
+      )
+    }
+  })
+})
 
 describe('cross-client parity contracts', () => {
   it('sends each library search query intact under its scoped cache key', async ({

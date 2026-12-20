@@ -795,6 +795,137 @@ public struct TaiyakuReaderPreparation: Sendable {
     }
 }
 
+/// Outcome of loading a Taiyaku volume's structured `/book` payload for the reader.
+public enum TaiyakuBookLoadOutcome: Sendable, Equatable {
+    case loaded(book: TaiyakuBookDocument, fromCache: Bool, isOffline: Bool)
+    case fallback(reason: TaiyakuBookUnavailableReason?, errorMessage: String?)
+}
+
+enum TaiyakuBookRevalidationOutcome: Sendable, Equatable {
+    case updated(TaiyakuBookDocument)
+    case notModified
+    case unavailable(TaiyakuBookUnavailableReason)
+    case offline
+    case failed
+}
+
+struct TaiyakuBookOpenResolution: Equatable, Sendable {
+    let targetEditionKey: String?
+    let requestedEditionKey: String?
+    let isOffline: Bool
+    let shouldFallbackToArchive: Bool
+}
+
+enum TaiyakuBookOpenPolicy {
+    static func resolveInitialOpen(
+        book: TaiyakuBookDocument,
+        editions: [Edition],
+        requestedEditionKey: String?,
+        isOffline: Bool
+    ) -> TaiyakuBookOpenResolution {
+        let selectable = TaiyakuBookPolicy.selectableEditions(
+            from: editions,
+            in: book,
+            isOffline: isOffline
+        )
+        guard !selectable.isEmpty else {
+            return TaiyakuBookOpenResolution(
+                targetEditionKey: nil,
+                requestedEditionKey: requestedEditionKey,
+                isOffline: isOffline,
+                shouldFallbackToArchive: true
+            )
+        }
+        let targetKey = requestedEditionKey.flatMap { key in
+            selectable.contains(where: { $0.key == key }) ? key : nil
+        } ?? selectable[0].key
+        return TaiyakuBookOpenResolution(
+            targetEditionKey: targetKey,
+            requestedEditionKey: targetKey == requestedEditionKey ? nil : requestedEditionKey,
+            isOffline: isOffline,
+            shouldFallbackToArchive: false
+        )
+    }
+
+    static func resolveAfterRevalidation(
+        outcome: TaiyakuBookRevalidationOutcome,
+        currentBook: TaiyakuBookDocument,
+        editions: [Edition],
+        currentEditionKey: String?,
+        currentIsOffline: Bool,
+        requestedEditionKey: String?,
+        userChangedEdition: Bool
+    ) -> TaiyakuBookOpenResolution {
+        switch outcome {
+        case .updated(let updatedBook):
+            let selectable = TaiyakuBookPolicy.selectableEditions(
+                from: editions,
+                in: updatedBook,
+                isOffline: false
+            )
+            let desired = userChangedEdition ? currentEditionKey : (requestedEditionKey ?? currentEditionKey)
+            let nextKey = desired.flatMap { key in
+                selectable.contains(where: { $0.key == key }) ? key : nil
+            } ?? selectable.first?.key
+            return TaiyakuBookOpenResolution(
+                targetEditionKey: nextKey,
+                requestedEditionKey: nil,
+                isOffline: false,
+                shouldFallbackToArchive: selectable.isEmpty
+            )
+
+        case .notModified:
+            let selectable = TaiyakuBookPolicy.selectableEditions(
+                from: editions,
+                in: currentBook,
+                isOffline: false
+            )
+            let desired = userChangedEdition ? currentEditionKey : (requestedEditionKey ?? currentEditionKey)
+            let nextKey = desired.flatMap { key in
+                selectable.contains(where: { $0.key == key }) ? key : nil
+            } ?? selectable.first?.key
+            return TaiyakuBookOpenResolution(
+                targetEditionKey: nextKey,
+                requestedEditionKey: nil,
+                isOffline: false,
+                shouldFallbackToArchive: selectable.isEmpty
+            )
+
+        case .offline:
+            let selectable = TaiyakuBookPolicy.selectableEditions(
+                from: editions,
+                in: currentBook,
+                isOffline: true
+            )
+            guard !selectable.isEmpty else {
+                return TaiyakuBookOpenResolution(
+                    targetEditionKey: nil,
+                    requestedEditionKey: nil,
+                    isOffline: true,
+                    shouldFallbackToArchive: true
+                )
+            }
+            let nextKey = currentEditionKey.flatMap { key in
+                selectable.contains(where: { $0.key == key }) ? key : nil
+            } ?? selectable[0].key
+            return TaiyakuBookOpenResolution(
+                targetEditionKey: nextKey,
+                requestedEditionKey: nil,
+                isOffline: true,
+                shouldFallbackToArchive: false
+            )
+
+        case .unavailable, .failed:
+            return TaiyakuBookOpenResolution(
+                targetEditionKey: currentEditionKey,
+                requestedEditionKey: requestedEditionKey,
+                isOffline: currentIsOffline,
+                shouldFallbackToArchive: false
+            )
+        }
+    }
+}
+
 /// Pending `taiyaku://connect` deep-link request queued for user confirmation in the source editor.
 public struct PendingConnectRequest: Identifiable, Sendable, Equatable {
     public let id: UUID
@@ -833,6 +964,7 @@ public final class AppEnvironment {
     public let directionCoordinator: DirectionCoordinator
     public let downloadStore: DownloadStore
     public let downloadManager: DownloadManager
+    public let bookCacheStore: BookCacheStore
     public let credentials: any CredentialProvider
     public let coverCache: CoverImageCache
     public static let defaultEPUBCacheLimitBytes: Int64 = 512 * 1024 * 1024
@@ -1303,6 +1435,7 @@ public final class AppEnvironment {
     }
 
     @ObservationIgnored private var workDetailCache: [String: TaiyakuWorkDetail] = [:]
+    @ObservationIgnored private var bookProgressRevisions: [String: [String: String]] = [:]
     @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
     @ObservationIgnored private var activePendingProgressSyncTasks: [String: ActivePendingSync] = [:]
     @ObservationIgnored private var activePendingMarkFlushTasks: [String: ActivePendingSync] = [:]
@@ -1350,8 +1483,10 @@ public final class AppEnvironment {
     ) {
         self.database = database
         let localDirectory = localStorageDirectory ?? Self.defaultLocalStorageDirectory()
+        let resolvedDownloadsDirectory = downloadManager?.downloadsDirectory ?? DownloadManager.defaultDownloadsDirectory()
+        let resolvedEPUBCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
         let files = AppFileDirectories(
-            downloads: downloadManager?.downloadsDirectory ?? DownloadManager.defaultDownloadsDirectory(),
+            downloads: resolvedDownloadsDirectory,
             localLibrary: localDirectory
         )
         let catStore = CatalogStore(database: database, files: files)
@@ -1370,7 +1505,7 @@ public final class AppEnvironment {
         self.directionCoordinator = coordinator
         let dlStore = DownloadStore(database: database, files: files)
         self.downloadStore = dlStore
-        self.downloadManager = downloadManager ?? DownloadManager(
+        let dlManager = downloadManager ?? DownloadManager(
             downloadStore: dlStore,
             authHeaderProvider: { sourceID in
                 guard let sources = try? catStore.fetchSources(),
@@ -1389,10 +1524,21 @@ public final class AppEnvironment {
                 )
             }
         )
+        self.downloadManager = dlManager
+        // Derive both book cache tiers from configured roots so custom test directories stay isolated.
+        let pinnedBookRoot = resolvedDownloadsDirectory.appendingPathComponent("BookPinned", isDirectory: true)
+        let streamedBookRoot = resolvedEPUBCacheDirectory
+            .deletingLastPathComponent()
+            .appendingPathComponent("BookCache", isDirectory: true)
+        self.bookCacheStore = BookCacheStore(
+            database: database,
+            pinnedRootDirectory: pinnedBookRoot,
+            streamedRootDirectory: streamedBookRoot
+        )
         self.credentials = credentials
         self.coverCache = coverCache
         self.localStorageDirectory = localDirectory
-        self.epubCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
+        self.epubCacheDirectory = resolvedEPUBCacheDirectory
         self.epubCacheLimitBytes = max(0, epubCacheLimitBytes)
         self.userDefaults = userDefaults
         self.unshownPositions = Set(userDefaults.stringArray(forKey: Self.unshownPositionsDefaultsKey) ?? [])
@@ -1418,6 +1564,10 @@ public final class AppEnvironment {
                 self?.source(id: sourceID)
             }
         )
+        dlManager.setPostVerificationHook { [weak self] record, mediaKind in
+            guard let self else { return .completed }
+            return await self.pinTaiyakuBookForDownload(record: record, mediaKind: mediaKind)
+        }
 
         reloadFromStore()
         // Reading resolves both forms, so nothing has to wait for this.
@@ -2205,6 +2355,7 @@ public final class AppEnvironment {
                 oldServerSources.remove(source.id)
                 checkedSaveSources.remove(source.id)
                 clearWorkDetailCache(for: source.id)
+                try? bookCacheStore.removeAll(forSourceID: source.id)
                 clearSyncMemory(forSourceID: source.id)
                 try? catalogStore.clearPendingLibraryMarks(sourceID: source.id)
                 try? catalogStore.clearServerReadState(
@@ -2279,6 +2430,7 @@ public final class AppEnvironment {
         }
         coverCache.removeEntries(forSourceID: source.id)
         removeEPUBCache(forSourceID: source.id)
+        try? bookCacheStore.removeAll(forSourceID: source.id)
         clearWorkDetailCache(for: source.id, knownVolumeIDs: matchingMemoryVolumeIDs)
         oldServerSources.remove(source.id)
         checkedSaveSources.remove(source.id)
@@ -2828,10 +2980,15 @@ public final class AppEnvironment {
     private func clearWorkDetailCache(for sourceID: String, knownVolumeIDs: Set<String> = []) {
         let matchedVolumeIDs = knownVolumeIDs.union(
             matchingVolumeIDs(forSourceID: sourceID, from: Array(workDetailCache.keys))
+        ).union(
+            matchingVolumeIDs(forSourceID: sourceID, from: Array(bookProgressRevisions.keys))
         )
         let workPrefix = "\(sourceID):work:"
         let volPrefix = "\(sourceID):vol:"
         workDetailCache = workDetailCache.filter { key, _ in
+            !matchedVolumeIDs.contains(key) && !key.hasPrefix(workPrefix) && !key.hasPrefix(volPrefix)
+        }
+        bookProgressRevisions = bookProgressRevisions.filter { key, _ in
             !matchedVolumeIDs.contains(key) && !key.hasPrefix(workPrefix) && !key.hasPrefix(volPrefix)
         }
     }
@@ -3618,12 +3775,19 @@ public final class AppEnvironment {
             volumeID: volumeID,
             editionKey: editionKey
         )
+        try? bookCacheStore.unpinEdition(editionKey, volumeID: volumeID, sourceID: sourceID)
+        bookProgressRevisions.removeValue(forKey: volumeID)
         reloadFromStore()
     }
 
     public func deleteDownloads(ids: [String]) throws {
+        let targets = ids.compactMap { downloadManager.downloads[$0] }
         defer { reloadFromStore() }
         try downloadManager.deleteDownloads(ids: ids)
+        for record in targets {
+            try? bookCacheStore.unpinEdition(record.editionKey, volumeID: record.volumeID, sourceID: record.sourceID)
+            bookProgressRevisions.removeValue(forKey: record.volumeID)
+        }
     }
 
     public func openDownloadedRecord(_ record: DownloadRecord, catalogVolume: Volume? = nil) {
@@ -3840,7 +4004,8 @@ public final class AppEnvironment {
         editionKey: String,
         mediaKind: MediaKind,
         totalPages: Int,
-        finalChapterIndex: Int?
+        finalChapterIndex: Int?,
+        finalBlockIndex: Int? = nil
     ) {
         // Record an active offer as seen before clearing so moving on settles the offer across editions.
         activeReaderSession(
@@ -3857,7 +4022,9 @@ public final class AppEnvironment {
             ? BookLocator(
                 chapterIndex: max(0, finalChapterIndex ?? 0),
                 chapterProgress: 1.0,
-                bookProgress: 1.0
+                bookProgress: 1.0,
+                blockIndex: finalBlockIndex.map { max(0, $0) },
+                charOffsetInBlock: finalBlockIndex != nil ? 0 : nil
             )
             : nil
 
@@ -4861,15 +5028,17 @@ public final class AppEnvironment {
             ? (metadata.knewClear.map(KnewClearWire.id) ?? .null)
             : .absent
 
-        guard let payload = detail.progressPayload(
-            editionKey: progress.editionKey,
-            pageIndex: progress.pageIndex,
-            isCompleted: progress.isCompleted,
-            bookProgress: progress.bookLocator?.bookProgress,
+        let bookRevisionOverride = (progress.isCompleted && progress.bookLocator?.blockIndex != nil)
+            ? cachedBookProgressRevision(forVolumeID: progress.volumeID, editionKey: progress.editionKey)
+            : nil
+        guard let payload = makeProgressPayload(
+            for: progress,
+            detail: detail,
             anchorOverride: anchorOverride,
             save: saveToSend,
             knew: knewToSend,
-            knewClear: knewClearToSend
+            knewClear: knewClearToSend,
+            bookRevisionOverride: bookRevisionOverride
         ) else {
             if !hasMoved(source), sessionEpoch(for: source.id) == expectedEpoch {
                 clearNeedsSyncForPermanentFailure(progress)
@@ -4892,12 +5061,13 @@ public final class AppEnvironment {
         do {
             let putResult = try await client.putProgress(
                 work: slug,
-                progress: progress,
-                detail: detail,
-                anchorOverride: anchorOverride,
-                save: saveToSend,
-                knew: knewToSend,
-                knewClear: knewClearToSend
+                edition: payload.edition,
+                slot: payload.slot,
+                at: payload.at,
+                end: payload.end,
+                save: payload.save,
+                knew: payload.knew,
+                knewClear: payload.knewClear
             )
             // Drop responses from a deleted source or previous credential session before mutating store state.
             guard sessionEpoch(for: source.id) == expectedEpoch, !hasMoved(source) else {
@@ -5768,6 +5938,9 @@ public final class AppEnvironment {
         samePlaceAs row: ReadingProgress,
         detail: TaiyakuWorkDetail
     ) -> Bool {
+        if let blockIndex = row.bookLocator?.blockIndex {
+            return max(0, blockIndex) == position.slot && row.isCompleted == (position.end != nil)
+        }
         guard let place = detail.progressPayload(
             editionKey: row.editionKey,
             pageIndex: row.pageIndex,
@@ -5775,6 +5948,43 @@ public final class AppEnvironment {
             bookProgress: row.bookLocator?.bookProgress
         ) else { return false }
         return place.slot == position.slot && (place.end != nil) == (position.end != nil)
+    }
+
+    private func makeProgressPayload(
+        for progress: ReadingProgress,
+        detail: TaiyakuWorkDetail,
+        anchorOverride: TaiyakuMemberPageDTO?,
+        save: String?,
+        knew: PositionSaveKnewMap?,
+        knewClear: KnewClearWire = .absent,
+        bookRevisionOverride: String?
+    ) -> TaiyakuPutProgressRequestDTO? {
+        if let blockIndex = progress.bookLocator?.blockIndex {
+            // /book positions map 1:1 to block indices; bypass proportional bookProgress rounding and comic `at` anchors.
+            let revision = bookRevisionOverride ?? detail.editions[progress.editionKey]?.epubRevision
+            let end: TaiyakuEndObservationDTO? = progress.isCompleted
+                ? revision.map { TaiyakuEndObservationDTO(kind: "epub", at: nil, revision: $0) }
+                : nil
+            return TaiyakuPutProgressRequestDTO(
+                edition: progress.editionKey,
+                slot: max(0, blockIndex),
+                at: nil,
+                end: end,
+                save: save,
+                knew: knew,
+                knewClear: knewClear
+            )
+        }
+        return detail.progressPayload(
+            editionKey: progress.editionKey,
+            pageIndex: progress.pageIndex,
+            isCompleted: progress.isCompleted,
+            bookProgress: progress.bookLocator?.bookProgress,
+            anchorOverride: anchorOverride,
+            save: save,
+            knew: knew,
+            knewClear: knewClear
+        )
     }
 
     /// Puts the server's position in place of this device's row, so that nothing is left to send over it.
@@ -7229,6 +7439,405 @@ public final class AppEnvironment {
         return nil
     }
 
+    // MARK: - Taiyaku /book Cache & Pinning
+
+    public func hasCachedTaiyakuBook(for volume: Volume) -> Bool {
+        (try? bookCacheStore.loadBookJSON(volumeID: volume.id)) != nil
+    }
+
+    private func cacheBookProgressRevisions(from document: TaiyakuBookDocument, volumeID: String) {
+        var revisions: [String: String] = [:]
+        for (editionKey, edition) in document.editions {
+            if let revision = edition.progressRevision {
+                revisions[editionKey] = revision
+            }
+        }
+        bookProgressRevisions[volumeID] = revisions
+    }
+
+    private func cachedBookProgressRevision(forVolumeID volumeID: String, editionKey: String) -> String? {
+        if let cachedMap = bookProgressRevisions[volumeID] {
+            return cachedMap[editionKey]
+        }
+        guard let document = cachedBookDocument(forVolumeID: volumeID) else {
+            return nil
+        }
+        cacheBookProgressRevisions(from: document, volumeID: volumeID)
+        return bookProgressRevisions[volumeID]?[editionKey]
+    }
+
+    private func cachedBookDocument(forVolumeID volumeID: String) -> TaiyakuBookDocument? {
+        guard let cached = try? bookCacheStore.loadBookJSON(volumeID: volumeID) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(TaiyakuBookDocument.self, from: cached.data)
+    }
+
+    private nonisolated static func isTransientBookFetchError(_ error: Error) -> Bool {
+        if case TaiyakuAPIError.unauthorized = error {
+            return false
+        }
+        if case TaiyakuAPIError.httpStatus(let code, _) = error {
+            return code == 408 || code == 429 || code >= 500
+        }
+        if error is DecodingError {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func referencedImageIndices(in edition: TaiyakuBookEdition) -> [Int] {
+        var indices = Set<Int>()
+        for figure in edition.figures {
+            indices.insert(figure.image)
+        }
+        for block in edition.blocks {
+            for mark in block.marks {
+                if case .image(_, _, let imageIndex, _, _) = mark {
+                    indices.insert(imageIndex)
+                }
+            }
+        }
+        return indices.sorted()
+    }
+
+    private func fetchBookWithSingleRetry(
+        client: TaiyakuClient,
+        slug: String
+    ) async throws -> TaiyakuBookFetchResult {
+        var attempt = 0
+        while true {
+            do {
+                return try await client.fetchBook(work: slug, etag: nil)
+            } catch {
+                guard attempt == 0,
+                      !Task.isCancelled,
+                      Self.isTransientBookFetchError(error)
+                else {
+                    throw error
+                }
+                attempt += 1
+            }
+        }
+    }
+
+    private func fetchBookImageWithSingleRetry(
+        client: TaiyakuClient,
+        slug: String,
+        editionKey: String,
+        imageIndex: Int,
+        imageVersion: String?
+    ) async throws -> TaiyakuBookImageFetchResult {
+        var attempt = 0
+        while true {
+            do {
+                return try await client.fetchBookImageData(
+                    work: slug,
+                    edition: editionKey,
+                    index: imageIndex,
+                    imageVersion: imageVersion,
+                    etag: nil
+                )
+            } catch {
+                guard attempt == 0,
+                      !Task.isCancelled,
+                      Self.isTransientBookFetchError(error)
+                else {
+                    throw error
+                }
+                attempt += 1
+            }
+        }
+    }
+
+    /// Pins `/book` JSON and every image referenced by `record.editionKey` after an EPUB download verifies.
+    /// Download-only (`403`) and older (`404`) servers skip cleanly without failing the download.
+    public func pinTaiyakuBookForDownload(
+        record: DownloadRecord,
+        mediaKind: MediaKind
+    ) async -> DownloadPostVerificationOutcome {
+        guard mediaKind == .epub,
+              let source = source(id: record.sourceID),
+              source.kind == .taiyaku,
+              let baseURL = source.baseURL
+        else {
+            return .completed
+        }
+        let expectedEpoch = sessionEpoch(for: source.id)
+        let slug = TaiyakuClient.workSlug(fromVolumeID: record.volumeID, sourceID: source.id)
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: source)?.taiyakuCredentials,
+            session: customURLSession
+        )
+
+        let fetchResult: TaiyakuBookFetchResult
+        do {
+            fetchResult = try await fetchBookWithSingleRetry(client: client, slug: slug)
+        } catch {
+            return .failed("Could not cache book data for offline reading. \(error.localizedDescription)")
+        }
+
+        guard !Task.isCancelled,
+              sessionEpoch(for: source.id) == expectedEpoch,
+              !hasMoved(source)
+        else {
+            return .failed("Source changed while caching book data.")
+        }
+
+        switch fetchResult {
+        case .unavailable(.streamingNotAllowed), .unavailable(.endpointUnsupported), .notModified:
+            return .completed
+        case .document(let document, let rawJSON, let etag):
+            guard let bookEdition = document.editions[record.editionKey] else {
+                return .completed
+            }
+            do {
+                try bookCacheStore.saveBookJSON(
+                    rawJSON,
+                    etag: etag,
+                    volumeID: record.volumeID,
+                    sourceID: source.id,
+                    workSlug: slug,
+                    pinEditionKey: record.editionKey
+                )
+                cacheBookProgressRevisions(from: document, volumeID: record.volumeID)
+            } catch {
+                return .failed("Could not save book data for offline reading. \(error.localizedDescription)")
+            }
+
+            let imageIndices = Self.referencedImageIndices(in: bookEdition)
+            for imageIndex in imageIndices {
+                do {
+                    let imageResult = try await fetchBookImageWithSingleRetry(
+                        client: client,
+                        slug: slug,
+                        editionKey: record.editionKey,
+                        imageIndex: imageIndex,
+                        imageVersion: bookEdition.imageVersion
+                    )
+                    guard !Task.isCancelled,
+                          sessionEpoch(for: source.id) == expectedEpoch,
+                          !hasMoved(source)
+                    else {
+                        try? bookCacheStore.unpinEdition(record.editionKey, volumeID: record.volumeID, sourceID: source.id)
+                        return .failed("Source changed while caching book images.")
+                    }
+                    if case .image(let data, let mimeType, _) = imageResult {
+                        try bookCacheStore.saveImage(
+                            data,
+                            mimeType: mimeType,
+                            volumeID: record.volumeID,
+                            sourceID: source.id,
+                            editionKey: record.editionKey,
+                            imageIndex: imageIndex,
+                            imageVersion: bookEdition.imageVersion,
+                            pinned: true
+                        )
+                    }
+                } catch {
+                    try? bookCacheStore.unpinEdition(record.editionKey, volumeID: record.volumeID, sourceID: source.id)
+                    return .failed("Could not cache book images for offline reading. \(error.localizedDescription)")
+                }
+            }
+            return .completed
+        }
+    }
+
+    /// Loads `/book` from disk immediately when cached, otherwise fetches it into the streamed tier.
+    /// Pinned cache hits start as `isOffline: true` until background revalidation confirms connectivity.
+    public func loadTaiyakuBookForReader(
+        volume: Volume,
+        source: Source?
+    ) async -> TaiyakuBookLoadOutcome {
+        let resolvedSource = source ?? self.source(id: volume.sourceID)
+        guard let resolvedSource,
+              resolvedSource.kind == .taiyaku,
+              let baseURL = resolvedSource.baseURL
+        else {
+            return .fallback(reason: nil, errorMessage: nil)
+        }
+
+        if let cached = try? bookCacheStore.loadBookJSON(volumeID: volume.id),
+           let decoded = try? JSONDecoder().decode(TaiyakuBookDocument.self, from: cached.data)
+        {
+            cacheBookProgressRevisions(from: decoded, volumeID: volume.id)
+            return .loaded(book: decoded, fromCache: true, isOffline: cached.record.isPinned)
+        }
+
+        let expectedEpoch = sessionEpoch(for: resolvedSource.id)
+        let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: resolvedSource.id)
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
+            session: customURLSession
+        )
+
+        do {
+            let result = try await client.fetchBook(work: slug, etag: nil)
+            guard sessionEpoch(for: resolvedSource.id) == expectedEpoch,
+                  !hasMoved(resolvedSource)
+            else {
+                return .fallback(reason: nil, errorMessage: "Source changed.")
+            }
+            switch result {
+            case .document(let document, let rawJSON, let etag):
+                try? bookCacheStore.saveBookJSON(
+                    rawJSON,
+                    etag: etag,
+                    volumeID: volume.id,
+                    sourceID: resolvedSource.id,
+                    workSlug: slug,
+                    pinEditionKey: nil
+                )
+                try? bookCacheStore.enforceStreamedLimit(epubCacheLimitBytes)
+                cacheBookProgressRevisions(from: document, volumeID: volume.id)
+                return .loaded(book: document, fromCache: false, isOffline: false)
+            case .notModified:
+                return .fallback(reason: nil, errorMessage: nil)
+            case .unavailable(let reason):
+                return .fallback(reason: reason, errorMessage: nil)
+            }
+        } catch {
+            return .fallback(reason: nil, errorMessage: error.localizedDescription)
+        }
+    }
+
+    /// Revalidates a cached `/book` entry with `If-None-Match` and returns the updated document on `200`.
+    public func revalidateTaiyakuBook(
+        volume: Volume,
+        source: Source?
+    ) async -> TaiyakuBookDocument? {
+        if case .updated(let document) = await revalidateTaiyakuBookOutcome(volume: volume, source: source) {
+            return document
+        }
+        return nil
+    }
+
+    func revalidateTaiyakuBookOutcome(
+        volume: Volume,
+        source: Source?
+    ) async -> TaiyakuBookRevalidationOutcome {
+        let resolvedSource = source ?? self.source(id: volume.sourceID)
+        guard let resolvedSource,
+              resolvedSource.kind == .taiyaku,
+              let baseURL = resolvedSource.baseURL,
+              let cached = try? bookCacheStore.loadBookJSON(volumeID: volume.id)
+        else {
+            return .failed
+        }
+
+        let expectedEpoch = sessionEpoch(for: resolvedSource.id)
+        let slug = cached.record.workSlug.isEmpty
+            ? TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: resolvedSource.id)
+            : cached.record.workSlug
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
+            session: customURLSession
+        )
+
+        do {
+            let result = try await client.fetchBook(work: slug, etag: cached.record.etag)
+            guard sessionEpoch(for: resolvedSource.id) == expectedEpoch,
+                  !hasMoved(resolvedSource)
+            else {
+                return .failed
+            }
+            switch result {
+            case .document(let document, let rawJSON, let etag):
+                // Write back to the pinned tier when pinned so `loadBookJSON` never keeps serving stale pinned JSON.
+                let pinKey = cached.record.isPinned ? cached.record.pinnedEditions.first : nil
+                try? bookCacheStore.saveBookJSON(
+                    rawJSON,
+                    etag: etag,
+                    volumeID: volume.id,
+                    sourceID: resolvedSource.id,
+                    workSlug: slug,
+                    pinEditionKey: pinKey
+                )
+                if pinKey == nil {
+                    try? bookCacheStore.enforceStreamedLimit(epubCacheLimitBytes)
+                }
+                cacheBookProgressRevisions(from: document, volumeID: volume.id)
+                return .updated(document)
+            case .notModified:
+                return .notModified
+            case .unavailable(let reason):
+                return .unavailable(reason)
+            }
+        } catch {
+            return Self.isConnectionFailure(error) ? .offline : .failed
+        }
+    }
+
+    /// Loads an edition image from `BookCacheStore`, fetching and caching it on demand when online.
+    public func loadTaiyakuBookImage(
+        volume: Volume,
+        source: Source?,
+        editionKey: String,
+        imageIndex: Int,
+        imageVersion: String?
+    ) async -> (data: Data, mimeType: String?)? {
+        if let cached = bookCacheStore.loadImage(
+            volumeID: volume.id,
+            editionKey: editionKey,
+            imageIndex: imageIndex,
+            expectedImageVersion: imageVersion
+        ) {
+            return cached
+        }
+        let resolvedSource = source ?? self.source(id: volume.sourceID)
+        guard let resolvedSource,
+              resolvedSource.kind == .taiyaku,
+              let baseURL = resolvedSource.baseURL
+        else {
+            return nil
+        }
+
+        let expectedEpoch = sessionEpoch(for: resolvedSource.id)
+        let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: resolvedSource.id)
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
+            session: customURLSession
+        )
+
+        do {
+            let result = try await client.fetchBookImageData(
+                work: slug,
+                edition: editionKey,
+                index: imageIndex,
+                imageVersion: imageVersion,
+                etag: nil
+            )
+            guard sessionEpoch(for: resolvedSource.id) == expectedEpoch,
+                  !hasMoved(resolvedSource),
+                  case .image(let data, let mimeType, _) = result
+            else {
+                return nil
+            }
+            let isPinnedEdition = (try? bookCacheStore.loadBookJSON(volumeID: volume.id))?
+                .record.pinnedEditions.contains(editionKey) ?? false
+            try? bookCacheStore.saveImage(
+                data,
+                mimeType: mimeType,
+                volumeID: volume.id,
+                sourceID: resolvedSource.id,
+                editionKey: editionKey,
+                imageIndex: imageIndex,
+                imageVersion: imageVersion,
+                pinned: isPinnedEdition
+            )
+            if !isPinnedEdition {
+                try? bookCacheStore.enforceStreamedLimit(epubCacheLimitBytes)
+            }
+            return (data, mimeType)
+        } catch {
+            return nil
+        }
+    }
+
     /// Resolves a local file URL for an EPUB edition, preferring:
     /// 1) completed offline downloads from `DownloadManager`,
     /// 2) local file imports (`remoteURL.isFileURL`),
@@ -8435,12 +9044,13 @@ public final class AppEnvironment {
                         let samePlace = names(newest, samePlaceAs: localStored.progress, detail: detail)
                         let sameSlotOnOldServer = !usesCheckedSaves
                             && !localStored.needsSync
-                            && detail.progressPayload(
-                                editionKey: localStored.progress.editionKey,
-                                pageIndex: localStored.progress.pageIndex,
-                                isCompleted: localStored.progress.isCompleted,
-                                bookProgress: localStored.progress.bookLocator?.bookProgress
-                            )?.slot == newest.slot
+                            && (localStored.progress.bookLocator?.blockIndex.map { max(0, $0) }
+                                ?? detail.progressPayload(
+                                    editionKey: localStored.progress.editionKey,
+                                    pageIndex: localStored.progress.pageIndex,
+                                    isCompleted: localStored.progress.isCompleted,
+                                    bookProgress: localStored.progress.bookLocator?.bookProgress
+                                )?.slot) == newest.slot
                         localMatchesNewestCompleted = sameSave || samePlace || sameSlotOnOldServer
                     } else {
                         localMatchesNewestCompleted = false
@@ -8654,6 +9264,8 @@ public final class AppEnvironment {
     public func clearImageCache() {
         coverCache.clear()
         clearEPUBCache()
+        try? bookCacheStore.clearStreamedCache()
+        bookProgressRevisions.removeAll()
         bumpCoverRefreshToken()
     }
 
@@ -8875,24 +9487,63 @@ enum ReconciledOfferDestination: Equatable, Sendable {
     case switchToBookMode(Edition, target: ReconciledReaderTarget)
     case switchToComicMode(Edition, target: ReconciledReaderTarget)
     case fallbackCurrentEditionEnd(editionKey: String, isBook: Bool)
+    case offlineEditionUnavailable(Edition)
 
     static func resolve(
         accepted: ReadingProgress,
         currentEditionKey: String?,
         isBookSession: Bool,
         hydratedEditions: [Edition],
-        allVolumeEditions: [Edition]
+        allVolumeEditions: [Edition],
+        bookDocument: TaiyakuBookDocument? = nil,
+        isOffline: Bool = false
     ) -> ReconciledOfferDestination {
         let landAtEnd = accepted.isCompleted
         if let currentEditionKey, currentEditionKey == accepted.editionKey {
             let bookProgress: Double? = isBookSession
                 ? (landAtEnd ? 1.0 : accepted.bookLocator?.bookProgress)
                 : nil
+            let blockIndex: Int?
+            if isBookSession, let bookDocument, let edition = bookDocument.editions[accepted.editionKey] {
+                blockIndex = landAtEnd ? max(0, edition.blocks.count - 1) : accepted.bookLocator?.blockIndex
+            } else {
+                blockIndex = isBookSession ? accepted.bookLocator?.blockIndex : nil
+            }
             return .sameModeTarget(ReconciledReaderTarget(
                 editionKey: accepted.editionKey,
                 pageIndex: accepted.pageIndex,
                 landAtEnd: landAtEnd,
-                bookProgress: bookProgress
+                bookProgress: bookProgress,
+                blockIndex: blockIndex
+            ))
+        }
+
+        if isBookSession,
+           !landAtEnd,
+           let currentEditionKey,
+           let bookDocument,
+           bookDocument.hub != nil,
+           bookDocument.editions[accepted.editionKey] != nil,
+           let targetBookEdition = bookDocument.editions[currentEditionKey]
+        {
+            let sourceBlock = accepted.bookLocator?.blockIndex ?? accepted.pageIndex
+            let mappedBlock = TaiyakuBookEngine.counterpart(
+                in: bookDocument,
+                from: accepted.editionKey,
+                to: currentEditionKey,
+                blockIndex: sourceBlock
+            )
+            let clampedBlock = targetBookEdition.blocks.isEmpty
+                ? max(0, mappedBlock)
+                : min(max(0, mappedBlock), targetBookEdition.blocks.count - 1)
+            let starts = TaiyakuBookEngine.characterStarts(of: targetBookEdition.blocks)
+            let mappedProgress = TaiyakuBookEngine.bookProgress(starts: starts, blockIndex: clampedBlock)
+            return .sameModeTarget(ReconciledReaderTarget(
+                editionKey: currentEditionKey,
+                pageIndex: clampedBlock,
+                landAtEnd: false,
+                bookProgress: mappedProgress,
+                blockIndex: clampedBlock
             ))
         }
 
@@ -8905,12 +9556,26 @@ enum ReconciledOfferDestination: Equatable, Sendable {
 
         switch targetEdition.mediaKind {
         case .epub:
+            if isBookSession && isOffline && !targetEdition.downloadState.isCompleted {
+                if landAtEnd {
+                    let fallbackKey = currentEditionKey ?? hydratedEditions.first?.key ?? accepted.editionKey
+                    return .fallbackCurrentEditionEnd(editionKey: fallbackKey, isBook: true)
+                }
+                return .offlineEditionUnavailable(targetEdition)
+            }
             let bookProgress = landAtEnd ? 1.0 : (accepted.bookLocator?.bookProgress ?? 0.0)
+            let blockIndex: Int?
+            if let bookDocument, let targetBookEdition = bookDocument.editions[targetEdition.key] {
+                blockIndex = landAtEnd ? max(0, targetBookEdition.blocks.count - 1) : accepted.bookLocator?.blockIndex
+            } else {
+                blockIndex = accepted.bookLocator?.blockIndex
+            }
             let target = ReconciledReaderTarget(
                 editionKey: targetEdition.key,
                 pageIndex: accepted.pageIndex,
                 landAtEnd: landAtEnd,
-                bookProgress: bookProgress
+                bookProgress: bookProgress,
+                blockIndex: blockIndex
             )
             return isBookSession
                 ? .switchBookEdition(targetEdition, target: target)
@@ -9600,6 +10265,12 @@ private struct ReaderPresentationView: View {
     @State private var resolvedInitialPage: Int
     @State private var resolvedInitialLocator: BookLocator?
     @State private var workDetail: TaiyakuWorkDetail?
+    @State private var loadedBookDocument: TaiyakuBookDocument?
+    @State private var bookIsOffline = false
+    @State private var pendingRequestedBookEditionKey: String?
+    @State private var userChangedBookEditionDuringRevalidation = false
+    @State private var bookModeUnavailableMessage: String?
+    @State private var bookRevalidationTask: Task<Void, Never>?
     @State private var loadedEPUBArchive: EPUBArchive?
     @State private var loadedEPUBEditionKey: String?
     @State private var activeSwitchID: UUID?
@@ -9691,7 +10362,7 @@ private struct ReaderPresentationView: View {
 
     private var currentActiveEditionKey: String? {
         if isBookSession {
-            return loadedEPUBEditionKey ?? liveEditionKey ?? resolvedEditionKey ?? activeEdition?.key
+            return liveEditionKey ?? loadedEPUBEditionKey ?? resolvedEditionKey ?? activeEdition?.key
         }
         return liveEditionKey ?? resolvedEditionKey ?? activeEdition?.key
     }
@@ -9759,6 +10430,8 @@ private struct ReaderPresentationView: View {
         .onDisappear {
             editionSwitchTask?.cancel()
             editionSwitchTask = nil
+            bookRevalidationTask?.cancel()
+            bookRevalidationTask = nil
             activeSwitchID = nil
             progressSession.close()
         }
@@ -9781,8 +10454,15 @@ private struct ReaderPresentationView: View {
     private var readerContent: some View {
         if let loadError {
             loadErrorView(message: loadError)
-        } else if isAwaitingHydration || (isBookSession && loadedEPUBArchive == nil) {
+        } else if isAwaitingHydration || (isBookSession && loadedBookDocument == nil && loadedEPUBArchive == nil) {
             loadingView
+        } else if isBookSession, let book = loadedBookDocument {
+            taiyakuBookReaderContent(
+                book: book,
+                currentShortLabel: NextVolumeResolver.shortLabel(for: session.volume),
+                nextHint: currentNextVolumeResolution?.hint,
+                previousHint: currentPreviousVolumeResolution?.hint
+            )
         } else if isBookSession, let archive = loadedEPUBArchive {
             bookReaderContent(
                 archive: archive,
@@ -9847,6 +10527,103 @@ private struct ReaderPresentationView: View {
         }
     }
 
+    private func taiyakuBookReaderContent(
+        book: TaiyakuBookDocument,
+        currentShortLabel: String,
+        nextHint: NextVolumeHint?,
+        previousHint: NextVolumeHint?
+    ) -> some View {
+        let candidateKey = resolvedEditionKey ?? activeEdition?.key
+        let activeKey = candidateKey.flatMap { book.editions[$0] != nil ? $0 : nil }
+            ?? TaiyakuBookEngine.editionOrder(in: book).first
+            ?? "default"
+        let liveEditions = hydratedEditions.map { edition -> Edition in
+            var copy = edition
+            let state = environment.liveDownloadState(
+                sourceID: session.volume.sourceID,
+                volumeID: session.volume.id,
+                editionKey: edition.key
+            )
+            if state != .remote || edition.downloadState != .remote {
+                copy.downloadState = state
+            }
+            return copy
+        }
+        let volume = session.volume
+        let source = session.source
+        let env = environment
+        let imageLoader: TaiyakuBookImageLoader = { editionKey, imageIndex, imageVersion in
+            await env.loadTaiyakuBookImage(
+                volume: volume,
+                source: source,
+                editionKey: editionKey,
+                imageIndex: imageIndex,
+                imageVersion: imageVersion
+            )
+        }
+        return TaiyakuBookReaderView(
+            volume: session.volume,
+            book: book,
+            editions: liveEditions,
+            activeEditionKey: activeKey,
+            initialCompanionEditionKey: session.initialCompanionEditionKey
+                ?? environment.companionEditionKey(forVolumeID: session.volume.id),
+            isOffline: bookIsOffline,
+            initialLocator: resolvedInitialLocator,
+            isActiveSession: isActiveSession,
+            managesStatusBar: false,
+            initialPreferences: environment.preferences.bookPreferences,
+            reconciledTarget: reconciledTarget,
+            serverPositionOffer: serverPositionOffer,
+            positionProbe: positionProbe,
+            currentVolumeShortLabel: currentShortLabel,
+            nextVolumeHint: nextHint,
+            previousVolumeHint: previousHint,
+            imageLoader: imageLoader,
+            onProgressChange: { progress, began in
+                handleReaderProgress(progress, began: began)
+            },
+            onPreferencesChange: { updatedBookPrefs in
+                environment.preferences.bookPreferences = updatedBookPrefs
+            },
+            onCompanionEditionChange: { editionKey in
+                environment.saveCompanionEditionKey(
+                    editionKey,
+                    volumeID: session.volume.id,
+                    sourceID: session.volume.sourceID
+                )
+            },
+            onActiveEditionChange: { editionKey in
+                if bookRevalidationTask != nil && editionKey != resolvedEditionKey {
+                    userChangedBookEditionDuringRevalidation = true
+                    pendingRequestedBookEditionKey = nil
+                }
+                if resolvedEditionKey != editionKey {
+                    resolvedEditionKey = editionKey
+                }
+                if liveEditionKey != editionKey {
+                    liveEditionKey = editionKey
+                }
+            },
+            onAdvanceToNextVolume: {
+                advanceToNextVolume()
+            },
+            onRetreatToPreviousVolume: {
+                retreatToPreviousVolume()
+            },
+            onFirstContentReady: {
+                onFirstContentReady()
+            },
+            onHUDVisibilityChange: { visible in
+                onHUDVisibilityChange(visible)
+            },
+            onDismiss: {
+                progressSession.close()
+                onCloseReader()
+            }
+        )
+    }
+
     private func bookReaderContent(
         archive: EPUBArchive,
         currentShortLabel: String,
@@ -9872,6 +10649,7 @@ private struct ReaderPresentationView: View {
             currentVolumeShortLabel: currentShortLabel,
             nextVolumeHint: nextHint,
             previousVolumeHint: previousHint,
+            bookModeUnavailableMessage: bookModeUnavailableMessage,
             onProgressChange: { progress, began in
                 handleReaderProgress(progress, began: began)
             },
@@ -10076,10 +10854,16 @@ private struct ReaderPresentationView: View {
             ? (latestReportedProgress?.totalPages ?? 0)
             : 0
         let storedTotalPages = session.volume.progress?.totalPages ?? 0
+        let bookBlockCount = isBookSession ? (loadedBookDocument?.editions[activeKey]?.blocks.count ?? 0) : 0
         let epubSpineCount = isBookSession ? (loadedEPUBArchive?.spine.count ?? 0) : 0
-        let totalPages = max(editionPageCount, progressTotalPages, storedTotalPages, epubSpineCount, session.initialPage + 1, 1)
-        let finalChapterIndex = isBookSession
-            ? loadedEPUBArchive.map { max(0, $0.spine.count - 1) }
+        let totalPages = max(editionPageCount, progressTotalPages, storedTotalPages, bookBlockCount, epubSpineCount, session.initialPage + 1, 1)
+        let finalChapterIndex: Int? = if isBookSession {
+            loadedBookDocument != nil ? 0 : loadedEPUBArchive.map { max(0, $0.spine.count - 1) }
+        } else {
+            nil
+        }
+        let finalBlockIndex: Int? = isBookSession && loadedBookDocument != nil
+            ? max(0, bookBlockCount - 1)
             : nil
 
         let pinnedFinalPage = max(0, totalPages - 1)
@@ -10087,7 +10871,9 @@ private struct ReaderPresentationView: View {
             ? BookLocator(
                 chapterIndex: max(0, finalChapterIndex ?? latestReportedProgress?.bookLocator?.chapterIndex ?? 0),
                 chapterProgress: 1.0,
-                bookProgress: 1.0
+                bookProgress: 1.0,
+                blockIndex: finalBlockIndex,
+                charOffsetInBlock: finalBlockIndex != nil ? 0 : nil
             )
             : nil
 
@@ -10131,7 +10917,8 @@ private struct ReaderPresentationView: View {
                 editionKey: activeKey,
                 mediaKind: mediaKind,
                 totalPages: totalPages,
-                finalChapterIndex: finalChapterIndex
+                finalChapterIndex: finalChapterIndex,
+                finalBlockIndex: finalBlockIndex
             )
         }
     }
@@ -10243,12 +11030,30 @@ private struct ReaderPresentationView: View {
             }
         }
 
+        let liveAllEditions = allEditions.map { edition -> Edition in
+            var copy = edition
+            let state = environment.liveDownloadState(
+                sourceID: session.volume.sourceID,
+                volumeID: session.volume.id,
+                editionKey: edition.key
+            )
+            if state != .remote || edition.downloadState != .remote {
+                copy.downloadState = state
+            }
+            return copy
+        }
+        let liveHydratedEditions = hydratedEditions.map { edition -> Edition in
+            liveAllEditions.first(where: { $0.key == edition.key }) ?? edition
+        }
+
         let destination = ReconciledOfferDestination.resolve(
             accepted: server,
             currentEditionKey: currentActiveEditionKey,
             isBookSession: isBookSession,
-            hydratedEditions: hydratedEditions,
-            allVolumeEditions: allEditions
+            hydratedEditions: liveHydratedEditions,
+            allVolumeEditions: liveAllEditions,
+            bookDocument: loadedBookDocument,
+            isOffline: bookIsOffline
         )
 
         switch destination {
@@ -10279,6 +11084,8 @@ private struct ReaderPresentationView: View {
 
         case .switchToBookMode(let edition, let target):
             editionSwitchTask?.cancel()
+            bookRevalidationTask?.cancel()
+            bookRevalidationTask = nil
             activeSwitchID = nil
             reconciledTarget = nil
             var bookEditions = allEditions.filter { $0.mediaKind == .epub }
@@ -10288,18 +11095,30 @@ private struct ReaderPresentationView: View {
             hydratedEditions = bookEditions
             resolvedEditionKey = edition.key
             liveEditionKey = edition.key
+            loadedBookDocument = nil
+            bookIsOffline = false
+            pendingRequestedBookEditionKey = nil
+            userChangedBookEditionDuringRevalidation = false
+            bookModeUnavailableMessage = nil
             loadedEPUBEditionKey = nil
             loadedEPUBArchive = nil
             resolvedInitialLocator = target.landAtEnd
                 ? BookLocator(chapterIndex: 0, chapterProgress: 1.0, bookProgress: 1.0)
                 : (server.bookLocator ?? BookLocator(chapterIndex: 0, chapterProgress: 0.0, bookProgress: target.bookProgress ?? 0.0))
             editionSwitchTask = Task {
-                _ = await loadInitialBookArchive(landAtEndOverride: target.landAtEnd)
+                _ = await openTaiyakuBookIfAvailable(landAtEndOverride: target.landAtEnd)
             }
 
         case .switchToComicMode(let edition, let target):
             editionSwitchTask?.cancel()
+            bookRevalidationTask?.cancel()
+            bookRevalidationTask = nil
             activeSwitchID = nil
+            loadedBookDocument = nil
+            bookIsOffline = false
+            pendingRequestedBookEditionKey = nil
+            userChangedBookEditionDuringRevalidation = false
+            bookModeUnavailableMessage = nil
             loadedEPUBArchive = nil
             loadedEPUBEditionKey = nil
             var comicEditions = allEditions.filter { $0.mediaKind == .comic }
@@ -10320,12 +11139,37 @@ private struct ReaderPresentationView: View {
                 landAtEnd: true,
                 bookProgress: isBook ? 1.0 : nil
             )
+
+        case .offlineEditionUnavailable(let edition):
+            editionSwitchError = "Download “\(edition.label)” to open this position offline."
         }
     }
 
     /// Records the place a reader that has not been moved shows.
     private func showOpeningPlace() {
         guard let edition = activeEdition else { return }
+        if isBookSession, let book = loadedBookDocument, let bookEdition = book.editions[edition.key] {
+            let totalBlocks = bookEdition.blocks.count
+            let blockIndex: Int
+            if let explicitBlock = resolvedInitialLocator?.blockIndex {
+                blockIndex = totalBlocks > 0 ? min(max(0, explicitBlock), totalBlocks - 1) : max(0, explicitBlock)
+            } else if let bookProgress = resolvedInitialLocator?.bookProgress, bookProgress.isFinite {
+                let starts = TaiyakuBookEngine.characterStarts(of: bookEdition.blocks)
+                blockIndex = TaiyakuBookEngine.blockIndex(starts: starts, progress: bookProgress)
+            } else {
+                blockIndex = resolvedInitialPage
+            }
+            progressSession.show(
+                ReadingProgress(
+                    volumeID: session.volume.id,
+                    editionKey: edition.key,
+                    pageIndex: blockIndex,
+                    totalPages: totalBlocks,
+                    bookLocator: resolvedInitialLocator
+                )
+            )
+            return
+        }
         let totalPages = edition.pageCount
         let pageIndex: Int
         if isBookSession, let bookProgress = resolvedInitialLocator?.bookProgress, bookProgress.isFinite {
@@ -10406,6 +11250,7 @@ private struct ReaderPresentationView: View {
         let canOpenBookLocally = isBookSession && (activeEdition.map {
             environment.isEditionAvailableOffline(volume: session.volume, edition: $0)
                 || environment.hasCachedEPUBFile(for: session.volume, edition: $0)
+                || environment.hasCachedTaiyakuBook(for: session.volume)
         } ?? false)
 
         if canOpenBookLocally {
@@ -10425,7 +11270,7 @@ private struct ReaderPresentationView: View {
                     await applyTaiyakuPreparation(prep)
                 },
                 openLocal: {
-                    await loadInitialBookArchive()
+                    await openTaiyakuBookIfAvailable()
                 },
                 onLatePrepared: { prep in
                     if let detail = prep.detail {
@@ -10459,12 +11304,15 @@ private struct ReaderPresentationView: View {
             let currentActive = activeEdition
             let canOpenOffline = currentActive.map {
                 environment.isEditionAvailableOffline(volume: session.volume, edition: $0)
-                    || (isBookSession && environment.hasCachedEPUBFile(for: session.volume, edition: $0))
+                    || (isBookSession && (
+                        environment.hasCachedEPUBFile(for: session.volume, edition: $0)
+                            || environment.hasCachedTaiyakuBook(for: session.volume)
+                    ))
             } ?? false
 
             if canOpenOffline {
                 if isBookSession {
-                    if await loadInitialBookArchive() {
+                    if await openTaiyakuBookIfAvailable() {
                         progressSession.openedWithoutAnswer()
                     }
                 } else {
@@ -10537,7 +11385,7 @@ private struct ReaderPresentationView: View {
 
         // Settled only once the reader can be shown: an offer nobody saw must not replace the local place.
         if targetIsBook {
-            if await loadInitialBookArchive() {
+            if await openTaiyakuBookIfAvailable() {
                 progressSession.opened(with: prep)
             }
         } else {
@@ -10547,6 +11395,145 @@ private struct ReaderPresentationView: View {
                 progressSession.opened(with: prep)
             }
             isAwaitingHydration = false
+        }
+    }
+
+    /// Opens Taiyaku's `/book` reader when available, falling back transparently to `EPUBArchive`.
+    @discardableResult
+    private func openTaiyakuBookIfAvailable(landAtEndOverride: Bool = false) async -> Bool {
+        guard session.source?.kind == .taiyaku,
+              session.directPageProvider == nil
+        else {
+            bookModeUnavailableMessage = nil
+            return await loadInitialBookArchive(landAtEndOverride: landAtEndOverride)
+        }
+
+        let outcome = await environment.loadTaiyakuBookForReader(
+            volume: session.volume,
+            source: session.source
+        )
+        guard !Task.isCancelled else { return false }
+
+        let liveEditions = hydratedEditions.map { edition -> Edition in
+            var copy = edition
+            let state = environment.liveDownloadState(
+                sourceID: session.volume.sourceID,
+                volumeID: session.volume.id,
+                editionKey: edition.key
+            )
+            if state != .remote || edition.downloadState != .remote {
+                copy.downloadState = state
+            }
+            return copy
+        }
+
+        switch outcome {
+        case .loaded(let book, let fromCache, let isOffline):
+            let requestedKey = session.explicitEditionKey ?? resolvedEditionKey ?? activeEdition?.key
+            let initialPlan = TaiyakuBookOpenPolicy.resolveInitialOpen(
+                book: book,
+                editions: liveEditions,
+                requestedEditionKey: requestedKey,
+                isOffline: isOffline
+            )
+            guard !initialPlan.shouldFallbackToArchive, let targetKey = initialPlan.targetEditionKey else {
+                bookModeUnavailableMessage = nil
+                return await loadInitialBookArchive(landAtEndOverride: landAtEndOverride)
+            }
+
+            if session.landAtEnd || landAtEndOverride {
+                let blocks = book.editions[targetKey]?.blocks ?? []
+                let lastBlock = max(0, blocks.count - 1)
+                resolvedInitialLocator = BookLocator(
+                    chapterIndex: 0,
+                    chapterProgress: 0,
+                    bookProgress: 1.0,
+                    blockIndex: lastBlock,
+                    charOffsetInBlock: 0
+                )
+            } else {
+                resolvedInitialLocator = session.explicitBookLocator ?? resolvedInitialLocator ?? session.initialBookLocator
+            }
+
+            resolvedEditionKey = targetKey
+            liveEditionKey = targetKey
+            loadedEPUBEditionKey = nil
+            loadedEPUBArchive = nil
+            loadedBookDocument = book
+            bookIsOffline = initialPlan.isOffline
+            pendingRequestedBookEditionKey = initialPlan.requestedEditionKey
+            userChangedBookEditionDuringRevalidation = false
+            bookModeUnavailableMessage = nil
+            isAwaitingHydration = false
+            showOpeningPlace()
+
+            if fromCache {
+                bookRevalidationTask?.cancel()
+                let volume = session.volume
+                let source = session.source
+                let env = environment
+                bookRevalidationTask = Task {
+                    let reval = await env.revalidateTaiyakuBookOutcome(volume: volume, source: source)
+                    guard !Task.isCancelled else { return }
+                    bookRevalidationTask = nil
+                    let currentEditions = hydratedEditions.map { edition -> Edition in
+                        var copy = edition
+                        let state = env.liveDownloadState(
+                            sourceID: volume.sourceID,
+                            volumeID: volume.id,
+                            editionKey: edition.key
+                        )
+                        if state != .remote || edition.downloadState != .remote {
+                            copy.downloadState = state
+                        }
+                        return copy
+                    }
+                    let currentBook = loadedBookDocument ?? book
+                    let plan = TaiyakuBookOpenPolicy.resolveAfterRevalidation(
+                        outcome: reval,
+                        currentBook: currentBook,
+                        editions: currentEditions,
+                        currentEditionKey: liveEditionKey ?? resolvedEditionKey,
+                        currentIsOffline: bookIsOffline,
+                        requestedEditionKey: pendingRequestedBookEditionKey,
+                        userChangedEdition: userChangedBookEditionDuringRevalidation
+                    )
+                    if case .updated(let updatedBook) = reval {
+                        loadedBookDocument = updatedBook
+                    }
+                    bookIsOffline = plan.isOffline
+                    pendingRequestedBookEditionKey = plan.requestedEditionKey
+                    userChangedBookEditionDuringRevalidation = false
+                    if plan.shouldFallbackToArchive {
+                        loadedBookDocument = nil
+                        _ = await loadInitialBookArchive(landAtEndOverride: landAtEndOverride)
+                    } else if let nextKey = plan.targetEditionKey {
+                        if resolvedEditionKey != nextKey {
+                            resolvedEditionKey = nextKey
+                        }
+                        if liveEditionKey != nextKey {
+                            liveEditionKey = nextKey
+                        }
+                    }
+                }
+            }
+            return true
+
+        case .fallback(let reason, _):
+            let eligible = TaiyakuBookPolicy.eligibleEditions(from: liveEditions, in: nil)
+            let selectableOffline = TaiyakuBookPolicy.selectableEditions(
+                from: liveEditions,
+                in: nil,
+                isOffline: true
+            )
+            // Only server-declared reasons surface a fallback notice here; generic errors may be transient 5xx responses.
+            bookModeUnavailableMessage = TaiyakuBookPolicy.unavailableModeMessage(
+                isOffline: false,
+                eligibleCount: eligible.count,
+                selectableCount: selectableOffline.count,
+                fallbackReason: reason
+            )
+            return await loadInitialBookArchive(landAtEndOverride: landAtEndOverride)
         }
     }
 
@@ -10606,6 +11593,28 @@ private struct ReaderPresentationView: View {
                 activeSwitchID = nil
             }
         }
+        if let book = loadedBookDocument, book.editions[edition.key] != nil {
+            let liveState = environment.liveDownloadState(
+                sourceID: session.volume.sourceID,
+                volumeID: session.volume.id,
+                editionKey: edition.key
+            )
+            let effectiveState = (liveState != .remote || edition.downloadState != .remote)
+                ? liveState
+                : edition.downloadState
+            if bookIsOffline && !effectiveState.isCompleted {
+                editionSwitchError = "Download “\(edition.label)” to open it offline."
+                return
+            }
+            resolvedEditionKey = edition.key
+            liveEditionKey = edition.key
+            latestReportedProgress = nil
+            if let target {
+                reconciledTarget = target
+            }
+            return
+        }
+
         guard edition.key != loadedEPUBEditionKey else {
             if let target {
                 reconciledTarget = target

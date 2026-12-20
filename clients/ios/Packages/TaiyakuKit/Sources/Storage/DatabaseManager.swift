@@ -565,6 +565,26 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v16_taiyaku_book_cache") { db in
+            try db.create(table: "taiyaku_book_cache", options: [.ifNotExists]) { t in
+                t.column("volumeID", .text).primaryKey().notNull()
+                t.column("sourceID", .text).notNull()
+                t.column("workSlug", .text).notNull()
+                t.column("etag", .text)
+                t.column("isPinned", .integer).notNull().defaults(to: 0)
+                t.column("pinnedEditionsJSON", .text).notNull().defaults(to: "[]")
+                t.column("streamedBytes", .integer).notNull().defaults(to: 0)
+                t.column("updatedAt", .double).notNull()
+                t.column("lastAccessedAt", .double).notNull()
+            }
+            try db.create(
+                index: "idx_taiyaku_book_cache_sourceID",
+                on: "taiyaku_book_cache",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

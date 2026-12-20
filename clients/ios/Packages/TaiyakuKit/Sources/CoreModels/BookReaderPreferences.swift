@@ -335,6 +335,23 @@ public enum BookWritingDirection: String, Sendable, Hashable, Codable, CaseItera
     }
 }
 
+/// Edition presentation mode for the EPUB reader.
+public enum BookEditionViewMode: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
+    case oneEdition
+    case compare
+    case interlinear
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .oneEdition: return "One edition"
+        case .compare: return "Compare editions"
+        case .interlinear: return "Interlinear"
+        }
+    }
+}
+
 /// User typography, theme, layout, and transition preferences for the iOS EPUB reader.
 public struct BookReaderPreferences: Sendable, Hashable, Codable {
     public static let fontSizeRange: ClosedRange<Double> = 12.0...34.0
@@ -352,6 +369,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
     public var overridePublisherColors: Bool
     public var writingDirection: BookWritingDirection
     public var showFurigana: Bool
+    public var editionViewMode: BookEditionViewMode
+    public var hideInterlinearTranslation: Bool
 
     public static let `default` = BookReaderPreferences()
 
@@ -367,7 +386,9 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         twoColumnOnWideScreens: Bool = true,
         overridePublisherColors: Bool = true,
         writingDirection: BookWritingDirection = .auto,
-        showFurigana: Bool = true
+        showFurigana: Bool = true,
+        editionViewMode: BookEditionViewMode = .oneEdition,
+        hideInterlinearTranslation: Bool = false
     ) {
         self.theme = theme
         self.fontFamily = fontFamily
@@ -381,6 +402,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         self.overridePublisherColors = overridePublisherColors
         self.writingDirection = writingDirection
         self.showFurigana = showFurigana
+        self.editionViewMode = editionViewMode
+        self.hideInterlinearTranslation = hideInterlinearTranslation
     }
 
     public init(from decoder: Decoder) throws {
@@ -399,6 +422,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         self.overridePublisherColors = try container.decodeIfPresent(Bool.self, forKey: .overridePublisherColors) ?? true
         self.writingDirection = try container.decodeIfPresent(BookWritingDirection.self, forKey: .writingDirection) ?? .auto
         self.showFurigana = try container.decodeIfPresent(Bool.self, forKey: .showFurigana) ?? true
+        self.editionViewMode = try container.decodeIfPresent(BookEditionViewMode.self, forKey: .editionViewMode) ?? .oneEdition
+        self.hideInterlinearTranslation = try container.decodeIfPresent(Bool.self, forKey: .hideInterlinearTranslation) ?? false
     }
 
     private static func clamp(_ value: Double, to range: ClosedRange<Double>, fallback: Double) -> Double {
@@ -406,20 +431,27 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
     }
 }
 
-/// Reflow-resilient position inside an EPUB (spine chapter + normalized fraction within chapter & book).
+/// Reflow-resilient position inside an EPUB (spine chapter + normalized fraction within chapter & book,
+/// plus optional exact block index and UTF-16 offset for `/book` rendering).
 public struct BookLocator: Sendable, Hashable, Codable {
     public var chapterIndex: Int
     public var chapterProgress: Double
     public var bookProgress: Double
+    public var blockIndex: Int?
+    public var charOffsetInBlock: Int?
 
     public init(
         chapterIndex: Int,
         chapterProgress: Double,
-        bookProgress: Double
+        bookProgress: Double,
+        blockIndex: Int? = nil,
+        charOffsetInBlock: Int? = nil
     ) {
         self.chapterIndex = max(0, chapterIndex)
         self.chapterProgress = Self.finiteClamp(chapterProgress, min: 0.0, max: 1.0, fallback: 0.0)
         self.bookProgress = Self.finiteClamp(bookProgress, min: 0.0, max: 1.0, fallback: 0.0)
+        self.blockIndex = blockIndex.map { max(0, $0) }
+        self.charOffsetInBlock = charOffsetInBlock.map { max(0, $0) }
     }
 
     public init(from decoder: Decoder) throws {
@@ -427,10 +459,14 @@ public struct BookLocator: Sendable, Hashable, Codable {
         let chapterIndex = try container.decode(Int.self, forKey: .chapterIndex)
         let chapterProgress = try container.decode(Double.self, forKey: .chapterProgress)
         let bookProgress = try container.decode(Double.self, forKey: .bookProgress)
+        let blockIndex = try container.decodeIfPresent(Int.self, forKey: .blockIndex)
+        let charOffsetInBlock = try container.decodeIfPresent(Int.self, forKey: .charOffsetInBlock)
         self.init(
             chapterIndex: chapterIndex,
             chapterProgress: chapterProgress,
-            bookProgress: bookProgress
+            bookProgress: bookProgress,
+            blockIndex: blockIndex,
+            charOffsetInBlock: charOffsetInBlock
         )
     }
 

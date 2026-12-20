@@ -1,0 +1,162 @@
+import CoreModels
+import Foundation
+import TaiyakuAPI
+
+/// Pure-Swift gating, companion resolution, layout policy, and reset rules
+/// for the `/book`-backed EPUB reader.
+public enum TaiyakuBookPolicy: Sendable {
+    /// Minimum viewport width required for side-by-side compare columns and two-column spreads.
+    public static let wideViewportMinWidth: Double = BookThemeCSSGenerator.twoColumnMinWidth
+
+    /// Filters to EPUB editions that are also present in `book` when a `/book` document is loaded.
+    public static func eligibleEditions(
+        from editions: [Edition],
+        in book: TaiyakuBookDocument?
+    ) -> [Edition] {
+        editions.filter { edition in
+            guard edition.mediaKind == .epub else { return false }
+            if let book {
+                return book.editions[edition.key] != nil
+            }
+            return true
+        }
+    }
+
+    /// Returns editions selectable in the current connectivity state.
+    /// Offline mode requires each edition's own archive to be downloaded locally.
+    public static func selectableEditions(
+        from editions: [Edition],
+        in book: TaiyakuBookDocument?,
+        isOffline: Bool
+    ) -> [Edition] {
+        let eligible = eligibleEditions(from: editions, in: book)
+        guard isOffline else { return eligible }
+        return eligible.filter { $0.downloadState.isCompleted }
+    }
+
+    /// Resolves the active presentation mode without mutating the user's stored preference.
+    public static func effectiveViewMode(
+        preferred: BookEditionViewMode,
+        selectableEditions: [Edition],
+        hasBookDocument: Bool
+    ) -> BookEditionViewMode {
+        guard hasBookDocument, selectableEditions.count >= 2 else {
+            return .oneEdition
+        }
+        return preferred
+    }
+
+    /// Returns `true` only in `.compare` mode when the viewport is at least `wideViewportMinWidth`.
+    public static func usesSideBySideColumns(
+        mode: BookEditionViewMode,
+        viewportWidth: Double
+    ) -> Bool {
+        mode == .compare
+            && viewportWidth.isFinite
+            && viewportWidth >= wideViewportMinWidth
+    }
+
+    /// Picks the companion edition, honoring `preferredCompanionKey` when valid and distinct from
+    /// `activeEditionKey`, otherwise wrapping to the next selectable edition.
+    public static func resolvedCompanionEdition(
+        activeEditionKey: String,
+        preferredCompanionKey: String?,
+        selectableEditions: [Edition]
+    ) -> Edition? {
+        guard selectableEditions.count >= 2 else { return nil }
+        if let preferredCompanionKey,
+           preferredCompanionKey != activeEditionKey,
+           let match = selectableEditions.first(where: { $0.key == preferredCompanionKey })
+        {
+            return match
+        }
+        if let activeIndex = selectableEditions.firstIndex(where: { $0.key == activeEditionKey }) {
+            return selectableEditions[(activeIndex + 1) % selectableEditions.count]
+        }
+        return selectableEditions.first(where: { $0.key != activeEditionKey }) ?? selectableEditions.first
+    }
+
+    /// Compare and interlinear views stay horizontal so aligned passages remain readable side by side
+    /// or stacked under each sentence.
+    public static func resolvesToVertical(
+        mode: BookEditionViewMode,
+        writingDirection: BookWritingDirection,
+        activeEdition: TaiyakuBookEdition
+    ) -> Bool {
+        guard mode == .oneEdition else { return false }
+        let isJapanese = TaiyakuBookEngine.isJapanese(edition: activeEdition)
+        let prefersVertical = activeEdition.pageProgressionDirection?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "rtl"
+        return writingDirection.resolvesToVertical(
+            isJapanese: isJapanese,
+            prefersVertical: prefersVertical
+        )
+    }
+
+    /// Shows the furigana toggle whenever any currently displayed edition is Japanese.
+    public static func showsFuriganaToggle(
+        mode: BookEditionViewMode,
+        activeEdition: TaiyakuBookEdition,
+        companionEdition: TaiyakuBookEdition?
+    ) -> Bool {
+        if TaiyakuBookEngine.isJapanese(edition: activeEdition) {
+            return true
+        }
+        guard mode != .oneEdition, let companionEdition else {
+            return false
+        }
+        return TaiyakuBookEngine.isJapanese(edition: companionEdition)
+    }
+
+    /// Two-column spreads apply only to single-edition paged reading.
+    public static func allowsTwoColumnOnWideScreens(
+        mode: BookEditionViewMode,
+        layoutMode: BookLayoutMode
+    ) -> Bool {
+        mode == .oneEdition && layoutMode == .paged
+    }
+
+    /// Explains why the wide-screen two-column toggle is unavailable in the active view mode.
+    public static func twoColumnDisabledReason(mode: BookEditionViewMode) -> String? {
+        switch mode {
+        case .oneEdition:
+            return nil
+        case .compare:
+            return "Not available while comparing editions"
+        case .interlinear:
+            return "Not available in interlinear mode"
+        }
+    }
+
+    /// Resets appearance, typography, layout, and direction preferences while preserving the
+    /// edition presentation mode and interlinear reveal preference.
+    public static func preferencesAfterReset(_ current: BookReaderPreferences) -> BookReaderPreferences {
+        var reset = BookReaderPreferences.default
+        reset.editionViewMode = current.editionViewMode
+        reset.hideInterlinearTranslation = current.hideInterlinearTranslation
+        return reset
+    }
+
+    /// Explains why multi-edition `/book` modes are unavailable in the current state, or `nil`
+    /// when no restriction message applies.
+    public static func unavailableModeMessage(
+        isOffline: Bool,
+        eligibleCount: Int,
+        selectableCount: Int,
+        fallbackReason: TaiyakuBookUnavailableReason?
+    ) -> String? {
+        if let fallbackReason {
+            switch fallbackReason {
+            case .streamingNotAllowed:
+                return "Your account does not permit streaming for book alignment."
+            case .endpointUnsupported:
+                return "This server does not support book alignment."
+            }
+        }
+        if isOffline, eligibleCount >= 2, selectableCount < 2 {
+            return "Download another edition to compare offline."
+        }
+        return nil
+    }
+}

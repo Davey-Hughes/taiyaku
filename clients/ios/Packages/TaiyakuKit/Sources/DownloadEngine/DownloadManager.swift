@@ -1398,6 +1398,12 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     }
 }
 
+/// Result returned by a post-verification hook after an archive is verified and placed on disk.
+public enum DownloadPostVerificationOutcome: Sendable, Equatable {
+    case completed
+    case failed(String)
+}
+
 /// Per-download live transfer progress observed by a single active download row.
 @MainActor
 @Observable
@@ -1496,6 +1502,7 @@ public final class DownloadManager {
     @ObservationIgnored private var suspendedForBackgroundIDs: [String] = []
     @ObservationIgnored private var pendingForegroundResumeAttemptByID: [String: UInt64] = [:]
     @ObservationIgnored private var foregroundNotificationToken: ForegroundNotificationToken?
+    @ObservationIgnored private var postVerificationHook: (@Sendable (_ record: DownloadRecord, _ mediaKind: MediaKind) async -> DownloadPostVerificationOutcome)?
 
     public init(
         downloadStore: DownloadStore,
@@ -1586,6 +1593,14 @@ public final class DownloadManager {
         } else if !queuedIDs.isEmpty {
             drainQueue()
         }
+    }
+
+    /// Installs a hook invoked after archive verification, placement, and thumbnail generation,
+    /// before a download settles as `.completed`.
+    public func setPostVerificationHook(
+        _ hook: (@Sendable (_ record: DownloadRecord, _ mediaKind: MediaKind) async -> DownloadPostVerificationOutcome)?
+    ) {
+        postVerificationHook = hook
     }
 
     /// Waits until all in-flight background ZIP verification and archive commit tasks complete.
@@ -2441,7 +2456,7 @@ public final class DownloadManager {
                 enum PreparedArchive: Sendable {
                     case invalidZIP
                     case webPage
-                    case staged(stagedURL: URL, destination: URL)
+                    case staged(stagedURL: URL, destination: URL, mediaKind: MediaKind)
                     case failed(String)
                 }
 
@@ -2479,7 +2494,7 @@ public final class DownloadManager {
                             try fileManager.copyItem(at: temporaryFileURL, to: stagedSibling)
                             try? fileManager.removeItem(at: temporaryFileURL)
                         }
-                        return .staged(stagedURL: stagedSibling, destination: destination)
+                        return .staged(stagedURL: stagedSibling, destination: destination, mediaKind: resolvedKind)
                     } catch {
                         try? fileManager.removeItem(at: temporaryFileURL)
                         return .failed(error.localizedDescription)
@@ -2491,7 +2506,7 @@ public final class DownloadManager {
                       (self.generationByID[id] ?? 0) == capturedGeneration,
                       self.isCurrentTransferEvent(id: id, attempt: attempt, record: currentRecord)
                 else {
-                    if case let .staged(stagedURL, _) = prepared {
+                    if case let .staged(stagedURL, _, _) = prepared {
                         await Task.detached(priority: .utility) {
                             try? FileManager.default.removeItem(at: stagedURL)
                         }.value
@@ -2530,7 +2545,7 @@ public final class DownloadManager {
                     )
                     self.startNextQueuedIfPossible()
 
-                case let .staged(stagedURL, destination):
+                case let .staged(stagedURL, destination, mediaKind):
                     let commitResult: Result<Int64, Error> = await Task.detached(priority: .utility) {
                         let fileManager = FileManager.default
                         defer {
@@ -2568,16 +2583,66 @@ public final class DownloadManager {
                         return
                     }
 
-                    _ = self.removeActiveTracking(for: id)
-                    self.lastProgressPersistAtByID.removeValue(forKey: id)
-                    self.lastProgressPublishAtByID.removeValue(forKey: id)
                     switch commitResult {
                     case let .success(byteSize):
-                        self.settle(
-                            .completed(localPath: destination.path, byteSize: byteSize),
-                            for: latestRecord
-                        )
+                        var settledRecord = latestRecord
+                        let outcome: DownloadPostVerificationOutcome
+                        if let hook = self.postVerificationHook {
+                            outcome = await hook(latestRecord, mediaKind)
+                            guard !Task.isCancelled,
+                                  let afterHookRecord = self.downloads[id],
+                                  (self.generationByID[id] ?? 0) == capturedGeneration,
+                                  self.isCurrentTransferEvent(id: id, attempt: attempt, record: afterHookRecord)
+                            else {
+                                if case .remote? = self.downloads[id]?.state {
+                                    let thumbURL = Self.thumbnailURL(forArchiveURL: destination)
+                                    await Task.detached(priority: .utility) {
+                                        try? FileManager.default.removeItem(at: destination)
+                                        try? FileManager.default.removeItem(at: thumbURL)
+                                    }.value
+                                }
+                                return
+                            }
+                            settledRecord = afterHookRecord
+                        } else {
+                            outcome = .completed
+                        }
+
+                        if case .failed = outcome {
+                            let thumbURL = Self.thumbnailURL(forArchiveURL: destination)
+                            await Task.detached(priority: .utility) {
+                                try? FileManager.default.removeItem(at: destination)
+                                try? FileManager.default.removeItem(at: thumbURL)
+                            }.value
+                            guard !Task.isCancelled,
+                                  let afterCleanupRecord = self.downloads[id],
+                                  (self.generationByID[id] ?? 0) == capturedGeneration,
+                                  self.isCurrentTransferEvent(id: id, attempt: attempt, record: afterCleanupRecord)
+                            else {
+                                return
+                            }
+                            settledRecord = afterCleanupRecord
+                        }
+
+                        _ = self.removeActiveTracking(for: id)
+                        self.lastProgressPersistAtByID.removeValue(forKey: id)
+                        self.lastProgressPublishAtByID.removeValue(forKey: id)
+                        switch outcome {
+                        case .completed:
+                            self.settle(
+                                .completed(localPath: destination.path, byteSize: byteSize),
+                                for: settledRecord
+                            )
+                        case let .failed(reason):
+                            self.settle(
+                                .failed(reason: reason),
+                                for: settledRecord
+                            )
+                        }
                     case let .failure(error):
+                        _ = self.removeActiveTracking(for: id)
+                        self.lastProgressPersistAtByID.removeValue(forKey: id)
+                        self.lastProgressPublishAtByID.removeValue(forKey: id)
                         self.settle(
                             .failed(reason: "Failed to save download: \(error.localizedDescription)"),
                             for: latestRecord

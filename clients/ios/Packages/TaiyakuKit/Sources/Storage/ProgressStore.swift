@@ -1428,6 +1428,7 @@ public struct ProgressStore: Sendable {
                 "taiyaku_edition_layouts",
                 "taiyaku_work_details",
                 "companion_editions",
+                "taiyaku_book_cache",
             ] {
                 try db.execute(
                     sql: "DELETE FROM \(table) WHERE sourceID = :sourceID OR \(volumeMatch)",
