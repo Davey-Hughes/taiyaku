@@ -100,7 +100,7 @@ explains.
 | [Supported files](docs/guide/files.md) | archives, RAR, PDF and page image formats |
 | [The sidecar format](docs/sidecar.md) | what `taiyaku.json` records |
 | [Status](docs/status.md) | what is built, what is known broken, and what comes next |
-| [Contributing](CONTRIBUTING.md) | the gate, pull requests and the squash-merge rules |
+| [Contributing](CONTRIBUTING.md) | the gate, pull requests, the squash-merge rules and the terms a contribution comes in under |
 
 ## Design principles
 
@@ -129,11 +129,15 @@ your library, and nothing does it as a side effect of saving something else.
 
 `main` is linear and every change lands through a pull request as one squashed
 commit. [CONTRIBUTING.md](CONTRIBUTING.md) gives the gate to run before
-pushing and the rules for PR titles and descriptions.
+pushing, the rules for PR titles and descriptions, and the terms a
+contribution comes in under, including the permission it gives the
+maintainer for app-store builds.
 
 ## Licence
 
-taiyaku is GPL-3.0-or-later. See [LICENSE](LICENSE).
+taiyaku is GPL-3.0-or-later. See [LICENSE](LICENSE). A contribution also gives
+the maintainer a permission for app-store builds
+([CONTRIBUTING.md](CONTRIBUTING.md#licensing-your-contribution)).
 
 The fonts it ships are OFL-1.1: Shippori Mincho B1, Zen Kaku Gothic New, and
 the marks subset cut from Zen Kaku Gothic New. A build with the

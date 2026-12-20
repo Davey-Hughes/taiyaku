@@ -100,3 +100,40 @@ protection on the forge is the real constraint.
 To work on the web app, start from [Running the web app from a
 clone](docs/guide/reading.md#running-the-web-app-from-a-clone) and
 [`web/README.md`](web/README.md).
+
+## Licensing your contribution
+
+taiyaku is GPL-3.0-or-later ([LICENSE](LICENSE)), and a contribution comes in
+under the same licence. You keep the copyright in what you write.
+
+Opening a pull request also gives the maintainer, Davey Hughes, or a
+business Davey Hughes controls, one further permission: a non-exclusive,
+worldwide, royalty-free, perpetual and irrevocable licence to copy, modify
+and distribute your contribution and works based on it, as part of builds of
+taiyaku published through app stores such as Apple's App Store and Google
+Play, with or without charge, under the terms those stores require,
+including their usage rules and copy protection, and to sublicense them to a
+store and its users as far as those terms need.
+
+The reason is that a store's terms restrict what a recipient may do with the
+app, and the GPL does not let a licensee add restrictions. Without this
+permission a single contribution could keep the iOS app off the store. The
+permission applies to a contribution anywhere in the repository, not only in
+`clients/ios/`, because code moves between the server, the web app and the
+clients.
+
+The maintainer publishes the source of every store build in this repository.
+
+Otherwise the GPL applies as usual:
+
+- Everyone, you included, still gets taiyaku's source under
+  GPL-3.0-or-later.
+- The permission is not a copyright assignment, and outside store builds it
+  gives the maintainer no right to use your contribution under any other
+  licence.
+- Nobody else gets the permission, beyond what a store and its users need to
+  deliver and run the maintainer's builds. A fork is under the GPL alone.
+
+By opening a pull request you confirm that you wrote the contribution or
+have the right to submit it on these terms. If any part comes from somewhere
+else, say so in the PR, with its licence.
