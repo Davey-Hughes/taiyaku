@@ -1,5 +1,12 @@
 import { act } from 'react'
-import { Link, MemoryRouter, Route, Routes } from 'react-router'
+import {
+  Link,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as aboutApi from '../src/about'
 import type { Me } from '../src/api'
@@ -10,16 +17,21 @@ import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as library from '../src/library'
 import { Library } from '../src/Library.tsx'
 import { LIBRARY_STATUS, OPEN_PROPOSALS } from '../src/pageReads'
+import { Reveals } from '../src/pageSlot'
 import { Proposals } from '../src/Proposals'
 import { invalidate } from '../src/reads'
 import { askScanFeed, FEED_IDLE_MS } from '../src/scanFeed'
 import { Series } from '../src/Series'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { Shell } from '../src/Shell.tsx'
-import { useLibraryStatus, useStatusFailed } from '../src/shell'
+import {
+  useFloatingSearch,
+  useLibraryStatus,
+  useStatusFailed,
+} from '../src/shell'
 import { ABOUT } from './support/about'
 import { deferred, flush, land } from './support/async'
-import { mount } from './support/mount'
+import { mount, rerender } from './support/mount'
 import { serveFeed } from './support/scanFeed'
 import { fakeStorage } from './support/storage'
 
@@ -31,6 +43,7 @@ vi.mock('../src/library', async (importOriginal) => ({
   home: vi.fn(),
   grid: vi.fn(),
   oneSeries: vi.fn(),
+  search: vi.fn(),
 }))
 
 // Only the one call. `INBOX_MIN_SCORE` and `inboxTotal` are pure and are what
@@ -350,6 +363,11 @@ describe('Shell', () => {
         titles: [{ title: ONE_SERIES.title, kind: 'romaji', primary: true }],
       },
       works: [],
+    })
+    vi.mocked(library.search).mockResolvedValue({
+      query: '',
+      series: [],
+      unfiled: [],
     })
   })
 
@@ -1359,6 +1377,777 @@ describe('Shell', () => {
       expect(link?.hasAttribute('inert')).toBe(false)
       openMenu(host)
       expect(link?.hasAttribute('inert')).toBe(true)
+    })
+  })
+
+  describe('search hotkey', () => {
+    function rect(top: number, bottom: number): DOMRect {
+      return {
+        top,
+        bottom,
+        left: 0,
+        right: 400,
+        width: 400,
+        height: bottom - top,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }
+    }
+
+    async function settleAt(
+      ui: React.ReactNode,
+      initialEntries: string[],
+      me?: Me,
+    ): Promise<HTMLElement> {
+      let host: HTMLElement | undefined
+      await act(async () => {
+        host = mount(
+          <MemoryRouter initialEntries={initialEntries}>
+            <GateContext.Provider
+              value={me ? { who: me, signOut: () => {} } : undefined}
+            >
+              {ui}
+            </GateContext.Provider>
+          </MemoryRouter>,
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      if (!host) throw new Error('nothing mounted')
+      return host
+    }
+
+    function pressSlash(target: EventTarget = document.body): KeyboardEvent {
+      const event = new KeyboardEvent('keydown', {
+        key: '/',
+        bubbles: true,
+        cancelable: true,
+      })
+      act(() => {
+        target.dispatchEvent(event)
+      })
+      return event
+    }
+
+    function floatingLabel(host: HTMLElement): HTMLLabelElement | null {
+      return host.querySelector<HTMLLabelElement>(
+        'label.search-box[data-floating]',
+      )
+    }
+
+    function setInputValue(input: HTMLInputElement, value: string): void {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        'value',
+      )?.set
+      if (!setter) throw new Error('missing input value setter')
+      setter.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+
+    function navigateProbe(onReady: (navigate: (to: string) => void) => void) {
+      function Probe() {
+        const navigate = useNavigate()
+        onReady((to) => navigate(to))
+        return null
+      }
+      return <Probe />
+    }
+
+    function locationProbe() {
+      function Probe() {
+        const { pathname, search } = useLocation()
+        return <output data-testid="loc">{pathname + search}</output>
+      }
+      return <Probe />
+    }
+
+    it('focuses #library-search inline with preventScroll when it is visible in view', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !box) throw new Error('expected main and #library-search')
+      main.getBoundingClientRect = () => rect(0, 800)
+      box.getBoundingClientRect = () => rect(24, 64)
+      const focusSpy = vi.spyOn(box, 'focus')
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(true)
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+      expect(document.activeElement).toBe(box)
+      expect(floatingLabel(host)).toBeNull()
+      expect(main.hasAttribute('inert')).toBe(false)
+    })
+
+    it('floats the same #library-search box when scrolled above main, and unfloats on Escape or scroll back to top', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const head = host.querySelector<HTMLElement>('.page-head')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !head || !box)
+        throw new Error('expected main, .page-head, and #library-search')
+      main.getBoundingClientRect = () => rect(0, 800)
+      head.getBoundingClientRect = () => rect(-60, -20)
+      box.getBoundingClientRect = () => rect(-60, -20)
+      const focusSpy = vi.spyOn(box, 'focus')
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(true)
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+      expect(document.activeElement).toBe(box)
+      expect(main.hasAttribute('inert')).toBe(false)
+
+      // Scrolling .page-head back into view unfloats while keeping focus.
+      head.getBoundingClientRect = () => rect(16, 56)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)).toBeNull()
+      expect(document.activeElement).toBe(box)
+
+      // Pressing Escape blurs the search bar without clearing text.
+      act(() => {
+        box.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+      expect(document.activeElement).not.toBe(box)
+    })
+
+    it('unfloats #library-search on Escape while scrolled down', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !box) throw new Error('expected main and #library-search')
+      main.getBoundingClientRect = () => rect(0, 800)
+      box.getBoundingClientRect = () => rect(-60, -20)
+
+      pressSlash()
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+
+      act(() => {
+        box.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+      expect(document.activeElement).not.toBe(box)
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('opens a floating search bar on /series/1?library=2 and submits to /?library=2&q=…', async () => {
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [
+          { id: 1, name: 'Manga', scanned: true },
+          { id: 2, name: 'Comics', scanned: true },
+        ],
+        restricted: false,
+      })
+      const host = await settleAt(
+        <Shell>
+          <Routes>
+            <Route path="/" element={locationProbe()} />
+            <Route path="/series/:id" element={<Series />} />
+          </Routes>
+        </Shell>,
+        ['/series/1?library=2'],
+      )
+
+      const event = pressSlash()
+      const input = floatingLabel(host)?.querySelector<HTMLInputElement>(
+        'input[type="search"]',
+      )
+      expect(event.defaultPrevented).toBe(true)
+      expect(input?.placeholder).toBe('Search Comics')
+      expect(document.activeElement).toBe(input)
+      if (!input) throw new Error('expected floating search input')
+
+      act(() => {
+        setInputValue(input, 'yotsuba')
+        input.form?.dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        )
+      })
+
+      expect(floatingLabel(host)).toBeNull()
+      expect(host.querySelector('[data-testid="loc"]')?.textContent).toBe(
+        '/?library=2&q=yotsuba',
+      )
+    })
+
+    it('closes detached floating search bar on Escape, empty submit, or outside blur, ignoring IME Escape', async () => {
+      const host = await settleAt(
+        <Shell>
+          <button type="button" data-testid="opener">
+            Open
+          </button>
+        </Shell>,
+        ['/about'],
+      )
+      const opener = host.querySelector<HTMLButtonElement>(
+        '[data-testid="opener"]',
+      )
+      if (!opener) throw new Error('expected opener button')
+
+      pressSlash(opener)
+      let input = floatingLabel(host)?.querySelector<HTMLInputElement>(
+        'input[type="search"]',
+      )
+      expect(input).toBeInstanceOf(HTMLInputElement)
+      expect(document.activeElement).toBe(input)
+
+      // Safari IME Escape (keyCode 229) is ignored.
+      const imeEsc = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      })
+      Object.defineProperty(imeEsc, 'keyCode', { value: 229 })
+      act(() => {
+        input?.dispatchEvent(imeEsc)
+      })
+      expect(floatingLabel(host)).not.toBeNull()
+
+      // Plain Escape blurs and closes.
+      act(() => {
+        input?.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+      expect(floatingLabel(host)).toBeNull()
+      expect(document.activeElement).not.toBe(input)
+
+      // Empty submit closes without navigating.
+      pressSlash(opener)
+      input = floatingLabel(host)?.querySelector<HTMLInputElement>(
+        'input[type="search"]',
+      )
+      act(() => {
+        input?.form?.dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        )
+      })
+      expect(floatingLabel(host)).toBeNull()
+
+      // Outside blur closes.
+      pressSlash(opener)
+      expect(floatingLabel(host)).not.toBeNull()
+      act(() => {
+        opener.focus()
+      })
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('ignores / when status.libraries is empty', async () => {
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [],
+        restricted: false,
+      })
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+        </Shell>,
+        ['/'],
+      )
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(false)
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('ignores / when ?library=invalid', async () => {
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+        </Shell>,
+        ['/?library=invalid'],
+      )
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(false)
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it.each(['input', 'textarea'] as const)(
+      'ignores / when focus is in a %s',
+      async (tag) => {
+        const host = await settleAt(
+          <Shell>
+            {tag === 'input' ? (
+              <input type="text" data-testid="field" />
+            ) : (
+              <textarea data-testid="field" />
+            )}
+          </Shell>,
+          ['/'],
+        )
+        const field = host.querySelector<HTMLElement>('[data-testid="field"]')
+        if (!field) throw new Error('expected field')
+        field.focus()
+
+        const event = pressSlash(field)
+
+        expect(event.defaultPrevented).toBe(false)
+        expect(floatingLabel(host)).toBeNull()
+      },
+    )
+
+    it('ignores / when the phone menu drawer is open', async () => {
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+        </Shell>,
+        ['/'],
+      )
+      openMenu(host)
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(false)
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('ignores / when another aria-modal dialog is open', async () => {
+      const host = await settleAt(
+        <Shell>
+          <div role="dialog" aria-modal="true" aria-label="Other">
+            Other
+          </div>
+        </Shell>,
+        ['/'],
+      )
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(false)
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('closes floating search bar on navigation', async () => {
+      let navigate: ((to: string) => void) | undefined
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+          {navigateProbe((fn) => {
+            navigate = fn
+          })}
+        </Shell>,
+        ['/about'],
+      )
+      if (!navigate) throw new Error('expected navigate')
+
+      pressSlash()
+      expect(floatingLabel(host)).not.toBeNull()
+
+      await act(async () => {
+        navigate?.('/series/7')
+        await Promise.resolve()
+      })
+
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('resets floating search bar on reveal without stealing focus', async () => {
+      const tree = (reveals: number) => (
+        <MemoryRouter initialEntries={['/about']}>
+          <Reveals.Provider value={reveals}>
+            <Shell>
+              <button type="button" data-testid="opener">
+                Open
+              </button>
+            </Shell>
+          </Reveals.Provider>
+        </MemoryRouter>
+      )
+      let host: HTMLElement | undefined
+      await act(async () => {
+        host = mount(tree(0))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      if (!host) throw new Error('nothing mounted')
+
+      pressSlash()
+      expect(floatingLabel(host)).not.toBeNull()
+
+      rerender(tree(1))
+
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('closes floating search bar when LIBRARY_STATUS removes all libraries', async () => {
+      vi.mocked(library.status)
+        .mockResolvedValueOnce({
+          libraries: [{ id: 1, name: 'Manga', scanned: true }],
+          restricted: false,
+        })
+        .mockResolvedValueOnce({
+          libraries: [],
+          restricted: false,
+        })
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+          {rereadProbe()}
+        </Shell>,
+        ['/about'],
+      )
+
+      pressSlash()
+      expect(floatingLabel(host)).not.toBeNull()
+
+      await reread(host)
+
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('stays hidden on scroll when not searching', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const head = host.querySelector<HTMLElement>('.page-head')
+      if (!main || !head) throw new Error('expected main and head')
+      main.getBoundingClientRect = () => rect(0, 800)
+      head.getBoundingClientRect = () => rect(-80, -40)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('follows scroll when #library-search is focused even with an empty query', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const head = host.querySelector<HTMLElement>('.page-head')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !head || !box) throw new Error('expected main, head, box')
+      main.getBoundingClientRect = () => rect(0, 800)
+      head.getBoundingClientRect = () => rect(16, 56)
+      box.focus()
+
+      head.getBoundingClientRect = () => rect(-80, -40)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(document.activeElement).toBe(box)
+
+      // Blurring an empty floating bar drops it.
+      act(() => {
+        box.blur()
+      })
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('auto-floats on scroll when searching without stealing focus, and hides on Escape until / or scrolling back to top', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/?q=oshi'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const head = host.querySelector<HTMLElement>('.page-head')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !head || !box) throw new Error('expected main, head, box')
+      main.getBoundingClientRect = () => rect(0, 800)
+      head.getBoundingClientRect = () => rect(-80, -40)
+      box.getBoundingClientRect = () => rect(-80, -40)
+
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(document.activeElement).not.toBe(box)
+
+      // Pressing Escape while unfocused dismisses the floating bar and keeps it
+      // hidden across further downward scroll.
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+      expect(floatingLabel(host)).toBeNull()
+
+      head.getBoundingClientRect = () => rect(-200, -160)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)).toBeNull()
+
+      // Pressing / brings it back focused.
+      pressSlash()
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(document.activeElement).toBe(box)
+
+      // Escape inside the focused box blurs and hides again.
+      act(() => {
+        box.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+      expect(floatingLabel(host)).toBeNull()
+      expect(document.activeElement).not.toBe(box)
+
+      // Scrolling back to the top resets dismissal so scrolling down again floats it.
+      head.getBoundingClientRect = () => rect(16, 56)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      head.getBoundingClientRect = () => rect(-100, -60)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(document.activeElement).not.toBe(box)
+    })
+
+    it('pins #library-search at the desktop dock, resizes with .select-tools, transitions to floating on scroll, and unpins on phone layout', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      let sidebarMatches = true
+      vi.stubGlobal('matchMedia', (query: string) => ({
+        matches: query === SIDEBAR_LAYOUT ? sidebarMatches : !sidebarMatches,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }))
+      let onResize: ResizeObserverCallback | undefined
+      class FakeResizeObserver {
+        constructor(callback: ResizeObserverCallback) {
+          onResize = callback
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const head = host.querySelector<HTMLElement>('.page-head')
+      const tools = host.querySelector<HTMLElement>('.select-tools')
+      const entry = host.querySelector<HTMLElement>('.select-entry')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !head || !tools || !entry || !box) {
+        throw new Error('expected main, head, select-tools, entry, and box')
+      }
+      const boxRect = (top: number, left: number, width: number) =>
+        ({
+          top,
+          bottom: top + 38,
+          left,
+          right: left + width,
+          width,
+          height: 38,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        }) as DOMRect
+      main.getBoundingClientRect = () => rect(0, 800)
+      head.getBoundingClientRect = () => boxRect(16, 248, 800)
+      tools.getBoundingClientRect = () => boxRect(16, 248, 800)
+      entry.getBoundingClientRect = () => boxRect(16, 700, 70)
+      box.getBoundingClientRect = () => boxRect(16, 248, 440)
+
+      act(() => {
+        box.focus()
+      })
+      const pinnedLabel = host.querySelector<HTMLLabelElement>(
+        'label.search-box[data-pinned]',
+      )
+      expect(pinnedLabel?.contains(box)).toBe(true)
+      expect(floatingLabel(host)).toBeNull()
+      expect(
+        pinnedLabel?.style.getPropertyValue('--floating-search-left'),
+      ).toBe('248px')
+      expect(
+        pinnedLabel?.style.getPropertyValue('--floating-search-width'),
+      ).toBe('440px')
+
+      // Narrowing the desktop container recalculates slot width via ResizeObserver.
+      entry.getBoundingClientRect = () => boxRect(16, 620, 70)
+      act(() => {
+        onResize?.([], {} as ResizeObserver)
+      })
+      expect(
+        pinnedLabel?.style.getPropertyValue('--floating-search-width'),
+      ).toBe('372px')
+
+      // Scrolling down promotes pinned -> floating without re-measuring.
+      head.getBoundingClientRect = () => boxRect(-100, 248, 800)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(host.querySelector('label.search-box[data-pinned]')).toBeNull()
+
+      // Scrolling further while already floating keeps it floating and syncs top.
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+
+      // Scrolling back to top returns floating -> pinned while still focused.
+      head.getBoundingClientRect = () => boxRect(16, 248, 800)
+      act(() => {
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)).toBeNull()
+      expect(host.querySelector('label.search-box[data-pinned]')).not.toBeNull()
+
+      // A ResizeObserver tick while main.scrollTop > 0 leaves pin handling to scroll.
+      main.scrollTop = 24
+      act(() => {
+        onResize?.([], {} as ResizeObserver)
+      })
+      expect(host.querySelector('label.search-box[data-pinned]')).not.toBeNull()
+      main.scrollTop = 0
+
+      // If .page-head shifts below the dock line, ResizeObserver releases data-pinned.
+      head.getBoundingClientRect = () => boxRect(56, 248, 800)
+      act(() => {
+        onResize?.([], {} as ResizeObserver)
+      })
+      expect(host.querySelector('label.search-box[data-pinned]')).toBeNull()
+
+      // Returning .page-head to dock and refocusing re-pins; crossing to phone unpins.
+      head.getBoundingClientRect = () => boxRect(16, 248, 800)
+      act(() => {
+        box.blur()
+      })
+      act(() => {
+        box.focus()
+      })
+      expect(host.querySelector('label.search-box[data-pinned]')).not.toBeNull()
+
+      sidebarMatches = false
+      act(() => {
+        onResize?.([], {} as ResizeObserver)
+      })
+      expect(host.querySelector('label.search-box[data-pinned]')).toBeNull()
+    })
+
+    it('floats via FloatingSearchContext.startFloating', async () => {
+      let api: ReturnType<typeof useFloatingSearch>
+      function Probe() {
+        api = useFloatingSearch()
+        return null
+      }
+      const host = await settleAt(
+        <Shell>
+          <Library />
+          <Probe />
+        </Shell>,
+        ['/'],
+      )
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!box) throw new Error('expected #library-search')
+      box.getBoundingClientRect = () => rect(16, 56)
+
+      act(() => {
+        api?.startFloating()
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(document.activeElement).toBe(box)
+
+      act(() => {
+        api?.stopFloating()
+      })
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('tracks detached scroll, closes detached bar when opening menu drawer, and resets dismissal on ?q= change', async () => {
+      let go: (to: string) => void = () => {}
+      const host = await settleAt(
+        <Shell>
+          {navigateProbe((n) => {
+            go = n
+          })}
+          <Series />
+        </Shell>,
+        ['/series/1'],
+      )
+      pressSlash()
+      expect(floatingLabel(host)).not.toBeNull()
+      act(() => {
+        window.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)).not.toBeNull()
+
+      const menuBtn = host.querySelector<HTMLButtonElement>('.menu-button')
+      act(() => {
+        menuBtn?.click()
+      })
+      expect(floatingLabel(host)).toBeNull()
+
+      await act(async () => {
+        go('/?q=a')
+        await Promise.resolve()
+      })
+      await act(async () => {
+        go('/?q=b')
+        await Promise.resolve()
+      })
     })
   })
 })

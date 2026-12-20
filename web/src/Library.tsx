@@ -27,7 +27,15 @@
  * one set, so a return draws what was kept in its first render and reads it
  * again, and a first visit draws both in one step.
  */
-import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   Link,
   useLocation,
@@ -86,6 +94,7 @@ import {
   InitialLibraryOrder,
   PreparedLibraryReads,
   useDocumentPaint,
+  useFloatingSearch,
   useLibraryStatus,
   useStatusFailed,
 } from './shell'
@@ -94,7 +103,7 @@ import { useDocumentTitle } from './title'
 import { messageOf } from './message'
 import { ViewMenu } from './ViewMenu'
 import { SearchBar } from './SearchBar'
-import { useKeptScroll } from './scrollKeeper'
+import { scroller, useKeptScroll } from './scrollKeeper'
 import { boxStateOf, SEARCH_BOX_ID, useSearchHits } from './searchHits'
 import { inRowView, layUnderRow } from './tilePanel'
 import { afterClosingPanels, useCoverSelection } from './useCoverSelection'
@@ -449,6 +458,29 @@ export function Library() {
     }
   }, [location.key])
 
+  const floatingSearch = useFloatingSearch()
+  const startFloating = floatingSearch?.startFloating
+  const stopFloating = floatingSearch?.stopFloating
+  const savedGridScroll = useRef<{ y: number; entered: boolean } | null>(null)
+  const prevSearching = useRef(searching)
+  // Switching libraries changes which grid is drawn, so any scroll kept from
+  // before a search on the previous library no longer applies.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `library` is the scope key that invalidates saved pre-search scroll.
+  useEffect(() => {
+    savedGridScroll.current = null
+  }, [library])
+
+  /**
+   * Captures the scrolled grid's position before React replaces the grid with
+   * `.search-hits` (which can clamp scrollTop to 0 during commit).
+   */
+  const onQueryEdit = (previous: string, next: string) => {
+    if (previous === '' && next !== '') {
+      const y = scroller().scrollTop
+      savedGridScroll.current = y > 0 ? { y, entered: false } : null
+    }
+  }
+
   /**
    * Writes a pressed chip or sort into the address with `replace`, as the
    * search box writes `?q=`: a press adds no entry for Back to walk out of.
@@ -478,6 +510,35 @@ export function Library() {
     coverSize,
     home?.continuing.length ?? 0,
   )
+  // Entering search from a scrolled grid scrolls to the top of the ranked
+  // results and settles the floating bar inline; clearing the query restores
+  // the grid scroll after `useContinueRow` sizes the strip above the grid.
+  useLayoutEffect(() => {
+    const wasSearching = prevSearching.current
+    prevSearching.current = searching
+    if (!wasSearching && searching && savedGridScroll.current !== null) {
+      savedGridScroll.current.entered = true
+      scroller().scrollTop = 0
+      stopFloating?.()
+      return
+    }
+    if (
+      !searching &&
+      gridData !== undefined &&
+      savedGridScroll.current?.entered === true
+    ) {
+      const restore = savedGridScroll.current.y
+      savedGridScroll.current = null
+      const at = scroller()
+      at.scrollTop = Math.max(
+        0,
+        Math.min(restore, at.scrollHeight - at.clientHeight),
+      )
+      if (at.scrollTop > 0 && document.activeElement?.id === SEARCH_BOX_ID) {
+        startFloating?.()
+      }
+    }
+  }, [searching, gridData, startFloating, stopFloating])
   // A document has no viewport. Use one eager cover in each list until the
   // hydrated tree can measure the window, without changing the SPA's start.
   const documentPaint = useDocumentPaint()
@@ -798,7 +859,9 @@ export function Library() {
           <SelectRow
             scope={selectionScope}
             selection={selection}
-            before={<SearchBar placeholder={placeholder} />}
+            before={
+              <SearchBar placeholder={placeholder} onQueryEdit={onQueryEdit} />
+            }
             disabled={searching && hits?.query !== q}
           >
             <ViewMenu keys={LIBRARY_VIEW} />

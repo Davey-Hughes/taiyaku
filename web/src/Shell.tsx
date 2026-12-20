@@ -15,6 +15,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -42,13 +43,14 @@ import type { LibraryStatus } from './library'
 import { useLibraryLinks } from './libraryLinks'
 import { fieldChanged, sliceFor, sliceReset } from './module'
 import { LIBRARY_STATUS, OPEN_PROPOSALS } from './pageReads'
-import { usePhoneBar } from './phoneBar'
+import { barLine, usePhoneBar } from './phoneBar'
 import { SIDEBAR_LAYOUT } from './phoneLayout'
 import { resetPrefs, savePrefs } from './prefs'
 import { landFocus } from './landFocus'
 import { ProposalStatus } from './ProposalStatus'
 import { useScanFeed } from './scanFeed'
 import {
+  FloatingSearchContext,
   PreparedLibraryReads,
   ProposalProcessingContext,
   STATUS_FAILED,
@@ -58,6 +60,17 @@ import {
 import { TO_TOP } from './scrollKeeper'
 import { useScrollerSwap } from './scrollerSwap'
 import { SEARCH_BOX_ID } from './searchHits'
+import {
+  floatingSearchTop,
+  hasBlockingModal,
+  isEscapeBlur,
+  isHeadAtDock,
+  isHeadPinnedAtTop,
+  isSearchBoxVisible,
+  isSearchHotkey,
+  searchScopeOf,
+} from './searchHotkey'
+import { FloatingSearchBar } from './FloatingSearchBar'
 import { PageLoading } from './settingsLayout'
 import { Sidebar } from './Sidebar'
 import { ThemeControl } from './ThemeControl'
@@ -93,6 +106,67 @@ const AS_DIALOG = {
 function AdminScanFeed() {
   useScanFeed()
   return null
+}
+
+function isDesktopLayout(): boolean {
+  return (
+    barLine() === null &&
+    (typeof window.matchMedia !== 'function' ||
+      window.matchMedia(SIDEBAR_LAYOUT).matches)
+  )
+}
+
+function mainPaddingTop(main: HTMLElement): number {
+  const value = Number.parseFloat(getComputedStyle(main).paddingTop)
+  return Number.isFinite(value) && value > 0 ? value : 16
+}
+
+/**
+ * Horizontal coordinates of `#library-search`'s inline slot in `.page-head`.
+ * While already fixed (`data-pinned` or `data-floating`), reads the live
+ * `.select-tools` grid track so desktop resizes stay aligned without unpinning.
+ */
+function measureInlineSlot(
+  box: HTMLInputElement,
+): { left: number; width: number } | undefined {
+  const label = box.closest<HTMLElement>('.search-box')
+  const fixed =
+    label !== null &&
+    (label.hasAttribute('data-floating') || label.hasAttribute('data-pinned'))
+  if (fixed) {
+    const tools = box.closest<HTMLElement>('.select-tools')
+    const entry = tools?.querySelector<HTMLElement>('.select-entry')
+    if (tools && entry) {
+      const toolsRect = tools.getBoundingClientRect()
+      const entryRect = entry.getBoundingClientRect()
+      const marginLeft =
+        Number.parseFloat(getComputedStyle(entry).marginLeft) || 0
+      const rootRem =
+        Number.parseFloat(
+          getComputedStyle(document.documentElement).fontSize,
+        ) || 16
+      const width = Math.min(
+        entryRect.left - marginLeft - toolsRect.left,
+        32 * rootRem,
+      )
+      if (width > 0) return { left: toolsRect.left, width }
+    }
+  }
+  const rect = box.getBoundingClientRect()
+  return rect.width > 0 ? { left: rect.left, width: rect.width } : undefined
+}
+
+function measurePinnedTop(box: HTMLInputElement, head: HTMLElement): number {
+  const label = box.closest<HTMLElement>('.search-box')
+  if (
+    label !== null &&
+    (label.hasAttribute('data-floating') || label.hasAttribute('data-pinned'))
+  ) {
+    const headRect = head.getBoundingClientRect()
+    const boxHeight = box.getBoundingClientRect().height
+    return headRect.top + Math.max(0, (headRect.height - boxHeight) / 2)
+  }
+  return box.getBoundingClientRect().top
 }
 
 export function Shell({ children }: { children: React.ReactNode }) {
@@ -199,6 +273,24 @@ export function Shell({ children }: { children: React.ReactNode }) {
   // it is open, so for a screen reader inside the `aria-modal` region neither is
   // a way out of it — a pointer can still tap the scrim.
   const [menuOpen, setMenuOpen] = useState(false)
+  const [floatingMode, setFloatingMode] = useState<
+    'none' | 'pinned' | 'inline' | 'detached'
+  >('none')
+  const [searchFocused, setSearchFocused] = useState(false)
+  const [floatingTop, setFloatingTop] = useState<number | undefined>(undefined)
+  const [floatingLeft, setFloatingLeft] = useState<number | undefined>(
+    undefined,
+  )
+  const [floatingWidth, setFloatingWidth] = useState<number | undefined>(
+    undefined,
+  )
+  // Set when Escape dismisses the scrolled-while-searching bar so further
+  // scrolling down does not pop it back up until `.page-head` returns to view,
+  // `/` is pressed, or the query changes.
+  const dismissedQueryScroll = useRef(false)
+  // Distinguishes `/` (which focuses `#library-search`) from scrolling down
+  // while searching (which floats the bar without stealing focus).
+  const focusFloatingInline = useRef(false)
   const menuButton = useRef<HTMLButtonElement>(null)
   const column = useRef<HTMLDivElement>(null)
   /** Where the skip link sends focus (O174). */
@@ -210,6 +302,77 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useScrollerSwap(mainRef)
   const location = useLocation()
   const arrival = useNavigationType()
+  const searchScope = searchScopeOf(location.search, status)
+  const onLibraryRoute = location.pathname === '/' && searchScope.offered
+  const activeLibraryQuery = onLibraryRoute
+    ? (new URLSearchParams(location.search).get('q') ?? '')
+    : ''
+  const searchingLibrary = activeLibraryQuery !== ''
+  const inlinePinned = floatingMode === 'pinned' && searchScope.offered
+  const inlineFloating = floatingMode === 'inline' && searchScope.offered
+  const detachedOpen =
+    floatingMode === 'detached' && searchScope.offered && !menuOpen
+  const applyInlineSlot = useCallback((box: HTMLInputElement | null) => {
+    const slot = box ? measureInlineSlot(box) : undefined
+    setFloatingLeft(slot?.left)
+    setFloatingWidth(slot?.width)
+  }, [])
+  const pinAtDock = useCallback(
+    (box: HTMLInputElement, head: HTMLElement): boolean => {
+      const slot = measureInlineSlot(box)
+      if (slot === undefined) return false
+      setFloatingTop(measurePinnedTop(box, head))
+      setFloatingLeft(slot.left)
+      setFloatingWidth(slot.width)
+      setFloatingMode('pinned')
+      return true
+    },
+    [],
+  )
+  const startFloating = useCallback(() => {
+    dismissedQueryScroll.current = false
+    focusFloatingInline.current = true
+    const paddingTop = mainRef.current ? mainPaddingTop(mainRef.current) : 16
+    setFloatingTop(floatingSearchTop(barLine(), paddingTop))
+    const box = document.getElementById(SEARCH_BOX_ID)
+    applyInlineSlot(box instanceof HTMLInputElement ? box : null)
+    setFloatingMode('inline')
+  }, [applyInlineSlot])
+  const stopFloating = useCallback(() => {
+    focusFloatingInline.current = false
+    setFloatingMode('none')
+  }, [])
+  const dismissFloating = useCallback(() => {
+    dismissedQueryScroll.current = true
+    focusFloatingInline.current = false
+    setFloatingMode('none')
+  }, [])
+  const syncDockRef = useRef<() => void>(() => {})
+  const syncPinned = useCallback(() => syncDockRef.current(), [])
+  const floatingSearch = useMemo(
+    () => ({
+      floating: inlineFloating,
+      pinned: inlinePinned,
+      top: floatingTop,
+      left: floatingLeft,
+      width: floatingWidth,
+      startFloating,
+      stopFloating,
+      dismissFloating,
+      syncPinned,
+    }),
+    [
+      inlineFloating,
+      inlinePinned,
+      floatingTop,
+      floatingLeft,
+      floatingWidth,
+      startFloating,
+      stopFloating,
+      dismissFloating,
+      syncPinned,
+    ],
+  )
   const { cancel, follow, prepared, waitingFor } = useLibraryLinks()
   const switchDrawn = useDrawnWait(waitingFor !== undefined)
   const switchLoading = switchDrawn && (
@@ -227,13 +390,320 @@ export function Shell({ children }: { children: React.ReactNode }) {
     replace: arrival === 'REPLACE',
   })
   const wasOpen = useRef(false)
-  // A page shown again from under a reader arrives with the drawer closed,
-  // as any arrival does, in the commit that shows it, and nothing takes
-  // focus: the effect below would give it to ☰ for a close it saw open.
+  // A page shown again from under a reader arrives with the drawer and
+  // floating search bar closed, as any arrival does, in the commit that shows
+  // it, and nothing takes focus.
   useOnReveal(() => {
     setMenuOpen(false)
     wasOpen.current = false
+    dismissedQueryScroll.current = false
+    focusFloatingInline.current = false
+    setSearchFocused(false)
+    setFloatingMode('none')
   })
+
+  // Route or library changes close any floating search bar without interfering
+  // with `?q=` updates typed into the floating `#library-search` on `/`.
+  // Runs in `useLayoutEffect` ahead of the pin sync so navigating straight to
+  // `/?q=…` pins before paint.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: route and library are triggers that end floating search.
+  useLayoutEffect(() => {
+    dismissedQueryScroll.current = false
+    focusFloatingInline.current = false
+    setFloatingMode('none')
+  }, [location.pathname, searchScope.library])
+
+  const prevLibraryQuery = useRef(activeLibraryQuery)
+  useLayoutEffect(() => {
+    if (prevLibraryQuery.current !== activeLibraryQuery) {
+      prevLibraryQuery.current = activeLibraryQuery
+      dismissedQueryScroll.current = false
+    }
+  }, [activeLibraryQuery])
+
+  // Track focus on `#library-search` so desktop `/` can pin the box at the dock
+  // before the user starts scrolling down.
+  useEffect(() => {
+    if (!onLibraryRoute) {
+      setSearchFocused(false)
+      return
+    }
+    const main = mainRef.current
+    if (!main) return
+    setSearchFocused(document.activeElement?.id === SEARCH_BOX_ID)
+    const onFocusIn = (event: FocusEvent) => {
+      if ((event.target as Element | null)?.id === SEARCH_BOX_ID) {
+        setSearchFocused(true)
+      }
+    }
+    const onFocusOut = (event: FocusEvent) => {
+      if ((event.target as Element | null)?.id === SEARCH_BOX_ID) {
+        setSearchFocused(false)
+      }
+    }
+    main.addEventListener('focusin', onFocusIn)
+    main.addEventListener('focusout', onFocusOut)
+    return () => {
+      main.removeEventListener('focusin', onFocusIn)
+      main.removeEventListener('focusout', onFocusOut)
+    }
+  }, [onLibraryRoute])
+
+  const syncDockPin = useCallback(() => {
+    if (floatingMode === 'inline' || floatingMode === 'detached') return
+    const main = mainRef.current
+    const head = main?.querySelector<HTMLElement>('.page-head')
+    const box = document.getElementById(SEARCH_BOX_ID)
+    const willFollow =
+      searchFocused || (searchingLibrary && !dismissedQueryScroll.current)
+    const canPin =
+      onLibraryRoute &&
+      failure === undefined &&
+      willFollow &&
+      isDesktopLayout() &&
+      main !== null &&
+      head !== null &&
+      head !== undefined &&
+      box instanceof HTMLInputElement &&
+      isHeadPinnedAtTop(head, main, barLine(), mainPaddingTop(main))
+    if (canPin && floatingMode === 'none') {
+      pinAtDock(box, head)
+    } else if (!canPin && floatingMode === 'pinned') {
+      setFloatingMode('none')
+    }
+  }, [
+    onLibraryRoute,
+    searchingLibrary,
+    searchFocused,
+    floatingMode,
+    failure,
+    pinAtDock,
+  ])
+  useLayoutEffect(() => {
+    syncDockRef.current = syncDockPin
+    syncDockPin()
+  }, [syncDockPin])
+
+  // Keep pinned or floating inline coordinates aligned across desktop resizes,
+  // update phone/desktop vertical offset across layout changes, and release
+  // `pinned` immediately if the viewport enters phone layout.
+  useEffect(() => {
+    if (!inlinePinned && !inlineFloating) return
+    if (typeof ResizeObserver === 'undefined') return
+    const main = mainRef.current
+    if (!main) return
+    const head = main.querySelector<HTMLElement>('.page-head')
+    const syncGeometry = () => {
+      const topLine = barLine()
+      const paddingTop = mainPaddingTop(main)
+      if (inlineFloating) {
+        setFloatingTop(floatingSearchTop(topLine, paddingTop))
+      }
+      const box = document.getElementById(SEARCH_BOX_ID)
+      const unpin = () => setFloatingMode((m) => (m === 'pinned' ? 'none' : m))
+      if (!(box instanceof HTMLInputElement) || !isDesktopLayout()) {
+        if (inlinePinned) unpin()
+        return
+      }
+      if (inlinePinned) {
+        if (main.scrollTop > 0) return
+        if (!head || !isHeadPinnedAtTop(head, main, topLine, paddingTop)) {
+          unpin()
+          return
+        }
+        setFloatingTop(measurePinnedTop(box, head))
+      }
+      applyInlineSlot(box)
+    }
+    const observer = new ResizeObserver(syncGeometry)
+    observer.observe(main)
+    if (head) observer.observe(head)
+    return () => observer.disconnect()
+  }, [inlinePinned, inlineFloating, applyInlineSlot])
+
+  // Focus `#library-search` after `data-floating` puts it in the viewport,
+  // only when invoked by `/` (or kept focused after restoring scroll), never
+  // when scrolling down during an active search.
+  useLayoutEffect(() => {
+    if (!inlineFloating || !focusFloatingInline.current) return
+    focusFloatingInline.current = false
+    document.getElementById(SEARCH_BOX_ID)?.focus({ preventScroll: true })
+  }, [inlineFloating])
+
+  // Track scroll on `/` to: (1) unfloat and clear dismissal when `.page-head`
+  // returns to view (staying pinned at the dock when still scroll-following),
+  // (2) auto-float when `#library-search` is focused or while actively
+  // searching (unless dismissed with Escape), and (3) keep
+  // `--floating-search-top` clear of the sticky phone bar (including detached).
+  useEffect(() => {
+    if (!inlineFloating && !inlinePinned && !detachedOpen && !onLibraryRoute) {
+      return
+    }
+    const sync = () => {
+      const topLine = barLine()
+      const main = mainRef.current
+      if (!main) return
+      const paddingTop = mainPaddingTop(main)
+      if (detachedOpen) {
+        setFloatingTop(floatingSearchTop(topLine, paddingTop))
+        return
+      }
+      const head = main.querySelector<HTMLElement>('.page-head')
+      if (!head) return
+      const headVisible = isHeadAtDock(
+        head,
+        main,
+        topLine,
+        window.innerHeight,
+        paddingTop,
+      )
+      if (headVisible) {
+        dismissedQueryScroll.current = false
+        const box = document.getElementById(SEARCH_BOX_ID)
+        const willFollow =
+          (box instanceof HTMLInputElement && document.activeElement === box) ||
+          searchingLibrary
+        if (
+          willFollow &&
+          isDesktopLayout() &&
+          box instanceof HTMLInputElement &&
+          isHeadPinnedAtTop(head, main, topLine, paddingTop)
+        ) {
+          if (!inlinePinned) {
+            focusFloatingInline.current = false
+            if (!pinAtDock(box, head) && inlineFloating) {
+              setFloatingMode('none')
+            }
+          }
+          return
+        }
+        if (inlineFloating || inlinePinned) {
+          focusFloatingInline.current = false
+          setFloatingMode('none')
+        }
+        return
+      }
+      if (inlineFloating) {
+        setFloatingTop(floatingSearchTop(topLine, paddingTop))
+        return
+      }
+      const box = document.getElementById(SEARCH_BOX_ID)
+      const willFollow =
+        box instanceof HTMLInputElement &&
+        (document.activeElement === box ||
+          (searchingLibrary && !dismissedQueryScroll.current))
+      if (willFollow) {
+        focusFloatingInline.current = false
+        if (!inlinePinned || topLine !== null) {
+          setFloatingTop(floatingSearchTop(topLine, paddingTop))
+          applyInlineSlot(box)
+        }
+        setFloatingMode('inline')
+      } else if (inlinePinned) {
+        setFloatingMode('none')
+      }
+    }
+    const main = mainRef.current
+    main?.addEventListener('scroll', sync, { passive: true })
+    window.addEventListener('scroll', sync, { passive: true })
+    return () => {
+      main?.removeEventListener('scroll', sync)
+      window.removeEventListener('scroll', sync)
+    }
+  }, [
+    inlineFloating,
+    inlinePinned,
+    detachedOpen,
+    onLibraryRoute,
+    searchingLibrary,
+    applyInlineSlot,
+    pinAtDock,
+  ])
+
+  // Pressing Escape while the floating bar is visible (even unfocused, after
+  // scrolling down during an active search) hides the floating bar.
+  useEffect(() => {
+    if (!inlineFloating) return
+    const onEscape = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        menuOpen ||
+        hasBlockingModal(document) ||
+        !isEscapeBlur({
+          key: event.key,
+          isComposing: event.isComposing,
+          keyCode: event.keyCode,
+        })
+      ) {
+        return
+      }
+      event.preventDefault()
+      dismissFloating()
+    }
+    document.addEventListener('keydown', onEscape)
+    return () => document.removeEventListener('keydown', onEscape)
+  }, [inlineFloating, menuOpen, dismissFloating])
+
+  // Close any floating search bar if a status update removes the active
+  // library or leaves no libraries.
+  useEffect(() => {
+    if (floatingMode !== 'none' && !searchScope.offered) {
+      dismissedQueryScroll.current = false
+      focusFloatingInline.current = false
+      setFloatingMode('none')
+    }
+  }, [floatingMode, searchScope.offered])
+
+  // Listener lives inside Shell so Activity tears it down when hiding the page
+  // beneath a reader.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !isSearchHotkey(event, menuOpen || hasBlockingModal(document)) ||
+        !searchScope.offered
+      ) {
+        return
+      }
+      event.preventDefault()
+      const box = document.getElementById(SEARCH_BOX_ID)
+      if (box instanceof HTMLInputElement) {
+        if (
+          !inlineFloating &&
+          isSearchBoxVisible(
+            box,
+            mainRef.current,
+            barLine(),
+            window.innerHeight,
+          )
+        ) {
+          box.focus({ preventScroll: true })
+          return
+        }
+        dismissedQueryScroll.current = false
+        focusFloatingInline.current = true
+        const paddingTop = mainRef.current
+          ? mainPaddingTop(mainRef.current)
+          : 16
+        setFloatingTop(floatingSearchTop(barLine(), paddingTop))
+        if (inlineFloating) {
+          // Already floating unfocused (scrolled while searching): focus now.
+          focusFloatingInline.current = false
+          box.focus({ preventScroll: true })
+        } else {
+          applyInlineSlot(box)
+          setFloatingMode('inline')
+        }
+        return
+      }
+      const paddingTop = mainRef.current ? mainPaddingTop(mainRef.current) : 16
+      setFloatingTop(floatingSearchTop(barLine(), paddingTop))
+      setFloatingLeft(undefined)
+      setFloatingWidth(undefined)
+      setFloatingMode('detached')
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [menuOpen, inlineFloating, searchScope.offered, applyInlineSlot])
 
   // Focus follows the drawer: to the navigation's first link on opening,
   // the Libraries heading's, with Close one Shift+Tab back and the wordmark,
@@ -273,12 +743,25 @@ export function Shell({ children }: { children: React.ReactNode }) {
     }
   }, [menuOpen])
 
-  // Any navigation closes it: a link inside it, and the browser's own back
-  // button alike.
+  // Any navigation closes the drawer: a link inside it, and the browser's own
+  // back button alike.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `location` is a trigger, not a closure read — the body reads nothing from it.
   useEffect(() => {
     setMenuOpen(false)
   }, [location])
+
+  // Clearing an active query while unfocused drops any scrolled-while-searching
+  // floating bar immediately so an empty bar does not stay floating on scroll.
+  useEffect(() => {
+    if (
+      !searchingLibrary &&
+      inlineFloating &&
+      document.activeElement?.id !== SEARCH_BOX_ID
+    ) {
+      focusFloatingInline.current = false
+      setFloatingMode('none')
+    }
+  }, [searchingLibrary, inlineFloating])
 
   const classes = ['library', menuOpen ? 'menu-open' : '']
     .filter(Boolean)
@@ -335,6 +818,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
                     aria-expanded={menuOpen}
                     aria-controls="library-menu"
                     onClick={() => {
+                      setFloatingMode((m) => (m === 'detached' ? 'none' : m))
                       setMenuOpen(true)
                     }}
                   >
@@ -437,10 +921,20 @@ export function Shell({ children }: { children: React.ReactNode }) {
             )}
             <main id="content" ref={mainRef} inert={menuOpen}>
               {failure !== undefined && <p role="alert">{failure}</p>}
-              <PreparedLibraryReads value={prepared}>
-                {children}
-              </PreparedLibraryReads>
+              <FloatingSearchContext.Provider value={floatingSearch}>
+                <PreparedLibraryReads value={prepared}>
+                  {children}
+                </PreparedLibraryReads>
+              </FloatingSearchContext.Provider>
             </main>
+            {detachedOpen && (
+              <FloatingSearchBar
+                library={searchScope.library}
+                placeholder={searchScope.placeholder}
+                top={floatingTop}
+                onClose={stopFloating}
+              />
+            )}
             {admin && <ProposalStatus inert={menuOpen} />}
             {!menuOpen && switchLoading}
           </div>

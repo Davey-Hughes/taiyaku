@@ -111,6 +111,31 @@ export const ProposalProcessingContext = createContext<
 
 const ignoreAcceptance = () => {}
 
+export interface FloatingSearchState {
+  readonly floating: boolean
+  readonly pinned: boolean
+  readonly top: number | undefined
+  readonly left: number | undefined
+  readonly width: number | undefined
+  readonly startFloating: () => void
+  readonly stopFloating: () => void
+  readonly dismissFloating: () => void
+  readonly syncPinned?: () => void
+}
+
+/**
+ * Shared floating state between `Shell` (which handles `/`) and `SearchBar` /
+ * `Library` so pressing `/` while scrolled down detaches the live `#library-search`
+ * input rather than mounting a second search box.
+ */
+export const FloatingSearchContext = createContext<
+  FloatingSearchState | undefined
+>(undefined)
+
+export function useFloatingSearch(): FloatingSearchState | undefined {
+  return useContext(FloatingSearchContext)
+}
+
 export function useRecordAcceptance(): ProposalProcessingState['recordAcceptance'] {
   return (
     useContext(ProposalProcessingContext)?.recordAcceptance ?? ignoreAcceptance
