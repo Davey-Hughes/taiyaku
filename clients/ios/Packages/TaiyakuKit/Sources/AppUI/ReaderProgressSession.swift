@@ -435,6 +435,14 @@ final class ReaderProgressSession {
         gate.phase == .unread
     }
 
+    var keepsServerOnDismiss: Bool {
+        isAdoptedFinishNotice && !gate.hasMoved && !hasBeenScrolled()
+    }
+
+    var activeOfferSaveID: String? {
+        activePendingOffer?.offeredSaveID
+    }
+
     var currentEditionKey: String? {
         gate.place?.editionKey ?? openingPlace?.editionKey
     }
@@ -618,6 +626,7 @@ final class ReaderProgressSession {
                 deliverCheckedOffer(persisted)
                 return
             }
+            markOfflineOpeningPlaceShownIfInProgress()
             return settleOpening(.unknown)
         }
         let follows = followsServer && !opensAtOwnPlace && !hasBeenScrolled() && !gate.hasMoved
@@ -823,7 +832,21 @@ final class ReaderProgressSession {
             deliverCheckedOffer(persisted)
             return
         }
+        markOfflineOpeningPlaceShownIfInProgress()
         settleOpening(.unknown)
+    }
+
+    /// Confirms an unshown in-progress page viewed offline; keeps unshown finishes unknown
+    /// so the finish notice can still surface once the server is reachable.
+    private func markOfflineOpeningPlaceShownIfInProgress() {
+        guard !gate.hasMoved, !opensAtOwnPlace, let editionKey = gate.place?.editionKey else { return }
+        environment.markSettledPlaceShown(
+            volumeID: volume.id,
+            sourceID: volume.sourceID,
+            editionKey: editionKey,
+            owner: holdOwner,
+            skipCompleted: true
+        )
     }
 
     private func handleNonFollowingAdopted(
@@ -832,6 +855,26 @@ final class ReaderProgressSession {
         preparation: TaiyakuReaderPreparation
     ) {
         let sameEdition = gate.place?.editionKey == server.editionKey
+        if let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }),
+           let saveID = dto.save,
+           environment.isServerSaveKnownOrOwn(
+               volumeID: volume.id,
+               editionKey: server.editionKey,
+               saveID: saveID
+           )
+        {
+            environment.recordOpenedServerPositions(
+                [dto],
+                volumeID: volume.id,
+                sourceID: volume.sourceID,
+                seqFloor: preparation.observationSeqFloor
+            )
+            if let editionKey {
+                environment.clearCheckedOffer(volumeID: volume.id, refusedEditionKey: editionKey)
+            }
+            settleOpening(.notNewer, followsServer: false)
+            return
+        }
         if sameEdition && isPositionOnScreen(server) {
             if let dto = preparation.remotePositions.first(where: { $0.edition == server.editionKey }) {
                 environment.recordOpenedServerPositions(
@@ -1030,7 +1073,7 @@ final class ReaderProgressSession {
     }
 
     func dismissOffer() {
-        let keepServerOnLanding = isAdoptedFinishNotice && !gate.hasMoved && !hasBeenScrolled()
+        let keepServerOnLanding = keepsServerOnDismiss
         let hadOffer = gate.offer != nil || activePendingOffer != nil
         consumeActivePendingOffer(clearingStore: true)
         markShown(in: gate.offer?.editionKey)
@@ -1095,7 +1138,11 @@ final class ReaderProgressSession {
             } else if wasOfferDrawn,
                       wasAdoptedFinishNotice || wasUnpersistedAdoptedFinish || environment.isPendingOfferStillActive(pendingOffer)
             {
-                environment.acceptCheckedOffer(pendingOffer, preservingExactBookLocator: nil)
+                environment.acceptCheckedOffer(
+                    pendingOffer,
+                    preservingExactBookLocator: nil,
+                    preserveUnsyncedOtherEdition: true
+                )
             }
             // When the offer was never drawn, keep both the waiting turn and persisted offer on disk
             // without recording the server save id as known so the next open shows the offer again.

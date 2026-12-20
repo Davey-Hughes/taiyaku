@@ -125,6 +125,12 @@ final class ProgressServerStub: @unchecked Sendable {
         storedPosition(slug: slug, edition: edition)?.isCompleted ?? false
     }
 
+    func newestEdition(slug: String = "vol-1") -> String? {
+        lock.withLock {
+            positions[slug]?.max { $0.value.order < $1.value.order }?.key
+        }
+    }
+
     func state(_ slug: String, _ edition: String) -> String {
         storedPosition(slug: slug, edition: edition).map { "\($0.slot)\($0.isCompleted ? "F" : "")" } ?? "-"
     }

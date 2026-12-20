@@ -238,6 +238,14 @@ extension ProgressSyncTests {
         var finishOffered: Set<String> = []
         /// Finish editions valid just before `leave+return` during `prepare`, while `serverCheck` refreshes them.
         var preReturnFinish: Set<String> = []
+        /// Editions whose cross-edition offer has been displayed on screen in the current reader.
+        var crossEditionOffered: Set<String> = []
+        /// Server newest edition valid just before `leave+return` during `prepare`, while `serverCheck` refreshes it.
+        var preReturnNewest: Set<String> = []
+        /// Save ids written as newest by another device, for validating offline persisted cross-edition offers.
+        var otherNewestSaves: [String: Set<String>] = ["raw": [], "en": []]
+        /// Save id of a persisted offer surfaced immediately on an offline open, cleared once it ends.
+        var offlinePersistedOfferSaveID: String?
         /// When this person finished an edition here, until a later page there.
         var ownFinish: [String: Date] = [:]
         var ambiguousFinish: Set<String> = []
@@ -324,6 +332,7 @@ extension ProgressSyncTests {
             checked = all.count
             if reader?.serverCheck == nil {
                 preReturnFinish.removeAll()
+                preReturnNewest.removeAll()
             }
             if let offer = reader?.offer {
                 offered.insert(offer.pageIndex)
@@ -347,13 +356,27 @@ extension ProgressSyncTests {
                     report("STALEOFFER", "\(offer.editionKey) \(offer.pageIndex)")
                 }
                 if offer.editionKey != ed {
-                    if !offer.isCompleted || (
-                        finishLeft[offer.editionKey] == nil
-                            && !finishOffered.contains(offer.editionKey)
-                            && !(reader?.serverCheck != nil && preReturnFinish.contains(offer.editionKey))
-                    ) {
+                    let isOfflinePersistedOffer = offlinePersistedOfferSaveID != nil
+                        && reader?.activeOfferSaveID == offlinePersistedOfferSaveID
+                        && otherNewestSaves[offer.editionKey]!.contains(offlinePersistedOfferSaveID!)
+                    let isNewestOther = server.newestEdition() == offer.editionKey
+                        || crossEditionOffered.contains(offer.editionKey)
+                        || (reader?.serverCheck != nil && preReturnNewest.contains(offer.editionKey))
+                        || isOfflinePersistedOffer
+                    let isValidFinishOther = offer.isCompleted && (
+                        finishLeft[offer.editionKey] != nil
+                            || finishOffered.contains(offer.editionKey)
+                            || (reader?.serverCheck != nil && preReturnFinish.contains(offer.editionKey))
+                    )
+                    if !isNewestOther && !isValidFinishOther {
                         report("WRONGEDITION", "\(offer.editionKey) in \(ed)")
                     }
+                    if isNewestOther {
+                        crossEditionOffered.insert(offer.editionKey)
+                    }
+                }
+                if reader?.activeOfferSaveID != offlinePersistedOfferSaveID {
+                    offlinePersistedOfferSaveID = nil
                 }
                 if offer.isCompleted, finishLeft[offer.editionKey] != nil {
                     finishOffered.insert(offer.editionKey)
@@ -374,6 +397,8 @@ extension ProgressSyncTests {
                 }
             } else {
                 finishOffered.removeAll()
+                crossEditionOffered.removeAll()
+                offlinePersistedOfferSaveID = nil
             }
             for edition in ["raw", "en"] {
                 guard let row = try me.stored(volume, edition: edition) else { continue }
@@ -401,7 +426,12 @@ extension ProgressSyncTests {
         func hasStoredEnd(_ edition: String) -> Bool {
             (try? me.env.progressStore.fetchStoredProgress(volumeID: volume.id, editionKey: edition))
                 .flatMap { $0 }
-                .map { !$0.needsSync && $0.progress.pageIndex == 199 && !$0.progress.isCompleted } ?? false
+                .map {
+                    !$0.needsSync
+                        && $0.progress.pageIndex == 199
+                        && !$0.progress.isCompleted
+                        && $0.metadata.saveID == server.storedPosition(slug: "vol-1", edition: edition)?.save
+                } ?? false
         }
 
         var glimpsedEnd = false
@@ -442,8 +472,9 @@ extension ProgressSyncTests {
 
         func genuine(_ index: Int, finishing: Bool = false, staying: Bool = false) {
             turnedSince.insert(ed)
-            if reader?.offer?.isCompleted == true
-                || at == 199
+            if let offer = reader?.offer, offer.isCompleted {
+                finishShown.insert(offer.editionKey)
+            } else if at == 199
                 || ((try? me.stored(volume, edition: ed)).flatMap { $0 }?.isCompleted ?? false)
             {
                 finishShown.insert(ed)
@@ -459,12 +490,18 @@ extension ProgressSyncTests {
             }
             if let offer = reader?.offer, offer.pageIndex == 199, !offer.isCompleted {
                 endSeen.insert(offer.editionKey)
-                endKnown.insert(offer.editionKey)
+                if reader?.activeOfferSaveID == server.storedPosition(slug: "vol-1", edition: offer.editionKey)?.save {
+                    endKnown.insert(offer.editionKey)
+                }
             }
             leave(turning: index != 199)
             if let offer = reader?.offer {
                 seen.insert(offer.pageIndex)
-                person.known[offer.editionKey]!.insert(offer.pageIndex)
+                if !offer.isCompleted
+                    || reader?.activeOfferSaveID == server.storedPosition(slug: "vol-1", edition: offer.editionKey)?.save
+                {
+                    person.known[offer.editionKey]!.insert(offer.pageIndex)
+                }
                 count("answered")
             }
             person.known[ed]!.insert(at)
@@ -494,6 +531,9 @@ extension ProgressSyncTests {
                 driftedEndOffer.remove(ed)
                 finishOffered.removeAll()
                 preReturnFinish.removeAll()
+                crossEditionOffered.removeAll()
+                preReturnNewest.removeAll()
+                offlinePersistedOfferSaveID = nil
                 leftEdition[ed] = Date()
                 ed = ed == "raw" ? "en" : "raw"
                 let landing = Int.random(in: 0..<4, using: &rng) == 0 ? 199 : own
@@ -560,6 +600,11 @@ extension ProgressSyncTests {
                 } else {
                     finishOffered.removeAll()
                 }
+                if let activeOffer = reader?.offer, activeOffer.editionKey != ed {
+                    crossEditionOffered = crossEditionOffered.intersection([activeOffer.editionKey])
+                } else {
+                    crossEditionOffered.removeAll()
+                }
                 ownFinish = [:]
                 ambiguousFinish.removeAll()
                 driftedEndOffer.removeAll()
@@ -585,13 +630,15 @@ extension ProgressSyncTests {
                 endKnown.remove(edition)
                 endPassed.remove(edition)
                 endHidden.remove(edition)
-                server.hold(
+                if let save = server.hold(
                     slug: "vol-1",
                     edition: edition,
                     slot: slot,
                     stamp: ProgressServerStub.preciseStamp(Date().addingTimeInterval(skew)),
                     isCompleted: true
-                )
+                ) {
+                    otherNewestSaves[edition]!.insert(save)
+                }
                 return
             }
             try? check()
@@ -614,12 +661,14 @@ extension ProgressSyncTests {
                 if let row = try? me.stored(volume, edition: edition), row.updatedAt >= Date().addingTimeInterval(skew) {
                     endHidden.insert(edition)
                 }
-                server.hold(
+                if let save = server.hold(
                     slug: "vol-1",
                     edition: edition,
                     slot: 199,
                     stamp: ProgressServerStub.preciseStamp(Date().addingTimeInterval(skew))
-                )
+                ) {
+                    otherNewestSaves[edition]!.insert(save)
+                }
                 return
             }
             other = other % 98 + 100
@@ -629,12 +678,14 @@ extension ProgressSyncTests {
             if let row = try? me.stored(volume, edition: edition), row.updatedAt >= Date().addingTimeInterval(skew) {
                 hidden.insert(other)
             }
-            server.hold(
+            if let save = server.hold(
                 slug: "vol-1",
                 edition: edition,
                 slot: other,
                 stamp: ProgressServerStub.preciseStamp(Date().addingTimeInterval(skew))
-            )
+            ) {
+                otherNewestSaves[edition]!.insert(save)
+            }
         }
 
         func prepare(_ activeReader: ReaderProgressSession, _ activeSession: ReaderSession, mayMove: Bool) async throws {
@@ -650,6 +701,7 @@ extension ProgressSyncTests {
                 }
                 trace.append("openedWithoutAnswer")
                 activeReader.openedWithoutAnswer()
+                offlinePersistedOfferSaveID = activeReader.offer != nil ? activeReader.activeOfferSaveID : nil
                 isShown = true
                 if !activeReader.hasMoved { stand() }
                 count("openedWithoutAnswer")
@@ -689,6 +741,7 @@ extension ProgressSyncTests {
             let prep = try await preparing.value
             var hadLeaveReturn = false
             let preLeaveFinishKeys = Set(finishLeft.keys)
+            let preLeaveNewest = server.newestEdition()
             if Int.random(in: 0..<5, using: &rng) == 0 {
                 hadLeaveReturn = true
                 trace.append("leave+return")
@@ -725,8 +778,14 @@ extension ProgressSyncTests {
             if !activeReader.hasMoved { stand() }
             activeReader.show(shown(at))
             activeReader.opened(with: prep)
+            offlinePersistedOfferSaveID = !prep.didReadServerPositions && activeReader.offer != nil
+                ? activeReader.activeOfferSaveID
+                : nil
             if hadLeaveReturn, activeReader.serverCheck != nil {
                 preReturnFinish.formUnion(preLeaveFinishKeys)
+                if let preLeaveNewest {
+                    preReturnNewest.insert(preLeaveNewest)
+                }
             }
         }
 
@@ -787,9 +846,11 @@ extension ProgressSyncTests {
                     ed = offer.editionKey
                     at = offer.pageIndex
                     hasAccepted = true
-                    if at == 199 {
+                    if at == 199, !offer.isCompleted {
                         endSeen.insert(ed)
-                        endKnown.insert(ed)
+                        if activeReader.activeOfferSaveID == server.storedPosition(slug: "vol-1", edition: ed)?.save {
+                            endKnown.insert(ed)
+                        }
                         endPassed.remove(ed)
                     }
                     person.goes(to: at, in: ed)
@@ -797,7 +858,9 @@ extension ProgressSyncTests {
                     turnedSince.insert(ed)
                     if offer.isCompleted {
                         finishShown.insert(ed)
-                        markFinish(ed)
+                        if server.isFinished(ed) {
+                            markFinish(ed)
+                        }
                     } else {
                         ownFinish[ed] = nil
                         ambiguousFinish.remove(ed)
@@ -805,10 +868,20 @@ extension ProgressSyncTests {
                     _ = activeReader.acceptOffer()
                 }
             case 13:
-                if let activeReader = reader, !background, isShown, activeReader.offer != nil {
+                if let activeReader = reader, !background, isShown, let offer = activeReader.offer {
                     trace.append("dismiss\(at)")
                     count("dismiss")
-                    genuine(at, staying: true)
+                    if activeReader.keepsServerOnDismiss {
+                        // Dismissing an unmoved adopted-finish notice leaves the finish standing with zero PUTs.
+                        finishShown.insert(offer.editionKey)
+                        seen.insert(offer.pageIndex)
+                        if activeReader.activeOfferSaveID == server.storedPosition(slug: "vol-1", edition: offer.editionKey)?.save {
+                            person.known[offer.editionKey]!.insert(offer.pageIndex)
+                        }
+                        count("answered")
+                    } else {
+                        genuine(at, staying: at == 199)
+                    }
                     activeReader.dismissOffer()
                 }
             case 14:
@@ -817,6 +890,9 @@ extension ProgressSyncTests {
                     closedAt = Date()
                     finishOffered.removeAll()
                     preReturnFinish.removeAll()
+                    crossEditionOffered.removeAll()
+                    preReturnNewest.removeAll()
+                    offlinePersistedOfferSaveID = nil
                     if activeReader.offer != nil {
                         if driftedEndOffer.contains(ed) {
                             markFinish(ed)
@@ -913,6 +989,9 @@ extension ProgressSyncTests {
                 background = false
                 finishOffered.removeAll()
                 preReturnFinish.removeAll()
+                crossEditionOffered.removeAll()
+                preReturnNewest.removeAll()
+                offlinePersistedOfferSaveID = nil
                 me = try me.relaunched()
             case 22:
                 if let activeReader = reader, !background, isShown, Int.random(in: 0..<3, using: &rng) == 0 {
