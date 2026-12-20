@@ -235,8 +235,8 @@ TCP connections: the suites `CredentialScopeTests` and `SourceEditTests`, and
 a test carries the `.needsLoopback` trait from the package's `TestSupport`
 target. Run `swift test` locally without that variable when sign-ins, redirects,
 cookies (`AuthenticatedSessionPool`) or downloads change. Default `swift test`
-and `ios.yml` always run `ProgressServerStubContractTests` (the 26 `"server"`
-verdicts in `docs/contracts/position-saves.json`) and
+and `ios.yml` always run `ProgressServerStubContractTests` (every `"server"`
+verdict in `docs/contracts/position-saves.json`) and
 `CheckedPositionSaveProbeTests`, while the longer randomized suites
 `ProgressFuzz` and `YSeqSuite` stay skipped unless
 `TAIYAKU_RUN_PROGRESS_PROBES=1` is set. When a PR touches iOS progress sync,
