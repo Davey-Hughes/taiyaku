@@ -826,4 +826,453 @@ struct CrossEditionOfferTests {
         #expect(offered.isCompleted == false)
         offlineReader.close()
     }
+
+    @Test("Closing a drawn cross-edition offer preserves unsynced local progress in the offered edition")
+    func testClosingCrossEditionOfferPreservesUnsyncedFinishInOfferedEdition() async throws {
+        let fix = try await makeMultiEditionEnv()
+        defer { fix.cleanup() }
+        let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+        fix.server.hold(slug: "vol-1", edition: "raw", slot: 5, updated: baseTime, isCompleted: false, save: "raw-5")
+
+        // Open `raw` and settle on `raw: 5`.
+        let rawSession = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw")
+        let rawReader = ReaderProgressSession(environment: fix.env, session: rawSession)
+        rawReader.open()
+        let prep = try await fix.env.prepareTaiyakuReader(
+            for: fix.volume,
+            currentEditions: rawSession.editions,
+            explicitEditionKey: "raw"
+        )
+        rawReader.show(ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 5, totalPages: 200))
+        rawReader.opened(with: prep)
+        await fix.env.waitForPendingProgressSyncs()
+
+        // Another device writes `en: 102`; meanwhile this device finishes `en` offline (`en: 199F` stays unsynced).
+        fix.server.hold(
+            slug: "vol-1",
+            edition: "en",
+            slot: 102,
+            updated: baseTime.addingTimeInterval(60),
+            isCompleted: false,
+            save: "en-102"
+        )
+        fix.server.setFailing(["PUT /api/works/vol-1/progress"])
+        fix.env.completeVolumeForHandoff(
+            volume: fix.volume,
+            editionKey: "en",
+            mediaKind: .comic,
+            totalPages: 200,
+            finalChapterIndex: nil
+        )
+        await fix.env.waitForPendingProgressSyncs()
+
+        // Network recovers and a turn in `raw` hits 409 offering `en: 102` on the open `raw` reader.
+        fix.server.setFailing([])
+        rawReader.readerMoved(to: ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 10, totalPages: 200))
+        await fix.env.waitForPendingProgressSyncs()
+
+        let offered = try #require(rawReader.offer)
+        #expect(offered.editionKey == "en")
+        #expect(offered.pageIndex == 102)
+        rawReader.markOfferDrawn()
+
+        // Closing `raw` without answering must abandon `raw: 10` but keep `en: 199F` unsynced.
+        rawReader.close()
+        await fix.env.waitForPendingProgressSyncs()
+
+        let storedRaw = try #require(try fix.env.progressStore.fetchStoredProgress(volumeID: fix.volume.id, editionKey: "raw"))
+        #expect(storedRaw.needsSync == false)
+        #expect(fix.env.persistedPendingOffer(for: fix.volume.id, editionKey: "raw", mediaKind: .comic) == nil)
+
+        let storedEn = try #require(try fix.env.progressStore.fetchStoredProgress(volumeID: fix.volume.id, editionKey: "en"))
+        #expect(storedEn.progress.pageIndex == 199)
+        #expect(storedEn.progress.isCompleted == true)
+        #expect(storedEn.needsSync == true)
+
+        await fix.env.syncPendingProgress()
+        await fix.env.waitForPendingProgressSyncs()
+        #expect(fix.server.isFinished("en"))
+        #expect(fix.server.current("en") == 199)
+    }
+
+    @Test("Superseded cross-edition waiting turn does not re-offer an already confirmed passed position")
+    func testSupersededCrossEditionWaitingTurnDoesNotReofferConfirmedPassedPosition() async throws {
+        // Part 1: verify `persistedPendingOffer`, `readServerPosition`, and `prepareTaiyakuReader`.
+        do {
+            let fix = try await makeMultiEditionEnv()
+            defer { fix.cleanup() }
+            let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+            fix.server.hold(slug: "vol-1", edition: "raw", slot: 102, updated: baseTime, isCompleted: false, save: "raw-102")
+
+            // Open `en`, turn to `en: 2` -> 409 offers `raw: 102`, draw it, then switch edition to `raw`.
+            let enSession = fix.env.makeReaderSession(volume: fix.volume, editionKey: "en")
+            let reader = ReaderProgressSession(environment: fix.env, session: enSession)
+            reader.open()
+            let prep = try await fix.env.prepareTaiyakuReader(
+                for: fix.volume,
+                currentEditions: enSession.editions,
+                explicitEditionKey: "en"
+            )
+            reader.show(ReadingProgress(volumeID: fix.volume.id, editionKey: "en", pageIndex: 0, totalPages: 200))
+            reader.opened(with: prep)
+            reader.readerMoved(to: ReadingProgress(volumeID: fix.volume.id, editionKey: "en", pageIndex: 2, totalPages: 200))
+            await fix.env.waitForPendingProgressSyncs()
+
+            let enOffer = try #require(reader.offer)
+            #expect(enOffer.editionKey == "raw")
+            #expect(enOffer.pageIndex == 102)
+            reader.markOfferDrawn()
+
+            // Switch to `raw` (leaving `en: 2` unsynced with stale `turnKnew`), then move past `raw: 102` while PUT fails.
+            fix.server.setFailing(["PUT /api/works/vol-1/progress"])
+            reader.readerMoved(to: ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 102, totalPages: 200))
+            while let task = reader.serverCheck { await task.value }
+            reader.readerMoved(to: ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 5, totalPages: 200))
+            await fix.env.waitForPendingProgressSyncs()
+
+            // 1. Offline reopen helper must not return the stale `en -> raw: 102` persisted offer.
+            #expect(fix.env.persistedPendingOffer(for: fix.volume.id, editionKey: "en", mediaKind: .comic) == nil)
+
+            // 2. Switching back to `en` (`readServerPosition`) must not re-offer `raw: 102`.
+            let owner = UUID()
+            fix.env.holdProgress(volumeID: fix.volume.id, owner: owner)
+            let reading = try #require(await fix.env.readServerPosition(
+                for: fix.volume,
+                editionKey: "en",
+                owner: owner
+            ))
+            #expect(reading.answer == .notNewer)
+            #expect(reading.pendingOffer == nil)
+            reader.close()
+
+            // 3. Reopening `en` (`prepareTaiyakuReader`) drops superseded `en: 2` instead of re-offering `raw: 102`.
+            let reopenPrep = try await fix.env.prepareTaiyakuReader(
+                for: fix.volume,
+                currentEditions: enSession.editions,
+                explicitEditionKey: "en"
+            )
+            #expect(reopenPrep.pendingOffersByEdition["en"] == nil)
+            #expect(try fix.env.progressStore.fetchUnsyncedStoredProgress(volumeID: fix.volume.id, editionKey: "en") == nil)
+        }
+
+        // Part 2: verify `handleCheckedSaveConflict` drops superseded `en: 2` on live 409 without re-offering `raw: 102`.
+        do {
+            let fix = try await makeMultiEditionEnv()
+            defer { fix.cleanup() }
+            let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+            fix.server.hold(slug: "vol-1", edition: "raw", slot: 102, updated: baseTime, isCompleted: false, save: "raw-102")
+
+            // Save `en: 2` offline with empty `turnKnew` (`saveSeq = 1`) and an earlier timestamp so
+            // `syncPendingProgress()` (`updatedAt ASC`) syncs `en: 2` before `raw: 5`.
+            fix.server.setFailing(["PUT /api/works/vol-1/progress"])
+            fix.env.saveProgress(
+                ReadingProgress(
+                    volumeID: fix.volume.id,
+                    editionKey: "en",
+                    pageIndex: 2,
+                    totalPages: 200,
+                    updatedAt: baseTime.addingTimeInterval(10)
+                ),
+                sourceID: fix.source.id,
+                seriesID: fix.volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            // Device confirms `raw-102` known and advances to `raw: 5` (`saveSeq = 2`), failing PUT so server stays at `raw: 102`.
+            try fix.env.progressStore.recordServerPositionKnown(
+                volumeID: fix.volume.id,
+                sourceID: fix.source.id,
+                editionKey: "raw",
+                saveID: "raw-102",
+                seqFloor: 1
+            )
+            fix.env.saveProgress(
+                ReadingProgress(
+                    volumeID: fix.volume.id,
+                    editionKey: "raw",
+                    pageIndex: 5,
+                    totalPages: 200,
+                    updatedAt: baseTime.addingTimeInterval(20)
+                ),
+                sourceID: fix.source.id,
+                seriesID: fix.volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            // Re-enable PUTs: `en: 2` syncs first (`updatedAt ASC`), drops on 409 without offering `raw: 102`,
+            // and `raw: 5` lands cleanly.
+            fix.server.setFailing([])
+            await fix.env.syncPendingProgress()
+            await fix.env.waitForPendingProgressSyncs()
+
+            let storedEn = try #require(try fix.env.progressStore.fetchStoredProgress(volumeID: fix.volume.id, editionKey: "en"))
+            #expect(storedEn.needsSync == false)
+            #expect(try fix.env.progressStore.fetchPendingOffers(volumeID: fix.volume.id).isEmpty)
+            #expect(fix.server.current("en") == nil)
+            #expect(fix.server.current("raw") == 5)
+        }
+
+        // Part 3: a volume-superseded finish in `en` (`mayHaveArrived == true`) must not re-offer
+        // an already confirmed passed `raw` position across `readServerPosition`, `persistedPendingOffer`,
+        // `prepareTaiyakuReader`, or `handleCheckedSaveConflict`, and must preserve both `en` finish and `raw: 5`.
+        do {
+            let fix = try await makeMultiEditionEnv()
+            defer { fix.cleanup() }
+            let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+            fix.server.hold(slug: "vol-1", edition: "raw", slot: 106, updated: baseTime, isCompleted: false, save: "raw-106")
+
+            // Complete `en` under 502 so `en: 199F` gets `mayHaveArrived == true` (`saveSeq = 1`, empty `turnKnew`).
+            fix.server.setFailing(["PUT /api/works/vol-1/progress"])
+            fix.server.setFailingStatus(502)
+            fix.env.completeVolumeForHandoff(
+                volume: fix.volume,
+                editionKey: "en",
+                mediaKind: .comic,
+                totalPages: 200,
+                finalChapterIndex: nil
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            // Persist a stale `en -> raw: 106` offer, then confirm `raw-106` known and move to `raw: 5` (`saveSeq = 2`).
+            try fix.env.progressStore.savePendingOffer(PendingPositionOffer(
+                volumeID: fix.volume.id,
+                sourceID: fix.source.id,
+                refusedEditionKey: "en",
+                offeredPosition: ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 106, totalPages: 200),
+                offeredSaveID: "raw-106",
+                answerPositions: [PositionSaveAnswerEntry(edition: "raw", saveID: "raw-106")],
+                seqFloor: 0
+            ))
+            try fix.env.progressStore.recordServerPositionKnown(
+                volumeID: fix.volume.id,
+                sourceID: fix.source.id,
+                editionKey: "raw",
+                saveID: "raw-106",
+                seqFloor: 1
+            )
+            fix.server.setFailingStatus(503)
+            fix.env.saveProgress(
+                ReadingProgress(
+                    volumeID: fix.volume.id,
+                    editionKey: "raw",
+                    pageIndex: 5,
+                    totalPages: 200,
+                    updatedAt: Date().addingTimeInterval(10)
+                ),
+                sourceID: fix.source.id,
+                seriesID: fix.volume.seriesID,
+                debounceSync: false
+            )
+            await fix.env.waitForPendingProgressSyncs()
+
+            // 1. `persistedPendingOffer` prunes the stale `en -> raw: 106` offer.
+            #expect(fix.env.persistedPendingOffer(for: fix.volume.id, editionKey: "en", mediaKind: .comic) == nil)
+
+            // 2. `readServerPosition` returns `.notNewer` instead of re-offering `raw: 106`.
+            let owner = UUID()
+            fix.env.holdProgress(volumeID: fix.volume.id, owner: owner)
+            let reading = try #require(await fix.env.readServerPosition(
+                for: fix.volume,
+                editionKey: "en",
+                owner: owner
+            ))
+            #expect(reading.answer == .notNewer)
+            #expect(reading.pendingOffer == nil)
+            fix.env.releaseProgress(of: fix.volume, owner: owner, sendingSaved: false)
+
+            // 3. `prepareTaiyakuReader` does not re-offer `raw: 106` for `en: 199F`.
+            let enSession = fix.env.makeReaderSession(volume: fix.volume, editionKey: "en")
+            let prep = try await fix.env.prepareTaiyakuReader(
+                for: fix.volume,
+                currentEditions: enSession.editions,
+                explicitEditionKey: "en"
+            )
+            #expect(prep.pendingOffersByEdition["en"] == nil)
+
+            // 4. Syncing uploads both `en: 199F` (at its original saveSeq) and `raw: 5` (newest) with zero offers.
+            fix.server.setFailing([])
+            await fix.env.syncPendingProgress()
+            await fix.env.waitForPendingProgressSyncs()
+            #expect(try fix.env.progressStore.fetchPendingOffers(volumeID: fix.volume.id).isEmpty)
+            #expect(fix.server.isFinished("en"))
+            #expect(fix.server.current("en") == 199)
+            #expect(fix.server.current("raw") == 5)
+            #expect(fix.server.newestEdition() == "raw")
+        }
+    }
+
+    @Test("Drawing a cross-edition offer updates a stale unshown snapshot so moving off it does not clobber the newer save")
+    func testRecordOfferDrawnUpdatesStaleAdoptedSnapshotSoSettledLeaveCannotClobberNewerKnownSave() async throws {
+        let fix = try await makeMultiEditionEnv()
+        defer { fix.cleanup() }
+        let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+
+        // Adopt `en: 102` as an unshown snapshot (`saveSeq == 0`) while opening `raw`.
+        fix.server.hold(slug: "vol-1", edition: "en", slot: 102, updated: baseTime, isCompleted: false, save: "en-102")
+        fix.server.hold(slug: "vol-1", edition: "raw", slot: 3, updated: baseTime.addingTimeInterval(10), isCompleted: false, save: "raw-3")
+
+        let rawSession = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw")
+        let rawReader = ReaderProgressSession(environment: fix.env, session: rawSession)
+        rawReader.open()
+        let rawPrep = try await fix.env.prepareTaiyakuReader(
+            for: fix.volume,
+            currentEditions: rawSession.editions,
+            explicitEditionKey: "raw"
+        )
+        rawReader.show(ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 3, totalPages: 200))
+        rawReader.opened(with: rawPrep)
+
+        // Another device moves `en` to 104; user sees and dismisses `en: 104` while in `raw`.
+        fix.server.hold(slug: "vol-1", edition: "en", slot: 104, updated: baseTime.addingTimeInterval(60), isCompleted: false, save: "en-104")
+        rawReader.readerMoved(to: ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 4, totalPages: 200))
+        await fix.env.waitForPendingProgressSyncs()
+        #expect(rawReader.offer?.editionKey == "en")
+        #expect(rawReader.offer?.pageIndex == 104)
+        rawReader.markOfferDrawn()
+        rawReader.dismissOffer()
+        await fix.env.waitForPendingProgressSyncs()
+        rawReader.close()
+
+        // Reopen `en` and move before `prepareTaiyakuReader` returns; `en-104` must remain known (no re-offer).
+        let enSession = fix.env.makeReaderSession(volume: fix.volume, editionKey: "en")
+        let enReader = ReaderProgressSession(environment: fix.env, session: enSession)
+        enReader.open()
+        enReader.readerMoved(to: ReadingProgress(volumeID: fix.volume.id, editionKey: "en", pageIndex: 6, totalPages: 200))
+        let enPrep = try await fix.env.prepareTaiyakuReader(
+            for: fix.volume,
+            currentEditions: enSession.editions,
+            explicitEditionKey: "en"
+        )
+        enReader.opened(with: enPrep)
+        #expect(enReader.offer == nil)
+        #expect(enPrep.pendingOffersByEdition["en"] == nil)
+        enReader.close()
+    }
+
+    @Test("Non-following open does not offer this device's own unconfirmed save back as a conflict")
+    func testNonFollowingOpenDoesNotOfferOwnUnconfirmedServerSave() async throws {
+        let fix = try await makeMultiEditionEnv()
+        defer { fix.cleanup() }
+        let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+
+        // Record an own save that landed on the server (`raw: 2`) while local store holds an older adopted row.
+        try fix.env.progressStore.recordOwnSaveSent(
+            volumeID: fix.volume.id,
+            sourceID: fix.source.id,
+            editionKey: "raw",
+            saveID: "own-raw-2",
+            seq: 1
+        )
+        fix.server.hold(slug: "vol-1", edition: "raw", slot: 2, updated: baseTime, isCompleted: false, save: "own-raw-2")
+
+        let session = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw", landAtEnd: true)
+        let reader = ReaderProgressSession(environment: fix.env, session: session, hasBeenScrolled: { true })
+        reader.open()
+        let prep = try await fix.env.prepareTaiyakuReader(
+            for: fix.volume,
+            currentEditions: session.editions,
+            explicitEditionKey: "raw"
+        )
+        reader.show(ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200))
+        reader.opened(with: prep)
+
+        #expect(reader.offer == nil)
+        #expect(try fix.env.progressStore.isSaveConfirmedKnown(
+            volumeID: fix.volume.id,
+            editionKey: "raw",
+            saveID: "own-raw-2"
+        ))
+        reader.close()
+    }
+
+    @Test("Opening offline at an unshown in-progress position marks it shown without hiding an unshown finish")
+    func testOfflineOpenAtUnshownInProgressPositionMarksItShown() async throws {
+        // In-progress stored position opened offline becomes confirmed known.
+        do {
+            let fix = try await makeMultiEditionEnv()
+            defer { fix.cleanup() }
+            let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+            try fix.env.progressStore.saveProgress(
+                ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 104, totalPages: 200, updatedAt: baseTime),
+                needsSync: false,
+                metadata: PendingProgressSaveMetadata(saveID: "raw-104")
+            )
+
+            let session = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw")
+            let reader = ReaderProgressSession(environment: fix.env, session: session)
+            reader.open()
+            reader.openedWithoutAnswer()
+            reader.close()
+
+            #expect(try fix.env.progressStore.isSaveConfirmedKnown(
+                volumeID: fix.volume.id,
+                editionKey: "raw",
+                saveID: "raw-104"
+            ))
+        }
+
+        // Unshown finished position opened offline at page 0 stays unknown so the finish notice can still appear online.
+        do {
+            let fix = try await makeMultiEditionEnv()
+            defer { fix.cleanup() }
+            let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+            try fix.env.progressStore.saveProgress(
+                ReadingProgress(
+                    volumeID: fix.volume.id,
+                    editionKey: "raw",
+                    pageIndex: 198,
+                    totalPages: 200,
+                    isCompleted: true,
+                    updatedAt: baseTime
+                ),
+                needsSync: false,
+                metadata: PendingProgressSaveMetadata(saveID: "raw-198f")
+            )
+
+            let session = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw")
+            let reader = ReaderProgressSession(environment: fix.env, session: session)
+            reader.open()
+            reader.openedWithoutAnswer()
+            reader.close()
+
+            #expect(try !fix.env.progressStore.isSaveConfirmedKnown(
+                volumeID: fix.volume.id,
+                editionKey: "raw",
+                saveID: "raw-198f"
+            ))
+        }
+
+        // `opened(with:)` when `GET /progress` fails follows the same rule for in-progress vs finished rows.
+        do {
+            let fix = try await makeMultiEditionEnv()
+            defer { fix.cleanup() }
+            let baseTime = Date(timeIntervalSince1970: 1_797_000_000)
+            try fix.env.progressStore.saveProgress(
+                ReadingProgress(volumeID: fix.volume.id, editionKey: "raw", pageIndex: 104, totalPages: 200, updatedAt: baseTime),
+                needsSync: false,
+                metadata: PendingProgressSaveMetadata(saveID: "raw-104")
+            )
+            fix.server.setFailing(["GET /api/works/vol-1/progress"])
+
+            let session = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw")
+            let reader = ReaderProgressSession(environment: fix.env, session: session)
+            reader.open()
+            let prep = try await fix.env.prepareTaiyakuReader(
+                for: fix.volume,
+                currentEditions: session.editions,
+                explicitEditionKey: "raw"
+            )
+            #expect(!prep.didReadServerPositions)
+            reader.opened(with: prep)
+            reader.close()
+
+            #expect(try fix.env.progressStore.isSaveConfirmedKnown(
+                volumeID: fix.volume.id,
+                editionKey: "raw",
+                saveID: "raw-104"
+            ))
+        }
+    }
 }

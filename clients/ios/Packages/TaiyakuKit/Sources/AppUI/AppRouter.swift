@@ -5303,8 +5303,19 @@ public final class AppEnvironment {
             excludingSaveID: evaluatedSaveID,
             editionKey: evaluatedProgress.isCompleted ? evaluatedProgress.editionKey : nil
         )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
+        let isVolumeSuperseded: Bool
+        if evaluatedProgress.isCompleted {
+            let volumeContext = (try? progressStore.fetchRefusalContext(
+                volumeID: evaluatedProgress.volumeID,
+                saveSeq: evaluatedMetadata.saveSeq,
+                excludingSaveID: evaluatedSaveID
+            )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
+            isVolumeSuperseded = !volumeContext.isNewest
+        } else {
+            isVolumeSuperseded = !context.isNewest
+        }
 
-        let effectiveKnew = mergingOwnSaves(
+        var effectiveKnew = mergingOwnSaves(
             into: evaluatedMetadata.turnKnew,
             matching: answer,
             volumeID: evaluatedProgress.volumeID,
@@ -5312,6 +5323,15 @@ public final class AppEnvironment {
             excludingSaveID: evaluatedSaveID,
             unboundedExceptEdition: evaluatedProgress.isCompleted ? evaluatedProgress.editionKey : nil
         )
+        if isVolumeSuperseded {
+            // A volume-superseded turn must not re-offer a server position this device already confirmed known;
+            // non-finishes drop on Row 7 while a superseded finish resends at its original saveSeq.
+            effectiveKnew = mergingConfirmedKnownSaves(
+                into: effectiveKnew,
+                matching: answer,
+                volumeID: evaluatedProgress.volumeID
+            )
+        }
         let refusalPositions: [PositionSaveRefusalPosition] = answer.compactMap { pos in
             guard let posSave = pos.save else { return nil }
             let mapped = mappedReadingProgress(
@@ -5436,7 +5456,11 @@ public final class AppEnvironment {
             }
             let newKnew = (try? progressStore.buildTurnKnew(volumeID: progress.volumeID)) ?? [:]
             let newSaveID = PositionSaveID.generate()
-            let newSeq = (try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? (metadata.saveSeq + 1)
+            // Keep a volume-superseded finish at its original saveSeq so resending it does not
+            // enter `laterOwn` of a newer unsynced turn in another edition.
+            let newSeq = isVolumeSuperseded
+                ? metadata.saveSeq
+                : ((try? progressStore.nextSaveSequence(volumeID: progress.volumeID)) ?? (metadata.saveSeq + 1))
             var resolvedClear: String?
             if let cleared {
                 let clearSeqFloor = max(observationSeqFloor, metadata.saveSeq)
@@ -6121,6 +6145,28 @@ public final class AppEnvironment {
         return merged
     }
 
+    private func mergingConfirmedKnownSaves(
+        into knew: PositionSaveKnewMap,
+        matching positions: [TaiyakuPositionDTO],
+        volumeID: String
+    ) -> PositionSaveKnewMap {
+        var merged = knew
+        for pos in positions {
+            guard let posSave = pos.save,
+                  !(merged[pos.edition]?.contains(posSave) ?? false),
+                  (try? progressStore.isSaveConfirmedKnown(
+                      volumeID: volumeID,
+                      editionKey: pos.edition,
+                      saveID: posSave
+                  )) == true
+            else {
+                continue
+            }
+            merged[pos.edition, default: []].append(posSave)
+        }
+        return merged
+    }
+
     func registerActiveReader(_ session: ReaderProgressSession, volumeID: String, owner: UUID) {
         activeReaderSessions[volumeID] = ActiveReaderRegistration(owner: owner, session: session)
     }
@@ -6169,6 +6215,30 @@ public final class AppEnvironment {
         {
             return nil
         }
+        if let waiting = try? progressStore.fetchUnsyncedStoredProgress(
+            volumeID: volumeID,
+            editionKey: match.refusedEditionKey
+        ),
+           !waiting.metadata.isPreUpgrade,
+           let waitSaveID = waiting.metadata.saveID,
+           let context = try? progressStore.fetchRefusalContext(
+               volumeID: volumeID,
+               saveSeq: waiting.metadata.saveSeq,
+               excludingSaveID: waitSaveID
+           ),
+           !context.isNewest,
+           (try? progressStore.isSaveConfirmedKnown(
+               volumeID: volumeID,
+               editionKey: match.offeredPosition.editionKey,
+               saveID: match.offeredSaveID
+           )) == true
+        {
+            try? progressStore.clearPendingOffer(
+                volumeID: volumeID,
+                refusedEditionKey: match.refusedEditionKey
+            )
+            return nil
+        }
         return match
     }
 
@@ -6211,6 +6281,41 @@ public final class AppEnvironment {
                 seqFloor: seqFloor
             )
         }
+        // Keep an unshown adopted snapshot aligned with the newer drawn server save so
+        // `markSettledPlaceShown` cannot later overwrite the confirmed save with the stale snapshot.
+        let offeredEdition = offer.offeredPosition.editionKey
+        if (try? progressStore.isSaveConfirmedKnown(
+            volumeID: offer.volumeID,
+            editionKey: offeredEdition,
+            saveID: offer.offeredSaveID
+        )) == true,
+           let local = try? progressStore.fetchStoredProgress(
+               volumeID: offer.volumeID,
+               editionKey: offeredEdition
+           ),
+           !local.needsSync,
+           local.metadata.saveSeq == 0,
+           local.metadata.saveID != offer.offeredSaveID
+        {
+            try? progressStore.saveProgress(
+                offer.offeredPosition,
+                needsSync: false,
+                metadata: PendingProgressSaveMetadata(saveID: offer.offeredSaveID)
+            )
+            unshownPositions.remove(syncKey(offer.volumeID, offeredEdition))
+        }
+    }
+
+    func isServerSaveKnownOrOwn(volumeID: String, editionKey: String, saveID: String) -> Bool {
+        if (try? progressStore.isSaveConfirmedKnown(
+            volumeID: volumeID,
+            editionKey: editionKey,
+            saveID: saveID
+        )) == true {
+            return true
+        }
+        let ownSaves = (try? progressStore.fetchOwnSavesByEdition(volumeID: volumeID)) ?? [:]
+        return ownSaves[editionKey]?.contains(saveID) == true
     }
 
     func recordOpenedServerPositions(
@@ -6232,7 +6337,11 @@ public final class AppEnvironment {
         }
     }
 
-    func acceptCheckedOffer(_ offer: PendingPositionOffer, preservingExactBookLocator exactLocator: BookLocator?) {
+    func acceptCheckedOffer(
+        _ offer: PendingPositionOffer,
+        preservingExactBookLocator exactLocator: BookLocator?,
+        preserveUnsyncedOtherEdition: Bool = false
+    ) {
         try? progressStore.clearPendingOffer(
             volumeID: offer.volumeID,
             refusedEditionKey: offer.refusedEditionKey
@@ -6242,13 +6351,23 @@ public final class AppEnvironment {
             accepted.bookLocator = exactLocator
         }
         let offeredKey = syncKey(accepted.volumeID, accepted.editionKey)
-        progressSyncTasks.removeValue(forKey: offeredKey)?.cancel()
-        progressSyncGeneration[offeredKey] = (progressSyncGeneration[offeredKey] ?? 0) &+ 1
-        try? progressStore.saveProgress(
-            accepted,
-            needsSync: false,
-            metadata: PendingProgressSaveMetadata(saveID: offer.offeredSaveID)
-        )
+        // Closing an unanswered cross-edition offer abandons the refused edition's turn
+        // without clobbering an independent unsynced local turn or finish in the offered edition.
+        let keepUnsyncedOtherEdition = preserveUnsyncedOtherEdition
+            && offer.refusedEditionKey != accepted.editionKey
+            && ((try? progressStore.fetchUnsyncedStoredProgress(
+                volumeID: accepted.volumeID,
+                editionKey: accepted.editionKey
+            )) != nil)
+        if !keepUnsyncedOtherEdition {
+            progressSyncTasks.removeValue(forKey: offeredKey)?.cancel()
+            progressSyncGeneration[offeredKey] = (progressSyncGeneration[offeredKey] ?? 0) &+ 1
+            try? progressStore.saveProgress(
+                accepted,
+                needsSync: false,
+                metadata: PendingProgressSaveMetadata(saveID: offer.offeredSaveID)
+            )
+        }
         if offer.refusedEditionKey != accepted.editionKey {
             let refusedKey = syncKey(offer.volumeID, offer.refusedEditionKey)
             progressSyncTasks.removeValue(forKey: refusedKey)?.cancel()
@@ -6307,12 +6426,19 @@ public final class AppEnvironment {
     /// Records that a reader has left the stored position of an edition, so that it was on screen, whether or
     /// not the server has answered since. It was not if the reader opened at a place of its own, or if the
     /// position was stored later: the reader's hold is not settled on it then.
-    func markSettledPlaceShown(volumeID: String, sourceID: String, editionKey: String, owner: UUID) {
+    func markSettledPlaceShown(
+        volumeID: String,
+        sourceID: String,
+        editionKey: String,
+        owner: UUID,
+        skipCompleted: Bool = false
+    ) {
         guard let hold = progressHolds[volumeID], hold.owner == owner,
               let settled = hold.settled[editionKey],
               let stored = try? progressStore.fetchStoredProgress(volumeID: volumeID, editionKey: editionKey),
               stored.progress.updatedAt == settled.updatedAt,
-              storedNeedsShownConfirmation(volumeID: volumeID, editionKey: editionKey, stored: stored)
+              storedNeedsShownConfirmation(volumeID: volumeID, editionKey: editionKey, stored: stored),
+              !(skipCompleted && stored.progress.isCompleted)
         else {
             return
         }
@@ -6440,6 +6566,7 @@ public final class AppEnvironment {
             let ownSaveID: String?
             let laterOwnSet: Set<String>
             let ownSavesMap: PositionSaveKnewMap
+            var isWaitingSuperseded = false
             if let waiting, !waiting.metadata.isPreUpgrade {
                 knownMap = waiting.metadata.turnKnew ?? [:]
                 ownSaveID = waiting.metadata.saveID
@@ -6450,10 +6577,12 @@ public final class AppEnvironment {
                         excludingSaveID: waitSaveID
                     )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
                     laterOwnSet = Set(context.laterOwn)
+                    isWaitingSuperseded = !context.isNewest
                     ownSavesMap = (try? progressStore.fetchOwnSavesByEdition(
                         volumeID: volume.id,
                         seqAtMost: waiting.metadata.saveSeq,
-                        excludingSaveID: waitSaveID
+                        excludingSaveID: waitSaveID,
+                        unboundedExceptEdition: waiting.progress.isCompleted ? editionKey : nil
                     )) ?? [:]
                 } else {
                     laterOwnSet = []
@@ -6470,6 +6599,12 @@ public final class AppEnvironment {
                     || laterOwnSet.contains(save)
                     || (knownMap[edition]?.contains(save) ?? false)
                     || (ownSavesMap[edition]?.contains(save) ?? false)
+                    || (isWaitingSuperseded
+                        && ((try? progressStore.isSaveConfirmedKnown(
+                            volumeID: volume.id,
+                            editionKey: edition,
+                            saveID: save
+                        )) ?? false))
             }
             let answerEntries = positions.saveAnswerEntries
             if let newest = positions.first,
@@ -8763,6 +8898,17 @@ public final class AppEnvironment {
                             excludingSaveID: saveID,
                             editionKey: stored.progress.isCompleted ? edKey : nil
                         )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
+                        let isVolumeSuperseded: Bool
+                        if stored.progress.isCompleted {
+                            let volumeContext = (try? progressStore.fetchRefusalContext(
+                                volumeID: volume.id,
+                                saveSeq: stored.metadata.saveSeq,
+                                excludingSaveID: saveID
+                            )) ?? (laterOwn: [], unconfirmedOwn: [:], isNewest: true)
+                            isVolumeSuperseded = !volumeContext.isNewest
+                        } else {
+                            isVolumeSuperseded = !context.isNewest
+                        }
                         let refusalPositions: [PositionSaveRefusalPosition] = remotePositions.compactMap { pos in
                             pos.save.map {
                                 PositionSaveRefusalPosition(
@@ -8773,7 +8919,7 @@ public final class AppEnvironment {
                                 )
                             }
                         }
-                        let effectiveKnew = mergingOwnSaves(
+                        var effectiveKnew = mergingOwnSaves(
                             into: knew,
                             matching: remotePositions,
                             volumeID: volume.id,
@@ -8781,6 +8927,13 @@ public final class AppEnvironment {
                             excludingSaveID: saveID,
                             unboundedExceptEdition: stored.progress.isCompleted ? edKey : nil
                         )
+                        if isVolumeSuperseded {
+                            effectiveKnew = mergingConfirmedKnownSaves(
+                                into: effectiveKnew,
+                                matching: remotePositions,
+                                volumeID: volume.id
+                            )
+                        }
                         let edMediaKind = editionMediaKind(
                             for: edKey,
                             detail: detail,
@@ -8869,7 +9022,9 @@ public final class AppEnvironment {
                             }
                             let newKnew = (try? progressStore.buildTurnKnew(volumeID: volume.id)) ?? [:]
                             let newSaveID = PositionSaveID.generate()
-                            let newSeq = (try? progressStore.nextSaveSequence(volumeID: volume.id)) ?? (stored.metadata.saveSeq + 1)
+                            let newSeq = isVolumeSuperseded
+                                ? stored.metadata.saveSeq
+                                : ((try? progressStore.nextSaveSequence(volumeID: volume.id)) ?? (stored.metadata.saveSeq + 1))
                             var resolvedClear: String?
                             if let remoteClearedID {
                                 try? progressStore.recordServerClearKnown(
