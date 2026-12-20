@@ -2487,16 +2487,27 @@ function App({
               const current = sessionRef.current
               if (!current) return
               const { offered, answer, cleared } = conflict
+              const detailEdition = detailRef.current?.editions.find(
+                (e) => e.key === offered.edition,
+              )
+              const editionLabel =
+                detailEdition?.label.trim() || offered.edition
               const copy: ConflictOfferCopy =
                 offered.end !== undefined
                   ? { kind: 'finished' }
-                  : {
-                      kind: 'comic-page',
-                      page:
-                        (allSlots(current.resolver, offered.edition)[
-                          offered.slot
-                        ]?.page ?? offered.slot) + 1,
-                    }
+                  : detailEdition?.book === true ||
+                      !current.editions.includes(offered.edition)
+                    ? { kind: 'other-edition', editionLabel }
+                    : {
+                        kind: 'comic-page',
+                        page:
+                          (allSlots(current.resolver, offered.edition)[
+                            offered.slot
+                          ]?.page ?? offered.slot) + 1,
+                        ...(offered.edition !== current.state.authority
+                          ? { editionLabel }
+                          : {}),
+                      }
               const existing = conflictBannerRef.current
               if (
                 existing &&
@@ -3352,11 +3363,11 @@ function App({
     const current = sessionRef.current
     if (!current) return
     const { offered } = banner
-    const isBookFinish =
+    const isBookOffer =
       offered.end?.kind === 'epub' ||
       detailRef.current?.editions.find((e) => e.key === offered.edition)
         ?.book === true
-    if (isBookFinish) {
+    if (isBookOffer) {
       if (navContext?.navigator) {
         navContext.navigator.push(`/book/${encodeURIComponent(work)}`)
       } else if (restoreFocus) {

@@ -717,6 +717,12 @@ public struct TaiyakuReaderPreparation: Sendable {
     public let pendingOffersByEdition: [String: PendingPositionOffer]
     /// Highest confirmed save sequence observed when reading server positions for this preparation.
     public let observationSeqFloor: Int64
+    /// `true` when this device already knew the volume was finished before preparing this open.
+    public let priorWasFinished: Bool
+    /// A finished position newly adopted from another device when `priorWasFinished` is `false`.
+    public let adoptedFinishPosition: ReadingProgress?
+    /// Checked-save offer payload for `adoptedFinishPosition`; never persisted to `pending_position_offers`.
+    public let adoptedFinishOffer: PendingPositionOffer?
 
     public var didAdoptRemoteProgress: Bool {
         !adoptedProgress.isEmpty
@@ -762,7 +768,10 @@ public struct TaiyakuReaderPreparation: Sendable {
         remoteClearedID: String? = nil,
         usesCheckedSaves: Bool = false,
         pendingOffersByEdition: [String: PendingPositionOffer] = [:],
-        observationSeqFloor: Int64 = 0
+        observationSeqFloor: Int64 = 0,
+        priorWasFinished: Bool = false,
+        adoptedFinishPosition: ReadingProgress? = nil,
+        adoptedFinishOffer: PendingPositionOffer? = nil
     ) {
         self.detail = detail
         self.comicEditions = comicEditions
@@ -780,6 +789,9 @@ public struct TaiyakuReaderPreparation: Sendable {
         self.usesCheckedSaves = usesCheckedSaves
         self.pendingOffersByEdition = pendingOffersByEdition
         self.observationSeqFloor = observationSeqFloor
+        self.priorWasFinished = priorWasFinished
+        self.adoptedFinishPosition = adoptedFinishPosition
+        self.adoptedFinishOffer = adoptedFinishOffer
     }
 }
 
@@ -4749,9 +4761,7 @@ public final class AppEnvironment {
                     return .done(adoptedServerPosition: false)
                 case .conflict(let remote):
                     if let serverSave = position.save, !oldServerSources.contains(source.id) {
-                        let answerEntries = positions.compactMap { pos in
-                            pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
-                        }
+                        let answerEntries = positions.saveAnswerEntries
                         try? progressStore.savePendingOffer(PendingPositionOffer(
                             volumeID: progress.volumeID,
                             sourceID: source.id,
@@ -5222,9 +5232,7 @@ public final class AppEnvironment {
             else {
                 return .done(adoptedServerPosition: false)
             }
-            let answerEntries = answer.compactMap { pos in
-                pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
-            }
+            let answerEntries = answer.saveAnswerEntries
             let pendingOffer = PendingPositionOffer(
                 volumeID: progress.volumeID,
                 sourceID: source.id,
@@ -5946,8 +5954,8 @@ public final class AppEnvironment {
         }
         if let mediaKind,
            !match.offeredPosition.isCompleted,
-           let offeredKind = self.mediaKind(forVolumeID: volumeID, editionKey: match.offeredPosition.editionKey),
-           offeredKind != mediaKind
+           let refusedKind = self.mediaKind(forVolumeID: volumeID, editionKey: match.refusedEditionKey),
+           refusedKind != mediaKind
         {
             return nil
         }
@@ -6253,12 +6261,9 @@ public final class AppEnvironment {
                     || (knownMap[edition]?.contains(save) ?? false)
                     || (ownSavesMap[edition]?.contains(save) ?? false)
             }
-            let answerEntries = positions.compactMap { pos in
-                pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
-            }
+            let answerEntries = positions.saveAnswerEntries
             if let newest = positions.first,
                newest.edition != editionKey,
-               newest.end != nil,
                let newestSave = newest.save,
                !isKnown(newest.edition, newestSave),
                let mappedNewest = mappedReadingProgress(from: newest, detail: detail, editions: editions, volumeID: volume.id)
@@ -8030,6 +8035,11 @@ public final class AppEnvironment {
         // Skip server position reconciliation while a local mark is still queued so a
         // failed mark flush cannot re-adopt a stale position or raise a bogus O916 offer.
         let hasPendingLibraryMark = (try? catalogStore.hasPendingLibraryMark(volumeID: volume.id)) == true
+        // Capture before reconciliation updates CatalogStore.serverReadState so this open can tell
+        // whether a finish arrived unseen from another device. Use includeEPUB: true so EPUB volumes
+        // are not filtered out into a stale caller snapshot.
+        let priorServerReadState = (try? catalogStore.fetchVolume(id: volume.id, includeEPUB: true))?.serverReadState
+            ?? volume.serverReadState
 
         if let detail, progressFetchError == nil, !hasPendingLibraryMark {
             if usesCheckedSaves {
@@ -8037,9 +8047,7 @@ public final class AppEnvironment {
                     unmappedEditionKeys.insert(position.edition)
                 }
 
-                let answerEntries = remotePositions.compactMap { pos in
-                    pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
-                }
+                let answerEntries = remotePositions.saveAnswerEntries
                 let unsyncedForVolume = ((try? progressStore.fetchUnsyncedStoredProgress()) ?? [])
                     .filter { $0.progress.volumeID == volume.id }
 
@@ -8132,15 +8140,14 @@ public final class AppEnvironment {
                         id == saveID || (knew[edition]?.contains(id) ?? false)
                     }
                     let thisUnknown = thisPos.flatMap(\.save).map { !knows(edKey, $0) } ?? false
-                    let newestUnknownFinishOther = remotePositions.first.map { newest in
+                    let newestUnknownOther = remotePositions.first.map { newest in
                         newest.edition != edKey
-                            && newest.end != nil
                             && (newest.save.map { !knows(newest.edition, $0) } ?? false)
                     } ?? false
                     let clearedThis = thisPos == nil && !(knew[edKey]?.isEmpty ?? true)
                     let clearedAll = remotePositions.isEmpty && knew.values.contains { !$0.isEmpty }
 
-                    if clearUnknown || thisUnknown || newestUnknownFinishOther || clearedThis || clearedAll {
+                    if clearUnknown || thisUnknown || newestUnknownOther || clearedThis || clearedAll {
                         let context = (try? progressStore.fetchRefusalContext(
                             volumeID: volume.id,
                             saveSeq: stored.metadata.saveSeq,
@@ -8309,7 +8316,7 @@ public final class AppEnvironment {
                     if explicitEditionKey != position.edition,
                        pendingOffersByEdition.values.contains(where: {
                            $0.offeredPosition.editionKey == position.edition
-                               && $0.offeredPosition.isCompleted
+                               && $0.offeredPosition.editionKey != $0.refusedEditionKey
                                && (targetKeys.isEmpty || targetKeys.contains($0.refusedEditionKey))
                        })
                     {
@@ -8504,6 +8511,39 @@ public final class AppEnvironment {
             resolvedBookLocator = nil
         }
 
+        let priorWasFinished = priorServerReadState == .finished
+        let adoptedFinishPosition: ReadingProgress?
+        let adoptedFinishOffer: PendingPositionOffer?
+        if !priorWasFinished,
+           !hasPendingLibraryMark,
+           let newest = remotePositions.first,
+           let finish = adoptedProgress[newest.edition],
+           finish.isCompleted,
+           let resolvedKey = resolvedEditionKey ?? Optional(newest.edition),
+           pendingOffersByEdition[resolvedKey] == nil
+        {
+            adoptedFinishPosition = finish
+            if usesCheckedSaves, let saveID = newest.save {
+                let answerEntries = remotePositions.saveAnswerEntries
+                // Keep adopted-finish offers in memory only: there is no waiting local turn to guard.
+                adoptedFinishOffer = PendingPositionOffer(
+                    volumeID: volume.id,
+                    sourceID: source.id,
+                    refusedEditionKey: resolvedKey,
+                    offeredPosition: finish,
+                    offeredSaveID: saveID,
+                    answerPositions: answerEntries,
+                    seqFloor: observationSeqFloor,
+                    offeredClearedID: remoteClearedID
+                )
+            } else {
+                adoptedFinishOffer = nil
+            }
+        } else {
+            adoptedFinishPosition = nil
+            adoptedFinishOffer = nil
+        }
+
         return TaiyakuReaderPreparation(
             detail: detail,
             comicEditions: comicEditions,
@@ -8520,7 +8560,10 @@ public final class AppEnvironment {
             remoteClearedID: hasPendingLibraryMark ? nil : remoteClearedID,
             usesCheckedSaves: usesCheckedSaves,
             pendingOffersByEdition: pendingOffersByEdition,
-            observationSeqFloor: observationSeqFloor
+            observationSeqFloor: observationSeqFloor,
+            priorWasFinished: priorWasFinished,
+            adoptedFinishPosition: adoptedFinishPosition,
+            adoptedFinishOffer: adoptedFinishOffer
         )
     }
 
@@ -8815,6 +8858,15 @@ final class InFlightEPUBCacheDownload: @unchecked Sendable {
     }
 }
 
+extension Collection where Element == TaiyakuPositionDTO {
+    /// Extracts compact `(edition, saveID)` entries for positions carrying a server save id.
+    var saveAnswerEntries: [PositionSaveAnswerEntry] {
+        compactMap { pos in
+            pos.save.map { PositionSaveAnswerEntry(edition: pos.edition, saveID: $0) }
+        }
+    }
+}
+
 /// Target reader navigation chosen when accepting a server position offer (including cross-edition
 /// and cross-media-kind finishes).
 enum ReconciledOfferDestination: Equatable, Sendable {
@@ -8878,6 +8930,34 @@ enum ReconciledOfferDestination: Equatable, Sendable {
                 ? .switchToComicMode(targetEdition, target: target)
                 : .sameModeTarget(target)
         }
+    }
+
+    /// Resolves the non-empty target edition label for a cross-edition non-finish offer banner.
+    /// Falls back to `position.editionKey` when edition and sidecar labels are blank.
+    static func offerEditionLabel(
+        for position: ReadingProgress,
+        currentEditionKey: String?,
+        editions: [Edition],
+        workDetail: TaiyakuWorkDetail?
+    ) -> String? {
+        guard !position.isCompleted,
+              let currentEditionKey,
+              position.editionKey != currentEditionKey
+        else {
+            return nil
+        }
+        if let label = editions
+            .compactMap({ $0.key == position.editionKey ? $0.label.trimmingCharacters(in: .whitespacesAndNewlines) : nil })
+            .first(where: { !$0.isEmpty })
+        {
+            return label
+        }
+        if let sidecarLabel = workDetail?.editions[position.editionKey]?.label.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sidecarLabel.isEmpty
+        {
+            return sidecarLabel
+        }
+        return position.editionKey
     }
 }
 
@@ -10115,8 +10195,27 @@ private struct ReaderPresentationView: View {
 
     private var serverPositionOffer: ServerPositionOffer? {
         progressSession.offer.map { position in
-            ServerPositionOffer(
+            var editions = hydratedEditions + session.volume.editions
+            if !position.isCompleted,
+               let currentEditionKey = currentActiveEditionKey,
+               position.editionKey != currentEditionKey,
+               !editions.contains(where: { $0.key == position.editionKey }),
+               let catalogEditions = (try? environment.catalogStore.fetchVolume(
+                   id: session.volume.id,
+                   includeEPUB: true
+               ))?.editions
+            {
+                editions += catalogEditions
+            }
+            let editionLabel = ReconciledOfferDestination.offerEditionLabel(
+                for: position,
+                currentEditionKey: currentActiveEditionKey,
+                editions: editions,
+                workDetail: workDetail
+            )
+            return ServerPositionOffer(
                 position: position,
+                editionLabel: editionLabel,
                 onAccept: {
                     guard let server = progressSession.acceptOffer() else { return }
                     acceptOfferedPosition(server)

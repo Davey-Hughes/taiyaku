@@ -196,18 +196,18 @@ public enum PositionSaveCheck {
         }
 
         let thisUnknown = thisPos.map { !isKnown(edition: $0.edition, id: $0.save) } ?? false
-        let newestUnknownFinishOther = newest.map {
-            $0.edition != input.save.edition && $0.finished && !isKnown(edition: $0.edition, id: $0.save)
+        let newestUnknownOther = newest.map {
+            $0.edition != input.save.edition && !isKnown(edition: $0.edition, id: $0.save)
         } ?? false
 
         // Row 3: another device's place in this edition is already on screen,
-        // unless the newest position is an unknown finish in another edition (Row 4).
-        if let thisPos, thisUnknown, thisPos.onScreen, !newestUnknownFinishOther {
+        // unless the newest position is an unknown position in another edition (Row 4).
+        if let thisPos, thisUnknown, thisPos.onScreen, !newestUnknownOther {
             return .acceptOnScreen(edition: thisPos.edition, save: thisPos.save)
         }
 
-        // Row 4: unknown finish in another edition, or another device's place here.
-        if let newest, newestUnknownFinishOther {
+        // Row 4: unknown newest position in another edition, or another device's place here.
+        if let newest, newestUnknownOther {
             return .offer(edition: newest.edition, save: newest.save)
         }
         if let thisPos, thisUnknown {

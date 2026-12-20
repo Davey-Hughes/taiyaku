@@ -281,8 +281,9 @@ struct ProgressSyncTestsTask2Fixes {
 
         fix.server.hold(slug: "vol-open-follows-isolation", edition: "raw", slot: 199, updated: localTime.addingTimeInterval(-30), isCompleted: false, save: "raw-199")
         fix.server.hold(slug: "vol-open-follows-isolation", edition: "en", slot: 199, updated: localTime, isCompleted: true, save: "en-199F")
+        try fix.env.catalogStore.setServerReadState(.finished, forVolumeID: volume.id)
 
-        // Open en from library (follows == true, no explicitPage).
+        // Open en from library (follows == true, no explicitPage) on an already-finished volume.
         let reader = try await fix.openReader(volume, edition: "en", at: nil)
         #expect(reader.offer == nil)
 
@@ -982,7 +983,9 @@ struct ProgressSyncTestsTask2Fixes {
         reader.show(fix.turn(volume, edition: "novel", to: prepared.resolvedPageIndex, isBook: true))
         reader.opened(with: prepared)
         await fix.env.waitForPendingProgressSyncs()
-        #expect(reader.offer == nil)
+        // Newly adopted finish is surfaced as an offer rather than silently opening at page 0.
+        #expect(reader.offer?.editionKey == "novel")
+        #expect(reader.offer?.isCompleted == true)
         reader.close()
     }
 

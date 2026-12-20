@@ -669,7 +669,7 @@ describe('cross-client parity contracts', () => {
     expect(contract.wire.putNullClear.knew_clear).toBeNull()
     expect(contract.wire.refusedEmpty).toEqual({ positions: [] })
 
-    expect(contract.client).toHaveLength(28)
+    expect(contract.client).toHaveLength(35)
     for (const vector of contract.client) {
       expect(typeof vector.name).toBe('string')
       expect(Array.isArray(vector.answer), vector.name).toBe(true)

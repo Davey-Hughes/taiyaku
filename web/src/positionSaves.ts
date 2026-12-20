@@ -122,15 +122,14 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
 
   const thisUnknown =
     thisPos !== undefined && !isKnown(thisPos.edition, thisPos.save)
-  const newestUnknownFinishOther =
+  const newestUnknownOther =
     newest !== undefined &&
     newest.edition !== save.edition &&
-    newest.finished &&
     !isKnown(newest.edition, newest.save)
 
   // Row 3: another device's place in this edition is already on screen,
-  // provided newest is not an unknown finish in another edition (Row 4).
-  if (thisUnknown && thisPos.onScreen && !newestUnknownFinishOther) {
+  // provided newest is not an unknown position in another edition (Row 4).
+  if (thisUnknown && thisPos.onScreen && !newestUnknownOther) {
     return {
       kind: 'acceptOnScreen',
       edition: thisPos.edition,
@@ -138,8 +137,8 @@ export function classifyRefusal(input: RefusalCase): RefusalAction {
     }
   }
 
-  // Row 4: unknown finish in another edition, or another device's place here.
-  if (newestUnknownFinishOther) {
+  // Row 4: unknown newest position in another edition, or another device's place here.
+  if (newestUnknownOther) {
     return { kind: 'offer', edition: newest.edition, save: newest.save }
   }
   if (thisUnknown) {

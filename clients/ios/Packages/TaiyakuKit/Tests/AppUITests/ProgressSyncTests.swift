@@ -401,10 +401,9 @@ final class ProgressServerStub: @unchecked Sendable {
                             recordedPuts.append(Put(slug: slug, body: body, status: 409))
                             return (409, encodePositionsJSON(ordered, cleared: cleared))
                         }
-                        // Row 4: newest position is an unknown finish in another edition.
+                        // Row 4: newest position is an unknown position in another edition.
                         if let newest,
                            newest.edition != body.edition,
-                           newest.position.isCompleted,
                            let newestSave = newest.position.save,
                            !knows(newest.edition, newestSave)
                         {

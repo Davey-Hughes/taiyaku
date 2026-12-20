@@ -66,11 +66,11 @@ private struct ServerContractFixture: Decodable {
 
 @Suite("ProgressServerStub contract")
 struct ProgressServerStubContractTests {
-    @Test("ProgressServerStub matches all 37 server verdicts in docs/contracts/position-saves.json")
+    @Test("ProgressServerStub matches all 40 server verdicts in docs/contracts/position-saves.json")
     func testServerContractVectors() async throws {
         let data = try Data(contentsOf: positionSavesContractURL())
         let fixture = try JSONDecoder().decode(ServerContractFixture.self, from: data)
-        #expect(fixture.server.count == 37)
+        #expect(fixture.server.count == 40)
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]

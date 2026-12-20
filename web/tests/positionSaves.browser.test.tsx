@@ -368,6 +368,37 @@ describe('comic checked position saves', () => {
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
   })
 
+  it('shows cross-edition non-finish offer with edition label and switches edition with 0 extra PUTs', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 1, updated: 't1', save: 's-en-1' },
+    ])
+    await mountComicReader(1000, 700)
+    await expect
+      .poll(() => pageSrcs())
+      .toEqual([expect.stringContaining('/en/pages/1?')])
+
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 4, updated: 't2', save: 's-raw-4' },
+        { edition: 'en', slot: 1, updated: 't1', save: 's-en-1' },
+      ] satisfies ServerPosition[],
+    })
+
+    await userEvent.keyboard('{ArrowRight}')
+    await expect
+      .poll(() => offerButton()?.textContent)
+      .toBe('Continue from page 5 (Raw)')
+
+    await act(async () => offerButton()!.click())
+    await expect.poll(() => statusBanner()).toBeNull()
+    await expect
+      .poll(() => pageSrcs())
+      .toEqual([expect.stringContaining('/raw/pages/4?')])
+    await new Promise((r) => setTimeout(r, 600))
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
   it('ignores held repeat keys while banner is open, then dismisses and saves on a fresh key', async () => {
     await mountComicReader(1000, 700)
 

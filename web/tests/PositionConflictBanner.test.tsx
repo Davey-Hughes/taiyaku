@@ -28,7 +28,36 @@ describe('PositionConflictBanner', () => {
 
   it.each<[ConflictOfferCopy, string]>([
     [{ kind: 'comic-page', page: 150 }, 'Continue from page 150'],
+    [
+      { kind: 'comic-page', page: 90, editionLabel: 'Japanese' },
+      'Continue from page 90 (Japanese)',
+    ],
+    [
+      { kind: 'comic-page', page: 90, editionLabel: '' },
+      'Continue from page 90',
+    ],
+    [
+      { kind: 'comic-page', page: 90, editionLabel: '   ' },
+      'Continue from page 90',
+    ],
     [{ kind: 'book-percent', percent: 75 }, 'Continue from 75%'],
+    [
+      { kind: 'book-percent', percent: 75, editionLabel: 'Japanese' },
+      'Continue from 75% (Japanese)',
+    ],
+    [
+      { kind: 'book-percent', percent: 75, editionLabel: '  ' },
+      'Continue from 75%',
+    ],
+    [{ kind: 'other-edition', editionLabel: 'EPUB' }, 'Continue in EPUB'],
+    [
+      { kind: 'other-edition', editionLabel: '' },
+      'Continue in another edition',
+    ],
+    [
+      { kind: 'other-edition', editionLabel: '   ' },
+      'Continue in another edition',
+    ],
     [{ kind: 'finished' }, 'Finished on another device. Go to the last page'],
   ])('renders exact copy for %o', (offer, expected) => {
     const host = mount(<PositionConflictBanner {...props({ offer })} />)

@@ -9146,4 +9146,143 @@ describe('checked position saves and conflict banner', () => {
     expect(document.activeElement).toBe(pageArea(host))
     expect(document.activeElement).not.toBe(document.body)
   })
+
+  it('shows cross-edition non-finish comic offer with label, switches edition with 0 extra PUTs, and carries refused id on dismiss', async () => {
+    const base = libraryDetail()
+    ports.workDetail.mockResolvedValue({
+      ...base,
+      editions: base.editions.map((ed) =>
+        ed.key === 'raw' ? { ...ed, label: 'Japanese' } : ed,
+      ),
+    })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 4, updated: 't2', save: 's-raw-4' },
+        { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+      ],
+    })
+    const hostAccept = await open()
+    expect(pages(hostAccept)).toEqual([expect.stringContaining('/en/pages/2')])
+
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(hostAccept)?.textContent).toBe(
+      'Continue from page 5 (Japanese)',
+    )
+    click(offerButton(hostAccept)!)
+    await settle()
+    expect(statusBanner(hostAccept)).toBeNull()
+    expect(pages(hostAccept)).toEqual([expect.stringContaining('/raw/pages/4')])
+    await advance(1000)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    unmount(hostAccept)
+
+    ports.putProgress.mockClear()
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 4, updated: 't2', save: 's-raw-4' },
+        { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+      ],
+    })
+    const hostDismiss = await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(hostDismiss)?.textContent).toBe(
+      'Continue from page 5 (Japanese)',
+    )
+    click(closeButton(hostDismiss)!)
+    await settle()
+    expect(statusBanner(hostDismiss)).toBeNull()
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress.mock.calls[1][1]).toMatchObject({
+      edition: 'en',
+      knew: {
+        en: ['s-en-1'],
+        raw: ['s-raw-4'],
+      },
+    })
+  })
+
+  it.each(['', '   '])(
+    'falls back to edition key when cross-edition non-finish comic label is %j',
+    async (label) => {
+      const base = libraryDetail()
+      ports.workDetail.mockResolvedValue({
+        ...base,
+        editions: base.editions.map((ed) =>
+          ed.key === 'raw' ? { ...ed, label } : ed,
+        ),
+      })
+      ports.getProgressPositions.mockResolvedValue([
+        { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+      ])
+      ports.putProgress.mockResolvedValueOnce({
+        kind: 'conflict',
+        positions: [
+          { edition: 'raw', slot: 4, updated: 't2', save: 's-raw-4' },
+          { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+        ],
+      })
+      const host = await open()
+      press('ArrowRight')
+      await advance(400)
+      expect(offerButton(host)?.textContent).toBe('Continue from page 5 (raw)')
+    },
+  )
+
+  it('shows Continue in <label> for non-finish book offer and navigates to /book/<work>', async () => {
+    const base = libraryDetail()
+    ports.workDetail.mockResolvedValue({
+      ...base,
+      editions: [
+        ...base.editions,
+        {
+          key: 'epub',
+          label: 'Novel',
+          members: 1,
+          pages: 100,
+          missing: 0,
+          book: true,
+          cover: null,
+        },
+      ],
+    })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'epub', slot: 12, updated: 't2', save: 's-epub-12' },
+        { edition: 'en', slot: 2, updated: 't1', save: 's-en-1' },
+      ],
+    })
+    let routerLocation = ''
+    function LocationProbe() {
+      routerLocation = useLocation().pathname
+      return null
+    }
+    const host = mount(
+      <MemoryRouter initialEntries={[`/read/${WORK}`]}>
+        <GateContext value={administrator}>
+          <App work={WORK} onLeave={noop} />
+        </GateContext>
+        <LocationProbe />
+      </MemoryRouter>,
+    )
+    await settle()
+    press('ArrowRight')
+    await advance(400)
+    expect(offerButton(host)?.textContent).toBe('Continue in Novel')
+    click(offerButton(host)!)
+    await settle()
+    expect(statusBanner(host)).toBeNull()
+    expect(routerLocation).toBe(`/book/${WORK}`)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
 })

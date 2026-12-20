@@ -2,8 +2,9 @@ import { type ReactNode, useEffect } from 'react'
 import { useLatest } from './hooks'
 
 export type ConflictOfferCopy =
-  | { kind: 'comic-page'; page: number }
-  | { kind: 'book-percent'; percent: number }
+  | { kind: 'comic-page'; page: number; editionLabel?: string }
+  | { kind: 'book-percent'; percent: number; editionLabel?: string }
+  | { kind: 'other-edition'; editionLabel: string }
   | { kind: 'finished' }
 
 export interface PositionConflictBannerProps {
@@ -16,10 +17,22 @@ export interface PositionConflictBannerProps {
 
 function offerCopy(offer: ConflictOfferCopy): string {
   switch (offer.kind) {
-    case 'comic-page':
-      return `Continue from page ${offer.page}`
-    case 'book-percent':
-      return `Continue from ${offer.percent}%`
+    case 'comic-page': {
+      const label = offer.editionLabel?.trim()
+      return label
+        ? `Continue from page ${offer.page} (${label})`
+        : `Continue from page ${offer.page}`
+    }
+    case 'book-percent': {
+      const label = offer.editionLabel?.trim()
+      return label
+        ? `Continue from ${offer.percent}% (${label})`
+        : `Continue from ${offer.percent}%`
+    }
+    case 'other-edition': {
+      const label = offer.editionLabel.trim()
+      return label ? `Continue in ${label}` : 'Continue in another edition'
+    }
     case 'finished':
       return 'Finished on another device. Go to the last page'
   }

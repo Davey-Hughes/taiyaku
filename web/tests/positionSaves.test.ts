@@ -45,7 +45,7 @@ describe('classifyRefusal edge cases', () => {
         answer: [
           { edition: 'raw', save: 'r2', finished: false, onScreen: false },
         ],
-        save: { edition: 'en', id: 'p1', knew: { en: [] } },
+        save: { edition: 'en', id: 'p1', knew: { en: [], raw: ['r2'] } },
         laterOwn: [],
         unconfirmedOwn: {},
         openReader: false,
@@ -89,7 +89,11 @@ describe('classifyRefusal edge cases', () => {
         answer: [
           { edition: 'raw', save: 'r2', finished: false, onScreen: false },
         ],
-        save: { edition: 'en', id: 'p2', knew: { en: ['w1', 'p1'] } },
+        save: {
+          edition: 'en',
+          id: 'p2',
+          knew: { en: ['w1', 'p1'], raw: ['r2'] },
+        },
         laterOwn: [],
         unconfirmedOwn: { en: ['p1'] },
         openReader: false,
@@ -301,7 +305,7 @@ describe('PositionSaveSession beginSave, cap eviction, and finishes', () => {
     const finish = session.beginSave('en', { isFinish: true })
 
     // If finish used wire.knew ({}), w1 would be offered; using turnKnew it recognises overtaken.
-    const answer = [pos('raw', 2, 'r2'), pos('en', 1, 'w1')]
+    const answer = [pos('en', 1, 'w1')]
     expect(session.onConflict(finish, answer, () => false)).toEqual({
       kind: 'resend',
       isRetry: true,
@@ -423,16 +427,16 @@ describe('PositionSaveSession onSaved, onError, onConflict, and markOfferDrawn',
     })
     const q1 = session.beginSave('en')
     const newerRaw = pos('raw', 8, 'r3')
-    const offeredEn = pos('en', 9, 'w3')
+    const drawnEn = pos('en', 9, 'w3')
     const olderFr = pos('fr', 2, 'f2')
-    const answer = [newerRaw, offeredEn, olderFr]
+    const answer = [newerRaw, drawnEn, olderFr]
 
     expect(session.onConflict(q1, answer, () => false)).toEqual({
       kind: 'offer',
-      offered: offeredEn,
+      offered: newerRaw,
       answer,
     })
-    session.markOfferDrawn(offeredEn, answer, 'en')
+    session.markOfferDrawn(drawnEn, answer, 'en')
     expect(session.beginSave('en').wire.knew).toEqual({
       en: ['w3'],
       fr: ['f2'],
@@ -489,7 +493,10 @@ describe('PositionSaveSession onSaved, onError, onConflict, and markOfferDrawn',
 
   it('onConflict returns drop when overtaken and a newer save was already begun', () => {
     const session = new PositionSaveSession()
-    session.seed([pos('en', 1, 'w1')], { kind: 'atIndex', index: 0 })
+    session.seed([pos('raw', 2, 'r2'), pos('en', 1, 'w1')], {
+      kind: 'atIndex',
+      index: 0,
+    })
     const p1 = session.beginSave('en')
     session.beginSave('en')
     expect(
