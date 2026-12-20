@@ -83,7 +83,7 @@ xcodebuild test -scheme TaiyakuKit-Package \
 
 `ReaderOnScreenTests` lays out the comic and book readers, and `swift test` skips it on macOS. Run it the same way with `-only-testing:ReaderOnScreenTests`.
 
-When a change touches reading-progress sync, `ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run the checked-save probe suites locally in addition to `swift test` (which always runs `CheckedPositionSaveProbeTests` and the 26-case `ProgressServerStubContractTests` against `docs/contracts/position-saves.json`):
+When a change touches reading-progress sync, `ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run the checked-save probe suites locally in addition to `swift test` (which always runs `CheckedPositionSaveProbeTests`, and `ProgressServerStubContractTests` against every `"server"` verdict in `docs/contracts/position-saves.json`):
 
 ```bash
 TAIYAKU_RUN_PROGRESS_PROBES=1 swift test --package-path clients/ios/Packages/TaiyakuKit --filter 'ProgressFuzz|YSeqSuite'
