@@ -6,7 +6,7 @@
 # A WORKFLOW OF ITS OWN, NOT A JOB IN ci.yml. `ci.yml` lists no `types:` under `pull_request`, so it
 # runs on opened, reopened and pushed to, and never on `edited`. This check has to run on `edited`,
 # since a title edit is the one thing that changes its answer, and adding `edited` to `ci.yml` would
-# start all five jobs on every description edit. Here it costs a clone and one request.
+# start its jobs on every description edit. Here it costs a clone and one request.
 #
 # Its status, `pr-title / check (pull_request)`, becomes a required check on `main` once added to
 # branch protection. It reports on every pull request, which is what allows it to be one:

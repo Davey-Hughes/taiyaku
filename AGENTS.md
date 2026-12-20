@@ -22,6 +22,9 @@ comes next. This file adds the conventions and traps they leave out.
   `127.0.0.1`) and an XcodeGen iOS Simulator app build on an optional macOS
   runner; it does not gate merges or `ci.yml`. Simulator tests
   (`clients/ios/README.md`) and the loopback tests (docs/ci.md) stay local.
+- A pull request runs only the CI jobs that read what it changed
+  (`scripts/ci-changes.mjs`; docs/ci.md, "What a pull request runs"). A test
+  that starts reading a file outside its own tree needs a rule there.
 - In a second worktree, copy `web/node_modules` rather than symlinking it:
   the fonts and licence texts resolve inside it, and Vite will not serve
   them through a link.
