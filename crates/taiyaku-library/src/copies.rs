@@ -936,6 +936,11 @@ pub struct EditionCuration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkCuration {
     pub chapter_entry: bool,
+    pub between_volume: Option<f64>,
+    pub between_side: Option<i8>,
+    pub between_order: Option<f64>,
+    pub between_extra: bool,
+    pub between_end: Option<f64>,
     pub editions: BTreeMap<String, EditionCuration>,
     pub sets: BTreeMap<String, SetCard>,
 }
@@ -1136,11 +1141,12 @@ fn resolve_chapter_placement(
     sha256: &str,
     direct_spares: &[&str],
     chapter_entry: bool,
+    between_volume: Option<f64>,
     active_hands: &HashMap<String, HandPlacement>,
     work_reach: &WorkReach,
     copy_components: &HashMap<String, Vec<String>>,
 ) -> Option<ChapterPlacement> {
-    if chapter_entry {
+    if chapter_entry || between_volume.is_some() {
         return None;
     }
     if let Some(hp) = active_hands.get(sha256) {
@@ -1260,6 +1266,11 @@ fn assign_spares_to_members<'a>(
 
 struct WorkSnapshot {
     chapter_entry: bool,
+    between_volume: Option<f64>,
+    between_side: Option<i8>,
+    between_order: Option<f64>,
+    between_extra: bool,
+    between_end: Option<f64>,
     effective_volume: Option<f64>,
     volume_end: Option<f64>,
     series_sort_title: Option<String>,
@@ -1275,9 +1286,22 @@ impl WorkSnapshot {
     fn load(conn: &Connection, work_id: i64) -> Result<Option<Self>, String> {
         let failed =
             |e: rusqlite::Error| format!("reading the curation view of work {work_id}: {e}");
-        let Some((chapter_entry, effective_volume, volume_end, series_sort_title)) = conn
+        let Some((
+            chapter_entry,
+            between_volume,
+            between_side,
+            between_order,
+            between_extra,
+            between_end,
+            effective_volume,
+            volume_end,
+            series_sort_title,
+        )) = conn
             .query_row(
-                "SELECT w.chapter_entry, COALESCE(w.volume_hand, w.volume), w.volume_end, s.sort_title
+                "SELECT w.chapter_entry,
+                        w.between_volume, w.between_side, w.between_order,
+                        w.between_extra, w.between_end,
+                        COALESCE(w.volume_hand, w.volume), w.volume_end, s.sort_title
                    FROM work w
                    LEFT JOIN series s ON s.id = w.series_id
                   WHERE w.id = ?1",
@@ -1286,8 +1310,13 @@ impl WorkSnapshot {
                     Ok((
                         r.get::<_, bool>(0)?,
                         r.get::<_, Option<f64>>(1)?,
-                        r.get::<_, Option<f64>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i8>>(2)?,
+                        r.get::<_, Option<f64>>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, Option<f64>>(5)?,
+                        r.get::<_, Option<f64>>(6)?,
+                        r.get::<_, Option<f64>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 },
             )
@@ -1426,6 +1455,11 @@ impl WorkSnapshot {
 
         Ok(Some(Self {
             chapter_entry,
+            between_volume,
+            between_side,
+            between_order,
+            between_extra,
+            between_end,
             effective_volume,
             volume_end,
             series_sort_title,
@@ -1457,7 +1491,7 @@ pub fn is_chapter_behind_volume(
     let Some(snapshot) = WorkSnapshot::load(conn, work_id)? else {
         return Ok(false);
     };
-    if snapshot.chapter_entry {
+    if snapshot.chapter_entry || snapshot.between_volume.is_some() {
         return Ok(false);
     }
     let Some(meta) = snapshot.editions_meta.iter().find(|meta| meta.key == key) else {
@@ -1553,6 +1587,11 @@ pub fn curation_of(conn: &Connection, work_id: i64) -> Result<WorkCuration, Stri
     let Some(snapshot) = WorkSnapshot::load(conn, work_id)? else {
         return Ok(WorkCuration {
             chapter_entry: false,
+            between_volume: None,
+            between_side: None,
+            between_order: None,
+            between_extra: false,
+            between_end: None,
             editions: BTreeMap::new(),
             sets: BTreeMap::new(),
         });
@@ -1570,6 +1609,7 @@ pub fn curation_of(conn: &Connection, work_id: i64) -> Result<WorkCuration, Stri
     // Match `derive::placement`: only single-volume works can hold volume anchors
     // or hand chapter placements.
     let single_volume = !snapshot.chapter_entry
+        && snapshot.between_volume.is_none()
         && snapshot.effective_volume.is_some()
         && snapshot.volume_end.is_none();
     let active_hands: HashMap<String, HandPlacement> = if single_volume {
@@ -1623,6 +1663,7 @@ pub fn curation_of(conn: &Connection, work_id: i64) -> Result<WorkCuration, Stri
                     &member.sha256,
                     &direct_spares,
                     snapshot.chapter_entry,
+                    snapshot.between_volume,
                     &active_hands,
                     &work_reach,
                     &copy_components,
@@ -1695,6 +1736,7 @@ pub fn curation_of(conn: &Connection, work_id: i64) -> Result<WorkCuration, Stri
                                 &card.sha256,
                                 &[],
                                 snapshot.chapter_entry,
+                                snapshot.between_volume,
                                 &active_hands,
                                 &work_reach,
                                 &copy_components,
@@ -1735,6 +1777,11 @@ pub fn curation_of(conn: &Connection, work_id: i64) -> Result<WorkCuration, Stri
 
     Ok(WorkCuration {
         chapter_entry: snapshot.chapter_entry,
+        between_volume: snapshot.between_volume,
+        between_side: snapshot.between_side,
+        between_order: snapshot.between_order,
+        between_extra: snapshot.between_extra,
+        between_end: snapshot.between_end,
         editions,
         sets,
     })
@@ -1772,6 +1819,7 @@ pub fn target_volumes(conn: &Connection, work_id: i64) -> Result<Vec<TargetVolum
                JOIN series s ON s.id = w.series_id
                LEFT JOIN series_title st ON st.series_id = s.id
               WHERE w.chapter_entry = 0
+                AND w.between_volume IS NULL
                 AND w.missing_since IS NULL
                 AND COALESCE(w.volume_hand, w.volume) IS NOT NULL
                 AND w.volume_end IS NULL

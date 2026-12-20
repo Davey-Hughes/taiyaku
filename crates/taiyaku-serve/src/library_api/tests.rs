@@ -6315,6 +6315,45 @@ mod curation {
             [(Some(4), Some(0)), (Some(7), Some(4)), (Some(2), Some(11))]
         );
     }
+
+    #[tokio::test]
+    async fn work_curation_emits_between_volume_fields_and_null_placement() {
+        let shelf = Shelf::new("curation-between-volume");
+        let raw = shelf.directory("Raw", RAW, &["S/S v14.cbz"]);
+        let fan = shelf.directory(
+            "Fan",
+            ("fan", "fan", "en"),
+            &["S/S - c100.cbz", "S/S - c100.5.cbz"],
+        );
+        shelf.derive();
+        let v14 = shelf.digest(&raw, "S/S v14.cbz");
+        let c100 = shelf.digest(&fan, "S/S - c100.cbz");
+        let c100_5 = shelf.digest(&fan, "S/S - c100.5.cbz");
+        store_pair(&shelf, Kind::Volume, &c100, &v14, 0.9, (10, 30));
+        shelf.derive();
+
+        let extra_slug = shelf.slug(&c100_5);
+        let curation = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{extra_slug}/curation"),
+        )
+        .await;
+        assert_eq!(curation["chapter_entry"], false, "{curation}");
+        assert_eq!(curation["between_volume"], 14.0, "{curation}");
+        assert_eq!(curation["between_side"], 1, "{curation}");
+        assert_eq!(curation["between_order"], 100.5, "{curation}");
+        assert_eq!(curation["between_extra"], true, "{curation}");
+        assert_eq!(
+            curation["between_end"],
+            serde_json::Value::Null,
+            "{curation}"
+        );
+        assert_eq!(
+            curation["editions"][0]["chapters"][0]["placement"],
+            serde_json::Value::Null,
+            "{curation}"
+        );
+    }
 }
 
 #[tokio::test]

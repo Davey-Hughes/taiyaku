@@ -238,6 +238,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   editions: 1883,
   members: 1883,
   chapters_in_entries: 0,
+  between_volumes: 0,
   chapters_by_pages: 0,
   chapters_by_hand: 0,
   chapters_by_name: 0,

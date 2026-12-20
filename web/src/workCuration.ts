@@ -147,6 +147,11 @@ export interface WorkCuration {
   volume: number | null
   volume_end: number | null
   chapter_entry: boolean
+  between_volume: number | null
+  between_side: -1 | 1 | null
+  between_order: number | null
+  between_extra: boolean
+  between_end: number | null
   series: { id: number; title: string } | null
   editions: EditionCuration[]
   kept_apart: KeptApartItem[]
@@ -209,6 +214,37 @@ export function volumeTag(volume: number, through?: number | null): string {
     return `${whole.padStart(2, '0')}${dot < 0 ? '' : text.slice(dot)}`
   }
   return `v${tag(volume)}${through == null ? '' : `–${tag(through)}`}`
+}
+
+/** Display label for a `Put in a volume…` target option and chosen input text. */
+export function targetVolumeOptionLabel(target: TargetVolume): string {
+  const volume = `${volumeTag(target.volume)} — ${target.title}`
+  return target.same_series ? volume : `${target.series_label} · ${volume}`
+}
+
+/**
+ * Filters target volumes by whitespace-separated lowercase tokens matched
+ * across series label, canonical sort key, formatted/raw volume, and title.
+ */
+export function filterTargetVolumes(
+  targets: TargetVolume[],
+  query: string,
+): TargetVolume[] {
+  const trimmed = query.trim()
+  if (trimmed === '') return targets
+  const tokens = trimmed.toLowerCase().split(/\s+/)
+  return targets.filter((target) => {
+    const haystack = [
+      target.series_label,
+      target.series,
+      volumeTag(target.volume),
+      String(target.volume),
+      target.title,
+    ]
+      .join(' ')
+      .toLowerCase()
+    return tokens.every((token) => haystack.includes(token))
+  })
 }
 
 /** Human-readable work label for the curation page header. */

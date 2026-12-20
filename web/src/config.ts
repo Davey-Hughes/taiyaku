@@ -280,6 +280,8 @@ export interface Derived {
   editions: number
   members: number
   chapters_in_entries: number
+  /** Extras and chapter ranges split out of chapter entries between volumes. */
+  between_volumes: number
   /** Chapters placed in a volume by their pages, as a member or a spare. */
   chapters_by_pages: number
   /** Chapters placed in a volume by hand (`chapter_placement`). */

@@ -938,7 +938,7 @@ fn a_copy_pair_between_the_bars_starts_one() {
     assert_eq!(
         *lines.lock().expect("the lines"),
         [
-            "stored 1 chapter pair that links copies of a chapter, then derived 2 series, 3 \
+            "stored 1 chapter pair that links copies of a chapter, then derived 2 series, 2 \
              works, 3 editions and 3 members; 0 chapters placed by their pages"
         ],
         "the pass said its derive's line once, naming the copy pair"

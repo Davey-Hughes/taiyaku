@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rusqlite::Connection;
 
 use super::{
-    Candidate, DeriveReport, Group, GroupKey, Mode, Setup, chapter_entry_key, copy_sets, joins,
-    measure_files, reaching_of,
+    Between, Candidate, DeriveReport, Group, GroupKey, Mode, Setup, between_key, canonical_bits,
+    chapter_entry_key, copy_sets, joins, measure_files, reaching_of,
 };
 use crate::chapter_entry::{self, Place};
 use crate::chapter_matches::{self, ChapterPair};
@@ -72,9 +72,10 @@ struct HandMove {
 /// their entries into their volumes' groups, under their own keys and keeping
 /// their places, so each volume's edition of its chapters is in number order.
 /// Loose chapters follow their directory's placements into the leading series'
-/// entry before linked chapters in each edition are reduced to one shown copy
-/// per set where libraries allow it. Then file each edition the placed chapters
-/// joined ([`file_joined`]).
+/// entry, and unanchored copy-linked series merge into one entry, before linked
+/// chapters in each edition are reduced to one shown copy per set where
+/// libraries allow it. Then file each edition the placed chapters joined
+/// ([`file_joined`]).
 ///
 /// # Errors
 ///
@@ -187,9 +188,11 @@ pub(super) fn place_chapters(
         record_move(movement, true, false);
     }
     follow_directories(conn, &mut groups, &tallies, setup, &hands)?;
+    merge_unanchored_copy_series(conn, &mut groups, &sets, setup, &hands)?;
     let unmeasured = pick_chapter_copies(conn, &mut groups, &sets, setup, watch, mode, report)?;
     file_joined(conn, &mut groups, &joined, setup, report)?;
     place_spare_chapters(&mut groups, &moved_anchors);
+    split_between_volumes(&mut groups, setup, &hands, report);
     let after = counted_in(&groups);
     report.merged = (report.merged + after.0).saturating_sub(before.0);
     report.spares = (report.spares + after.1).saturating_sub(before.1);
@@ -268,17 +271,7 @@ fn follow_directories(
     if following.is_empty() {
         return Ok(());
     }
-    let held_addresses: HashSet<(String, Option<String>)> = conn
-        .prepare(
-            "SELECT s.sort_title, w.entry_libraries FROM work w
-               JOIN series s ON s.id = w.series_id
-              WHERE w.chapter_entry = 1 AND w.series_id_hand IS NOT NULL",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
-        })
-        .map_err(|e| format!("reading chapter entry addresses held by hand: {e}"))?;
+    let held_addresses = held_entry_addresses(conn)?;
     for (entry, key, chapter, root, series) in following {
         let libraries = reaching_of(&setup.reaching, root);
         let at = chapter_entry_key(series, libraries.to_vec());
@@ -298,6 +291,262 @@ fn follow_directories(
             volume: None,
             through: None,
             entry: true,
+            between: None,
+            entry_address: address,
+            editions: BTreeMap::new(),
+            shown_by: BTreeMap::new(),
+            copy_of: BTreeMap::new(),
+            automatic: BTreeMap::new(),
+            hub_hint: None,
+        });
+        move_into(groups, &chapter, &entry, &at, &key);
+    }
+    Ok(())
+}
+
+/// The `(sort_title, entry_libraries)` addresses of chapter entries whose
+/// series an admin set by hand.
+fn held_entry_addresses(conn: &Connection) -> Result<HashSet<(String, Option<String>)>, String> {
+    conn.prepare(
+        "SELECT s.sort_title, w.entry_libraries FROM work w
+           JOIN series s ON s.id = w.series_id
+          WHERE w.chapter_entry = 1 AND w.series_id_hand IS NOT NULL",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    })
+    .map_err(|e| format!("reading chapter entry addresses held by hand: {e}"))
+}
+
+type Origin = (i64, String, Option<String>);
+
+#[derive(Default)]
+struct OriginInfo {
+    series: Option<String>,
+    loose_count: usize,
+    has_rule_hold: bool,
+    chapters: Vec<(GroupKey, String, String, i64)>,
+}
+
+/// Merge unanchored loose chapters linked only by `same_number` copy sets so
+/// they share one winning series' chapter entry before copy folding runs.
+fn merge_unanchored_copy_series(
+    conn: &Connection,
+    groups: &mut BTreeMap<GroupKey, Group>,
+    sets: &HashMap<&str, usize>,
+    setup: &Setup,
+    hands: &Hands,
+) -> Result<(), String> {
+    if sets.is_empty() {
+        return Ok(());
+    }
+    let volume_bearing: HashSet<String> = groups
+        .iter()
+        .filter(|(_, group)| {
+            !group.entry && group.between.is_none() && effective_volume(group, hands).is_some()
+        })
+        .filter_map(|(key, group)| stands_in(key, group, hands).map(str::to_owned))
+        .collect();
+
+    let mut origin_index: BTreeMap<Origin, usize> = BTreeMap::new();
+    let mut origins: Vec<OriginInfo> = Vec::new();
+    let mut by_set: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+    for (entry, group) in groups.iter() {
+        // Admin-held entries neither move nor act as magnets for other series.
+        if !group.entry || kept_by_hand(group, hands) {
+            continue;
+        }
+        let own = entry.0.as_deref();
+        for (key, chapters) in &group.editions {
+            for chapter in chapters {
+                let (root, parent, own_series) = joins::origin(chapter, own);
+                let origin = (root, parent.to_owned(), own_series.map(str::to_owned));
+                let idx = *origin_index.entry(origin).or_insert_with(|| {
+                    let idx = origins.len();
+                    origins.push(OriginInfo {
+                        series: own_series.map(str::to_owned),
+                        ..OriginInfo::default()
+                    });
+                    idx
+                });
+                let info = &mut origins[idx];
+                info.loose_count += 1;
+                if chapter.held_by_rule {
+                    info.has_rule_hold = true;
+                } else if !hands.series.contains_key(&chapter.sha256) {
+                    info.chapters.push((
+                        entry.clone(),
+                        key.clone(),
+                        chapter.sha256.clone(),
+                        chapter.root_id,
+                    ));
+                }
+                if let Some(&set) = sets.get(chapter.sha256.as_str()) {
+                    by_set
+                        .entry(set)
+                        .or_default()
+                        .push((idx, chapter.sha256.clone()));
+                }
+            }
+        }
+    }
+    if origins.len() < 2 {
+        return Ok(());
+    }
+
+    let mut adjacent: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); origins.len()];
+    let mut linked_chapters: Vec<BTreeSet<String>> = vec![BTreeSet::new(); origins.len()];
+    for members in by_set.into_values() {
+        let distinct: BTreeSet<usize> = members.iter().map(|&(idx, _)| idx).collect();
+        if distinct.len() < 2 {
+            continue;
+        }
+        let mut iter = distinct.iter().copied();
+        if let Some(first) = iter.next() {
+            for other in iter {
+                adjacent[first].insert(other);
+                adjacent[other].insert(first);
+            }
+        }
+        let distinct_series: BTreeSet<&str> = distinct
+            .iter()
+            .filter_map(|&idx| origins[idx].series.as_deref())
+            .collect();
+        // Keep origin-level edges for connectivity, but count only cross-series
+        // copy sets toward linked_chapters so duplicate directories cannot tip a tie.
+        if distinct_series.len() >= 2 {
+            for (idx, sha256) in members {
+                linked_chapters[idx].insert(sha256);
+            }
+        }
+    }
+
+    let mut visited = vec![false; origins.len()];
+    let mut moves = Vec::new();
+    for start in 0..origins.len() {
+        if visited[start] || adjacent[start].is_empty() {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(idx) = stack.pop() {
+            component.push(idx);
+            for &next in &adjacent[idx] {
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        let series_in_component: BTreeSet<&str> = component
+            .iter()
+            .filter_map(|&idx| origins[idx].series.as_deref())
+            .collect();
+        if component.len() < 2 || series_in_component.len() < 2 {
+            continue;
+        }
+
+        let vol_series: BTreeSet<&str> = series_in_component
+            .iter()
+            .copied()
+            .filter(|series| volume_bearing.contains(*series))
+            .collect();
+        let winner: String = if let Some(&only) = (vol_series.len() == 1)
+            .then(|| vol_series.first())
+            .flatten()
+        {
+            only.to_owned()
+        } else if vol_series.len() >= 2 {
+            let mut counts: BTreeMap<Option<String>, usize> = BTreeMap::new();
+            for &idx in &component {
+                if let Some(series) = origins[idx].series.as_deref()
+                    && vol_series.contains(series)
+                {
+                    *counts.entry(Some(series.to_owned())).or_default() +=
+                        linked_chapters[idx].len();
+                }
+            }
+            // Reuse joins::leads so strict-majority tie handling matches directory following.
+            let tally = joins::Tallies::from([((0, String::new(), None), counts)]);
+            let Some(winner) = joins::leads(&tally)
+                .into_values()
+                .next()
+                .and_then(Clone::clone)
+            else {
+                continue;
+            };
+            winner
+        } else {
+            let rule_series: BTreeSet<&str> = component
+                .iter()
+                .filter(|&&idx| origins[idx].has_rule_hold)
+                .filter_map(|&idx| origins[idx].series.as_deref())
+                .collect();
+            if let Some(&only) = (rule_series.len() == 1)
+                .then(|| rule_series.first())
+                .flatten()
+            {
+                only.to_owned()
+            } else if rule_series.len() >= 2 {
+                continue;
+            } else {
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for &idx in &component {
+                    if let Some(series) = origins[idx].series.as_deref() {
+                        *counts.entry(series).or_default() += origins[idx].loose_count;
+                    }
+                }
+                let Some((winner, _)) = counts
+                    .into_iter()
+                    .min_by(|(sa, ca), (sb, cb)| cb.cmp(ca).then_with(|| sa.cmp(sb)))
+                else {
+                    continue;
+                };
+                winner.to_owned()
+            }
+        };
+
+        for idx in component {
+            if origins[idx].series.as_deref() == Some(winner.as_str()) {
+                continue;
+            }
+            for (entry, key, sha256, root) in &origins[idx].chapters {
+                moves.push((
+                    entry.clone(),
+                    key.clone(),
+                    sha256.clone(),
+                    *root,
+                    winner.clone(),
+                ));
+            }
+        }
+    }
+
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let held_addresses = held_entry_addresses(conn)?;
+    for (entry, key, chapter, root, winner) in moves {
+        let libraries = reaching_of(&setup.reaching, root);
+        let at = chapter_entry_key(&winner, libraries.to_vec());
+        let address = (!libraries.is_empty()).then(|| chapter_entry::address(libraries));
+        // An admin-held destination entry must stay isolated so incoming
+        // chapters cannot inherit or block its hand-set series.
+        if held_addresses.contains(&(winner.clone(), address.clone()))
+            || groups
+                .get(&at)
+                .is_some_and(|group| kept_by_hand(group, hands))
+        {
+            continue;
+        }
+        groups.entry(at.clone()).or_insert_with(|| Group {
+            series: Some(winner),
+            volume: None,
+            through: None,
+            entry: true,
+            between: None,
             entry_address: address,
             editions: BTreeMap::new(),
             shown_by: BTreeMap::new(),
@@ -703,6 +952,238 @@ fn place_spare_chapters(groups: &mut BTreeMap<GroupKey, Group>, anchors: &[Ancho
     }
 }
 
+#[derive(Clone, Copy)]
+enum SiblingStatus {
+    Volume(f64),
+    NotSingleVolume,
+}
+
+fn earlier_anchor(a: (f64, i8), b: (f64, i8)) -> Ordering {
+    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+}
+
+fn candidate_place(candidate: &Candidate) -> Option<Place> {
+    candidate.place.or_else(|| {
+        candidate.chapter.map(|number| Place::Numbered {
+            number,
+            extra: number.fract() != 0.0,
+        })
+    })
+}
+
+fn is_between_eligible(place: Place) -> bool {
+    matches!(
+        place,
+        Place::Numbered { extra: true, .. } | Place::Range { .. }
+    )
+}
+
+type SiblingOrigin = (i64, String, String);
+type RawSiblingPool = HashMap<SiblingOrigin, BTreeMap<(u64, u8), (f64, SiblingStatus)>>;
+type SiblingPool = HashMap<SiblingOrigin, Vec<(f64, u8, SiblingStatus)>>;
+
+/// Split unplaced extras and chapter ranges out of each series' chapter entry
+/// when a sibling chapter in the same directory and series sits in a single
+/// volume, placing each as a standalone between-volume work keyed by its
+/// canonical chapter place and reaching libraries.
+fn split_between_volumes(
+    groups: &mut BTreeMap<GroupKey, Group>,
+    setup: &Setup,
+    hands: &Hands,
+    report: &mut DeriveReport,
+) {
+    let mut raw_pool: RawSiblingPool = HashMap::new();
+    for (key, group) in groups.iter() {
+        let Some(current_series) = stands_in(key, group, hands) else {
+            continue;
+        };
+        let status = if !group.entry
+            && group.between.is_none()
+            && group.through.is_none()
+            && let Some(volume) = effective_volume(group, hands)
+        {
+            SiblingStatus::Volume(f64::from_bits(canonical_bits(volume)))
+        } else {
+            SiblingStatus::NotSingleVolume
+        };
+        for file in files(group) {
+            let Some(place) = candidate_place(file) else {
+                continue;
+            };
+            let Some(pos) = chapter_entry::place_position(&place) else {
+                continue;
+            };
+            // Unplaced extras and ranges in the entry never anchor each other
+            // or block a later extra from seeing the real sibling below.
+            if group.entry && is_between_eligible(place) {
+                continue;
+            }
+            let origin = (
+                file.root_id,
+                super::parent_of(&file.rel_path).to_owned(),
+                current_series.to_owned(),
+            );
+            raw_pool
+                .entry(origin)
+                .or_default()
+                .entry((canonical_bits(pos.0), pos.1))
+                .and_modify(|(_, existing)| match (*existing, status) {
+                    (SiblingStatus::NotSingleVolume, SiblingStatus::Volume(v)) => {
+                        *existing = SiblingStatus::Volume(v);
+                    }
+                    (SiblingStatus::Volume(v1), SiblingStatus::Volume(v2)) => {
+                        if v2.total_cmp(&v1).is_gt() {
+                            *existing = SiblingStatus::Volume(v2);
+                        }
+                    }
+                    (
+                        SiblingStatus::Volume(_) | SiblingStatus::NotSingleVolume,
+                        SiblingStatus::NotSingleVolume,
+                    ) => {}
+                })
+                .or_insert((f64::from_bits(canonical_bits(pos.0)), status));
+        }
+    }
+
+    let pool: SiblingPool = raw_pool
+        .into_iter()
+        .map(|(origin, entries)| {
+            let mut sorted: Vec<(f64, u8, SiblingStatus)> = entries
+                .into_iter()
+                .map(|((_, rank), (num, status))| (num, rank, status))
+                .collect();
+            sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            (origin, sorted)
+        })
+        .collect();
+
+    let anchor_for = |origin: &(i64, String, String), extra_pos: (f64, u8)| -> Option<(f64, i8)> {
+        let siblings = pool.get(origin)?;
+        let cmp_pos = |num: f64, rank: u8| num.total_cmp(&extra_pos.0).then(rank.cmp(&extra_pos.1));
+        if let Some((_, _, status)) = siblings
+            .iter()
+            .rev()
+            .find(|(num, rank, _)| cmp_pos(*num, *rank).is_lt())
+        {
+            return match *status {
+                SiblingStatus::Volume(v) => Some((v, 1)),
+                SiblingStatus::NotSingleVolume => None,
+            };
+        }
+        let (_, _, status) = siblings
+            .iter()
+            .find(|(num, rank, _)| cmp_pos(*num, *rank).is_gt())?;
+        match *status {
+            SiblingStatus::Volume(v) => Some((v, -1)),
+            SiblingStatus::NotSingleVolume => None,
+        }
+    };
+
+    let mut moves = Vec::new();
+    for (entry_key, group) in groups.iter() {
+        if !group.entry || kept_by_hand(group, hands) {
+            continue;
+        }
+        let Some(series) = stands_in(entry_key, group, hands) else {
+            continue;
+        };
+        for (edition_key, chapters) in &group.editions {
+            for chapter in chapters {
+                let Some(place) = chapter.place.filter(|place| is_between_eligible(*place)) else {
+                    continue;
+                };
+                let Some(extra_pos) = chapter_entry::place_position(&place) else {
+                    continue;
+                };
+                let shown_origin = (
+                    chapter.root_id,
+                    super::parent_of(&chapter.rel_path).to_owned(),
+                    series.to_owned(),
+                );
+                let anchor = anchor_for(&shown_origin, extra_pos).or_else(|| {
+                    chapter
+                        .spares
+                        .iter()
+                        .filter_map(|spare| {
+                            let spare_origin = (
+                                spare.candidate.root_id,
+                                super::parent_of(&spare.candidate.rel_path).to_owned(),
+                                series.to_owned(),
+                            );
+                            anchor_for(&spare_origin, extra_pos)
+                        })
+                        .min_by(|a, b| earlier_anchor(*a, *b))
+                });
+                if let Some((between_volume, between_side)) = anchor {
+                    moves.push((
+                        entry_key.clone(),
+                        edition_key.clone(),
+                        chapter.sha256.clone(),
+                        chapter.root_id,
+                        series.to_owned(),
+                        place,
+                        between_volume,
+                        between_side,
+                    ));
+                }
+            }
+        }
+    }
+
+    for (entry_key, edition_key, sha256, root_id, series, place, between_volume, between_side) in
+        moves
+    {
+        let (order, extra, end) = match place {
+            Place::Numbered { number, extra } => (number, extra, None),
+            Place::Range { first, last } => (first, false, Some(last)),
+            Place::Numberless => continue,
+        };
+        let order = f64::from_bits(canonical_bits(order));
+        let end = end.map(|last| f64::from_bits(canonical_bits(last)));
+        let libraries = reaching_of(&setup.reaching, root_id);
+        let dest_key = between_key(&series, order, extra, end, libraries.to_vec());
+        let entry_address = (!libraries.is_empty()).then(|| chapter_entry::address(libraries));
+        let incoming = Between {
+            volume: between_volume,
+            side: between_side,
+            order,
+            extra,
+            end,
+        };
+        groups
+            .entry(dest_key.clone())
+            .and_modify(|dest| {
+                if let Some(existing) = dest.between.as_mut()
+                    && earlier_anchor(
+                        (incoming.volume, incoming.side),
+                        (existing.volume, existing.side),
+                    )
+                    .is_lt()
+                {
+                    existing.volume = incoming.volume;
+                    existing.side = incoming.side;
+                }
+            })
+            .or_insert_with(|| Group {
+                series: Some(series),
+                volume: None,
+                through: None,
+                entry: false,
+                between: Some(incoming),
+                entry_address,
+                editions: BTreeMap::new(),
+                shown_by: BTreeMap::new(),
+                copy_of: BTreeMap::new(),
+                automatic: BTreeMap::new(),
+                hub_hint: None,
+            });
+        if move_into(groups, &sha256, &entry_key, &dest_key, &edition_key).is_some() {
+            report.chapters_in_entries = report.chapters_in_entries.saturating_sub(1);
+            report.between_volumes += 1;
+        }
+    }
+}
+
 /// Works an admin gave a series by hand, keyed by file digest. A hand title or
 /// volume is ignored (§4 "Hand wins"). A join guest is kept apart: the store
 /// holds the last derive's joins, so a guest reads its stored host's hand only
@@ -939,10 +1420,6 @@ fn volume_files<'a>(groups: &'a BTreeMap<GroupKey, Group>) -> VolumeFiles<'a> {
     volumes
 }
 
-fn volume_bits(volume: f64) -> u64 {
-    (if volume == 0.0 { 0.0 } else { volume }).to_bits()
-}
-
 fn effective_volume(group: &Group, hands: &Hands) -> Option<f64> {
     let hand_volumes: BTreeSet<u64> = files(group)
         .filter(|file| !file.is_chapter())
@@ -953,7 +1430,7 @@ fn effective_volume(group: &Group, hands: &Hands) -> Option<f64> {
                 hands.volumes.get(&file.sha256)
             }
         })
-        .map(|volume| volume_bits(*volume))
+        .map(|volume| canonical_bits(*volume))
         .collect();
     match hand_volumes.len() {
         0 => group.volume,
@@ -1056,7 +1533,7 @@ fn hand_placements(
             continue;
         };
         targets
-            .entry((series, volume_bits(volume)))
+            .entry((series, canonical_bits(volume)))
             .or_insert_with(|| at.clone());
     }
     if targets.is_empty() {
@@ -1074,7 +1551,7 @@ fn hand_placements(
                 };
                 let Some(target) = targets.get(&(
                     placement.series_title.as_str(),
-                    volume_bits(placement.volume),
+                    canonical_bits(placement.volume),
                 )) else {
                     continue;
                 };

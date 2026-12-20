@@ -709,3 +709,161 @@ fn a_newer_file_in_another_edition_dates_a_work_only_when_no_edition_is_named() 
         "none named: en's newer file counts"
     );
 }
+
+fn set_between(
+    conn: &Connection,
+    work: i64,
+    between_volume: f64,
+    between_side: i8,
+    between_order: f64,
+    between_extra: bool,
+    between_end: Option<f64>,
+) {
+    conn.execute(
+        "UPDATE work
+            SET volume = NULL,
+                volume_end = NULL,
+                between_volume = ?1,
+                between_side = ?2,
+                between_order = ?3,
+                between_extra = ?4,
+                between_end = ?5
+          WHERE id = ?6",
+        rusqlite::params![
+            between_volume,
+            between_side,
+            between_order,
+            between_extra,
+            between_end,
+            work,
+        ],
+    )
+    .expect("sets the between-volume address");
+}
+
+#[test]
+fn continue_advances_volume_to_between_volume_extra_to_next_volume_to_entry() {
+    let s = shelf_with_chapters(&[(&[14, 15, 16], &[1])]);
+    let conn = s.library.conn();
+    let extra = s.v(16);
+    set_between(&conn, extra, 14.0, 1, 100.5, true, None);
+
+    position(&conn, s.v(14), true, T0);
+    assert_eq!(nexts(&conn, &Access::Every), [next(extra, T0)]);
+
+    position(&conn, extra, true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(15), T1)]);
+
+    position(&conn, s.v(15), true, T2);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.entry(), T2)]);
+}
+
+#[test]
+fn continue_advances_from_before_v1_extra_to_second_before_v1_extra_and_v1() {
+    let s = shelf(&[&[1, 2, 3]]);
+    let conn = s.library.conn();
+    let extra_01 = s.v(3);
+    let extra_02 = s.v(2);
+    set_between(&conn, extra_01, 1.0, -1, 0.1, true, None);
+    set_between(&conn, extra_02, 1.0, -1, 0.2, true, None);
+
+    position(&conn, extra_01, true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(extra_02, T1)]);
+
+    position(&conn, extra_02, true, T2);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(1), T2)]);
+}
+
+#[test]
+fn continue_range_volume_skips_interior_extras_and_offers_extra_after_range_end() {
+    let s = shelf(&[&[1, 4, 5, 6, 7]]);
+    let conn = s.library.conn();
+    let range = s.v(1);
+    let after_v1 = s.v(5);
+    let after_v2 = s.v(6);
+    let after_v3 = s.v(7);
+    set_volume(&conn, range, Some(1.0), Some(3.0));
+    set_between(&conn, after_v1, 1.0, 1, 7.5, true, None);
+    set_between(&conn, after_v2, 2.0, 1, 15.5, true, None);
+    set_between(&conn, after_v3, 3.0, 1, 23.5, true, None);
+
+    position(&conn, range, true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(after_v3, T1)]);
+
+    position(&conn, after_v3, true, T2);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(4), T2)]);
+}
+
+#[test]
+fn continue_ignores_between_volume_extra_before_furthest_read() {
+    let s = shelf(&[&[1, 2, 3, 4, 5]]);
+    let conn = s.library.conn();
+    let before_v1 = s.v(4);
+    let after_v1 = s.v(5);
+    set_between(&conn, before_v1, 1.0, -1, 0.1, true, None);
+    set_between(&conn, after_v1, 1.0, 1, 7.5, true, None);
+
+    position(&conn, s.v(2), true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(3), T1)]);
+}
+
+#[test]
+fn continue_distinguishes_between_volume_ranges_by_between_end() {
+    let s = shelf(&[&[14, 15, 16, 17]]);
+    let conn = s.library.conn();
+    let range_102 = s.v(16);
+    let range_105 = s.v(17);
+    set_between(&conn, range_102, 14.0, 1, 100.0, false, Some(102.0));
+    set_between(&conn, range_105, 14.0, 1, 100.0, false, Some(105.0));
+
+    position(&conn, range_102, true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(range_105, T1)]);
+
+    position(&conn, range_105, true, T2);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(15), T2)]);
+}
+
+#[test]
+fn continue_keeps_between_volume_order_when_volume_hand_is_set() {
+    let s = shelf(&[&[14, 15, 16, 17]]);
+    let conn = s.library.conn();
+    let extra = s.v(16);
+    let earlier_extra = s.v(17);
+    set_between(&conn, extra, 14.0, 1, 100.5, true, None);
+    set_between(&conn, earlier_extra, 14.0, 1, 100.4, true, None);
+    conn.execute(
+        "UPDATE work SET volume_hand = 14.0, volume = 14.0 WHERE id = ?1",
+        [extra],
+    )
+    .expect("sets volume_hand on the between-volume extra");
+
+    // Finishing v14 still offers the after-v14 extra (proves first_above keeps between_*).
+    position(&conn, s.v(14), true, T0);
+    assert_eq!(nexts(&conn, &Access::Every), [next(earlier_extra, T0)]);
+
+    position(&conn, earlier_extra, true, T0);
+    assert_eq!(nexts(&conn, &Access::Every), [next(extra, T0)]);
+
+    // Finishing extra advances past earlier_extra to v15 (proves waiting_series keeps between_*).
+    position(&conn, extra, true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(15), T1)]);
+}
+
+#[test]
+fn continue_distinguishes_equal_between_order_by_between_extra() {
+    let s = shelf(&[&[14, 15, 16, 17]]);
+    let conn = s.library.conn();
+    let extra = s.v(16);
+    let plain = s.v(17);
+    set_between(&conn, extra, 14.0, 1, 100.0, true, None);
+    set_between(&conn, plain, 14.0, 1, 100.0, false, None);
+
+    position(&conn, s.v(14), true, T0);
+    assert_eq!(nexts(&conn, &Access::Every), [next(plain, T0)]);
+
+    position(&conn, plain, true, T1);
+    assert_eq!(nexts(&conn, &Access::Every), [next(extra, T1)]);
+
+    position(&conn, extra, true, T2);
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(15), T2)]);
+}

@@ -2727,6 +2727,26 @@ fn the_derive_report_renders_the_chapters_placed_by_hand() {
     assert_eq!(ones, ["chapters_by_hand"]);
 }
 
+/// The one count of 1 in an otherwise empty report, for the pages' reason.
+#[test]
+fn the_derive_report_renders_between_volumes() {
+    let report = taiyaku_library::derive::DeriveReport {
+        between_volumes: 1,
+        ..Default::default()
+    };
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(json.get("between_volumes"), Some(&serde_json::json!(1)));
+    let ones: Vec<_> = json
+        .as_object()
+        .expect("a derive report object")
+        .iter()
+        .filter(|(_, value)| **value == serde_json::json!(1))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(ones, ["between_volumes"]);
+}
+
 /// The one count of 1 in an otherwise empty report, so the count written
 /// under another key, or under its own and another, fails too.
 #[test]

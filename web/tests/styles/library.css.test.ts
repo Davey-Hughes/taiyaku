@@ -214,14 +214,22 @@ describe('library.css keeps .work-curation chapter rows and placement select wit
     }
 
     expect(
-      atRulesOf(librarySource, '.work-curation .placement-field select').map(
-        ({ at, body }) => ({
+      atRulesOf(librarySource, '.work-curation .placement-field select'),
+    ).toEqual([])
+
+    for (const selector of [
+      '.work-curation .placement-combobox-input',
+      '.work-curation .placement-listbox',
+    ]) {
+      expect(
+        atRulesOf(librarySource, selector).map(({ at, body }) => ({
           at,
           width: valuesOf(body, 'width'),
           minWidth: valuesOf(body, 'min-width'),
-        }),
-      ),
-    ).toEqual([{ at: '', width: ['100%'], minWidth: ['0'] }])
+        })),
+        selector,
+      ).toEqual([{ at: '', width: ['100%'], minWidth: ['0'] }])
+    }
   })
 })
 

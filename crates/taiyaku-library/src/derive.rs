@@ -192,6 +192,10 @@ pub struct DeriveReport {
     /// Chapters left in their series' chapter entry once placement by pages
     /// is done, once per primary.
     pub chapters_in_entries: usize,
+    /// Extras and chapter ranges split out of their series' chapter entry into
+    /// standalone between-volume works, once per primary
+    /// (`placement::split_between_volumes`).
+    pub between_volumes: usize,
     /// Chapters placed in a volume by their pages, as a member or a spare,
     /// once per primary (`placement::place_chapters`). Counted on every
     /// derive, as [`Self::joined`] is: a placement is a standing fact of the
@@ -1045,7 +1049,7 @@ fn derive_in(
                 None => None,
             };
             if may_wait
-                && let Some(first) = waits_for(conn, series_id, &group, &placed)?
+                && let Some(first) = waits_for(conn, series_id, &key, &group, &placed)?
                 && !work_ids.contains_key(&first)
             {
                 waiting.push((key, group));
@@ -1750,11 +1754,51 @@ enum Alone {
     Chapters {
         libraries: Vec<i64>,
     },
+    /// A standalone between-volume work (extra or chapter range) keyed by its
+    /// series, canonicalized chapter place, and reaching libraries so editions
+    /// merge into one work even when anchored against different volumes and
+    /// keep their identity when the anchor shifts.
+    Between {
+        order: u64,
+        extra: bool,
+        end: Option<u64>,
+        libraries: Vec<i64>,
+    },
+}
+
+/// Normalize `-0.0` to `0.0` before converting to IEEE-754 bits for map keys.
+fn canonical_bits(n: f64) -> u64 {
+    (if n == 0.0 { 0.0 } else { n }).to_bits()
 }
 
 /// Whether `key` is a series' chapter entry's.
 fn is_entry(key: &GroupKey) -> bool {
     matches!(key.3, Some(Alone::Chapters { .. }))
+}
+
+/// Whether `key` is a between-volume work's.
+fn is_between(key: &GroupKey) -> bool {
+    matches!(key.3, Some(Alone::Between { .. }))
+}
+
+fn between_key(
+    series: &str,
+    order: f64,
+    extra: bool,
+    end: Option<f64>,
+    libraries: Vec<i64>,
+) -> GroupKey {
+    (
+        Some(series.to_string()),
+        None,
+        None,
+        Some(Alone::Between {
+            order: canonical_bits(order),
+            extra,
+            end: end.map(canonical_bits),
+            libraries,
+        }),
+    )
 }
 
 fn chapter_entry_key(series: &str, libraries: Vec<i64>) -> GroupKey {
@@ -1974,6 +2018,32 @@ struct CopyAt {
     frozen: bool,
 }
 
+/// Where a between-volume work sits relative to a volume of its series, and
+/// the canonical chapter place that identifies it across anchor shifts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Between {
+    volume: f64,
+    side: i8,
+    order: f64,
+    extra: bool,
+    end: Option<f64>,
+}
+
+fn between_columns(
+    between: Option<Between>,
+) -> (Option<f64>, Option<i8>, Option<f64>, bool, Option<f64>) {
+    match between {
+        Some(between) => (
+            Some(between.volume),
+            Some(between.side),
+            Some(between.order),
+            between.extra,
+            between.end,
+        ),
+        None => (None, None, None, false, None),
+    }
+}
+
 /// One work, before it is a work: every entry across every root, whichever
 /// library holds it, that resolved to the same [`GroupKey`], split by
 /// edition key. A copy is not one of them: [`place`] files it under its
@@ -1989,8 +2059,12 @@ struct Group {
     /// which [`held_work`] finds by its series and address and [`title_of`]
     /// titles by the chapters it holds.
     entry: bool,
-    /// An entry's address, its key's libraries as [`chapter_entry::address`]
-    /// writes them to `work.entry_libraries`; `None` off an entry.
+    /// Set when split out of a chapter entry to sit before (`side = -1`) or
+    /// after (`side = 1`) a volume of its series.
+    between: Option<Between>,
+    /// An entry's or between-volume work's address, its key's libraries as
+    /// [`chapter_entry::address`] writes them to `work.entry_libraries`;
+    /// `None` otherwise.
     entry_address: Option<String>,
     editions: BTreeMap<String, Vec<Candidate>>,
     /// Why each edition of two or more copies shows the one it does, by key.
@@ -2076,7 +2150,12 @@ struct Placed {
     /// The key of every chapter entry's group by its series and address,
     /// which [`held_work`] leaves to it.
     entries: BTreeMap<(String, Option<String>), GroupKey>,
+    /// The key of every between-volume work's group by series, place, and
+    /// reaching libraries, which [`held_work`] leaves to it.
+    betweens: BTreeMap<BetweenAddress, GroupKey>,
 }
+
+type BetweenAddress = (String, u64, bool, Option<u64>, Option<String>);
 
 impl Placed {
     fn of(groups: &BTreeMap<GroupKey, Group>) -> Result<Self, String> {
@@ -2112,6 +2191,24 @@ impl Placed {
                     Some(((series, group.entry_address.clone()), key.clone()))
                 })
                 .collect(),
+            betweens: groups
+                .iter()
+                .filter(|(key, _)| is_between(key))
+                .filter_map(|(key, group)| {
+                    let series = group.series.clone()?;
+                    let between = group.between?;
+                    Some((
+                        (
+                            series,
+                            canonical_bits(between.order),
+                            between.extra,
+                            between.end.map(canonical_bits),
+                            group.entry_address.clone(),
+                        ),
+                        key.clone(),
+                    ))
+                })
+                .collect(),
         })
     }
 
@@ -2122,6 +2219,25 @@ impl Placed {
             .get(&(series.to_string(), address.map(str::to_string)))
     }
 
+    /// The key of the between-volume group standing at `series`, place, and
+    /// `address` this derive.
+    fn between_at(
+        &self,
+        series: &str,
+        order: f64,
+        extra: bool,
+        end: Option<f64>,
+        address: Option<&str>,
+    ) -> Option<&GroupKey> {
+        self.betweens.get(&(
+            series.to_string(),
+            canonical_bits(order),
+            extra,
+            end.map(canonical_bits),
+            address.map(str::to_string),
+        ))
+    }
+
     /// The key of every chapter entry group of `series` this derive.
     fn entries_of<'a>(&'a self, series: &'a str) -> impl Iterator<Item = &'a GroupKey> {
         (self.entries.range((series.to_string(), None)..))
@@ -2129,13 +2245,34 @@ impl Placed {
             .map(|(_, key)| key)
     }
 
+    /// Whether a between-volume row of `series` at `(between, address)` is
+    /// left to the group standing there rather than to `taker`, another group
+    /// of the series.
+    fn left_to_its_between_address(
+        &self,
+        taker: &GroupKey,
+        series: Option<&str>,
+        order: f64,
+        extra: bool,
+        end: Option<f64>,
+        address: Option<&str>,
+    ) -> bool {
+        let (Some(series), Some(address)) = (series, address) else {
+            return false;
+        };
+        taker.0.as_deref() == Some(series)
+            && self
+                .between_at(series, order, extra, end, Some(address))
+                .is_some_and(|standing| standing != taker)
+    }
+
     /// Whether a chapter entry row of `series` at `address` is left to the
-    /// entry group standing there rather than to `taker`, another entry group
-    /// of the series: that group takes the row by its address, with its
-    /// readers, so no two groups write one row in turn. A row at an address no
-    /// group stands at, or at none, is any entry's to take by its files: a
-    /// deleted library's id is never reused (015), so no group stands at its
-    /// address again.
+    /// entry group standing there rather than to `taker`, another group of the
+    /// series: that group takes the row by its address, with its readers, so
+    /// no two groups write one row in turn. A row at an address no group
+    /// stands at, or at none, is any entry's to take by its files: a deleted
+    /// library's id is never reused (015), so no group stands at its address
+    /// again.
     fn left_to_its_address(
         &self,
         taker: &GroupKey,
@@ -2145,8 +2282,7 @@ impl Placed {
         let (Some(series), Some(address)) = (series, address) else {
             return false;
         };
-        is_entry(taker)
-            && taker.0.as_deref() == Some(series)
+        taker.0.as_deref() == Some(series)
             && self
                 .entry_at(series, Some(address))
                 .is_some_and(|standing| standing != taker)
@@ -3063,6 +3199,7 @@ fn place(
             volume,
             through,
             entry,
+            between: None,
             entry_address,
             editions: BTreeMap::new(),
             shown_by: BTreeMap::new(),
@@ -3392,34 +3529,46 @@ fn unchanged(
     let address: HeldAddress = conn
         .prepare_cached(
             "SELECT series_id, series_id_hand, volume, volume_hand, volume_end,
-                    chapter_entry, entry_libraries, title_derived
+                    chapter_entry, entry_libraries, title_derived,
+                    between_volume, between_side, between_order, between_extra, between_end
                FROM work WHERE id = ?1",
         )
         .and_then(|mut q| {
             q.query_row([work_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
+                Ok(HeldAddress {
+                    series: r.get(0)?,
+                    series_hand: r.get(1)?,
+                    volume: r.get(2)?,
+                    volume_hand: r.get(3)?,
+                    volume_end: r.get(4)?,
+                    entry: r.get(5)?,
+                    entry_address: r.get(6)?,
+                    title: r.get(7)?,
+                    between_volume: r.get(8)?,
+                    between_side: r.get(9)?,
+                    between_order: r.get(10)?,
+                    between_extra: r.get(11)?,
+                    between_end: r.get(12)?,
+                })
             })
         })
         .map_err(|e| format!("reading work {work_id}: {e}"))?;
-    let (series, series_hand, volume, volume_hand, volume_end, entry, entry_address, title) =
-        address;
-    // An entry's title moves with the chapters it holds, a hand number
-    // included, where nothing else here need change.
-    if series != series_hand.or(series_id)
-        || volume != volume_hand.or(group.volume)
-        || volume_end != end_after(volume_hand, group.through)
-        || entry != group.entry
-        || entry_address != group.entry_address
-        || (group.entry && title.as_deref() != Some(doc.work.title.as_str()))
+    let (between_volume, between_side, between_order, between_extra, between_end) =
+        between_columns(group.between);
+    // An entry's or between-volume work's title moves with the chapters it
+    // holds, a hand number included, where nothing else here need change.
+    if address.series != address.series_hand.or(series_id)
+        || address.volume != address.volume_hand.or(group.volume)
+        || address.volume_end != end_after(address.volume_hand, group.through)
+        || address.entry != group.entry
+        || address.entry_address != group.entry_address
+        || address.between_volume != between_volume
+        || address.between_side != between_side
+        || address.between_order != between_order
+        || address.between_extra != between_extra
+        || address.between_end != between_end
+        || ((group.entry || group.between.is_some())
+            && address.title.as_deref() != Some(doc.work.title.as_str()))
         || stale_epub_title(conn, work_id, group, &doc.hub)?.is_some()
     {
         return Ok(None);
@@ -3507,19 +3656,23 @@ fn unchanged(
     }))
 }
 
-/// A work's `(series_id, series_id_hand, volume, volume_hand, volume_end,
-/// chapter_entry, entry_libraries, title_derived)`, as [`unchanged`] compares
-/// them with a group's.
-type HeldAddress = (
-    Option<i64>,
-    Option<i64>,
-    Option<f64>,
-    Option<f64>,
-    Option<f64>,
-    bool,
-    Option<String>,
-    Option<String>,
-);
+/// A work's address and title columns, as [`unchanged`] compares them with a
+/// group's.
+struct HeldAddress {
+    series: Option<i64>,
+    series_hand: Option<i64>,
+    volume: Option<f64>,
+    volume_hand: Option<f64>,
+    volume_end: Option<f64>,
+    entry: bool,
+    entry_address: Option<String>,
+    title: Option<String>,
+    between_volume: Option<f64>,
+    between_side: Option<i8>,
+    between_order: Option<f64>,
+    between_extra: bool,
+    between_end: Option<f64>,
+}
 
 /// The paths of `work_id`'s members that a range's group holds this derive.
 fn ranges_on(conn: &Connection, work_id: i64, placed: &Placed) -> Result<BTreeSet<String>, String> {
@@ -3558,7 +3711,7 @@ fn stale_epub_title<'a>(
     group: &'a Group,
     hub_key: &str,
 ) -> Result<Option<&'a str>, String> {
-    if group.entry || group.through.is_some() {
+    if group.entry || group.between.is_some() || group.through.is_some() {
         return Ok(None);
     }
     let Some(title) = first_hub_member(group, hub_key).epub_title() else {
@@ -3895,6 +4048,7 @@ fn write_work(
     // entry's title names the chapter numbers it holds, which any derive can
     // move.
     if group.entry
+        || group.between.is_some()
         || (held_id == Some(work_id)
             && !ranges_before.is_empty()
             && ranges_before != ranges_on(conn, work_id, placed)?)
@@ -4083,29 +4237,38 @@ fn write_work(
     // derived unconditionally and let `COALESCE` decide. A hand value wins;
     // everything else re-derives, every scan, as it does for a work nobody
     // has edited.
+    let (between_volume, between_side, between_order, between_extra, between_end) =
+        between_columns(group.between);
     conn.execute(
         // A work whose range changes is titled by what it is now (copies spec
         // §2): by its range where it gains an end or its end or first volume
         // moves, by its file where the end goes; so is a row that stops being
-        // an entry, numbered by hand or not. A hand title stands over the
-        // derived one, written under it as [`retitled`] writes it, and the slug
-        // stays. Each `CASE` reads the row as it was before this `UPDATE`, so
-        // only that derive retitles.
+        // an entry or a between-volume work, numbered by hand or not. A hand
+        // title stands over the derived one, written under it as [`retitled`]
+        // writes it, and the slug stays. Each `CASE` reads the row as it was
+        // before this `UPDATE`, so only that derive retitles.
         "UPDATE work
             SET series_id  = COALESCE(series_id_hand, ?1),
                 volume     = COALESCE(volume_hand, ?2),
                 chapter_entry = ?6,
                 entry_libraries = ?7,
                 volume_end = CASE WHEN volume_hand IS NULL THEN ?3 END,
+                between_volume = ?8,
+                between_side = ?9,
+                between_order = ?10,
+                between_extra = ?11,
+                between_end = ?12,
                 title_derived = CASE WHEN (volume_hand IS NULL
                                            AND (volume_end IS NOT ?3
                                                 OR (?3 IS NOT NULL AND volume IS NOT ?2)))
                                           OR (chapter_entry = 1 AND NOT ?6)
+                                          OR (between_volume IS NOT NULL AND ?8 IS NULL)
                                      THEN ?5 ELSE title_derived END,
                 title = CASE WHEN (volume_hand IS NULL
                                    AND (volume_end IS NOT ?3
                                         OR (?3 IS NOT NULL AND volume IS NOT ?2)))
                                   OR (chapter_entry = 1 AND NOT ?6)
+                                  OR (between_volume IS NOT NULL AND ?8 IS NULL)
                              THEN COALESCE(title_hand, ?5) ELSE title END
           WHERE id = ?4",
         // `volume_end` is [`end_after`] in SQL.
@@ -4116,7 +4279,12 @@ fn write_work(
             work_id,
             doc.work.title,
             group.entry,
-            group.entry_address
+            group.entry_address,
+            between_volume,
+            between_side,
+            between_order,
+            between_extra,
+            between_end,
         ],
     )
     .map_err(|e| format!("attaching work {work_id} to `{}`: {e}", group.named()))?;
@@ -5147,6 +5315,61 @@ fn held_work(
             return Ok(Some(row));
         }
     }
+    let between_mine: Option<&GroupKey> = match (group.between, group.series.as_deref()) {
+        (Some(between), Some(series)) => Some(
+            placed
+                .between_at(
+                    series,
+                    between.order,
+                    between.extra,
+                    between.end,
+                    group.entry_address.as_deref(),
+                )
+                .ok_or_else(|| {
+                    format!("no between-volume work of `{series}` is placed at its address")
+                })?,
+        ),
+        _ => None,
+    };
+    if let (Some(mine), Some(between), Some(series_id)) = (between_mine, group.between, series_id) {
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare_cached(&format!(
+                "SELECT id, hub, content_key FROM work
+                  WHERE series_id IS ?1 AND between_volume IS NOT NULL
+                    AND between_order IS ?2 AND between_extra = ?3
+                    AND between_end IS ?4 AND entry_libraries IS ?5
+                  ORDER BY {HELD_FIRST}, id"
+            ))
+            .and_then(|mut stmt| {
+                let params = rusqlite::params![
+                    series_id,
+                    between.order,
+                    between.extra,
+                    between.end,
+                    group.entry_address
+                ];
+                stmt.query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .map_err(|e| format!("looking up a between-volume work of a series: {e}"))?;
+        let series = group.series.as_deref();
+        let address = group.entry_address.as_deref();
+        if let Some(row) = rows.into_iter().find(|row| {
+            (placed.claims.get(&row.2)).is_none_or(|by| {
+                by == mine
+                    || placed.left_to_its_between_address(
+                        by,
+                        series,
+                        between.order,
+                        between.extra,
+                        between.end,
+                        address,
+                    )
+            })
+        }) {
+            return Ok(Some(row));
+        }
+    }
     if let (Some(series_id), Some(volume)) = (series_id, group.volume) {
         // Not a row another group's edition hashes to ([`Placed::claims`]):
         // the import finds it by content for that group, and taking it here
@@ -5165,7 +5388,7 @@ fn held_work(
                 "SELECT id, hub, content_key, series_id_hand IS NULL AND volume_hand IS NULL
                    FROM work
                   WHERE series_id IS ?1 AND volume IS ?2 AND volume_end IS ?3
-                    AND chapter_entry = 0
+                    AND chapter_entry = 0 AND between_volume IS NULL
                   ORDER BY {HELD_FIRST}, id"
             ))
             .and_then(|mut stmt| {
@@ -5219,34 +5442,64 @@ fn held_work(
             Ok(false)
         }
     };
-    // Another entry's row is left to the group standing at its address where
-    // one does. With none there (a Move took every chapter it held, or its
-    // library was deleted) the row goes with its files and is stamped with
-    // this group's address, its readers with it.
-    let addressed_elsewhere = |address: Option<String>| {
-        entry.is_some_and(|mine| {
-            placed.left_to_its_address(mine, group.series.as_deref(), address.as_deref())
-        })
+    // Another entry's or between-volume work's row is left to the group
+    // standing at its address where one does. With none there the row goes
+    // with its files and is stamped with this group's address, its readers
+    // with it.
+    let addressed_elsewhere =
+        |entry_addr: Option<String>,
+         between_addr: Option<(f64, bool, Option<f64>, Option<String>)>| {
+            if entry.is_some_and(|mine| {
+                placed.left_to_its_address(mine, group.series.as_deref(), entry_addr.as_deref())
+            }) {
+                return true;
+            }
+            between_mine.is_some_and(|mine| {
+                between_addr.is_some_and(|(order, extra, end, addr)| {
+                    placed.left_to_its_between_address(
+                        mine,
+                        group.series.as_deref(),
+                        order,
+                        extra,
+                        end,
+                        addr.as_deref(),
+                    )
+                })
+            })
+        };
+    let read_fallback_row = |r: &rusqlite::Row<'_>| {
+        let between_addr = match (r.get::<_, Option<f64>>(4)?, r.get::<_, Option<bool>>(5)?) {
+            (Some(order), Some(extra)) => Some((order, extra, r.get(6)?, r.get(7)?)),
+            _ => None,
+        };
+        Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, between_addr))
     };
-    // Only an entry takes an entry's row (`?5`): a file leaving the entry for
-    // a book of its own would carry the entry's readers onto that book.
+    // Only an entry takes an entry's row (`?5`) and only a between-volume work
+    // takes a between-volume work's row (`?6`): a file leaving either would
+    // otherwise carry that row's readers onto a different work.
     //
     // A path in the row's hub edition, whose files its `content_key` hashes:
     // a rule titling part of a work apart splits one group into two that both
     // hold the row's files, and only the part holding the hub's may keep it,
     // or the two write over one row in turn.
+    let is_between_group = group.between.is_some();
     for path in group.paths() {
         // In the group's series or in none, and in any for a group in none, at
         // its own volume: a book leaving or joining a series on the derive its
         // bytes change is found by nothing else, as no content key names its
         // row then.
-        let rows: Vec<((i64, String, String), Option<String>)> = conn
+        let rows = conn
             .prepare_cached(&format!(
                 "SELECT work.id, work.hub, work.content_key,
-                        CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END
+                        CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END,
+                        CASE WHEN work.between_volume IS NOT NULL THEN work.between_order END,
+                        CASE WHEN work.between_volume IS NOT NULL THEN work.between_extra END,
+                        CASE WHEN work.between_volume IS NOT NULL THEN work.between_end END,
+                        CASE WHEN work.between_volume IS NOT NULL THEN work.entry_libraries END
                    FROM work
                   WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
                     AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
+                    AND (?6 OR work.between_volume IS NULL)
                     AND EXISTS (SELECT 1 FROM edition
                                   JOIN member ON member.edition_id = edition.id
                                  WHERE edition.work_id = work.id AND edition.key = work.hub
@@ -5254,15 +5507,20 @@ fn held_work(
                   ORDER BY {HELD_FIRST}, work.id"
             ))
             .and_then(|mut stmt| {
-                let params = rusqlite::params![series, path, group.volume, any, group.entry];
-                stmt.query_map(params, |r| {
-                    Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
-                })?
-                .collect()
+                let params = rusqlite::params![
+                    series,
+                    path,
+                    group.volume,
+                    any,
+                    group.entry,
+                    is_between_group
+                ];
+                stmt.query_map(params, read_fallback_row)?
+                    .collect::<Result<Vec<_>, _>>()
             })
             .map_err(|e| format!("looking up an existing work holding `{path}`: {e}"))?;
-        for (row, addressed) in rows {
-            if !foreign(&row)? && !addressed_elsewhere(addressed) {
+        for (row, addressed, between_addr) in rows {
+            if !foreign(&row)? && !addressed_elsewhere(addressed, between_addr) {
                 return Ok(Some(row));
             }
         }
@@ -5278,10 +5536,15 @@ fn held_work(
     let mut on = conn
         .prepare_cached(&format!(
             "SELECT work.id, work.hub, work.content_key,
-                    CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END
+                    CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_order END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_extra END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_end END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.entry_libraries END
                FROM work
               WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
                 AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
+                AND (?6 OR work.between_volume IS NULL)
                 AND EXISTS (SELECT 1 FROM edition
                               JOIN member ON member.edition_id = edition.id
                              WHERE edition.work_id = work.id AND member.path = ?2)
@@ -5297,16 +5560,26 @@ fn held_work(
     let own: HashSet<&String> = group.paths().collect();
     let mut asked = HashSet::new();
     for path in group.paths() {
-        let rows: Vec<((i64, String, String), Option<String>)> = on
+        let rows = on
             .query_map(
-                rusqlite::params![series, path, group.volume, any, group.entry],
-                |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
+                rusqlite::params![
+                    series,
+                    path,
+                    group.volume,
+                    any,
+                    group.entry,
+                    is_between_group
+                ],
+                read_fallback_row,
             )
             .map_err(failed)?
-            .collect::<Result<_, _>>()
+            .collect::<Result<Vec<_>, _>>()
             .map_err(failed)?;
-        for (row, addressed) in rows {
-            if !asked.insert(row.0) || foreign(&row)? || addressed_elsewhere(addressed) {
+        for (row, addressed, between_addr) in rows {
+            if !asked.insert(row.0)
+                || foreign(&row)?
+                || addressed_elsewhere(addressed, between_addr)
+            {
                 continue;
             }
             let held: Vec<String> = files
@@ -5345,7 +5618,7 @@ fn renumbered_epub(
     group: &Group,
     placed: &Placed,
 ) -> Result<Option<(i64, String, String)>, String> {
-    if group.entry || group.through.is_some() {
+    if group.entry || group.between.is_some() || group.through.is_some() {
         return Ok(None);
     }
     let mut editions = group.editions.iter();
@@ -5392,6 +5665,7 @@ fn renumbered_epub(
               WHERE w.content_key = ?1 AND w.hub = ?2
                 AND w.series_id IS ?3 AND w.volume IS NOT ?4 AND w.volume_hand IS NOT NULL
                 AND w.sidecar_path IS NULL AND w.chapter_entry = 0 AND w.volume_end IS NULL
+                AND w.between_volume IS NULL
                 AND m.path = ?5 AND m.root_id = ?6 AND m.sha256 = ?7
                 AND NOT EXISTS (SELECT 1 FROM edition other
                                  WHERE other.work_id = w.id AND other.id != e.id)
@@ -5470,13 +5744,14 @@ fn stitched_before_copies(
     Ok(None)
 }
 
-/// The key of the group a chapter entry group is written after: where the
-/// import would find, by content, another entry's row of its series left to
-/// the group standing at its address ([`Placed::left_to_its_address`]). That
-/// group takes the row by its address and rekeys it, so this group's import
-/// then finds no row by content and mints one. Written first, it would take
-/// the row and that entry's readers with it: while the row holds the key,
-/// unique across the store, no other row can.
+/// The key of the group `taker` is written after: where the import would
+/// find, by content, a standing chapter entry's or between-volume work's row
+/// of its series left to the group standing at that address
+/// ([`Placed::left_to_its_address`], [`Placed::left_to_its_between_address`]).
+/// That group takes the row by its address and rekeys it, so `taker`'s import
+/// then finds no row by content and mints one. Written first, `taker` would
+/// take the row and its readers with it: while the row holds the key, unique
+/// across the store, no other row can.
 ///
 /// # Errors
 ///
@@ -5484,43 +5759,81 @@ fn stitched_before_copies(
 fn waits_for(
     conn: &Connection,
     series_id: Option<i64>,
+    taker: &GroupKey,
     group: &Group,
     placed: &Placed,
 ) -> Result<Option<GroupKey>, String> {
-    let (true, Some(series), Some(series_id)) = (group.entry, group.series.as_deref(), series_id)
-    else {
+    let (Some(series), Some(series_id)) = (group.series.as_deref(), series_id) else {
         return Ok(None);
     };
-    // Only where another entry of the series stands, so a series with one
-    // entry reads nothing more.
-    if placed.entries_of(series).nth(1).is_none() {
+    let has_other_entry = placed.entries_of(series).any(|standing| standing != taker);
+    let has_other_between = placed
+        .betweens
+        .iter()
+        .any(|((of, ..), standing)| of == series && standing != taker);
+    if !has_other_entry && !has_other_between {
         return Ok(None);
     }
     let held = held_work(conn, Some(series_id), group, placed)?;
     let doc = document(group, held.as_ref().map(|(_, hub, _)| hub.as_str()));
     let key = crate::identity::content_key(&doc)?;
-    let address: Option<Option<String>> = conn
-        .prepare_cached(
-            "SELECT entry_libraries FROM work
-              WHERE content_key = ?1 AND chapter_entry = 1 AND series_id IS ?2",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_row(rusqlite::params![key, series_id], |r| r.get(0))
-                .optional()
-        })
-        .map_err(|e| {
-            format!(
-                "looking up the entry holding `{}`'s content: {e}",
-                group.named()
+    if has_other_entry {
+        let address: Option<Option<String>> = conn
+            .prepare_cached(
+                "SELECT entry_libraries FROM work
+                  WHERE content_key = ?1 AND chapter_entry = 1 AND series_id IS ?2",
             )
-        })?;
-    let Some(mine) = placed.entry_at(series, group.entry_address.as_deref()) else {
-        return Ok(None);
-    };
-    Ok(address
-        .flatten()
-        .filter(|address| placed.left_to_its_address(mine, Some(series), Some(address)))
-        .and_then(|address| placed.entry_at(series, Some(&address)).cloned()))
+            .and_then(|mut stmt| {
+                stmt.query_row(rusqlite::params![key, series_id], |r| r.get(0))
+                    .optional()
+            })
+            .map_err(|e| {
+                format!(
+                    "looking up the entry holding `{}`'s content: {e}",
+                    group.named()
+                )
+            })?;
+        if let Some(standing) = address
+            .flatten()
+            .filter(|address| placed.left_to_its_address(taker, Some(series), Some(address)))
+            .and_then(|address| placed.entry_at(series, Some(&address)).cloned())
+        {
+            return Ok(Some(standing));
+        }
+    }
+    if has_other_between {
+        let row: Option<(f64, bool, Option<f64>, Option<String>)> = conn
+            .prepare_cached(
+                "SELECT between_order, between_extra, between_end, entry_libraries FROM work
+                  WHERE content_key = ?1 AND between_volume IS NOT NULL AND series_id IS ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(rusqlite::params![key, series_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()
+            })
+            .map_err(|e| {
+                format!(
+                    "looking up the between-volume work holding `{}`'s content: {e}",
+                    group.named()
+                )
+            })?;
+        if let Some(standing) = row.and_then(|(order, extra, end, address)| {
+            let address = address?;
+            placed
+                .left_to_its_between_address(taker, Some(series), order, extra, end, Some(&address))
+                .then(|| {
+                    placed
+                        .between_at(series, order, extra, end, Some(&address))
+                        .cloned()
+                })
+                .flatten()
+        }) {
+            return Ok(Some(standing));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `key`, a row's `content_key`, is what another group of this
@@ -5695,6 +6008,21 @@ fn title_of(group: &Group, hub_key: &str) -> String {
                 .flatten()
                 .filter_map(|candidate| candidate.place.as_ref()),
         );
+    }
+    if let Some(between) = group.between {
+        let place = match between.end {
+            Some(last) => Place::Range {
+                first: between.order,
+                last,
+            },
+            None => Place::Numbered {
+                number: between.order,
+                extra: between.extra,
+            },
+        };
+        if let Some(title) = chapter_entry::between_title(&place) {
+            return title;
+        }
     }
     // A range by its range, before all of those: its name on disk reads as
     // volume 1. A whole `f64` prints with no fraction, so `1.0` reads `1`.

@@ -1557,6 +1557,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         editions,
         members,
         chapters_in_entries,
+        between_volumes,
         chapters_by_pages,
         chapters_by_hand,
         chapters_by_name,
@@ -1661,6 +1662,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         all.extend(more);
     }
     // Not in the first object, which one more key takes past the same limit.
+    json["between_volumes"] = serde_json::json!(between_volumes);
     json["chapters_by_pages"] = serde_json::json!(chapters_by_pages);
     json["chapters_by_hand"] = serde_json::json!(chapters_by_hand);
     json["tachidesk_thumbnails"] = serde_json::json!(tachidesk_thumbnails);

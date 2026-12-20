@@ -317,6 +317,16 @@ pub(super) fn early_writes(
         {
             continue;
         }
+        // Unhashed sibling chapters can change whether or where an extra or
+        // range anchors, so wait until the series' chapter entry is hashed.
+        if group.between.is_some()
+            && waiting
+                .keys
+                .iter()
+                .any(|waiting_key| super::is_entry(waiting_key) && waiting_key.0 == group.series)
+        {
+            continue;
+        }
         // The copies' fourth rule: a pass measures nothing, so a set whose
         // order waits on a height the store lacks waits for the full derive,
         // whose height step could show another copy of it. A waiting chapter

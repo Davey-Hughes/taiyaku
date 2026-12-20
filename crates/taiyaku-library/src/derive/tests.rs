@@ -4101,6 +4101,63 @@ fn epub_title_refresh_preserves_a_volume_range_title() {
     assert_book_titles(&conn, "Volumes 1–3", "Volumes 1–3");
 }
 
+#[test]
+fn epub_title_refresh_ignores_a_chapter_entry() {
+    let tree = crate::tests::tempdir("derive-epub-title-chapter-entry");
+    let file = "Series/Series - c001.epub";
+    a_book(tree.path(), file, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let _root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let (is_entry, before_derived): (bool, String) = conn
+        .query_row("SELECT chapter_entry, title_derived FROM work", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("read entry");
+    assert!(is_entry);
+    assert_ne!(before_derived, "Original");
+
+    let changes = conn.total_changes();
+    derive::derive(&conn).expect("derive again");
+    assert_eq!(
+        conn.total_changes(),
+        changes,
+        "chapter entry EPUB title must not trigger a rewrite"
+    );
+    let after_derived: String = conn
+        .query_row("SELECT title_derived FROM work", [], |r| r.get(0))
+        .expect("read entry after");
+    assert_eq!(after_derived, before_derived);
+}
+
+#[test]
+fn renumbered_epub_ignores_a_volume_range() {
+    let tree = crate::tests::tempdir("derive-epub-renumbered-range");
+    let file = "Series/Series v01-03.epub";
+    a_book(tree.path(), file, Some("Original"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let work = scalar(&conn, "SELECT id FROM work");
+    let mut doc = crate::librarydoc::of(&conn, work).expect("project");
+    doc.volume = Some(8.0);
+    doc.title = Some("By hand".to_owned());
+    crate::librarydoc::apply(&conn, work, &doc).expect("renumber range by hand");
+    derive::derive(&conn).expect("derive clears volume_end under volume_hand");
+
+    rewrite_book(tree.path(), file, Some("Corrected"));
+    scan::scan_root(&conn, &root).expect("rescan");
+    derive::derive(&conn).expect("derive again");
+
+    assert_ne!(
+        every_work(&conn),
+        [work],
+        "volume range must not be matched by the single-volume renumbered_epub shortcut"
+    );
+}
+
 /// One work as [`works_under`] lists it: its series, its volume, and each
 /// edition's key with its members' paths under the tree, in member order.
 type Shelf = (Option<String>, Option<f64>, Vec<(String, Vec<String>)>);
@@ -10582,6 +10639,7 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
         volume: Some(1.0),
         through: None,
         entry: false,
+        between: None,
         entry_address: None,
         editions: std::collections::BTreeMap::new(),
         shown_by: BTreeMap::new(),
@@ -10699,6 +10757,7 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
         volume: Some(1.0),
         through: None,
         entry: false,
+        between: None,
         entry_address: None,
         editions: std::collections::BTreeMap::new(),
         shown_by: BTreeMap::new(),
@@ -13670,6 +13729,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
         volume: Some(1.0),
         through: None,
         entry: false,
+        between: None,
         entry_address: None,
         editions: BTreeMap::new(),
         shown_by: BTreeMap::new(),
@@ -16677,7 +16737,13 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP TABLE library_place;
+        "DROP INDEX work_between_address;
+         ALTER TABLE work DROP COLUMN between_end;
+         ALTER TABLE work DROP COLUMN between_extra;
+         ALTER TABLE work DROP COLUMN between_order;
+         ALTER TABLE work DROP COLUMN between_side;
+         ALTER TABLE work DROP COLUMN between_volume;
+         DROP TABLE library_place;
          DROP TABLE library_group;
          DROP TABLE library_arrangement;
          DROP TABLE progress_clear;
@@ -22704,3 +22770,6 @@ fn a_failed_write_of_a_book_in_no_series_names_its_file() {
         "{refused}"
     );
 }
+
+#[path = "between_tests.rs"]
+mod between_tests;

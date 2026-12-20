@@ -7370,6 +7370,7 @@ fn bytes_two_groups_hold_take_no_part() {
             volume: Some(5.0),
             through: None,
             entry: false,
+            between: None,
             entry_address: None,
             editions: BTreeMap::from([("ja".to_owned(), vec![twin])]),
             shown_by: BTreeMap::new(),

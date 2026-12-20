@@ -450,6 +450,11 @@ export function DeriveSection({
           n={derive.chapters_in_entries}
         />
         <Count
+          field="between_volumes"
+          label="Extras and ranges listed between volumes"
+          n={derive.between_volumes}
+        />
+        <Count
           field="tachidesk_thumbnails"
           label="Tachidesk thumbnail(s) left unread"
           n={derive.tachidesk_thumbnails}

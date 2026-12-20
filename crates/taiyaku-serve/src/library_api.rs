@@ -684,6 +684,11 @@ fn work_curation_json(
         "volume": detail.card.volume,
         "volume_end": detail.card.volume_end,
         "chapter_entry": curation.chapter_entry,
+        "between_volume": curation.between_volume,
+        "between_side": curation.between_side,
+        "between_order": curation.between_order,
+        "between_extra": curation.between_extra,
+        "between_end": curation.between_end,
         "series": detail.series.as_ref().map(|s| {
             serde_json::json!({
                 "id": s.id,

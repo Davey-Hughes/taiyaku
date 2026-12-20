@@ -1910,6 +1910,23 @@ fn derive_summary_prints_each_chapter_count_only_when_nonzero() {
 }
 
 #[test]
+fn derive_summary_prints_between_volumes_only_when_nonzero() {
+    let mut report = derive_report();
+    let quiet = derive_summary(&report, 0);
+    assert!(
+        !quiet.contains("extras and ranges listed between volumes"),
+        "{quiet}"
+    );
+
+    report.between_volumes = 2;
+    let line = derive_summary(&report, 0);
+    assert!(
+        line.contains(", 2 extras and ranges listed between volumes"),
+        "{line}"
+    );
+}
+
+#[test]
 fn derive_summary_prints_the_tachidesk_thumbnails_only_when_nonzero() {
     let mut report = derive_report();
     let quiet = derive_summary(&report, 0);

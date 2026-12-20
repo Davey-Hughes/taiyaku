@@ -43486,3 +43486,179 @@ deleted it, and `?group=2` then narrowed to nothing. The next save's new
 group came back as 3, not 2: `?group=3` held what group 2 had, and
 `?group=2` still narrowed to nothing. In the stopped store the reader's
 `last_group_id` read 3 and the administrator's 1004.
+
+## Content matching PR 5e-3b: between-volume items, unanchored copy links, and target volume combobox (2026-12-18)
+
+Implements the `5e-3b` half of `docs/superpowers/specs/2026-12-17-content-matching-5e-3-design.md`
+(`docs/superpowers/plans/2026-12-18-content-matching-5e-3b.md`): adds schema
+migration `054_between_volume_works.sql` (`between_volume`, `between_side`,
+`between_order`, `between_extra`, `between_end` plus partial index
+`work_between_address` on `work`, leaving `work.volume` `NULL` and
+`work.chapter_entry = 0`), splits unplaced extras (`Extra N`) and chapter ranges
+(`Chapters N–M`) out of chapter entries as standalone between-volume works in
+`derive::placement::split_between_volumes` (matching siblings in the same
+`(root_id, parent_dir, series)` pool with unplaced eligible extras and ranges
+excluded so consecutive extras never block each other; nearest sibling strictly
+below anchors `after v` / `between_side = 1`, else nearest sibling strictly
+above anchors `before v` / `between_side = -1`), merges unanchored directories
+linked only by `Kind::SameNumber` copy sets in
+`derive::placement::merge_unanchored_copy_series` (keeping origin-level edges
+for connectivity while counting only cross-series copy sets toward
+`linked_chapters`, preferring a sole volume-bearing series, then `joins::leads`
+strict majority across volume-bearing series, then sole rule-held series, then
+highest `loose_count` with lexical tie-break, while respecting `kept_by_hand`,
+`held_entry_addresses`, `held_by_rule`, and per-directory reaching library
+sets), orders between-volume works via `browse::SERIES_ORDER`
+(`COALESCE(w.volume, w.between_volume)`, `COALESCE(w.between_side, 0)`,
+`between_order`, `between_extra`, `between_end`), keeps regular volumes ahead
+of between-volume works in `browse::cover_edition`, carries between-volume
+positions through `next_volume` Continue (`SeriesPos`), adds `between_volumes`
+(`"Extras and ranges listed between volumes"`) across `DeriveReport`, CLI,
+`config_api::derive_report_json`, and `web/src/ScanReport.tsx`, guards
+between-volume works in `copies` and `curation` (no `"Found by its name"`
+badge, excluded from `target_volumes` and `validate_target_volume`, still
+eligible for `Put in a volume…` and chapter-copy picks), and adds the
+type-to-filter `role="combobox"` picker (`"Search volumes…"`,
+`filterTargetVolumes`) on `/works/:slug`. Closes no new O-number.
+
+### Live verification (`manga-test` disposable copy)
+
+Run on 2026-12-19 against a disposable hard-linked copy of
+`~/temp/manga-test` (`Volumes`, `Chapters`, `Raw`, `Tachidesk`;
+`442` directories, `3,319` hard-linked archives, `62,334` copied files; stock
+default rules including `builtin-tachidesk`; source `library.db` never opened;
+release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
+`fp-cache`). Evidence retained in
+`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-3b/live-verification.md`.
+
+- **Passes and exact counters.** `fingerprint` stored `3,476` rows (`3,475`
+  `whole`, `1` `partial`: `the reader does not read v02c15/fgdfgdfg.zip`);
+  `chapter_lookup` stored `2,468` rows (`fingerprint_version = 2`,
+  `scorer_version = 3`); `chapter_match` stored `2,330` rows (`2,116` `volume`,
+  `214` `same_number`, all `scored` at `(2, 3)`); `content_match` stored `368`
+  rows (`282` pairs at the bar; `73` files joined by content). Second-derive
+  CLI output reported `79` series, `965` live derived works (`850` in `5e-3a`:
+  `+116` between-volume works and `−1` baseline variance; `976` total `work`
+  rows including `11` emptied held chapter-entry rows), `1,236` editions (`1,120`
+  in `5e-3a`, `+116`), `3,356` members, `120` spare copies, `595` chapters
+  placed in a volume by their pages, `1,756` chapters left in their series'
+  chapter entry (`1,756 + 117 = 1,873`, matching `5e-3a`;
+  `1,756 + 595 + 117 = 2,468`), `0` by hand, `0` by name, `117` extras and
+  ranges listed between volumes (**`116`** works because
+  `ruridragon-extra-37-1` merges `2` `Extra 37.1` files sharing
+  `(series, place, libraries)` into one `tachidesk` edition with `2` shown
+  members and `0` spares, not by copy folding), `1`
+  Tachidesk thumbnail left unread, `5` unreadable (`5` holding no page images),
+  `183` suppressed, `2,120` merged, `4` series holding no work, and `0`
+  proposals raised. `unwritten_alignments` is omitted by the CLI's
+  `derive_summary` (`crates/taiyaku-cli/src/library.rs`) and
+  `GET /api/library/derive`; the `alignment` table holds `274` rows (`204`
+  `fragmented`, `68` `sound`, `2` `refused`).
+- **Second-derive idempotence.** Row-by-row comparison against the post-pass
+  database backup found `0` diffs across `series` (`79`), `work` (`976`),
+  `edition` (`1,236`), `member` (`3,356`), and `alignment` (`274`).
+- **Prediction vs actual.**
+  - Total `between_volumes`: predicted `~60–160`; actual `117` primaries in
+    `116` works.
+  - One Piece Cover Stories: predicted `0` between-volume works and all `19`
+    ranges in the chapter entry; actual `0` between-volume and `19/19` in
+    `one-piece-cover-stories-digital-colored-comics-chapters`
+    (`chapter_entry = 1`, `19` members, `0` spares, all from
+    `Volumes/One Piece - Cover Stories - Digital Colored Comics`; the `43`
+    `Chapters/One Piece` members sit in the separate `one-piece-chapters`
+    entry).
+  - `Spy × Family` (`50` works) — upstream `O768` cascade: `Chapter 1.4` and
+    `17` other duplicate-content extras repeating `v04`'s extras at `C = 1.0`
+    (`O768`) sit in `spy-family-v04`, so `Extra 0.1`..`0.6` and `1.3` (`7`
+    works) anchored `before v4.0` (`between_side = -1`), and `1.5`, `1.7`,
+    `1.9`, `2.4`, `2.6`, `2.8`, `3.2`, `3.3`, `3.6`, `3.7`, `4.1`, `51.1`,
+    `58.3`, `66.1`, `66.2`, `68.6` (`16` works) anchored `after v4.0`
+    (`between_side = 1`). `4.4`, `4.8`, `5.2`, `5.3` matched `spy-family-v01`,
+    anchoring `4.5`, `4.9`, and `6.1`..`15.1` (`17` works) `after v1.0`;
+    `90.5` anchored `after v13`, `96.1`..`99.5` `after v14`, and `108.5`
+    `after v15`. Trailing `c112.1..123.3` stayed in the chapter entry, and the
+    series cover stayed `spy-family-v01/volumes`.
+  - `Dandadan` (`19` works) — same upstream duplicate-content cause:
+    `www.mossyharbour.gg_Chapter 0.cbz` matched `dandadan-v05` at `c = 1.0`
+    (the only matched chapter in `v1..v6`), pulling all `19` extras
+    (`0.1..0.8`, `2.1`, `3.1`, `4.1`, `5.5`, `6.1`, `6.2`, `9.1`, `85.1`,
+    `92.3..92.5`) to `after v5.0`; trailing `211.1` and `231.1` stayed in the
+    chapter entry.
+  - `RuriDragon` (`6` works, `7` primaries): `15.5` after `v2.0`; `22.1`,
+    `24.1`, `24.5` after `v3.0`; `37.1` (`2` shown members in `1` `tachidesk`
+    edition, `0` spares, `0` `same_number` pairs: `MangaPlus` + `VIZ Media`
+    merged by sharing `(series, place, libraries)`) and `37.5` after `v5.0`
+    (joined from `Raw/RuriDragon`, missed by the pre-run prediction); `33.1`,
+    `33.5`, `39.1`, `39.5` stayed in the entry.
+  - Other anchored series: `Dungeon Meshi` (`20` works, including consecutive
+    `7.5`+`7.6` after `v1`, `64.1`+`64.2` after `v10`, and `97.5..97.85` after
+    `v14`), `Go-Toubun no Hanayome` (`4`), `Kaguya-sama Zunousen` (`6`),
+    `Sono Bisuku Doru wa Koi o Suru` (`6`), `Bocchi the Rock!` (`2`: `57.5` and
+    `57.9` after `v5`), and `Kobayashi` (`3` works across two split `Raw/`
+    series: `114.5` after `v12` in `DQRIM.TO_Kobayashi-san Maid Drago`, `152.5`
+    after `v16` and `161.5` after `v17` in `DQRIM.TO_Kobayashi-san_Maid_Drago`).
+  - Unanchored copy-series merge and non-merges: `Miss Kobayashi's Dragon Maid`
+    linked via `21` `same_number` pairs at `c = 1.0` to
+    `Chapters/Kobayashi-san cno Meidoragon - Fan Translated`, merging all `58`
+    `Miss Kobayashi's Dragon Maid` members into
+    `DQRIM.TO_Kobayashi-san_Maid_Drago` (stock default rules kept `Raw/`
+    directory names, splitting Kobayashi across `4` series IDs). Cross-series
+    pairs did not merge: `Kaguya-sama v5 c50.5` ↔ `Go-Toubun c050.5`
+    (`same_number`, `c = 0.4167 < COPY_BAR`), `Kaguya-sama wo Kataritai v06
+    c144` ↔ `[Oshi no Ko] c144` (`same_number`, `c = 0.6667`, `chapter_slots =
+    6 < MIN_SLOTS` of `8`), and `Witch Hat Atelier` stayed isolated.
+  - Stayed in chapter entries: `Grand Blue Dreaming` (`0` in volumes, `5`
+    `_extra`), `Maoujou de Oyasumi` (`0`, `c399.5`), `Sousou no Frieren` (`14`
+    in volumes `c001`–`c043`, so `c093.1`..`c114.5` stayed), and
+    `Kobayashi-san Chi no Maid Dragon - Iruru wa Koi toka Wakarimasen!` (`0`).
+- **Ordering, cover, curation, Continue, and DB invariants.**
+  `GET /api/library/series/{id}` matched `SERIES_ORDER` on `10/10` series
+  holding between-volume works. `GET /api/library/series?limit=500` served HTTP
+  `200` covers from regular volumes (`volumes` or `raw`) on `10/10` series
+  (including `Spy × Family` `spy-family-v01/volumes`). Across `6` sampled
+  between-volume works, `GET /api/library/works/{slug}/curation` returned
+  `chapter_entry: false`, all `5` `between_*` fields, `placement: null` (no
+  false `"Found by its name"`; `ruridragon-extra-37-1` returned
+  `[null, null]`), and `0` between-volume works in `target_volumes` (`770`
+  targets across all `10` series). Live Continue (`POST /api/library/marks` +
+  `GET /api/library/home`) advanced `bocchi-the-rock-v05` →
+  `bocchi-the-rock-extra-57-5` and `spy-family-extra-0-1` →
+  `spy-family-extra-0-2` (unmarked afterwards, `leftover_progress = 0`). All
+  `116` between-volume works satisfied `volume IS NULL`, `chapter_entry = 0`,
+  `between_side IN (-1, 1)`, 64-hex `content_key`, and `0` rows had both
+  `volume` and `between_volume` non-null.
+- **Non-blocking `serve.log` observations.** During `fingerprint_pass`, `5`
+  `database is locked` warnings occurred around `71d14b16...` while direct
+  read-only SQLite polling ran concurrently (the pass still stored all `3,476`
+  fingerprints, including `71d14b16...` as `whole`, `14` pages). During the
+  match pass's derive, one `could not refresh the served works` line appeared
+  for `5` works and was immediately retried.
+
+### Mutation sweep triage
+
+Full triage retained in
+`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-3b/mutants-triage.md`.
+
+- **Scope and exclusion.** Of `758` `--in-diff` mutants against `origin/main`
+  (`d90a60837`), `512` were excluded with
+  `--exclude-re 'replace between_columns ->'` — the `4 × 4 × 4 × 2 × 4`
+  Cartesian product of constant returns for the 10-line `Option<Between>`
+  tuple-unpack helper in `crates/taiyaku-library/src/derive.rs`, whose five
+  columns are asserted for `Some` (extra and range) and `None` in
+  `derive::tests::between_tests`.
+- **Sweep.** After updating `match_pass::chapter_tests::a_copy_pair_between_the_bars_starts_one`
+  (`3 works` → `2 works`, reflecting unanchored `Spy x Family` merging into
+  volume-bearing `Spy`), the remaining `246` mutants ran under
+  `cargo mutants --test-tool nextest --jobs 4 --gitignore=true --baseline skip --timeout 900`
+  (`NEXTEST_TEST_THREADS=8`, `nice -n 19`, `ionice -c 3`, `ulimit -v 16000000`,
+  `TAIYAKU_CORPUS` unset; `70` minutes): `189` caught, `26` missed, `0`
+  timeout, `31` unviable.
+- **Triage of `26` missed.** All **`18`** real behavioral gaps were killed
+  across three follow-up test commits (`11` confirmed caught directly by
+  `cargo mutants --test-tool nextest` recheck; `7` tightened and verified by
+  individual hand-mutation, `5/5` restored tests passing in `0.43s`). The
+  remaining **`8`** were equivalent or unobservable: `is_between` (sole caller
+  guards on `group.between?`), `SeriesPos::eq` ×3 (compared only via `Ord`),
+  `renumbered_epub` entry/between arm (`book.is_chapter()` rejects those
+  members), `waits_for`'s `has_other_between` short-circuit before its SQL
+  query, and two `merge_unanchored_copy_series` DFS guards.

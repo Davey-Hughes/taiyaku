@@ -273,3 +273,62 @@ fn an_address_is_its_libraries_ascending_joined_by_commas() {
         ["3".to_string(), "2,10".to_string()]
     );
 }
+
+#[test]
+fn place_position_orders_plain_before_extra_before_range_at_equal_number() {
+    assert_eq!(
+        place_position(&Place::Numbered {
+            number: 65.0,
+            extra: false
+        }),
+        Some((65.0, 0))
+    );
+    assert_eq!(
+        place_position(&Place::Numbered {
+            number: 65.0,
+            extra: true
+        }),
+        Some((65.0, 1))
+    );
+    assert_eq!(
+        place_position(&Place::Range {
+            first: 65.0,
+            last: 70.0
+        }),
+        Some((65.0, 2))
+    );
+    assert_eq!(place_position(&Place::Numberless), None);
+}
+
+#[test]
+fn between_title_formats_extras_and_ranges_and_rejects_plain_or_numberless() {
+    assert_eq!(
+        between_title(&Place::Numbered {
+            number: 100.5,
+            extra: true
+        }),
+        Some("Extra 100.5".into())
+    );
+    assert_eq!(
+        between_title(&Place::Numbered {
+            number: 65.0,
+            extra: true
+        }),
+        Some("Extra 65".into())
+    );
+    assert_eq!(
+        between_title(&Place::Range {
+            first: 182.0,
+            last: 228.0
+        }),
+        Some("Chapters 182–228".into())
+    );
+    assert_eq!(
+        between_title(&Place::Numbered {
+            number: 65.0,
+            extra: false
+        }),
+        None
+    );
+    assert_eq!(between_title(&Place::Numberless), None);
+}

@@ -1793,3 +1793,70 @@ fn assign_spares_and_chapter_copy_set_others_boundaries() {
         "non-chapter member and non-chapter spare in the same edition must not enter chapter copy components"
     );
 }
+
+#[test]
+fn curation_of_between_volume_work_omits_name_placement_and_excludes_from_target_volumes() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (
+           id, content_key, slug, series_id, volume, volume_hand, volume_end,
+           title, reading, hub, chapter_entry,
+           between_volume, between_side, between_order, between_extra, between_end
+         ) VALUES
+           (1, 'k1', 's-v14', 1, 14.0, NULL, NULL, 'S v14', 'rtl', 'raw', 0,
+            NULL, NULL, NULL, 0, NULL),
+           (7, 'k7', 's-extra-100-5', 1, NULL, 14.0, NULL, 'Extra 100.5', 'rtl', 'fan', 0,
+            14.0, 1, 100.5, 1, NULL);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (10, 1, 'raw', 'Raw'),
+           (70, 7, 'fan', 'Fan');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter) VALUES
+           (10, 0, '/srv/raw/S v14.cbz', 'v14', 100, 0),
+           (70, 0, '/srv/fan/S - c100.5 [A].cbz', 'c100-5-a', 10, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, copy_chapter) VALUES
+           (70, 'c100-5-b', '/srv/fan/S - c100.5 [B].cbz', 10, 'name', 0, 0, 1);",
+    )
+    .expect("seeds between-volume work");
+
+    let curation = curation_of(&conn, 7).expect("reads curation");
+    assert!(!curation.chapter_entry);
+    assert_eq!(curation.between_volume, Some(14.0));
+    assert_eq!(curation.between_side, Some(1));
+    assert_eq!(curation.between_order, Some(100.5));
+    assert!(curation.between_extra);
+    assert_eq!(curation.between_end, None);
+
+    let chapters = curation.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("chapter lines");
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].placement, None);
+    assert_eq!(chapters[0].spares.len(), 1);
+    assert!(chapters[0].spares[0].can_pick);
+
+    assert_eq!(
+        is_chapter_behind_volume(&conn, 7, "fan", "c100-5-a"),
+        Ok(false)
+    );
+    let targets = target_volumes(&conn, 7).expect("reads targets");
+    assert_eq!(
+        targets.iter().map(|t| t.slug.as_str()).collect::<Vec<_>>(),
+        ["s-v14"]
+    );
+
+    // Even if a between-volume set holds a non-chapter spare, the guard keeps
+    // its chapters from reporting as behind a whole-volume file.
+    conn.execute(
+        "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, copy_chapter)
+         VALUES (70, 'v14-spare', '/srv/fan/S v14.cbz', 100, 'name', 1, 0, 0)",
+        [],
+    )
+    .expect("seeds non-chapter spare");
+    assert_eq!(
+        is_chapter_behind_volume(&conn, 7, "fan", "c100-5-a"),
+        Ok(false)
+    );
+}

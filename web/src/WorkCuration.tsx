@@ -54,6 +54,7 @@ import {
   compareCopyOrder,
   type EditionCuration,
   fetchWorkCuration,
+  filterTargetVolumes,
   heightOf,
   type KeptSplit,
   markOf,
@@ -65,6 +66,8 @@ import {
   shortName,
   spareHow,
   splitWords,
+  type TargetVolume,
+  targetVolumeOptionLabel,
   type VolumeCopyCard,
   volumeCopyHow,
   volumeTag,
@@ -408,6 +411,11 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
   const [askingSplit, setAskingSplit] = useState<string | undefined>()
   const [placingKey, setPlacingKey] = useState<string | undefined>()
   const [targetSlug, setTargetSlug] = useState('')
+  const [targetQuery, setTargetQuery] = useState('')
+  const [targetOpen, setTargetOpen] = useState(false)
+  const [activeTargetIndex, setActiveTargetIndex] = useState(-1)
+  const targetComboboxId = useId()
+  const targetInputRef = useRef<HTMLInputElement>(null)
   const [inspected, setInspected] = useState<InspectedCopy | undefined>()
 
   const [pendingChoices, setPendingChoices] = useState<Record<string, string>>(
@@ -478,6 +486,18 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
     returnFocus.current = undefined
     rootRef.current?.querySelector<HTMLElement>(selector)?.focus()
   }, [askingSplit, placingKey])
+
+  useEffect(() => {
+    if (placingKey === undefined) return
+    targetInputRef.current?.focus({ preventScroll: true })
+  }, [placingKey])
+
+  useEffect(() => {
+    if (placingKey === undefined || !targetOpen || activeTargetIndex < 0) return
+    document
+      .getElementById(`${targetComboboxId}-opt-${activeTargetIndex}`)
+      ?.scrollIntoView?.({ block: 'nearest' })
+  }, [placingKey, targetOpen, activeTargetIndex, targetComboboxId])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `focusTick` triggers focus landing after refreshed state commits while reading current refs/state.
   useEffect(() => {
@@ -568,6 +588,9 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
         setAskingSplit(undefined)
         setPlacingKey(undefined)
         setTargetSlug('')
+        setTargetQuery('')
+        setTargetOpen(false)
+        setActiveTargetIndex(-1)
         writeRead(workCurationRead(target), next)
       } catch (refreshErr: unknown) {
         if (fetchIdRef.current !== runFetchId) return
@@ -577,6 +600,9 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
         setAskingSplit(undefined)
         setPlacingKey(undefined)
         setTargetSlug('')
+        setTargetQuery('')
+        setTargetOpen(false)
+        setActiveTargetIndex(-1)
         if (statusOf(messageOf(refreshErr)) === 404) {
           postFocusRef.current = { kind: 'root' }
           setFocusTick((n) => n + 1)
@@ -740,6 +766,10 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
     if (busyRef.current) return
     setRefusal(undefined)
     setPlacingKey(undefined)
+    setTargetSlug('')
+    setTargetQuery('')
+    setTargetOpen(false)
+    setActiveTargetIndex(-1)
     setAskingSplit(splitKey)
   }
 
@@ -1142,9 +1172,25 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
     const selectableTargets = data.target_volumes.filter(
       (t) => !(ch.placement?.kind === 'hand' && t.slug === data.slug),
     )
-    const sameSeriesTargets = selectableTargets.filter((t) => t.same_series)
-    const otherSeriesTargets = selectableTargets.filter((t) => !t.same_series)
     const selectedTarget = selectableTargets.find((t) => t.slug === targetSlug)
+    // Show all targets when reopening on a committed selection so the em dash
+    // or middle dot in the display label does not filter out every option.
+    const filteredTargets =
+      selectedTarget !== undefined
+        ? selectableTargets
+        : filterTargetVolumes(selectableTargets, targetQuery)
+    const sameSeriesTargets = filteredTargets.filter((t) => t.same_series)
+    const otherSeriesTargets = filteredTargets.filter((t) => !t.same_series)
+    const visibleTargets = [...sameSeriesTargets, ...otherSeriesTargets]
+    const listboxId = `${targetComboboxId}-listbox`
+    const sameGroupLabelId = `${targetComboboxId}-group-same`
+    const otherGroupLabelId = `${targetComboboxId}-group-other`
+    const activeOptionId =
+      targetOpen &&
+      activeTargetIndex >= 0 &&
+      activeTargetIndex < visibleTargets.length
+        ? `${targetComboboxId}-opt-${activeTargetIndex}`
+        : undefined
 
     const eager = index < 12
 
@@ -1154,6 +1200,71 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
       setAskingSplit(undefined)
       setPlacingKey(chapterKey)
       setTargetSlug('')
+      setTargetQuery('')
+      setTargetOpen(true)
+      setActiveTargetIndex(-1)
+    }
+
+    const cancelPlacement = () => {
+      if (busyRef.current) return
+      returnFocus.current = `button[name="put-in-volume"][data-chapter="${CSS.escape(chapterKey)}"]`
+      setPlacingKey(undefined)
+      setTargetSlug('')
+      setTargetQuery('')
+      setTargetOpen(false)
+      setActiveTargetIndex(-1)
+    }
+
+    const openTargetListbox = () => {
+      if (busyRef.current || targetOpen) return
+      setTargetOpen(true)
+      const selectedIdx =
+        selectedTarget !== undefined
+          ? visibleTargets.findIndex((t) => t.slug === selectedTarget.slug)
+          : -1
+      setActiveTargetIndex(selectedIdx)
+    }
+
+    const chooseTarget = (target: TargetVolume) => {
+      setTargetSlug(target.slug)
+      setTargetQuery(targetVolumeOptionLabel(target))
+      setTargetOpen(false)
+      setActiveTargetIndex(-1)
+    }
+
+    const renderTargetOption = (target: TargetVolume, optionIndex: number) => {
+      const optionId = `${targetComboboxId}-opt-${optionIndex}`
+      const isSelected = target.slug === targetSlug
+      const isActive = optionIndex === activeTargetIndex
+      return (
+        <div
+          key={target.slug}
+          id={optionId}
+          className="placement-option"
+          role="option"
+          tabIndex={-1}
+          aria-selected={isSelected}
+          data-active={isActive ? 'true' : undefined}
+          onMouseDown={(event) => {
+            // Keep focus on the combobox input so click fires before blur closes the listbox.
+            event.preventDefault()
+          }}
+          onClick={() => {
+            if (busyRef.current) return
+            chooseTarget(target)
+          }}
+          onKeyDown={(event) => {
+            if (busyRef.current) return
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              chooseTarget(target)
+              targetInputRef.current?.focus({ preventScroll: true })
+            }
+          }}
+        >
+          {targetVolumeOptionLabel(target)}
+        </div>
+      )
     }
 
     const renderChapterSpares = () => {
@@ -1366,37 +1477,182 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
             role="group"
             aria-label={`Put ${ch.chapter_label} in a volume`}
           >
-            <label className="placement-field">
-              <span>Target volume</span>
-              <select
-                value={targetSlug}
-                disabled={busyDrawn}
-                onChange={(event) => {
-                  if (busyRef.current) return
-                  setTargetSlug(event.target.value)
-                }}
-              >
-                <option value="">Choose a volume…</option>
-                {sameSeriesTargets.length > 0 && (
-                  <optgroup label={data.series?.title ?? 'Same series'}>
-                    {sameSeriesTargets.map((t) => (
-                      <option key={t.slug} value={t.slug}>
-                        {`${volumeTag(t.volume)} — ${t.title}`}
-                      </option>
-                    ))}
-                  </optgroup>
+            <div className="placement-field">
+              <label htmlFor={targetComboboxId}>Target volume</label>
+              <div className="placement-combobox">
+                <input
+                  ref={targetInputRef}
+                  id={targetComboboxId}
+                  className="placement-combobox-input"
+                  type="text"
+                  role="combobox"
+                  autoComplete="off"
+                  aria-autocomplete="list"
+                  aria-expanded={targetOpen}
+                  aria-controls={targetOpen ? listboxId : undefined}
+                  aria-activedescendant={activeOptionId}
+                  placeholder="Search volumes…"
+                  value={targetQuery}
+                  disabled={busyDrawn}
+                  onFocus={openTargetListbox}
+                  onClick={openTargetListbox}
+                  onBlur={() => {
+                    if (busyRef.current) return
+                    setTargetOpen(false)
+                    setActiveTargetIndex(-1)
+                  }}
+                  onChange={(event) => {
+                    if (busyRef.current) return
+                    setTargetQuery(event.target.value)
+                    setTargetSlug('')
+                    setTargetOpen(true)
+                    setActiveTargetIndex(-1)
+                  }}
+                  onKeyDown={(event) => {
+                    if (busyRef.current) return
+                    if (event.key === 'ArrowDown') {
+                      event.preventDefault()
+                      if (!targetOpen) {
+                        setTargetOpen(true)
+                        const selectedIdx =
+                          selectedTarget !== undefined
+                            ? visibleTargets.findIndex(
+                                (t) => t.slug === selectedTarget.slug,
+                              )
+                            : -1
+                        setActiveTargetIndex(
+                          visibleTargets.length === 0
+                            ? -1
+                            : selectedIdx >= 0
+                              ? selectedIdx
+                              : 0,
+                        )
+                      } else if (visibleTargets.length === 0) {
+                        setActiveTargetIndex(-1)
+                      } else if (activeTargetIndex < 0) {
+                        setActiveTargetIndex(0)
+                      } else {
+                        setActiveTargetIndex(
+                          (activeTargetIndex + 1) % visibleTargets.length,
+                        )
+                      }
+                      return
+                    }
+                    if (event.key === 'ArrowUp') {
+                      event.preventDefault()
+                      if (!targetOpen) {
+                        setTargetOpen(true)
+                        const selectedIdx =
+                          selectedTarget !== undefined
+                            ? visibleTargets.findIndex(
+                                (t) => t.slug === selectedTarget.slug,
+                              )
+                            : -1
+                        setActiveTargetIndex(
+                          visibleTargets.length === 0
+                            ? -1
+                            : selectedIdx >= 0
+                              ? selectedIdx
+                              : visibleTargets.length - 1,
+                        )
+                      } else if (visibleTargets.length === 0) {
+                        setActiveTargetIndex(-1)
+                      } else if (activeTargetIndex < 0) {
+                        setActiveTargetIndex(visibleTargets.length - 1)
+                      } else {
+                        setActiveTargetIndex(
+                          (activeTargetIndex - 1 + visibleTargets.length) %
+                            visibleTargets.length,
+                        )
+                      }
+                      return
+                    }
+                    if (event.key === 'Home' && targetOpen) {
+                      event.preventDefault()
+                      setActiveTargetIndex(visibleTargets.length === 0 ? -1 : 0)
+                      return
+                    }
+                    if (event.key === 'End' && targetOpen) {
+                      event.preventDefault()
+                      setActiveTargetIndex(visibleTargets.length - 1)
+                      return
+                    }
+                    if (
+                      event.key === 'Enter' &&
+                      targetOpen &&
+                      activeTargetIndex >= 0 &&
+                      activeTargetIndex < visibleTargets.length
+                    ) {
+                      event.preventDefault()
+                      chooseTarget(visibleTargets[activeTargetIndex])
+                      return
+                    }
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      if (targetOpen) {
+                        setTargetOpen(false)
+                        setActiveTargetIndex(-1)
+                      } else {
+                        cancelPlacement()
+                      }
+                    }
+                  }}
+                />
+                {targetOpen && (
+                  <div
+                    id={listboxId}
+                    className="placement-listbox"
+                    role="listbox"
+                    aria-label="Target volume"
+                  >
+                    {visibleTargets.length === 0 ? (
+                      <div
+                        className="placement-option-empty"
+                        aria-live="polite"
+                      >
+                        {selectableTargets.length === 0
+                          ? 'No volumes available'
+                          : 'No matching volumes'}
+                      </div>
+                    ) : (
+                      <>
+                        {sameSeriesTargets.length > 0 && (
+                          <div role="group" aria-labelledby={sameGroupLabelId}>
+                            <div
+                              id={sameGroupLabelId}
+                              className="placement-group-label"
+                              role="presentation"
+                            >
+                              {data.series?.title ?? 'Same series'}
+                            </div>
+                            {sameSeriesTargets.map((t, i) =>
+                              renderTargetOption(t, i),
+                            )}
+                          </div>
+                        )}
+                        {otherSeriesTargets.length > 0 && (
+                          <div role="group" aria-labelledby={otherGroupLabelId}>
+                            <div
+                              id={otherGroupLabelId}
+                              className="placement-group-label"
+                              role="presentation"
+                            >
+                              Other series
+                            </div>
+                            {otherSeriesTargets.map((t, i) =>
+                              renderTargetOption(
+                                t,
+                                sameSeriesTargets.length + i,
+                              ),
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
                 )}
-                {otherSeriesTargets.length > 0 && (
-                  <optgroup label="Other series">
-                    {otherSeriesTargets.map((t) => (
-                      <option key={t.slug} value={t.slug}>
-                        {`${t.series_label} · ${volumeTag(t.volume)} — ${t.title}`}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </label>
+              </div>
+            </div>
             <div className="placement-actions">
               <HeldButton
                 type="button"
@@ -1404,7 +1660,9 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
                 name="confirm-placement"
                 held={busyDrawn || selectedTarget === undefined}
                 onClick={() => {
-                  if (selectedTarget === undefined) return
+                  if (busyRef.current || selectedTarget === undefined) return
+                  setTargetOpen(false)
+                  setActiveTargetIndex(-1)
                   void runAction(
                     `place:${handTarget}`,
                     () =>
@@ -1436,11 +1694,7 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
                 type="button"
                 name="cancel-placement"
                 held={busyDrawn}
-                onClick={() => {
-                  if (busyRef.current) return
-                  returnFocus.current = `button[name="put-in-volume"][data-chapter="${CSS.escape(chapterKey)}"]`
-                  setPlacingKey(undefined)
-                }}
+                onClick={cancelPlacement}
               >
                 Cancel
               </HeldButton>
