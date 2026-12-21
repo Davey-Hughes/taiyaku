@@ -7,6 +7,11 @@ English translation, say — and lets a reader swap between them without losing
 your place. Press a key and the page in front of you becomes the original.
 Press it again and you're back.
 
+Taiyaku is a reader for your personal collection. On
+[iPhone and iPad](clients/ios/README.md), import your own files or connect to
+your Taiyaku or OPDS server. No manga, books or preconfigured catalogues are
+included.
+
 The name is 対訳 (*taiyaku*), the Japanese term for a bilingual parallel-text
 edition where the original and its translation sit facing each other.
 
