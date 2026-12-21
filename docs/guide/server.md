@@ -347,7 +347,9 @@ proxy. Without an unambiguous `X-Forwarded-Proto` it serves the static app.
 **Behind Nginx Proxy Manager**, turn "Cache Assets" and "Block Common
 Exploits" off. The first caches script and font files in a shared cache while
 ignoring `Cache-Control`; the second refuses any query parameter whose value
-starts with `/`. Put this in the host's Advanced tab:
+starts with `/`. Put this in the host's Advanced tab, with `<nas>` replaced by
+the host name or address Nginx Proxy Manager reaches the server by, and `55006`
+by the first of the two port numbers under `ports` in your compose file:
 
 ```nginx
 real_ip_header CF-Connecting-IP;

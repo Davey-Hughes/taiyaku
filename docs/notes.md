@@ -15153,7 +15153,7 @@ serving process: `2026-09-04 20:38:42` / `ok`.
 
 ```
 POST /roots {"path":"…/Volumes/Akame ga KILL!"}
-  400  is inside existing root ~/temp/manga-test/Volumes (id 1)
+  400  is inside existing root /home/alice/temp/manga-test/Volumes (id 1)
 POST /roots {"path":"/home/alice/temp"}
   400  contains existing root /home/alice/temp/manga-test/Volumes (id 1)
 POST /roots {"path":"/nope/not/here"}
@@ -23959,7 +23959,7 @@ the removal reports, where these rows are not flex rows and only the
 breaking applies. "Fit" is on one line: at 390, on the rig, the formats'
 label is 221 wide on two lines and its list is under it. A path still
 breaks inside a word where it must: at 390 the uncounted file's draws as
-`~/projec` / `ts/taiyaku/target/` / `o176-` / `o177/rig2/Volumes/`
+`/home/alice/projec` / `ts/taiyaku/target/` / `o176-` / `o177/rig2/Volumes/`
 and on, seven lines.
 
 Between the first two readings the document read 525 of 375 with the report

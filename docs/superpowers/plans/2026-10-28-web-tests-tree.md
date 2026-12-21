@@ -80,7 +80,7 @@ instances, each by its own name. Read the instance names from
 `pnpm -C web exec vitest list --project 'browser*' --json` or the reporter's
 output before relying on it). Example for one run:
 
-`pnpm -C web exec vitest run --project node --reporter=json --outputFile=~/projects/taiyaku/.superpowers/sdd/web-tests-tree-evidence/report-main-node.json >| ~/projects/taiyaku/.superpowers/sdd/web-tests-tree-evidence/run-main-node.log 2>&1`
+`pnpm -C web exec vitest run --project node --reporter=json --outputFile="$HOME/projects/taiyaku/.superpowers/sdd/web-tests-tree-evidence/report-main-node.json" >| ~/projects/taiyaku/.superpowers/sdd/web-tests-tree-evidence/run-main-node.log 2>&1`
 
 Each run must pass. Then write `names.mjs` in the evidence directory: it
 reads one JSON report and prints one line per test,
@@ -94,7 +94,7 @@ Expected: four non-empty name lists; every status `passed` or the same
 
 - [ ] **Step 3: Take the coverage baseline**
 
-Run: `pnpm -C web exec vitest run --project node --project jsdom --coverage --coverage.reporter=json --coverage.reporter=json-summary --coverage.reportsDirectory=~/projects/taiyaku/.superpowers/sdd/web-tests-tree-evidence/coverage-main --reporter=default >| …/run-main-coverage.log 2>&1`
+Run: `pnpm -C web exec vitest run --project node --project jsdom --coverage --coverage.reporter=json --coverage.reporter=json-summary --coverage.reportsDirectory="$HOME/projects/taiyaku/.superpowers/sdd/web-tests-tree-evidence/coverage-main" --reporter=default >| …/run-main-coverage.log 2>&1`
 
 Then write `coverage-diff.mjs`: given two `coverage-final.json` files, for
 every source file it compares the set of statement ids with a hit count
