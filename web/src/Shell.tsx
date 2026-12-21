@@ -469,7 +469,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
     if (canPin && floatingMode === 'none') {
       pinAtDock(box, head)
     } else if (!canPin && floatingMode === 'pinned') {
-      setFloatingMode('none')
+      // Releases only a box still pinned: `Library`'s layout effect runs first
+      // in the same commit, and a grid scroll it restores floats the box. Set
+      // to 'none' over that, the box is out of view until the scroll is heard.
+      setFloatingMode((mode) => (mode === 'pinned' ? 'none' : mode))
     }
   }, [
     onLibraryRoute,
