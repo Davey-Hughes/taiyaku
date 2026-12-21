@@ -295,11 +295,15 @@ export default defineConfig(({ isSsrBuild }) => ({
   // `allowedHosts` is what lets it answer a request whose `Host` is this
   // machine's tailnet name rather than localhost — which is how an iPhone
   // reaches it, and iOS wants TLS, which `tailscale serve` terminates in
-  // front of this. Named exactly rather than `true`: the check exists to stop
-  // DNS rebinding, and one hostname keeps that protection everywhere else.
-  // Nothing in production uses `vite preview`.
+  // front of this. `TAIYAKU_DEV_HOSTS` lists the names (`web/README.md`), each
+  // exact rather than `true`: the check exists to stop DNS rebinding, and a
+  // named host keeps that protection everywhere else. Nothing in production
+  // uses `vite preview`.
   preview: {
-    allowedHosts: ['desktop-box.my-tailnet.example.test'],
+    allowedHosts: (process.env.TAIYAKU_DEV_HOSTS ?? '')
+      .split(',')
+      .map((host) => host.trim())
+      .filter((host) => host !== ''),
   },
   server: {
     fs: {
