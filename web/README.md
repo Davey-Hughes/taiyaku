@@ -34,6 +34,19 @@ Use the same component path in lazy imports and Vitest mocks.
 `pnpm run dev` proxies `/api` and `/opds` to `taiyaku serve` (default
 `http://127.0.0.1:8080`, override with `TAIYAKU_SERVE`) — see `vite.config.ts`.
 
+`pnpm run preview` serves the production build in `dist/`, for a pass on a
+device, and proxies `/api` and `/opds` as `pnpm run dev` does. Vite answers
+only a request whose `Host` is localhost, a name under `.localhost`, or an IP
+address, so `TAIYAKU_DEV_HOSTS`, which `dev` doesn't read, names any other
+hosts `preview` should answer, comma-separated: the name the device reaches
+this machine by, such as its tailnet name behind `tailscale serve`. Vite
+matches each entry exactly, so give whole lowercase names without a port; an
+entry with a leading dot matches the name and every subdomain.
+
+```sh
+TAIYAKU_DEV_HOSTS=example.test pnpm run preview
+```
+
 ## Routes
 
 `Routes.tsx`'s `AppRoutes`, over `react-router` — the first runtime dependency
