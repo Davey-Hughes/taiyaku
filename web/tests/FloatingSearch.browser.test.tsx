@@ -11,7 +11,7 @@ import { SEARCH_BOX_ID } from '../src/searchHits'
 import { Series } from '../src/Series'
 import { Shell } from '../src/Shell.tsx'
 import { withoutAct } from './support/act'
-import { mount, rerender } from './support/mount'
+import { beforeUnmount, mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 
 vi.mock('../src/library', async (importOriginal) => ({
@@ -494,6 +494,48 @@ describe('floating search hotkey in a browser', () => {
     expect(host.querySelector('label.search-box[data-floating]')).toBeNull()
     expect(document.activeElement).not.toBe(box)
     expect(main.scrollTop).toBe(600)
+  })
+
+  it('draws the focused box at the top in every frame as clearing the query restores the grid scroll', async () => {
+    const host = await at('/', 1280, 800)
+    const main = host.querySelector<HTMLElement>('main')
+    const box = host.querySelector<HTMLInputElement>(`#${SEARCH_BOX_ID}`)
+    if (!main || !box) throw new Error('expected main and search box')
+    const inlineTop = box.getBoundingClientRect().top
+
+    main.scrollTop = 600
+    await new Promise((r) => requestAnimationFrame(() => r(undefined)))
+    await withoutAct(() => userEvent.keyboard('/'))
+    await withoutAct(() => userEvent.keyboard('Oshi no Ko 48'))
+    await waitFor(() => host.querySelector('.search-hits .grid li') !== null)
+    expect(main.scrollTop).toBe(0)
+
+    // Read in the frame callback, which runs after the frame's scroll events
+    // and before it is drawn. React commits what a scroll handler sets in a
+    // later task, so a box only that handler floats is still missing here.
+    const frames: Array<{ scrollTop: number; floating: boolean; top: number }> =
+      []
+    let next = 0
+    const sample = () => {
+      if (host.querySelector('.search-hits') === null) {
+        frames.push({
+          scrollTop: main.scrollTop,
+          floating: box.closest('label[data-floating]') !== null,
+          top: Math.round(box.getBoundingClientRect().top - inlineTop),
+        })
+      }
+      next = requestAnimationFrame(sample)
+    }
+    next = requestAnimationFrame(sample)
+    beforeUnmount(() => cancelAnimationFrame(next))
+
+    await withoutAct(() => userEvent.clear(box))
+    await waitFor(() => frames.length >= 5)
+
+    expect(frames).toEqual(
+      frames.map(() => ({ scrollTop: 600, floating: true, top: 0 })),
+    )
+    expect(document.activeElement).toBe(box)
   })
 
   it('opens the matching floating bar on /series/1?library=2 and submits to /?library=2&q=…', async () => {

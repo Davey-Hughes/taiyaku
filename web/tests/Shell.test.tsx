@@ -2080,11 +2080,71 @@ describe('Shell', () => {
       })
       expect(host.querySelector('label.search-box[data-pinned]')).not.toBeNull()
 
+      // Leaving the box with no query releases the pin without waiting for a scroll.
+      act(() => {
+        box.blur()
+      })
+      expect(host.querySelector('label.search-box[data-pinned]')).toBeNull()
+      act(() => {
+        box.focus()
+      })
+      expect(host.querySelector('label.search-box[data-pinned]')).not.toBeNull()
+
       sidebarMatches = false
       act(() => {
         onResize?.([], {} as ResizeObserver)
       })
       expect(host.querySelector('label.search-box[data-pinned]')).toBeNull()
+    })
+
+    it('floats the pinned box again in the commit that restores the grid scroll, before any scroll event', async () => {
+      vi.stubGlobal('innerHeight', 800)
+      vi.stubGlobal('matchMedia', (query: string) => ({
+        matches: query === SIDEBAR_LAYOUT,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }))
+      const host = await settleAt(
+        <Shell>
+          <Library />
+        </Shell>,
+        ['/'],
+      )
+      const main = host.querySelector<HTMLElement>('main')
+      const head = host.querySelector<HTMLElement>('.page-head')
+      const box = host.querySelector<HTMLInputElement>('#library-search')
+      if (!main || !head || !box) {
+        throw new Error('expected main, head, and box')
+      }
+      main.style.overflowY = 'auto'
+      Object.defineProperty(main, 'scrollHeight', { value: 2000 })
+      Object.defineProperty(main, 'clientHeight', { value: 800 })
+      main.getBoundingClientRect = () => rect(0, 800)
+      head.getBoundingClientRect = () =>
+        rect(16 - main.scrollTop, 54 - main.scrollTop)
+      box.getBoundingClientRect = () => rect(16, 54)
+      const pinned = () => host.querySelector('label.search-box[data-pinned]')
+
+      main.scrollTop = 600
+      act(() => {
+        box.focus()
+        main.dispatchEvent(new Event('scroll'))
+      })
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+
+      await act(async () => {
+        setInputValue(box, 'a')
+      })
+      expect(main.scrollTop).toBe(0)
+      expect(pinned()?.contains(box)).toBe(true)
+
+      await act(async () => {
+        setInputValue(box, '')
+      })
+      expect(main.scrollTop).toBe(600)
+      expect(floatingLabel(host)?.contains(box)).toBe(true)
+      expect(pinned()).toBeNull()
     })
 
     it('floats via FloatingSearchContext.startFloating', async () => {

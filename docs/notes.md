@@ -43859,3 +43859,58 @@ scanned mixed-media work).
 - `TAIYAKU_CORPUS` standing checks (unset).
 - Physical iOS device run, `LiveServerCheckedSaveTests` (requires
   `TAIYAKU_LIVE_SERVER_URL`), `YSeqSuite`, and `ProgressFuzz`.
+
+## Clearing a search typed from a scrolled grid (2026-12-20)
+
+`FloatingSearch.browser.test.tsx`'s "shows search results from the top when
+typing from a scrolled grid, and restores grid scroll when cleared" failed 16
+of 30 runs with its file alone, the one-minute load 33 to 45: the grid's scroll
+was back and the focused search box was not floating.
+
+### The cause
+
+It is an ordering defect in the app, on a clear that restores a scroll while
+the box is pinned: beside the sidebar, with the results not scrolled. Clearing
+the query puts the grid back, and `Library`'s layout effect restores its scroll
+and floats the box. `Shell`'s dock effect (`syncDockPin`) runs after it in the
+same commit. It still read the box as pinned, found the page scrolled, and set
+the mode to `none` over the float. The box went back to its place in the page,
+above the view, until the scroll event floated it again. Only the test's timing
+varied: it failed when it looked between the two.
+
+The dock effect now releases the box only where the mode is still `pinned` as
+the update is applied, so a float asked for earlier in the commit stands.
+
+### What was checked
+
+- **A trace** of each change of mode and each frame, ten times: in all ten the
+  float was followed at once by the dock effect's `none`, the box was 584 px
+  above the view in one frame, and the scroll event floated it.
+- **The new tests.** "draws the focused box at the top in every frame as
+  clearing the query restores the grid scroll" reads the box in each frame
+  before it is drawn; without the fix it failed 10 of 10 runs. In the `jsdom`
+  project, which CI runs, "floats the pinned box again in the commit that
+  restores the grid scroll, before any scroll event" (`Shell.test.tsx`) fails
+  without it too.
+- **With the fix** the browser file passed 60 of 60 runs alone, the load 29 to
+  68.
+- **A hand mutation:** with the dock effect's release taken out, no test failed
+  in the five files run (`Shell.test.tsx`, `Library.test.tsx`,
+  `SearchBar.test.tsx`, `FloatingSearch.browser.test.tsx` and
+  `SearchBar.browser.test.tsx`). The pin test in `Shell.test.tsx` now leaves an
+  empty box at the top and fails on it.
+- **Found by the review and not fixed here (O951):** from 600 px, Backspace and
+  a letter sent in one burst and then a clear ended at 0 in 6 of 6 runs, with
+  the fix and without it; Backspace alone ended at 600 in 6 of 6 on both. The
+  keys went at a test driver's speed, on a grid of 48 series.
+- **The built app**, the production bundle served by a debug build from a copy of
+  the test library's database (31 series drawn), in Chromium. A query typed from
+  a scrolled grid was cleared by keyboard five times in each layout, and the 40
+  frames after each clear were read. Beside the sidebar the box stayed at 16 px
+  in every frame and the scroll went back to 900; a bundle with only the fix
+  taken out drew one frame with the box at -884 in each of the five. In the phone
+  layout, scrolled by touch, both bundles kept the box in view in every frame and
+  put the scroll back. There the box is drawn one frame at 68 px, where the phone
+  bar had been above it, and then at 16 px, with the fix and without it.
+- **Not checked:** a real phone or iPad. In the phone layout `/` was sent as a
+  key, as from an attached keyboard.
