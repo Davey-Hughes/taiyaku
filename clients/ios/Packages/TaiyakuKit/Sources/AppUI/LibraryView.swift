@@ -410,6 +410,10 @@ public struct LibraryView: View {
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
     @State private var bookPickerRequest: BookPickerRequest?
     @State private var activeBookModalID: UUID?
+    @State private var isSelectingLocalImports = false
+    @State private var selectedLocalSeriesIDs: Set<String> = []
+    @State private var pendingLocalDeleteConfirmation: LocalImportDeleteConfirmation?
+    @State private var localDeleteAlertModalID: UUID?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 122, maximum: 172), spacing: 14, alignment: .top),
@@ -450,6 +454,11 @@ public struct LibraryView: View {
         usesPadLayout ? activeScopeTitle : "Library"
     }
 
+    private var isViewingLocalScope: Bool {
+        guard case .source(let id) = activeScope else { return false }
+        return environment.source(id: id)?.kind == .local
+    }
+
     private var canRefreshCurrentScope: Bool {
         switch activeScope {
         case .all:
@@ -464,12 +473,23 @@ public struct LibraryView: View {
         @Bindable var environment = environment
         let request = environment.librarySearchRequest
         let snapshot = request.query.isEmpty ? buildSnapshot() : nil
+        let visibleSeries = snapshot?.filteredSeries ?? []
+        let visibleSeriesIDs = visibleSeries.map(\.id)
+        let visibleSeriesIDSet = Set(visibleSeriesIDs)
+        let canSelectLocalImports = isViewingLocalScope && snapshot != nil && !visibleSeries.isEmpty
+        let isCurrentlySelecting = isSelectingLocalImports && canSelectLocalImports
+        let allVisibleSelected = !visibleSeriesIDSet.isEmpty
+            && visibleSeriesIDSet.isSubset(of: selectedLocalSeriesIDs)
 
         Group {
             if snapshot != nil && environment.sources.isEmpty && environment.series.isEmpty {
                 emptyNoSourcesView
             } else {
-                libraryScrollView(snapshot: snapshot, request: request)
+                libraryScrollView(
+                    snapshot: snapshot,
+                    request: request,
+                    isSelecting: isCurrentlySelecting
+                )
             }
         }
         .navigationTitle(navigationTitleText)
@@ -485,23 +505,93 @@ public struct LibraryView: View {
         .autocorrectionDisabled()
         .textInputAutocapitalization(.never)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task {
-                        await environment.refreshCurrentScope()
-                    }
-                } label: {
-                    if environment.isRefreshing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
+            if isViewingLocalScope {
+                if isCurrentlySelecting {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(allVisibleSelected ? "Deselect All" : "Select All") {
+                            if allVisibleSelected {
+                                selectedLocalSeriesIDs.removeAll()
+                            } else {
+                                selectedLocalSeriesIDs = visibleSeriesIDSet
+                            }
+                        }
+                        .disabled(environment.isImportingLocalArchives)
                     }
                 }
-                .disabled(environment.isRefreshing || !canRefreshCurrentScope)
-                .accessibilityLabel("Refresh Library")
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(isCurrentlySelecting ? "Done" : "Select") {
+                        if isCurrentlySelecting {
+                            exitLocalSelectionMode()
+                        } else {
+                            isSelectingLocalImports = true
+                        }
+                    }
+                    .disabled(
+                        !isCurrentlySelecting
+                            && (!canSelectLocalImports || environment.isImportingLocalArchives)
+                    )
+                }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task {
+                            await environment.refreshCurrentScope()
+                        }
+                    } label: {
+                        if environment.isRefreshing {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(environment.isRefreshing || !canRefreshCurrentScope)
+                    .accessibilityLabel("Refresh Library")
+                }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if isCurrentlySelecting {
+                TaiyakuDeleteSelectedBar(
+                    selectedCount: selectedLocalSeriesIDs.count,
+                    isDisabled: selectedLocalSeriesIDs.isEmpty || environment.isImportingLocalArchives
+                ) {
+                    let selectedItems = visibleSeries.filter { selectedLocalSeriesIDs.contains($0.id) }
+                    guard !selectedItems.isEmpty else { return }
+                    let totalFiles = selectedItems.reduce(0) { $0 + max(1, $1.volumeCount) }
+                    pendingLocalDeleteConfirmation = .selectedSeries(
+                        ids: selectedItems.map(\.id),
+                        fileCount: totalFiles
+                    )
+                }
+            }
+        }
+        .alert(
+            pendingLocalDeleteConfirmation?.title ?? "",
+            isPresented: Binding(
+                get: { pendingLocalDeleteConfirmation != nil },
+                set: { if !$0 { pendingLocalDeleteConfirmation = nil } }
+            ),
+            presenting: pendingLocalDeleteConfirmation
+        ) { confirmation in
+            Button(confirmation.actionTitle, role: .destructive) {
+                performLocalDelete(confirmation)
+                pendingLocalDeleteConfirmation = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingLocalDeleteConfirmation = nil
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+        .coordinatedChildModal(
+            isPresented: Binding(
+                get: { pendingLocalDeleteConfirmation != nil },
+                set: { if !$0 { pendingLocalDeleteConfirmation = nil } }
+            ),
+            activeModalID: $localDeleteAlertModalID,
+            environment: environment
+        )
         .coordinatedChildSheet(
             item: $bookPickerRequest,
             activeModalID: $activeBookModalID,
@@ -523,6 +613,27 @@ public struct LibraryView: View {
         .onChange(of: environment.selectedLibraryScope) { _, _ in
             if selectedMediaFilter != .all {
                 selectedMediaFilter = .all
+            }
+        }
+        .onChange(of: activeScope) { _, _ in
+            exitLocalSelectionMode()
+        }
+        .onChange(of: request.query) { _, newQuery in
+            if !newQuery.isEmpty {
+                exitLocalSelectionMode()
+            }
+        }
+        .onChange(of: visibleSeriesIDs) { _, newIDs in
+            let validIDs = Set(newIDs)
+            if validIDs.isEmpty {
+                exitLocalSelectionMode()
+            } else if isSelectingLocalImports {
+                selectedLocalSeriesIDs.formIntersection(validIDs)
+            }
+        }
+        .onChange(of: environment.isImportingLocalArchives) { _, isImporting in
+            if isImporting {
+                exitLocalSelectionMode()
             }
         }
         .onChange(of: snapshot?.showMediaFilterChips) { _, shouldShow in
@@ -633,7 +744,11 @@ public struct LibraryView: View {
 
     // MARK: - Main Content
 
-    private func libraryScrollView(snapshot: BrowseSnapshot?, request: LibrarySearch.Request) -> some View {
+    private func libraryScrollView(
+        snapshot: BrowseSnapshot?,
+        request: LibrarySearch.Request,
+        isSelecting: Bool
+    ) -> some View {
         @Bindable var environment = environment
         let showCompactScopeBar = !usesPadLayout && !environment.sources.isEmpty
 
@@ -651,7 +766,8 @@ public struct LibraryView: View {
                     .padding(.horizontal, 16)
                 }
 
-                if let snapshot, !snapshot.filteredContinueReading.isEmpty {
+                // Hide Continue Reading during Select mode so selection applies unambiguously to the grid.
+                if let snapshot, !snapshot.filteredContinueReading.isEmpty, !isSelecting {
                     continueReadingSection(volumes: snapshot.filteredContinueReading)
                 }
 
@@ -683,7 +799,8 @@ public struct LibraryView: View {
                     } else {
                         seriesGridSection(
                             items: snapshot.filteredSeries,
-                            heading: sectionHeading(showMediaFilterChips: snapshot.showMediaFilterChips)
+                            heading: sectionHeading(showMediaFilterChips: snapshot.showMediaFilterChips),
+                            isSelecting: isSelecting
                         )
                     }
                 } else {
@@ -746,7 +863,7 @@ public struct LibraryView: View {
                 }
                 .id(request.query)
             } else {
-                seriesGridSection(items: result.items, heading: "Search Results")
+                seriesGridSection(items: result.items, heading: "Search Results", isSelecting: false)
             }
         } else if let state = result.emptyState(query: request.query) {
             emptyView(state)
@@ -840,7 +957,7 @@ public struct LibraryView: View {
 
     // MARK: - Series Grid
 
-    private func seriesGridSection(items: [Series], heading: String) -> some View {
+    private func seriesGridSection(items: [Series], heading: String, isSelecting: Bool) -> some View {
         let countSummary = BrowseLabelFormatter.gridCountSummary(for: items)
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -858,7 +975,7 @@ public struct LibraryView: View {
 
             LazyVGrid(columns: gridColumns, spacing: 18) {
                 ForEach(items) { item in
-                    libraryTile(item, source: environment.gridSource(for: item))
+                    libraryTile(item, source: environment.gridSource(for: item), isSelecting: isSelecting)
                 }
             }
             .padding(.horizontal, 16)
@@ -866,8 +983,43 @@ public struct LibraryView: View {
     }
 
     @ViewBuilder
-    private func libraryTile(_ item: Series, source: Source?) -> some View {
-        if item.itemKind == .book {
+    private func libraryTile(_ item: Series, source: Source?, isSelecting: Bool = false) -> some View {
+        if isSelecting {
+            let isSelected = selectedLocalSeriesIDs.contains(item.id)
+            let standaloneVolume = item.itemKind == .book
+                ? environment.cachedStandaloneVolumesBySeriesID[item.id]
+                : nil
+            let coverURL = item.itemKind == .book
+                ? environment.standaloneBookTileCoverURL(for: item, volume: standaloneVolume, scope: activeScope)
+                : item.coverURL
+            let fallbackCoverURL = item.itemKind == .book
+                ? environment.standaloneBookTileFallbackCoverURL(for: item, volume: standaloneVolume, scope: activeScope)
+                : nil
+
+            // Omitting `.contextMenu` during Select mode prevents long-press preview lifts while selecting.
+            Button {
+                if isSelected {
+                    selectedLocalSeriesIDs.remove(item.id)
+                } else {
+                    selectedLocalSeriesIDs.insert(item.id)
+                }
+            } label: {
+                SeriesGridTile(
+                    series: item,
+                    coverURL: coverURL,
+                    fallbackCoverURL: fallbackCoverURL,
+                    authHeader: environment.authHeader(for: item.sourceID),
+                    source: source,
+                    isOffline: false,
+                    isSelecting: true,
+                    isSelected: isSelected
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isSelected ? "Selected" : "Not selected")
+            .accessibilityHint("Toggles selection")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+        } else if item.itemKind == .book {
             let standaloneVolume = environment.cachedStandaloneVolumesBySeriesID[item.id]
             let bookCoverURL = environment.standaloneBookTileCoverURL(
                 for: item, volume: standaloneVolume, scope: activeScope
@@ -892,7 +1044,7 @@ public struct LibraryView: View {
                 standaloneBookContextMenu(for: item)
             }
         } else {
-            NavigationLink(value: item) {
+            let link = NavigationLink(value: item) {
                 SeriesGridTile(
                     series: item,
                     coverURL: item.coverURL,
@@ -903,6 +1055,23 @@ public struct LibraryView: View {
                 )
             }
             .buttonStyle(.plain)
+
+            if environment.source(id: item.sourceID)?.kind == .local {
+                link.contextMenu {
+                    Button(role: .destructive) {
+                        pendingLocalDeleteConfirmation = .series(
+                            id: item.id,
+                            title: item.title,
+                            fileCount: max(1, item.volumeCount)
+                        )
+                    } label: {
+                        Label("Delete Series", systemImage: "trash")
+                    }
+                    .disabled(environment.isImportingLocalArchives)
+                }
+            } else {
+                link
+            }
         }
     }
 
@@ -1018,6 +1187,46 @@ public struct LibraryView: View {
                     Label("Mark as Unread", systemImage: "circle")
                 }
             }
+        }
+
+        if environment.source(id: item.sourceID)?.kind == .local {
+            Divider()
+
+            Button(role: .destructive) {
+                if let volume {
+                    pendingLocalDeleteConfirmation = .volume(id: volume.id, title: item.title)
+                } else {
+                    pendingLocalDeleteConfirmation = .series(id: item.id, title: item.title, fileCount: 1)
+                }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .disabled(environment.isImportingLocalArchives)
+        }
+    }
+
+    private func exitLocalSelectionMode() {
+        isSelectingLocalImports = false
+        selectedLocalSeriesIDs.removeAll()
+    }
+
+    private func performLocalDelete(_ confirmation: LocalImportDeleteConfirmation) {
+        do {
+            switch confirmation {
+            case let .volume(id, _):
+                try environment.deleteLocalImports(volumeIDs: [id])
+            case let .series(id, _, _):
+                try environment.deleteLocalImports(seriesIDs: [id])
+                selectedLocalSeriesIDs.remove(id)
+            case let .selectedVolumes(ids):
+                try environment.deleteLocalImports(volumeIDs: Set(ids))
+                exitLocalSelectionMode()
+            case let .selectedSeries(ids, _):
+                try environment.deleteLocalImports(seriesIDs: Set(ids))
+                exitLocalSelectionMode()
+            }
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
         }
     }
 
@@ -1372,6 +1581,8 @@ private struct SeriesGridTile: View {
     let authHeader: SourceAuthorization?
     let source: Source?
     let isOffline: Bool
+    var isSelecting: Bool = false
+    var isSelected: Bool = false
 
     var body: some View {
         let subtitle = BrowseLabelFormatter.tileSubtitle(for: series)
@@ -1386,8 +1597,17 @@ private struct SeriesGridTile: View {
                 author: series.author,
                 cornerRadius: TaiyakuTheme.cardCornerRadius
             )
+            .overlay {
+                if isSelecting && isSelected {
+                    RoundedRectangle(cornerRadius: TaiyakuTheme.cardCornerRadius)
+                        .strokeBorder(TaiyakuTheme.accent, lineWidth: 2.5)
+                }
+            }
             .overlay(alignment: .topTrailing) {
-                if isOffline || series.unreadCount > 0 {
+                if isSelecting {
+                    selectionBadge
+                        .padding(6)
+                } else if isOffline || series.unreadCount > 0 {
                     HStack(spacing: 4) {
                         if isOffline {
                             Image(systemName: "arrow.down.circle.fill")
@@ -1440,6 +1660,25 @@ private struct SeriesGridTile: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var selectionBadge: some View {
+        if isSelected {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, TaiyakuTheme.accent)
+                .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "circle")
+                .font(.title3)
+                .foregroundStyle(.white)
+                .background(Color.black.opacity(0.28), in: Circle())
+                .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                .accessibilityHidden(true)
+        }
     }
 }
 

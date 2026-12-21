@@ -12039,6 +12039,13 @@ transform is stored, in the sidecar or beside it. §5 above is what shipped.
   reader and the page reader so desktop reading can fill the display without
   browser chrome.
 
+- **Importing local files from additional cloud and storage sources on iOS.**
+  Support importing `.cbz`, `.zip`, and `.epub` files directly from additional
+  providers such as Google Drive and other common cloud storage sources, beyond
+  the system Files picker. Noted as a follow-up to per-item local import
+  deletion, whose confirmation copy stays source-agnostic so it applies to
+  files from any provider.
+
 ## Corpus
 
 Eleven series with both a raw and at least one English edition. Held on a NAS, never

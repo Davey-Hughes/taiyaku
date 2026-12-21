@@ -2395,6 +2395,9 @@ public final class AppEnvironment {
     }
 
     public func deleteSource(_ source: Source) throws {
+        if source.kind == .local, isImportingLocalArchives {
+            throw AppEnvironmentError.importInProgress
+        }
         // Delete any downloaded files belonging to this source first.
         let matchingDownloads = downloadManager.downloads.values.filter { $0.sourceID == source.id }
         for record in matchingDownloads {
@@ -3613,12 +3616,16 @@ public final class AppEnvironment {
             volumeID: volumeID,
             remoteURL: imported.archiveURL
         )
+        let nextVolumeNumber = max(
+            Double(existingVolumes.count),
+            existingVolumes.compactMap(\.volumeNumber).max() ?? 0
+        ) + 1
         let volume = Volume(
             id: volumeID,
             sourceID: localSource.id,
             seriesID: seriesID,
             title: imported.title,
-            volumeNumber: Double(existingVolumes.count + 1),
+            volumeNumber: nextVolumeNumber,
             coverURL: resolvedCoverURL,
             mediaKind: imported.mediaKind,
             editions: [edition],
@@ -3652,6 +3659,221 @@ public final class AppEnvironment {
     @discardableResult
     public func importLocalEPUBFiles(_ urls: [URL]) async throws -> LocalImportReport {
         try await importLocalArchives(urls)
+    }
+
+    /// Deletes local import volumes and/or whole local series, removing orphaned directories,
+    /// reading-direction overrides, caches, and the empty Local Imports source when appropriate.
+    @discardableResult
+    public func deleteLocalImports(
+        volumeIDs: Set<String> = [],
+        seriesIDs: Set<String> = []
+    ) throws -> LocalImportDeletionResult {
+        guard !isImportingLocalArchives else {
+            throw AppEnvironmentError.importInProgress
+        }
+        guard !volumeIDs.isEmpty || !seriesIDs.isEmpty else {
+            return LocalImportDeletionResult()
+        }
+        guard let localSource = sources.first(where: { $0.kind == .local }) else {
+            return LocalImportDeletionResult()
+        }
+
+        let localSeries = try catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true)
+        var allLocalVolumes: [Volume] = []
+        for entry in localSeries {
+            allLocalVolumes.append(contentsOf: try catalogStore.fetchVolumes(seriesID: entry.id, includeEPUB: true))
+        }
+        let targetVolumes = allLocalVolumes.filter { volume in
+            volumeIDs.contains(volume.id) || seriesIDs.contains(volume.seriesID)
+        }
+        guard !targetVolumes.isEmpty else {
+            return LocalImportDeletionResult()
+        }
+
+        let targetVolumeIDs = Set(targetVolumes.map(\.id))
+        if targetVolumeIDs.count == allLocalVolumes.count {
+            let deletedSeriesIDs = Set(localSeries.map(\.id))
+            let shouldDismissReader = !volumeIDsInReader.isDisjoint(with: targetVolumeIDs)
+            try deleteSource(localSource)
+            if shouldDismissReader {
+                activeReaderSession = nil
+            }
+            for seriesID in deletedSeriesIDs {
+                cachedStandaloneVolumesBySeriesID.removeValue(forKey: seriesID)
+                cachedMediaKindsBySeriesID.removeValue(forKey: seriesID)
+            }
+            return LocalImportDeletionResult(
+                deletedVolumeIDs: targetVolumeIDs,
+                deletedSeriesIDs: deletedSeriesIDs,
+                demotedSeriesIDs: [],
+                deletedSourceID: localSource.id
+            )
+        }
+
+        let storeResult = try catalogStore.deleteLocalVolumes(
+            sourceID: localSource.id,
+            volumeIDs: targetVolumeIDs
+        )
+        guard !storeResult.deletedVolumeIDs.isEmpty else {
+            return LocalImportDeletionResult()
+        }
+
+        // Remove fallback title keys for deleted volumes and series keys only when the whole series is gone,
+        // so a 2->1 demoted series keeps its reading-direction override.
+        var directionTargets = Set(storeResult.deletedVolumeIDs.map(DirectionTarget.localTitle))
+        let localSeriesByID = Dictionary(uniqueKeysWithValues: localSeries.map { ($0.id, $0) })
+        let directionIdentity = DirectionIdentity(catalogStore: catalogStore)
+        for deletedSeriesID in storeResult.deletedSeriesIDs {
+            let series = localSeriesByID[deletedSeriesID] ?? Series(
+                id: deletedSeriesID,
+                sourceID: localSource.id,
+                title: "",
+                volumeCount: 0,
+                unreadCount: 0
+            )
+            if let target = directionIdentity.context(for: series, source: localSource).target {
+                directionTargets.insert(target)
+            }
+        }
+        directionCoordinator.removeLocalTargets(directionTargets, forSourceID: localSource.id)
+
+        // SQLite commits before touching disk so a database error cannot drop user files.
+        // Only direct child directories of `localImportsDirectory(for: localSource)` may be deleted.
+        let importsRoot = localImportsDirectory(for: localSource)
+        let standardizedImportsRoot = importsRoot.standardizedFileURL.resolvingSymlinksInPath()
+        let fm = FileManager.default
+        var candidateDirectories: [URL] = []
+        var seenDirectoryPaths: Set<String> = []
+        func addCandidateDirectory(_ directory: URL) {
+            let standardized = directory.standardizedFileURL.resolvingSymlinksInPath()
+            guard standardized.deletingLastPathComponent().path == standardizedImportsRoot.path else {
+                return
+            }
+            if seenDirectoryPaths.insert(standardized.path).inserted {
+                candidateDirectories.append(standardized)
+            }
+        }
+
+        let volPrefix = "\(localSource.id):vol:"
+        for volumeID in storeResult.deletedVolumeIDs where volumeID.hasPrefix(volPrefix) {
+            let token = String(volumeID.dropFirst(volPrefix.count))
+            if !token.isEmpty, !token.contains("/"), token != ".", token != ".." {
+                addCandidateDirectory(importsRoot.appendingPathComponent(token, isDirectory: true))
+            }
+        }
+        for fileURL in storeResult.removedFileURLs where fileURL.isFileURL {
+            addCandidateDirectory(fileURL.deletingLastPathComponent())
+        }
+        for directory in candidateDirectories where fm.fileExists(atPath: directory.path) {
+            try? fm.removeItem(at: directory)
+        }
+
+        if !volumeIDsInReader.isDisjoint(with: storeResult.deletedVolumeIDs) {
+            activeReaderSession = nil
+        }
+
+        let targetVolumeByID = Dictionary(uniqueKeysWithValues: targetVolumes.map { ($0.id, $0) })
+        for volumeID in storeResult.deletedVolumeIDs {
+            bookProgressRevisions.removeValue(forKey: volumeID)
+            let deletedVolume = targetVolumeByID[volumeID]
+            let editionKeys = Set(["default"] + (deletedVolume?.editions.map(\.key) ?? []))
+            for editionKey in editionKeys {
+                try? bookCacheStore.unpinEdition(editionKey, volumeID: volumeID, sourceID: localSource.id)
+            }
+            if let deletedVolume {
+                for edition in deletedVolume.editions {
+                    let epubURL = cachedEPUBURL(for: deletedVolume, edition: edition)
+                    let metaURL = Self.epubCacheMetaURL(for: epubURL)
+                    if fm.fileExists(atPath: epubURL.path) {
+                        try? fm.removeItem(at: epubURL)
+                    }
+                    if fm.fileExists(atPath: metaURL.path) {
+                        try? fm.removeItem(at: metaURL)
+                    }
+                }
+            }
+        }
+
+        coverCache.removeEntries(forSourceID: localSource.id)
+        for seriesID in storeResult.deletedSeriesIDs.union(storeResult.demotedSeriesIDs) {
+            cachedStandaloneVolumesBySeriesID.removeValue(forKey: seriesID)
+        }
+        for seriesID in storeResult.deletedSeriesIDs {
+            cachedMediaKindsBySeriesID.removeValue(forKey: seriesID)
+        }
+        reloadFromStore()
+        return LocalImportDeletionResult(
+            deletedVolumeIDs: storeResult.deletedVolumeIDs,
+            deletedSeriesIDs: storeResult.deletedSeriesIDs,
+            demotedSeriesIDs: storeResult.demotedSeriesIDs,
+            deletedSourceID: nil
+        )
+    }
+
+    /// Loads local imports grouped by series with per-volume on-disk byte sizes computed off the main actor.
+    public func loadLocalImportInventory(forSourceID sourceID: String) async -> LocalImportInventory {
+        guard let localSource = source(id: sourceID), localSource.kind == .local else {
+            return LocalImportInventory()
+        }
+        let localSeries = (try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true)) ?? []
+        var volumesBySeriesID: [String: [Volume]] = [:]
+        volumesBySeriesID.reserveCapacity(localSeries.count)
+        for entry in localSeries {
+            volumesBySeriesID[entry.id] = (try? catalogStore.fetchVolumes(seriesID: entry.id, includeEPUB: true)) ?? []
+        }
+
+        let importsRoot = localImportsDirectory(for: localSource)
+        let standardizedImportsRoot = importsRoot.standardizedFileURL.resolvingSymlinksInPath()
+        let volPrefix = "\(localSource.id):vol:"
+        var directoriesByVolumeID: [String: URL] = [:]
+        for volume in volumesBySeriesID.values.flatMap({ $0 }) {
+            let candidate: URL?
+            if let remoteURL = volume.editions.first(where: \.isDefault)?.remoteURL ?? volume.editions.first?.remoteURL,
+               remoteURL.isFileURL
+            {
+                candidate = remoteURL.deletingLastPathComponent()
+            } else if volume.id.hasPrefix(volPrefix) {
+                let token = String(volume.id.dropFirst(volPrefix.count))
+                if !token.isEmpty, !token.contains("/"), token != ".", token != ".." {
+                    candidate = importsRoot.appendingPathComponent(token, isDirectory: true)
+                } else {
+                    candidate = nil
+                }
+            } else {
+                candidate = nil
+            }
+            if let candidate {
+                let standardized = candidate.standardizedFileURL.resolvingSymlinksInPath()
+                if standardized.deletingLastPathComponent().path == standardizedImportsRoot.path {
+                    directoriesByVolumeID[volume.id] = standardized
+                }
+            }
+        }
+
+        let sizesByVolumeID: [String: Int64] = await Task.detached(priority: .userInitiated) {
+            var result: [String: Int64] = [:]
+            result.reserveCapacity(directoriesByVolumeID.count)
+            for (volumeID, directory) in directoriesByVolumeID {
+                result[volumeID] = LocalImportInventory.directoryByteSize(at: directory)
+            }
+            return result
+        }.value
+
+        return LocalImportInventory.build(
+            series: localSeries,
+            volumesBySeriesID: volumesBySeriesID,
+            byteSize: { sizesByVolumeID[$0.id] ?? 0 }
+        )
+    }
+
+    /// Returns the total number of imported volumes currently stored under `sourceID`.
+    public func localImportItemCount(forSourceID sourceID: String) -> Int {
+        guard let localSource = source(id: sourceID), localSource.kind == .local else {
+            return 0
+        }
+        return series
+            .filter { $0.sourceID == localSource.id }
+            .reduce(0) { $0 + $1.volumeCount }
     }
 
     private func ensureLocalSource() throws -> Source {

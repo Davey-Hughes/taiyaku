@@ -299,6 +299,14 @@ public final class DirectionCoordinator {
         bumpRevision()
     }
 
+    /// Removes persisted local reading-direction choices for `targets` and invalidates the source cache.
+    public func removeLocalTargets(_ targets: Set<DirectionTarget>, forSourceID sourceID: String) {
+        guard !targets.isEmpty else { return }
+        try? store.removeTargets(targets, in: .local(sourceID: sourceID))
+        clearCachedChoices(forSourceID: sourceID)
+        bumpRevision()
+    }
+
     /// Drops cached choices so subsequent reads re-load directly from `DirectionStore`.
     public func reloadCache(forSourceID sourceID: String? = nil) {
         if let sourceID {

@@ -31,6 +31,7 @@ public struct SeriesDetailView: View {
     }
 
     @Environment(AppEnvironment.self) private var environment
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private let series: Series
@@ -46,6 +47,12 @@ public struct SeriesDetailView: View {
     @State private var displayStyle: DisplayStyle = .grid
     @State private var pickerRequest: PickerRequest?
     @State private var activeModalID: UUID?
+    @State private var isSelectingLocalVolumes = false
+    @State private var selectedLocalVolumeIDs: Set<String> = []
+    @State private var pendingLocalDeleteConfirmation: LocalImportDeleteConfirmation?
+    @State private var localDeleteAlertModalID: UUID?
+    @State private var hasDismissed = false
+    @State private var wasLocalSource = false
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 112, maximum: 156), spacing: 14, alignment: .top),
@@ -72,6 +79,10 @@ public struct SeriesDetailView: View {
         environment.source(id: series.sourceID)?.kind == .taiyaku
     }
 
+    private var isLocalSource: Bool {
+        environment.source(id: series.sourceID)?.kind == .local
+    }
+
     private var isLoadingVolumes: Bool {
         if isHydratingRemote || !hasLoadedLocalVolumes {
             return true
@@ -87,11 +98,17 @@ public struct SeriesDetailView: View {
     }
 
     public var body: some View {
+        let allVolumeIDs = Set(volumes.map(\.id))
+        let isCurrentlySelecting = isLocalSource && isSelectingLocalVolumes && !volumes.isEmpty
+        let allVolumesSelected = !allVolumeIDs.isEmpty && allVolumeIDs.isSubset(of: selectedLocalVolumeIDs)
+
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerSection
-                actionButtonsSection
-                volumesSection
+                if !isCurrentlySelecting {
+                    actionButtonsSection
+                }
+                volumesSection(isSelecting: isCurrentlySelecting)
             }
             .padding(.bottom, 28)
         }
@@ -108,13 +125,78 @@ public struct SeriesDetailView: View {
         }
         .navigationTitle(liveSeries.title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(isCurrentlySelecting)
         .toolbar {
-            if let directionState = seriesDirectionMenuState {
+            if isCurrentlySelecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(allVolumesSelected ? "Deselect All" : "Select All") {
+                        if allVolumesSelected {
+                            selectedLocalVolumeIDs.removeAll()
+                        } else {
+                            selectedLocalVolumeIDs = allVolumeIDs
+                        }
+                    }
+                    .disabled(environment.isImportingLocalArchives)
+                }
+            }
+            if isLocalSource && !volumes.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(isCurrentlySelecting ? "Done" : "Select") {
+                        if isCurrentlySelecting {
+                            exitLocalSelectionMode()
+                        } else {
+                            isSelectingLocalVolumes = true
+                        }
+                    }
+                    // Never disable Done while the back button is hidden.
+                    .disabled(!isCurrentlySelecting && environment.isImportingLocalArchives)
+                }
+            }
+            if !isCurrentlySelecting, let directionState = seriesDirectionMenuState {
                 ToolbarItem(placement: .topBarTrailing) {
                     seriesDirectionMenu(state: directionState)
                 }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if isCurrentlySelecting {
+                TaiyakuDeleteSelectedBar(
+                    selectedCount: selectedLocalVolumeIDs.count,
+                    isDisabled: selectedLocalVolumeIDs.isEmpty || environment.isImportingLocalArchives
+                ) {
+                    let ids = volumes.map(\.id).filter { selectedLocalVolumeIDs.contains($0) }
+                    if !ids.isEmpty {
+                        pendingLocalDeleteConfirmation = .selectedVolumes(ids: ids)
+                    }
+                }
+            }
+        }
+        .alert(
+            pendingLocalDeleteConfirmation?.title ?? "",
+            isPresented: Binding(
+                get: { pendingLocalDeleteConfirmation != nil },
+                set: { if !$0 { pendingLocalDeleteConfirmation = nil } }
+            ),
+            presenting: pendingLocalDeleteConfirmation
+        ) { confirmation in
+            Button(confirmation.actionTitle, role: .destructive) {
+                performLocalDelete(confirmation)
+                pendingLocalDeleteConfirmation = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingLocalDeleteConfirmation = nil
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+        .coordinatedChildModal(
+            isPresented: Binding(
+                get: { pendingLocalDeleteConfirmation != nil },
+                set: { if !$0 { pendingLocalDeleteConfirmation = nil } }
+            ),
+            activeModalID: $localDeleteAlertModalID,
+            environment: environment
+        )
         .coordinatedChildSheet(
             item: $pickerRequest,
             activeModalID: $activeModalID,
@@ -134,6 +216,16 @@ public struct SeriesDetailView: View {
                     }
                 }
             )
+        }
+        .onChange(of: environment.isImportingLocalArchives) { _, isImporting in
+            if isImporting {
+                exitLocalSelectionMode()
+            }
+        }
+        .onChange(of: environment.sources) { _, _ in
+            if wasLocalSource && environment.source(id: series.sourceID) == nil {
+                dismissOnce()
+            }
         }
         .task(id: "\(environment.dataVersion):\(hydrationTaskID)") {
             loadVolumes()
@@ -417,7 +509,7 @@ public struct SeriesDetailView: View {
 
     // MARK: - Volumes Section
 
-    private var volumesSection: some View {
+    private func volumesSection(isSelecting: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
                 Text("Volumes")
@@ -461,14 +553,14 @@ public struct SeriesDetailView: View {
             } else if displayStyle == .grid {
                 LazyVGrid(columns: gridColumns, spacing: 16) {
                     ForEach(volumes) { volume in
-                        volumeGridItem(volume)
+                        volumeGridItem(volume, isSelecting: isSelecting)
                     }
                 }
                 .padding(.horizontal, 16)
             } else {
                 LazyVStack(spacing: 10) {
                     ForEach(volumes) { volume in
-                        volumeListRow(volume)
+                        volumeListRow(volume, isSelecting: isSelecting)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -476,14 +568,20 @@ public struct SeriesDetailView: View {
         }
     }
 
-    private func volumeGridItem(_ volume: Volume) -> some View {
+    @ViewBuilder
+    private func volumeGridItem(_ volume: Volume, isSelecting: Bool) -> some View {
         let editions = availableEditions(for: volume)
         let isBook = LibraryMediaClassifier.isBookVolume(volume, editions: editions)
         let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
         let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
+        let isSelected = isSelecting && selectedLocalVolumeIDs.contains(volume.id)
 
-        return Button {
-            environment.openReader(volume: volume)
+        let button = Button {
+            if isSelecting {
+                toggleVolumeSelection(volume.id)
+            } else {
+                environment.openReader(volume: volume)
+            }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .bottom) {
@@ -499,9 +597,20 @@ public struct SeriesDetailView: View {
 
                     volumeProgressBar(for: volume, editions: editions)
                 }
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: TaiyakuTheme.cardCornerRadius)
+                            .strokeBorder(TaiyakuTheme.accent, lineWidth: 2.5)
+                    }
+                }
                 .overlay(alignment: .topTrailing) {
-                    coverDownloadBadge(isOffline: isOffline, isDownloading: isDownloading)
-                        .padding(6)
+                    if isSelecting {
+                        gridSelectionBadge(isSelected: isSelected)
+                            .padding(6)
+                    } else {
+                        coverDownloadBadge(isOffline: isOffline, isDownloading: isDownloading)
+                            .padding(6)
+                    }
                 }
                 .overlay(alignment: .topLeading) {
                     if isBook || editions.count > 1 {
@@ -557,21 +666,43 @@ public struct SeriesDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            volumeContextMenu(volume: volume, editions: editions)
+        .accessibilityValue(isSelecting ? (isSelected ? "Selected" : "Not selected") : "")
+        .accessibilityHint(isSelecting ? "Toggles selection" : "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+        // Omitting `.contextMenu` during Select mode prevents long-press preview lifts while selecting.
+        if isSelecting {
+            button
+        } else {
+            button.contextMenu {
+                volumeContextMenu(volume: volume, editions: editions)
+            }
         }
     }
 
-    private func volumeListRow(_ volume: Volume) -> some View {
+    @ViewBuilder
+    private func volumeListRow(_ volume: Volume, isSelecting: Bool) -> some View {
         let editions = availableEditions(for: volume)
         let isBook = LibraryMediaClassifier.isBookVolume(volume, editions: editions)
         let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
         let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
+        let isSelected = isSelecting && selectedLocalVolumeIDs.contains(volume.id)
 
-        return Button {
-            environment.openReader(volume: volume)
+        let button = Button {
+            if isSelecting {
+                toggleVolumeSelection(volume.id)
+            } else {
+                environment.openReader(volume: volume)
+            }
         } label: {
             HStack(spacing: 12) {
+                if isSelecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? TaiyakuTheme.accent : .secondary)
+                        .accessibilityHidden(true)
+                }
+
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
                         url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
@@ -633,10 +764,44 @@ public struct SeriesDetailView: View {
             }
             .padding(10)
             .background(TaiyakuTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(TaiyakuTheme.accent, lineWidth: 2)
+                }
+            }
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            volumeContextMenu(volume: volume, editions: editions)
+        .accessibilityValue(isSelecting ? (isSelected ? "Selected" : "Not selected") : "")
+        .accessibilityHint(isSelecting ? "Toggles selection" : "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+        // Omitting `.contextMenu` during Select mode prevents long-press preview lifts while selecting.
+        if isSelecting {
+            button
+        } else {
+            button.contextMenu {
+                volumeContextMenu(volume: volume, editions: editions)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func gridSelectionBadge(isSelected: Bool) -> some View {
+        if isSelected {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, TaiyakuTheme.accent)
+                .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "circle")
+                .font(.title3)
+                .foregroundStyle(.white)
+                .background(Color.black.opacity(0.28), in: Circle())
+                .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                .accessibilityHidden(true)
         }
     }
 
@@ -751,6 +916,68 @@ public struct SeriesDetailView: View {
                 Label("Mark as Unread", systemImage: "circle")
             }
         }
+
+        if isLocalSource {
+            Divider()
+
+            Button(role: .destructive) {
+                pendingLocalDeleteConfirmation = .volume(id: volume.id, title: volume.title)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .disabled(environment.isImportingLocalArchives)
+        }
+    }
+
+    private func toggleVolumeSelection(_ volumeID: String) {
+        if selectedLocalVolumeIDs.contains(volumeID) {
+            selectedLocalVolumeIDs.remove(volumeID)
+        } else {
+            selectedLocalVolumeIDs.insert(volumeID)
+        }
+    }
+
+    private func exitLocalSelectionMode() {
+        isSelectingLocalVolumes = false
+        selectedLocalVolumeIDs.removeAll()
+    }
+
+    private func performLocalDelete(_ confirmation: LocalImportDeleteConfirmation) {
+        let resolvedSeriesID = environment.currentSeriesID(for: liveSeries, knownVolumes: volumes)
+        do {
+            let result: LocalImportDeletionResult
+            switch confirmation {
+            case let .volume(id, _):
+                result = try environment.deleteLocalImports(volumeIDs: [id])
+                selectedLocalVolumeIDs.remove(id)
+            case let .series(id, _, _):
+                result = try environment.deleteLocalImports(seriesIDs: [id])
+            case let .selectedVolumes(ids):
+                result = try environment.deleteLocalImports(volumeIDs: Set(ids))
+                exitLocalSelectionMode()
+            case let .selectedSeries(ids, _):
+                result = try environment.deleteLocalImports(seriesIDs: Set(ids))
+                exitLocalSelectionMode()
+            }
+            if result.deletedSeriesIDs.contains(series.id)
+                || result.deletedSeriesIDs.contains(resolvedSeriesID)
+                || result.deletedSourceID == series.sourceID
+                || environment.source(id: series.sourceID) == nil
+            {
+                dismissOnce()
+            } else {
+                loadVolumes()
+            }
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func dismissOnce() {
+        // Guard against duplicate pops if `performLocalDelete` fires alongside another dismissal trigger.
+        guard !hasDismissed else { return }
+        hasDismissed = true
+        dismiss()
     }
 
     // MARK: - Download Planning & Policy Handling
@@ -896,6 +1123,10 @@ public struct SeriesDetailView: View {
     // MARK: - Helpers
 
     private func loadVolumes() {
+        guard !hasDismissed else { return }
+        if isLocalSource {
+            wasLocalSource = true
+        }
         do {
             let resolvedSeriesID = environment.currentSeriesID(for: liveSeries, knownVolumes: volumes)
             let loadedVolumes = try environment.catalogStore.fetchVolumes(
@@ -903,7 +1134,19 @@ public struct SeriesDetailView: View {
                 taiyakuLibraryID: taiyakuLibraryID,
                 includeEPUB: true
             )
+            if wasLocalSource,
+               environment.source(id: series.sourceID) == nil
+                || (loadedVolumes.isEmpty && !environment.series.contains(where: { $0.id == resolvedSeriesID }))
+            {
+                dismissOnce()
+                return
+            }
             volumes = loadedVolumes
+            let validVolumeIDs = Set(loadedVolumes.map(\.id))
+            selectedLocalVolumeIDs.formIntersection(validVolumeIDs)
+            if validVolumeIDs.isEmpty {
+                isSelectingLocalVolumes = false
+            }
             if let taiyakuLibraryID,
                let scoped = try? environment.catalogStore.fetchSeries(
                    sourceID: series.sourceID,

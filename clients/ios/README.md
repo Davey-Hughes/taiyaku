@@ -24,6 +24,15 @@ For Taiyaku sources, read and unread marks sync with the web library through `PO
 - Volumes marked **Read** on the web show as completed and are skipped by **Download Unread** after a library or series refresh without opening each reader. Volumes marked **Unread** on the web clear synced local progress across all editions while leaving unsynced offline turns for conflict resolution.
 - In-progress volumes offer both **Mark as Read** and **Mark as Unread**. On older Taiyaku servers without `/api/library/marks`, the app falls back to legacy progress updates. On OPDS and local sources, **Mark as Unread** clears all local reading progress for the volume.
 
+## Local imports
+
+Local `.cbz`, `.zip`, and `.epub` files imported from **Sources** can be removed individually, in batches, or all at once:
+
+- **Manage Local Imports:** Open **Sources → Local Imports → Manage Local Imports** for a grouped list showing per-item and total storage sizes. Swipe left on an item or long-press it and choose **Delete**, tap **Delete All** on a series header, or tap **Select** to pick multiple items and delete them together.
+- **Library and Series Detail:** In **Library** (including **All Libraries** and search results), long-press any local book, comic, or series and choose **Delete** (or **Delete Series** on a multi-volume series). While viewing the **Local Imports** scope in **Library**, tap **Select** in the toolbar to remove multiple entries at once. Inside a local series, long-press any volume for **Delete** or use **Select** in the toolbar.
+- **Removing the Local Imports source:** Use **Delete Source** (or swipe **Delete**) on **Local Imports** in **Sources** to remove every imported file at once. Deleting the last remaining local import removes the **Local Imports** source automatically.
+- **What deletion removes:** Confirming a deletion removes only Taiyaku's copied archive directory, its local reading progress, and—when an entire series is removed—that series's reading-direction override, leaving the original file untouched and allowing it to be imported again later as a fresh copy.
+
 ## Refreshing an OPDS source
 
 A refresh reads the whole catalog, list by list, because OPDS has no way to ask for what changed.

@@ -588,6 +588,27 @@ public struct DirectionStore: Sendable {
         }
     }
 
+    /// Removes persisted reading-direction choices for `targets` in a local scope.
+    ///
+    /// Remote scopes are ignored so this never touches outbox tables or queued writes.
+    public func removeTargets(_ targets: Set<DirectionTarget>, in scope: DirectionScope) throws {
+        guard !targets.isEmpty else { return }
+        guard case .local = scope else { return }
+        let scopeKey = try Self.encodeScopeKey(scope)
+        let targetKeys = try targets.map(Self.encodeTargetKey)
+        let encodedTargetKeys = String(decoding: try JSONEncoder().encode(targetKeys), as: UTF8.self)
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM direction_clean_choices
+                WHERE scopeKey = ?
+                  AND targetKey IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [scopeKey, encodedTargetKeys]
+            )
+        }
+    }
+
     // MARK: - Private Encoding Helpers
 
     fileprivate static func encodeScopeKey(_ scope: DirectionScope) throws -> String {
