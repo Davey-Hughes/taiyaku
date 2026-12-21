@@ -220,8 +220,6 @@ public struct DownloadsView: View {
     }
 
     @Environment(AppEnvironment.self) private var environment
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var groupsCache = DownloadedGroupsCache()
     @State private var isSelectingDownloads = false
@@ -288,38 +286,15 @@ public struct DownloadsView: View {
         }
         .safeAreaInset(edge: .bottom) {
             if isSelectingDownloads && !downloadedGroups.isEmpty {
-                HStack {
-                    Button(role: .destructive) {
-                        let ids = Array(selectedDownloadIDs)
-                        if !ids.isEmpty {
-                            pendingDeleteConfirmation = .selected(ids)
-                        }
-                    } label: {
-                        Label(
-                            "Delete Selected (\(selectedDownloadIDs.count))",
-                            systemImage: "trash"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                TaiyakuDeleteSelectedBar(
+                    selectedCount: selectedDownloadIDs.count,
+                    isDisabled: selectedDownloadIDs.isEmpty
+                ) {
+                    let ids = Array(selectedDownloadIDs)
+                    if !ids.isEmpty {
+                        pendingDeleteConfirmation = .selected(ids)
                     }
-                    .taiyakuGlassButtonStyle(prominent: true)
-                    .buttonBorderShape(.capsule)
-                    .tint(.red)
-                    .controlSize(.large)
-                    .disabled(selectedDownloadIDs.isEmpty)
-                    .frame(maxWidth: horizontalSizeClass == .regular ? 420 : .infinity)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-                .padding(
-                    .bottom,
-                    TaiyakuChromeMetrics.bottomFloatMargin(
-                        isRegularWidth: TaiyakuChromeMetrics.usesPadLayout(
-                            isRegularWidth: horizontalSizeClass == .regular,
-                            isRegularHeight: verticalSizeClass == .regular
-                        )
-                    )
-                )
             }
         }
         .alert(

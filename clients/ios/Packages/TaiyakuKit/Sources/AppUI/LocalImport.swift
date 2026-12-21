@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 import os
 import Storage
@@ -209,5 +210,184 @@ struct ImportedCopyIndex: Sendable {
         } catch {
             return nil
         }
+    }
+}
+
+/// Result of deleting one or more local imports from storage and disk.
+public struct LocalImportDeletionResult: Sendable, Equatable {
+    public let deletedVolumeIDs: Set<String>
+    public let deletedSeriesIDs: Set<String>
+    public let demotedSeriesIDs: Set<String>
+    public let deletedSourceID: String?
+
+    public init(
+        deletedVolumeIDs: Set<String> = [],
+        deletedSeriesIDs: Set<String> = [],
+        demotedSeriesIDs: Set<String> = [],
+        deletedSourceID: String? = nil
+    ) {
+        self.deletedVolumeIDs = deletedVolumeIDs
+        self.deletedSeriesIDs = deletedSeriesIDs
+        self.demotedSeriesIDs = demotedSeriesIDs
+        self.deletedSourceID = deletedSourceID
+    }
+}
+
+/// Shared confirmation alert model and copy for all local-import deletion surfaces.
+public enum LocalImportDeleteConfirmation: Sendable, Equatable {
+    case volume(id: String, title: String)
+    case series(id: String, title: String, fileCount: Int)
+    case selectedVolumes(ids: [String])
+    case selectedSeries(ids: [String], fileCount: Int)
+
+    public var title: String {
+        switch self {
+        case .volume(_, let title), .series(_, let title, _):
+            return "Delete “\(title)”?"
+        case .selectedVolumes(let ids):
+            return ids.count == 1 ? "Delete 1 Local Import?" : "Delete \(ids.count) Local Imports?"
+        case .selectedSeries(let ids, let fileCount):
+            let count = ids.count == 1 ? max(1, fileCount) : ids.count
+            return count == 1 ? "Delete 1 Local Import?" : "Delete \(count) Local Imports?"
+        }
+    }
+
+    public var message: String {
+        switch self {
+        case .volume:
+            return Self.copyMessage(fileCount: 1)
+        case .series(_, _, let fileCount):
+            return Self.copyMessage(fileCount: fileCount)
+        case .selectedVolumes(let ids):
+            return Self.copyMessage(fileCount: ids.count)
+        case .selectedSeries(_, let fileCount):
+            return Self.copyMessage(fileCount: fileCount)
+        }
+    }
+
+    public var actionTitle: String {
+        "Delete"
+    }
+
+    private static func copyMessage(fileCount: Int) -> String {
+        if fileCount <= 1 {
+            return "Removes only Taiyaku’s copy and its reading progress. The original file stays untouched."
+        }
+        return "Removes only Taiyaku’s copies (\(fileCount) files) and their reading progress. The original files stay untouched."
+    }
+}
+
+/// A single local import volume paired with its parent series and on-disk byte size.
+public struct LocalImportItem: Identifiable, Sendable, Equatable {
+    public var id: String { volume.id }
+    public let volume: Volume
+    public let series: Series
+    public let byteSize: Int64
+
+    public init(volume: Volume, series: Series, byteSize: Int64) {
+        self.volume = volume
+        self.series = series
+        self.byteSize = byteSize
+    }
+}
+
+/// A multi-volume local series group with its member items and combined byte size.
+public struct LocalImportSeriesGroup: Identifiable, Sendable, Equatable {
+    public var id: String { series.id }
+    public let series: Series
+    public let items: [LocalImportItem]
+    public let totalBytes: Int64
+
+    public init(series: Series, items: [LocalImportItem]) {
+        self.series = series
+        self.items = items
+        self.totalBytes = items.reduce(0) { $0 + $1.byteSize }
+    }
+}
+
+/// Grouped inventory of local imports for storage reporting and management lists.
+public struct LocalImportInventory: Sendable, Equatable {
+    public let seriesGroups: [LocalImportSeriesGroup]
+    public let standaloneItems: [LocalImportItem]
+    public let totalVolumeCount: Int
+    public let totalBytes: Int64
+
+    public var allVolumeIDs: [String] {
+        seriesGroups.flatMap { $0.items.map(\.id) } + standaloneItems.map(\.id)
+    }
+
+    public var isEmpty: Bool {
+        totalVolumeCount == 0
+    }
+
+    public init(
+        seriesGroups: [LocalImportSeriesGroup] = [],
+        standaloneItems: [LocalImportItem] = [],
+        totalVolumeCount: Int = 0,
+        totalBytes: Int64 = 0
+    ) {
+        self.seriesGroups = seriesGroups
+        self.standaloneItems = standaloneItems
+        self.totalVolumeCount = totalVolumeCount
+        self.totalBytes = totalBytes
+    }
+
+    /// Separates multi-volume series (`items.count >= 2`) from standalone single-volume items.
+    public static func build(
+        series: [Series],
+        volumesBySeriesID: [String: [Volume]],
+        byteSize: (Volume) -> Int64
+    ) -> LocalImportInventory {
+        var groups: [LocalImportSeriesGroup] = []
+        var standalone: [LocalImportItem] = []
+        var totalCount = 0
+        var totalBytes: Int64 = 0
+
+        for entry in series {
+            let volumes = volumesBySeriesID[entry.id] ?? []
+            guard !volumes.isEmpty else { continue }
+            let items = volumes.map { volume in
+                LocalImportItem(volume: volume, series: entry, byteSize: max(0, byteSize(volume)))
+            }
+            totalCount += items.count
+            totalBytes += items.reduce(Int64(0)) { $0 + $1.byteSize }
+
+            if items.count >= 2 {
+                groups.append(LocalImportSeriesGroup(series: entry, items: items))
+            } else {
+                standalone.append(contentsOf: items)
+            }
+        }
+
+        return LocalImportInventory(
+            seriesGroups: groups,
+            standaloneItems: standalone,
+            totalVolumeCount: totalCount,
+            totalBytes: totalBytes
+        )
+    }
+
+    /// Sums regular file sizes directly inside a single volume's import directory.
+    nonisolated static func directoryByteSize(at directory: URL) -> Int64 {
+        let fm = FileManager.default
+        let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for entry in entries {
+            guard let values = try? entry.resourceValues(forKeys: resourceKeys),
+                  values.isRegularFile == true,
+                  let size = values.fileSize
+            else {
+                continue
+            }
+            total += Int64(size)
+        }
+        return total
     }
 }

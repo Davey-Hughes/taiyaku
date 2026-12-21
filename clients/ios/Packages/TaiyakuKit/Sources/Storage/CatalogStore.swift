@@ -2,6 +2,29 @@ import Foundation
 import CoreModels
 import GRDB
 
+/// Outcome of deleting volumes from a `.local` source inside a single transaction.
+public struct LocalVolumeDeletionResult: Sendable, Equatable {
+    public let deletedVolumeIDs: Set<String>
+    public let deletedSeriesIDs: Set<String>
+    public let demotedSeriesIDs: Set<String>
+    public let removedFileURLs: [URL]
+    public let remainingSourceVolumeCount: Int
+
+    public init(
+        deletedVolumeIDs: Set<String> = [],
+        deletedSeriesIDs: Set<String> = [],
+        demotedSeriesIDs: Set<String> = [],
+        removedFileURLs: [URL] = [],
+        remainingSourceVolumeCount: Int = 0
+    ) {
+        self.deletedVolumeIDs = deletedVolumeIDs
+        self.deletedSeriesIDs = deletedSeriesIDs
+        self.demotedSeriesIDs = demotedSeriesIDs
+        self.removedFileURLs = removedFileURLs
+        self.remainingSourceVolumeCount = remainingSourceVolumeCount
+    }
+}
+
 /// Persists and queries sources, series, volumes, editions, and Continue Reading state.
 public struct CatalogStore: Sendable {
     /// Controls which author is written when a volume ID already exists.
@@ -127,6 +150,242 @@ public struct CatalogStore: Sendable {
             try db.execute(
                 sql: "DELETE FROM sources WHERE id = ?",
                 arguments: [id]
+            )
+        }
+    }
+
+    /// Deletes specific volumes belonging to a `.local` source and repairs affected parent series.
+    ///
+    /// Non-local sources and empty volume sets are ignored without modifying the database.
+    /// Existing `updatedAt` timestamps on surviving series are preserved.
+    public func deleteLocalVolumes(
+        sourceID: String,
+        volumeIDs: Set<String>
+    ) throws -> LocalVolumeDeletionResult {
+        guard !volumeIDs.isEmpty else {
+            return LocalVolumeDeletionResult()
+        }
+
+        let encodedRequestedVolumeIDs = try Self.encodeJSONIDList(Array(volumeIDs))
+
+        return try database.dbQueue.write { db in
+            let sourceKind = try String.fetchOne(
+                db,
+                sql: "SELECT kind FROM sources WHERE id = ?",
+                arguments: [sourceID]
+            )
+            guard sourceKind == SourceKind.local.rawValue else {
+                return LocalVolumeDeletionResult()
+            }
+
+            let volumeRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, seriesID, coverURL
+                FROM volumes
+                WHERE sourceID = ?
+                  AND id IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [sourceID, encodedRequestedVolumeIDs]
+            )
+
+            guard !volumeRows.isEmpty else {
+                let remainingCount = try Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM volumes WHERE sourceID = ?",
+                    arguments: [sourceID]
+                ) ?? 0
+                return LocalVolumeDeletionResult(remainingSourceVolumeCount: remainingCount)
+            }
+
+            var deletedVolumeIDs: Set<String> = []
+            deletedVolumeIDs.reserveCapacity(volumeRows.count)
+            var affectedSeriesIDs: Set<String> = []
+            var deletedCoverRawStrings: Set<String> = []
+            var deletedCoverURLs: Set<URL> = []
+            var removedFileURLs: [URL] = []
+            var seenRemovedFileURLs: Set<URL> = []
+
+            @discardableResult
+            func recordRemovedURL(fromStored raw: String) -> URL? {
+                guard let resolved = files.url(fromStored: raw) else { return nil }
+                if seenRemovedFileURLs.insert(resolved).inserted {
+                    removedFileURLs.append(resolved)
+                }
+                return resolved
+            }
+
+            for row in volumeRows {
+                let volumeID: String = row["id"]
+                let seriesID: String = row["seriesID"]
+                deletedVolumeIDs.insert(volumeID)
+                affectedSeriesIDs.insert(seriesID)
+                if let coverRaw: String = row["coverURL"] {
+                    deletedCoverRawStrings.insert(coverRaw)
+                    if let resolvedCover = recordRemovedURL(fromStored: coverRaw) {
+                        deletedCoverURLs.insert(resolvedCover)
+                    }
+                }
+            }
+
+            let encodedDeletedVolumeIDs = try Self.encodeJSONIDList(Array(deletedVolumeIDs))
+
+            let editionURLRows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT remoteURL
+                FROM editions
+                WHERE volumeID IN (SELECT value FROM json_each(?))
+                  AND remoteURL IS NOT NULL
+                """,
+                arguments: [encodedDeletedVolumeIDs]
+            )
+            for row in editionURLRows {
+                if let remoteRaw: String = row["remoteURL"] {
+                    recordRemovedURL(fromStored: remoteRaw)
+                }
+            }
+
+            for table in [
+                "reading_progress",
+                "regroup_breakpoints",
+                "landscape_pages",
+                "position_known_saves",
+                "position_known_clears",
+                "pending_position_offers",
+                "taiyaku_edition_layouts",
+                "pending_library_marks",
+                "taiyaku_work_details",
+                "companion_editions",
+                "taiyaku_book_cache",
+                "downloads",
+            ] {
+                try db.execute(
+                    sql: "DELETE FROM \(table) WHERE volumeID IN (SELECT value FROM json_each(?))",
+                    arguments: [encodedDeletedVolumeIDs]
+                )
+            }
+
+            try db.execute(
+                sql: """
+                DELETE FROM volumes
+                WHERE sourceID = ?
+                  AND id IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [sourceID, encodedDeletedVolumeIDs]
+            )
+
+            var deletedSeriesIDs: Set<String> = []
+            var demotedSeriesIDs: Set<String> = []
+
+            for seriesID in affectedSeriesIDs.sorted() {
+                let remainingRows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT id, coverURL, author, serverReadState
+                    FROM volumes
+                    WHERE seriesID = ?
+                    ORDER BY COALESCE(volumeNumber, 1e18) ASC, id ASC
+                    """,
+                    arguments: [seriesID]
+                )
+
+                if remainingRows.isEmpty {
+                    try db.execute(
+                        sql: "DELETE FROM series WHERE id = ?",
+                        arguments: [seriesID]
+                    )
+                    deletedSeriesIDs.insert(seriesID)
+                    continue
+                }
+
+                let remainingVolumeIDs: [String] = remainingRows.map { $0["id"] }
+                let progressByVolume = try Self.fetchLatestProgressByVolume(
+                    volumeIDs: remainingVolumeIDs,
+                    db: db
+                )
+                let unreadCount = remainingRows.filter { row in
+                    let id: String = row["id"]
+                    let serverReadState = (row["serverReadState"] as String?)
+                        .flatMap(ServerReadState.init(rawValue:))
+                    let isCompleted = progressByVolume[id]?.isCompleted ?? (serverReadState == .finished)
+                    return !isCompleted
+                }.count
+
+                if remainingRows.count == 1 {
+                    let survivor = remainingRows[0]
+                    let survivorID: String = survivor["id"]
+                    let survivorCoverRaw: String? = survivor["coverURL"]
+                    let survivorAuthor: String? = survivor["author"]
+
+                    try db.execute(
+                        sql: "UPDATE volumes SET volumeNumber = 1 WHERE id = ?",
+                        arguments: [survivorID]
+                    )
+                    try db.execute(
+                        sql: """
+                        UPDATE series
+                        SET itemKind = 'book',
+                            volumeCount = 1,
+                            editionCount = 1,
+                            unreadCount = ?,
+                            standaloneVolumeID = ?,
+                            coverURL = ?,
+                            author = COALESCE(?, author)
+                        WHERE id = ?
+                        """,
+                        arguments: [unreadCount, survivorID, survivorCoverRaw, survivorAuthor, seriesID]
+                    )
+                    demotedSeriesIDs.insert(seriesID)
+                } else {
+                    let existingCoverRaw = try String.fetchOne(
+                        db,
+                        sql: "SELECT coverURL FROM series WHERE id = ?",
+                        arguments: [seriesID]
+                    )
+                    let keepExistingCover: Bool = {
+                        guard let existingCoverRaw else { return false }
+                        if deletedCoverRawStrings.contains(existingCoverRaw) {
+                            return false
+                        }
+                        if let resolved = files.url(fromStored: existingCoverRaw),
+                           deletedCoverURLs.contains(resolved)
+                        {
+                            return false
+                        }
+                        return true
+                    }()
+                    let nextCoverRaw: String? = keepExistingCover
+                        ? existingCoverRaw
+                        : remainingRows.lazy.compactMap { $0["coverURL"] as String? }.first
+
+                    try db.execute(
+                        sql: """
+                        UPDATE series
+                        SET itemKind = 'series',
+                            volumeCount = ?,
+                            unreadCount = ?,
+                            standaloneVolumeID = NULL,
+                            coverURL = ?
+                        WHERE id = ?
+                        """,
+                        arguments: [remainingRows.count, unreadCount, nextCoverRaw, seriesID]
+                    )
+                }
+            }
+
+            let remainingSourceVolumeCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM volumes WHERE sourceID = ?",
+                arguments: [sourceID]
+            ) ?? 0
+
+            return LocalVolumeDeletionResult(
+                deletedVolumeIDs: deletedVolumeIDs,
+                deletedSeriesIDs: deletedSeriesIDs,
+                demotedSeriesIDs: demotedSeriesIDs,
+                removedFileURLs: removedFileURLs,
+                remainingSourceVolumeCount: remainingSourceVolumeCount
             )
         }
     }

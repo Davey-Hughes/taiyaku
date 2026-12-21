@@ -52,12 +52,6 @@ public struct SourcesView: View {
 
     public var body: some View {
         List {
-            if let report = environment.localImportReport {
-                Section {
-                    LocalImportReportRow(report: report, onClose: environment.dismissLocalImportReport)
-                }
-            }
-
             if environment.sources.isEmpty {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
@@ -152,11 +146,19 @@ public struct SourcesView: View {
                 .tint(.primary)
                 .disabled(environment.isImportingLocalArchives)
             }
+
+            if let report = environment.localImportReport {
+                Section {
+                    LocalImportReportRow(report: report, onClose: environment.dismissLocalImportReport)
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Sources")
         .navigationDestination(for: Source.self) { source in
-            if let baseURL = source.baseURL {
+            if source.kind == .local {
+                LocalImportsManagementView(source: source)
+            } else if let baseURL = source.baseURL {
                 OPDSCatalogBrowserView(source: source, feedURL: baseURL, title: source.name)
             }
         }
@@ -233,7 +235,11 @@ public struct SourcesView: View {
                 sourcePendingDelete = nil
             }
         } message: { source in
-            Text("Removing “\(source.name)” deletes its cached catalog entries, reading progress, and offline downloads.")
+            if source.kind == .local {
+                Text("Removes all of Taiyaku’s imported copies and their reading progress. The original files stay untouched.")
+            } else {
+                Text("Removing “\(source.name)” deletes its cached catalog entries, reading progress, and offline downloads.")
+            }
         }
         .coordinatedChildModal(
             isPresented: Binding(
@@ -318,6 +324,25 @@ public struct SourcesView: View {
                 }
                 .padding(.top, 2)
             }
+
+            if source.kind == .local {
+                let itemCount = environment.localImportItemCount(forSourceID: source.id)
+                NavigationLink(value: source) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .accessibilityHidden(true)
+                        Text("Manage Local Imports")
+                        if itemCount > 0 {
+                            Text("· \(itemCount) \(itemCount == 1 ? "item" : "items")")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Self.tint(for: .local))
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(.vertical, 4)
         .contextMenu {
@@ -348,6 +373,7 @@ public struct SourcesView: View {
             } label: {
                 Label("Delete Source", systemImage: "trash")
             }
+            .disabled(source.kind == .local && environment.isImportingLocalArchives)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
@@ -355,6 +381,7 @@ public struct SourcesView: View {
             } label: {
                 Label("Delete", systemImage: "trash")
             }
+            .disabled(source.kind == .local && environment.isImportingLocalArchives)
 
             if source.kind != .local {
                 Button {
