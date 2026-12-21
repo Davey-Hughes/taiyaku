@@ -2,6 +2,8 @@
 
 Native iOS (iPhone and iPad) manga reader client for `taiyaku serve`, OPDS 2.0 / 1.2 servers (Komga, Stump), and local CBZ archives.
 
+The app isn't on the App Store yet. To use it now, build it on a Mac with Xcode (see [Prerequisites](#prerequisites)) and [install it on your own iPhone or iPad](#sideloading-to-a-personal-iphone-or-ipad-free-apple-id); a free Apple ID is enough.
+
 ## Search the library
 
 Type in **Search library** above the cover grid. Search starts in the selected library or source. Tap **All Libraries** above the results to widen the same search, even when there are no matches. Tap **This Library**, **This Source**, or the original library’s chip to narrow it again. Clearing the search returns to your original library, Continue Reading and previous media filter.
