@@ -141,7 +141,7 @@ What is editable, all of it defined by the store spec's §3 and §4.4:
 | --- | --- |
 | Series | titles and their `kind`, which is primary, reading direction, tags, `external_id` per provider |
 | Work | volume number, title, series membership |
-| Edition | label, `kind`, `language`, credits including the scanlation group |
+| Edition | label, `kind`, `language`, credits including the translation group |
 | Member | `chapter_declared`, and `chapter_source` becomes `hand` |
 
 **Every edit writes `<stem>.library.json` as well as the database**, per the

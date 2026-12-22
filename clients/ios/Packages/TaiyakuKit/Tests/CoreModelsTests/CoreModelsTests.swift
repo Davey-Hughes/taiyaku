@@ -49,7 +49,7 @@ import Testing
     let edition = Edition(
         id: "ed1",
         key: "raw",
-        label: "Japanese Raw",
+        label: "Japanese Edition",
         pageCount: 192,
         isDefault: true,
         mediaKind: .comic,

@@ -39,8 +39,8 @@ pub(super) const YEAR_ONE: &str = "goblin-slayer-year-one";
 pub(super) const GAIDEN_2: &str = "goblin-slayer-gaiden-2";
 /// Square Enix's drawing of the Kusuriya story.
 pub(super) const KUSURIYA: &str = "kusuriya-square-enix";
-/// Shogakukan's drawing of the same story: its English chapters and its raws,
-/// the `nazotokitecho`.
+/// Shogakukan's drawing of the same story: its English chapters and its
+/// originals, the `nazotokitecho`.
 pub(super) const MAOMAOS_NOTES: &str = "maomaos-notes";
 pub(super) const ZELDA: &str = "zelda";
 pub(super) const ZELDA_LEGENDARY: &str = "zelda-legendary";
@@ -83,13 +83,13 @@ pub(super) const PARTNERS: &[(&str, &str)] = &[
 ];
 
 /// A series whose one English volume stands as the other's volume 0 on the
-/// volume line: the raws number Jujutsu Kaisen 0 as Jujutsu Kaisen's v00.
+/// volume line: the originals number Jujutsu Kaisen 0 as Jujutsu Kaisen's v00.
 const VOLUME_ZERO: &[(&str, &str)] = &[(JUJUTSU_KAISEN_0, JUJUTSU_KAISEN)];
 
-/// Raws of the first series, drawn by another artist from the story the
+/// Originals of the first series, drawn by another artist from the story the
 /// second's English volumes tell. The volume of their number tells the same
 /// part of the story in other drawings, so it and its neighbours are the
-/// hardest wrong pairs those raws have.
+/// hardest wrong pairs those originals have.
 const ADAPTATIONS: &[(&str, &str)] = &[(MAOMAOS_NOTES, KUSURIYA)];
 
 /// An omnibus series and the series whose singles it collects.
@@ -150,63 +150,63 @@ pub(super) struct DirRow {
 /// Jujutsu Kaisen's.
 pub(super) const ROWS: &[DirRow] = &[
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Akane Banashi",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Akane Banashi",
         AKANE_BANASHI,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Demon Slayer_ Kimetsu no Yaiba",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Demon Slayer_ Kimetsu no Yaiba",
         KIMETSU_NO_YAIBA,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Goblin Slayer",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Goblin Slayer",
         GOBLIN_SLAYER,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Goblin Slayer_ Side Story Year One",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Goblin Slayer_ Side Story Year One",
         YEAR_ONE,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Jujutsu Kaisen",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Jujutsu Kaisen",
         JUJUTSU_KAISEN,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Kimetsu no Yaiba",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Kimetsu no Yaiba",
         KIMETSU_NO_YAIBA,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Kusuriya no Hitorigoto",
+        "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Kusuriya no Hitorigoto",
         KUSURIYA,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/MarshFen (EN)/Jujutsu Kaisen 0",
+        "Chapters/Titletree/mangas/MarshFen (EN)/Jujutsu Kaisen 0",
         JUJUTSU_KAISEN_0,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/MarshFen (EN)/The Apothecary Diaries_ Maomao's Notes from the Inner Palace",
+        "Chapters/Titletree/mangas/MarshFen (EN)/The Apothecary Diaries_ Maomao's Notes from the Inner Palace",
         MAOMAOS_NOTES,
         NewKind::Chapter,
     ),
     // MivzoGrak is the current endpoint of the Mossyharbour extension.
     rtl(
-        "Chapters/Tachidesk/mangas/Mossyharbour (EN)/Dai Dark",
+        "Chapters/Titletree/mangas/Mossyharbour (EN)/Dai Dark",
         DAI_DARK,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/Mossyharbour (EN)/Dorohedoro",
+        "Chapters/Titletree/mangas/Mossyharbour (EN)/Dorohedoro",
         DOROHEDORO,
         NewKind::Chapter,
     ),
     rtl(
-        "Chapters/Tachidesk/mangas/MapleKettle (EN)/Dai Dark",
+        "Chapters/Titletree/mangas/MapleKettle (EN)/Dai Dark",
         DAI_DARK,
         NewKind::Chapter,
     ),
@@ -627,9 +627,9 @@ fn english_numbers<'a>(
     Ok(english)
 }
 
-/// Each raw against the English volume of its number and its neighbours, raws
-/// of another drawing against the volumes of the story they tell, and the
-/// English volumes of partner series against each other.
+/// Each raw against the English volume of its number and its neighbours,
+/// originals of another drawing against the volumes of the story they tell, and
+/// the English volumes of partner series against each other.
 fn volume_pairs(members: &[NewMember]) -> Result<Vec<HeldPair>, String> {
     let mut pairs = Vec::new();
     for raw in of_kind(members, NewKind::Raw) {

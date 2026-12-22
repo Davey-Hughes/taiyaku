@@ -283,7 +283,7 @@ pages — an edition is however many of them the work spans.
   are joined double-page spreads. Detection is by aspect ratio and is cheap;
   storing it means a reader never has to re-derive it.
 - `credits` lists the indices, in the edition's flat page sequence, of pages that
-  are a scanlation group's own matter rather than the work — donation cards,
+  are a translation group's own matter rather than the work — donation cards,
   staff credits, recruitment ads. A reader may keep them out of the reading flow
   and open them deliberately; they are never deleted or hidden. **Page indices,
   like `spreads`.** Absent and empty both mean nothing has been classified.
@@ -698,8 +698,8 @@ that declare a newer version.
 
 ## Previously open, now settled
 
-Both questions were tested against raws obtained for the purpose. Neither changed
-the format.
+Both questions were tested against Japanese editions obtained for the purpose.
+Neither changed the format.
 
 **1. Gatefolds — resolved, keep `Half`.** Berserk was the strongest candidate
 available: nine joined spreads in volume 1, more than any volume in the corpus,

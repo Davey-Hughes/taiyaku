@@ -191,7 +191,7 @@ document already defines, and the edge is stored `a → b`. `--name-a` is
 there is no longer a hub to fall back on. This is the mitigation
 `sidecar.md` already designs — *"Direct edges are permitted for pairs where
 composition demonstrably loses"* — and the measurements name the pair that has
-earned one, the English Full Colour release against the fan translation at 3.5%
+earned one, the English Full Colour release against the alt translation at 3.5%
 to 3.7%. Rules 1, 3 and 5 still apply.
 
 **`--write` onto an existing file now merges rather than clobbering.** Today it

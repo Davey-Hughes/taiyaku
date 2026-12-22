@@ -1,6 +1,6 @@
 # Wave 2 prediction, 2026-08-13, before any page was viewed
 
-Three series with no raw anywhere on the NAS, so the fan edition is aligned
+Three series with no raw anywhere on the NAS, so the alt edition is aligned
 against **official English** rather than `raw-mono`. They live under
 `corpus/incoming/fan-vs-official/` rather than as settled works: `corpus/README.md` says a
 settled directory holds one volume in every edition that exists for it with
@@ -20,7 +20,7 @@ affect it; it can only affect signal 1.
 | `domestic-v01` | 190 | 1.13 MPx | none | **pages 2, 54, 95, 130, 166** |
 
 **Predicted: pages 40 and 65 of Dungeon Meshi and pages 2, 54, 95, 130 and 166
-of Domestic na Kanojo are scanlation credit pages; Frieren carries none.**
+of Domestic na Kanojo are translation credit pages; Frieren carries none.**
 
 ## The disagreement is the point
 

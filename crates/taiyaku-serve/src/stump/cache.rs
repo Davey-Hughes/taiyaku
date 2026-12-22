@@ -5,8 +5,8 @@
 //! resolve it once.
 //!
 //! **Absence is recorded too.** Most members of most works in this library are
-//! not in Stump at all — every raw scan, every fan translation — and a miss
-//! that is not remembered is a GraphQL round trip on every page turn.
+//! not in Stump at all — every Japanese edition, every alt translation — and a
+//! miss that is not remembered is a GraphQL round trip on every page turn.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

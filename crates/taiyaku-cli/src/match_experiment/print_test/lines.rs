@@ -285,11 +285,11 @@ pub(super) fn o340_pairs(
 }
 
 /// The kind of copy a path names, by the first rule that applies. Mossyharbour
-/// decides before a scanlator's prefix: its archives slice every page into
+/// decides before a translator's prefix: its archives slice every page into
 /// strips whoever made the chapter, and the strip is what a print must undo.
 pub(super) fn family(path: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let scanlator = name.split_once('_').map(|(prefix, _)| prefix);
+    let translator = name.split_once('_').map(|(prefix, _)| prefix);
     let first = path.split('/').next().unwrap_or(path);
     if path
         .split('/')
@@ -297,16 +297,16 @@ pub(super) fn family(path: &str) -> &'static str {
         || name.starts_with("Mossyharbour_")
     {
         "mossyharbour"
-    } else if matches!(scanlator, Some("Official" | "VIZ Media")) {
+    } else if matches!(translator, Some("Official" | "VIZ Media")) {
         "official"
-    } else if matches!(scanlator, Some("MangaPlus" | "MANGA Plus")) {
+    } else if matches!(translator, Some("MangaPlus" | "MANGA Plus")) {
         "mangaplus"
     } else if first == "Raw" {
         "raw"
     } else if first == "Volumes" {
         "volume"
     } else {
-        "scanlation"
+        "translation"
     }
 }
 

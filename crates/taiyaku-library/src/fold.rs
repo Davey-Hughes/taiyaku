@@ -225,7 +225,7 @@ pub enum Outcome {
 /// **Counted rather than moved, and that is a decision.** Each of these is the
 /// library's *description* of the material rather than a reader's state, and
 /// each would need its own merge rule against what the target already holds:
-/// `credit` has no unique constraint, so a move duplicates a scanlation group
+/// `credit` has no unique constraint, so a move duplicates a translation group
 /// rather than reconciling it; `collection_item`'s `(collection_id, ordinal)`
 /// key collides whenever the target sits in the same reading list;
 /// `edition.label`, `language` and `kind` would overwrite what this very derive
@@ -282,7 +282,7 @@ const DISCARDED: [(&str, &str); 6] = [
     // `derive::write_work` puts `key.clone()` in the label of every edition a
     // scan builds and `import::replace_editions` restores whatever was there
     // over it, so a label differing from the key is a person's — the
-    // `Japanese raw` that comment is about. `language` and `kind` are NULL
+    // `Japanese edition` that comment is about. `language` and `kind` are NULL
     // unless a rule or a `<stem>.library.json` set them.
     (
         "edition",

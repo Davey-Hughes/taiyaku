@@ -607,7 +607,7 @@ struct AppUITests {
           "work": { "title": "Shared Work", "reading": "rtl" },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "deadbeef", "pages": 10 }],
               "spreads": [4]
             },

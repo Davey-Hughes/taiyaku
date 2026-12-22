@@ -501,7 +501,7 @@ fn read_takes_the_roots_nested_in_its_own() {
     assert_eq!(shape.series_of("S/A.epub"), None);
 }
 
-/// Tachidesk's directories as the scan records them, at a root's top and
+/// Titletree's directories as the scan records them, at a root's top and
 /// below it: the chapters' directories, two chapters, and `thumbnails` as one
 /// directory of images.
 #[test]
@@ -520,19 +520,19 @@ fn a_root_holding_mangas_knows_it() {
     let below = Shape::of(
         [
             dir("Chapters", 9),
-            dir("Chapters/Tachidesk", 9),
-            dir("Chapters/Tachidesk/mangas", 0),
-            dir("Chapters/Tachidesk/mangas/Cuvra (EN)", 0),
-            dir("Chapters/Tachidesk/mangas/Cuvra (EN)/RuriDragon", 0),
+            dir("Chapters/Titletree", 9),
+            dir("Chapters/Titletree/mangas", 0),
+            dir("Chapters/Titletree/mangas/Cuvra (EN)", 0),
+            dir("Chapters/Titletree/mangas/Cuvra (EN)/RuriDragon", 0),
             file(
-                "Chapters/Tachidesk/mangas/Cuvra (EN)/RuriDragon/c1.cbz",
+                "Chapters/Titletree/mangas/Cuvra (EN)/RuriDragon/c1.cbz",
                 "zip",
             ),
             file(
-                "Chapters/Tachidesk/mangas/Cuvra (EN)/RuriDragon/c2.cbz",
+                "Chapters/Titletree/mangas/Cuvra (EN)/RuriDragon/c2.cbz",
                 "zip",
             ),
-            dir("Chapters/Tachidesk/thumbnails", 9),
+            dir("Chapters/Titletree/thumbnails", 9),
         ],
         &[],
     );
@@ -541,9 +541,9 @@ fn a_root_holding_mangas_knows_it() {
         [("", true), ("thumbnails", false)]
     );
     assert_eq!(
-        ["Chapters/Tachidesk", "Chapters", ""].map(|dir| (dir, below.holds_mangas(dir))),
+        ["Chapters/Titletree", "Chapters", ""].map(|dir| (dir, below.holds_mangas(dir))),
         [
-            ("Chapters/Tachidesk", true),
+            ("Chapters/Titletree", true),
             ("Chapters", false),
             ("", false)
         ]
@@ -558,7 +558,7 @@ fn a_chapter_alone_tells_the_shape_its_mangas() {
     assert!(shape.holds_mangas(""));
 }
 
-/// Only a name that is exactly `mangas` is Tachidesk's directory.
+/// Only a name that is exactly `mangas` is Titletree's directory.
 #[test]
 fn a_root_without_mangas_does_not_know_it() {
     let shape = Shape::of(

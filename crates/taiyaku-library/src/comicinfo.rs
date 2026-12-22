@@ -133,7 +133,7 @@ pub fn read(
 
 /// Which element each `credit.role` becomes.
 ///
-/// **`group` is a `Publisher`**: a scanlation group is who published that
+/// **`group` is a `Publisher`**: a translation group is who published that
 /// edition, which is the fact `credit.edition_id` exists to hold and the one
 /// Komga has nowhere to put. A role this does not know is dropped rather than
 /// invented into an element name no reader would recognise.

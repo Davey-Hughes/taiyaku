@@ -18,7 +18,7 @@ pub(crate) fn fixture() -> crate::tests::TempDir {
     let series = root.join("Go-Toubun no Hanayome");
     write_pages(&series.join("Go-Toubun no Hanayome - v01 (2019)"), 3);
     write_pages(&series.join("Go-Toubun no Hanayome - v02 (2019)"), 4);
-    let chapters = root.join("Kaguya-sama - Fan Translated");
+    let chapters = root.join("Kaguya-sama - Alt Translated");
     write_pages(&chapters.join("Kaguya-sama - c001"), 2);
     // Recorded, not skipped (§3): a format nothing can read.
     std::fs::write(root.join("notes.7z"), SEVEN_ZIP).expect("write");
@@ -6925,7 +6925,7 @@ fn the_refusal_offers_removal_only_when_exclusion_did_not_cause_it() {
     let empty_root = add_root(&conn, empty_tree.path()).expect("add");
     scan_root(&conn, &empty_root).expect("first scan");
     std::fs::remove_dir_all(empty_tree.path().join("Go-Toubun no Hanayome")).expect("rm");
-    std::fs::remove_dir_all(empty_tree.path().join("Kaguya-sama - Fan Translated")).expect("rm");
+    std::fs::remove_dir_all(empty_tree.path().join("Kaguya-sama - Alt Translated")).expect("rm");
     std::fs::remove_file(empty_tree.path().join("notes.7z")).expect("rm");
     let genuinely_empty = scan_root(&conn, &empty_root).expect("second scan");
     let message_a = genuinely_empty
@@ -7131,7 +7131,7 @@ fn a_refusal_caused_by_excluded_directories_alone_still_names_exclusion() {
 /// `true` and the same pattern claims it, moving it into
 /// `forgotten_by_exclusion` and mis-splitting the totals below.
 ///
-/// **A fifth file — a second plain `extras`, under `Kaguya-sama - Fan
+/// **A fifth file — a second plain `extras`, under `Kaguya-sama - Alt
 /// Translated` rather than at the root — pins the one mutation the fourth
 /// file cannot: `==` flipped to `!=`, inverting `is_dir` for every row
 /// rather than replacing it with one constant.** With only the fourth file
@@ -7163,7 +7163,7 @@ fn an_excluded_row_is_counted_apart_from_one_that_vanished() {
     // see the doc comment above for why one alone lets `==` → `!=` balance
     // out.
     std::fs::write(
-        tree.path().join("Kaguya-sama - Fan Translated/extras"),
+        tree.path().join("Kaguya-sama - Alt Translated/extras"),
         b"also not a directory",
     )
     .expect("write");
@@ -7182,7 +7182,7 @@ fn an_excluded_row_is_counted_apart_from_one_that_vanished() {
     // its two files — for one reason, and three rows go for the other.
     std::fs::remove_file(tree.path().join("notes.7z")).expect("rm");
     std::fs::remove_file(tree.path().join("extras")).expect("rm");
-    std::fs::remove_file(tree.path().join("Kaguya-sama - Fan Translated/extras")).expect("rm");
+    std::fs::remove_file(tree.path().join("Kaguya-sama - Alt Translated/extras")).expect("rm");
     let root = Root {
         exclude_globs: Some("extras/".to_string()),
         ..plain
@@ -7225,7 +7225,7 @@ fn a_directory_only_pattern_does_not_swallow_a_present_file_of_the_same_name() {
     // `an_excluded_row_is_counted_apart_from_one_that_vanished`, which are
     // deleted before their own excluding scan runs.
     std::fs::write(
-        tree.path().join("Kaguya-sama - Fan Translated/extras"),
+        tree.path().join("Kaguya-sama - Alt Translated/extras"),
         b"not a directory",
     )
     .expect("write");
@@ -7248,7 +7248,7 @@ fn a_directory_only_pattern_does_not_swallow_a_present_file_of_the_same_name() {
     let file_row: i64 = conn
         .query_row(
             "SELECT count(*) FROM scan_entry WHERE rel_path = \
-             'Kaguya-sama - Fan Translated/extras'",
+             'Kaguya-sama - Alt Translated/extras'",
             [],
             |r| r.get(0),
         )

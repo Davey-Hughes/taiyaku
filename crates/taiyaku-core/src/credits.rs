@@ -34,12 +34,12 @@ pub struct UnpairedRun {
     /// Does this run end on the member's last page?
     ///
     /// The only positional test that classifies. On `corpus/gotoubun-v01`'s
-    /// fan edition the first-index version is zero for four — what
+    /// alt edition the first-index version is zero for four — what
     /// accumulates at a member's start is front matter.
     ///
     /// That does not generalise: the known credit pages of `domestic-v01`'s
-    /// fan edition all sit at a member's *start*, where the last-index
-    /// version this field implements catches none. A scanlation group's own
+    /// alt edition all sit at a member's *start*, where the last-index
+    /// version this field implements catches none. A translation group's own
     /// front matter is *one* group's habit, not a property of the shape. See
     /// `taiyaku-cli/fixtures/credits/domestic-v01-en-fan.json`.
     pub at_member_end: bool,

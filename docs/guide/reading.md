@@ -43,8 +43,8 @@ TAIYAKU_STUMP_URL=https://stump.example TAIYAKU_STUMP_KEY=… \
   taiyaku serve corpus/gotoubun-v01/taiyaku.json --addr 0.0.0.0:8484
 ```
 
-English editions come from the Stump instance, raws from disk, resolved once
-at startup and cached beside the sidecar.
+English editions come from the Stump instance and Japanese editions from disk,
+resolved once at startup and cached beside the sidecar.
 
 ## Importing and exporting sidecars
 

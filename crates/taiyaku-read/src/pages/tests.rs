@@ -1463,7 +1463,7 @@ fn member_entry_matches_an_archive_entrys_name_case_insensitively() {
     assert_eq!(found, Some(b"comicinfo.xml".to_vec()));
 }
 
-/// The directory branch of `member_entry` — a fan edition stored as loose
+/// The directory branch of `member_entry` — an alt edition stored as loose
 /// files rather than a `.cbz` — must find the same named entry the
 /// archive branch does.
 #[test]

@@ -90,7 +90,7 @@ row would then have to handle both, and the interesting case (a book that later
 
 **It is also the answer to "better organization than Komga and Stump".** Those
 two have one book per file. A raw and its translation are two books with no
-relation expressible between them; a scanlation group and a publisher compete
+relation expressible between them; a translation group and a publisher compete
 for the same metadata field. Here they are two editions of one work, and §3's
 `credit` table attaches a person or a group to the **edition** rather than to
 the work.

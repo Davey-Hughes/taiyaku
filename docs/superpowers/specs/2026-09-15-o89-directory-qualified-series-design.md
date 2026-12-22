@@ -14,7 +14,7 @@ the curation machinery this hands work back to is
 ## 0. The gap in one paragraph
 
 Two releases of one volume become two members of one edition, and a reader
-opening volume 1 gets the fan translation followed by the official release as
+opening volume 1 gets the alt translation followed by the official release as
 a single page sequence. Measured over a real library on 2026-09-01 — 128
 series, 1,915 archives — at 25 works across three series: `[Oshi no Ko]` 12,
 `Death Note` 9, `Yu Yu Hakusho` 4. Re-measured against the database on
@@ -35,8 +35,8 @@ rules:
 ```
 
 **Rule 1 already reads the directory.** For
-`[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz` it captures
-`[Oshi no Ko] - Fan Translated`, which is the distinct series that would have
+`[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz` it captures
+`[Oshi no Ko] - Alt Translated`, which is the distinct series that would have
 kept these apart. Rule 4 then matches the filename, captures `[Oshi no Ko]`,
 and `Resolved::set` overwrites — *"a later rule overrides only the fields it
 actually sets"*, working exactly as designed. The qualifier is discarded by
@@ -132,7 +132,7 @@ member → series must show these and nothing else:
 
 | Directory | Members | Effect |
 | --- | --- | --- |
-| `[Oshi no Ko] - Fan Translated` | 13 | split from `[Oshi no Ko]` |
+| `[Oshi no Ko] - Alt Translated` | 13 | split from `[Oshi no Ko]` |
 | `Death Note (Colored Cabinet)` | 9 | split from `Death Note` |
 | `Yu Yu Hakusho - Colored (Colored Cabinet)` | 4 | split from `Yu Yu Hakusho` |
 | `Hunter × Hunter - Kurapika's Memories` | 1 | split from `Hunter × Hunter` |
@@ -147,7 +147,7 @@ about other entries, which `resolve` cannot, since it sees one path. That
 would move the logic into `derive` and make it a different design.
 
 `proposal` should gain `edition-of` rows for at least
-`[Oshi no Ko] - Fan Translated` and `Yu Yu Hakusho - Colored (Colored
+`[Oshi no Ko] - Alt Translated` and `Yu Yu Hakusho - Colored (Colored
 Cabinet)`. `raise_edition_of` matches a `sort_title` that is another series'
 title plus a `" - "` suffix, and these two now are. **`Death Note (Colored
 Cabinet)` is predicted *not* to be proposed**, because its qualifier is in
@@ -278,7 +278,7 @@ rather than assumed: on 2026-09-15 the library at
   (`Hunter × Hunter (Official Colored) `), equal strings, a string that is not
   a prefix at all (`Downloads` against `One Piece`), and the reverse direction.
 - The headline shapes through `resolve` with the seeded four rules:
-  `[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz` and
+  `[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz` and
   `Death Note (Colored Cabinet)/Death Note - v01 (Colored Cabinet).cbz` keep
   their directory's name, and `[Oshi no Ko]/[Oshi no Ko] - v01.cbz` does not
   change.

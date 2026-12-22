@@ -2,13 +2,13 @@
   "max_negative": 0.72,
   "gap": 0.15,
   "bar": 0.87,
-  "pair_a": "Volumes/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v10.cbz",
-  "pair_b": "Volumes/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v12.cbz",
+  "pair_a": "Volumes/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v10.cbz",
+  "pair_b": "Volumes/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v12.cbz",
   "long_paired": 144,
   "a_slots": 198,
   "b_slots": 200,
-  "pr1_dev_sha256": "0139c4d20930ce9e4cf09b65fc6856cc0ff7f64abe7c52efccd32640ac663686",
-  "pr1_held_out_sha256": "12ed327a2d268e2f5bdba2dfdb02b1b17d9bd2b4052302591daa0965ecf06827",
+  "pr1_dev_sha256": "fe3c99b937beceb435966ad94ec7dbcceb6e57e65ad558412b3969f319b09f87",
+  "pr1_held_out_sha256": "f9de483b1d0202c88c58bbe3a50679a4016ff4f6ff4fbab0dbf240f79b24ebac",
   "members_sha256": "c47969ff2d053505067263cd377b7d130d62c9c0f10fcb0b0819cb26c9f5a837",
   "pairs_sha256": "8dc791823f3a328b4019cfed5257ceb478b3c2d3a632387627dd8693b8d8c460"
 }

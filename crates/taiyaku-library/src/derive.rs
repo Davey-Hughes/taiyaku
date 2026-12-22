@@ -214,14 +214,14 @@ pub struct DeriveReport {
     /// fold is read anew from the names each derive, and a person who finds
     /// one wrong holds the chapters apart with a rule's literal `set_series`.
     pub folded_series: Vec<String>,
-    /// Entries left unread as Tachidesk's covers: a `thumbnails` directory
+    /// Entries left unread as Titletree's covers: a `thumbnails` directory
     /// beside a `mangas` one, and each entry beneath it
     /// ([`crate::rules::Resolved::unread_by`]). [`admit`] refuses them
     /// before anything hashes or sizes them, so none is a book.
     ///
     /// Counted for [`Self::suppressed`]'s reason: a directory of images that
     /// stops being a book with no number to say why reads as one lost.
-    pub tachidesk_thumbnails: usize,
+    pub titletree_thumbnails: usize,
     pub unreadable: Unreadable,
     /// Entries an ancestor spoke for — a volume split into chapter
     /// subdirectories contributes one member and three of these. See
@@ -2679,8 +2679,8 @@ fn claims_of(seen: &[Seen], unread: BTreeSet<String>) -> BTreeSet<String> {
 }
 
 /// Resolve one entry, or refuse it: unreadable bytes are counted and refused,
-/// and so is an entry a rule left unread, Tachidesk's covers
-/// ([`DeriveReport::tachidesk_thumbnails`]), before anything hashes or sizes
+/// and so is an entry a rule left unread, Titletree's covers
+/// ([`DeriveReport::titletree_thumbnails`]), before anything hashes or sizes
 /// it; its path goes into `unread`, which [`claims_of`] starts from. An entry
 /// no rule gave a series to is admitted in no series, so any other readable
 /// file reaches [`classify`], a member or counted.
@@ -2700,7 +2700,7 @@ fn admit(
     }
     let mut resolved = engine.resolve(root, shape, &entry.rel_path);
     if resolved.unread_by().is_some() {
-        report.tachidesk_thumbnails += 1;
+        report.titletree_thumbnails += 1;
         unread.insert(entry.rel_path);
         return None;
     }
@@ -2774,7 +2774,7 @@ fn holds_no_pages(entry: &Entry) -> bool {
 /// directory a library matching by content reaches (`matched`), the volume then
 /// only a hint. Even with matching off, extras and ranges stay in the entry, as
 /// a name alone cannot join them to a volume (design §4, Delivery 3), and so
-/// does a Tachidesk chapter no rule numbers
+/// does a Titletree chapter no rule numbers
 /// ([`crate::rules::Resolved::is_chapter`]): staged at its volume, unnumbered,
 /// it would be that volume's own file and join itself by name. Other chapters
 /// with a volume may join it by name ([`join_by_name`]).
@@ -6867,7 +6867,7 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
 }
 
 /// A loose chapter: an entry the rules read as a chapter, by a number or by
-/// Tachidesk's layout, that no volume holds and no entry above it claims.
+/// Titletree's layout, that no volume holds and no entry above it claims.
 /// Derive makes it a member of its series' chapter entry; the match pass
 /// matches it by content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7175,6 +7175,6 @@ pub(crate) use placement::tests::{
     beside_its_volume, copies_in_entry, copy_anchored, copy_pair, two_copies_of_v01, volume_pair,
 };
 #[cfg(test)]
-mod tachidesk_tests;
-#[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod titletree_tests;

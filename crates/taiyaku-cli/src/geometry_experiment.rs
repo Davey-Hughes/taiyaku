@@ -85,7 +85,7 @@ const VOLUMES: [&str; 12] = [
 /// The one edition pair every volume has.
 ///
 /// `raw-mono` against `en-mono` is the only pairing present in all twelve —
-/// the colour and fan editions exist for four volumes between them. Measuring
+/// the colour and alt editions exist for four volumes between them. Measuring
 /// the pair that exists everywhere is what makes the twelve rows comparable;
 /// the alternative, measuring whatever each volume happened to carry, would
 /// have confounded series with edition pair, which `notes.md`'s "the floor is
@@ -532,7 +532,7 @@ fn eligible(
 /// Evenly spaced rather than the first `count`: the front of a volume is colour
 /// inserts, a title page and a table of contents, which is the least
 /// representative stretch of any manga volume and the one most likely to differ
-/// in framing between a raw and a licensed release.
+/// in framing between a Japanese edition and an English one.
 fn spread_sample<T: Copy>(items: &[T], count: usize) -> Vec<T> {
     if items.len() <= count {
         return items.to_vec();

@@ -102,7 +102,7 @@ pub(super) const VOLUMES: &[&str] = &[
     "Volumes/One-Punch Man/One-Punch Man - v32 (2025).cbz",
     "Volumes/One-Punch Man/One-Punch Man - v33 (2026).cbz",
     "Volumes/[Oshi no Ko]/[Oshi no Ko] - v12 (2025).cbz",
-    "Volumes/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v13.cbz",
+    "Volumes/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v13.cbz",
     "Raw/[Oshi no Ko]/Oshinoko v13",
     "Raw/[Oshi no Ko]/Oshinoko v13A",
     "Volumes/Kobayashi-san Chi no Meidoragon/Kobayashi-san Chi no Meidoragon - v16 (2025).cbz",

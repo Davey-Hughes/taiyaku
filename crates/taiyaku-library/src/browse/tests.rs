@@ -2672,27 +2672,27 @@ fn access_every_counts_the_alignment_as_it_always_did() {
 /// again: one work keeps an edition under each library (O191's shape).
 fn raw_in_a_library_of_its_own(library: &Library, raw_root: i64) -> i64 {
     let conn = library.conn();
-    conn.execute("INSERT INTO library (name) VALUES ('Raws')", [])
+    conn.execute("INSERT INTO library (name) VALUES ('Originals')", [])
         .expect("a second library");
-    let raws = conn.last_insert_rowid();
+    let originals = conn.last_insert_rowid();
     conn.execute(
         "UPDATE library_root SET library_id = ?1 WHERE root_id = ?2",
-        [raws, raw_root],
+        [originals, raw_root],
     )
     .expect("files the raw directory under it");
-    raws
+    originals
 }
 
 /// **A library narrowing reaches the `aligned` count, not only `works`,
 /// `editions` and `unread`.**
 ///
-/// With the raw directory in `Raws` ([`raw_in_a_library_of_its_own`]), the one
-/// work holds its `en` edition in the English directory's library and its `raw`
-/// edition in `Raws`. Narrowed to the English directory's library, the work
-/// survives on its English edition and the `en`↔`raw` pair, whose other side
-/// is in `Raws`, is counted by nobody: a tile drawing `⇄ 1` beside
-/// `editions: 1` would claim a pair it shows half of. The `None` call is the
-/// contrast: nothing changes between the two but that argument.
+/// With the raw directory in `Originals` ([`raw_in_a_library_of_its_own`]), the
+/// one work holds its `en` edition in the English directory's library and its
+/// `raw` edition in `Originals`. Narrowed to the English directory's library,
+/// the work survives on its English edition and the `en`↔`raw` pair, whose
+/// other side is in `Originals`, is counted by nobody: a tile drawing `⇄ 1`
+/// beside `editions: 1` would claim a pair it shows half of. The `None` call is
+/// the contrast: nothing changes between the two but that argument.
 #[test]
 fn a_library_narrows_the_aligned_count_and_not_only_the_other_three() {
     let (library, en_id, raw_id, _en_dir, _raw_dir) = two_root_library();
@@ -4191,23 +4191,23 @@ fn assert_each_edition_card_names_its_page_zero(library: &Library, works: usize,
 /// them: the narrowing's rule for every count on the row.
 ///
 /// The one work keeps `en` under the English directory's library and `raw`
-/// under `Raws`, so the unnarrowed grid's cover is `en`, by key, and the one
-/// narrowed to `Raws` is `raw`.
+/// under `Originals`, so the unnarrowed grid's cover is `en`, by key, and the
+/// one narrowed to `Originals` is `raw`.
 #[test]
 fn a_grid_narrowed_to_a_library_takes_the_cover_its_directories_show() {
     let (library, _en_id, raw_id, _en, _raw) = two_root_library();
-    let raws = raw_in_a_library_of_its_own(&library, raw_id);
+    let originals = raw_in_a_library_of_its_own(&library, raw_id);
     let conn = library.conn();
     let series_id = the_series(&conn);
     let work_id = work_of_volume(&conn, 1.0);
 
     assert_grid_covers(&conn, &Access::Every, &[(series_id, Some((work_id, "en")))]);
-    let narrowed = series(&conn, &Access::Every, 1, Some(raws)).expect("lists series");
-    assert_eq!(narrowed.len(), 1, "the series is in Raws too");
+    let narrowed = series(&conn, &Access::Every, 1, Some(originals)).expect("lists series");
+    assert_eq!(narrowed.len(), 1, "the series is in Originals too");
     assert_eq!(
         narrowed[0].cover,
         cover_work(&conn, &Access::roots(vec![raw_id]), series_id).expect("reads the cover"),
-        "the cover an account granted only Raws' directory is given"
+        "the cover an account granted only Originals' directory is given"
     );
     assert_eq!(
         narrowed[0]
@@ -8273,7 +8273,7 @@ fn a_group_with_no_visible_library_narrows_to_nothing() {
         &serde_json::json!({
             "revision": 1,
             "items": [
-                {"kind": "group", "id": GROUP, "name": "Raws", "libraries": [80]},
+                {"kind": "group", "id": GROUP, "name": "Originals", "libraries": [80]},
                 {"kind": "group", "id": 6, "name": "Empty", "libraries": []},
                 {"kind": "library", "id": 70},
             ],

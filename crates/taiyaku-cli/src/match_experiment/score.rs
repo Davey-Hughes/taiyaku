@@ -172,7 +172,7 @@ pub(super) fn in_gates(rule: Rule, a: &Member, b: &Member, f: &PairFeatures) -> 
 }
 
 /// The sub-class a pair's positives are reported under: for volumes by
-/// edition, a copy before a fan or colour edition before raw against EN;
+/// edition, a copy before an alt or colour edition before raw against EN;
 /// for chapters A's series, an issue being the comics; packs as one.
 pub(super) fn sub_class(rule: Rule, label: Label, a: &Member, b: &Member) -> String {
     match rule {

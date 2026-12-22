@@ -28,11 +28,11 @@
           "at_bar": 1,
           "of": 1
         },
-        "scanlation in raw": {
+        "translation in raw": {
           "at_bar": 1104,
           "of": 2342
         },
-        "scanlation in volume": {
+        "translation in volume": {
           "at_bar": 789,
           "of": 1291
         }
@@ -45,7 +45,7 @@
     "copy": {
       "wrong_at_bar": 0,
       "shares": {
-        "mossyharbour+scanlation": {
+        "mossyharbour+translation": {
           "at_bar": 50,
           "of": 51
         },
@@ -53,7 +53,7 @@
           "at_bar": 59,
           "of": 70
         },
-        "mangaplus+scanlation": {
+        "mangaplus+translation": {
           "at_bar": 20,
           "of": 20
         },
@@ -61,11 +61,11 @@
           "at_bar": 21,
           "of": 22
         },
-        "official+scanlation": {
+        "official+translation": {
           "at_bar": 24,
           "of": 24
         },
-        "scanlation+scanlation": {
+        "translation+translation": {
           "at_bar": 35,
           "of": 35
         }

@@ -248,7 +248,7 @@ Spec §5 decisions 1, 5 and 6, and "Where", O58. Survey §O58.
   - `a_write_to_a_hidden_work_is_refused_before_its_own_checks_are_made`: `writes_that_fail_their_own_checks`' two truth cases go.
 - `a_truth_write_keeps_the_entry_of_an_edition_the_account_cannot_see`: the read half stays. Each `PUT` now expects 403 `this route is an administrator's` and the store unchanged.
 - In `mod narrowing`:
-  - `a_truth_write_manga_read_before_it_was_granted_kids_is_refused`, `manga_alones_truth_write_keeps_raws_entry` and `a_truth_write_changing_raw_as_manga_alone_is_refused` are void.
+  - `a_truth_write_manga_read_before_it_was_granted_kids_is_refused`, the test that Manga alone's truth write keeps the `raw` entry, and `a_truth_write_changing_raw_as_manga_alone_is_refused` are void.
   - `manga_alone_reads_truth_for_en_alone_under_its_numberings_etag` stays.
 
 - [ ] **Step 1: Copy the plan in.** As in Files.

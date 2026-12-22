@@ -206,19 +206,19 @@ pub(super) fn is_omnibus_name(dir_and_file: &str) -> bool   // (?i)kanzenban|per
 | `Volumes/Bisque Doll de Chu ♡` | bisque-de-chu / bisque | |
 | `Volumes/Sono Bisuku Doru wa Koi o Suru` | bisque | |
 | `Volumes/Sono Bisuku Doru wa Koi o Suru (Semi-Colored)` | bisque | en-colour |
-| `Chapters/Sono Bisque Doll wa Koi wo Suru - Fan Translated` | bisque | |
-| `Volumes/Bocchi the Rock!`, `Chapters/Bocchi the Rock! - Fan Translated` | bocchi | |
+| `Chapters/Sono Bisque Doll wa Koi wo Suru - Alt Translated` | bisque | |
+| `Volumes/Bocchi the Rock!`, `Chapters/Bocchi the Rock! - Alt Translated` | bocchi | |
 | `Volumes/Bocchi the Rock! - Anthology Comic` | bocchi-anthology / bocchi | |
 | `Volumes/Bocchi the Rock! - Gaiden - Hiroi Kikuri no Fukazake Nikki` | bocchi-gaiden / bocchi | |
 | `Volumes/Chainsaw Man` (+ ` - Digital Colored Comics`) | chainsaw-man | en (en-colour) |
 | `Volumes/Death Note` (+ ` (Colored Cabinet)`) | death-note | en (en-colour) |
-| `Volumes/Dungeon Meshi`, `Chapters/Dungeon Meshi - Fan Translated` | dungeon-meshi | |
-| `Volumes/Go-Toubun no Hanayome`, `Raw/Go-Toubun no Hanayome`, `Chapters/Go-Toubun no Hanayome - Fan Translated` | go-toubun | en / raw / ch |
+| `Volumes/Dungeon Meshi`, `Chapters/Dungeon Meshi - Alt Translated` | dungeon-meshi | |
+| `Volumes/Go-Toubun no Hanayome`, `Raw/Go-Toubun no Hanayome`, `Chapters/Go-Toubun no Hanayome - Alt Translated` | go-toubun | en / raw / ch |
 | `Volumes/Go-Toubun no Hanayome - Full Color Edition`, `Raw/Go-Toubun no Hanayome - Full Color` | go-toubun | en-colour / raw-colour |
-| `Volumes/Kaguya-sama … Zunosen`, `Raw/Kaguya-sama …`, `Chapters/Kaguya-sama … - Fan Translated` | kaguya | en / raw (`color` in a raw name → raw-colour) / ch |
+| `Volumes/Kaguya-sama … Zunosen`, `Raw/Kaguya-sama …`, `Chapters/Kaguya-sama … - Alt Translated` | kaguya | en / raw (`color` in a raw name → raw-colour) / ch |
 | `Volumes/Kaguya-sama … - Full Color` | kaguya | en-colour |
 | `Volumes/Kaguya-sama … - Official Doujin` | kaguya-doujin / kaguya | |
-| `Volumes/Kobayashi-san Chi no Meidoragon`, `Raw/Kobayashi-san Chi no Meidoragon`, `Chapters/Kobayashi-san cno Meidoragon - Fan Translated` | kobayashi | |
+| `Volumes/Kobayashi-san Chi no Meidoragon`, `Raw/Kobayashi-san Chi no Meidoragon`, `Chapters/Kobayashi-san cno Meidoragon - Alt Translated` | kobayashi | |
 | `Volumes/Kobayashi-san … - Lucoa wa Boku no xx Desu`, `… - Okomori Gurashi no Fafnir` | kobayashi-lucoa, kobayashi-fafnir / kobayashi | |
 | `Volumes/Megami no Cafe Terrace`, `Chapters/Megami Cafe no Terrace` | megami | |
 | `Volumes/Monster`, `Raw/Monster` | monster | |
@@ -227,8 +227,8 @@ pub(super) fn is_omnibus_name(dir_and_file: &str) -> bool   // (?i)kanzenban|per
 | `Volumes/One Piece`, `Chapters/One Piece` | one-piece | |
 | `Volumes/One Piece - Cover Stories - Digital Colored Comics` | one-piece-cover-stories / one-piece | en-colour, extra |
 | `Volumes/One-Punch Man`, `Chapters/One Punch Man` | one-punch-man | |
-| `Volumes/[Oshi no Ko]`, `Raw/[Oshi no Ko]`, `Chapters/[Oshi no Ko] - Fan Translated` | oshi-no-ko | |
-| `Volumes/[Oshi no Ko] - Fan Translated` | oshi-no-ko | en-fan, volume |
+| `Volumes/[Oshi no Ko]`, `Raw/[Oshi no Ko]`, `Chapters/[Oshi no Ko] - Alt Translated` | oshi-no-ko | |
+| `Volumes/[Oshi no Ko] - Alt Translated` | oshi-no-ko | en-fan, volume |
 | `Volumes/The Legend of Zelda - Twilight Princess`, `Raw/Zelda no Densetsu - Twilight Princess` | zelda-tp | |
 | `Volumes/Uzumaki (Deluxe Edition 3-in-1)` | uzumaki | omnibus |
 | `Volumes/Shingeki no Kyojin - Kui Naki Sentaku (Complete Color Edition)` | aot-kui-naki | en-colour |
@@ -284,7 +284,7 @@ pub(super) fn pairing_sheet(library: &Path, out: &Path, pairs: &[SheetPair]) -> 
 **Volumes whose printed contents settle chapter truth** (`truth = "contents:<path>"`). For a "past the last volume" series, go backwards from its last held volume until the directory's lowest chapter number is covered:
 - `go-toubun` EN v01–v14; `dungeon-meshi` EN v01–v14; `bisque` EN v01–v14
 - `one-piece` EN v111 and back; `megami` EN v16 and back; `one-punch-man` EN v33 and back
-- `oshi-no-ko`: EN v12, `[Oshi no Ko] - Fan Translated` v13, raw `Oshinoko v13` and `v13A`
+- `oshi-no-ko`: EN v12, `[Oshi no Ko] - Alt Translated` v13, raw `Oshinoko v13` and `v13A`
 - `kobayashi`: EN v16, raw v16 and v17; `bocchi`: EN v06 and v07
 - Comics: each collected edition's indicia (`truth = "indicia:<path>"`, `issues` list)
 
@@ -318,7 +318,7 @@ The pre-registration states exactly these items, in prose, each with its value:
 2. **Orientation and slots:** A is the side with fewer slots (ties: the lexically smaller path). Spreads are split per member as `align` does (`cached_edition`), right-to-left except comics.
 3. **Features** (all reported): verdict, separation, margin, average run, paired/|A|, and long_paired (slots in paired runs of at least 4). Two scores are computed from them: **V = long_paired / max(|A|, |B|)**, which is low unless both sides are mostly covered by long runs, and **C = (long_paired/|A|) × (long_paired/span_B)**, which is the chapter-in-volume test defined in advance: A's long runs must land in one stretch of B about A's own length.
 4. **Rules:**
-   - **Volume rule** on V: positives are the same volume (editions, colour and fan variants, copies). Negatives are every other labelled pair except omnibus pairs.
+   - **Volume rule** on V: positives are the same volume (editions, colour and alt variants, copies). Negatives are every other labelled pair except omnibus pairs.
    - **Chapter rule** on C: chapters and issues of at least 8 slots. A chapter under 8 slots is never automatic (a short side always aligns, `docs/notes.md:1904-1916`).
    - **Pack rule** on C: volume against pack.
    - **Omnibus:** reported only, and names decide (ruling 5). The check is that `is_omnibus_name` marks every omnibus member and no other.
@@ -455,7 +455,7 @@ It asserts that at least 80% of the sample is present and fingerprinted.
 ## Self-review
 
 - **Spec coverage:**
-  - Delivery 1's classes are covered by Task 2's labels and explicit pairs: raw↔EN, chapter↔volume, copy↔copy, pack↔volumes, N↔N±1, chapter↔neighbour, other series, Cover Stories, comics. The colour and fan variants are added.
+  - Delivery 1's classes are covered by Task 2's labels and explicit pairs: raw↔EN, chapter↔volume, copy↔copy, pack↔volumes, N↔N±1, chapter↔neighbour, other series, Cover Stories, comics. The colour and alt variants are added.
   - "Write the decision rule down before running it" is Task 4; "Time fingerprinting on the NAS in a release build" is Task 8.
   - The result (the score, the bar, whether chapters go automatic) is Task 9 Step 1.
   - §3's knowns are honoured: margin alone is not the score; run structure is (long runs); chapters get their own test (C); N±1 is measured.

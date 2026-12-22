@@ -700,7 +700,7 @@ fn a_proposal_across_a_moved_dir_still_exists() {
         &dir.path().join("b"),
         "A",
         None,
-        &[("Sousou no Frieren - Fan Translated", "v01", 3)],
+        &[("Sousou no Frieren - Alt Translated", "v01", 3)],
     );
     scanned(&conn);
     crate::proposals::raise(&conn).expect("raises");

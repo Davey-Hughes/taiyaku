@@ -2545,9 +2545,9 @@ fn align(args: &[String]) -> Result<(), String> {
 
     let variant = Variant::selected()?;
     // Cut joined spreads in half on BOTH sides before solving. Which edition
-    // joins a spread is not fixed - raws split them and English releases join
-    // them here, but the colour editions join them too, so the same pair read
-    // the other way round puts the spreads on the other side.
+    // joins a spread is not fixed - originals split them and English releases
+    // join them here, but the colour editions join them too, so the same pair
+    // read the other way round puts the spreads on the other side.
     let direction = reading_direction(args);
     let started = std::time::Instant::now();
     let a = cached_edition(&cache_root, &a_members, direction, variant)?;
@@ -2612,7 +2612,7 @@ enum Pairing {
 /// What one slot's pairing is, for the tally under the table.
 ///
 /// A pairing counts as involving a spread if *either* side is a half. The two
-/// are not symmetric in the data — raws split spreads and English releases
+/// are not symmetric in the data — originals split spreads and English releases
 /// join them, and the colour editions join them too — so which side is halved
 /// depends on which way round the pair was given, and a rule naming one side
 /// would report the same pairing differently in each direction.

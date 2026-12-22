@@ -97,7 +97,7 @@ fn fixture_doc(n: u32, sha: &str) -> taiyaku_core::Sidecar {
     fixture_doc_reading(n, sha, "rtl")
 }
 
-/// `fixture_doc` with the reading direction of the caller's choosing — a fan
+/// `fixture_doc` with the reading direction of the caller's choosing — an alt
 /// translation flipped to read left-to-right is ordinary, and the bridge row's
 /// own `reading` column is the one place this crate has to write it down.
 fn fixture_doc_reading(n: u32, sha: &str, reading: &str) -> taiyaku_core::Sidecar {

@@ -51,13 +51,13 @@ below is not mistaken for the whole.** Borrowing is concentrated:
 
 | reading | borrowed |
 | --- | ---: |
-| a fan translation (`en-fan` as authority) | 13.42%–21.67% |
+| an alt translation (`en-fan` as authority) | 13.42%–21.67% |
 | an official edition against another | 0.45%–4.46% |
 
 The worst pair is `gotoubun-v01`, `en-fan → en-mono`: **52 of 240 positions,
 21.67%** — roughly one in five. The asymmetry is the point: `en-fan → en-mono`
 is 21.67% while `raw-mono → en-fan` is 2.56%, because the authority defines the
-slot space and the fan release carries 240 slots against the official volume's
+slot space and the alt release carries 240 slots against the official volume's
 194.
 
 **Zero gaps survived**, which confirms on real material what `borrow.ts`
@@ -103,7 +103,7 @@ are in the two three-edition volumes.
 | 4 or more | 12 |
 | **longest** | **43** |
 
-The 43-slot run is `gotoubun-v01`, `en-fan → en-mono`. The fan release ships a
+The 43-slot run is `gotoubun-v01`, `en-fan → en-mono`. The alt release ships a
 44-page `c000` member the official volume has no counterpart for; the run and
 that member are not asserted to be the same thing, since spreads split into
 slots, but the run is that chapter.
@@ -132,7 +132,7 @@ Against that it costs the `Gap` view, which names the missing edition and page
 in a sentence and puts both escapes on screen.
 
 **What the reader actually saw, stated as the trace rather than as a
-principle.** Reading `en-fan` at a fan-only page, `authority = viewing =
+principle.** Reading `en-fan` at an alt-only page, `authority = viewing =
 en-fan`. Press `Space` to see the official edition: `swap` leaves the authority
 alone, so `viewing = en-mono`, `authority = en-fan`. `en-mono` has no
 counterpart — `gap`. `lenderFor` tries `raw-mono`, which has none either,
@@ -327,7 +327,7 @@ directories and could be built into a five-edition sidecar to find out; that is
 a measurement, not a fix, and it is not part of this work.
 
 **Pages that exist only in a non-authority edition remain unreachable**, and
-this design does not change that. Reading `en-mono`, the fan release's extra
+this design does not change that. Reading `en-mono`, the alt release's extra
 pages have no `en-mono` slot to stand on, so no arrow and no borrow reaches
 them; making them the authority is the only route. Noted because it was raised
 while brainstorming and could easily be mistaken for something Fix B addresses.

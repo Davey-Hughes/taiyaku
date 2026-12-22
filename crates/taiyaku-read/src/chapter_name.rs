@@ -44,7 +44,7 @@ impl ChapterName {
 /// The first chapter marker gives the number and the first volume marker the
 /// hint, each wherever it stands, since `Chapter 8 - Volume 2` and
 /// `Vol.18 Ch.170.5` put them in either order. Bare digits are never a
-/// number: in `(1v0k)` or `(2020)` they name a scanlator or a year.
+/// number: in `(1v0k)` or `(2020)` they name a translator or a year.
 #[must_use]
 pub fn read_chapter_name(file_name: &str) -> ChapterName {
     read_chapter_name_from(file_name, 0)
@@ -147,7 +147,7 @@ enum Marked<'a> {
 }
 
 /// One kind of marker. Words match in any case; the letter tokens match in
-/// lower case only, so a scanlator such as `C9 Scans` is no chapter.
+/// lower case only, so a translator such as `C9 Scans` is no chapter.
 struct Markers {
     words: [&'static str; 2],
     tokens: &'static [&'static str],

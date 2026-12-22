@@ -14,10 +14,10 @@ fn reading(
     }
 }
 
-/// The letter tokens match in lower case only, so a scanlator called `C9`
+/// The letter tokens match in lower case only, so a translator called `C9`
 /// numbers nothing and the `Ch.` after it gives the chapter.
 #[test]
-fn a_scanlator_named_c9_is_no_chapter_marker() {
+fn a_translator_named_c9_is_no_chapter_marker() {
     assert_eq!(
         read_chapter_name("C9 Scans_Ch. 12.cbz"),
         reading(Some(12.0), false, None, None)
@@ -66,7 +66,7 @@ fn the_volume_marker_hints_on_either_side() {
     );
 }
 
-/// Bare digits name a year or a scanlator, and parentheses hide a marker too:
+/// Bare digits name a year or a translator, and parentheses hide a marker too:
 /// `(v2)` names no volume.
 #[test]
 fn digits_in_parentheses_are_no_number() {

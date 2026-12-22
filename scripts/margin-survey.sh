@@ -82,7 +82,7 @@ row needle "jump-2021-24-to-op-v105" corpus/incoming/needles/op-jump-2021-24 -- 
 row needle "jump-2021-31-to-op-v105" corpus/incoming/needles/op-jump-2021-31 -- corpus/incoming/onepiece/op-raw-v105
 
 # --- subset: also a short A against a long B that must end up refused, but
-# --- not a needle. Kaguya volume 1 is chapters c1-c10, so this fan chapter
+# --- not a needle. Kaguya volume 1 is chapters c1-c10, so this alt chapter
 # --- is a genuine piece of the raw volume rather than unrelated material
 # --- offered a lot of candidates, and its margin is real signal rather than
 # --- the noise a needle contributes. Surveyed anyway because a partial

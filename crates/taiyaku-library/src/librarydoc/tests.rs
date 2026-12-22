@@ -1298,7 +1298,7 @@ fn of_is_empty_for_a_work_nothing_has_been_applied_to() {
 /// `alt` titles, `official` and `fan` editions, the `author`/`translator`/
 /// `group`/`publisher` credit roles, and the `comicinfo`/`filename` chapter
 /// sources. Each is a real value `apply`/`of` must carry faithfully, not
-/// filler — a document naming a translator or a fan edition is ordinary.
+/// filler — a document naming a translator or an alt edition is ordinary.
 #[test]
 fn every_remaining_closed_set_variant_round_trips_through_the_database() {
     let library = Library::open_in_memory().expect("library");
@@ -1483,7 +1483,7 @@ fn an_invalid_stored_edition_kind_is_refused() {
     conn.execute(
         // `kind_hand`: `of` projects provenance, not the effective column
         // (O80, migration 011).
-        "UPDATE edition SET kind_hand = 'bootleg' WHERE work_id = ?1",
+        "UPDATE edition SET kind_hand = 'bonus' WHERE work_id = ?1",
         [work_id],
     )
     .expect("edition");

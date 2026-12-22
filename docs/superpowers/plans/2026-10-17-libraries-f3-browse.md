@@ -711,17 +711,17 @@ These pass a **root** id where a library id now goes, on `main` at
   /// again: one work keeps an edition under each library (O191's shape).
   fn raw_in_a_library_of_its_own(library: &Library, raw_root: i64) -> i64 {
       let conn = library.conn();
-      conn.execute("INSERT INTO library (name) VALUES ('Raws')", [])
+      conn.execute("INSERT INTO library (name) VALUES ('Originals')", [])
           .expect("a second library");
-      let raws = conn.last_insert_rowid();
-      conn.execute("UPDATE root SET library_id = ?1 WHERE id = ?2", [raws, raw_root])
+      let originals = conn.last_insert_rowid();
+      conn.execute("UPDATE root SET library_id = ?1 WHERE id = ?2", [originals, raw_root])
           .expect("files the raw folder under it");
-      raws
+      originals
   }
   ```
 
   `a_library_narrows_the_aligned_count_and_not_only_the_other_three`: with
-  the pair aligned and the raw folder in `Raws`, `series(&conn, &[], 1,
+  the pair aligned and the raw folder in `Originals`, `series(&conn, &[], 1,
   Some(<the English folder's library>))` answers `works 1, editions 1,
   aligned 0`, and `None` answers `editions 2, aligned 1`.
   `a_library_keeps_a_pair_whose_two_editions_are_both_in_it`: no split; the

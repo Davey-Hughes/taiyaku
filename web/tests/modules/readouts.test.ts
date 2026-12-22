@@ -88,15 +88,15 @@ describe('chapterLine', () => {
     expect(chapterLine(undefined)).toBe('no chapter edition')
   })
 
-  it('extracts the chapter code from a real fan-scan filename, dots and all', () => {
-    // The corpus's own en-fan member path: a group tag, a title, and the
-    // chapter code, dash-separated — and c005.5's own dot must survive
-    // stripping only the trailing .cbz, not the first dot it meets.
+  it('extracts a dotted chapter code from after the last dash of a filename', () => {
+    // A directory, a title, a label and the chapter code, dash-separated —
+    // and c005.5's own dot must survive stripping only the trailing .cbz, not
+    // the first dot it meets.
     expect(
       chapterLine({
         member: 6,
         of: 7,
-        path: 'en-fan/Go-Toubun no Hanayome - Fan Translated - c005.5.cbz',
+        path: 'en-fan/Lanterns of Quillmere - Alt Translated - c005.5.cbz',
       }),
     ).toBe('c005.5 · 7 of 7')
   })

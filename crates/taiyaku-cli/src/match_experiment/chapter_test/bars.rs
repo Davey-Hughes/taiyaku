@@ -192,7 +192,7 @@ fn scored_pairs(
 
 /// The verdicts on dev pairs, in the file's order; each must name a pair the
 /// dev scores hold, once.
-fn dev_verdicts(
+pub(super) fn dev_verdicts(
     m: &Manifest,
     at: &HashMap<&str, usize>,
     pairs: &[(usize, usize)],

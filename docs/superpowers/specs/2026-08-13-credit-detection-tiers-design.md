@@ -47,7 +47,7 @@ implemented.
 
 `notes.md`'s candidate table holds one false positive: Kaguya page 212, `c10`
 local 19 of 20, a full-colour magazine announcement — the publisher's own
-matter, not the scanlation group's.
+matter, not the translation group's.
 
 **It is structurally identical to a true positive.** It is unpaired for exactly
 the reason a real credits page is unpaired: `raw-mono` is a tankōbon scan and
@@ -79,11 +79,11 @@ the rule second.
 
 ## 2. The material, surveyed 2026-08-13
 
-`/mnt/nasshare/nfs/media 1` holds **14 directories named "Fan Translated",
+`/mnt/nasshare/nfs/media 1` holds **14 directories named "Alt Translated",
 1,924 `.cbz` between them**. Counted on this machine; the table below records
 what each can contribute and why several contribute nothing.
 
-| Series | Fan packaging | Starts at | Counterpart | Use |
+| Series | Alt packaging | Starts at | Counterpart | Use |
 | ------ | ------------- | --------- | ----------- | --- |
 | Kobayashi | chapters, `v1`–`v16` markers | v1 c1 | raw, in corpus | wave 1 ×3 |
 | Kaguya-sama wa | chapters, `v1`–`v28` markers | v1 c1 | raw, in corpus | wave 1 ×2 |
@@ -100,7 +100,7 @@ what each can contribute and why several contribute nothing.
 | Mahou Shoujo ni Akogarete | **volumes** `v01`–`v12` | v01 | official EN | excluded — §9 |
 | Kaguya-sama wo Kataritai | chapters, `v01` markers | v01 c001 | **none** | unalignable |
 
-**Scope is 14 fan editions**, against the two the current number rests on.
+**Scope is 14 alt editions**, against the two the current number rests on.
 
 **Two of the fourteen candidates were dropped for want of a counterpart, and
 one of them was dropped late.** Kaguya-sama wo Kataritai has neither a raw nor
@@ -123,7 +123,7 @@ printing no credits at all holds across volumes of one series, which is a thing
 the current sample asserts from one volume.
 
 **Wave 2 — three editions, three new groups, one convention change.** Dungeon
-Meshi, Frieren and Domestic na Kanojo v01, each fan against
+Meshi, Frieren and Domestic na Kanojo v01, each an alt edition against
 *official English* rather than a raw. The corpus has never used an official
 edition as an alignment hub. `credits` itself is indifferent — it passes no
 `--against` and lets the sidecar's hub decide — but `corpus/README.md`'s layout
@@ -138,12 +138,12 @@ reader.
 
 ### What the Oshi no Ko volumes are for, and the correction that got them in
 
-This design initially excluded `Manga/[Oshi no Ko] - Fan Translated` on the
-grounds that it was not a scanlation: its pages carry
+This design initially excluded `Manga/[Oshi no Ko] - Alt Translated` on the
+grounds that it was not a translation group's work: its pages carry
 `[web] [MANGA Plus by Shueisha Inc.] [Oyv]`. That reading was wrong. The tag
 names the **source of the raw** — the Japanese web release — not the
 translator; `Oyv` is the group, and `[raw-d]`/`[edited]` are its own marks. It
-is a fan translation, and the edition carries **no credit pages at all, only
+is an alt translation, and the edition carries **no credit pages at all, only
 small credit notes set onto existing pages**.
 
 That makes it the most useful negative material available, and it lands three
@@ -152,8 +152,8 @@ tests in one file:
 1. **A precision test at the rule's highest-risk position.** Each volume is a
    single member, so signal 1 can fire at most once — on a run at the volume's
    final index. Page counts measured on this machine: raw-mono holds 223, 197
-   and 201 files for v01/v03/v08 against the fan volumes' 219, 195 and 195
-   pages. The fan volume plausibly ends on a page the raw lacks. One candidate
+   and 201 files for v01/v03/v08 against the alt volumes' 219, 195 and 195
+   pages. The alt volume plausibly ends on a page the raw lacks. One candidate
    per edition, and every one of them a false positive if it appears.
 2. **The volume-packaging case** of §5, on material with a raw already present.
 3. **Ground truth for a credits-as-a-note edition**, which is the shape §9
@@ -169,8 +169,8 @@ place as the candidate generator.
 new.** This is the design's one real bet. Kaguya's table rejects page 7 as a
 "colour chapter opener", page 105 as a "colour chapter title page", and page
 212 — the false positive — as "the publisher's **colour** announcement". In a
-monochrome scanlation, colour marks publisher and magazine matter, while a
-scanlation group's own card is near-universally greyscale. The three Go-Toubun
+monochrome alt edition, colour marks publisher and magazine matter, while a
+translation group's own card is near-universally greyscale. The three Go-Toubun
 donation cards are near-black; the `c005` staff page is a greyscale meme panel.
 
 This supersedes the luminance-and-variance idea the conversation opened with.
@@ -200,9 +200,9 @@ over the chapter-to-volume mapping for free, which is what makes wave 1's
 ingest mechanical.
 
 **Filename role tags — rejected as a signal.** Oyv tags `[Cover]` and `[ToC]`
-in every entry name. Both corpus fan editions use bare numerics — `048.jpg` on
+in every entry name. Both corpus alt editions use bare numerics — `048.jpg` on
 Go-Toubun, `02.png` on Kaguya — checked on this machine. It is one group's
-convention, not a property of fan editions, and nothing should be built on it.
+convention, not a property of alt editions, and nothing should be built on it.
 Whether Oyv tags anything credit-like is worth one look during wave 1 ingest
 and nothing more.
 
@@ -242,7 +242,7 @@ the list for after the widened survey, if shape-plus-colour is shown to fail.
 
 ## 5. Volume-packaged editions get a verdict, not silence
 
-When a fan edition ships one archive per volume, signal 1 has exactly one
+When an alt edition ships one archive per volume, signal 1 has exactly one
 position it can fire on and signal 2 has no sibling member to compare against.
 The rule is structurally blind, and today it would report no credits in a way
 indistinguishable from having found none.
@@ -252,7 +252,7 @@ skip tier is **empty** rather than holding one uncorroborated candidate.
 
 This follows the no-silent-caps discipline the repository already applies to
 surveys, and with `skip` on by default it is the difference between a reader
-losing a page and a reader keeping one. Two of the fourteen fan editions on the
+losing a page and a reader keeping one. Two of the fourteen alt editions on the
 server are packaged this way, so it is not a hypothetical branch.
 
 ## 6. The sidecar, and the reader
@@ -314,11 +314,11 @@ mistaken for an oversight.
 not in their filenames. Wave 1 and 2 already take the sample from 2 editions to
 15; this is deferred, not refused.
 
-**Maoujou de Oyasumi and the chapter-level Oshi no Ko.** Fan coverage starts at
+**Maoujou de Oyasumi and the chapter-level Oshi no Ko.** Alt coverage starts at
 c378 and c131, with no counterpart volume in the corpus.
 
 **Mahou Shoujo ni Akogarete.** Volume-packaged with no raw. It would exercise
-§5 and nothing else, and the Oshi no Ko volumes already do that against raws
+§5 and nothing else, and the Oshi no Ko volumes already do that against originals
 that exist.
 
 **Credits typeset onto a story page**, and **a credits page the solver paired**
@@ -336,10 +336,10 @@ tier falls back to dhash recurrence alone and the design is materially weaker.
 The script passes no `--against`, so it should follow whatever hub the sidecar
 names, but this has not been run.
 
-**Whether the Oshi no Ko fan volumes align cleanly against the corpus raws.**
-Page counts are close — 219/195/195 against 223/197/201 — which is the shape of
-a good pairing, but no alignment has been run and a `FRAGMENTED` verdict would
-weaken those three editions the way it weakened Kaguya's.
+**Whether the Oshi no Ko alt volumes align cleanly against the corpus
+originals.** Page counts are close — 219/195/195 against 223/197/201 — which is
+the shape of a good pairing, but no alignment has been run and a `FRAGMENTED`
+verdict would weaken those three editions the way it weakened Kaguya's.
 
 **How many known credit pages the widened corpus actually holds.** The
 expectation of 15–20 is arithmetic from four groups, not a measurement, and

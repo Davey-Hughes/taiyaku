@@ -66,7 +66,7 @@ pub struct WasmAt {
 /// `usize`, which does not cross the JS boundary, so `chapter_at` below casts
 /// them deliberately rather than leaving the conversion to whatever wasm-
 /// bindgen would otherwise do with a `usize` field. The cast cannot lose
-/// information in practice: it is bounded by how many files a release group
+/// information in practice: it is bounded by how many files an edition
 /// actually splits a volume into, the same "202 slots is the longest edition
 /// measured" scale `index_of`'s doc comment cites — nowhere near `u32::MAX`.
 #[wasm_bindgen]
@@ -217,8 +217,8 @@ impl WasmSidecar {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "at.member is a member index bounded by edition.members.len() \
-                          (ChapterAt::member, taiyaku-core/src/sidecar.rs) — how many files a \
-                          release group split a volume into, nowhere near u32::MAX. Tried \
+                          (ChapterAt::member, taiyaku-core/src/sidecar.rs) — how many files an \
+                          edition splits a volume into, nowhere near u32::MAX. Tried \
                           taiyaku-core::solve's page_index pattern — a named helper that \
                           panics on the impossible case — and rejected it here: this crate \
                           compiles to wasm32-unknown-unknown and is loaded by a JS caller, \

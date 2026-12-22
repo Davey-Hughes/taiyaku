@@ -22,15 +22,15 @@ import { mount } from './support/mount'
  * all seven to keep it the eight-column case; what else they have to supply is
  * `rel_path` strings as long as a real library's.
  *
- * **Longer than the shortest strings that name this scenario**, and with an
- * underscored release-group filename rather than a spaced one, on purpose: a
+ * **Longer than the shortest strings that name this scenario**, and with
+ * underscored filenames rather than spaced ones, on purpose: a
  * `rel_path` broken only at spaces wraps onto several lines rather than forcing
  * the table wider.
  */
 const PATHS = [
-  'Death Note (Colored Cabinet)/Death_Note_-_v01_(Colored_Cabinet)_[SomeVeryLongScanlationGroupNameThatKeepsGoingAndGoing].cbz',
-  'Death Note (Colored Cabinet)/Death_Note_-_v02_(Colored_Cabinet)_[SomeVeryLongScanlationGroupNameThatKeepsGoingAndGoing].cbz',
-  'Jigokuraku - Side Story - Forest of Misfortune/Jigokuraku_Side_Story_Forest_of_Misfortune_(2023)_[SomeVeryLongScanlationGroupNameThatKeepsGoingAndGoing].cbz',
+  'Death Note (Colored Cabinet)/Death_Note_-_v01_(Colored_Cabinet)_[SomeVeryLongTranslationGroupNameThatKeepsGoingAndGoing].cbz',
+  'Death Note (Colored Cabinet)/Death_Note_-_v02_(Colored_Cabinet)_[SomeVeryLongTranslationGroupNameThatKeepsGoingAndGoing].cbz',
+  'Jigokuraku - Side Story - Forest of Misfortune/Jigokuraku_Side_Story_Forest_of_Misfortune_(2023)_[SomeVeryLongTranslationGroupNameThatKeepsGoingAndGoing].cbz',
 ]
 
 const rows: Row[] = PATHS.map((rel_path, i) => ({

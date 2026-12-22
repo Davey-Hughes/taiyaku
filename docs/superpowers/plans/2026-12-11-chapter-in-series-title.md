@@ -21,10 +21,10 @@
 - Comments say why only: the reason, the invariant, what breaks if it changes. No history, no measurements, no PR story; a comment may name O836 or the design doc. If the comment guard puts a crate over its budget, shorten comments; do not raise `scripts/comment-budget.json`.
 - No migration, no dependency change, no `Cargo.lock` change.
 - `taiyaku_read::chapter_number` does not change, and `read_chapter_name` reads every whole name as it does now: `names_tsv_is_the_committed_list`, `the_product_reads_every_name_as_the_frozen_reader` and `the_product_number_check_is_the_frozen_one` (all in `taiyaku-cli`) stay green and untouched.
-- The 5c-2 branch (`content-chapters-5c2`) rewrites `derive::is_loose`, adds `Resolved::is_chapter` and a Tachidesk arm after `BuiltinSeries` in `rules.rs`. Do not edit `is_loose`, `Resolved`'s fields or methods, or the rule-kind arms of `resolve_without`.
+- The 5c-2 branch (`content-chapters-5c2`) rewrites `derive::is_loose`, adds `Resolved::is_chapter` and a Titletree arm after `BuiltinSeries` in `rules.rs`. Do not edit `is_loose`, `Resolved`'s fields or methods, or the rule-kind arms of `resolve_without`.
 - Every behaviour test is watched failing twice: red before its code exists, and red with its named defect hand-applied to the finished code, then reverted and rebuilt. Each watch's log is `$EV/watched-<test>-<defect>.log`.
 - One implementer at a time. One commit per task on the branch (Task 4 makes two); no AI credit in messages; do not push.
-- The NAS listings, the Tachidesk names and the listings made from the corpus and manga-test stay outside the repository and are never committed. `~/temp/manga-test` is read by name only (`find`); never write, chmod or delete under it.
+- The NAS listings, the Titletree names and the listings made from the corpus and manga-test stay outside the repository and are never committed. `~/temp/manga-test` is read by name only (`find`); never write, chmod or delete under it.
 - Notes cite no branch SHAs: describe a commit or give its UTC time.
 - **The gate**, from `$W`: `TAIYAKU_CORPUS=~/projects/taiyaku/corpus NEXTEST_TEST_THREADS=8 RUST_TEST_THREADS=8 scripts/check-all.sh >| $EV/gate.log 2>&1; echo "exit $?" >| $EV/gate.exit`. Never pipe it through `tail`; quote its `all green` line and the exit file.
 
@@ -277,7 +277,7 @@ fn a_loose_chapter_of_a_series_with_a_chapter_in_its_title_is_placed_by_its_own_
 
 ### Task 4: Real names, before and after
 
-Every name in the NAS listings, the 5c-2 Tachidesk names, the corpus and manga-test, resolved under the seeded rules on the branch's base and on the branch, diffed per entry. Evidence in `$EV/real-names/`.
+Every name in the NAS listings, the 5c-2 Titletree names, the corpus and manga-test, resolved under the seeded rules on the branch's base and on the branch, diffed per entry. Evidence in `$EV/real-names/`.
 
 **Files:**
 - Modify: `docs/notes.md` (a new section at the end, after `## O851: …`)
@@ -290,9 +290,9 @@ Every name in the NAS listings, the 5c-2 Tachidesk names, the corpus and manga-t
 
 - [ ] **Step 2: Listings.** `$EV/real-names/listings.tsv`, one `<label>\t<absolute path of a listing>` per root, every listing one root-relative path per line:
   - `nas-<Name>`: the seven `~/.local/state/agents/taiyaku/content-chapters-5c/corpus-regression/nas-names-*.txt`, used where they are.
-  - `tachidesk`: `~/.local/state/agents/taiyaku/content-chapters-5c2/evidence/real/names.txt`.
+  - `titletree`: `~/.local/state/agents/taiyaku/content-chapters-5c2/evidence/real/names.txt`.
   - `corpus-<dir>`: for each top-level directory of `~/projects/taiyaku/corpus`, `incoming` included, `find <dir> -type f -printf '%P\n' | LC_ALL=C sort` into `$EV/real-names/listings/`.
-  - `manga-test-<dir>`: the same for `~/temp/manga-test/{Books,Chapters,Comics,Raw,Tachidesk,Volumes}`.
+  - `manga-test-<dir>`: the same for `~/temp/manga-test/{Books,Chapters,Comics,Raw,Titletree,Volumes}`.
 
 - [ ] **Step 3: The harness**, a `#[test] #[ignore] fn scratch_o836_real_names()` appended to `derive/tests.rs`; save its two versions as `$EV/real-names/harness-base.rs` and `harness-branch.rs`. It reads `O836_LISTINGS` (the TSV) and writes `O836_OUT`:
   - Entries per listing: a path ending, in any case, in `.cbz .cbr .zip .rar .7z .cb7 .epub .pdf` is one; a path ending in `.jpg .jpeg .png .webp .gif .avif .jxl` makes its parent directory one folder entry (none at the top level); anything else is skipped and counted.

@@ -336,7 +336,7 @@ Main line, after 17. ~100 calls. **Files:** `web/tests/Series.test.tsx`, `web/te
 
 Lane D, after Task 2; written before Task 20 starts. ~90 calls. Evidence: `~/projects/taiyaku/.superpowers/sdd/content-copies-evidence/real-material/`.
 
-- [ ] **Step 1: The set.** PR 3's (`content-volume-joins-evidence/real-material/prediction-notes.md`, "Series covered"): every `Raw` series and its `Volumes` counterparts, the fan directory under `fan` by PR 3's rule (`…/run/rules-with-fan.json`).
+- [ ] **Step 1: The set.** PR 3's (`content-volume-joins-evidence/real-material/prediction-notes.md`, "Series covered"): every `Raw` series and its `Volumes` counterparts, the alt directory under `fan` by PR 3's rule (`…/run/rules-with-fan.json`).
 - [ ] **Step 2: Measure independently of the branch:** for each file in a set of two or more under one key, its pages (`zipinfo -1` or `find`) and median page height (a scratch script reading image headers, run with `python3 -I` or ImageMagick's `identify`, never the branch's code).
 - [ ] **Step 3: `prediction.tsv`**, one row per file: series, volume (and range end), key, copy set, shown or spare, the §3 step that decides and why, ranged book or not, takes part (joins or not, and V where PR 1's `scores.tsv` or PR 3's `compare.tsv` measured it), content copy (pair, host) or not. By name: Spec §3's awkward cases (Oshinoko v04/v04s, v01/v01b, Kobayashi v08/v08b), Kaguya `_v01_DC`, the `v06-07` packs, Zelda v1-v9 (PR 3's `prediction-notes.md:177-180`), the English colour directories, raw `[Oshi no Ko]` v1, v3, v4, v12, v13 and v6 (Spec §9). `prediction-notes.md` says the method and the time it was written.
 

@@ -13,9 +13,9 @@
 ## Global Constraints
 
 - No dependencies: Node built-ins only, as every script in `scripts/`.
-- No committed file holds a real name, a home path whose user is not a placeholder, a real address or a tailnet host, this plan and the tests included. Name fixtures are invented (`Examplesite`, `Zorb`, aliases `Qorvanelte`, `Kelt`). Fixtures for the fixed rules are assembled at run time (`'/home/' + 'bob'`, `'box.tail1234' + '.ts' + '.net'`) so that each file passes the check it tests.
-- Implementers never see the name list, the replacement table, the extras or anything in the lane's state directory except the reference copy their brief names.
-- **The reference** is `scan_rewritten.py` (copy named in the brief). Where the spec and the reference disagree, the reference wins; report the difference. One known difference, decided here: the reference skips three-line passages it has seen in an earlier text, and the port searches every text whole, so every file's hits are reported. For a text with no repeated passage the two agree.
+- No committed file holds a name from the list, a home path whose user is not a placeholder, a real address or a tailnet host, this plan and the tests included. Name fixtures are invented (`Examplesite`, `Zorb`, aliases `Qorvanelte`, `Kelt`). Fixtures for the fixed rules are assembled at run time (`'/home/' + 'bob'`, `'box.tail1234' + '.ts' + '.net'`) so that each file passes the check it tests.
+- Implementers never see the name list, the local table, the extras or anything in the lane's state directory except the reference copy their brief names.
+- **The reference** is the local scanner, one Python file (copy named in the brief). Where the spec and the reference disagree, the reference wins; report the difference. One known difference, decided here: the reference skips three-line passages it has seen in an earlier text, and the port searches every text whole, so every file's hits are reported. For a text with no repeated passage the two agree.
 - Output never holds the matched text, the line's text or a list row. Error messages about the list name a line number only.
 - Exit status: 0 no hit, 1 a hit, 2 the check could not be done.
 - Home-path placeholders: `alice`, `someone`, `x`, `me`, `taiyaku`, `cirunner`.
@@ -114,7 +114,7 @@ export function findHits(data: Uint8Array, compiled: Compiled): Hit[]
 
 `name` is the index in `list.names` of the first row with that key (loose) or of the row (exact); `matched` is the text the pattern matched, for choosing an alias, never for printing. Hits are distinct by `(line, rule, name)`.
 
-- [ ] **Step 1: Write the failing tests.** List: `Examplesite`/`Qorvanelte` and `examplesite`/`qorvanelte` (loose, `site`), `Zorb`/`Kelt` (loose, `group`), `203.0.113.7` (exact, `address`); allow `{find: 'Examplesite', pattern: 'examplesite[[^\\p{L}\\p{N}_]_]*theme', flags: 'i'}`. `findHits(Buffer.from(text), compiled)`:
+- [ ] **Step 1: Write the failing tests.** List: `Examplesite`/`Qorvanelte` and `examplesite`/`qorvanelte` (loose, `machine`), `Zorb`/`Kelt` (loose, `machine`), `203.0.113.7` (exact, `address`); allow `{find: 'Examplesite', pattern: 'examplesite[[^\\p{L}\\p{N}_]_]*theme', flags: 'i'}`. `findHits(Buffer.from(text), compiled)`:
   - Hit on line 1 for name 0: `EXAMPLE-SITE`, `Example_Site`, `Ex.am.ple site`, `Example\u200bsite`, `Example\u00a0site`, `Example%20site`, `Example&nbsp;site`, `Ex\\u0061mplesite`, `myexamplesites`. `Example\n// site` hits on line 1.
   - No hit: `Example\u00e9site`, `Example\u4e2dsite` (a Unicode letter stops the run).
   - Short key whole words: hit `zorb`, `Zorb2`, `theZorb`, `HTMLZorbParser`; no hit `zorbing`, `ZORBing`, `abzorbcd`.
@@ -149,7 +149,7 @@ export function findHits(data: Uint8Array, compiled: Compiled): Hit[]
 
 - [ ] **Step 6: Hand-mutate.** Remove EDGE; make GAP `[\\W_]*` (ASCII); drop the allow check; drop one placeholder. Each time at least one test fails. Restore.
 
-- [ ] **Step 7: Commit** `git commit -am "Match private names, home paths and tailnet hosts"`
+- [ ] **Step 7: Commit** `git commit -am "Match names from the list, home paths and tailnet hosts"`
 
 ### Task 3: The list
 
@@ -186,7 +186,7 @@ List format (`formatList` writes it, `parseList` reads it): first line `# name l
 
 - [ ] **Step 2: Run** `node --test scripts/name-list.test.mjs`. Expected: FAIL.
 
-- [ ] **Step 3: Implement.** `translatePattern`: a leading `(?i)` becomes flag `i`; outside or inside a class, `\\w` becomes `[\\p{L}\\p{N}_]`, `\\W` becomes `[^\\p{L}\\p{N}_]`, `\\d` becomes `\\p{Nd}`, `\\D` becomes `\\P{Nd}`; outside a class `\\b` and `\\B` become the Unicode word-boundary lookarounds over `[\\p{L}\\p{N}_]`; any other inline flag group, any other backslash-letter escape but `\\s \\S \\n \\t`, and `\\b` inside a class are errors; the result must compile with flag `v` plus its own. `buildList` takes table rows whose category is `site`, `site-file`, `group` or `machine` and scope `all`, in table order, and drops allowed rows whose key matches no name, as the reference does. `pushList` uses `fetch`.
+- [ ] **Step 3: Implement.** `translatePattern`: a leading `(?i)` becomes flag `i`; outside or inside a class, `\\w` becomes `[\\p{L}\\p{N}_]`, `\\W` becomes `[^\\p{L}\\p{N}_]`, `\\d` becomes `\\p{Nd}`, `\\D` becomes `\\P{Nd}`; outside a class `\\b` and `\\B` become the Unicode word-boundary lookarounds over `[\\p{L}\\p{N}_]`; any other inline flag group, any other backslash-letter escape but `\\s \\S \\n \\t`, and `\\b` inside a class are errors; the result must compile with flag `v` plus its own. `buildList` takes table rows whose category is one of the four in `scripts/name-list.mjs` and scope `all`, in table order, and drops allowed rows whose key matches no name, as the reference does. `pushList` uses `fetch`.
 
 - [ ] **Step 4: Run** the tests. Expected: PASS.
 
@@ -223,15 +223,15 @@ Output, one line per hit, to stdout, `<where>: <what>`:
 Last line: `names and paths: <digest line, or "fixed rules only">; <C> commits, <F> files, <P> paths: <K> hits`.
 
 - [ ] **Step 1: Write the failing tests** (scratch repos; list as in Task 2 passed through `NAME_LIST`). For every case with hits, assert stdout contains neither the fixture's find nor its line's text.
-  - A commit adding `notes.md` with `Examplesite` on line 2: exit 1, `commit <sha9>, notes.md, line 2: a site name from the name list; write its alias, Qorvanelte`.
+  - A commit adding `notes.md` with `Examplesite` on line 2: exit 1, `commit <sha9>, notes.md, line 2: a machine name from the name list; write its alias, Qorvanelte`.
   - `EXAMPLESITE`: alias `Qorvanelte` with ` (match the case of the text)`; `examplesite`: alias `qorvanelte` with no note.
   - A later commit removing the name: still exit 1, reported under the first commit.
-  - A message hit; an author email whose host part is `zorb`: `commit <sha9>, author: a group name ...`.
+  - A message hit; an author email whose host part is `zorb`: `commit <sha9>, author: a machine name ...`.
   - A file named `Examplesite.txt`: `commit <sha9>, the path of the file with object <sha>`; the name appears nowhere in stdout.
   - Rename (`git mv`) of a clean file to a name path: reported. A file holding a name at the base and deleted on the branch: exit 0 locally.
   - A merge commit on the branch whose second parent brings a file holding `Zorb`: reported.
   - A binary blob (PNG signature then `'/home/' + 'bob'`): reported with `--fixed-only`.
-  - `--pr` with a localhost forge: title `About Zorb`, body `null`: `PR title: a group name ...`, exit 1. Body `See [this](https://e.test/Example%20site)` on line 1, `&nbsp;` and backticks elsewhere: `PR description, line 1: ...`. A file at the base holding a name is reported as `<file>, line N` from the tree. No `FORGEJO_TOKEN`, or HTTP 500: exit 2.
+  - `--pr` with a localhost forge: title `About Zorb`, body `null`: `PR title: a machine name ...`, exit 1. Body `See [this](https://e.test/Example%20site)` on line 1, `&nbsp;` and backticks elsewhere: `PR description, line 1: ...`. A file at the base holding a name is reported as `<file>, line N` from the tree. No `FORGEJO_TOKEN`, or HTTP 500: exit 2.
   - No list and no `--fixed-only`: exit 2. `NAME_LIST` malformed: exit 2, message naming a line and no row content. Empty `NAME_LIST`: exit 2. `--fixed-only` with `--pr`: exit 2.
   - `--push`: a fast-forward reads the new commits; a forced push and an all-zeros `<before>` read the tree only and say so; a shallow clone exits 2.
   - `--text <file>` with a name on line 3: `<file>, line 3: ...`.
@@ -282,7 +282,7 @@ Not for a subagent: it uses the name list.
 
 - [ ] **Step 1:** Draft the extras file and an allowed-extra file in the lane's state directory; Davey checks the extras.
 - [ ] **Step 2:** `node scripts/name-list.mjs build --table <table> --allowed <reference allowed list> --allowed <allowed-extra> --extras <extras> --out <list>`, then `digest <list>`.
-- [ ] **Step 3: Parity.** A scratch repo with `main`'s tree as one commit: the reference and `check-names-and-paths.mjs --push 0000000000000000000000000000000000000000 HEAD` both report no hit. A second scratch repo, never pushed, holds the real names in every form Task 2 tests: the two report the same (file, line, name) set.
+- [ ] **Step 3: Parity.** A scratch repo with `main`'s tree as one commit: the reference and `check-names-and-paths.mjs --push 0000000000000000000000000000000000000000 HEAD` both report no hit. A second scratch repo, never pushed, holds the list's names in every form Task 2 tests: the two report the same (file, line, name) set.
 - [ ] **Step 4:** With `TAIYAKU_NAME_LIST=<list>`, scan `main`, every open pull request's branch, every local lane and this branch. Each hit is fixed in its lane or given an allowed-extra row with a reason.
 - [ ] **Step 5:** The full gate with `TAIYAKU_NAME_LIST` set; quote its last line.
 
@@ -290,6 +290,6 @@ Not for a subagent: it uses the name list.
 
 - [ ] **Step 1:** With Davey's go, `node scripts/name-list.mjs push <list>`; its digest line equals the one from Task 6, Step 2.
 - [ ] **Step 2:** Whole-branch review of `origin/main..HEAD`; tell Davey what it found before opening the pull request.
-- [ ] **Step 3:** The lanes guide's pre-push checks (`git log -p origin/main..HEAD` read, the private-detail grep, `git push --dry-run`), then push and open the pull request, title `Add a CI check for private names, home paths and tailnet hosts`. Its `names-and-paths` run is the workflow's first: green, and its digest line equals the local one.
+- [ ] **Step 3:** The lanes guide's pre-push checks (`git log -p origin/main..HEAD` read, the grep for local details, `git push --dry-run`), then push and open the pull request, title `Add a CI check for names from a local list, home paths and tailnet hosts`. Its `names-and-paths` run is the workflow's first: green, and its digest line equals the local one.
 - [ ] **Step 4:** After the merge, with Davey's go, add `names-and-paths / check (pull_request)` to `main`'s protection beside the seven contexts there now.
 - [ ] **Step 5:** Add a line on the check and `--text` to the lanes guide; update the handoffs.

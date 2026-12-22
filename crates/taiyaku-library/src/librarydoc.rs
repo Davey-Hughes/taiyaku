@@ -87,7 +87,7 @@ pub struct LibraryDoc {
 /// `reading` here is `series.reading`, a property of the series row — not
 /// `work.reading`, which the sidecar already carries per edition set. A
 /// series can state a reading convention even for a work whose own editions
-/// disagree with it (a fan translation flipped to read left-to-right, say).
+/// disagree with it (an alt translation flipped to read left-to-right, say).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SeriesInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

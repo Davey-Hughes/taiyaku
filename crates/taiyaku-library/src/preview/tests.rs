@@ -1138,7 +1138,7 @@ fn matched_files_include_the_entries_the_rule_missed_and_nothing_else_caught() {
 /// which is still its decision: the row is a match, not a near-miss.
 #[test]
 fn the_preview_lists_an_entry_the_layout_leaves_unread_as_matched() {
-    let tree = crate::tests::tempdir("preview-tachidesk-thumbnails");
+    let tree = crate::tests::tempdir("preview-titletree-thumbnails");
     crate::scan::tests::write_archive(
         &tree
             .path()
@@ -1156,7 +1156,7 @@ fn the_preview_lists_an_entry_the_layout_leaves_unread_as_matched() {
         ordinal: 9_000,
         enabled: true,
         root_id: None,
-        kind: crate::rules::RuleKind::BuiltinTachidesk,
+        kind: crate::rules::RuleKind::BuiltinTitletree,
         pattern: String::new(),
         match_on: crate::rules::MatchOn::Path,
         set_edition_key: None,

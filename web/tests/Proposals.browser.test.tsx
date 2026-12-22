@@ -104,7 +104,7 @@ const ROWS: curation.ListedProposal[] = [
     kind: 'align',
     subject_id: 7,
     target_id: null,
-    subject_title: 'Kaguya-sama - Fan Translated',
+    subject_title: 'Kaguya-sama - Alt Translated',
     target_title: null,
     score: 3,
     reason: 'alignment needs review',
@@ -360,7 +360,7 @@ describe('the collapsed inbox row, in a browser', () => {
 
     expect(targetless.querySelector('.arrow')).toBeNull()
     expect(targetless.querySelector('.subject')?.textContent).toBe(
-      'Kaguya-sama - Fan Translated',
+      'Kaguya-sama - Alt Translated',
     )
     const withTarget = rows(host)[0]?.getBoundingClientRect().height ?? 0
     expect(targetless.getBoundingClientRect().height).toBeLessThan(withTarget)

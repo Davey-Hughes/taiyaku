@@ -24,9 +24,9 @@ use crate::{Library, browse, libraries, preview, project, rules, state};
 
 /// The official English volumes: key, edition kind and language.
 pub(in crate::derive) const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
-/// The Japanese raws.
+/// The Japanese editions.
 pub(in crate::derive) const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
-/// An English fan translation.
+/// An English alt translation.
 const FAN: (&str, &str, &str) = ("fan", "fan", "en");
 
 /// A tree of directories laid out as `derive/tests.rs`'s `archived_volumes` lays
@@ -510,7 +510,7 @@ fn only_a_literal_series_holds_a_file() {
 }
 
 /// A group of two files, the raw a rule's literal series holds and a
-/// Korean scanlation read by capture: one held file holds the whole group,
+/// Korean translation read by capture: one held file holds the whole group,
 /// which then never moves to join the English volume.
 #[test]
 fn one_held_file_holds_its_whole_group() {
@@ -557,7 +557,7 @@ fn one_held_file_holds_its_whole_group() {
     assert_eq!(
         (members(&made, &group, "ja"), members(&made, &group, "ko")),
         (1, 1),
-        "the fixture: the raw and the scanlation are one group"
+        "the fixture: the raw and the translation are one group"
     );
 
     assert_eq!(
@@ -566,11 +566,11 @@ fn one_held_file_holds_its_whole_group() {
         "the raw's literal series holds the group"
     );
     derive::derive(&conn).expect("derives with the pair");
-    let raws = holder(&conn, &ja);
+    let originals = holder(&conn, &ja);
     assert_eq!(
-        (raws == holder(&conn, &en), holder(&conn, &ko)),
-        (false, raws),
-        "the raw stays with the scanlation, and neither joins the English volume"
+        (originals == holder(&conn, &en), holder(&conn, &ko)),
+        (false, originals),
+        "the raw stays with the translation, and neither joins the English volume"
     );
 }
 
@@ -1259,7 +1259,7 @@ fn the_host_ranks_official_then_fan_then_raw_then_older_series_then_older_work()
         (
             "raw over a kind outside the three",
             &[][..],
-            ("Bootleg", "Alpha", ("scan", "bootleg", "en")),
+            ("Bonus", "Alpha", ("scan", "bonus", "en")),
             ("Raw", "Zeta", RAW),
         ),
         (
@@ -1595,7 +1595,7 @@ fn an_untouched_edition_with_a_new_key_moves_with_its_work() {
     assert_eq!(report.joined, 2, "two files joined: {report:?}");
 }
 
-/// As above, with a fan volume joined to the English one first, by a higher
+/// As above, with an alt volume joined to the English one first, by a higher
 /// pair: the Korean's mark is still the pair that moved its group, not the
 /// first pair the work applied.
 #[test]
@@ -1743,7 +1743,7 @@ impl Triangle {
                 FAN,
                 &["Osvu Scans/v01/Osvu Scans v01.cbz"],
             );
-            let raws = shelf.directory(
+            let originals = shelf.directory(
                 &conn,
                 "Raw",
                 "Manga",
@@ -1754,7 +1754,7 @@ impl Triangle {
             let files = (
                 digest(&conn, &volumes, "Oshi/v01/Oshi v01.cbz"),
                 digest(&conn, &fans, "Osvu Scans/v01/Osvu Scans v01.cbz"),
-                digest(&conn, &raws, "Oshinoko/v01/Oshinoko v01.cbz"),
+                digest(&conn, &originals, "Oshinoko/v01/Oshinoko v01.cbz"),
             );
             for file in [&files.0, &files.1, &files.2] {
                 read(&conn, file, "whole");
@@ -1775,7 +1775,7 @@ impl Triangle {
 /// and the fan stays, joined by its own pair with the official volume;
 /// splitting both frees only the raw.
 #[test]
-fn a_triangle_becomes_one_work_and_splitting_the_raws_pairs_frees_only_the_raw() {
+fn a_triangle_becomes_one_work_and_splitting_every_pair_of_the_raw_frees_only_the_raw() {
     let shelf = Shelf::new("joins-triangle-split");
     let triangle = Triangle::new(&shelf);
     let conn = triangle.library.conn();
@@ -1930,12 +1930,12 @@ fn stored_in_order(shelf: &Shelf, write: bool, older: &[&str], hosts: [&str; 2])
         conn.execute("INSERT INTO series (sort_title) VALUES (?1)", [series])
             .expect("an older series");
     }
-    let (raws, volumes): (&[&str], &[&str]) = if write {
+    let (originals, volumes): (&[&str], &[&str]) = if write {
         (&[ALPHA], &hosts)
     } else {
         (&[], &[])
     };
-    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, raws);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, originals);
     let english = shelf.directory(&conn, "English", "Manga", VOLUMES, volumes);
     derive::derive(&conn).expect("derives");
     let ja = digest(&conn, &raw, ALPHA);
@@ -2063,7 +2063,7 @@ fn a_tie_no_series_breaks_goes_to_the_digests_whatever_order_the_pairs_were_stor
     );
 }
 
-/// An English scanlation of Oshinoko volume 1.
+/// An English alt translation of Oshinoko volume 1.
 const EN_SCANS: (&str, &str, &str) = ("en", "fan", "en");
 
 /// What [`partial`] lays out: the three files' digests, the pair, and the
@@ -2076,10 +2076,10 @@ struct Partial {
     old: i64,
 }
 
-/// Oshi volume 1 under `volumes`; the Oshinoko raw and a scanlation under
-/// `scans`, which names put on one work; the first two read whole and paired
-/// at 0.95, derived once. The scanlation's key is the Oshi work's, so only
-/// the raw can join it.
+/// Oshi volume 1 under `volumes`; the Oshinoko raw and an alt translation of it
+/// under `scans`, which names put on one work; the first two read whole and
+/// paired at 0.95, derived once. The alt translation's key is the Oshi work's,
+/// so only the raw can join it.
 fn partial(
     shelf: &Shelf,
     conn: &Connection,
@@ -2095,11 +2095,11 @@ fn partial(
         &["Oshi/v01/Oshi v01.cbz"],
     );
     let raw = shelf.directory(conn, "Raw", "Manga", RAW, &[file]);
-    let scanlation = shelf.directory(conn, "Scans", "Manga", scans, &[file]);
+    let translation = shelf.directory(conn, "Scans", "Manga", scans, &[file]);
     derive::derive(conn).expect("derives");
     let en = digest(conn, &english, "Oshi/v01/Oshi v01.cbz");
     let ja = digest(conn, &raw, file);
-    let scanned = digest(conn, &scanlation, file);
+    let scanned = digest(conn, &translation, file);
     for file in [&en, &ja, &scanned] {
         read(conn, file, "whole");
     }
@@ -2108,7 +2108,7 @@ fn partial(
     assert_eq!(
         holder(conn, &scanned),
         old,
-        "the fixture: the raw and the scanlation share a work"
+        "the fixture: the raw and the alt translation share a work"
     );
     Partial {
         ja,
@@ -2278,7 +2278,7 @@ fn a_preview_shows_the_join_and_keeps_none() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, _) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     let current = rules::read(&conn).expect("reads the rules").0;
 
     let impact = preview::preview(&conn, &current).expect("previews");
@@ -2294,7 +2294,7 @@ fn a_preview_shows_the_join_and_keeps_none() {
     );
     assert_eq!(
         (holder(&conn, &en), holder(&conn, &ja)),
-        (english, raws),
+        (english, originals),
         "each file stays on its own work"
     );
     assert_eq!(
@@ -2350,21 +2350,24 @@ fn a_hand_value_holds_the_guest_and_never_stops_the_host() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, id) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     let titled = "UPDATE work SET title_hand = 'Oshi no Ko', title = 'Oshi no Ko' WHERE id = ?1";
-    conn.execute(titled, [raws])
+    conn.execute(titled, [originals])
         .expect("an admin titles the raw's work");
 
     derive::derive(&conn).expect("derives");
 
     assert_eq!(
         (holder(&conn, &ja), editions(&conn, english)),
-        (raws, vec![labelled(VOLUMES, None)]),
+        (originals, vec![labelled(VOLUMES, None)]),
         "the raw stays on its own work"
     );
 
-    conn.execute("UPDATE work SET title_hand = NULL WHERE id = ?1", [raws])
-        .expect("the admin clears it");
+    conn.execute(
+        "UPDATE work SET title_hand = NULL WHERE id = ?1",
+        [originals],
+    )
+    .expect("the admin clears it");
     conn.execute(titled, [english])
         .expect("and titles the English work");
     derive::derive(&conn).expect("derives");
@@ -2390,8 +2393,9 @@ pub(in crate::derive) fn oshinoko(n: u32) -> String {
     format!("Oshinoko/Oshinoko v{n:02}.cbz")
 }
 
-/// A scanlation's directory, whose key sorts after the raws': a check of a
-/// group's first file alone would read the raw's directory and move it.
+/// An alt translation's directory, whose key sorts after the originals': a
+/// check of a group's first file alone would read the raw's directory and move
+/// it.
 const SCANS: (&str, &str, &str) = ("scans", "fan", "en");
 
 /// The English and raw directories [`shelved`] adds.
@@ -2422,18 +2426,18 @@ fn as_strs(files: &[String]) -> Vec<&str> {
     files.iter().map(String::as_str).collect()
 }
 
-/// `english` under an English directory and `raws` under a raw one, derived,
-/// every file read whole.
+/// `english` under an English directory and `originals` under a raw one,
+/// derived, every file read whole.
 pub(in crate::derive) fn shelved(
     shelf: &Shelf,
     conn: &Connection,
     english: &[String],
-    raws: &[String],
+    originals: &[String],
 ) -> Shelved {
     let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &as_strs(english));
-    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &as_strs(raws));
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &as_strs(originals));
     derive::derive(conn).expect("derives");
-    for (root, files) in [(&volumes, english), (&raw, raws)] {
+    for (root, files) in [(&volumes, english), (&raw, originals)] {
         for file in files {
             read(conn, &digest(conn, root, file), "whole");
         }
@@ -2446,23 +2450,23 @@ pub(in crate::derive) fn raw_at(series: &str, volume: u32) -> (String, Option<f6
     (series.to_owned(), Some(f64::from(volume)), "ja".to_owned())
 }
 
-/// Raws 1 to 5 in one directory beside English 1 to 3, the first three
-/// paired: raws 4 and 5 follow into the English series on their own works,
+/// Originals 1 to 5 in one directory beside English 1 to 3, the first three
+/// paired: originals 4 and 5 follow into the English series on their own works,
 /// joined by nothing, and a second derive commits nothing.
 #[test]
 fn raw_volumes_past_the_last_english_one_follow_their_directory() {
     let shelf = Shelf::new("joins-follow");
     let library = Library::open_in_memory().expect("open");
     let mut conn = library.conn();
-    let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let past: Vec<i64> = (4..=5)
         .map(|n| holder(&conn, &shelved.ja(&conn, n)))
         .collect();
     assert_eq!(
         past.iter().map(|&id| work(&conn, id)).collect::<Vec<_>>(),
         [raw_at("Oshinoko", 4), raw_at("Oshinoko", 5)],
-        "the fixture: raws 4 and 5 where their names put them"
+        "the fixture: originals 4 and 5 where their names put them"
     );
     let ids = shelved.pair_volumes(&conn, &[1, 2, 3]);
 
@@ -2501,7 +2505,7 @@ fn raw_volumes_past_the_last_english_one_follow_their_directory() {
     assert_eq!(
         workless(&conn),
         ["Oshinoko"],
-        "the raws' series holds no work"
+        "the originals' series holds no work"
     );
 
     let (commits, again) = commits_during(&mut conn, derive::derive);
@@ -2523,18 +2527,19 @@ fn ranged_at(conn: &Connection, id: i64) -> (String, Option<f64>, Option<f64>) {
     .unwrap_or_else(|e| panic!("where work {id} sits: {e}"))
 }
 
-/// Raws 1 to 3 joined to English 1 to 3, with the raws' `v04-05` beside
-/// them: the range follows its directory into the English series as a range,
-/// on its own work beside English 4. A follower that dropped its end would
-/// take English 4's address, find it held and stay where its name puts it.
+/// Originals 1 to 3 joined to English 1 to 3, with the originals' `v04-05`
+/// beside them: the range follows its directory into the English series as a
+/// range, on its own work beside English 4. A follower that dropped its end
+/// would take English 4's address, find it held and stay where its name puts
+/// it.
 #[test]
 fn a_range_follows_its_directory_as_a_range() {
     let shelf = Shelf::new("joins-follow-range");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let range = "Oshinoko/Oshinoko v04-05.cbz".to_owned();
-    let raws: Vec<String> = (1..=3).map(oshinoko).chain([range.clone()]).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3, 4].map(oshi), &raws);
+    let originals: Vec<String> = (1..=3).map(oshinoko).chain([range.clone()]).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3, 4].map(oshi), &originals);
     let ranged = holder(&conn, &digest(&conn, &shelved.raw, &range));
     assert_eq!(
         ranged_at(&conn, ranged),
@@ -2573,8 +2578,8 @@ fn a_follower_fills_only_volumes_the_series_lacks() {
     let shelf = Shelf::new("joins-follow-lacks");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    let raws: Vec<String> = (1..=4).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=4).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let (second, fourth) = (
         holder(&conn, &shelved.ja(&conn, 2)),
         holder(&conn, &shelved.ja(&conn, 4)),
@@ -2612,8 +2617,8 @@ fn a_tie_between_series_moves_nothing() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let alt = "Oshi Alt/v02/Oshi Alt v02.cbz".to_owned();
-    let raws: Vec<String> = (1..=4).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[oshi(1), oshi(3), alt.clone()], &raws);
+    let originals: Vec<String> = (1..=4).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[oshi(1), oshi(3), alt.clone()], &originals);
     let other = digest(&conn, &shelved.volumes, &alt);
     let fourth = holder(&conn, &shelved.ja(&conn, 4));
     pair(&conn, &shelved.en(&conn, 1), &shelved.ja(&conn, 1), 0.95);
@@ -2653,7 +2658,7 @@ fn a_tie_between_series_moves_nothing() {
     );
 }
 
-/// A scanlation of volume 4 from a directory no join came from shares raw
+/// An alt translation of volume 4 from a directory no join came from shares raw
 /// 4's work, so that work stays; raw 5, alone on its work, follows.
 #[test]
 fn a_work_follows_only_when_every_file_follows() {
@@ -2661,8 +2666,8 @@ fn a_work_follows_only_when_every_file_follows() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let scans = shelf.directory(&conn, "Scans", "Manga", SCANS, &[&oshinoko(4)]);
-    let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let scan = digest(&conn, &scans, &oshinoko(4));
     let (fourth, fifth) = (
         holder(&conn, &shelved.ja(&conn, 4)),
@@ -2671,7 +2676,7 @@ fn a_work_follows_only_when_every_file_follows() {
     assert_eq!(
         (holder(&conn, &scan), editions(&conn, fourth)),
         (fourth, vec![labelled(RAW, None), labelled(SCANS, None)]),
-        "the fixture: raw 4 and the scanlation on one work"
+        "the fixture: raw 4 and the alt translation on one work"
     );
     shelved.pair_volumes(&conn, &[1, 2, 3]);
 
@@ -2684,7 +2689,7 @@ fn a_work_follows_only_when_every_file_follows() {
             work(&conn, fourth)
         ),
         (fourth, fourth, raw_at("Oshinoko", 4)),
-        "raw 4 and the scanlation stay together where their names put them"
+        "raw 4 and the alt translation stay together where their names put them"
     );
     assert_eq!(
         (
@@ -2705,9 +2710,9 @@ fn a_volume_held_in_two_copies_still_follows() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let copy = "Oshinoko/Oshinoko v04 (2).cbz".to_owned();
-    let mut raws: Vec<String> = (1..=4).map(oshinoko).collect();
-    raws.push(copy.clone());
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let mut originals: Vec<String> = (1..=4).map(oshinoko).collect();
+    originals.push(copy.clone());
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let (shown, spare) = (digest(&conn, &shelved.raw, &copy), shelved.ja(&conn, 4));
     let fourth = holder(&conn, &shown);
     assert_eq!(
@@ -2743,8 +2748,8 @@ fn a_held_work_does_not_follow() {
     let shelf = Shelf::new("joins-follow-held");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let (fourth, fifth) = (
         holder(&conn, &shelved.ja(&conn, 4)),
         holder(&conn, &shelved.ja(&conn, 5)),
@@ -2794,7 +2799,7 @@ fn works(conn: &Connection) -> Vec<Shown> {
 }
 
 /// Raw 4 followed into Oshi at volume 4, a reader's place on it, and then
-/// English 4 arrives, whose series sorts before the raws'. Raw 4 goes back
+/// English 4 arrives, whose series sorts before the originals'. Raw 4 goes back
 /// where its name puts it on the work it had, with the place, and English 4
 /// takes a work of its own: the store the same files, rules and pairs give
 /// without that history, which the next derive leaves as it stands.
@@ -2803,8 +2808,8 @@ fn an_english_volume_arriving_where_a_raw_followed_takes_a_work_of_its_own() {
     let shelf = Shelf::new("joins-follow-arrival");
     let library = Library::open_in_memory().expect("open");
     let mut conn = library.conn();
-    let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-    let before = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+    let before = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     before.pair_volumes(&conn, &[1, 2, 3]);
     derive::derive(&conn).expect("derives the joins");
     let ja4 = before.ja(&conn, 4);
@@ -2849,7 +2854,7 @@ fn an_english_volume_arriving_where_a_raw_followed_takes_a_work_of_its_own() {
     );
     let fresh = Library::open_in_memory().expect("open");
     let scratch = fresh.conn();
-    let again = shelved(&shelf, &scratch, &[1, 2, 3, 4].map(oshi), &raws);
+    let again = shelved(&shelf, &scratch, &[1, 2, 3, 4].map(oshi), &originals);
     again.pair_volumes(&scratch, &[1, 2, 3]);
     derive::derive(&scratch).expect("derives the same files with English 4 from the start");
     assert_eq!(
@@ -2875,8 +2880,8 @@ fn a_hand_value_on_a_followers_work_keeps_it_where_it_followed() {
         let shelf = Shelf::new("joins-follow-hand");
         let library = Library::open_in_memory().expect("open");
         let mut conn = library.conn();
-        let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-        let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+        let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+        let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
         let fifth = holder(&conn, &shelved.ja(&conn, 5));
         conn.execute(
             "UPDATE work SET title_hand = 'Oshi no Ko 5', title = 'Oshi no Ko 5' WHERE id = ?1",
@@ -2927,8 +2932,8 @@ fn a_hand_valued_follower_meets_the_volume_it_filled(
     let shelf = Shelf::new(label);
     let library = Library::open_in_memory().expect("open");
     let mut conn = library.conn();
-    let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-    let before = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+    let before = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     before.pair_volumes(&conn, &[1, 2, 3]);
     derive::derive(&conn).expect("derives the joins");
     let ja4 = before.ja(&conn, 4);
@@ -3013,15 +3018,15 @@ fn a_follower_with_a_hand_series_stays_beside_the_volume_it_filled_when_that_arr
 }
 
 /// A pause holds a directory's scans back, not the files it holds: pausing
-/// the raws' directory, then the English one too, keeps every join and
+/// the originals' directory, then the English one too, keeps every join and
 /// follower, and neither derive commits anything.
 #[test]
 fn a_pause_keeps_every_join_and_follower() {
     let shelf = Shelf::new("joins-follow-pause");
     let library = Library::open_in_memory().expect("open");
     let mut conn = library.conn();
-    let raws: Vec<String> = (1..=4).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2].map(oshi), &raws);
+    let originals: Vec<String> = (1..=4).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2].map(oshi), &originals);
     let ids = shelved.pair_volumes(&conn, &[1, 2]);
     derive::derive(&conn).expect("derives the joins");
     let before = layout(&conn);
@@ -3033,7 +3038,7 @@ fn a_pause_keeps_every_join_and_follower() {
                 .collect::<Vec<_>>()
         ),
         (ids.len(), vec![raw_at("Oshi", 3), raw_at("Oshi", 4)]),
-        "the fixture: raws 1 and 2 joined, raws 3 and 4 followed"
+        "the fixture: originals 1 and 2 joined, originals 3 and 4 followed"
     );
 
     for root in [&shelved.raw, &shelved.volumes] {
@@ -3058,16 +3063,16 @@ fn a_pause_keeps_every_join_and_follower() {
     }
 }
 
-/// Raws 4 and 5 followed three joins; once all three pairs are split their
-/// directory has no join, and both go back to the raws' series on the works
-/// they had throughout.
+/// Originals 4 and 5 followed three joins; once all three pairs are split their
+/// directory has no join, and both go back to the originals' series on the
+/// works they had throughout.
 #[test]
 fn a_split_that_leaves_a_directory_with_no_joins_takes_its_followers_back() {
     let shelf = Shelf::new("joins-follow-split");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    let raws: Vec<String> = (1..=5).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=5).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let past: Vec<i64> = (4..=5)
         .map(|n| holder(&conn, &shelved.ja(&conn, n)))
         .collect();
@@ -3088,7 +3093,7 @@ fn a_split_that_leaves_a_directory_with_no_joins_takes_its_followers_back() {
         assert_eq!(
             (holder(&conn, &shelved.ja(&conn, n)), work(&conn, *id)),
             (*id, raw_at("Oshinoko", n)),
-            "raw {n} is back in the raws' series, on the work it had"
+            "raw {n} is back in the originals' series, on the work it had"
         );
     }
     assert_eq!(report.followed, 0, "{report:?}");
@@ -3140,10 +3145,10 @@ fn a_pair_names_already_together_is_in_aligned_and_marks_nothing() {
     );
 }
 
-/// Raw and scanlation volumes 1 and 2 side by side: raw 1 pairs with English
-/// 1, joining volume 1's group, and raw 2 with scanlation 2, which names put
-/// in one group. Volume 2's group follows into Oshi, and its pair is aligned
-/// where the group ends.
+/// Raw and alt translation volumes 1 and 2 side by side: raw 1 pairs with
+/// English 1, joining volume 1's group, and raw 2 with alt translation 2, which
+/// names put in one group. Volume 2's group follows into Oshi, and its pair is
+/// aligned where the group ends.
 #[test]
 fn a_pair_together_in_a_follower_is_aligned_where_it_follows() {
     let shelf = Shelf::new("joins-follow-aligned");
@@ -3156,8 +3161,8 @@ fn a_pair_together_in_a_follower_is_aligned_where_it_follows() {
         SCANS,
         &[&oshinoko(1), &oshinoko(2)],
     );
-    let raws: Vec<String> = (1..=2).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[oshi(1)], &raws);
+    let originals: Vec<String> = (1..=2).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[oshi(1)], &originals);
     let scan = digest(&conn, &scans, &oshinoko(2));
     read(&conn, &scan, "whole");
     let (en, first, second) = (
@@ -3207,9 +3212,9 @@ fn a_directory_of_two_series_takes_along_only_the_series_that_joined() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let flat = |series: &str, n: u32| format!("{series} v{n:02}.cbz");
-    let mut raws: Vec<String> = (1..=6).map(|n| flat("Oshinoko", n)).collect();
-    raws.extend((4..=6).map(|n| flat("Naruto", n)));
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let mut originals: Vec<String> = (1..=6).map(|n| flat("Oshinoko", n)).collect();
+    originals.extend((4..=6).map(|n| flat("Naruto", n)));
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let raw = |series: &str, n: u32| digest(&conn, &shelved.raw, &flat(series, n));
     let works =
         |series: &str| -> Vec<i64> { (4..=6).map(|n| holder(&conn, &raw(series, n))).collect() };
@@ -3250,9 +3255,9 @@ fn a_directory_of_two_series_takes_along_only_the_series_that_joined() {
 }
 
 /// Raw 1 hosts volume 9 of a directory with no kind, whose volumes 2 and 3
-/// sit beside raws 2 and 3 and join Oshi 2 and 3 with them: both directories
-/// lead Oshinoko's files to Oshi, which lacks volume 1, yet raw 1's group,
-/// touched by the join it hosts, stays.
+/// sit beside originals 2 and 3 and join Oshi 2 and 3 with them: both
+/// directories lead Oshinoko's files to Oshi, which lacks volume 1, yet raw 1's
+/// group, touched by the join it hosts, stays.
 #[test]
 fn a_group_a_join_touched_does_not_follow() {
     let shelf = Shelf::new("joins-follow-touched");
@@ -3270,8 +3275,8 @@ fn a_group_a_join_touched_does_not_follow() {
         [misc.id],
     )
     .expect("gives the directory no kind");
-    let raws: Vec<String> = (1..=3).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=3).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[2, 3].map(oshi), &originals);
     let ninth = digest(&conn, &misc, &oshinoko(9));
     read(&conn, &ninth, "whole");
     let first = holder(&conn, &shelved.ja(&conn, 1));
@@ -3525,11 +3530,11 @@ fn a_joined_pair_is_aligned_from_the_host_to_the_guest() {
 }
 
 /// Three editions names put in one work, the English its hub: the pair of
-/// the fan translation, keyed `scans`, and the raw, keyed `ja`, neither the
-/// hub, is aligned from the fan translation, the higher kind, though its key
-/// sorts after the raw's and the hub would answer were it either. The fan's
-/// digest is the pair's a, so a direction read off the hub alone would turn
-/// it round, and so would one read off the keys alone.
+/// the alt translation, keyed `scans`, and the raw, keyed `ja`, neither the
+/// hub, is aligned from the alt translation, the higher kind, though its key
+/// sorts after the raw's and the hub would answer were it either. The alt
+/// translation's digest is the pair's a, so a direction read off the hub alone
+/// would turn it round, and so would one read off the keys alone.
 #[test]
 fn a_pair_without_the_hub_is_aligned_from_its_higher_kind() {
     let shelf = Shelf::new("joins-direction-no-hub");
@@ -3566,7 +3571,7 @@ fn a_pair_without_the_hub_is_aligned_from_its_higher_kind() {
             .map(|a| (a.from.as_str(), a.to.as_str()))
             .collect::<Vec<_>>(),
         [("scans", "ja")],
-        "from the fan translation"
+        "from the alt translation"
     );
 }
 
@@ -3585,11 +3590,11 @@ fn a_raw_split_from_one_volume_joins_another_it_matches_at_the_bar() {
     let raw_path = "Kaguya Zunousen/v02/Kaguya Zunousen v02.cbz";
     let colours = shelf.directory(&conn, "Colour", "Manga", VOLUMES, &[colour_path]);
     let blacks = shelf.directory(&conn, "Black", "Manga", VOLUMES, &[black_path]);
-    let raws = shelf.directory(&conn, "Raw", "Manga", RAW, &[raw_path]);
+    let originals = shelf.directory(&conn, "Raw", "Manga", RAW, &[raw_path]);
     derive::derive(&conn).expect("derives");
     let colour = digest(&conn, &colours, colour_path);
     let black = digest(&conn, &blacks, black_path);
-    let raw = digest(&conn, &raws, raw_path);
+    let raw = digest(&conn, &originals, raw_path);
     for file in [&colour, &black, &raw] {
         read(&conn, file, "whole");
     }
@@ -4425,9 +4430,9 @@ fn a_pair_whose_page_count_is_not_its_editions_is_counted_and_not_aligned() {
     );
 }
 
-/// Raw 1 joins English 1, so the raws' directory leads to Oshi, and raw 2 and
-/// scanlation 2, which names put in one work, pair: a joined pair's own
-/// groups never follow, so this is the pair a following group holds. That
+/// Raw 1 joins English 1, so the originals' directory leads to Oshi, and raw 2
+/// and alt translation 2, which names put in one work, pair: a joined pair's
+/// own groups never follow, so this is the pair a following group holds. That
 /// work follows into Oshi at volume 2, and the pair's alignment is stored on
 /// it, found by the key the group has after following.
 #[test]
@@ -4442,8 +4447,8 @@ fn a_pair_in_a_group_that_follows_is_aligned_on_the_work_it_followed_into() {
         SCANS,
         &[&oshinoko(1), &oshinoko(2)],
     );
-    let raws: Vec<String> = (1..=2).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[oshi(1)], &raws);
+    let originals: Vec<String> = (1..=2).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[oshi(1)], &originals);
     let scan = digest(&conn, &scans, &oshinoko(2));
     read(&conn, &scan, "whole");
     let second = shelved.ja(&conn, 2);
@@ -4451,7 +4456,7 @@ fn a_pair_in_a_group_that_follows_is_aligned_on_the_work_it_followed_into() {
     assert_eq!(
         (holder(&conn, &scan), work(&conn, follower)),
         (follower, raw_at("Oshinoko", 2)),
-        "the fixture: raw 2 and scanlation 2 on one work, in the raws' series"
+        "the fixture: raw 2 and alt translation 2 on one work, in the originals' series"
     );
     pair(&conn, &shelved.en(&conn, 1), &shelved.ja(&conn, 1), 0.95);
     paged_pair(&conn, (&second, 3), (&scan, 3), &[[0, 2, 0, 2]], Some(0.8));
@@ -4678,11 +4683,11 @@ fn a_position_and_a_note_follow_a_join_and_come_back_on_a_split() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, id) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
-    place(&conn, raws, "ja", 2);
-    mark_raw_end(&conn, raws, &ja);
-    note(&conn, raws, "ja", RAW_NOTE, "the raw's note");
+    place(&conn, originals, "ja", 2);
+    mark_raw_end(&conn, originals, &ja);
+    note(&conn, originals, "ja", RAW_NOTE, "the raw's note");
     let (placed, written) = (places(&conn), noted(&conn));
     assert_eq!(
         (placed.len(), written.len(), placed[0].at_page),
@@ -4762,10 +4767,10 @@ fn a_file_whose_bytes_changed_after_joining_goes_back_with_its_position() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, _) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
-    place(&conn, raws, "ja", 2);
-    mark_raw_end(&conn, raws, &ja);
+    place(&conn, originals, "ja", 2);
+    mark_raw_end(&conn, originals, &ja);
     let placed = places(&conn);
     derive::derive(&conn).expect("derives the join");
     assert_eq!(holder(&conn, &ja), english, "the fixture: the raw joined");
@@ -4815,9 +4820,10 @@ fn a_file_whose_bytes_changed_after_joining_goes_back_with_its_position() {
     assert_eq!(report.moved_editions, 1, "{report:?}");
 }
 
-/// Review Focus 3: the raw shares its work with a scanlation under `en`,
+/// Review Focus 3: the raw shares its work with an alt translation under `en`,
 /// which the English work holds, so only the raw joins. Its place and note
-/// go with it, and its old work keeps the scanlation and no copy of the raw.
+/// go with it, and its old work keeps the alt translation and no copy of the
+/// raw.
 #[test]
 fn a_partial_join_leaves_no_copy_on_the_old_work() {
     let shelf = Shelf::new("joins-partial-no-copy");
@@ -4846,7 +4852,7 @@ fn a_partial_join_leaves_no_copy_on_the_old_work() {
     assert_eq!(
         editions(&conn, old),
         [labelled(EN_SCANS, None)],
-        "the old work keeps the scanlation and no copy of the raw"
+        "the old work keeps the alt translation and no copy of the raw"
     );
     assert_eq!(
         places(&conn),
@@ -4874,24 +4880,24 @@ fn a_partial_join_leaves_no_copy_on_the_old_work() {
 /// Korean volumes, in Korean and Chinese.
 const KOREAN: (&str, &str, &str) = ("ko", "official", "ko");
 const CHINESE: (&str, &str, &str) = ("zh", "official", "zh");
-/// Korean and Chinese scanlations.
+/// Korean and Chinese alt translations.
 const KOREAN_SCANS: (&str, &str, &str) = ("ko", "fan", "ko");
 const CHINESE_SCANS: (&str, &str, &str) = ("zh", "fan", "zh");
 
 /// Oshi volume 1 in Korean and in Chinese; the Oshinoko raw beside a Korean
-/// and a Chinese scanlation of it, which names put on one work; the Korean
+/// and a Chinese alt translation of it, which names put on one work; the Korean
 /// volume and the raw read whole and paired at 0.95. The Oshi work holds both
-/// scanlations' keys, so the raw alone can join. With `zh_first` the Chinese
-/// scanlation is derived before the raw and the Korean one, so the Oshinoko
-/// work's hub is `zh`; otherwise it is `ja`, which sorts first. Answers the
-/// Oshinoko work.
+/// alt translations' keys, so the raw alone can join. With `zh_first` the
+/// Chinese alt translation is derived before the raw and the Korean one, so the
+/// Oshinoko work's hub is `zh`; otherwise it is `ja`, which sorts first.
+/// Answers the Oshinoko work.
 fn two_kept(shelf: &Shelf, conn: &Connection, zh_first: bool) -> i64 {
     let (oshi, oshinoko) = ("Oshi/v01/Oshi v01.cbz", "Oshinoko/v01/Oshinoko v01.cbz");
     let korean = shelf.directory(conn, "Korean", "Manga", KOREAN, &[oshi]);
     shelf.directory(conn, "Chinese", "Manga", CHINESE, &[oshi]);
     shelf.directory(conn, "ScansZh", "Manga", CHINESE_SCANS, &[oshinoko]);
     if zh_first {
-        derive::derive(conn).expect("derives the Chinese scanlation first");
+        derive::derive(conn).expect("derives the Chinese alt translation first");
     }
     let raw = shelf.directory(conn, "Raw", "Manga", RAW, &[oshinoko]);
     shelf.directory(conn, "ScansKo", "Manga", KOREAN_SCANS, &[oshinoko]);
@@ -4908,7 +4914,7 @@ fn two_kept(shelf: &Shelf, conn: &Connection, zh_first: bool) -> i64 {
             labelled(KOREAN_SCANS, None),
             labelled(CHINESE_SCANS, None)
         ],
-        "the fixture: the raw and both scanlations on one work"
+        "the fixture: the raw and both alt translations on one work"
     );
     old
 }
@@ -4939,8 +4945,8 @@ fn a_work_whose_hub_joined_takes_the_first_key_it_keeps_as_hub() {
     assert_eq!(commits, 0, "and the derive after commits nothing");
 }
 
-/// The Chinese scanlation came first, so the old work's hub is `zh` and not
-/// its first key; the raw joins and the hub stays.
+/// The Chinese alt translation came first, so the old work's hub is `zh` and
+/// not its first key; the raw joins and the hub stays.
 #[test]
 fn a_work_whose_hub_stays_keeps_it_when_another_edition_joins() {
     let shelf = Shelf::new("joins-hub-stays");
@@ -4965,10 +4971,10 @@ fn a_work_whose_hub_stays_keeps_it_when_another_edition_joins() {
 }
 
 /// The raw's old work holds a tag, a hand value that holds nothing where it
-/// is, and keeps its document under the raws' directory, which its hub `ja`
-/// names. When the raw joins, the hub becomes the scanlation's `ko`, under
-/// another directory, and the document goes with it: nothing is left to be
-/// reported as owed to no work, on that derive or the next.
+/// is, and keeps its document under the originals' directory, which its hub
+/// `ja` names. When the raw joins, the hub becomes the alt translation's `ko`,
+/// under another directory, and the document goes with it: nothing is left to
+/// be reported as owed to no work, on that derive or the next.
 #[test]
 fn a_hand_document_follows_its_work_when_its_hub_joins_away() {
     let shelf = Shelf::new("joins-hub-document");
@@ -4988,11 +4994,11 @@ fn a_hand_document_follows_its_work_when_its_hub_joins_away() {
             .expect("addresses the work")
             .expect("a work under a directory has an address")
     };
-    let (raws, scans) = (root_of(&conn, &ja).path, root_of(&conn, &scanned).path);
+    let (originals, scans) = (root_of(&conn, &ja).path, root_of(&conn, &scanned).path);
     let was = address(&conn);
     assert!(
-        was.starts_with(&raws) && was.is_file(),
-        "the fixture: the document is under the raws: {}",
+        was.starts_with(&originals) && was.is_file(),
+        "the fixture: the document is under the originals: {}",
         was.display()
     );
 
@@ -5001,13 +5007,13 @@ fn a_hand_document_follows_its_work_when_its_hub_joins_away() {
     let now = address(&conn);
     assert!(
         now.starts_with(&scans) && now.is_file(),
-        "the document is at the work's address, under the scanlation: {}",
+        "the document is at the work's address, under the alt translation: {}",
         now.display()
     );
     let name = now.file_name().expect("a file name");
     assert!(
-        !was.exists() && !raws.join(".taiyaku").join(name).exists(),
-        "and no copy is left under the raws"
+        !was.exists() && !originals.join(".taiyaku").join(name).exists(),
+        "and no copy is left under the originals"
     );
     assert_eq!(
         (report.orphan_documents.len(), report.repaired_documents),
@@ -5033,11 +5039,11 @@ fn a_stamp_alias_survives_a_whole_work_join() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, _) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     conn.execute(
         "INSERT INTO stamp_alias (work_id, edition, was_sha256, was_nth, now_sha256, now_nth)
          VALUES (?1, 'ja', 'stamped', 0, ?2, 0)",
-        rusqlite::params![raws, ja],
+        rusqlite::params![originals, ja],
     )
     .expect("an alias on the raw");
 
@@ -5132,9 +5138,9 @@ fn a_refused_move_leaves_both_editions_and_is_counted() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, id) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
-    place(&conn, raws, "ja", 2);
+    place(&conn, originals, "ja", 2);
     derive::derive(&conn).expect("derives the join");
     let placed = places(&conn);
     assert_eq!(
@@ -5192,9 +5198,9 @@ fn splitting_a_joined_edition_with_scanned_spreads_moves_it_back() {
     let ja_pages = [SINGLE, DOUBLE, SINGLE, SINGLE, SINGLE];
     let (_, [en, ja]) = english_and_raw_sized(&shelf, &conn, &[SINGLE; 5], &ja_pages);
     let id = pair(&conn, &en, &ja, 0.95);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
-    place(&conn, raws, "ja", 3);
+    place(&conn, originals, "ja", 3);
     derive::derive(&conn).expect("derives the join");
     assert_eq!(
         (
@@ -5310,9 +5316,9 @@ fn a_file_back_under_another_key_leaves_its_edition_where_it_is() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (en, ja, id) = english_and_raw(&shelf, &conn);
-    let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
-    place(&conn, raws, "ja", 2);
+    place(&conn, originals, "ja", 2);
     derive::derive(&conn).expect("derives the join");
     let placed = places(&conn);
     matches::set_state(&conn, &[id], State::Split, None).expect("splits the pair");
@@ -5320,7 +5326,7 @@ fn a_file_back_under_another_key_leaves_its_edition_where_it_is() {
         "UPDATE root SET edition_key = 'jp' WHERE id = ?1",
         [root_of(&conn, &ja).id],
     )
-    .expect("keys the raws jp");
+    .expect("keys the originals jp");
 
     let report = derive::derive(&conn).expect("derives");
 
@@ -5346,10 +5352,10 @@ fn a_file_back_under_another_key_leaves_its_edition_where_it_is() {
     );
 }
 
-/// The raw and a Korean scanlation, which names put on one work, both pair with
-/// the English volume at the bar and join it with their group; once the raw's
-/// pair is split, the Korean file joins by its own pair and the raw stays where
-/// its name puts it, rather than coming back with its group.
+/// The raw and a Korean alt translation, which names put on one work, both pair
+/// with the English volume at the bar and join it with their group; once the
+/// raw's pair is split, the Korean file joins by its own pair and the raw stays
+/// where its name puts it, rather than coming back with its group.
 #[test]
 fn a_split_file_stays_behind_when_its_group_joins_through_another_file() {
     let shelf = Shelf::new("joins-split-group");
@@ -5399,7 +5405,7 @@ fn a_split_file_stays_behind_when_its_group_joins_through_another_file() {
     assert_eq!(commits, 0, "the next derive commits nothing");
 }
 
-/// A Korean raw and a Chinese one.
+/// A Korean original and a Chinese one.
 const KOREAN_RAW: (&str, &str, &str) = ("ko", "raw", "ko");
 const CHINESE_RAW: (&str, &str, &str) = ("zh", "raw", "zh");
 
@@ -5447,13 +5453,13 @@ const HUB: [(&str, (&str, &str, &str), &str); 5] = [
 ];
 
 /// Five volumes, each a series of its own, read whole: the official English
-/// Oshi, the fan translation Quill, and three raws, Fern in Japanese, Kite in
-/// Korean and Xeno in Chinese. Fern and Kite pair best with Quill, at 0.95 and
-/// 0.94; Oshi pairs with Quill at 0.93 and with Kite at 0.92; `beside` adds
+/// Oshi, the alt translation Quill, and three originals, Fern in Japanese, Kite
+/// in Korean and Xeno in Chinese. Fern and Kite pair best with Quill, at 0.95
+/// and 0.94; Oshi pairs with Quill at 0.93 and with Kite at 0.92; `beside` adds
 /// one pair at 0.90. Derived, so Quill, Fern and Kite join Oshi's work, then
 /// Oshi and Quill's pair is split and derived again. The directories are added
-/// and the pairs stored in that order, or in the opposite one when
-/// `reversed`; the files are written into `shelf` when `write`.
+/// and the pairs stored in that order, or in the opposite one when `reversed`;
+/// the files are written into `shelf` when `write`.
 fn hub_split_from_its_host(shelf: &Shelf, write: bool, reversed: bool, beside: Beside) -> HubSplit {
     let library = Library::open_in_memory().expect("open");
     let (files, pairs) = {
@@ -5705,7 +5711,7 @@ fn files_left_behind_together_stay_together_and_take_in_another() {
 }
 
 /// A file the moving file still reaches through files that join, joins with
-/// them. Alpha pairs with the fan translation Quill and with Beta, Beta with
+/// them. Alpha pairs with the alt translation Quill and with Beta, Beta with
 /// Gamma, and Gamma with Oshi. Once Oshi and Quill's pair is split, Quill
 /// stays out and the other three join Oshi along that chain, Alpha marked by
 /// its pair with Beta, though its best pair is the one with Quill.
@@ -5778,11 +5784,11 @@ fn a_file_tied_to_the_join_through_files_that_join_joins_with_them() {
     );
 }
 
-/// Names put the Japanese raw Fern and a Korean raw on one work, and Fern's
-/// one pair, with the fan translation Quill, moves that group to Quill's side.
-/// Once Oshi and Quill's pair is split, the Korean raw joins Oshi by its own
-/// pair and brings Fern along by names. The pair that first moved their group
-/// names Quill, which stays out, so neither carries it as a mark.
+/// Names put the Japanese original Fern and a Korean original on one work, and
+/// Fern's one pair, with the alt translation Quill, moves that group to Quill's
+/// side. Once Oshi and Quill's pair is split, the Korean original joins Oshi by
+/// its own pair and brings Fern along by names. The pair that first moved their
+/// group names Quill, which stays out, so neither carries it as a mark.
 #[test]
 fn a_file_its_name_brings_along_is_not_marked_by_a_pair_with_a_file_left_behind() {
     let shelf = Shelf::new("joins-split-names");
@@ -5795,12 +5801,12 @@ fn a_file_its_name_brings_along_is_not_marked_by_a_pair_with_a_file_left_behind(
     );
     let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[oshi]);
     let fans = shelf.directory(&conn, "Fan", "Manga", FAN, &[quill]);
-    let raws = shelf.directory(&conn, "Raw", "Manga", RAW, &[fern]);
+    let originals = shelf.directory(&conn, "Raw", "Manga", RAW, &[fern]);
     let korean = shelf.directory(&conn, "RawKo", "Manga", KOREAN_RAW, &[fern]);
     derive::derive(&conn).expect("derives");
     let en = digest(&conn, &volumes, oshi);
     let fan = digest(&conn, &fans, quill);
-    let ja = digest(&conn, &raws, fern);
+    let ja = digest(&conn, &originals, fern);
     let ko = digest(&conn, &korean, fern);
     for file in [&en, &fan, &ja, &ko] {
         read(&conn, file, "whole");
@@ -5826,12 +5832,12 @@ fn a_file_its_name_brings_along_is_not_marked_by_a_pair_with_a_file_left_behind(
             labelled(RAW, Some(en_ko)),
             labelled(KOREAN_RAW, Some(en_ko)),
         ],
-        "Fern comes along with the Korean raw, by the pair that moved their group"
+        "Fern comes along with the Korean original, by the pair that moved their group"
     );
     assert_eq!(
         marked(&conn, host),
         [("ko".to_owned(), en_ko, true)],
-        "only the Korean raw is marked, and no mark names Quill"
+        "only the Korean original is marked, and no mark names Quill"
     );
     let apart = holder(&conn, &fan);
     assert_eq!(
@@ -5849,8 +5855,8 @@ const JAPANESE: (&str, &str, &str) = ("ja", "official", "ja");
 const ENGLISH_RAW: (&str, &str, &str) = ("en", "raw", "en");
 
 /// Names tie a group's editions a join leaves behind into one component:
-/// Gin's English fan translation is left behind when its raws join Hana,
-/// which holds `en`, and its Korean raw when Hana joins Zan, which holds
+/// Gin's English alt translation is left behind when its originals join Hana,
+/// which holds `en`, and its Korean original when Hana joins Zan, which holds
 /// `ko`. The two stay together on Gin's work, so Xeno's English raw, paired
 /// with Gin's Korean, stays out rather than take the key Gin's English holds.
 #[test]
@@ -5905,7 +5911,7 @@ fn a_group_left_behind_at_two_joins_keeps_its_editions_together() {
                 labelled(KOREAN, None)
             ]
         ),
-        "Hana and Gin's Japanese raw are on Zan's work, each marked by the first pair naming it"
+        "Hana and Gin's Japanese original are on Zan's work, each marked by the first pair naming it"
     );
     assert_eq!(
         (
@@ -5930,13 +5936,13 @@ fn a_group_left_behind_at_two_joins_keeps_its_editions_together() {
     assert_eq!(commits, 0, "the next derive commits nothing");
 }
 
-/// Hana, the older series, in French and a Japanese raw; Gin in English and
-/// in Japanese labelled `japanese`; Yuki's fan translation. Hana's French and
-/// Gin's English pair at 0.95, so Gin's English, its hub, joins Hana, and its
-/// Japanese, whose key Hana holds, is left behind; that Japanese pairs with
-/// Yuki at 0.93. Answers the store, Gin's work before the pairs were stored,
-/// the digests of Hana's French, Gin's English, Gin's Japanese and Yuki, and
-/// the two pairs.
+/// Hana, the older series, holds a French edition and the Japanese original;
+/// Gin an English one and a Japanese one labelled `japanese`; Yuki an alt
+/// translation. Hana's French and Gin's English pair at 0.95, so Gin's English,
+/// its hub, joins Hana, and its Japanese, whose key Hana holds, is left behind;
+/// that Japanese pairs with Yuki at 0.93. Answers the store, Gin's work before
+/// the pairs were stored, the digests of Hana's French, Gin's English, Gin's
+/// Japanese and Yuki, and the two pairs.
 fn left_with_its_hub_gone(
     shelf: &Shelf,
     japanese: (&str, &str, &str),
@@ -5987,14 +5993,14 @@ fn left_with_its_hub_gone(
     (library, gin, files, pairs)
 }
 
-/// Hana, the older series, in French and a Japanese raw; Gin in English, its
-/// hub, a Japanese raw and German; Yuki's fan translation. Hana's French and
-/// Gin's English pair at 0.95 and Gin's raw and Yuki at 0.93, so Gin's work is
-/// written onto by no group: its English and German join Hana, and its raw,
-/// whose key Hana holds, is left behind and joins Yuki. `pinned` adds a book
-/// pin on Gin's raw first, which a move of that edition refuses. Answers the
-/// store, the six digests (Hana's two, Gin's three, Yuki's), the two pairs
-/// and the report of the derive that joins them.
+/// Hana, the older series, holds a French edition and the Japanese original;
+/// Gin an English one, its hub, the Japanese original and a German one; Yuki an
+/// alt translation. Hana's French and Gin's English pair at 0.95 and Gin's raw
+/// and Yuki at 0.93, so Gin's work is written onto by no group: its English and
+/// German join Hana, and its raw, whose key Hana holds, is left behind and
+/// joins Yuki. `pinned` adds a book pin on Gin's raw first, which a move of
+/// that edition refuses. Answers the store, the six digests (Hana's two, Gin's
+/// three, Yuki's), the two pairs and the report of the derive that joins them.
 fn gin_strays(shelf: &Shelf, pinned: bool) -> (Library, [String; 6], [i64; 2], DeriveReport) {
     let library = Library::open_in_memory().expect("open");
     let (files, pairs, report) = {
@@ -6098,10 +6104,10 @@ fn a_stray_works_edition_whose_move_is_refused_is_counted() {
     );
 }
 
-/// A part a join leaves behind ranks by the editions it holds, not by those
-/// of its group that left: Gin's Japanese raw, left behind when Gin's official
-/// English joins Hana, ranks below Yuki's fan translation and joins Yuki's
-/// work.
+/// A part a join leaves behind ranks by the editions it holds, not by those of
+/// its group that left: Gin's Japanese original, left behind when Gin's
+/// official English joins Hana, ranks below Yuki's alt translation and joins
+/// Yuki's work.
 #[test]
 fn a_part_left_behind_ranks_by_the_editions_it_holds() {
     let shelf = Shelf::new("joins-left-rank");
@@ -6138,7 +6144,7 @@ fn a_part_left_behind_ranks_by_the_editions_it_holds() {
 /// A part a join leaves behind that hosts keeps its group's work, and where
 /// the hub that work had left takes the best edition of its own there as hub,
 /// never a guest's: Gin's official Japanese, left behind when Gin's English
-/// joins Hana, hosts Yuki's fan translation on Gin's work, which keeps series
+/// joins Hana, hosts Yuki's alt translation on Gin's work, which keeps series
 /// Gin with hub `ja`, though Yuki's key `fan` sorts first and names Yuki's work.
 #[test]
 fn a_part_left_behind_whose_hub_left_keeps_its_work_and_its_own_hub() {
@@ -6173,12 +6179,13 @@ fn a_part_left_behind_whose_hub_left_keeps_its_work_and_its_own_hub() {
     assert_eq!(commits, 0, "the next derive commits nothing");
 }
 
-/// Hana, the older series, in French, a Japanese raw and a Korean raw; Gin
-/// in English, a Japanese raw and an official Korean; with `yuki`, Yuki's
-/// scanlation. Hana's French and Gin's English pair at 0.95, so Gin's English,
-/// its hub, joins Hana, and its Japanese and Korean, whose keys Hana holds,
-/// are left behind together; Gin's Korean pairs with Yuki at 0.93. Answers the
-/// store, Gin's work, Gin's three digests, and Yuki's digest and pair.
+/// Hana, the older series, holds a French edition and the Japanese and Korean
+/// originals; Gin an English one, the Japanese original and the official
+/// Korean; with `yuki`, Yuki holds an alt translation. Hana's French and Gin's
+/// English pair at 0.95, so Gin's English, its hub, joins Hana, and its
+/// Japanese and Korean, whose keys Hana holds, are left behind together; Gin's
+/// Korean pairs with Yuki at 0.93. Answers the store, Gin's work, Gin's three
+/// digests, and Yuki's digest and pair.
 fn left_in_two_editions(
     shelf: &Shelf,
     yuki: bool,
@@ -6222,8 +6229,8 @@ fn left_in_two_editions(
 }
 
 /// Where the hub a part's work had left, the part's best edition by kind
-/// becomes its hub, not the first by key: Gin's Japanese raw and Korean
-/// official, left behind together, host Yuki's scanlation on Gin's work with
+/// becomes its hub, not the first by key: Gin's Japanese original and official
+/// Korean, left behind together, host Yuki's alt translation on Gin's work with
 /// hub `ko`.
 #[test]
 fn a_part_left_behind_takes_its_best_edition_as_hub() {
@@ -6256,8 +6263,8 @@ fn a_part_left_behind_takes_its_best_edition_as_hub() {
 }
 
 /// A part left behind that hosts nothing takes its best edition as hub too:
-/// with no Yuki, Gin's Japanese raw and Korean official stay on Gin's work,
-/// whose hub left with its English, with hub `ko`.
+/// with no Yuki, Gin's Japanese original and official Korean stay on Gin's
+/// work, whose hub left with its English, with hub `ko`.
 #[test]
 fn a_part_left_behind_hosting_nothing_takes_its_best_edition_as_hub() {
     let shelf = Shelf::new("joins-left-lone-hub");
@@ -6284,9 +6291,9 @@ fn a_part_left_behind_hosting_nothing_takes_its_best_edition_as_hub() {
 
 /// A join that would part a group's editions left behind applies nothing, so
 /// the pair of higher V keeps its join (spec §4): Gin's English, left behind
-/// when its raws join Hana, takes in Yuki's Korean raw at 0.93. Zan's pair
-/// with Hana at 0.91 would leave Gin's Korean behind beside it, under the key
-/// Yuki's holds, so it joins nothing, and Zan stays alone.
+/// when its originals join Hana, takes in Yuki's Korean original at 0.93. Zan's
+/// pair with Hana at 0.91 would leave Gin's Korean behind beside it, under the
+/// key Yuki's holds, so it joins nothing, and Zan stays alone.
 #[test]
 fn a_join_that_would_part_a_groups_editions_left_behind_applies_nothing() {
     let shelf = Shelf::new("joins-left-clash");
@@ -6343,7 +6350,7 @@ fn a_join_that_would_part_a_groups_editions_left_behind_applies_nothing() {
                 labelled(KOREAN_RAW, Some(hana_gin))
             ]
         ),
-        "Gin's raws are on Hana's work"
+        "Gin's originals are on Hana's work"
     );
     assert_eq!(
         (holder(&conn, &yuki_ko), editions(&conn, gin)),
@@ -6426,7 +6433,7 @@ struct Drawn {
 }
 
 /// A directory holding volumes 1 and 2 of a series no drawn file names, side
-/// by side as a directory of raws holds them, volume 1 paired with
+/// by side as a directory of originals holds them, volume 1 paired with
 /// `files[with]` at `v`: volume 2 follows where volume 1 joins, and then
 /// volume 2 of `files[with]`'s series arrives under its directory's label,
 /// last when built in order and first when built reversed.
@@ -6442,7 +6449,7 @@ struct Follow {
 
 fn drawn(seed: u64) -> Drawn {
     let mut draw = Seeded::new(seed);
-    // Half the stores are crowded: one series in three fan or raw editions
+    // Half the stores are crowded: one series in three `fan` or `raw` editions
     // among three to five series of one edition each, all under three keys,
     // so joins leave its editions behind more than once.
     let crowded = draw.one_in(2);
@@ -7104,9 +7111,9 @@ fn a_spare_goes_where_its_edition_goes() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let again = |n: u32| format!("Oshinoko/Oshinoko v{n:02} (2).cbz");
-    let mut raws: Vec<String> = (1..=4).map(oshinoko).collect();
-    raws.extend([again(1), again(4)]);
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let mut originals: Vec<String> = (1..=4).map(oshinoko).collect();
+    originals.extend([again(1), again(4)]);
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let (shown1, spare1) = shown_and_spares(&conn, &shelved.raw, &[oshinoko(1), again(1)]);
     let (shown4, spare4) = shown_and_spares(&conn, &shelved.raw, &[oshinoko(4), again(4)]);
     let (first, fourth) = (holder(&conn, &shown1), holder(&conn, &shown4));
@@ -7172,11 +7179,11 @@ fn reason(key: &str, by: Option<&str>) -> (String, Option<String>) {
     (key.to_owned(), by.map(str::to_owned))
 }
 
-/// The Oshinoko raw, whose copy of more pages shows, shares a work with a
-/// scanlation under the Oshi work's key, so the raw joins Oshi and the
-/// scanlation stays. Left behind, the scanlation hosts the Kaguya raw, one
-/// copy arriving under the key the Oshinoko raw left. The raw's reason goes
-/// with it, and none is left behind for the Kaguya raw to take.
+/// The Oshinoko raw, whose copy of more pages shows, shares a work with an
+/// alt translation under the Oshi work's key, so the raw joins Oshi and the alt
+/// translation stays. Left behind, it hosts the Kaguya raw, one copy arriving
+/// under the key the Oshinoko raw left. The raw's reason goes with it, and none
+/// is left behind for the Kaguya raw to take.
 #[test]
 fn a_reason_goes_with_its_edition_and_none_stays_for_its_key() {
     let shelf = Shelf::new("joins-reason-moves");
@@ -7192,7 +7199,7 @@ fn a_reason_goes_with_its_edition_and_none_stays_for_its_key() {
     write_archive(&shelf.path("Raw", longer), 4);
     let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[file]);
     let scans = shelf.directory(&conn, "Scans", "Manga", EN_SCANS, &[file]);
-    let others = shelf.directory(&conn, "Other raws", "Manga", RAW, &[kaguya]);
+    let others = shelf.directory(&conn, "Other originals", "Manga", RAW, &[kaguya]);
     derive::derive(&conn).expect("derives");
     let en = digest(&conn, &volumes, english);
     let shown = digest(&conn, &raw, longer);
@@ -7205,7 +7212,7 @@ fn a_reason_goes_with_its_edition_and_none_stays_for_its_key() {
     assert_eq!(
         (holder(&conn, &scanned), reasons(&conn, old)),
         (old, vec![reason("en", None), reason("ja", Some("pages"))]),
-        "the fixture: the raw shows its copy of more pages, beside the scanlation"
+        "the fixture: the raw shows its copy of more pages, beside the alt translation"
     );
     pair(&conn, &en, &shown, 0.97);
     pair(&conn, &scanned, &guest, 0.95);
@@ -7220,7 +7227,7 @@ fn a_reason_goes_with_its_edition_and_none_stays_for_its_key() {
             holder(&conn, &guest)
         ),
         (host, old, old),
-        "the fixture: the raw joined Oshi, and the Kaguya raw the scanlation under its key"
+        "the fixture: the raw joined Oshi, and the Kaguya raw the alt translation, under its key"
     );
     assert_eq!(
         (reasons(&conn, host), reasons(&conn, old)),
@@ -7232,9 +7239,9 @@ fn a_reason_goes_with_its_edition_and_none_stays_for_its_key() {
     );
 }
 
-/// Raws 1 and 3 join Oshi and raw 2 joins Oshi Alt, raw 2 holding two spares
-/// beside it: counted, its spares would give Oshi Alt three to Oshi's two.
-/// By the shown copies alone Oshi leads, and raw 4 follows into it.
+/// Originals 1 and 3 join Oshi and raw 2 joins Oshi Alt, raw 2 holding two
+/// spares beside it: counted, its spares would give Oshi Alt three to Oshi's
+/// two. By the shown copies alone Oshi leads, and raw 4 follows into it.
 #[test]
 fn a_spare_casts_no_vote_in_a_follow() {
     let shelf = Shelf::new("joins-spare-no-vote");
@@ -7246,9 +7253,9 @@ fn a_spare_casts_no_vote_in_a_follow() {
         "Oshinoko/Oshinoko v02 (2).cbz".to_owned(),
         "Oshinoko/Oshinoko v02 (3).cbz".to_owned(),
     ];
-    let mut raws: Vec<String> = (1..=4).map(oshinoko).collect();
-    raws.extend(copies[1..].iter().cloned());
-    let shelved = shelved(&shelf, &conn, &[oshi(1), oshi(3), alt.clone()], &raws);
+    let mut originals: Vec<String> = (1..=4).map(oshinoko).collect();
+    originals.extend(copies[1..].iter().cloned());
+    let shelved = shelved(&shelf, &conn, &[oshi(1), oshi(3), alt.clone()], &originals);
     let other = digest(&conn, &shelved.volumes, &alt);
     let (shown2, spares2) = shown_and_spares(&conn, &shelved.raw, &copies);
     assert_eq!(spares2.len(), 2, "the fixture: raw 2 holds two spares");
@@ -7269,7 +7276,7 @@ fn a_spare_casts_no_vote_in_a_follow() {
             holder(&conn, &shelved.en(&conn, 1)),
             holder(&conn, &shelved.en(&conn, 3))
         ),
-        "the fixture: raw 2 joined Oshi Alt, raws 1 and 3 Oshi"
+        "the fixture: raw 2 joined Oshi Alt, originals 1 and 3 Oshi"
     );
     assert_eq!(
         (
@@ -8720,15 +8727,15 @@ fn a_key_swapping_pick_drops_the_alignment_of_a_copy_no_pair_names() {
     );
 }
 
-/// A work built by names holding the English volume, a fan translation and
-/// the raw's two copies, the switch on; the fan translation's pair with
-/// `v01` aligns it from the fan edition to `ja`. A pick of `v01b` swaps the
-/// raw keys: the fan edition is aligned to `ja-2`, which shows `v01` now, by
+/// A work built by names holding the English volume, an alt translation and
+/// the raw's two copies, the switch on; the alt translation's pair with
+/// `v01` aligns it from the alt edition to `ja`. A pick of `v01b` swaps the
+/// raw keys: the alt edition is aligned to `ja-2`, which shows `v01` now, by
 /// `v01`'s runs, and its alignment to `ja` goes, counted, as no pair names
 /// `v01b` with it. Kept, it would number `v01b`'s pages by `v01`'s runs. A
 /// second derive writes nothing.
 #[test]
-fn a_key_swapping_pick_drops_a_fan_editions_alignment_to_the_copy_it_no_longer_shows() {
+fn a_key_swapping_pick_drops_an_alt_editions_alignment_to_the_copy_it_no_longer_shows() {
     let shelf = Shelf::new("joins-named-swap-fan");
     let library = Library::open_in_memory().expect("open");
     let mut conn = library.conn();
@@ -8760,7 +8767,7 @@ fn a_key_swapping_pick_drops_a_fan_editions_alignment_to_the_copy_it_no_longer_s
             ],
             vec![from_fan("ja", v01_runs())]
         ),
-        "the fixture: one work by names, the fan edition aligned to ja by v01's runs"
+        "the fixture: one work by names, the alt edition aligned to ja by v01's runs"
     );
     crate::copies::put_pick(&conn, &v01b, None, std::slice::from_ref(&v01)).expect("picks v01b");
 
@@ -8787,7 +8794,7 @@ fn a_key_swapping_pick_drops_a_fan_editions_alignment_to_the_copy_it_no_longer_s
             vec![from_fan("ja-2", v01_runs())],
             1
         ),
-        "the fan edition aligned to ja-2 by v01's runs, its alignment to ja dropped, counted"
+        "the alt edition aligned to ja-2 by v01's runs, its alignment to ja dropped, counted"
     );
     let changes = conn.total_changes();
     let (commits, again) = commits_during(&mut conn, derive::derive);
@@ -8963,12 +8970,12 @@ fn a_pair_applies_only_between_files_of_one_shape() {
         "Oshi/Oshi v02-03.cbz",
         "Oshi/Oshi v01-05.cbz",
     ];
-    let raws = ["Oshinoko/Oshinoko v01.cbz", "Oshinoko/Oshinoko v01-03.cbz"];
+    let originals = ["Oshinoko/Oshinoko v01.cbz", "Oshinoko/Oshinoko v01-03.cbz"];
     let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &english);
-    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &raws);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &originals);
     derive::derive(&conn).expect("derives");
     let [en1, en1_3, en2_3, en1_5] = english.map(|file| digest(&conn, &volumes, file));
-    let [ja1, ja1_3] = raws.map(|file| digest(&conn, &raw, file));
+    let [ja1, ja1_3] = originals.map(|file| digest(&conn, &raw, file));
     for file in [&en1, &en1_3, &en2_3, &en1_5, &ja1, &ja1_3] {
         read(&conn, file, "whole");
     }
@@ -9333,7 +9340,7 @@ fn a_range_book_a_store_before_ranges_joined_to_a_volume_leaves_it() {
 }
 
 /// Raw volume 4 and its copy, which a store before copies stitched into one
-/// edition, in the derive that first joins raws 1 to 3 to their English
+/// edition, in the derive that first joins originals 1 to 3 to their English
 /// volumes: volume 4 follows its directory into the English series, where no
 /// row sits at its address, and the key over its shown copy alone names no
 /// row. The key that store hashed finds its work, which keeps its id, its
@@ -9346,8 +9353,8 @@ fn a_volume_stitched_with_its_copy_keeps_its_work_as_it_follows() {
     let library = Library::open_in_memory().expect("open");
     let mut conn = library.conn();
     let copy = "Oshinoko/Oshinoko v04b.cbz".to_owned();
-    let raws: Vec<String> = (1..=4).map(oshinoko).chain([copy.clone()]).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=4).map(oshinoko).chain([copy.clone()]).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     let (fourth, spare) = (shelved.ja(&conn, 4), digest(&conn, &shelved.raw, &copy));
     let stitched = holder(&conn, &fourth);
     assert_eq!(
@@ -9420,7 +9427,7 @@ fn a_volume_stitched_with_its_copy_keeps_its_work_as_it_follows() {
             (report.spares, report.emptied_works, report.unfolded_works),
         ),
         ((3, 1, 1), (1, 3, 0)),
-        "three joined, their raws' own works folded away, volume 4 followed and its work \
+        "three joined, their originals' own works folded away, volume 4 followed and its work \
          rekeyed onto its shown copy: {report:?}"
     );
     let changes = conn.total_changes();
@@ -9447,7 +9454,7 @@ const QUX_RAW: &str = "Qux/v01/Qux v01.cbz";
 const AQUX_RAW: &str = "Aqux/v01/Aqux v01.cbz";
 
 /// What [`joined_apart`] makes: the four digests, the other raw's second, the
-/// work each translation holds, and the raws' directory.
+/// work each translation holds, and the originals' directory.
 struct JoinedApart {
     en: String,
     fr: String,
@@ -9508,7 +9515,7 @@ fn joined_apart(
 }
 
 /// A rule giving the series directory of `file` Foo's series, so the two
-/// raws are one set's copies, held where the rule puts them.
+/// originals are one set's copies, held where the rule puts them.
 fn filed_under_foo(conn: &Connection, file: &str) {
     let (series, _) = file.split_once('/').expect("a series directory");
     conn.execute(
@@ -9519,7 +9526,7 @@ fn filed_under_foo(conn: &Connection, file: &str) {
     .expect("a rule giving the raw Foo's series");
 }
 
-/// The raws' library with each copy an edition.
+/// The originals' library with each copy an edition.
 fn switched_on(conn: &Connection, raw: &Root) {
     libraries::set_each_copy_an_edition(conn, library_of_root(conn, raw.id), true)
         .expect("turns the switch on");
@@ -9529,7 +9536,7 @@ fn switched_on(conn: &Connection, raw: &Root) {
 /// derived, by what two stores of the same files share: the series of each
 /// work holding Foo's file and the other raw's, every edition, each reader's
 /// row by its work's series, the series, volume and hub of the works the two
-/// raws joined, and the commits and changes of a second derive.
+/// originals joined, and the commits and changes of a second derive.
 #[derive(Debug, PartialEq)]
 struct Ended {
     holding: [Vec<String>; 2],
@@ -9691,7 +9698,7 @@ fn a_joined_raw_a_rule_makes_another_sets_copy_leaves_its_old_work_whichever_com
             laid("Foo", "ja", foo),
             laid("Foo", "ja-2", qux),
         ],
-        "Foo's work holds both raws, each an edition"
+        "Foo's work holds both originals, each an edition"
     );
     assert_eq!(
         switch_first.readers,
@@ -9708,7 +9715,7 @@ fn a_joined_raw_a_rule_makes_another_sets_copy_leaves_its_old_work_whichever_com
             ("Bar".to_owned(), Some(1.0), "en".to_owned()),
             ("Baz".to_owned(), Some(1.0), "fr".to_owned()),
         ],
-        "both works the raws joined stand, each with its translation for hub"
+        "both works the originals joined stand, each with its translation for hub"
     );
     assert_eq!(
         switch_first.again,
@@ -9762,8 +9769,8 @@ fn a_joined_raw_a_rule_makes_another_sets_copy_leaves_its_old_work_whichever_com
 /// is now Aqux's spare with the switch off and its copy `ja-2` with it on,
 /// is retired in both orders, its place waiting on Bar's work.
 #[test]
-fn a_joined_raw_a_rule_shows_over_another_raw_retires_that_raws_old_edition_whichever_comes_first()
-{
+fn a_joined_raw_a_rule_shows_over_another_raw_retires_the_old_edition_of_that_raw_whichever_comes_first()
+ {
     let orders = in_both_orders("joins-rule-shows-over-a-copy", AQUX_RAW);
     let JoinedApart {
         en,
@@ -9791,7 +9798,7 @@ fn a_joined_raw_a_rule_shows_over_another_raw_retires_that_raws_old_edition_whic
             laid("Foo", "ja", aqux),
             laid("Foo", "ja-2", foo),
         ],
-        "Foo's work holds both raws, Aqux under ja"
+        "Foo's work holds both originals, Aqux under ja"
     );
     assert_eq!(
         switch_first.readers,
@@ -9808,7 +9815,7 @@ fn a_joined_raw_a_rule_shows_over_another_raw_retires_that_raws_old_edition_whic
             ("Bar".to_owned(), Some(1.0), "en".to_owned()),
             ("Baz".to_owned(), Some(1.0), "fr".to_owned()),
         ],
-        "both works the raws joined stand, each with its translation for hub"
+        "both works the originals joined stand, each with its translation for hub"
     );
     assert_eq!(
         switch_first.again,
@@ -10176,7 +10183,7 @@ fn a_rule_taking_a_joined_copy_out_of_its_set_retires_its_copy_edition_whichever
 /// `ja` kept as with the switch off and the place on `ja-2` waiting at its key
 /// and slot. A second derive writes nothing.
 #[test]
-fn a_rule_renaming_a_joined_raws_key_retires_its_old_copy_edition_whichever_comes_first() {
+fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whichever_comes_first() {
     let stores = in_three_stores("joins-copy-key-renamed", |conn| {
         conn.execute(
             "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)

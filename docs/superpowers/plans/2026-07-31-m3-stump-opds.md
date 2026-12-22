@@ -1035,7 +1035,7 @@ Create `crates/taiyaku-serve/src/stump/cache.rs`:
 //! resolve it once.
 //!
 //! **Absence is recorded too.** Most members of most works in this library are
-//! not in Stump at all — every raw scan, every fan translation — and a miss
+//! not in Stump at all — every raw scan, every alt translation — and a miss
 //! that is not remembered is a GraphQL round trip on every page turn.
 
 use std::collections::HashMap;
@@ -1457,7 +1457,7 @@ which is that page N agrees rather than that two files resemble each other.
 
 Answers are cached beside the sidecar, keyed by member sha256 so the same
 archive named by two works resolves once. Absence is cached too — most members
-here are raws and fan translations Stump has never seen, and an unremembered
+here are originals and alt translations Stump has never seen, and an unremembered
 miss is a round trip on every page turn. The write is atomic, unlike the
 progress write status.md records as thin.
 
@@ -1494,7 +1494,7 @@ Create `crates/taiyaku-serve/src/composite.rs`:
 //!
 //! Measured on the development instance: of the three editions
 //! `corpus/gotoubun-v01`'s sidecar records, Stump holds one. It indexes the
-//! English releases; the raws and fan translations taiyaku aligns them
+//! English releases; the originals and alt translations taiyaku aligns them
 //! *against* are not in it, and a library of English releases is what a Stump
 //! instance normally is.
 //!
@@ -1867,7 +1867,7 @@ git add crates/taiyaku-serve/src/composite.rs crates/taiyaku-serve/src/lib.rs \
 git commit -m "Serve a work whose editions live in two places
 
 Of the three editions gotoubun-v01's sidecar records, the development Stump
-holds one — it indexes the English releases, and the raws and fan translations
+holds one — it indexes the English releases, and the originals and alt translations
 taiyaku aligns them against are not in it. A source answering for a whole work
 would answer for no work in this library, so CompositeSource routes per member.
 
@@ -1909,7 +1909,7 @@ Create `crates/taiyaku-serve/src/opds.rs`:
 //! fetch pages — it is here for the one thing neither Stump nor Komga can
 //! express: **several editions grouped under one work**. Measured on the
 //! development instance, `Go-Toubun no Hanayome` and its Full Color Edition
-//! are two unrelated series of 14 books each; with the raws and the fan
+//! are two unrelated series of 14 books each; with the originals and the alt
 //! chapters one work would occupy four, with nothing relating them.
 //!
 //! XML is written by hand rather than through a crate. The element set is
@@ -2312,7 +2312,7 @@ Stump already serves OPDS-PSE, so this feed is not here to stream pages. It is
 here for the thing neither Stump nor Komga can express: several editions
 grouped under one work. On the development instance Go-Toubun no Hanayome and
 its Full Color Edition are two unrelated series of 14 books each, and with the
-raws and fan chapters one work would occupy four.
+originals and alt chapters one work would occupy four.
 
 An edition of seven chapter files streams as one publication of 235 pages,
 which works only because pages are addressed by flat index — the reader
@@ -2997,7 +2997,7 @@ fn stump_and_local_serve_the_same_bytes_for_the_same_member() {
         for member in &edition.members {
             let Some(Some(id)) = resolutions.get(&member.sha256) else {
                 // Expected, and the finding that shaped this milestone: Stump
-                // indexes the English releases and not the raws.
+                // indexes the English releases and not the originals.
                 skipped += 1;
                 continue;
             };
@@ -3042,7 +3042,7 @@ TAIYAKU_STUMP_KEY=<key> \
   cargo test -p taiyaku-serve corpus:: -- --nocapture
 ```
 
-Expected: `187 pages compared against stump; 8 members stump does not hold` — one 187-page member matched, and the raw and seven fan-translation members skipped. The exact numbers depend on the sidecar; the shape is what matters.
+Expected: `187 pages compared against stump; 8 members stump does not hold` — one 187-page member matched, and the raw and seven alt-translation members skipped. The exact numbers depend on the sidecar; the shape is what matters.
 
 - [ ] **Step 3: Make a skipped gate distinguishable from a real one**
 
@@ -3140,7 +3140,7 @@ Then, once the Panels run has happened, the performance targets from `scripts/re
 Add a `serve` example showing the Stump flags and the OPDS URL a reader points at:
 
 ```sh
-# beside Stump: English editions from the instance, raws from disk
+# beside Stump: English editions from the instance, originals from disk
 TAIYAKU_STUMP_URL=https://stump.example TAIYAKU_STUMP_KEY=… \
   taiyaku serve corpus/gotoubun-v01/taiyaku.json --addr 0.0.0.0:8484
 

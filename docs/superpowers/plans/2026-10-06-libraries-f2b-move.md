@@ -1843,9 +1843,9 @@ fn a_divided_work_stays_with_its_hub_and_its_other_edition_takes_its_history() {
     )
     .expect("an alignment between the two");
 
-    let report = moved(&conn, &moving, Target::New("Raws"));
+    let report = moved(&conn, &moving, Target::New("Originals"));
 
-    let raws = library_called(&conn, "Raws");
+    let originals = library_called(&conn, "Originals");
     assert_eq!(
         (report.works_kept, report.works_joined, report.works_split),
         (0, 0, 1)
@@ -1865,7 +1865,7 @@ fn a_divided_work_stays_with_its_hub_and_its_other_edition_takes_its_history() {
         1,
         "it holds its hub edition and no other"
     );
-    let split: i64 = scalar(&conn, &format!("SELECT id FROM work WHERE library_id = {raws}"));
+    let split: i64 = scalar(&conn, &format!("SELECT id FROM work WHERE library_id = {originals}"));
     for table in ["progress", "note"] {
         assert_eq!(
             scalar(

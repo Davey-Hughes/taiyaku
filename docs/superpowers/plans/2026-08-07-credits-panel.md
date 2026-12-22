@@ -527,7 +527,7 @@ export interface CreditsPanelProps {
 }
 
 /**
- * The pages a scanlation group asked for in exchange for the work, gathered in
+ * The pages a translation group asked for in exchange for the work, gathered in
  * one place.
  *
  * **Set aside, never hidden.** `modules/credits.ts` is normative: a group's
@@ -548,7 +548,7 @@ export interface CreditsPanelProps {
  * The empty case is a sentence rather than an empty box, following
  * `chapterLine`'s rule that "an empty readout reads as a bug, a labelled one
  * reads as a fact about this particular work". It is the common case: a raw
- * edition has no scanlation credits at all, and no sidecar in the corpus has
+ * edition has no translation credits at all, and no sidecar in the corpus has
  * had `taiyaku credits --write` run against it yet.
  */
 export function CreditsPanel({
@@ -819,7 +819,7 @@ print(d['editions']['en-fan'].get('credits'))"
 ```
 
 Expected: `[95, 168, 198, 225]`, matching
-`gotoubun_fan_edition_classifies_four_credit_pages`'s
+`gotoubun_alt_edition_classifies_four_credit_pages`'s
 `assert_eq!(pages, vec![95, 168, 198, 225])`. **These are zero-based page
 indices** — `credit_pages` reads run geometry — so the panel must show pages
 **96, 169, 199 and 226**. None is a joined spread (`en-fan`'s spreads are 45,

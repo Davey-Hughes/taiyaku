@@ -1278,7 +1278,7 @@ fn curation_of_cross_edition_copy_anchor_dormant_hand_and_volume_set_can_pick() 
     let fan = curation.editions["fan"]
         .chapters
         .as_ref()
-        .expect("fan chapters");
+        .expect("alt chapters");
     assert_eq!(
         fan[0].placement,
         Some(ChapterPlacement::CopyAnchor {
@@ -1400,7 +1400,7 @@ fn curation_of_range_and_volumeless_works_report_name_without_anchor_or_hand() {
     let fan = range.editions["fan"]
         .chapters
         .as_ref()
-        .expect("fan chapter edition");
+        .expect("alt chapter edition");
     assert_eq!(fan[0].placement, Some(ChapterPlacement::Name));
     assert!(!fan[0].can_split);
     assert_eq!(fan[0].split_pair_id, None);
@@ -1422,7 +1422,7 @@ fn curation_of_range_and_volumeless_works_report_name_without_anchor_or_hand() {
     let fan_book = volumeless.editions["fan"]
         .chapters
         .as_ref()
-        .expect("book fan chapters");
+        .expect("book alt chapters");
     assert_eq!(fan_book[0].placement, Some(ChapterPlacement::Name));
     assert!(!fan_book[0].can_split);
     assert!(!fan_book[0].can_undo_hand);
@@ -1756,7 +1756,7 @@ fn assign_spares_and_chapter_copy_set_others_boundaries() {
     .expect("seeds spare assignment and component boundaries");
 
     let cur = curation_of(&conn, 1).expect("reads curation");
-    let fan = cur.editions["fan"].chapters.as_ref().expect("fan chapters");
+    let fan = cur.editions["fan"].chapters.as_ref().expect("alt chapters");
     let spares_of_ch =
         |idx: usize| -> Vec<&str> { fan[idx].spares.iter().map(|s| s.sha256.as_str()).collect() };
     assert_eq!(spares_of_ch(0), Vec::<&str>::new());

@@ -16,7 +16,7 @@ the owner to check).
 
 The owner's goal (2026-11-15) is to move `Manga/Raw` and `Manga/Chapters` off
 Komga onto the NAS taiyaku, each series showing its English volumes with the
-raw and fan editions beside them. PR 3 joins volumes by content at V ≥ 0.87,
+raw and alt editions beside them. PR 3 joins volumes by content at V ≥ 0.87,
 with Split and Undo. But copies of one volume under one edition key are
 stitched end to end into one long edition (`derive::place`; member order is
 page order, `DeriveReport::merged`), and a ranged name (`v01-03`) is read as
@@ -388,7 +388,7 @@ and alignments dropped (`dropped_page_flags`, `dropped_alignments`).
    lists each name whose volume changes or that reads as a part; each is a
    range or a part.
 5. **Real material.** A copy of `~/temp/manga-test` with PR 3's
-   labels and fan rule, served and scanned. A prediction written before the
+   labels and `fan` rule, served and scanned. A prediction written before the
    run covers every copy set (the shown copy and why), ranged name, volume
    newly taking part (joins or not, V where measured) and content copy, by
    name for §3's cases, Kaguya `_v01_DC`, the `v06-07` packs, Zelda v1-v9

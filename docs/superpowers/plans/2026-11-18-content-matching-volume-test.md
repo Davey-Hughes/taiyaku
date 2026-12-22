@@ -253,13 +253,13 @@ Hand-apply each, run the standing tests, see the named test fail, restore: drop 
 
 | Role | Split | A | B |
 | --- | --- | --- | --- |
-| The negative that sets the bar | dev | `Volumes/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v10.cbz` | `…/[Oshi no Ko] - v12.cbz`, same directory |
+| The negative that sets the bar | dev | `Volumes/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v10.cbz` | `…/[Oshi no Ko] - v12.cbz`, same directory |
 | Negative, same series | dev | `Volumes/[Oshi no Ko]/[Oshi no Ko] - v02 (2023).cbz` | `…/[Oshi no Ko] - v09 (2025).cbz`, same directory |
 | Negative, other series | dev | `Volumes/Megami no Cafe Terrace/Megami no Cafe Terrace - v11 (2024).cbz` | `Volumes/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v11 (2019).cbz` |
 | Negative | held-out | `Volumes/Bocchi the Rock!/Bocchi the Rock! - v03 (2024).cbz` | `…/Bocchi the Rock! - v07 (2025).cbz`, same directory |
 | True, an image directory against an archive | dev | `Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01` | `Volumes/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v01 (2018).cbz` |
 | True, colour | dev | `Volumes/Chainsaw Man/Chainsaw Man - v07 (2021).cbz` | `Volumes/Chainsaw Man - Digital Colored Comics/Chainsaw Man - Digital Colored Comics v07 (2022) (Colored Cabinet).cbz` |
-| True, fan | dev | `Volumes/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz` | `Volumes/[Oshi no Ko]/[Oshi no Ko] - v01 (2023).cbz` |
+| True, alt | dev | `Volumes/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz` | `Volumes/[Oshi no Ko]/[Oshi no Ko] - v01 (2023).cbz` |
 | True, which the solver refused | dev | `Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v04` | `Volumes/Kobayashi-san Chi no Meidoragon/Kobayashi-san Chi no Meidoragon - v04 (2017).cbz` |
 | True, raw against English | held-out | `Volumes/The Legend of Zelda - Twilight Princess/The Legend of Zelda - Twilight Princess - v10 (2022).cbz` | `Raw/Zelda no Densetsu - Twilight Princess/v10.cbz` |
 | True, colour | held-out | `Volumes/Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 (2018).cbz` | `Volumes/Go-Toubun no Hanayome - Full Color Edition/Go-Toubun no Hanayome - Full Color Edition - v01 (2021).cbz` |
@@ -397,7 +397,7 @@ Add `## Edition matching by content: the volume-against-volume test (2026-11-18)
 - [ ] **Step 3: Freeze the bar**
 
 Run the gated test `freeze_volume_bar`.
-Expected: exit 0, and `bar.json` names the pair `[Oshi no Ko] - Fan Translated` v10 and v12 with a bar of 0.87, the preview's 0.72 + 0.15.
+Expected: exit 0, and `bar.json` names the pair `[Oshi no Ko] - Alt Translated` v10 and v12 with a bar of 0.87, the preview's 0.72 + 0.15.
 
 **If the harness computes any other bar or pair, stop and report it to the owner.** Do not edit the file.
 

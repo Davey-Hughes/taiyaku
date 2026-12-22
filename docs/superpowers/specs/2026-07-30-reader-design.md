@@ -241,9 +241,9 @@ wrong. `Query.mediaByPath` is a direct lookup, so no path index is needed.
 there is no hash fallback — matching is by name and size, **confirmed by comparing
 the SHA-256 of one page** fetched through each source. And the real difficulty is
 not reconciliation but coverage: Stump indexes the English editions and not the
-raws taiyaku aligns them against, so `StumpLibrary` cannot replace `LocalLibrary`
-for any work in this library. A composite source resolving **per member** is what
-M3 builds instead. See the M3 spec.
+originals taiyaku aligns them against, so `StumpLibrary` cannot replace
+`LocalLibrary` for any work in this library. A composite source resolving **per
+member** is what M3 builds instead. See the M3 spec.
 
 ### The serve API
 
@@ -484,10 +484,11 @@ the library" is already true without taiyaku: this Stump serves OPDS-PSE today.
 What taiyaku's feed adds is the thing neither Stump nor Komga can express —
 **several editions grouped under one work**. Measured on the instance,
 `Go-Toubun no Hanayome` and `Go-Toubun no Hanayome - Full Color Edition` are two
-unrelated series of 14 books each; add the raws and the fan chapters and one work
-occupies four. The shortcoming extends to ebooks, where translations and revised
-editions have the same problem — though taiyaku's page-based correspondence does
-not transfer to reflowable EPUB, so only the grouping generalises.
+unrelated series of 14 books each; add the originals and the alt chapters and one
+work occupies four. The shortcoming extends to ebooks, where translations and
+revised editions have the same problem — though taiyaku's page-based
+correspondence does not transfer to reflowable EPUB, so only the grouping
+generalises.
 
 **Sizes are estimates, not measurements.** Every session on this project so far
 has found something the previous estimate did not anticipate.
@@ -578,9 +579,9 @@ splits them:
 > volume-organised library counts volumes. Aligning a volume edition against a
 > chapter edition *is* the mapping.
 
-And that it beats declared metadata on the corpus — Go-Toubun volume 1 is fan
+And that it beats declared metadata on the corpus — Go-Toubun volume 1 is alt
 chapters c001–c005 **plus c005.5**, not the c000–c004 the page arithmetic
-suggested; Kaguya's fan release labels two files `v1` and is wrong both times. A
+suggested; Kaguya's alt release labels two files `v1` and is wrong both times. A
 metadata-derived chapter map is wrong in both cases and the content-derived one
 is right in both.
 
@@ -630,8 +631,8 @@ Recorded rather than resolved. The first is answered; the rest are open.
   credential. Stump issues scoped API keys, and taiyaku holds one read-scoped key
   sent as a bearer token. Session passthrough loses on two counts — `serve`
   resolves members when it loads a sidecar, before any reader has authenticated,
-  and the raws never involve Stump at all, so a reader's Stump session cannot be
-  what authorises reading a work.
+  and the originals never involve Stump at all, so a reader's Stump session
+  cannot be what authorises reading a work.
 - **Thumbnail caching.** The filmstrip wants a thumbnail per page of the current
   edition. Generating them per request is likely too slow for a 195-page volume;
   where they are cached is unspecified. **Answered for covers in M3** — one per

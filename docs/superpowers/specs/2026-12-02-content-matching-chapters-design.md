@@ -35,21 +35,21 @@ and no volume is counted and dropped (`derive.rs:1929-1934`), and the
 the sole member of an edition in a work with a volume takes part
 (`matches.rs:174-181`).
 
-Much of that folder is filled by Tachidesk (Suwayomi), which downloads new
-chapters by itself. The owner, 2026-12-02: "I want it to be a good experience
-when new chapters are added without me explicitly checking on it", and "in
-general all the Manga/Chapters should be handled well". Hand fixing now and then
-is acceptable, "however in general when things are added to the library (either
-by me or by a file just appearing that gets scanned like via Tachidesk), it
-should be sorted into the libraries properly", and "for matching up these loose
+Much of that folder is filled by Titletree, which downloads new chapters by
+itself. The owner, 2026-12-02: "I want it to be a good experience when new
+chapters are added without me explicitly checking on it", and "in general all
+the Manga/Chapters should be handled well". Hand fixing now and then is
+acceptable, "however in general when things are added to the library (either by
+me or by a file just appearing that gets scanned like via Titletree), it should
+be sorted into the libraries properly", and "for matching up these loose
 chapters with existing chapters/volumes, the fingerprinting needs to work well".
 
 ### The material
 
-From the NAS listing. Tachidesk's folder is
-`/mnt/user/media 1/Manga/Chapters/Tachidesk/`, holding `mangas/` and
+From the NAS listing. Titletree's folder is
+`/mnt/user/media 1/Manga/Chapters/Titletree/`, holding `mangas/` and
 `thumbnails/`. Its files sit at
-`mangas/<Source (EN)>/<Title>/<Scanlator>_<Chapter name>.cbz`: 636 CBZ files and
+`mangas/<Source (EN)>/<Title>/<Translator>_<Chapter name>.cbz`: 636 CBZ files and
 no image folders, 8 series from 3 sources. It sits under `Manga/Chapters` as a
 Komga compromise; the owner will move it into a directory of its own in the
 Manga library (owner, 2026-12-02; §2, Delivery).
@@ -69,7 +69,7 @@ Names look like `MangaPlus_Chapter 10_ Put It to Use.cbz`,
 `VIZ Media_Chapter 8_ Chapter 8 - Volume 2 (1v0k).cbz`,
 `_q_uintette_Vol.1 Ch.1 - Iruru and Taketo.cbz`,
 `www.mossyharbour.gg_Chapter 0.1.cbz`, Frieren's `Chapter 118.cbz` with no
-scanlator, and Dandadan's numberless `www.mossyharbour.gg_(1v0k).cbz` and
+translator, and Dandadan's numberless `www.mossyharbour.gg_(1v0k).cbz` and
 `(1v0k) f.cbz`. Some MarshFen Kobayashi names carry a volume:
 `Vol.18 Ch.170.5 - Volume 18 Afterword`. RuriDragon's copies come from
 MangaPlus, VIZ Media and others; Witch Hat's from K Manga, Umlix and Unknown.
@@ -77,19 +77,19 @@ Most of these chapters already sit inside volumes the owner holds: Dandadan
 0–246 against 17 volumes, Spy X Family 0.1–136 against 15.
 
 The rest of `Manga/Chapters` has tidier names (`One Piece - c1134 (2024).cbz`,
-`Sousou no Frieren - Fan Translated - c001.cbz`,
+`Sousou no Frieren - Alt Translated - c001.cbz`,
 `Kaguya-sama wo Kataritai - v01 c001.cbz`,
 `Grand Blue Dreaming - c065_extra (2020).cbz`), among them `Sousou no Frieren`
-(c138–c147), `Sousou no Frieren - Fan Translated` (c001–c140), `Spy × Family`
+(c138–c147), `Sousou no Frieren - Alt Translated` (c001–c140), `Spy × Family`
 (c098.1–c125) and `Tongari Boushi no Atelier` (c082–c095). So Frieren's chapters
 138–140 sit in three places. Several folder names differ from their volumes':
 `Megami Cafe no Terrace` against `Megami no Cafe Terrace`,
-`Kobayashi-san cno Meidoragon - Fan Translated` against
-`Kobayashi-san Chi no Meidoragon`, and Tachidesk's `Spy X Family` against
+`Kobayashi-san cno Meidoragon - Alt Translated` against
+`Kobayashi-san Chi no Meidoragon`, and Titletree's `Spy X Family` against
 `Spy × Family`.
 
 The local test library `~/temp/manga-test` holds `Chapters/` with 10
-of these series, copied 2026-11-15 (parent design `:295-303`), and no Tachidesk
+of these series, copied 2026-11-15 (parent design `:295-303`), and no Titletree
 files.
 
 ## What the owner asked for
@@ -99,7 +99,7 @@ Owner, 2026-12-02, unless dated:
 - "volumes will be had where volumes are available, and loose chapters appear
   after that, which goes along with how you'd be reading".
 - One series per title inside a library, whatever folder or source the files
-  came from: Tachidesk's `Spy X Family` and the volumes' `Spy × Family` become
+  came from: Titletree's `Spy X Family` and the volumes' `Spy × Family` become
   one series.
 - "for something like RuriDragon, I'm imagining inside a Library there's one
   series for RuriDragon, it starts with Volumes that have the chapters matched
@@ -112,7 +112,7 @@ RuriDragon
   Volume 1
   Volume 2
   Volume 3
-  Chapters after volume 3, up to 51   <- grows as Tachidesk adds chapters;
+  Chapters after volume 3, up to 51   <- grows as Titletree adds chapters;
                                          shrinks when volume 4 arrives
 ```
 
@@ -134,7 +134,7 @@ RuriDragon
    its own right after the volume it follows, for an extra or chapter range that
    no volume holds (owner, 2026-12-02; §6); or in its series' chapter entry,
    listed after the last volume.
-2. A chapter that arrives later, from Tachidesk or by hand, is placed by the
+2. A chapter that arrives later, from Titletree or by hand, is placed by the
    next scan and match pass with no admin action, once its title is linked to
    its volumes (controller's call 5).
 3. A volume that arrives after its chapters takes them out of the chapter entry.
@@ -145,7 +145,7 @@ RuriDragon
 6. Continue brings a series back when a chapter arrives past the point the
    reader had finished, and shows the next volume already in the library when
    the reader finishes one (owner, 2026-12-02).
-7. Tachidesk's folders are understood without a rule per source or per title.
+7. Titletree's folders are understood without a rule per source or per title.
 
 ## Non-goals
 
@@ -210,8 +210,8 @@ What main does today (79c79d14), and what this design must live with:
   and a chapter (`Vol.18 Ch.170.5`) groups with that volume
   (`derive.rs:1300-1302`), so one MarshFen chapter makes an edition of volume 18
   (R1 case b). Rule 1 names the series after the first folder under the root
-  (`schema/003_scanner.sql:130`), so Tachidesk's files take the source
-  (`Cuvra (EN)`) or `Tachidesk` as their series, depending on where the root
+  (`schema/003_scanner.sql:130`), so Titletree's files take the source
+  (`Cuvra (EN)`) or `Titletree` as their series, depending on where the root
   sits; rule 4 can take a series out of a chapter title holding " v"
   (`003_scanner.sql:133`; R1 §2).
 - **Series order.** A series lists its works by `w.volume, w.id`
@@ -242,7 +242,7 @@ What main does today (79c79d14), and what this design must live with:
   volume or series (owner, 2026-11-19; PR 3 design `:171-179`).
 - **One library.** A pair applies only where one library with matching on
   reaches both files (PR 3 design `:114-116`), though derive groups works across
-  libraries (`derive.rs:1304-1307`). The Tachidesk directory must therefore
+  libraries (`derive.rs:1304-1307`). The Titletree directory must therefore
   belong to the library that holds the volumes: the owner moves it into a
   directory of its own in the Manga library (owner, 2026-12-02; §2).
 - **Cost.** PR 1's NAS timing read `Manga/Chapters`, 24.8 GB, in 0.08 h and
@@ -297,7 +297,7 @@ hand edit (2026-11-19); spares are admin-only (2026-11-22); and on 2026-12-02
 approach B, the RuriDragon shape, one series per title in a library, new
 chapters sorted with nobody checking, and Continue showing a new chapter. At
 about 13:15Z the same day the owner answered this document's three open
-questions: Tachidesk moves into a directory of its own with one edition key (§2,
+questions: Titletree moves into a directory of its own with one edition key (§2,
 Delivery); an extra no volume's pages take is an item of its own right after the
 volume it follows, or sits in the chapter entry past the last volume, and a
 chapter with no number goes at the entry's end (§6); and Continue shows the next
@@ -323,17 +323,17 @@ Controller's calls, told 2026-12-02, no objection:
    chapter: reading one twice beats missing one.
 4. When a new volume collects chapters already read, they count as read in that
    volume.
-5. Linking a Tachidesk title to its volumes happens once per series; after that,
+5. Linking a Titletree title to its volumes happens once per series; after that,
    new chapters need nothing from the owner.
 
 Groundwork either approach needs, told to the owner on the same day and part of
 this design:
 
-1. Measure first, on the owner's real files including Tachidesk's (PR 5a).
+1. Measure first, on the owner's real files including Titletree's (PR 5a).
 2. A new volume re-checks its series' chapters (§3).
 3. Progress moves with a chapter into its volume (§7).
 4. Continue brings a series back when a new chapter arrives (§8).
-5. Tachidesk's `Source/Title` folder layout is read, so a new source needs no
+5. Titletree's `Source/Title` folder layout is read, so a new source needs no
    setting up (§2).
 
 ## Design
@@ -354,7 +354,7 @@ this design:
 - **An extra** is a chapter whose number has a fractional part (`100.5`, `0.1`)
   or whose name marks it extra (`c065_extra`, which today reads as chapter 65).
   The builder settles the marking words and checks them against the NAS listing.
-- **A numberless chapter** is a file in a Tachidesk title folder (§2) whose name
+- **A numberless chapter** is a file in a Titletree title folder (§2) whose name
   gives no number, as Dandadan's two. Elsewhere a file with neither a volume nor
   a chapter stays its own book, as today.
 - **A chapter range** (`c182-228`, `c001-010`) is never read as its first
@@ -373,10 +373,10 @@ this design:
   makes loose chapters members, this existing edit reaches them and fixes a
   misread such as `C9 Scans`.
 
-### 2. Tachidesk's layout (groundwork 5)
+### 2. Titletree's layout (groundwork 5)
 
 - Wherever it sits under a root, a path `mangas/<Source (LANG)>/<Title>/<file>`
-  is read as Tachidesk's. The series is `<Title>`, every file is a chapter (§1),
+  is read as Titletree's. The series is `<Title>`, every file is a chapter (§1),
   and a series taken from the file name does not replace the title. The language
   tag gives the edition's language where no rule set one.
 - It is a seeded rule, so it shows in the rule editor and an admin can change it
@@ -389,14 +389,14 @@ this design:
 - A new source folder or title folder needs no rule and no admin action. The
   reading works whether the folder stays under `Manga/Chapters` or moves to its
   own directory.
-- **One edition key for the whole Tachidesk directory** (owner, 2026-12-02).
-  Tachidesk moves out of `Manga/Chapters` into a directory of its own in the
-  Manga library, such as `Manga/Tachidesk`, where the seeded rule reads it.
-  Every file there takes that directory's key, whatever its source or scanlator,
-  so official publishers (MangaPlus, VIZ Media, K Manga) and fan scanlations
-  share one key. In a volume its chapters form one edition a reader can switch
-  to (§4); in the chapter entry the best copy of each chapter shows (§5). The
-  seeded rule sets no key or kind: the owner sets the key, kind and language
+- **One edition key for the whole Titletree directory** (owner, 2026-12-02).
+  Titletree moves out of `Manga/Chapters` into a directory of its own in the
+  Manga library, such as `Manga/Titletree`, where the seeded rule reads it.
+  Every file there takes that directory's key, whatever its source or translator,
+  so official publishers (MangaPlus, VIZ Media, K Manga) and translation
+  groups share one key. In a volume its chapters form one edition a reader can
+  switch to (§4); in the chapter entry the best copy of each chapter shows (§5).
+  The seeded rule sets no key or kind: the owner sets the key, kind and language
   when adding the directory, on its row on the library page
   (`web/src/RootRow.tsx:285-308`). Suggested: key `en-web`, kind `fan`, language
   `en` (controller's call, not yet put to the owner). Moving the folder is an
@@ -426,7 +426,7 @@ as with volumes.
   are equal and their pages match at 5a's copy bar. Pages alone will not do: two
   different Bisque Doll extras, `c023.5` and `c055.5`, lined up page for page at
   V 1.0 (`docs/notes.md:28313-28319`), and PR 1 scored no chapter from two
-  scanlators (`docs/notes.md:27905-27911`).
+  translators (`docs/notes.md:27905-27911`).
 - **A new volume re-checks.** When the pass indexes new volumes, every chapter
   without an anchor (§4) in a library they share is checked against them. Which
   side asks is the builder's choice from 5a's figures: the chapter, the
@@ -445,7 +445,7 @@ put in a volume by hand (§9) stays there, and the steps below place the rest.
 In order:
 
 1. **Anchor.** A chapter whose best pair reaches 5a's chapter-in-volume bar goes
-   into that volume. Best means highest C: fan `c072` cleared PR 1's exploratory
+   into that volume. Best means highest C: alt `c072` cleared PR 1's exploratory
    line against v09 and scores 0.91 against v10, whose contents page lists it
    (`docs/notes.md:28282-28285`). A split pair never anchors. The pair must
    also cover at least 8 of the chapter's slots, since a short side always
@@ -508,14 +508,14 @@ What a placement does:
 
 - **Into a volume.** The chapters placed in one volume under one edition key
   form an edition of that volume's work, in number order, with their alignment
-  stored so ⇄ lights (controller's call 1; parent `:176-180`). The Tachidesk
+  stored so ⇄ lights (controller's call 1; parent `:176-180`). The Titletree
   directory is one key, so its chapters in a volume are one edition, whichever
   source directory they came from (owner, 2026-12-02; §2). A volume's own file
   is always the copy shown for that volume, and its hub stays its hub (owner,
   2026-12-02: "volumes will be had where volumes are available"). Chapters never
   compete with it for PR 4's pick, whatever their key or page height. Under a
   key of their own they are an edition a reader can switch to. Where their key
-  already holds a whole copy of the volume (a fan directory holding both volumes
+  already holds a whole copy of the volume (an alt directory holding both volumes
   and chapters), they are spares of that copy, where PR 4 would have ranked them
   against it by page height (copies design `:84-88`, `:122-130`; Conflicts 2);
   for each anchored chapter filed as its volume's spare, 5e-2 sets its spare
@@ -561,13 +561,13 @@ What a placement does:
 - **Series.** A placed chapter takes its volume's series, and a directory
   follows its placed chapters as PR 3's directories follow their joined volumes
   (parent `:197-204`; PR 3 design `:194-207`): its other chapters move to that
-  series' chapter entry. That is how Tachidesk's `Spy X Family` becomes
+  series' chapter entry. That is how Titletree's `Spy X Family` becomes
   `Spy × Family`; the series keeps the volumes' name (PR 3 design `:98-100`).
   *Built in content matching PR 5e-2, running after anchor and copy-follower
   moves and before the chapter copy pick. Each moved chapter (anchor or copy
   follower) tallies its origin — primary directory, parent path under it, and
   the series of the entry it left (`joins::origin`, following by primary where a
-  file sits in two directories, O402; a Tachidesk title's origin is its own
+  file sits in two directories, O402; a Titletree title's origin is its own
   `mangas/<source>/<title>` directory, so two sources follow independently) —
   against the series the destination volume group stands in (`stands_in`,
   snapshotted before moves: an admin's hand series on works holding its files,
@@ -604,7 +604,7 @@ What a placement does:
   host's hand only while this derive still joins it (`stands_in`).*
 - **Linking by hand.** Where no chapter of a title lies inside a held volume,
   in its own directory or in one its copies link it to, content has nothing to
-  tie the title to its volumes (Tachidesk's Kobayashi chapters 142–195 against
+  tie the title to its volumes (Titletree's Kobayashi chapters 142–195 against
   volumes 1–17 may be such a case). The owner links it once with a rule giving
   the title folder a literal series, which the rule editor writes today; every
   later chapter in that folder follows the rule (new here: the durable form of
@@ -641,7 +641,7 @@ What a placement does:
   refreshed onto that page on derive and stays marked `stale` (`resolve_note`)
   until its own copy shows again.*
 - Inside a volume, copies are found within one edition key, as PR 4 finds them;
-  copies under another key are another edition. The Tachidesk directory is one
+  copies under another key are another edition. The Titletree directory is one
   key (§2), so RuriDragon's copies of one chapter, from MangaPlus, VIZ Media and
   others, compete for one pick. None is ever shown in place of the volume's own
   file (§4).
@@ -712,15 +712,15 @@ What a placement does:
 - A series with no volume held is one chapter entry, whatever volume markers
   its names carry (owner, 2026-12-02: "for the chapters that have no volumes,
   all those chapters that match together get into a single chapter entry"):
-  Tachidesk's Iruru, 17 chapters named from `Vol.1 Ch.1`, is one entry. The
+  Titletree's Iruru, 17 chapters named from `Vol.1 Ch.1`, is one entry. The
   library grid lists it, since the grid lists only series holding a work
   (`browse.rs:734-736`).
 - **An extra no volume takes is an item of its own** (owner, 2026-12-02), listed
   right after the volume it follows: Volume 14 · Extra 100.5 · Volume 15. The
   volume it follows holds the nearest chapter below the extra in number from its
   own directory. Numbers are compared within one directory, because two sources
-  can number one series differently; a Tachidesk title's directory counts as
-  one, all its scanlator prefixes together, since one source numbers a title
+  can number one series differently; a Titletree title's directory counts as
+  one, all its translator prefixes together, since one source numbers a title
   one way (controller's call, builder check). Past the last volume, where
   that chapter sits in the chapter entry or no chapter of its directory sits in
   a volume, the extra sits in the entry at its number's place (owner,
@@ -841,13 +841,13 @@ depends on relabels is reported as "passes after N relabels"
 
 - **Material.** Dev: the chapters PR 1 scored. Held out: series whose chapters
   no measurement has scored but for ten the 2026-08-13 credit survey aligned,
-  from Tachidesk and `Manga/Chapters`; the 5a design
+  from Titletree and `Manga/Chapters`; the 5a design
   names them and the owner confirms them, as on 2026-11-18. 5a copies,
   read-only, the Chapters series the test library lacks into its `Chapters/`,
-  and the Tachidesk folder into a directory of its own with one edition key, as
+  and the Titletree folder into a directory of its own with one edition key, as
   the owner will lay it out on the NAS (§2).
 - **Truth.** As PR 1 took it: names that give the volume, and printed contents
-  pages (`docs/notes.md:27774-27785`). The 5a design says where Tachidesk
+  pages (`docs/notes.md:27774-27785`). The 5a design says where Titletree
   chapters get theirs.
 - **What it scores**, each on its own line:
   1. A chapter in its volume, against the same chapter in the neighbouring
@@ -857,7 +857,7 @@ depends on relabels is reported as "passes after N relabels"
      rule only.
   2. Chapters after the last held volume, against every volume: the false
      anchors B would make.
-  3. One chapter from two scanlators or sources, a positive class PR 1 had none
+  3. One chapter from two translators or sources, a positive class PR 1 had none
      of, against different chapters of one series, .5 extras and remade
      one-shots included: the copy rule, number check and all. PR 1's highest
      chapter-against-chapter negatives reached C 0.8667 on dev and V 1.0 held
@@ -893,18 +893,18 @@ spare record and the pick. Each leaves main working, and each is small enough
 for one session (project `CLAUDE.md`: one session per PR). The owner keeps
 `Manga/Chapters` out of the NAS library until 5e merges (new here). *Since
 the owner's ruling of 2026-12-13, 5e is three PRs, and `Manga/Chapters`,
-`Manga/Extras` and the Tachidesk directory stay out of the NAS library until
+`Manga/Extras` and the Titletree directory stay out of the NAS library until
 5e-3 merges.*
 
-Moving Tachidesk is an owner step at deployment (owner, 2026-12-02): once
+Moving Titletree is an owner step at deployment (owner, 2026-12-02): once
 taiyaku's Manga library is set up, the owner moves the folder into a directory
-of its own such as `Manga/Tachidesk`, points Tachidesk's download path there,
+of its own such as `Manga/Titletree`, points Titletree's download path there,
 and adds the directory to the Manga library with its key, kind and language
 (§2). Komga reads the same folders, so the move takes those chapters out of
 Komga, which the owner accepts: "that is ok to do once taiyaku's manga library
 is set up". The new directory stays out of the NAS library until 5e, as
 `Manga/Chapters` does, so the move waits for 5e too: made sooner, it would leave
-Tachidesk's chapters in neither Komga nor taiyaku (new here). *Since the
+Titletree's chapters in neither Komga nor taiyaku (new here). *Since the
 owner's ruling of 2026-12-13, both wait for 5e-3.*
 
 1. **5a: measurement** (above). Needs nothing merged and can start now.
@@ -944,12 +944,12 @@ owner's ruling of 2026-12-13, both wait for 5e-3.*
      series").
 
 The controller suggested three build PRs: matching; placement with copies, the
-entry and Tachidesk's layout; then progress and Continue. Two things in the code
+entry and Titletree's layout; then progress and Continue. Two things in the code
 change that. Placement with the entry is more than one PR's work. And placement
 moves single chapters between works, which needs §7 in place first, since
 nothing in the code moves the reader state of part of an edition
 (`fold.rs:1967-1979`, `:1715`). With the entry first and placement last, the
-owner can read Tachidesk's chapters on a scratch server from 5c on.
+owner can read Titletree's chapters on a scratch server from 5c on.
 
 ## Checks that prove it
 
@@ -960,12 +960,12 @@ owner can read Tachidesk's chapters on a scratch server from 5c on.
   in place of a volume's file, a chapter range read as its first chapter, an
   unplaced extra or range after the wrong volume or in the entry when a held
   volume follows it, an extra's item as the cover, a numberless chapter
-  anywhere but the entry's end, two Tachidesk sources' chapters in one volume
+  anywhere but the entry's end, two Titletree sources' chapters in one volume
   split into two editions, a chapter placed in a volume by its number, where a
   number places nothing (O765), a hand placement lost on a re-derive.
 - A derive run twice writes nothing the second time, and the rule-editor preview
   shows placements without keeping them (PR 3 design `:280-281`).
-- For 5c and 5e, real material: a copy of the test library with 5a's Tachidesk
+- For 5c and 5e, real material: a copy of the test library with 5a's Titletree
   copy, served and scanned. A prediction written before the run says, per
   series, which chapters go into which volume and how, which extras and ranges
   stand between volumes, what the entry holds and which copy shows, and where
@@ -988,7 +988,7 @@ owner can read Tachidesk's chapters on a scratch server from 5c on.
 - The bars and floors, which 5a sets.
 - UI wording: the entry's title, the panel's placement lines, the report's
   counts.
-- The words that mark an extra, and the exact Tachidesk pattern, each checked
+- The words that mark an extra, and the exact Titletree pattern, each checked
   against the NAS listing.
 - Which side asks in §3's re-check, from 5a's figures.
 - How near its end a position counts as finished, and across which editions.
@@ -1006,12 +1006,12 @@ For the owner to check:
    not it goes where an extra no volume takes goes, by its first number (§6;
    controller's call, builder check, revised after the owner's 2026-12-02 ruling
    on extras).
-2. §2: Tachidesk's layout is a seeded rule an admin can edit, and its
+2. §2: Titletree's layout is a seeded rule an admin can edit, and its
    `thumbnails/` folder is not read.
-3. §2: the Tachidesk directory's suggested key `en-web`, kind `fan` and language
+3. §2: the Titletree directory's suggested key `en-web`, kind `fan` and language
    `en` (controller's call, not yet put to the owner).
-4. §6: chapter numbers are compared within one directory, and a Tachidesk title
-   folder is one directory, all its scanlator prefixes together (controller's
+4. §6: chapter numbers are compared within one directory, and a Titletree title
+   folder is one directory, all its translator prefixes together (controller's
    call, builder check).
 5. §4: a chapter with no anchor goes where its copy in another directory went.
 6. §4: a chapter numbered below the first anchor goes to the chapter entry,
@@ -1053,9 +1053,9 @@ For the owner to check:
     digest and winning over pages and numbers (controller's call, builder
     check).
 18. Delivery: five PRs in this order; `Manga/Chapters` stays out of the NAS
-    library until 5e, and the owner's move of Tachidesk into its own directory
+    library until 5e, and the owner's move of Titletree into its own directory
     waits for 5e too. *5e is three PRs, and `Manga/Chapters`, `Manga/Extras`
-    and the Tachidesk directory wait for 5e-3 (owner, 2026-12-13).*
+    and the Titletree directory wait for 5e-3 (owner, 2026-12-13).*
 
 ## Conflicts with earlier rulings
 
@@ -1142,7 +1142,7 @@ Continue rows (O285, O288, O301, O303, O304, O417) settle its layout.
 None left. The owner answered all three on 2026-12-02 at about 13:15Z, and
 "Rulings and calls" records the answers:
 
-- Tachidesk's edition key and directory: §2's last bullet, §4's "Into a volume",
+- Titletree's edition key and directory: §2's last bullet, §4's "Into a volume",
   §5, and the Delivery note on the move.
 - An extra or numberless chapter that no volume's pages take: §6, §4 step 5, and
   §1's chapter range, whose call was revised to follow this answer.

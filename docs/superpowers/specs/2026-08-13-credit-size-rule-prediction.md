@@ -33,7 +33,7 @@ is. The conjunction inherits that blindness.
 
 So if TZWK does print cards, this rule misses them, and what we will have
 learned is that it fails on low-resolution releases - which is a large share of
-scanlation output and would matter more than the 25/25 does.
+what translation groups put out and would matter more than the 25/25 does.
 
 ## How it will be checked
 

@@ -936,7 +936,7 @@ fn the_same_digests_in_a_different_order_are_not_a_counterpart() {
 fn what_the_delete_takes_that_the_fold_does_not_move_is_counted() {
     let (conn, from, into) = folded_pair();
     conn.execute(
-        "INSERT INTO person (id, name) VALUES (1, 'a scanlator')",
+        "INSERT INTO person (id, name) VALUES (1, 'a translator')",
         [],
     )
     .expect("a person");
@@ -999,7 +999,7 @@ fn what_the_delete_takes_that_the_fold_does_not_move_is_counted() {
     )
     .expect("a hand-entered chapter number");
     conn.execute(
-        "UPDATE edition SET label = 'Japanese raw', language = 'ja', kind = 'raw'
+        "UPDATE edition SET label = 'Japanese edition', language = 'ja', kind = 'raw'
           WHERE work_id = ?1",
         [from],
     )
@@ -1093,7 +1093,7 @@ fn folding_a_work_that_carries_nothing_by_hand_discards_nothing() {
 #[test]
 fn each_hand_classification_alone_is_discarded() {
     for update in [
-        "UPDATE edition SET label = 'Japanese raw' WHERE work_id = ?1",
+        "UPDATE edition SET label = 'Japanese edition' WHERE work_id = ?1",
         "UPDATE edition SET language = 'ja' WHERE work_id = ?1",
         "UPDATE edition SET kind = 'raw' WHERE work_id = ?1",
     ] {
@@ -2573,7 +2573,7 @@ fn refusal(conn: &Connection, from: i64, into: i64) -> String {
 }
 
 /// **The flags a twin takes are the folded edition's spread flags, and only
-/// those.** A credit flag is a heuristic's reading of one scanlation's pages
+/// those.** A credit flag is a heuristic's reading of one translation's pages
 /// and stays counted; a spread flag is a measurement of the bytes both
 /// editions hold, and every slot on the twin is built from it.
 #[test]

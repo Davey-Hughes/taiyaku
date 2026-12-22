@@ -1,20 +1,18 @@
-# A CI check for private names, home paths and tailnet hosts
+# A CI check for names from a local list, home paths and tailnet hosts
 
 Status: design, 2026-12-21. Owner: Davey.
 
 ## Why
 
-GitHub mirrors every branch of this repository publicly, and the App Store page will
-link to it. On 2026-12-21 the history was rewritten to take out the names of source
-sites and scanlation groups, machine details and home paths; a replacement table kept
-outside the repository holds those names and the alias each one became. One machine
-guards against their return: a pre-push hook that refuses a push carrying a name from
-the table. It cannot see a push from another clone (the Mac's, or a contributor's), and
-it cannot see a pull request's title and description, which become the squash commit's
-message on `main`.
+GitHub mirrors every branch of this repository publicly. A local table, kept outside the
+repository, lists names that do not belong in it. One machine checks for them: a pre-push
+hook that refuses a push carrying a name from the table. It cannot see a push from another
+clone (the Mac's, or a contributor's), and it cannot see a pull request's title and
+description, which become the squash commit's message on `main`.
 
-This check closes both gaps in CI: a pull request that brings a private name, a home
-path or a tailnet host into `main`, in its files, its commits or its text, cannot merge.
+This check closes both gaps in CI: a pull request that brings a name from the list, a
+home path or a tailnet host into `main`, in its files, its commits or its text, cannot
+merge.
 
 ## Goals
 
@@ -22,8 +20,8 @@ path or a tailnet host into `main`, in its files, its commits or its text, canno
   contents hold a name from the name list, a home path that is not a placeholder, or a
   `*.ts.net` host name.
 - Be a required check on `main`, so a hit blocks the merge.
-- Tell the author where each hit is and what kind it is, and for a name from the
-  replacement table the alias to write instead, without ever printing the name.
+- Tell the author where each hit is and what kind it is, and for a name from the local
+  table what to write instead, without ever printing the name.
 - Run the same check in `scripts/check-all.sh`, so a local gate catches a hit before a push.
 - Keep the forge's copy of the list in step with the local one, and make a mismatch visible.
 
@@ -32,10 +30,10 @@ path or a tailnet host into `main`, in its files, its commits or its text, canno
 - Stopping a branch from being published. CI runs after the push; by then the forge's
   mirror may have carried the branch to GitHub. The pre-push hook is the only thing that
   prevents that. A red check means: fix the commit that brought the text in, and force-push.
-- Finding a site, group or host that is not on the list. Only a person reading the text
-  can do that.
+- Finding a name that is not on the list. Only a person reading the text can do that.
 - Comments and reviews on the forge, which require sign-in and are not mirrored.
-- History before the pull request's merge base; the rewrite searched all of it once.
+- Commits before the pull request's merge base. A run reads the commits after it and the
+  files at the head.
 - Session, simulator, device and book IDs, unless one is added to the list by value.
 - Guarding against someone with push access who sets out to read the secret. Anyone who
   can push can change a workflow; the check protects against accidents.
@@ -51,7 +49,7 @@ path or a tailnet host into `main`, in its files, its commits or its text, canno
 ## Constraints
 
 - The names cannot be committed in any form. Hashes are no protection: anyone can hash a
-  public list of manga sites and confirm each match. They live in a forge Actions secret.
+  public list of names and confirm each match. They live in a forge Actions secret.
 - A secret reaches workflows run for pushes and for pull requests from branches of this
   repository. A pull request from a fork gets none, and must fail (no list, no check).
 - Workflows here clone with git and run no actions (`docs/ci.md`, "Why there are no
@@ -61,18 +59,19 @@ path or a tailnet host into `main`, in its files, its commits or its text, canno
   it a workflow of its own, as `pr-title.yml` is (`docs/ci.md`, "The workflows that are
   not jobs").
 - The repository's text must follow the rules it enforces: this document, the tests and
-  the docs hold no real name, no home path but a placeholder, and no real address.
+  the docs hold no name from the list, no home path but a placeholder, and no real
+  address.
 
 ## Approaches
 
-- **A. A Node script that ports the history scanner's loose matching.** One script for
+- **A. A Node script that ports the local scanner's loose matching.** One script for
   the list's names and the fixed rules, tested with `node --test`, like
   `check-comments.mjs` and `forge-commit-message.mjs`. Costs a port of about 340 lines
   of matching and new tests. **Chosen by Davey.**
-- **B. Bring the history scanner (Python) into the repository.** Its matching is proven on
-  the whole rewritten history, and the image has Python 3.13. But it walks a whole history
-  rather than one pull request, so it needs reshaping anyway; its tests hold a real name
-  and would have to be rewritten; and it adds a second language to the CI scripts.
+- **B. Bring the local scanner (Python) into the repository.** Its matching is proven, and
+  the image has Python 3.13. But it reads every commit rather than one pull request's, so
+  it needs reshaping anyway; its tests hold a name from the list and would have to be
+  rewritten; and it adds a second language to the CI scripts.
 - **C. Exact-case matching, as the pre-push hook does.** Smallest, with no allow list. It
   misses a name written in another case or with spaces, and the people CI is for, those
   working without the table, are the likeliest to write one that way.
@@ -80,9 +79,9 @@ path or a tailnet host into `main`, in its files, its commits or its text, canno
 ## What Davey decided
 
 1. Add the check (2026-12-21).
-2. The list is the replacement table's names plus a short local file of extras (other
-   services on the NAS, the Apple team ID, device host names and the like), written into
-   one forge secret by a local script.
+2. The list is the local table's names plus a short local file of extras (other services
+   on the NAS, the Apple team ID, device host names and the like), written into one forge
+   secret by a local script.
 3. Approach A.
 
 ## Design
@@ -96,35 +95,30 @@ name   <find>  <mode>  <category>  <alias>
 allow  <find>  <pattern>  <flags>  <reason>
 ```
 
-- `name` rows come from two sources. The replacement table gives every row whose
-  category is `site`, `site-file`, `group` or `machine` and whose scope is `all`, with
-  mode `loose` and the row's replacement as the alias. The extras file gives the rest,
-  each with mode `loose` or `exact` and no alias.
+- `name` rows come from two sources. The local table gives every row whose category is one
+  of the four in `scripts/name-list.mjs` and whose scope is `all`, with mode `loose` and
+  the row's `replace` column as the alias. The extras file gives the rest, each with mode
+  `loose` or `exact` and no alias.
 - `allow` rows come from the scanner's list of ordinary text that looks like a name: a
   hit on a name is allowed where a match of `<pattern>` covers it whole. An allow row
   belongs to the name whose key equals its `<find>`'s key, so it covers every case form
-  of that name and no other name. They are private because their patterns spell parts of
-  the names.
-
-Size today: the table's 83 qualifying rows give 69 names, since a name's case forms share a
-key; the scanner's list gives 7 allow rows; the whole list is about 4.5 KB before the
-extras.
+  of that name and no other name. They stay out of the repository too, because their
+  patterns spell parts of the names.
 
 The three inputs `build` reads are tab-separated with no quoting, `#` lines are comments,
 and the first other line is the header. With invented rows:
 
 ```
-# the replacement table (only some rows qualify; see above)
+# the local table (only some rows qualify; see above)
 find          replace       scope  category  note
-Examplesite   Qorvanelte    all    site      a site
-examplesite   qorvanelte    all    site      its lower-case form
-Somebody Scans  Tilmar Wexs  all   group     a group
-someone-pc    host-a        all    machine   a host name
+Examplebox    Host-A        all    machine   a machine's name
+examplebox    host-a        all    machine   its lower-case form
+someone-pc    host-b        all    machine   another machine's name
 Exampleword   Altword       tests  word      not a name: wrong category and scope
 
 # the scanner's allowed list
 find          pattern                       reason
-Examplesite   (?i)examplesite[\W_]*theme    a CSS class that predates the site
+Examplebox    (?i)examplebox[\W_]*theme     a CSS class that holds the same word
 
 # the extras file (new with this check)
 find          mode   category  note
@@ -132,8 +126,7 @@ find          mode   category  note
 AB12CD34EF    loose  team-id   the Apple team ID
 ```
 
-The replacement column is an alias of the same case and length as its find. A table row
-qualifies when its category is one of the four and its scope is `all`.
+A table row qualifies when its category is one of the four and its scope is `all`.
 
 The forge holds the list as the repository secret `NAME_LIST`. Locally it is a file
 outside the repository, named by `TAIYAKU_NAME_LIST`. Its digest is the sha256 of
@@ -164,8 +157,7 @@ tailnet addresses) go in the extras as `exact` rows instead.
 
 ### Matching
 
-A port of the history scanner's matching, so that CI finds what the rewrite's own search
-found:
+A port of the local scanner's matching, so that CI finds what the scanner finds:
 
 - A name's **key** is its letters and digits, lowercased. The search is case-insensitive.
 - Between two characters of the key, any run of characters that are not Unicode letters
@@ -191,10 +183,10 @@ found:
   Each text is folded once and every key tested against it, so the cost grows with the
   text, not with the number of names.
 
-The scanner's source (`scan_rewritten.py`, about 340 lines) holds no name and is the
+The scanner's source (one Python file, about 340 lines) holds no name and is the
 reference for the port; the builder gets a copy outside the repository. Its tests hold a
-real name and stay with the owner; the port's tests are written afresh. Where this section
-and the source disagree, the source wins, and the plan records the difference.
+name from the list and stay with the owner; the port's tests are written afresh. Where this
+section and the source disagree, the source wins, and the plan records the difference.
 - An `exact` name matches only as written, case and all, and not beside a letter or digit,
   or a dot with a digit beyond it, so an address does not match inside a longer one but
   does at the end of a sentence.
@@ -232,7 +224,7 @@ One line per hit, naming the place and the kind, never the matched text, the lin
 the name:
 
 ```
-commit 1a2b3c4d5, docs/notes.md, line 120: a site name from the name list; write its alias, <alias>
+commit 1a2b3c4d5, docs/notes.md, line 120: a machine name from the name list; write its alias, <alias>
 PR description, line 3: a name from the name list's extras
 README.md, line 4: a home path whose user is not a placeholder
 ```
@@ -304,8 +296,8 @@ Davey has not ruled on these; each is open to his correction.
 1. No rule for private address ranges; real addresses go in the extras as `exact` rows.
    The tree's example addresses in tests are the reason.
 2. A hit on a table name prints the alias to write, so an author without the table can fix
-   it. The alias is public; the log, which requires sign-in, ties it to a place in the
-   author's own text.
+   it. The log, which requires sign-in, ties the alias to a place in the author's own
+   text.
 3. The workflow runs on pull requests (the required check) and on pushes to `main` (a
    backstop), not on pushes to other branches, where a pull request's run follows.
 4. The pull request's text is read from the API at run time.
@@ -326,13 +318,13 @@ Davey has not ruled on these; each is open to his correction.
 ## Local steps, not for implementers
 
 The real list is built and used only by the session that owns this lane; no subagent sees
-the list, the replacement table or the extras.
+the list, the local table or the extras.
 
 1. Davey supplies the extras. The session drafts the file from what it knows for him to
    check.
 2. Build the list, then scan `main`, every open pull request and every local lane with it.
    Every hit is fixed or given an allowed pattern with a reason before the secret goes up.
-   Run `scan_rewritten.py` and the port over the same text (`main`'s tree) and compare
+   Run the scanner and the port over the same text (`main`'s tree) and compare
    where they hit; a difference is a port defect until shown otherwise.
 3. Scan this branch with the real list before its first push, since its fixtures' invented
    names can only be checked against the list by this session.

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The names-and-paths check: finds names from the name list, home paths and tailnet hosts in what is
+// The names-and-paths check: finds names from a local list, home paths and tailnet hosts in what is
 // about to be published. docs/superpowers/specs/2026-12-21-names-and-paths-check-design.md says why.
 //
 //   node scripts/check-names-and-paths.mjs [--base <rev>] [--fixed-only]   # this checkout and its branch's commits

@@ -1948,15 +1948,15 @@ fn derive_summary_prints_between_volumes_only_when_nonzero() {
 }
 
 #[test]
-fn derive_summary_prints_the_tachidesk_thumbnails_only_when_nonzero() {
+fn derive_summary_prints_the_titletree_thumbnails_only_when_nonzero() {
     let mut report = derive_report();
     let quiet = derive_summary(&report, 0);
-    assert!(!quiet.contains("Tachidesk"), "{quiet}");
+    assert!(!quiet.contains("thumbnail"), "{quiet}");
 
-    report.tachidesk_thumbnails = 1;
+    report.titletree_thumbnails = 1;
     let line = derive_summary(&report, 0);
     assert!(
-        line.contains(", 1 Tachidesk thumbnail(s) left unread"),
+        line.contains(", 1 cover thumbnail(s) left unread"),
         "{line}"
     );
 }

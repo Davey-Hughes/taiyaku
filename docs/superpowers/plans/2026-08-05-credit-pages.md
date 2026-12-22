@@ -1,8 +1,8 @@
-# Skipping scanlation credit pages Implementation Plan
+# Skipping translation credit pages Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A reader can keep a scanlation group's donation cards and staff-credit
+**Goal:** A reader can keep a translation group's donation cards and staff-credit
 pages out of the reading flow and open them deliberately from a panel, driven by
 a `credits` list a new `taiyaku credits` command proposes and a person writes.
 
@@ -46,7 +46,7 @@ written**. Four things a plan that only asserted would have got wrong:
 1. **`notes.md`'s table was mislabelled in two rows, and the design inherited
    both.** `c005` local 26 is a staff-credits page, not a "chapter end".
    `c005.5` locals 0–3 are the volume's own front matter — cover, title page,
-   contents, half-title — not "scanlator title and credit pages". Both
+   contents, half-title — not "translator title and credit pages". Both
    corrections are now in `notes.md` and in the spec; this plan is written
    against the corrected reading.
 2. **An unpaired run must be split at member boundaries before its position
@@ -174,7 +174,7 @@ In `crates/taiyaku-core/src/sidecar.rs`, inside `pub struct Edition`, after
 
 ```rust
     /// Indices, in the flattened page sequence, of pages a reader can keep out
-    /// of the reading flow — a scanlation group's donation cards and staff
+    /// of the reading flow — a translation group's donation cards and staff
     /// credits.
     ///
     /// Page indices, like `spreads`, and not slots: both describe the page
@@ -205,7 +205,7 @@ section, add:
 
 ```markdown
 - `credits` lists the indices, in the edition's flat page sequence, of pages that
-  are a scanlation group's own matter rather than the work — donation cards,
+  are a translation group's own matter rather than the work — donation cards,
   staff credits, recruitment ads. A reader may keep them out of the reading flow
   and open them deliberately; they are never deleted or hidden. **Page indices,
   like `spreads`.** Absent and empty both mean nothing has been classified.
@@ -404,7 +404,7 @@ Create `crates/taiyaku-core/src/credits.rs` with the module doc and tests only:
 //! a threshold: the command decides what counts.
 //!
 //! **Runs are split at member boundaries.** Measured on `corpus/gotoubun-v01`'s
-//! fan edition, an unsplit run spanning `c005`'s last page and `c005.5`'s first
+//! alt edition, an unsplit run spanning `c005`'s last page and `c005.5`'s first
 //! four begins and ends mid-member, so a rule reading position off its endpoints
 //! sees no boundary at all — and loses one credits page and four front-matter
 //! pages in the same stroke. See `docs/notes.md`, "Corrected 2026-08-05".
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_spread_inside_an_unpaired_run_keeps_pages_and_slots_apart() {
-        // The corpus cannot catch a page-for-slot substitution: Go-Toubun's fan
+        // The corpus cannot catch a page-for-slot substitution: Go-Toubun's alt
         // edition has five spreads and every one of them falls outside every
         // unpaired region, so both indexings agree there. This fixture makes
         // them disagree by construction.
@@ -644,7 +644,7 @@ pub struct UnpairedRun {
     /// Does this run end on the member's last page?
     ///
     /// The only positional test that classifies. Measured four for four on
-    /// `corpus/gotoubun-v01`'s fan edition, where the first-index version is
+    /// `corpus/gotoubun-v01`'s alt edition, where the first-index version is
     /// zero for four — what accumulates at a member's start is front matter.
     pub at_member_end: bool,
 }
@@ -813,7 +813,7 @@ Create `crates/taiyaku-cli/src/credits.rs`:
 //!
 //! **This is a diagnostic and never a classifier**, and that is a measurement
 //! rather than a preference. Run over all 235 pages of `corpus/gotoubun-v01`'s
-//! fan edition, its two tightest matches in the whole edition — Hamming
+//! alt edition, its two tightest matches in the whole edition — Hamming
 //! distance 2 — are the volume *cover*, which the release carries in two chapter
 //! files. Its true positives, the three donation cards, sit at 14 to 24 rather
 //! than near zero, because a near-black card has few strong gradients and
@@ -1089,7 +1089,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
 const USAGE: &str = "\
 taiyaku credits <member>...  [--sidecar FILE [--against EDITION]] [--cache DIR] [--write]
 
-Propose the pages of one edition that are a scanlation group's own matter
+Propose the pages of one edition that are a translation group's own matter
 rather than the work. Prints what it found; writes nothing without --write.";
 ```
 
@@ -1247,7 +1247,7 @@ read that file and follow its shape:
 
 ```bash
 #!/usr/bin/env bash
-# Run `taiyaku credits` over every fan edition in the corpus and collect the
+# Run `taiyaku credits` over every alt edition in the corpus and collect the
 # fixed-field `credits:` lines into one table.
 #
 #   TAIYAKU_CORPUS=corpus scripts/credit-survey.sh
@@ -1268,7 +1268,7 @@ for work in "${TAIYAKU_CORPUS:?}"/*/; do
 done
 ```
 
-- [ ] **Step 2: Make Kaguya's fan edition alignable**
+- [ ] **Step 2: Make Kaguya's alt edition alignable**
 
 `corpus/kaguya-v01` has no `taiyaku.json`. Build one:
 
@@ -1327,13 +1327,13 @@ that file (`corpus()` returning `None` when `TAIYAKU_CORPUS` is unset, and a
 printed line when it skips):
 
 ```rust
-/// Go-Toubun v01's fan edition classifies exactly its four credit pages.
+/// Go-Toubun v01's alt edition classifies exactly its four credit pages.
 ///
 /// Asserts the *set*, not the count: four-of-six is reachable by classifying
 /// the wrong four, and the first design did exactly that in both directions —
 /// it would have taken `c005.5`'s front matter and left `c005`'s staff credits.
 #[test]
-fn gotoubun_fan_edition_classifies_four_credit_pages() {
+fn gotoubun_alt_edition_classifies_four_credit_pages() {
     let Some(root) = corpus() else {
         println!("skipping: TAIYAKU_CORPUS is not set");
         return;
@@ -1345,7 +1345,7 @@ fn gotoubun_fan_edition_classifies_four_credit_pages() {
 }
 ```
 
-and a second, `kaguya_fan_edition_classifies_what_the_survey_measured`, whose
+and a second, `kaguya_alt_edition_classifies_what_the_survey_measured`, whose
 expected set is whatever Step 3 established — with the same printed line.
 
 - [ ] **Step 6: Wire them into `check-all.sh`**
@@ -1368,7 +1368,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 TAIYAKU_CORPUS=corpus cargo test -p taiyaku-cli corpus:: -- --nocapture
 git add scripts/credit-survey.sh scripts/check-all.sh \
         crates/taiyaku-cli/src/corpus.rs crates/taiyaku-cli/src/credits.rs docs/notes.md
-git commit -m "Survey credit pages across both fan editions and fix the bound"
+git commit -m "Survey credit pages across both alt editions and fix the bound"
 ```
 
 ---
@@ -1562,7 +1562,7 @@ import type { ReaderModule } from '../module'
 
 export const PANEL_INTENT = 'credits:panel'
 
-/** What a reader has decided about a scanlation group's own pages. */
+/** What a reader has decided about a translation group's own pages. */
 export interface CreditsPrefs {
   /** Keep them out of the reading flow. Off by default — see the module doc. */
   skip: boolean
@@ -1571,7 +1571,7 @@ export interface CreditsPrefs {
 }
 
 /**
- * Scanlation credit pages: kept out of the reading flow, never out of reach.
+ * Translation credit pages: kept out of the reading flow, never out of reach.
  *
  * A group's credit is what it asked for in exchange for the work, so this
  * module sets those pages aside rather than hiding them — `c` opens a list of

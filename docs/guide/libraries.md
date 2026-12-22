@@ -275,8 +275,8 @@ keeps each pair scoring 0.6 or more. While it runs, the same pages show a line
 such as "Matching editions · 30 of 363" with a **Cancel**, which keeps what
 the pass has scored for the next pass to carry on from. Where a pair scores
 0.87 or more, the derive that follows puts the two volumes in one work, each
-file keeping its own edition key, so a raw volume and its English release
-become two editions of one volume that ⇄ swaps between, and the reading
+file keeping its own edition key, so a Japanese volume and its English
+release become two editions of one volume that ⇄ swaps between, and the reading
 positions and notes kept on the edition that moves go with it. A file takes
 part only when it is the only file of its edition, in a work with a volume
 number, with every page read; a pair joins only where its two edition keys
@@ -386,12 +386,12 @@ hand without a volume pair at the bar, two volume editions where either holds
 several files, or a pair in a library where matching is off — is aligned with
 `taiyaku align`.
 A scan's alignment is in whole pages: where one edition holds a spread as one
-image and the other as two pages, that stretch is left unpaired, so a raw made
-of spreads is aligned only in fragments. A scan detects joined spreads from
-page sizes for CBZ, CBR and PDF archives — not for directories of loose images
-— cuts a solver alignment wherever only one side flags a spread, and withholds
-conflicting scanned spread flags from the two editions a hand-made alignment
-names so that alignment keeps pairing the same pages.
+image and the other as two pages, that stretch is left unpaired, so a Japanese
+edition made of spreads is aligned only in fragments. A scan detects joined
+spreads from page sizes for CBZ, CBR and PDF archives — not for directories of
+loose images — cuts a solver alignment wherever only one side flags a spread,
+and withholds conflicting scanned spread flags from the two editions a hand-made
+alignment names so that alignment keeps pairing the same pages.
 
 ## Rules
 
@@ -402,7 +402,9 @@ taiyaku library rules --import rules.json
 
 `library rules` prints what decides, as JSON — derivation's input, not its
 output: edit it and import it back to change how paths become series,
-editions, volumes and chapters, then scan again to apply it. Nothing here is
+editions, volumes and chapters, then scan again to apply it. The file must use
+the rule kinds the build prints, so a file from another version may need a kind
+changed: a refused import lists the kinds this build reads. Nothing here is
 hidden in code; the seeded rules are ordinary rows, written once per database
 by the migrations and scoped to every root, not seeded per root by a scan.
 

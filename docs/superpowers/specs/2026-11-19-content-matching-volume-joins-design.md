@@ -8,7 +8,7 @@ PR of their own (Approaches).
 
 The owner's goal (2026-11-15) is to move `Manga/Chapters` and `Manga/Raw` off
 Komga onto the NAS taiyaku, with each series showing its English volumes and the
-raw and fan editions beside them. Today editions join only where names agree:
+raw and alt editions beside them. Today editions join only where names agree:
 `Raw/[Oshi no Ko]/Oshinoko v03` makes a work in a series `Oshinoko`, apart from
 `Volumes/Oshi no Ko/Oshi no Ko - v03`. The owner ruled that high-confidence
 content matches go automatic, but separable (parent design, rulings 1–2).
@@ -264,7 +264,7 @@ table. That PR adds no new scoring.
    This is a local run, kept as evidence; CI gets unit tests on fixtures.
 2. **Real material.** A copy of `~/temp/manga-test` with the NAS's
    labels (Volumes `en`/official/en, Raw `ja`/raw/ja), plus a rule giving
-   `Volumes/[Oshi no Ko] - Fan Translated` a key of its own, served and scanned.
+   `Volumes/[Oshi no Ko] - Alt Translated` a key of its own, served and scanned.
    Before the run, a prediction is written for every series with both raw and
    English volumes: which files take part, which join, which follow, which stay
    apart and why. Expect many to stay apart for now: `Raw/[Oshi no Ko]` holds

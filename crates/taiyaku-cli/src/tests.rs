@@ -404,7 +404,7 @@ fn a_spread_is_two_slots_and_is_counted_once() {
 }
 
 /// A pairing involves a spread if *either* side is a half. Which side is
-/// halved depends on which way round the pair was given — raws split
+/// halved depends on which way round the pair was given — originals split
 /// spreads and English releases join them, and the colour editions join
 /// them too — so a rule naming one side would count the same pairing
 /// differently in each direction.

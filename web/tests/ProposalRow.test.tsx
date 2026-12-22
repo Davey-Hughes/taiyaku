@@ -441,7 +441,7 @@ describe('ProposalRow', () => {
       proposal({
         kind: 'align',
         target_id: null,
-        subject_title: 'Kaguya-sama - Fan Translated',
+        subject_title: 'Kaguya-sama - Alt Translated',
         target_title: null,
       }),
     )
@@ -451,7 +451,7 @@ describe('ProposalRow', () => {
       'Subject',
     )
     expect(host.querySelector('.subject')?.textContent).toBe(
-      'Kaguya-sama - Fan Translated',
+      'Kaguya-sama - Alt Translated',
     )
     expect(host.querySelector('.arrow')).toBeNull()
   })

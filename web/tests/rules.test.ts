@@ -69,7 +69,7 @@ describe('the wire vocabularies', () => {
       'builtin-volume',
       'builtin-chapter',
       'builtin-series',
-      'builtin-tachidesk',
+      'builtin-titletree',
     ])
   })
 
@@ -422,7 +422,7 @@ describe('ruleMechanism', () => {
       ruleMechanism(aRule({ kind: 'builtin-series', match_on: 'parent' })),
     ).toBe('builtin on parent → series')
     expect(
-      ruleMechanism(aRule({ kind: 'builtin-tachidesk', match_on: 'path' })),
+      ruleMechanism(aRule({ kind: 'builtin-titletree', match_on: 'path' })),
     ).toBe('builtin on path → series, chapter, language')
   })
 

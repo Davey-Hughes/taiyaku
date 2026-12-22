@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Collect one `credits:` line per surveyable fan edition, for a table in
+# Collect one `credits:` line per surveyable alt edition, for a table in
 # docs/notes.md.
 #
 #   scripts/credit-survey.sh corpus
@@ -15,7 +15,7 @@
 # at, and the reproducibility that the table in notes.md can be rebuilt rather
 # than retyped.
 #
-# Only `en-fan` is surveyed. Credit pages are a scanlation group's own matter,
+# Only `en-fan` is surveyed. Credit pages are a translation group's own matter,
 # so an official edition has none to find; and `raw-mono` is every corpus work's
 # hub, which `credits` would refuse for want of an `--against` anyway.
 set -euo pipefail
@@ -92,10 +92,10 @@ for name in "${skipped[@]:-}"; do
 done
 
 # A survey that found nothing is a broken invocation — a wrong root, most
-# likely — and not a corpus with no fan editions in it. Exiting 0 with an empty
+# likely — and not a corpus with no alt editions in it. Exiting 0 with an empty
 # table would put that mistake into notes.md as a measurement.
 [ "$surveyed" -gt 0 ] || {
-  echo "error: no surveyable fan edition under $root; every work was skipped above" >&2
+  echo "error: no surveyable alt edition under $root; every work was skipped above" >&2
   exit 4
 }
 

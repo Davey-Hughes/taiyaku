@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **SUPERSEDED 2026-08-13, and kept as the record of what was planned rather than what happened.** Phase A is finished; its result is `docs/notes.md`, "Fourteen fan editions, and the four signals that did not survive them". **Do not execute the tasks below as written.** Three things diverged: the sweep step's luminance ranking was found to miss cards and aspect replaced it as the primary instrument (corrected in Task 6 below); Sono Bisque Doll left the scope for want of any counterpart; and the rule that actually survived — a page's *size* against its volume's median — did not exist when this was written and appears nowhere in it. The unchecked boxes below are historical, not outstanding work.
+> **SUPERSEDED 2026-08-13, and kept as the record of what was planned rather than what happened.** Phase A is finished; its result is `docs/notes.md`, "Fourteen alt editions, and the four signals that did not survive them". **Do not execute the tasks below as written.** Three things diverged: the sweep step's luminance ranking was found to miss cards and aspect replaced it as the primary instrument (corrected in Task 6 below); Sono Bisque Doll left the scope for want of any counterpart; and the rule that actually survived — a page's *size* against its volume's median — did not exist when this was written and appears nowhere in it. The unchecked boxes below are historical, not outstanding work.
 
-**Goal:** Take credit-page detection's measured precision and recall from a denominator of five known credit pages across two fan editions to a denominator over fourteen, and pin the result in a test that fails when the rule moves.
+**Goal:** Take credit-page detection's measured precision and recall from a denominator of five known credit pages across two alt editions to a denominator over fourteen, and pin the result in a test that fails when the rule moves.
 
-**Architecture:** A checked-in JSON fixture per surveyed edition holds that edition's unpaired-run structure and a person's adjudication of every candidate. `corpus/` is gitignored, so fixtures carry run shapes and page indices and never images — which is what lets the regression test run in CI. `credits` gains a mode that emits the structural half of a fixture so only the verdicts are hand-written. Twelve fan editions are then ingested from the NAS in three waves and surveyed.
+**Architecture:** A checked-in JSON fixture per surveyed edition holds that edition's unpaired-run structure and a person's adjudication of every candidate. `corpus/` is gitignored, so fixtures carry run shapes and page indices and never images — which is what lets the regression test run in CI. `credits` gains a mode that emits the structural half of a fixture so only the verdicts are hand-written. Twelve alt editions are then ingested from the NAS in three waves and surveyed.
 
 **Tech Stack:** Rust (`taiyaku-cli`, `taiyaku-core`), `serde`/`serde_json`, bash survey scripts.
 
@@ -30,7 +30,7 @@
 | `crates/taiyaku-cli/src/credit_fixture.rs` | **Create.** The fixture type, its JSON shape, conversion to `UnpairedRun`, and the precision/recall tally over a fixture. Nothing else. |
 | `crates/taiyaku-cli/fixtures/credits/*.json` | **Create.** One adjudicated fixture per surveyed edition. Data, no code. |
 | `crates/taiyaku-cli/src/credits.rs` | **Modify.** Register the new module, add `--emit-fixture`, add `ScanInformation` to the survey line, add the fixture-backed regression tests. |
-| `scripts/ingest-fan-edition.sh` | **Create.** Reproducible copy of a fan edition from the NAS into a corpus work, printing provenance lines. |
+| `scripts/ingest-alt-edition.sh` | **Create.** Reproducible copy of an alt edition from the NAS into a corpus work, printing provenance lines. |
 | `scripts/credit-survey.sh` | **Modify.** Survey works whose hub is not `raw-mono`. |
 | `docs/notes.md` | **Modify.** Provenance rows for twelve editions; the widened survey's own section. |
 | `docs/status.md` | **Modify.** The headline figures, once they exist. |
@@ -52,7 +52,7 @@ Hand-write `gotoubun-v01`'s fixture from `docs/notes.md`'s adjudicated table so 
 
 - [ ] **Step 1: Write the fixture file**
 
-`crates/taiyaku-cli/fixtures/credits/gotoubun-v01-en-fan.json`. Every row comes from `docs/notes.md`, "Scanlation credit pages are already visible in the alignment" and "Every candidate, and what it turned out to be". `slots` is `null` on every run: the classifier reads `pages` and `at_member_end` only, and no per-run slot range was ever recorded.
+`crates/taiyaku-cli/fixtures/credits/gotoubun-v01-en-fan.json`. Every row comes from `docs/notes.md`, "Translation credit pages are already visible in the alignment" and "Every candidate, and what it turned out to be". `slots` is `null` on every run: the classifier reads `pages` and `at_member_end` only, and no per-run slot range was ever recorded.
 
 ```json
 {
@@ -109,7 +109,7 @@ Expected: FAIL to compile — `cannot find type CreditFixture in this scope`.
 Create `crates/taiyaku-cli/src/credit_fixture.rs`:
 
 ```rust
-//! An adjudicated fan edition: its unpaired-run structure, and a person's
+//! An adjudicated alt edition: its unpaired-run structure, and a person's
 //! verdict on what each candidate turned out to be.
 //!
 //! **The verdicts are not this crate's output.** Every one was earned by
@@ -683,7 +683,7 @@ Expected: FAIL to compile — `cannot find function scan_information`.
 By substring rather than by pulling in an XML parser: the field is a flat element in a flat document, the crate has no XML dependency today, and adding one to read one tag would be a poor trade — CI has no cargo cache, so every dependency is compiled from scratch on every run.
 
 ```rust
-/// The scanlation group `ComicInfo.xml` claims, from the first member that
+/// The translation group `ComicInfo.xml` claims, from the first member that
 /// carries one.
 ///
 /// **Survey context only.** It names a group and never a page, so there is no
@@ -743,21 +743,21 @@ and placed before work=, since a group name holds spaces too."
 ### Task 5: The ingest script
 
 **Files:**
-- Create: `scripts/ingest-fan-edition.sh`
+- Create: `scripts/ingest-alt-edition.sh`
 
 **Interfaces:**
-- Produces: `scripts/ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>`, copying matching `.cbz` into `<corpus-work>/en-fan/` and printing one provenance line per file to stdout.
+- Produces: `scripts/ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>`, copying matching `.cbz` into `<corpus-work>/en-fan/` and printing one provenance line per file to stdout.
 
 - [ ] **Step 1: Write the script**
 
 ```bash
 #!/usr/bin/env bash
-# Copy one volume's worth of a fan edition off the NAS into a corpus work, and
+# Copy one volume's worth of an alt edition off the NAS into a corpus work, and
 # print the provenance rows that docs/notes.md's "Provenance: where the
 # measured material came from" table wants.
 #
-#   scripts/ingest-fan-edition.sh \
-#     "/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated" \
+#   scripts/ingest-alt-edition.sh \
+#     "/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Alt Translated" \
 #     ' - v1 c' \
 #     corpus/kobayashi-v01
 #
@@ -770,9 +770,9 @@ and placed before work=, since a group name holds spaces too."
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-src="${1:?usage: ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>}"
-filter="${2:?usage: ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>}"
-work="${3:?usage: ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>}"
+src="${1:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>}"
+filter="${2:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>}"
+work="${3:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>}"
 
 [ -d "$src" ] || { echo "error: $src is not a directory" >&2; exit 2; }
 [ -d "$work" ] || { echo "error: $work is not a corpus work directory" >&2; exit 2; }
@@ -809,20 +809,20 @@ done < <(find "$src" -maxdepth 1 -type f -name '*.cbz' -print0 | sort -z)
   exit 4
 }
 
-echo "ingest-fan-edition: $copied member(s) into $dest" >&2
+echo "ingest-alt-edition: $copied member(s) into $dest" >&2
 ```
 
 - [ ] **Step 2: Make it executable and check it refuses cleanly**
 
 ```bash
-chmod +x scripts/ingest-fan-edition.sh
-scripts/ingest-fan-edition.sh /nonexistent x corpus/kobayashi-v01; echo "exit=$?"
+chmod +x scripts/ingest-alt-edition.sh
+scripts/ingest-alt-edition.sh /nonexistent x corpus/kobayashi-v01; echo "exit=$?"
 ```
 
 Expected: `error: /nonexistent is not a directory` and `exit=2`.
 
 ```bash
-scripts/ingest-fan-edition.sh "/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated" 'NOSUCHTHING' corpus/kobayashi-v01; echo "exit=$?"
+scripts/ingest-alt-edition.sh "/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Alt Translated" 'NOSUCHTHING' corpus/kobayashi-v01; echo "exit=$?"
 ```
 
 Expected: `error: no .cbz ... matched 'NOSUCHTHING'; nothing ingested` and `exit=4`, with no `corpus/kobayashi-v01/en-fan` left behind.
@@ -830,8 +830,8 @@ Expected: `error: no .cbz ... matched 'NOSUCHTHING'; nothing ingested` and `exit
 - [ ] **Step 3: Commit**
 
 ```bash
-git add scripts/ingest-fan-edition.sh
-git commit -m "A reproducible ingest for fan editions, with provenance
+git add scripts/ingest-alt-edition.sh
+git commit -m "A reproducible ingest for alt editions, with provenance
 
 Twelve editions are about to be copied off the NAS and 'which archive did
 this come from' is the expensive question the corpus README says the docs exist
@@ -852,10 +852,10 @@ media library as read-only."
 - [ ] **Step 1: Ingest all three volumes**
 
 ```bash
-K="/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated"
-scripts/ingest-fan-edition.sh "$K" ' - v1 c' corpus/kobayashi-v01
-scripts/ingest-fan-edition.sh "$K" ' - v3 c' corpus/kobayashi-v03
-scripts/ingest-fan-edition.sh "$K" ' - v8 c' corpus/kobayashi-v08
+K="/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Alt Translated"
+scripts/ingest-alt-edition.sh "$K" ' - v1 c' corpus/kobayashi-v01
+scripts/ingest-alt-edition.sh "$K" ' - v3 c' corpus/kobayashi-v03
+scripts/ingest-alt-edition.sh "$K" ' - v8 c' corpus/kobayashi-v08
 ```
 
 Keep every provenance line printed; they go into `docs/notes.md` at Step 7.
@@ -892,7 +892,7 @@ done
 
 - [ ] **Step 5: Adjudicate every candidate, by extracting the page and looking at it**
 
-For each candidate page the survey names, extract it and view it. Fill each fixture's `credit_pages` with the pages that are genuinely the scanlation group's own matter, and write into `notes` what every candidate actually turned out to be — including the ones that are not credits, which is where the false positives get named.
+For each candidate page the survey names, extract it and view it. Fill each fixture's `credit_pages` with the pages that are genuinely the translation group's own matter, and write into `notes` what every candidate actually turned out to be — including the ones that are not credits, which is where the false positives get named.
 
 This step is a person looking at images. It cannot be automated and its output is the ground truth everything downstream rests on. Budget roughly 20 minutes per edition.
 
@@ -977,7 +977,7 @@ Expected: PASS.
 git add crates/taiyaku-cli/fixtures/credits/kobayashi-v0*.json \
         crates/taiyaku-cli/src/credit_fixture.rs \
         crates/taiyaku-cli/src/credits.rs docs/notes.md
-git commit -m "Kobayashi's three volumes: a fifth scanlation group, surveyed"
+git commit -m "Kobayashi's three volumes: a fifth translation group, surveyed"
 ```
 
 ---
@@ -989,9 +989,9 @@ Identical in shape to Task 6. The question these two answer is whether Primrose 
 - [ ] **Step 1: Ingest**
 
 ```bash
-K="/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated"
-scripts/ingest-fan-edition.sh "$K" ' - v3 c' corpus/kaguya-v03
-scripts/ingest-fan-edition.sh "$K" ' - v8 c' corpus/kaguya-v08
+K="/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated"
+scripts/ingest-alt-edition.sh "$K" ' - v3 c' corpus/kaguya-v03
+scripts/ingest-alt-edition.sh "$K" ' - v8 c' corpus/kaguya-v08
 ```
 
 - [ ] **Step 2: Align each edition into its work's sidecar**
@@ -1046,20 +1046,20 @@ git commit -m "Kaguya v03 and v08: does a group's no-credits habit hold across v
 
 ### Task 8: Wave 1c — Oshi no Ko ×3, volume-packaged and expected empty
 
-The sharpest negative material available. Each volume is a single member, so signal 1 can fire at most once — on a run at the volume's final index — and the raw/fan page counts differ by 4, 2 and 6, so the fan volume plausibly ends on a page the raw lacks. Every candidate that appears here is a false positive.
+The sharpest negative material available. Each volume is a single member, so signal 1 can fire at most once — on a run at the volume's final index — and the raw/alt page counts differ by 4, 2 and 6, so the alt volume plausibly ends on a page the raw lacks. Every candidate that appears here is a false positive.
 
 - [ ] **Step 1: Ingest all three, one file each**
 
 ```bash
-O="/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Fan Translated"
-scripts/ingest-fan-edition.sh "$O" ' - v01' corpus/oshinoko-v01
-scripts/ingest-fan-edition.sh "$O" ' - v03' corpus/oshinoko-v03
-scripts/ingest-fan-edition.sh "$O" ' - v08' corpus/oshinoko-v08
+O="/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Alt Translated"
+scripts/ingest-alt-edition.sh "$O" ' - v01' corpus/oshinoko-v01
+scripts/ingest-alt-edition.sh "$O" ' - v03' corpus/oshinoko-v03
+scripts/ingest-alt-edition.sh "$O" ' - v08' corpus/oshinoko-v08
 ```
 
 - [ ] **Step 2: Align, and record the verdict with more care than usual**
 
-`oshinoko-v*/raw-mono` is loose files rather than archives, which `align` handles — `kaguya-v01/raw-mono` is 213 loose JPEGs. Page counts on this machine: raw-mono 223/197/201 files against fan 219/195/195 pages.
+`oshinoko-v*/raw-mono` is loose files rather than archives, which `align` handles — `kaguya-v01/raw-mono` is 213 loose JPEGs. Page counts on this machine: raw-mono 223/197/201 files against alt 219/195/195 pages.
 
 ```bash
 for v in 01 03 08; do
@@ -1081,13 +1081,13 @@ The expected result is **zero candidates on all three**. If a candidate appears,
 
 - [ ] **Step 4: Check whether Oyv tags anything credit-like**
 
-Oyv tags roles in entry names — `[Cover]`, `[ToC]` — unlike both existing fan editions, which use bare numerics. One look:
+Oyv tags roles in entry names — `[Cover]`, `[ToC]` — unlike both existing alt editions, which use bare numerics. One look:
 
 ```bash
 unzip -l "corpus/oshinoko-v01/en-fan/[Oshi no Ko] - v01.cbz" | grep -oiE '\[[a-z ]+\]' | sort -u
 ```
 
-Record what comes back in `notes.md`. This is a curiosity, not a signal — one group's convention is not a property of fan editions, and the design's §3 rejects building on it.
+Record what comes back in `notes.md`. This is a curiosity, not a signal — one group's convention is not a property of alt editions, and the design's §3 rejects building on it.
 
 - [ ] **Step 5: Fixtures, provenance, aggregate test, gate, commit**
 
@@ -1103,9 +1103,9 @@ The corpus has never used an official edition as an alignment hub. `credits` pas
 
 - [ ] **Step 1: Create four new corpus works and ingest both sides**
 
-Dungeon Meshi, Sousou no Frieren and Domestic na Kanojo, volume 1 each. The fan side is chapter archives from `Manga (Chapters)` (Domestic na Kanojo from `Ecchi Manga`); the official side is the volume 1 archive from `Manga` (or `Ecchi Manga`). Which fan chapters make up volume 1 comes from the official volume's own chapter range — none of these three carries a `ComicInfo.xml`, so the mapping is read off the official edition rather than out of metadata.
+Dungeon Meshi, Sousou no Frieren and Domestic na Kanojo, volume 1 each. The alt side is chapter archives from `Manga (Chapters)` (Domestic na Kanojo from `Ecchi Manga`); the official side is the volume 1 archive from `Manga` (or `Ecchi Manga`). Which alt chapters make up volume 1 comes from the official volume's own chapter range — none of these three carries a `ComicInfo.xml`, so the mapping is read off the official edition rather than out of metadata.
 
-- [ ] **Step 2: Align fan against official, and confirm the survey follows a non-raw hub**
+- [ ] **Step 2: Align alt against official, and confirm the survey follows a non-raw hub**
 
 Run `scripts/credit-survey.sh corpus` and check that the four new works produce `credits:` lines rather than being skipped. If the script skips them, the reason will be in its own `== skipped:` output — it requires a `taiyaku.json` and an `en-fan` directory, both of which Step 1 creates. Fix the script only if it actually refuses; do not pre-emptively change it.
 
@@ -1118,7 +1118,7 @@ Candidates only — these four are **not** exhaustively swept, so their fixtures
 The aggregate test now carries two denominators that differ. Make sure the assertion message names both.
 
 ```bash
-git commit -m "Three new scanlation groups, aligned against official English"
+git commit -m "Three new translation groups, aligned against official English"
 ```
 
 ---
@@ -1127,7 +1127,7 @@ git commit -m "Three new scanlation groups, aligned against official English"
 
 `Ore dake Level Up na Ken` is full colour throughout. If Phase B's colour corroborator is real, this is the edition where it breaks — and finding that out in a survey is the entire point of ingesting it.
 
-- [ ] **Step 1: Ingest fan volume 1 against the official English volume 1**, as Task 9 Step 1.
+- [ ] **Step 1: Ingest alt volume 1 against the official English volume 1**, as Task 9 Step 1.
 
 - [ ] **Step 2: Align, survey, adjudicate candidates only** (`swept: false`).
 
@@ -1170,7 +1170,7 @@ Run: `scripts/check-all.sh`
 
 ```bash
 git add docs/notes.md docs/status.md
-git commit -m "The widened credit survey: 14 fan editions, and what they settle"
+git commit -m "The widened credit survey: 14 alt editions, and what they settle"
 ```
 
 ---

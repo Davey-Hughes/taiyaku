@@ -49,7 +49,7 @@ c029", "Vol. 3 Ch. 21") or RuriDragon's "Chapter 15 - Volume 2" reads.
 - No migration and no dependency change. New production code is clean under
   pedantic clippy (lint PR C makes it blocking; `too_many_lines` excepted).
 - The 5c-2 branch rewrites `derive::is_loose` and adds `Resolved::is_chapter`
-  and a Tachidesk arm in `rules.rs`. Whichever lands second rebases.
+  and a Titletree arm in `rules.rs`. Whichever lands second rebases.
 
 ## Approaches
 
@@ -104,7 +104,7 @@ c029", "Vol. 3 Ch. 21") or RuriDragon's "Chapter 15 - Volume 2" reads.
   is placed as chapter 5.
 - A name that does not begin with its series' title, and a regex `chapter`
   capture, read as before.
-- Real names: every name in the NAS listings, the Tachidesk names, the corpus
+- Real names: every name in the NAS listings, the Titletree names, the corpus
   and manga-test, resolved under the seeded rules before and after. The
   prediction (only the three NGNL names change) is committed before the run.
 - The gate runs with `TAIYAKU_CORPUS` set.

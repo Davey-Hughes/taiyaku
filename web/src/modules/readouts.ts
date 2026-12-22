@@ -109,10 +109,9 @@ export function spokenPosition({
  * and extension and taken from after the last ` - ` separator if the
  * filename has one.
  *
- * A fan-scan filename is typically `<group> - <title> - <code>.cbz` (the
- * corpus's own `en-fan` members are exactly this shape:
- * `en-fan/Go-Toubun no Hanayome - Fan Translated - c005.5.cbz`), so the code
- * is whatever comes after the last dash-delimited segment. The extension is
+ * A chapter's filename is typically parts joined by ` - ` with the code last
+ * (`en-fan/Lanterns of Quillmere - Alt Translated - c005.5.cbz`), so the code
+ * is whatever comes after the last separator. The extension is
  * stripped by matching only the trailing `.<no dot or slash>+`, not the
  * first dot encountered, so a code that is itself dotted (`c005.5`) survives
  * intact rather than being truncated at its own first dot.

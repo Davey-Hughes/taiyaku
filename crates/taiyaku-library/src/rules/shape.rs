@@ -26,7 +26,7 @@
 //! chapters directory stays a series and no manga series comes apart.
 //!
 //! A shape also knows which directories hold a `mangas` directory, so the
-//! `thumbnails` beside it is read as Tachidesk's ([`super::tachidesk`]).
+//! `thumbnails` beside it is read as Titletree's ([`super::titletree`]).
 //!
 //! Like [`super::Engine`], a shape is read from the facts a scan already
 //! wrote and never from the disk, so a rule edit re-derives from the store
@@ -36,7 +36,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use taiyaku_read::Format;
 
-use super::tachidesk::{MANGAS, dirs_holding};
+use super::titletree::{MANGAS, dirs_holding};
 use crate::scan::Root;
 
 /// The series directories of one root, by `rel_path`, and the directories
@@ -147,7 +147,7 @@ impl Shape {
 
     /// Whether an entry this shape was read from is `<dir>/mangas` (`mangas`
     /// where `dir` is `""`) or lies beneath it: whether `dir` holds
-    /// Tachidesk's layout, so the `thumbnails` beside it is the layout's.
+    /// Titletree's layout, so the `thumbnails` beside it is the layout's.
     #[must_use]
     pub fn holds_mangas(&self, dir: &str) -> bool {
         self.mangas_holders.contains(dir)

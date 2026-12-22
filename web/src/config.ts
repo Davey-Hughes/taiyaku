@@ -294,10 +294,10 @@ export interface Derived {
    */
   folded_series: string[]
   /**
-   * Entries left unread as Tachidesk's covers: a `thumbnails` directory
+   * Entries left unread as Titletree's covers: a `thumbnails` directory
    * beside a `mangas` one, and each entry beneath it.
    */
-  tachidesk_thumbnails: number
+  titletree_thumbnails: number
   unreadable: Unreadable
   suppressed: number
   rekeyed: number

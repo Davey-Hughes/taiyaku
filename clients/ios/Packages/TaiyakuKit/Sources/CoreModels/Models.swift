@@ -336,7 +336,7 @@ public struct OPDSStreamMetadata: Sendable, Hashable, Codable {
     }
 }
 
-/// Specific edition of a volume (e.g. Japanese raw vs English translation).
+/// Specific edition of a volume (e.g. the Japanese original vs an English translation).
 public struct Edition: Identifiable, Sendable, Hashable, Codable {
     public let id: String
     public var key: String

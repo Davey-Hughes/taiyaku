@@ -486,8 +486,8 @@ fn copy_anchors(s: &Scene, chapters: &mut BTreeMap<usize, Chapter>, bar: f64, co
 }
 
 /// Approach B over each folder of the rows' split whose series holds a
-/// volume, a folder's numbers read within it alone (§4 step 3); a Tachidesk
-/// title folder is one folder, every scanlator's files together. Nothing is
+/// volume, a folder's numbers read within it alone (§4 step 3); a Titletree
+/// title folder is one folder, every translator's files together. Nothing is
 /// placed where the chapter-in-volume rule has no bar.
 fn placed<'a>(s: &Scene<'a>, frozen: &Frozen) -> Result<Vec<Folder<'a>>, String> {
     let m: &'a Manifest = s.m;

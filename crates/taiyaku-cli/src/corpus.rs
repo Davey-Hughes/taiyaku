@@ -475,16 +475,16 @@ fn duplicates_flags_a_file_that_is_not_the_volume_it_claims() {
 /// volume. But `mesvozux` is not an impostor of nothing — it is the *Gaiden*
 /// spinoff filed under the main series' name, and the corpus holds the real
 /// edition it belongs to: `en-gaiden-v01.cbz`. `docs/notes.md` records that
-/// pairing and records the main-series raws refusing that same edition. Handing
-/// it to `--against` inverts the flagging: `mesvozux` pairs with the reference
-/// and is ranked, while `hamaji` and `krc` — the two real scans of the volume
-/// the set is actually named for — pair nothing with it and are the ones
-/// flagged instead. A reference edition is the only thing in this protocol that
-/// can distinguish an impostor from a set of impostors, and this is the one
-/// case in the corpus where handing it one does not merely confirm the set's
-/// own reading but reverses it outright: the copy the set calls the odd one out
-/// is the only one that really is this volume, once judged against the edition
-/// it belongs to.
+/// pairing and records the main-series scans refusing that same edition.
+/// Handing it to `--against` inverts the flagging: `mesvozux` pairs with the
+/// reference and is ranked, while `hamaji` and `krc` — the two real scans of
+/// the volume the set is actually named for — pair nothing with it and are the
+/// ones flagged instead. A reference edition is the only thing in this protocol
+/// that can distinguish an impostor from a set of impostors, and this is the
+/// one case in the corpus where handing it one does not merely confirm the
+/// set's own reading but reverses it outright: the copy the set calls the odd
+/// one out is the only one that really is this volume, once judged against the
+/// edition it belongs to.
 ///
 /// `resolve` runs twice over the same three directories, once with no
 /// reference and once against the Gaiden edition, so the inversion is
@@ -557,9 +557,9 @@ fn duplicates_against_the_gaiden_edition_inverts_which_copy_is_flagged() {
     );
 }
 
-/// Base selection against a reference edition: four Chainsaw Man raws against
-/// the English release. `src-b` holds 199 images to the others' 198 and wins on
-/// content.
+/// Base selection against a reference edition: four Japanese scans of Chainsaw
+/// Man against the English release. `src-b` holds 199 images to the others' 198
+/// and wins on content.
 ///
 /// Also asserted: the cluster shape. `src-a` and `src-c` are true identity at
 /// 198 slots each and merge into one cluster; `src-b` stands alone on its 199th
@@ -698,7 +698,7 @@ fn gotoubun_hub_reports_the_pages_its_english_edition_never_reaches() {
     }
 }
 
-/// Go-Toubun v01's fan edition classifies exactly its four credit pages.
+/// Go-Toubun v01's alt edition classifies exactly its four credit pages.
 ///
 /// Exercises the actual classification rule — `credits::credit_pages`, the
 /// pure function `command` calls once it has `unpaired_runs` in hand — rather
@@ -717,7 +717,7 @@ fn gotoubun_hub_reports_the_pages_its_english_edition_never_reaches() {
 /// `MAX_CREDIT_RUN`) are two different ways for credits detection to break,
 /// and collapsing both into one assertion would hide which one did.
 #[test]
-fn gotoubun_fan_edition_classifies_four_credit_pages() {
+fn gotoubun_alt_edition_classifies_four_credit_pages() {
     let Some(root) = corpus() else {
         eprintln!("TAIYAKU_CORPUS unset; skipping");
         return;
@@ -745,7 +745,7 @@ fn gotoubun_fan_edition_classifies_four_credit_pages() {
     );
 }
 
-/// Kaguya-sama v01's fan edition classifies what the survey measured: one
+/// Kaguya-sama v01's alt edition classifies what the survey measured: one
 /// page, and it is a known false positive.
 ///
 /// Same code path as the Go-Toubun check above: `unpaired_runs` then
@@ -754,13 +754,13 @@ fn gotoubun_fan_edition_classifies_four_credit_pages() {
 ///
 /// **212 is a FALSE POSITIVE.** It is the publisher's full-colour
 /// promotional announcement ("VOLUME 1 WILL BE RELEASED ON 3/18", the series
-/// moving to Young Jump as a weekly) — not scanlation matter, and not what
-/// the rule means to find. It is pinned here anyway, because this check's
-/// job is to notice when the tool's output *changes*, not to bless what it
-/// outputs today. **If a future improvement to the classification rule makes
+/// moving to Young Jump as a weekly) — not a translation group's own matter,
+/// and not what the rule means to find. It is pinned here anyway, because this
+/// check's job is to notice when the tool's output *changes*, not to bless what
+/// it outputs today. **If a future improvement to the classification rule makes
 /// this test fail because 212 stops being classified, that is the correct
-/// outcome: update this expectation, do not restore the behaviour that keeps
-/// it passing.**
+/// outcome: update this expectation, do not restore the behaviour that keeps it
+/// passing.**
 ///
 /// **This check also pins the solver, not only the classifier.**
 /// `corpus/kaguya-v01/taiyaku.json` comes from an alignment the solver itself
@@ -770,7 +770,7 @@ fn gotoubun_fan_edition_classifies_four_credit_pages() {
 /// test. See `docs/notes.md`,
 /// "A second group's habits, and what the bound is worth".
 #[test]
-fn kaguya_fan_edition_classifies_what_the_survey_measured() {
+fn kaguya_alt_edition_classifies_what_the_survey_measured() {
     let Some(root) = corpus() else {
         eprintln!("TAIYAKU_CORPUS unset; skipping");
         return;
@@ -782,7 +782,7 @@ fn kaguya_fan_edition_classifies_what_the_survey_measured() {
 
     println!(
         "kaguya en-fan: {} unpaired runs, classified {:?} (page 212 is a KNOWN FALSE POSITIVE \
-         — a publisher promo, not scanlation matter)",
+         — a publisher promo, not a translation group's matter)",
         runs.len(),
         pages
     );

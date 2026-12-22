@@ -2276,7 +2276,7 @@ fn as_scanned(doc: &taiyaku_core::Sidecar) -> taiyaku_core::Sidecar {
 
 /// A document whose work block and edition label are a **person's**: a title
 /// naming the volume in words, a left-to-right reading direction, and an
-/// edition called `Japanese raw` rather than `raw`.
+/// edition called `Japanese edition` rather than `raw`.
 ///
 /// Shares its hub member's `sha256` with `doc("aa")`, and so its `content_key`,
 /// which is what lets a scan of the same archives land on this exact row. Each
@@ -2284,7 +2284,7 @@ fn as_scanned(doc: &taiyaku_core::Sidecar) -> taiyaku_core::Sidecar {
 fn authored_doc() -> taiyaku_core::Sidecar {
     let json = r#"{"taiyaku":1,
          "work":{"title":"Go-Toubun no Hanayome, volume 1","reading":"ltr"},
-         "editions":{"raw":{"label":"Japanese raw","members":[
+         "editions":{"raw":{"label":"Japanese edition","members":[
            {"path":"raw/v01.cbz","sha256":"aa","pages":10}]}},
          "hub":"raw","alignments":[]}"#;
     taiyaku_core::Sidecar::from_json(json).expect("parses")
@@ -2334,7 +2334,7 @@ fn a_rescan_leaves_the_work_block_a_document_established() {
 fn a_rescan_leaves_the_label_a_document_gave_an_edition() {
     // `derive::write_work` writes `label: key.clone()`, because there is no
     // `set_label` column for a rule to fill — so the label a scan carries is
-    // never a name anybody chose, and taking it renames `Japanese raw` to
+    // never a name anybody chose, and taking it renames `Japanese edition` to
     // `raw` on the next routine rescan.
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
@@ -2350,7 +2350,7 @@ fn a_rescan_leaves_the_label_a_document_gave_an_edition() {
             |r| r.get(0),
         )
         .expect("edition");
-    assert_eq!(label, "Japanese raw");
+    assert_eq!(label, "Japanese edition");
 }
 
 #[test]
@@ -2368,7 +2368,7 @@ fn a_document_still_names_its_own_editions_labels() {
         .editions
         .get_mut("raw")
         .expect("the hub edition")
-        .label = "Raws (2019)".to_string();
+        .label = "Originals (2019)".to_string();
     sidecar(&conn, &renamed, path).expect("a second import");
 
     let label: String = conn
@@ -2378,7 +2378,7 @@ fn a_document_still_names_its_own_editions_labels() {
             |r| r.get(0),
         )
         .expect("edition");
-    assert_eq!(label, "Raws (2019)");
+    assert_eq!(label, "Originals (2019)");
 }
 
 /// A document reimport — routine, since `serve` reimports on every start —
@@ -2537,7 +2537,7 @@ fn a_rescan_over_a_hand_set_label_preserves_its_provenance() {
     );
     assert_eq!(
         label_derived.as_deref(),
-        Some("Japanese raw"),
+        Some("Japanese edition"),
         "label_derived must still hold what the document said, not the hand \
          text the safety net exists to fall back from"
     );
@@ -2628,7 +2628,7 @@ fn a_rescan_leaves_an_alignment_a_person_made_alone() {
 fn a_rescan_leaves_the_credit_pages_a_run_of_credits_found_alone() {
     // `taiyaku credits --write` writes `page_flag` rows through the same
     // `replace_editions` a rescan reaches, and a walk has no opinion about
-    // which pages are a scanlation group's donation cards. Losing them costs
+    // which pages are a translation group's donation cards. Losing them costs
     // a re-run of a detector over every page of the edition.
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();

@@ -6,7 +6,7 @@
       "bar": 0.9,
       "kept": true,
       "highest_wrong": [
-        "Chapters/Go-Toubun no Hanayome - Fan Translated/Go-Toubun no Hanayome - Fan Translated - c068.5.cbz",
+        "Chapters/Go-Toubun no Hanayome - Alt Translated/Go-Toubun no Hanayome - Alt Translated - c068.5.cbz",
         "Raw/Go-Toubun no Hanayome/Go-Toubun no Hanayome - v03.cbz",
         0.75
       ]
@@ -15,8 +15,8 @@
       "bar": 0.5666666666666667,
       "kept": true,
       "highest_wrong": [
-        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v5 c50.5.cbz",
-        "Chapters/Go-Toubun no Hanayome - Fan Translated/Go-Toubun no Hanayome - Fan Translated - c050.5.cbz",
+        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v5 c50.5.cbz",
+        "Chapters/Go-Toubun no Hanayome - Alt Translated/Go-Toubun no Hanayome - Alt Translated - c050.5.cbz",
         0.4166666666666667
       ]
     },
@@ -40,10 +40,10 @@
     }
   },
   "dev_scores_sha256": {
-    "a": "9b76b5e3b3352a4a005e40a9040d41c0a2f8e14b84ec46e375b8928b65592bfd",
-    "b": "3e89e0d25ebb6fb28d5f926ac6a9a71c03bcb1806e494aec4edb33c71e98e9cc",
-    "c2": "eef30e4f981e18603fde6f8503b410553a5a78b38e5cebc1fc23f480f915692e",
-    "today": "3cc69b0c941aa29eaee26fedafe9e1fc875230eed98913bea68ec1d2aeb60f4a"
+    "a": "1dca766c95873e6519da4e2a2818a364147028a7985635dcb4266dff3c08e71a",
+    "b": "acb2182e80300568ddf4e5152b18d048d2c5b08413e89b9df580eae53d5b934f",
+    "c2": "4054e0a8f40d6daaa0e07a918d86f836c54256b40e4921cb48b3c1686ed4b8e9",
+    "today": "465c0a5b56a2e5322cd03736b59986d4a4c36cec73e5820f9d26cc5798de6b26"
   },
-  "members_sha256": "64c8212356f5e73bd00b80015a083b8e72a35e3df824fd3b2e75aaa996778182"
+  "members_sha256": "e6b9c6becb9a93311b63c9ef1e4ac012f8f73a6a9bcdbc47da865f84954a5cd8"
 }

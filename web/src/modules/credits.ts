@@ -3,7 +3,7 @@ import type { Position } from '../resolver'
 
 export const PANEL_INTENT = 'credits:panel'
 
-/** What a reader has decided about a scanlation group's own pages. */
+/** What a reader has decided about a translation group's own pages. */
 export interface CreditsPrefs {
   /** Keep them out of the reading flow. Off by default — see the module doc. */
   skip: boolean
@@ -12,7 +12,7 @@ export interface CreditsPrefs {
 }
 
 /**
- * Scanlation credit pages: kept out of the reading flow, never out of reach.
+ * Translation credit pages: kept out of the reading flow, never out of reach.
  *
  * A group's credit is what it asked for in exchange for the work, so this
  * module sets those pages aside rather than hiding them: nothing is deleted

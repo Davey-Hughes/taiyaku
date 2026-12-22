@@ -126,7 +126,7 @@ struct StorageTests {
         let ed1 = Edition(
             id: "ed-1",
             key: "raw",
-            label: "Japanese Raw",
+            label: "Japanese Edition",
             pageCount: 192,
             isDefault: true,
             mediaKind: .comic,
@@ -237,7 +237,7 @@ struct StorageTests {
         // Refresh catalog with updated titles/counts.
         let seriesV2 = Series(id: "ser-1", sourceID: source.id, title: "New Title", volumeCount: 1)
         let volV2 = Volume(id: "vol-1", sourceID: source.id, seriesID: seriesV2.id, title: "Vol 1 Revised", volumeNumber: 1)
-        let edV2 = Edition(id: "ed-1", key: "raw", label: "Japanese Raw", pageCount: 102, isDefault: true, volumeID: volV2.id)
+        let edV2 = Edition(id: "ed-1", key: "raw", label: "Japanese Edition", pageCount: 102, isDefault: true, volumeID: volV2.id)
         try catalog.upsertCatalog(sourceID: source.id, series: [seriesV2], volumes: [volV2], editions: [edV2])
 
         let fetchedSeries = try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: false)
@@ -247,7 +247,7 @@ struct StorageTests {
         #expect(fetchedVolumes.count == 1)
         #expect(fetchedVolumes[0].title == "Vol 1 Revised")
         #expect(fetchedVolumes[0].progress?.pageIndex == 33)
-        #expect(fetchedVolumes[0].editions.first?.label == "Japanese Raw")
+        #expect(fetchedVolumes[0].editions.first?.label == "Japanese Edition")
         #expect(fetchedVolumes[0].editions.first?.downloadState == .completed(localPath: "/Downloads/raw.cbz", byteSize: 12_345))
     }
 
@@ -336,7 +336,7 @@ struct StorageTests {
         let edition = Edition(
             id: "ed-raw",
             key: "raw",
-            label: "Japanese Raw",
+            label: "Japanese Edition",
             pageCount: 200,
             isDefault: true,
             mediaKind: .comic,

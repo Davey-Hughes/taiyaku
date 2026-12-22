@@ -50,17 +50,17 @@ pub(crate) fn pinned(page: &PagePrint) -> PinnedPrint {
 /// pins, so this third assembly is by design: a defect in any one of them
 /// cannot pass for the print.
 fn joined_prints(pages: &[Page]) -> Vec<PagePrint> {
-    let raws: Vec<GrayImage> = pages
+    let originals: Vec<GrayImage> = pages
         .iter()
         .map(|page| {
             decode_luma(&page.bytes).unwrap_or_else(|e| panic!("{} decodes: {e}", page.name))
         })
         .collect();
-    let sizes: Vec<(u32, u32)> = raws.iter().map(GrayImage::dimensions).collect();
+    let sizes: Vec<(u32, u32)> = originals.iter().map(GrayImage::dimensions).collect();
     let runs = tight_strip_runs(&sizes);
-    let units = units(raws.len(), &runs);
-    let page_of = |unit: &Range<usize>| join_strip(&raws[unit.clone()]);
-    let seen: Vec<Border> = sampled_pages(raws.len(), &runs)
+    let units = units(originals.len(), &runs);
+    let page_of = |unit: &Range<usize>| join_strip(&originals[unit.clone()]);
+    let seen: Vec<Border> = sampled_pages(originals.len(), &runs)
         .into_iter()
         .map(|page| flat_border(&page_of(&units[page])))
         .collect();

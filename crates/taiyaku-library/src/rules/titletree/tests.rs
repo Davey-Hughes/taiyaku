@@ -20,13 +20,13 @@ fn in_no_language(title: &str) -> Option<LayoutChapter<'_>> {
     })
 }
 
-/// Real names from a Tachidesk download. Dandadan's file reads no chapter
-/// number and the layout still reads it; Oshi no Ko's title keeps its
-/// parentheses, since only the source's are a tag.
+/// Names as the layout holds them. Dandadan's file reads no chapter number and
+/// the layout still reads it; Oshi no Ko's title keeps its parentheses, since
+/// only the source's are a tag.
 #[test]
 fn a_chapter_under_a_source_and_title_reads_its_title_and_language() {
     let ruri = "mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 10_ Put It to Use.cbz";
-    let maid = "Chapters/Tachidesk/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid/_q_uintette_Ch.171 - Kobayashi and Exercise.cbz";
+    let maid = "Chapters/Titletree/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid/_q_uintette_Ch.171 - Kobayashi and Exercise.cbz";
     let dandadan = "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_(1v0k).cbz";
     let oshi = "mangas/X (EN)/Oshi no Ko (Official)/c1.cbz";
     assert_eq!(
@@ -88,7 +88,7 @@ fn a_path_not_shaped_as_the_layout_is_not_read() {
         "mangas/X (Digital)/Volumes/x.cbz",
         // A primary subtag of one or four letters, or one with a digit.
         "mangas/S (A)/T/x.cbz",
-        "mangas/S (Raws)/T/x.cbz",
+        "mangas/S (Scan)/T/x.cbz",
         "mangas/S (2nd)/T/x.cbz",
         // A subtag of one, nine or no characters, or one holding a space.
         "mangas/S (EN-B)/T/x.cbz",
@@ -103,20 +103,20 @@ fn a_path_not_shaped_as_the_layout_is_not_read() {
 fn the_thumbnails_dir_is_the_one_holding_the_first_thumbnails_name() {
     let paths = [
         "thumbnails",
-        "Tachidesk/thumbnails",
-        "Tachidesk/thumbnails/a/b",
+        "Titletree/thumbnails",
+        "Titletree/thumbnails/a/b",
         "a/thumbnails/b/thumbnails/c",
-        "Tachidesk/mangas/S (EN)/T/x.cbz",
+        "Titletree/mangas/S (EN)/T/x.cbz",
         "thumbnailsX",
     ];
     assert_eq!(
         paths.map(|path| (path, thumbnails_dir(path))),
         [
             ("thumbnails", Some("")),
-            ("Tachidesk/thumbnails", Some("Tachidesk")),
-            ("Tachidesk/thumbnails/a/b", Some("Tachidesk")),
+            ("Titletree/thumbnails", Some("Titletree")),
+            ("Titletree/thumbnails/a/b", Some("Titletree")),
             ("a/thumbnails/b/thumbnails/c", Some("a")),
-            ("Tachidesk/mangas/S (EN)/T/x.cbz", None),
+            ("Titletree/mangas/S (EN)/T/x.cbz", None),
             ("thumbnailsX", None),
         ]
     );

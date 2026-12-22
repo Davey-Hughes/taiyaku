@@ -62,7 +62,11 @@ use rusqlite::{Connection, OptionalExtension};
 /// "Color Edition" and is the colour edition of a *spin-off*, so even the best
 /// signal available gets that one wrong.
 const EDITION_WORDS: [&str; 8] = [
-    "Fan Translated",
+    // First, because the first word found decides the kind: a translated
+    // colour edition is usually not the publisher's own. An official one named
+    // this way is misread as `fan`, and the proposal form is where a person
+    // corrects it.
+    "Translated",
     "Color",
     "Colour",
     "Kanzenban",
@@ -88,13 +92,14 @@ fn matched_edition_word(suffix: &str) -> Option<&'static str> {
 /// The `edition.kind` a matched vocabulary word implies.
 ///
 /// **This is a reading of the word, not a guess about the material.** Seven of
-/// the eight words name a publisher's own edition; `Fan Translated` names the
-/// other thing entirely. `language` gets no such treatment and is left unset —
-/// an English-looking suffix is evidence about the *suffix*, and `comicinfo.rs`
-/// already records why deriving a language from a key would be a guess
-/// presented as metadata.
+/// the eight words name a publisher's own edition. `Translated` usually marks
+/// one that is not, so an official translation named that way is misread as
+/// `fan`, and the proposal form is where a person corrects it. `language` gets
+/// no such treatment and is left unset — an English-looking suffix is evidence
+/// about the *suffix*, and `comicinfo.rs` already records why deriving a
+/// language from a key would be a guess presented as metadata.
 fn implied_edition_kind(word: &str) -> &'static str {
-    if word == "Fan Translated" {
+    if word == "Translated" {
         "fan"
     } else {
         "official"

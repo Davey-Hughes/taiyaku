@@ -821,7 +821,7 @@ describe('RootRow', () => {
           chapters_by_hand: 0,
           chapters_by_name: 0,
           folded_series: [],
-          tachidesk_thumbnails: 0,
+          titletree_thumbnails: 0,
           unreadable: {
             total: 0,
             refused_format: 0,

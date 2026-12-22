@@ -9,16 +9,16 @@ raw	Manga/Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya
 raw	Manga/Raw/Monster/Monster v01
 raw	Manga/Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v02
 raw	Manga/Raw/[Oshi no Ko]/Oshinoko v01-03
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c152.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c153.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c154.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c155.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c156.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c157.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c158.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c159.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c160.cbz
-chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c161.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c152.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c153.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c154.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c155.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c156.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c157.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c158.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c159.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c160.cbz
+chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c161.cbz
 chapter	Manga/Chapters/One Piece/One Piece - c1134 (2024).cbz
 chapter	Manga/Chapters/One Piece/One Piece - c1135 (2025).cbz
 issue	Comics/Issues/Invincible/Invincible (2003-2018)/Invincible 001 (2003) (digital) (Marigolds-InkyDaisies).cbz

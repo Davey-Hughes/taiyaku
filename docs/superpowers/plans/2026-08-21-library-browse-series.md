@@ -1204,7 +1204,7 @@ git commit -m "shell: one sidebar and one status fetch for every browse screen"
 - Produces: `Series()` — no props, reads `:id` from the route. `workCover(slug: string, edition: string): string`. Tasks 5, 6 and 7 add the table, the selector and the panel to this same component.
 
 **What this page must show that a Komga series page cannot** (§3): Go-Toubun is
-14 volumes in `Manga`, 14 in `Manga (RAW)`, a fan release — and only volumes 1,
+14 volumes in `Manga`, 14 in `Manga (RAW)`, an alt release — and only volumes 1,
 3 and 8 are aligned. A page that lists volumes and editions without saying
 which are aligned is a Komga screen with extra badges. `WorkCard.aligned` is
 the bool that says it, and it shipped in #81.
@@ -1432,7 +1432,7 @@ Create `web/src/Series.tsx`:
  * A as the defaults.
  *
  * **The alignment mark is the whole point of the page.** Go-Toubun is 14
- * volumes in `Manga`, 14 in `Manga (RAW)` and a fan release, and only volumes
+ * volumes in `Manga`, 14 in `Manga (RAW)` and an alt release, and only volumes
  * 1, 3 and 8 are aligned — a page that lists volumes and editions without
  * saying which are paired is a Komga screen with extra badges.
  * `WorkCard.aligned` is one bool per volume and no list route carries more;

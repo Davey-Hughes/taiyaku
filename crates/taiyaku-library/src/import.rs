@@ -957,9 +957,9 @@ pub fn volume_text(volume: f64) -> String {
 ///   is where a `taiyaku.json` reaches it, and the *held* value under
 ///   [`Scope::Scan`], which is the restore below — `derive::write_work` puts
 ///   `key.clone()` in the document a scan builds, and the restore is what
-///   keeps that from landing over a person's `Japanese raw`. `apply_editions`
-///   writes it twice over: the blanket clear restores `label` from
-///   `label_derived` for an edition the document drops entirely, and the
+///   keeps that from landing over a person's `Japanese edition`.
+///   `apply_editions` writes it twice over: the blanket clear restores `label`
+///   from `label_derived` for an edition the document drops entirely, and the
 ///   per-key update sets `label_hand = ?1, label = COALESCE(?1, label_derived)`
 ///   for one it names.
 /// - `edition.language`/`kind` — `librarydoc::apply`, `derive::write_edition_metadata`
@@ -1077,14 +1077,14 @@ fn replace_editions(
         // provenance.** `derive::write_work` sets `label: key.clone()` because
         // neither a root nor a rule carries a display name for an edition —
         // there is no `set_label` column — so an import that took the incoming
-        // label at face value would rename a person's `Japanese raw` to `raw`
-        // on the next routine rescan. Under `Scope::Document` the label *is*
-        // the document's, exactly as `work.title` is — so it is also that
+        // label at face value would rename a person's `Japanese edition` to
+        // `raw` on the next routine rescan. Under `Scope::Document` the label
+        // *is* the document's, exactly as `work.title` is — so it is also that
         // scope's `label_derived`. Under `Scope::Scan` a walk has no display
         // name at all, so `label_derived` carries across the rescan unchanged
         // from whatever it already was, and only `label_hand` — carried the
-        // same way — stands between a hand correction and this
-        // wholesale replace.
+        // same way — stands between a hand correction and this wholesale
+        // replace.
         let held = held_editions.get(key);
         let label_hand = held.and_then(|h| h.label_hand.clone());
         let label_derived = match scope {

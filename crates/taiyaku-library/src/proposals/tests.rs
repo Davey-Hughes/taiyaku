@@ -301,7 +301,7 @@ fn preview_returns_the_narrow_prefix_rule_accept_would_write() {
     );
     // `Full Color Edition` is the `official` half of `implied_edition_kind`'s
     // two-way split. Most edition words land here, so a wrong constant would
-    // stamp every accepted publisher edition in the library as a fan edition.
+    // stamp every accepted publisher edition in the library as an alt edition.
     assert_eq!(previewed.set_kind.as_deref(), Some("official"));
 
     // And writing it produces exactly that rule.
@@ -324,7 +324,7 @@ fn preview_fills_the_edition_kind_the_vocabulary_implies() {
     // proposal rests on, so reading a kind off it asserts nothing new.
     // `language` is deliberately NOT filled: an English-looking suffix is not
     // evidence of a language, and `comicinfo.rs` already refuses that reasoning.
-    let library = library_with_series(&["Sousou no Frieren", "Sousou no Frieren - Fan Translated"]);
+    let library = library_with_series(&["Sousou no Frieren", "Sousou no Frieren - Alt Translated"]);
     let conn = library.conn();
     proposals::raise(&conn).expect("raise");
     let proposal = proposals::open(&conn, 0.0)
@@ -337,6 +337,54 @@ fn preview_fills_the_edition_kind_the_vocabulary_implies() {
 
     assert_eq!(previewed.set_kind.as_deref(), Some("fan"));
     assert_eq!(previewed.set_language, None);
+}
+
+#[test]
+fn a_translated_directory_is_proposed_as_an_edition_of_kind_fan() {
+    // The word before `Translated` varies between libraries, so the
+    // vocabulary matches on `Translated` alone.
+    let library = library_with_series(&["Bocchi the Rock!", "Bocchi the Rock! - Group Translated"]);
+    let conn = library.conn();
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0)
+        .expect("open")
+        .into_iter()
+        .find(|p| p.kind == "edition-of")
+        .expect("an edition-of proposal");
+    assert!(
+        proposal
+            .reason
+            .contains("the suffix matches the edition vocabulary"),
+        "{}",
+        proposal.reason,
+    );
+
+    assert_eq!(
+        proposal.score, 2.0,
+        "the word and the equal volume counts, one each"
+    );
+
+    let previewed = proposals::preview(&conn, proposal.id).expect("preview");
+
+    assert_eq!(previewed.set_series.as_deref(), Some("Bocchi the Rock!"));
+    assert_eq!(previewed.set_kind.as_deref(), Some("fan"));
+}
+
+#[test]
+fn a_translated_colour_edition_implies_fan_and_not_official() {
+    // Two edition words match this suffix and they imply different kinds, so
+    // the order of `EDITION_WORDS` decides.
+    let library = library_with_series(&[
+        "Go-Toubun no Hanayome",
+        "Go-Toubun no Hanayome - Alt Translated Full Color Edition",
+    ]);
+    let conn = library.conn();
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0).expect("open").remove(0);
+
+    let previewed = proposals::preview(&conn, proposal.id).expect("preview");
+
+    assert_eq!(previewed.set_kind.as_deref(), Some("fan"));
 }
 
 #[test]
@@ -3728,7 +3776,7 @@ fn evidence_for_a_targetless_proposal_can_show_a_chapter_entry() {
     let tree = fixture();
     let (library, _) = derived_from(&[(&tree, APART)]);
     let conn = library.conn();
-    let subject = series_in(&conn, "Kaguya-sama - Fan Translated");
+    let subject = series_in(&conn, "Kaguya-sama - Alt Translated");
     let id = insert_targetless_align(&conn, subject);
 
     let ev = proposals::evidence(&conn, id).expect("evidence");
@@ -4590,8 +4638,8 @@ fn evidence_says_so_when_neither_side_has_a_volume_to_compare() {
     );
     write_pages(
         &dir.path()
-            .join("Kaguya-sama - Fan Translated")
-            .join("Kaguya-sama - Fan Translated - c001"),
+            .join("Kaguya-sama - Alt Translated")
+            .join("Kaguya-sama - Alt Translated - c001"),
         3,
     );
     let library = Library::open_in_memory().expect("open");
@@ -4708,8 +4756,8 @@ fn two_series_of_loose_chapters_alone_have_no_volumes_to_compare() {
     );
     write_pages(
         &dir.path()
-            .join("Kaguya-sama - Fan Translated")
-            .join("Kaguya-sama - Fan Translated - c001"),
+            .join("Kaguya-sama - Alt Translated")
+            .join("Kaguya-sama - Alt Translated - c001"),
         3,
     );
     let library = Library::open_in_memory().expect("open");

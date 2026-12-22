@@ -973,7 +973,7 @@ CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 -- A surrogate id rather than a composite primary key over the three nullable
 -- columns: SQLite permits NULLs in a non-INTEGER primary key, so a composite
 -- one would silently allow duplicate credits. `edition_id` is the one that
--- earns its place — a scanlation group is a property of an edition, and Komga
+-- earns its place — a translation group is a property of an edition, and Komga
 -- has nowhere to put it.
 CREATE TABLE credit (
   id         INTEGER PRIMARY KEY,

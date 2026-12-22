@@ -393,7 +393,7 @@ model candidate, scored against the same 45 pages". In short:
 - **On the population this phase was scoped around.** The classical detector's
   0 of 167 dialogue boxes over the four Japanese `raw-mono` editions is 47 of
   167 for the model, and the model wins 1:1 in **every** edition, English
-  included, at 0.00 spurious per page on all four Japanese raws.
+  included, at 0.00 spurious per page on all four Japanese editions.
 - **What is worse, recorded beside what is better.** `fragment` rose from 81 to
   137 — a different failure shape, not an absent one — and Sfx recall moved the
   wrong way, 5 of 63 to 2 of 63. The model's 0.07 spurious per page is

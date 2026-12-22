@@ -1186,15 +1186,15 @@ fn a_pass_leaves_a_volume_in_a_directory_a_stored_match_names() {
 
 /// Design §8 test 6, its second half: a new raw volume in a directory whose
 /// volumes joined the English series follows them there at the full derive,
-/// so a pass leaves it rather than show it in the raws' own series and move
-/// it at the end.
+/// so a pass leaves it rather than show it in the originals' own series and
+/// move it at the end.
 #[test]
 fn a_pass_leaves_a_volume_whose_directory_follows_a_join() {
     let shelf = Shelf::new("fill-follows");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    let raws: Vec<String> = (1..=3).map(oshinoko).collect();
-    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let originals: Vec<String> = (1..=3).map(oshinoko).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &originals);
     shelved.pair_volumes(&conn, &[1, 2, 3]);
     let joined = derive::derive(&conn).expect("derives the joins");
     assert_eq!(joined.joined, 3, "the fixture: each raw joined its English");
@@ -1232,7 +1232,7 @@ fn a_pass_leaves_a_volume_a_file_still_to_hash_will_join() {
     write_archive(&shelf.path("Volumes", &oshi(2)), 3);
     write_archive(&shelf.path("Raw", &oshinoko(2)), 3);
     scan::scan_root(&conn, &shelved.volumes).expect("rescans the English");
-    scan::scan_root(&conn, &shelved.raw).expect("rescans the raws");
+    scan::scan_root(&conn, &shelved.raw).expect("rescans the originals");
     hash_now(&conn, &shelved.volumes, &oshi(2));
     let en = shelved.en(&conn, 2);
     let ja = taiyaku_read::member_digest(&shelf.path("Raw", &oshinoko(2))).expect("hashes raw 2");
@@ -1298,7 +1298,7 @@ fn a_pass_leaves_a_volume_beside_a_joined_file_waiting_to_be_hashed_again() {
 /// Rule 3 names the directory a joined file was renamed or moved into: at its
 /// new path it has no digest until the queue reaches it, and the walk drops its
 /// old path, so its old digest is a stray, held by a member and by no entry. A new raw of the stray's page
-/// count beside it waits; written early, it would show in the raws' series
+/// count beside it waits; written early, it would show in the originals' series
 /// and move to the English one when the moved raw joins at the full derive
 /// and its directory follows.
 #[test]
@@ -1375,7 +1375,8 @@ fn stamp_changed(at: &std::path::Path) {
 /// in place and waiting to be hashed again; at another count it holds nothing
 /// and raw 4 is written early. Wider, a store with a stray would hold back
 /// every directory holding a file still to hash.
-/// Raw 4 ends in the raws' series either way: a deleted file leads no follow.
+/// Raw 4 ends in the originals' series either way: a deleted file leads no
+/// follow.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_file_of_a_gone_matched_files_page_count() {
     for (pages, held, written) in [(3, false, vec![]), (4, false, vec![1]), (3, true, vec![])] {
@@ -1411,7 +1412,7 @@ fn a_pass_leaves_a_volume_beside_a_file_of_a_gone_matched_files_page_count() {
         assert_eq!(
             work(&conn, holder(&conn, &shelved.ja(&conn, 4))),
             raw_at("Oshinoko", 4),
-            "raw 4 ends in the raws' series (raw 6 at {pages} pages, held: {held})"
+            "raw 4 ends in the originals' series (raw 6 at {pages} pages, held: {held})"
         );
     }
 }
@@ -1419,9 +1420,9 @@ fn a_pass_leaves_a_volume_beside_a_file_of_a_gone_matched_files_page_count() {
 /// Rule 3 reads a directory's row too: a folder volume is fingerprinted and
 /// matched as an archive is, and renamed it keeps its digest and page count
 /// while its new row has no digest. Raw 4, beside a joined raw 5 folder
-/// renamed in its directory, waits; written early, it would show in the raws'
-/// series and move to the English one when the folder joins at the full
-/// derive and its directory follows.
+/// renamed in its directory, waits; written early, it would show in the
+/// originals' series and move to the English one when the folder joins at the
+/// full derive and its directory follows.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_folder_renamed_in_its_directory() {
     let shelf = Shelf::new("fill-folder-renamed");
@@ -1773,11 +1774,11 @@ fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
 }
 
 /// `Waiting` keys an entry by its root as well as its `rel_path`. A rule on
-/// the raws alone gives the chapter a volume number too. The raws already
-/// hold volume 9's own file and matching is off, so their chapter holds back
-/// volume 9. The English chapter has no volume and is already hashed, so the
-/// entry and English 2 can be written before the raw chapter is hashed.
-/// An unhashed file that does not wait at all is covered separately:
+/// the originals alone gives the chapter a volume number too. The originals
+/// already hold volume 9's own file and matching is off, so their chapter holds
+/// back volume 9. The English chapter has no volume and is already hashed, so
+/// the entry and English 2 can be written before the raw chapter is hashed. An
+/// unhashed file that does not wait at all is covered separately:
 /// [`an_entry_a_pass_waits_on_names_its_directory_under_its_own_root_alone`]
 /// makes that waiting set by hand.
 #[test]
@@ -1789,7 +1790,7 @@ fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
          VALUES (100, ?1, 'regex', 'c(?<volume>\\d+)\\.cbz$', 'path')",
         [shelved.raw.id],
     )
-    .expect("a rule on the raws alone");
+    .expect("a rule on the originals alone");
     let chapter = "Same/Same - c009.cbz";
     let volume = "Same/Same v02.cbz";
     let raw_volume = "Same/Same v09.cbz";
@@ -1797,7 +1798,7 @@ fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
     write_archive(&shelf.path("Raw", raw_volume), 4);
     write_archive(&shelf.path("Volumes", chapter), 3);
     write_archive(&shelf.path("Volumes", volume), 4);
-    scan::scan_root(&conn, &shelved.raw).expect("walks the raws");
+    scan::scan_root(&conn, &shelved.raw).expect("walks the originals");
     scan::scan_root(&conn, &shelved.volumes).expect("walks the English");
     crate::libraries::set_match_by_content(&conn, shelved.raw.libraries[0], false)
         .expect("switches matching off");
@@ -1813,18 +1814,18 @@ fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
             (shelved.volumes.id, volume.to_owned()),
             (shelved.raw.id, chapter.to_owned()),
         ],
-        "the fixture: the queue hashes English 2, then the raws' file, and never the English \
+        "the fixture: the queue hashes English 2, then the originals' file, and never the English \
          file of its path"
     );
     assert_eq!(
         probe.recording.written_so_far(),
         [2],
         "English 2, and Same's entry holding the English file of the path, are written early \
-         beside a file the pass does not wait on, though the raws' file of its path waits"
+         beside a file the pass does not wait on, though the originals' file of its path waits"
     );
 }
 
-/// `Waiting` keys an entry by its root as well as its `rel_path`. The raws'
+/// `Waiting` keys an entry by its root as well as its `rel_path`. The raw
 /// root and the English one each hold a file still to hash at one `rel_path`
 /// and raw 5's page count, and rule 3 names its directory under the root whose
 /// entry the pass waits on: under both only when it waits on both. Keyed by
@@ -1872,9 +1873,9 @@ fn an_entry_a_pass_waits_on_names_its_directory_under_its_own_root_alone() {
 /// onto raw 7's path, gets no row of its own: the walk drops its old one and
 /// leaves raw 7's with no digest and raw 7's reading held, so raw 5's digest
 /// is a stray and that row is where raw 5 waits. Raw 4 beside it waits;
-/// written early, it would show in the raws' series and move to the English
-/// one when raw 5 joins at the full derive. Raw 7 at raw 5's page count and
-/// at another: the row's count is that of the file now on it.
+/// written early, it would show in the originals' series and move to the
+/// English one when raw 5 joins at the full derive. Raw 7 at raw 5's page count
+/// and at another: the row's count is that of the file now on it.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_file_renamed_onto_another_files_path() {
     let mut each = Vec::new();
@@ -2003,14 +2004,14 @@ fn written_in_a_job(conn: &Connection) -> Vec<u64> {
 /// Volumes 1 and 2 of a new raw `series`, at 2 pages and at raw 5's 3. The
 /// queue hashes volume 1 first and a pass follows its digest, which writes
 /// volume 1 early unless rule 3 names the series' directory for volume 2.
-fn two_new_raws(shelf: &Shelf, series: &str) {
+fn two_new_originals(shelf: &Shelf, series: &str) {
     write_archive(&shelf.path("Raw", &format!("{series}/{series} v01.cbz")), 2);
     write_archive(&shelf.path("Raw", &format!("{series}/{series} v02.cbz")), 3);
 }
 
-/// A third directory, `Raw2`, keyed as the raws and holding a byte copy of
-/// the raws' `volume`, an archive or a folder, at its `rel_path`: scanned and
-/// derived, so the raws' file is the primary and Raw2's its copy.
+/// A third directory, `Raw2`, keyed as the originals and holding a byte copy of
+/// the originals' `volume`, an archive or a folder, at its `rel_path`: scanned
+/// and derived, so the originals' file is the primary and Raw2's its copy.
 fn a_copy_in_raw2(shelf: &Shelf, conn: &Connection, raw: &scan::Root, volume: &str) {
     let (from, to) = (shelf.path("Raw", volume), shelf.path("Raw2", volume));
     std::fs::create_dir_all(to.parent().expect("a directory")).expect("makes it");
@@ -2033,8 +2034,8 @@ fn a_copy_in_raw2(shelf: &Shelf, conn: &Connection, raw: &scan::Root, volume: &s
     );
 }
 
-/// `Raw2`, with whatever it holds, added to the raws' library and keyed as
-/// the raws; not walked.
+/// `Raw2`, with whatever it holds, added to the originals' library and keyed as
+/// the originals; not walked.
 fn a_raw2(shelf: &Shelf, conn: &Connection) -> scan::Root {
     let at = shelf.path("", "Raw2");
     std::fs::create_dir_all(&at).expect("makes Raw2");
@@ -2079,7 +2080,8 @@ fn roots_reaching(conn: &Connection, sha256: &str) -> Vec<i64> {
 
 /// English 5 and raw 5, an archive or a folder volume, joined; answers raw
 /// 5's `rel_path` too. Where `copied`, a byte copy of raw 5 stands in `Raw2`
-/// from before the join. One member holds raw 5's bytes, at the raws' path.
+/// from before the join. One member holds raw 5's bytes, at the originals'
+/// path.
 fn a_joined_raw_5(
     label: &str,
     folder: bool,
@@ -2094,8 +2096,8 @@ fn a_joined_raw_5(
     (shelf, library, shelved, home)
 }
 
-/// [`a_joined_raw_5`] with raw 5 at `home` under the raws, whose name gives
-/// its work's series.
+/// [`a_joined_raw_5`] with raw 5 at `home` under the originals, whose name
+/// gives its work's series.
 fn a_joined_raw_5_at(
     label: &str,
     home: &str,
@@ -2126,7 +2128,7 @@ fn a_joined_raw_5_at(
         assert_eq!(
             members_holding(&conn, &ja),
             [at.to_string_lossy()],
-            "the fixture: one member holds raw 5's bytes, at the raws' path"
+            "the fixture: one member holds raw 5's bytes, at the originals' path"
         );
         shelved
     };
@@ -2137,8 +2139,8 @@ fn a_joined_raw_5_at(
 /// since a byte copy keeps its digest on an entry wherever the file goes.
 /// Joined raw 5, an archive or a folder volume, has a copy in Raw2 at its own
 /// `rel_path` and is moved into a new folder. Raw 4 beside it waits; written
-/// early, it would show in the raws' series and move to the English one when
-/// raw 5 joins at the full derive. An entry of that path under another
+/// early, it would show in the originals' series and move to the English one
+/// when raw 5 joins at the full derive. An entry of that path under another
 /// directory answers for nothing: Raw2's holds the bytes.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_while_its_copy_stands() {
@@ -2180,7 +2182,7 @@ fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_while_its_copy_stands() {
 fn a_pass_writes_a_volume_beside_a_file_of_a_present_joined_folder_volumes_page_count() {
     let (shelf, library, shelved, _home) = a_joined_raw_5("fill-folder-at-home", true, false);
     let conn = library.conn();
-    two_new_raws(&shelf, "Zz");
+    two_new_originals(&shelf, "Zz");
     scan::scan_root(&conn, &shelved.raw).expect("walks Zz");
 
     assert_eq!(
@@ -2200,12 +2202,12 @@ fn a_joined_file_deleted_while_its_copy_stands_holds_its_page_count_back_for_one
     let (shelf, library, shelved, home) = a_joined_raw_5("fill-deleted-copied", false, true);
     let conn = library.conn();
     std::fs::remove_file(shelf.path("Raw", &home)).expect("deletes raw 5");
-    two_new_raws(&shelf, "Zz");
+    two_new_originals(&shelf, "Zz");
     scan::scan_root(&conn, &shelved.raw).expect("walks the deletion");
 
     let deleting = written_in_a_job(&conn);
 
-    two_new_raws(&shelf, "Yy");
+    two_new_originals(&shelf, "Yy");
     scan::scan_root(&conn, &shelved.raw).expect("walks Yy");
     assert_eq!(
         (deleting, written_in_a_job(&conn)),
@@ -2219,7 +2221,7 @@ fn a_joined_file_deleted_while_its_copy_stands_holds_its_page_count_back_for_one
 /// so only its member's path says it moved; and the row it waits at holds raw
 /// 7's reading, so only a row holding one is at its page count. Raw 4 beside
 /// it waits, and the full derive puts it in the English series. Either
-/// reading without the other lets a pass write it in the raws'.
+/// reading without the other lets a pass write it in the originals'.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_file_renamed_onto_a_path_while_its_copy_stands() {
     let (shelf, library, shelved, home) = a_joined_raw_5("fill-onto-copied", false, true);
@@ -2276,7 +2278,7 @@ fn a_pass_writes_a_volume_beside_a_file_of_a_rootless_matched_members_page_count
         if waiting {
             stamp_changed(&shelf.path("Raw", &home));
         }
-        two_new_raws(&shelf, "Aa");
+        two_new_originals(&shelf, "Aa");
         scan::scan_root(&conn, &shelved.raw).expect("rescan");
         assert_eq!(
             crate::scan::tests::held_reading(&conn, shelved.raw.id, &home)
@@ -2342,7 +2344,7 @@ fn a_pass_leaves_a_volume_beside_a_joined_file_moved_while_its_duplicate_stands(
         "no pass writes raw 4, and the job ends with it in the English series and raw 5's \
          member at its new path beside its spare"
     );
-    two_new_raws(&shelf, "Zz");
+    two_new_originals(&shelf, "Zz");
     scan::scan_root(&conn, &shelved.raw).expect("walks Zz");
     assert_eq!(
         written_in_a_job(&conn),
@@ -2415,7 +2417,7 @@ fn a_pass_writes_a_volume_beside_a_joined_file_moved_while_a_duplicate_work_stan
         "the job ends with the duplicate shown at its own path on raw 5's work and the moved \
          raw 5 its spare"
     );
-    two_new_raws(&shelf, "Zz");
+    two_new_originals(&shelf, "Zz");
     scan::scan_root(&conn, &shelved.raw).expect("walks Zz");
     assert_eq!(
         written_in_a_job(&conn),
@@ -2430,7 +2432,8 @@ fn a_pass_writes_a_volume_beside_a_joined_file_moved_while_a_duplicate_work_stan
 /// pages are moved out and the emptied folder left. That row holds raw 5's
 /// digest as its reading, so the digest is present and an entry sits at the
 /// member's path. Raw 4 beside the moved raw 5 waits; written early, it would
-/// show in the raws' series and move to the English one at the full derive.
+/// show in the originals' series and move to the English one at the full
+/// derive.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_from_a_path_that_keeps_its_row() {
     let mut each = Vec::new();
@@ -2500,8 +2503,8 @@ fn a_joined_file_changed_where_it_sits_holds_its_page_count_back_until_its_bytes
             write_archive_labelled(&at, 3, "jpg", "other bytes at raw 5's path");
         }
         stamp_changed(&at);
-        two_new_raws(&shelf, "Aa");
-        two_new_raws(&shelf, "Zz");
+        two_new_originals(&shelf, "Aa");
+        two_new_originals(&shelf, "Zz");
         scan::scan_root(&conn, &shelved.raw).expect("walks the change");
         assert!(
             crate::scan::tests::held_reading(&conn, shelved.raw.id, &home)
@@ -2512,7 +2515,7 @@ fn a_joined_file_changed_where_it_sits_holds_its_page_count_back_until_its_bytes
 
         let changing = written_in_a_job(&conn);
 
-        two_new_raws(&shelf, "Yy");
+        two_new_originals(&shelf, "Yy");
         scan::scan_root(&conn, &shelved.raw).expect("walks Yy");
         each.push((replaced, changing, written_in_a_job(&conn)));
     }
@@ -2570,12 +2573,12 @@ fn a_matched_file_changed_in_a_directory_the_job_reads_frozen_holds_nothing_back
 
 /// The exemption asks whether the job reads the row's own directory frozen,
 /// not what the store holds paused nor whether any directory is frozen. The
-/// third layout sits in the raws, paused while the job hashes them (named
+/// third layout sits in the originals, paused while the job hashes them (named
 /// fresh by a pressed Scan whose unpause the store refused, or paused once the
 /// job has begun, as the cancel of a scan waiting behind it pauses), or beside
 /// another directory the job reads frozen. The job hashes the moved raw 5, so
 /// raw 4 beside it waits as with no pause; were the row at raw 5's old path to
-/// answer for it, a pass would write raw 4 in the raws' series.
+/// answer for it, a pass would write raw 4 in the originals' series.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_where_the_job_does_not_read_frozen() {
     let cases = ["named fresh", "paused once begun", "another paused"];
@@ -2649,7 +2652,7 @@ fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_where_the_job_does_not_re
     assert_eq!(
         each,
         cases.map(|case| (case, true, true, vec![], raw_at("Oshi", 4))),
-        "the raws named fresh, paused once begun, then read fresh beside another directory \
+        "the originals named fresh, paused once begun, then read fresh beside another directory \
          paused: the directory paused is paused at the job's end and the job hashed the moved \
          raw 5 (the fixture), raw 4 waits, and the full derive puts it in the English series"
     );
@@ -2658,7 +2661,7 @@ fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_where_the_job_does_not_re
 /// Why a reading held at a member's path in a frozen directory is the member
 /// at home. Joined raw 5 is moved into Raw2 as volume 6, its old path keeping
 /// a row (another file written there, or a folder's pages moved out), and the
-/// raws' directory is paused once walked. The job reads that row as raw 5
+/// originals' directory is paused once walked. The job reads that row as raw 5
 /// still, so the member keeps its path and nothing follows the moved file: raw
 /// 4 beside it, which a pass writes, ends the job on the work the pass wrote.
 #[test]
@@ -2714,7 +2717,7 @@ fn a_volume_a_pass_writes_beside_a_joined_volume_moved_out_of_a_frozen_directory
         each,
         [false, true].map(|folder| (folder, vec![1], true, Some("Oshinoko".to_owned()), true)),
         "from a path another file took, then from a folder left empty: a pass writes raw 4, its \
-         work at the job's end is the one the pass wrote, in the raws' series, and raw 5's \
+         work at the job's end is the one the pass wrote, in the originals' series, and raw 5's \
          member keeps its path"
     );
 }
@@ -2797,7 +2800,7 @@ fn a_frozen_row_holding_another_files_reading_is_not_the_member_at_home() {
 }
 
 /// Raw 4's path, raw 5's digest, its moved path and Raw2's second file's, and
-/// the ids of the raws' directory and Raw2.
+/// the ids of the originals' directory and Raw2.
 type Raw5Moved = (
     Shelf,
     Library,
@@ -3338,7 +3341,7 @@ fn a_duplicates_own_work_from_before_copies_folds_its_readers_rows_onto_the_work
         .expect("a reader's note");
         let bare = crate::fold::discarded(&conn, duplicate, None).expect("counts its edition");
         conn.execute_batch(&format!(
-            "INSERT INTO person (id, name) VALUES (1, 'a scanlator');
+            "INSERT INTO person (id, name) VALUES (1, 'a translator');
              INSERT INTO credit (person_id, role, edition_id)
              SELECT 1, 'group', id FROM edition WHERE work_id = {duplicate};
              INSERT INTO tag (id, name) VALUES (1, 'seinen');
@@ -3988,7 +3991,7 @@ fn derived_from_scratch(shelf: &Shelf) -> Library {
     library
 }
 
-/// Joined raw 5, an archive or a folder volume, moved in the raws to
+/// Joined raw 5, an archive or a folder volume, moved in the originals to
 /// `Moved/Oshinoko v06`, its old path keeping a row: a file of `pages` pages
 /// written there, or the folder left empty. Walked; answers the moved path.
 fn raw_5_moved_to_volume_6(
@@ -4026,10 +4029,10 @@ fn raw_5_moved_to_volume_6(
 /// A work as [`work`] reads it: its series, volume and hub.
 type WorkAt = (String, Option<f64>, String);
 
-/// Each member holding `sha256`, in path order: its path under the raws and
-/// its work.
+/// Each member holding `sha256`, in path order: its path under the originals
+/// and its work.
 fn shown(shelf: &Shelf, conn: &Connection, sha256: &str) -> Vec<(String, WorkAt)> {
-    let raws = shelf.path("Raw", "").to_string_lossy().into_owned();
+    let originals = shelf.path("Raw", "").to_string_lossy().into_owned();
     let held: Vec<(String, i64)> = conn
         .prepare(
             "SELECT m.path, e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
@@ -4042,7 +4045,7 @@ fn shown(shelf: &Shelf, conn: &Connection, sha256: &str) -> Vec<(String, WorkAt)
         .expect("reads the members");
     held.into_iter()
         .map(|(path, id)| {
-            let under = path.strip_prefix(&raws).unwrap_or(&path).to_owned();
+            let under = path.strip_prefix(&originals).unwrap_or(&path).to_owned();
             (under, work(conn, id))
         })
         .collect()
@@ -4053,10 +4056,10 @@ fn english_5() -> WorkAt {
     ("Oshi".to_owned(), Some(5.0), "en".to_owned())
 }
 
-/// What a Cancel leaves, as a test makes it: the raws walked again, a job
-/// over them cancelled at its first check, and the raws paused.
+/// What a Cancel leaves, as a test makes it: the originals walked again, a job
+/// over them cancelled at its first check, and the originals paused.
 fn cancelled_at_once(conn: &Connection, shelved: &crate::derive::joins::tests::Shelved) {
-    scan::scan_root(conn, &shelved.raw).expect("walks the raws again");
+    scan::scan_root(conn, &shelved.raw).expect("walks the originals again");
     let probe = Probe::new(conn).cancelling(|_, _| true);
     assert!(
         matches!(fill(conn, &probe, Duration::ZERO), Outcome::Cancelled(_)),
@@ -4067,11 +4070,11 @@ fn cancelled_at_once(conn: &Connection, shelved: &crate::derive::joins::tests::S
 
 /// A directory the job reads frozen reads a file's bytes once, at its
 /// member's path. Joined raw 5 moves away as volume 6, another file taking its
-/// path, and a job stops once both are hashed: cancelled and the raws paused,
-/// or stopped as a crash leaves it and a later job cancelled. The old row's
-/// held reading and the moved row's digest would make raw 5 two members while
-/// the pause stands, one a new volume 6. Zz 1, which a pass writes beside a
-/// Zz 2 at raw 5's page count, ends as written.
+/// path, and a job stops once both are hashed: cancelled and the originals
+/// paused, or stopped as a crash leaves it and a later job cancelled. The old
+/// row's held reading and the moved row's digest would make raw 5 two members
+/// while the pause stands, one a new volume 6. Zz 1, which a pass writes beside
+/// a Zz 2 at raw 5's page count, ends as written.
 #[test]
 fn a_frozen_directory_reads_a_moved_files_bytes_once_at_its_members_path() {
     let cases = ["cancelled", "stopped, a later job cancelled"];
@@ -4196,7 +4199,7 @@ fn a_frozen_directory_keeps_a_moved_file_on_its_work_after_a_scan_and_a_second_c
     derive::derive(&conn).expect("a derive while paused");
     let first = shown(&shelf, &conn, &ja);
     scan::unpause(&conn, std::slice::from_ref(&shelved.raw)).expect("Scan is pressed");
-    scan::scan_root(&conn, &shelved.raw).expect("walks the raws");
+    scan::scan_root(&conn, &shelved.raw).expect("walks the originals");
     derive::done(fill(&conn, &Probe::new(&conn), Duration::ZERO)).expect("the Scan's job ends");
     let scanned = (
         shown(&shelf, &conn, &ja),

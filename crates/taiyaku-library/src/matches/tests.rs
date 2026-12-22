@@ -1348,7 +1348,7 @@ fn a_chapter_alone_in_its_edition_of_a_volume_work_takes_no_part_as_a_volume() {
         .iter()
         .find(|(key, ..)| key == "fan")
         .map(|(.., digest)| digest.clone())
-        .expect("the fixture: the fan edition holds c006");
+        .expect("the fixture: the alt edition holds c006");
     assert_eq!(
         held,
         [

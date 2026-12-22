@@ -65,7 +65,7 @@ const fn held(
 
 /// The directories the design adds, named exactly as on disk: Ore dake's
 /// chapter folder has two spaces before its dash. Every member under
-/// `Tachidesk/` takes the one edition `en-web` whatever its source, as the
+/// `Titletree/` takes the one edition `en-web` whatever its source, as the
 /// design's §2 suggests.
 pub(super) const ROWS: [DirRow; 21] = [
     held(
@@ -76,21 +76,21 @@ pub(super) const ROWS: [DirRow; 21] = [
         CH,
     ),
     held(
-        "Chapters/Kaguya-sama wo Kataritai - Fan Translated",
+        "Chapters/Kaguya-sama wo Kataritai - Alt Translated",
         "kaguya-kataritai",
         "kaguya",
         "en-fan-ch",
         CH,
     ),
     held(
-        "Chapters/Maoujou de Oyasumi - Fan Translated",
+        "Chapters/Maoujou de Oyasumi - Alt Translated",
         "maoujou",
         "maoujou",
         "en-fan-ch",
         CH,
     ),
     held(
-        "Chapters/Ore dake Level Up na Ken  - Fan Translated",
+        "Chapters/Ore dake Level Up na Ken  - Alt Translated",
         "ore-dake",
         "ore-dake",
         "en-fan-ch",
@@ -104,7 +104,7 @@ pub(super) const ROWS: [DirRow; 21] = [
         CH,
     ),
     held(
-        "Chapters/Sousou no Frieren - Fan Translated",
+        "Chapters/Sousou no Frieren - Alt Translated",
         "frieren",
         "frieren",
         "en-fan-ch",
@@ -125,30 +125,30 @@ pub(super) const ROWS: [DirRow; 21] = [
         CH,
     ),
     held(
-        "Tachidesk/mangas/Cuvra (EN)/RuriDragon",
+        "Titletree/mangas/Cuvra (EN)/RuriDragon",
         "ruridragon",
         "ruridragon",
         "en-web",
         CH,
     ),
     held(
-        "Tachidesk/mangas/Cuvra (EN)/Witch Hat Atelier",
+        "Titletree/mangas/Cuvra (EN)/Witch Hat Atelier",
         "tongari",
         "tongari",
         "en-web",
         CH,
     ),
     held(
-        "Tachidesk/mangas/MarshFen (EN)/Kobayashi-san Chi no Maid Dragon - Iruru wa Koi toka Wakarimasen!",
+        "Titletree/mangas/MarshFen (EN)/Kobayashi-san Chi no Maid Dragon - Iruru wa Koi toka Wakarimasen!",
         "kobayashi-iruru",
         "kobayashi",
         "en-web",
         CH,
     ),
-    // Dev: the first measurement scored this series' fan chapters as dev and
+    // Dev: the first measurement scored this series' alt chapters as dev and
     // set its chapter-in-volume bar from a Kobayashi pair.
     row(
-        "Tachidesk/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid",
+        "Titletree/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid",
         "kobayashi",
         "kobayashi",
         "en-web",
@@ -156,28 +156,28 @@ pub(super) const ROWS: [DirRow; 21] = [
         Split::Dev,
     ),
     held(
-        "Tachidesk/mangas/Mossyharbour (EN)/Chainsaw Man",
+        "Titletree/mangas/Mossyharbour (EN)/Chainsaw Man",
         "chainsaw-man",
         "chainsaw-man",
         "en-web",
         CH,
     ),
     held(
-        "Tachidesk/mangas/Mossyharbour (EN)/Dandadan",
+        "Titletree/mangas/Mossyharbour (EN)/Dandadan",
         "dandadan",
         "dandadan",
         "en-web",
         CH,
     ),
     held(
-        "Tachidesk/mangas/Mossyharbour (EN)/Sousou No Frieren",
+        "Titletree/mangas/Mossyharbour (EN)/Sousou No Frieren",
         "frieren",
         "frieren",
         "en-web",
         CH,
     ),
     held(
-        "Tachidesk/mangas/Mossyharbour (EN)/Spy X Family",
+        "Titletree/mangas/Mossyharbour (EN)/Spy X Family",
         "spy-x-family",
         "spy-x-family",
         "en-web",

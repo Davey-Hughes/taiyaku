@@ -729,7 +729,7 @@ struct TaiyakuAPITests {
               "editions": [
                 {
                   "key": "raw",
-                  "label": "Japanese Raw",
+                  "label": "Japanese Edition",
                   "members": 1,
                   "pages": 192,
                   "missing": 0,
@@ -807,7 +807,7 @@ struct TaiyakuAPITests {
         #expect(comicVol.seriesID == "src:series:7")
         #expect(comicVol.mediaKind == .comic)
         #expect(comicVol.editions.map(\.key) == ["raw", "en"])
-        #expect(comicVol.editions[0].label == "Japanese Raw")
+        #expect(comicVol.editions[0].label == "Japanese Edition")
         #expect(comicVol.editions[0].isDefault == true)
         #expect(comicVol.editions[1].isDefault == false)
 
@@ -1459,7 +1459,7 @@ struct TaiyakuAPITests {
           },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 100 }],
               "spreads": []
             },
@@ -1515,7 +1515,7 @@ struct TaiyakuAPITests {
           },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 100 }],
               "spreads": []
             },
@@ -1547,7 +1547,7 @@ struct TaiyakuAPITests {
           },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 100 }],
               "spreads": []
             },
@@ -1619,7 +1619,7 @@ struct TaiyakuAPITests {
           },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 100 }],
               "spreads": []
             },
@@ -1648,7 +1648,7 @@ struct TaiyakuAPITests {
           },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 10 }],
               "spreads": [2, 5]
             },
@@ -2250,7 +2250,7 @@ struct TaiyakuAPITests {
           },
           "editions": {
             "raw": {
-              "label": "Japanese Raw",
+              "label": "Japanese Edition",
               "members": [{ "path": "raw.cbz", "sha256": "aaa", "pages": 10 }],
               "spreads": [4],
               "credits": [9]

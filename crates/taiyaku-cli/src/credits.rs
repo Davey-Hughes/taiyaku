@@ -2,7 +2,7 @@
 //! same edition, by dhash.
 //!
 //! **This is a diagnostic and never a classifier**, and that is a measurement
-//! rather than a preference. Over `corpus/gotoubun-v01`'s fan edition, its
+//! rather than a preference. Over `corpus/gotoubun-v01`'s alt edition, its
 //! tightest matches are the volume *cover*, which the release carries in two
 //! chapter files. Its true positives, the donation cards, do not sit near zero,
 //! because a near-black card has few strong gradients and re-encoding flips the
@@ -108,14 +108,14 @@ pub fn recurrences(members: &[Vec<PageHash>]) -> Vec<Recurrence> {
 /// See `docs/notes.md`, "A second group's habits, and what the bound is worth".
 const MAX_CREDIT_RUN: u32 = 1;
 
-/// Is this unpaired run a scanlation group's own matter?
+/// Is this unpaired run a translation group's own matter?
 ///
 /// Position, then length, and **only signal 1** — `recurrences` is printed
 /// beside every row and consulted by nobody, for the reason this module's own
 /// doc comment gives.
 ///
 /// The position test is `at_member_end` rather than "at either end of a
-/// member". Measured on `corpus/gotoubun-v01`'s fan edition the end rule is
+/// member". Measured on `corpus/gotoubun-v01`'s alt edition the end rule is
 /// four for four and the first-index rule zero for four: what accumulates at a
 /// member's *start* is front matter, which belongs in the reading flow.
 fn is_candidate(run: &UnpairedRun) -> bool {
@@ -252,7 +252,7 @@ impl Row {
 /// One row per unpaired run, widest cell deciding each column.
 ///
 /// Widths are measured rather than fixed because a member is named after the
-/// file it came from, and a scanlation group's file names run long — a fixed
+/// file it came from, and a translation group's file names run long — a fixed
 /// width either truncates them or wastes half the line on a corpus whose
 /// members are called `c1.cbz`.
 fn table(rows: &[Row]) -> String {
@@ -339,7 +339,7 @@ fn resolve_counterpart(
     })
 }
 
-/// The scanlation group `ComicInfo.xml` claims, from the first member that
+/// The translation group `ComicInfo.xml` claims, from the first member that
 /// carries one.
 ///
 /// **Survey context only.** It names a group and never a page, so there is no
@@ -743,7 +743,7 @@ const USAGE: &str = "\
 taiyaku credits <member>... --sidecar FILE [--against EDITION] [--cache DIR] [--write] \
 [--emit-fixture PATH]
 
-Propose the pages of one edition that are a scanlation group's own matter
+Propose the pages of one edition that are a translation group's own matter
 rather than the work. Prints what it found; writes the sidecar only under
 --write, and --emit-fixture PATH writes a fixture file independently of it.";
 

@@ -407,7 +407,7 @@ fn numberless_chapter_and_entry_anchored_extra_stay_in_chapter_entry() {
 }
 
 #[test]
-fn sibling_pool_respects_directory_isolation_tachidesk_title_pooling_and_mixed_copies() {
+fn sibling_pool_respects_directory_isolation_titletree_title_pooling_and_mixed_copies() {
     // (a) Directory isolation: fan1 holds anchored c100, fan2 holds unmatched c100.5.
     let tree_iso = crate::tests::tempdir("between-iso");
     labelled_archive(tree_iso.path(), "raw/Series/Series - v14.cbz", 4, "v14");
@@ -431,8 +431,9 @@ fn sibling_pool_respects_directory_isolation_tachidesk_title_pooling_and_mixed_c
         assert_eq!(entry_files(&conn, "Series"), ["Series - c100.5.cbz"]);
     }
 
-    // (b) Tachidesk title pooling: two scanlator prefixes inside one mangas/Source/Title/ directory.
-    let tree_td = crate::tests::tempdir("between-tachidesk");
+    // (b) Titletree title pooling: two translator prefixes inside one mangas/Source/Title/
+    // directory.
+    let tree_td = crate::tests::tempdir("between-titletree");
     labelled_archive(tree_td.path(), "raw/Series/Series - v14.cbz", 4, "td-v14");
     archives(
         tree_td.path(),

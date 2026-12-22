@@ -4183,7 +4183,7 @@ mod content_matches {
 
     /// The official English volumes: key, edition kind and language.
     pub(super) const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
-    /// The Japanese raws.
+    /// The Japanese editions.
     pub(super) const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
     /// A Korean edition, under a key the English work lacks.
     const KOREAN: (&str, &str, &str) = ("ko", "official", "ko");
@@ -4414,16 +4414,16 @@ mod content_matches {
     fn joined(label: &str) -> (Shelf, [Joined; 2]) {
         let shelf = Shelf::new(label);
         let english = ["Oshi/v01/Oshi v01.cbz", "Oshi/v02/Oshi v02.cbz"];
-        let raws = [
+        let originals = [
             "Oshinoko/v01/Oshinoko v01.cbz",
             "Oshinoko/v02/Oshinoko v02.cbz",
         ];
         let volumes = shelf.directory("Volumes", VOLUMES, &english);
-        let raw = shelf.directory("Raw", RAW, &raws);
+        let raw = shelf.directory("Raw", RAW, &originals);
         shelf.derive();
         let joined = [(0, 0.93), (1, 0.97)].map(|(n, v)| {
             let en = shelf.digest(&volumes, english[n]);
-            let ja = shelf.digest(&raw, raws[n]);
+            let ja = shelf.digest(&raw, originals[n]);
             let pair = shelf.pair(&en, &ja, v);
             Joined { en, ja, pair, v }
         });
@@ -5936,7 +5936,7 @@ mod curation {
             .expect("editions")
             .iter()
             .find(|ed| ed["key"] == "fan")
-            .expect("fan edition");
+            .expect("alt edition");
         assert_eq!(fan_ed["is_chapter_edition"], true, "{fan_ed}");
         let lines = fan_ed["chapters"].as_array().expect("chapters");
         let by_sha = |sha: &str| {

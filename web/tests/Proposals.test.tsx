@@ -354,7 +354,7 @@ describe('Proposals', () => {
         proposal({
           id: 3,
           kind: 'align',
-          subject_title: 'Sousou no Frieren - Fan Translated',
+          subject_title: 'Sousou no Frieren - Alt Translated',
           target_title: null,
           score: 0,
         }),
@@ -373,7 +373,7 @@ describe('Proposals', () => {
     expect(column('.subject')).toEqual([
       'Go-Toubun no Hanayome - Full Color Edition',
       'Alt Title For GTNH',
-      'Sousou no Frieren - Fan Translated',
+      'Sousou no Frieren - Alt Translated',
     ])
     // The whole line, relation word included: the phrase is a claim about
     // the two series and differs by kind, so a row that printed one fixed

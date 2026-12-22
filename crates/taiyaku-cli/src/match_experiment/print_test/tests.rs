@@ -812,29 +812,29 @@ fn rows_that_disagree_with_their_manifest_or_members_are_refused() {
 fn family_names_the_source_of_a_copy() {
     let cases = [
         (
-            "Chapters/Sousou no Frieren - Fan Translated/Sousou no Frieren - Fan Translated - c029.cbz",
-            "scanlation",
+            "Chapters/Sousou no Frieren - Alt Translated/Sousou no Frieren - Alt Translated - c029.cbz",
+            "translation",
         ),
         (
-            "Tachidesk/mangas/Cuvra (EN)/RuriDragon/Official_Chapter 12.cbz",
+            "Titletree/mangas/Cuvra (EN)/RuriDragon/Official_Chapter 12.cbz",
             "official",
         ),
         (
-            "Tachidesk/mangas/Cuvra (EN)/RuriDragon/VIZ Media_Chapter 12_ Chapter 12 - Volume 2 (1v0k).cbz",
+            "Titletree/mangas/Cuvra (EN)/RuriDragon/VIZ Media_Chapter 12_ Chapter 12 - Volume 2 (1v0k).cbz",
             "official",
         ),
         (
-            "Tachidesk/mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 12_ Making Something Fun for Everyone.cbz",
+            "Titletree/mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 12_ Making Something Fun for Everyone.cbz",
             "mangaplus",
         ),
         (
-            "Tachidesk/mangas/Mossyharbour (EN)/Sousou No Frieren/Chapter 120.cbz",
+            "Titletree/mangas/Mossyharbour (EN)/Sousou No Frieren/Chapter 120.cbz",
             "mossyharbour",
         ),
         ("Raw/RuriDragon/DQRIM.NET-Ruri Dragon v01s.cbz", "raw"),
         ("Volumes/RuriDragon/RuriDragon - v02 (2025).cbz", "volume"),
         (
-            "Tachidesk/mangas/Mossyharbour (EN)/X/Official_Chapter 1.cbz",
+            "Titletree/mangas/Mossyharbour (EN)/X/Official_Chapter 1.cbz",
             "mossyharbour",
         ),
     ];
@@ -893,10 +893,10 @@ const O767_PAIRS: &str = include_str!("o767_pairs.json");
 const V01: &str = "Volumes/S/S - v01.cbz";
 const V02: &str = "Volumes/S/S - v02.cbz";
 const C001: &str = "Chapters/S/S - c001.cbz";
-const C001_OFFICIAL: &str = "Tachidesk/mangas/Cuvra (EN)/S/Official_Chapter 1.cbz";
+const C001_OFFICIAL: &str = "Titletree/mangas/Cuvra (EN)/S/Official_Chapter 1.cbz";
 const C002: &str = "Chapters/S/S - c002.cbz";
 const C003: &str = "Chapters/S/S - c003.cbz";
-const C003_OFFICIAL: &str = "Tachidesk/mangas/Cuvra (EN)/S/Official_Chapter 3.cbz";
+const C003_OFFICIAL: &str = "Titletree/mangas/Cuvra (EN)/S/Official_Chapter 3.cbz";
 const C004: &str = "Chapters/S/S - c004.cbz";
 
 /// A member of series `s` in `split`, as `chapter_test/tests.rs` builds its
@@ -1021,7 +1021,7 @@ fn five_a_truths(source: Source) -> Vec<Truth<'static>> {
             C001,
             V01,
             true,
-            "scanlation in volume",
+            "translation in volume",
         ),
         (
             Line::ChapterInVolume,
@@ -1029,7 +1029,7 @@ fn five_a_truths(source: Source) -> Vec<Truth<'static>> {
             C001,
             V02,
             false,
-            "scanlation in volume",
+            "translation in volume",
         ),
         (
             Line::Copy,
@@ -1037,7 +1037,7 @@ fn five_a_truths(source: Source) -> Vec<Truth<'static>> {
             C001,
             C001_OFFICIAL,
             true,
-            "official+scanlation",
+            "official+translation",
         ),
         (
             Line::ChapterInVolume,
@@ -1045,7 +1045,7 @@ fn five_a_truths(source: Source) -> Vec<Truth<'static>> {
             C004,
             V01,
             true,
-            "scanlation in volume",
+            "translation in volume",
         ),
     ]
 }
@@ -1136,14 +1136,14 @@ fn five_a_rows_of_the_other_split_or_under_other_names_are_refused() {
 }
 
 const FRIEREN_C029: &str =
-    "Chapters/Sousou no Frieren - Fan Translated/Sousou no Frieren - Fan Translated - c029.cbz";
+    "Chapters/Sousou no Frieren - Alt Translated/Sousou no Frieren - Alt Translated - c029.cbz";
 const FRIEREN_C030: &str =
-    "Chapters/Sousou no Frieren - Fan Translated/Sousou no Frieren - Fan Translated - c030.cbz";
+    "Chapters/Sousou no Frieren - Alt Translated/Sousou no Frieren - Alt Translated - c030.cbz";
 const FRIEREN_V04: &str = "Volumes/Sousou no Frieren/Sousou no Frieren - v04 (2022).cbz";
-const RURI_MP12: &str = "Tachidesk/mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 12_ Making Something Fun for Everyone.cbz";
-const RURI_MP14: &str = "Tachidesk/mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 14_ I Wanna Learn About You, Maeda.cbz";
-const RURI_OFF12: &str = "Tachidesk/mangas/Cuvra (EN)/RuriDragon/Official_Chapter 12.cbz";
-const RURI_OFF14: &str = "Tachidesk/mangas/Cuvra (EN)/RuriDragon/Official_Chapter 14.cbz";
+const RURI_MP12: &str = "Titletree/mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 12_ Making Something Fun for Everyone.cbz";
+const RURI_MP14: &str = "Titletree/mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 14_ I Wanna Learn About You, Maeda.cbz";
+const RURI_OFF12: &str = "Titletree/mangas/Cuvra (EN)/RuriDragon/Official_Chapter 12.cbz";
+const RURI_OFF14: &str = "Titletree/mangas/Cuvra (EN)/RuriDragon/Official_Chapter 14.cbz";
 const RURI_V02: &str = "Volumes/RuriDragon/RuriDragon - v02 (2025).cbz";
 
 #[test]
@@ -1256,7 +1256,7 @@ fn a_pair_5a_holds_on_its_line_is_kept_once_as_5as() {
                 FRIEREN_C029,
                 FRIEREN_C030,
                 false,
-                "scanlation+scanlation"
+                "translation+translation"
             ),
             (
                 Line::Copy,
@@ -2022,8 +2022,8 @@ fn freeze_tables() -> BTreeMap<Variant, String> {
         scored(Line::Copy, Source::FiveADev, "copy-e", "copy-f", false, 0.4),
     ];
     rows[0].pair.kind = "en-en".to_owned();
-    rows[1].pair.kind = "official+scanlation".to_owned();
-    rows[2].pair.kind = "official+scanlation".to_owned();
+    rows[1].pair.kind = "official+translation".to_owned();
+    rows[2].pair.kind = "official+translation".to_owned();
     rows[3].pair.kind = "wrong-only".to_owned();
     Variant::ALL
         .into_iter()
@@ -2082,7 +2082,7 @@ fn the_frozen_files_are_what_the_dev_scores_derive() {
                            "built_in": ["neighbour", "other adaptation", "spin-off"]},
                 "chapter-in-volume": {"wrong_at_bar": 0, "shares": {},
                                       "built_in": ["partner", "newer than any volume"]},
-                "copy": {"wrong_at_bar": 0, "shares": {"official+scanlation": {"at_bar": 1, "of": 2}},
+                "copy": {"wrong_at_bar": 0, "shares": {"official+translation": {"at_bar": 1, "of": 2}},
                          "built_in": ["partner", "same number, other series"]},
                 "pack": {"wrong_at_bar": 0, "shares": {}, "built_in": ["other game", "not inside"]}
             }
@@ -2327,22 +2327,22 @@ fn new_volume(dir: &str, series: &str, number: &str) -> NewMember {
     new_member(&path, series, NewKind::Volume, Some(number))
 }
 
-/// A Japanese volume, named as the staged raws are.
+/// A Japanese volume, named as the staged originals are.
 fn new_raw(dir: &str, series: &str, number: &str) -> NewMember {
     let path = format!("Raw/{dir}/{dir} - v{number} (raw).cbz");
     new_member(&path, series, NewKind::Raw, Some(number))
 }
 
-/// A whole chapter from `source`, with its scanlator's prefix on its name.
+/// A whole chapter from `source`, with its translator's prefix on its name.
 fn new_chapter(source: &str, dir: &str, series: &str, prefix: &str, number: &str) -> NewMember {
-    let path = format!("Chapters/Tachidesk/mangas/{source}/{dir}/{prefix}_Chapter {number}.cbz");
+    let path = format!("Chapters/Titletree/mangas/{source}/{dir}/{prefix}_Chapter {number}.cbz");
     new_member(&path, series, NewKind::Chapter, Some(number))
 }
 
 /// One part of a chapter Mossyharbour cut into parts.
 fn new_part(dir: &str, series: &str, number: &str, part: u32) -> NewMember {
     let path =
-        format!("Chapters/Tachidesk/mangas/Mossyharbour (EN)/{dir}/Chapter {number}.{part}.cbz");
+        format!("Chapters/Titletree/mangas/Mossyharbour (EN)/{dir}/Chapter {number}.{part}.cbz");
     NewMember {
         part: Some(part),
         ..new_member(&path, series, NewKind::Chapter, Some(number))
@@ -2401,17 +2401,17 @@ const CIRVOX: &str = "Cirvox (Understory) (ALL)";
 
 #[test]
 fn a_raw_volume_is_true_against_its_number_and_wrong_against_its_neighbours() {
-    let raws = ["00", "01", "02"].map(|n| new_raw(JJK, JUJUTSU_KAISEN, n));
+    let originals = ["00", "01", "02"].map(|n| new_raw(JJK, JUJUTSU_KAISEN, n));
     let zero = new_member(JJK_0_VOLUME, JUJUTSU_KAISEN_0, NewKind::Volume, None);
     let english = ["01", "02", "03"].map(|n| new_volume(JJK, JUJUTSU_KAISEN, n));
-    let members: Vec<NewMember> = (raws.iter().chain([&zero]).chain(&english))
+    let members: Vec<NewMember> = (originals.iter().chain([&zero]).chain(&english))
         .cloned()
         .collect();
     let pairs = held_pairs(&members).expect("the pairs");
     let raw_en: Vec<Held<'_>> = (held_on(&pairs, Line::Volume).into_iter())
         .filter(|p| p.3 == "raw-en")
         .collect();
-    let [r0, r1, r2] = raws.each_ref().map(|m| m.path.as_str());
+    let [r0, r1, r2] = originals.each_ref().map(|m| m.path.as_str());
     let [e1, e2, e3] = english.each_ref().map(|m| m.path.as_str());
     let (right, next) = ((Some(true), None), (Some(false), Some("neighbour")));
     let expected = [
@@ -2592,11 +2592,11 @@ fn copies_pair_whole_chapters_of_one_number() {
         (Some(false), Some("same number, other series")),
     );
     let expected = [
-        (&official, &tqz, "official+scanlation", same),
+        (&official, &tqz, "official+translation", same),
         (&official, &zero, "official+official", partner),
-        (&tqz, &zero, "official+scanlation", partner),
+        (&tqz, &zero, "official+translation", partner),
         (&official, &kimetsu, "official+official", other),
-        (&tqz, &kimetsu, "official+scanlation", other),
+        (&tqz, &kimetsu, "official+translation", other),
         (&zero, &kimetsu, "official+official", other),
         (&kusuriya, &maomao, "mangaplus+official", partner),
     ]
@@ -2738,6 +2738,19 @@ fn chapters_in_page_names_reads_the_kusuriya_form() {
     assert_eq!(chapters_in_page_names(&titled), ["071"]);
 }
 
+/// The held-out run refuses members the frozen digest does not cover, so an
+/// edit to a committed name that leaves the digest behind fails here first.
+#[test]
+fn the_frozen_bars_digest_the_committed_members() {
+    let members: Vec<NewMember> =
+        serde_json::from_str(include_str!("members.json")).expect("members.json parses");
+    assert_eq!(
+        super::freeze::frozen_print().members_sha256,
+        name_digest(&members),
+        "members_sha256"
+    );
+}
+
 /// A member's field, by name, and a change to it.
 type FieldChange = (&'static str, fn(&mut NewMember));
 
@@ -2853,7 +2866,7 @@ fn read_as(m: &NewMember) -> String {
     )
 }
 
-const JJK_CIRVOX: &str = "Chapters/Tachidesk/mangas/Cirvox (Understory) (ALL)/Jujutsu Kaisen";
+const JJK_CIRVOX: &str = "Chapters/Titletree/mangas/Cirvox (Understory) (ALL)/Jujutsu Kaisen";
 
 #[test]
 fn draft_reads_each_name_by_its_directory_row() {
@@ -2893,10 +2906,10 @@ fn draft_reads_each_name_by_its_directory_row() {
         .map(|m| (m.path.as_str(), read_as(m)))
         .collect();
     let expected = [
-        (at(0), "jujutsu-kaisen Chapter 1 - scanlation"),
+        (at(0), "jujutsu-kaisen Chapter 1 - translation"),
         (at(1), "jujutsu-kaisen Chapter 002 - official"),
         (at(2), "jujutsu-kaisen Chapter 3 2 mossyharbour"),
-        (at(3), "jujutsu-kaisen Chapter 10.50 - scanlation"),
+        (at(3), "jujutsu-kaisen Chapter 10.50 - translation"),
         (at(7), "jujutsu-kaisen Raw 00 - raw"),
         (at(9), "jujutsu-kaisen Volume 01 - volume"),
         (at(10), "jujutsu-kaisen-0 Volume - - volume ltr"),

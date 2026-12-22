@@ -38,7 +38,7 @@ fn two_members(b_runs: &str) -> Sidecar {
 
 #[test]
 fn a_run_at_a_members_final_index_is_flagged_at_its_end() {
-    // fan pages 0,1,2 and 4..7 pair; page 3 — c1's last — does not.
+    // `fan` pages 0,1,2 and 4..7 pair; page 3 — c1's last — does not.
     let doc = two_members(r#"[{"a":"0-2","b":"0-2"},{"a":"3"},{"a":"4-7","b":"4-7"}]"#);
     let runs = unpaired_runs(&doc, "fan", "raw").expect("resolves");
     assert_eq!(runs.len(), 1);
@@ -50,7 +50,7 @@ fn a_run_at_a_members_final_index_is_flagged_at_its_end() {
 
 #[test]
 fn a_run_at_a_members_first_index_is_not_flagged_at_its_end() {
-    // fan page 4 — c2's first — is unpaired. This is the front-matter
+    // `fan` page 4 — c2's first — is unpaired. This is the front-matter
     // shape, and it must not read as a credits candidate.
     let doc = two_members(r#"[{"a":"0-3","b":"0-3"},{"a":"4"},{"a":"5-7","b":"5-7"}]"#);
     let runs = unpaired_runs(&doc, "fan", "raw").expect("resolves");
@@ -118,7 +118,7 @@ fn an_edition_with_nothing_unpaired_yields_no_runs() {
 
 #[test]
 fn a_spread_inside_an_unpaired_run_keeps_pages_and_slots_apart() {
-    // The corpus cannot catch a page-for-slot substitution: Go-Toubun's fan
+    // The corpus cannot catch a page-for-slot substitution: Go-Toubun's alt
     // edition's spreads all fall outside every unpaired region, so both
     // indexings agree there. This fixture makes them disagree by construction.
     //
@@ -261,7 +261,7 @@ fn each_end_of_a_directed_edge_reports_its_own_gaps() {
 /// so either operator splits.
 #[test]
 fn an_unpaired_run_stops_at_a_member_boundary() {
-    // A two-chapter fan release with a credits card at the end of each
+    // A two-chapter alt release with a credits card at the end of each
     // chapter: `en` page 1 is c1's last, pages 4 and 5 are c2's last two.
     let text = r#"{
           "taiyaku": 1,

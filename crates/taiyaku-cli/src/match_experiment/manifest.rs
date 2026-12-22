@@ -183,7 +183,7 @@ pub(super) const TABLE: &[DirRow] = &[
         H,
     ),
     row(
-        "Chapters/Sono Bisque Doll wa Koi wo Suru - Fan Translated",
+        "Chapters/Sono Bisque Doll wa Koi wo Suru - Alt Translated",
         "bisque",
         "bisque",
         "en-fan-ch",
@@ -192,7 +192,7 @@ pub(super) const TABLE: &[DirRow] = &[
     ),
     row("Volumes/Bocchi the Rock!", "bocchi", "bocchi", "en", VOL, H),
     row(
-        "Chapters/Bocchi the Rock! - Fan Translated",
+        "Chapters/Bocchi the Rock! - Alt Translated",
         "bocchi",
         "bocchi",
         "en-fan-ch",
@@ -256,7 +256,7 @@ pub(super) const TABLE: &[DirRow] = &[
         D,
     ),
     row(
-        "Chapters/Dungeon Meshi - Fan Translated",
+        "Chapters/Dungeon Meshi - Alt Translated",
         "dungeon-meshi",
         "dungeon-meshi",
         "en-fan-ch",
@@ -280,7 +280,7 @@ pub(super) const TABLE: &[DirRow] = &[
         H,
     ),
     row(
-        "Chapters/Go-Toubun no Hanayome - Fan Translated",
+        "Chapters/Go-Toubun no Hanayome - Alt Translated",
         "go-toubun",
         "go-toubun",
         "en-fan-ch",
@@ -320,7 +320,7 @@ pub(super) const TABLE: &[DirRow] = &[
         D,
     ),
     row(
-        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated",
+        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated",
         "kaguya",
         "kaguya",
         "en-fan-ch",
@@ -360,7 +360,7 @@ pub(super) const TABLE: &[DirRow] = &[
         D,
     ),
     row(
-        "Chapters/Kobayashi-san cno Meidoragon - Fan Translated",
+        "Chapters/Kobayashi-san cno Meidoragon - Alt Translated",
         "kobayashi",
         "kobayashi",
         "en-fan-ch",
@@ -467,7 +467,7 @@ pub(super) const TABLE: &[DirRow] = &[
         D,
     ),
     row(
-        "Chapters/[Oshi no Ko] - Fan Translated",
+        "Chapters/[Oshi no Ko] - Alt Translated",
         "oshi-no-ko",
         "oshi-no-ko",
         "en-fan-ch",
@@ -475,7 +475,7 @@ pub(super) const TABLE: &[DirRow] = &[
         D,
     ),
     row(
-        "Volumes/[Oshi no Ko] - Fan Translated",
+        "Volumes/[Oshi no Ko] - Alt Translated",
         "oshi-no-ko",
         "oshi-no-ko",
         "en-fan",
@@ -1177,8 +1177,8 @@ pub(super) struct Renumbering {
     pub tag: &'static str,
 }
 
-/// One-Punch Man's fan chapter N carries the title of print Punch N+7, as
-/// three fan chapters checked against the contents pages show.
+/// One-Punch Man's alt chapter N carries the title of print Punch N+7, as
+/// three alt chapters checked against the contents pages show.
 pub(super) const RENUMBERED: &[Renumbering] = &[Renumbering {
     series: "one-punch-man",
     edition: "en-fan-ch",

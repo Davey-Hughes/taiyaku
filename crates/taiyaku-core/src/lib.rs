@@ -88,7 +88,7 @@ impl PageRange {
 /// A contiguous stretch of correspondence between two editions.
 ///
 /// `b` is `None` where pages exist in edition A with no counterpart in B — a
-/// colour insert, a scanlator credit page, a bonus chapter. Those gaps are the
+/// colour insert, a translator credit page, a bonus chapter. Those gaps are the
 /// whole reason this format is run-based rather than a flat page table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {

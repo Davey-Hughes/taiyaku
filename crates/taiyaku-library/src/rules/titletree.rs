@@ -1,14 +1,14 @@
-//! Tachidesk's download layout, `mangas/<source (LANG)>/<title>/<chapter>`,
+//! Titletree's download layout, `mangas/<source (LANG)>/<title>/<chapter>`,
 //! read from a scan entry's `rel_path` wherever it sits under a root
 //! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
 //! §2): the title names the series, every file is a chapter, and `LANG`
 //! gives the language. `thumbnails/` beside `mangas/` holds the covers
-//! Tachidesk saved, no book.
+//! Titletree saved, no book.
 //!
 //! Like [`super::Engine`], the layout is read from the names a scan already
 //! wrote and never from the disk.
 
-/// The name of the directory Tachidesk downloads its chapters into.
+/// The name of the directory Titletree downloads its chapters into.
 pub(crate) const MANGAS: &str = "mangas";
 
 /// The name of the directory beside [`MANGAS`] holding the covers.
@@ -19,7 +19,7 @@ const THUMBNAILS: &str = "thumbnails";
 pub(crate) struct LayoutChapter<'a> {
     /// The title directory's name as written: the chapter's series.
     pub title: &'a str,
-    /// The source's tag lower-cased; `None` for `ALL`, Tachidesk's tag for a
+    /// The source's tag lower-cased; `None` for `ALL`, Titletree's tag for a
     /// source of several languages, which names none of them.
     pub language: Option<String>,
 }

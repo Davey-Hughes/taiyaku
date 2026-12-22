@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- The alias table is local configuration, like the corpus `TAIYAKU_CORPUS` names: code, tests, docs, commit messages and a run's output hold none of the names it replaces, no home path and no host. Tests use invented strings such as `Ab`, `Abc`, `bc`.
+- The alias table is local configuration, like the corpus `TAIYAKU_CORPUS` names: code, tests, docs, commit messages and a run's output hold no name from its `find` column, no home path and no host. Tests use invented strings such as `Ab`, `Abc`, `bc`.
 - The alias rule is the one the committed paths follow: exact case; one scan from the left; at each place, the longest find that matches there; replaced text is not scanned again.
 - The builder never deletes or overwrites: the view path must not exist.
 - The marker is `.taiyaku-alias-view`, written after everything else.
@@ -160,7 +160,7 @@ Uses the local alias table, which is configuration, not repository content.
 
 ### Task 6: Evidence and corpus, local (the controller), then the branch's last gate
 
-- [ ] **Step 1:** For each local evidence directory of the match experiment that holds a name from the table, move the original to a local backup and put a copy aliased by the same rule in its place. Expected: the seven pinned score files match their committed digests; `the_frozen_bars_are_their_own_arithmetic` and the volume digest tests pass with the evidence variables set to the copies.
-- [ ] **Step 2:** Give the one corpus directory the code names by an alias that name.
+- [ ] **Step 1:** Give the match experiment's local evidence directories the same aliases, by the same rule, and keep each original in a local backup. Expected: the seven pinned score files match their committed digests; `the_frozen_bars_are_their_own_arithmetic` and the volume digest tests pass with the evidence variables set to the aliased directories.
+- [ ] **Step 2:** Give the one corpus directory that the code names the name the code uses.
 - [ ] **Step 3:** Run the full gate with `TAIYAKU_CORPUS` set. Expected: `all green`, with no corpus check left out.
 - [ ] **Step 4:** Whole-branch review, then the PR.

@@ -153,7 +153,7 @@ fn bare_numbered() -> crate::tests::TempDir {
 /// count of their files differ.
 fn chapters() -> crate::tests::TempDir {
     let dir = crate::tests::tempdir("derive-chapters");
-    let series = dir.path().join("Kaguya-sama - Fan Translated");
+    let series = dir.path().join("Kaguya-sama - Alt Translated");
     write_pages(&series.join("Kaguya-sama - c001"), 1);
     write_pages(&series.join("Kaguya-sama - c002"), 1);
     write_pages(&series.join("Kaguya-sama - c003"), 1);
@@ -443,7 +443,7 @@ fn a_members_digest_is_written_back_and_nothing_elses_is() {
         vec![
             "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 (2019)".to_string(),
             "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v02 (2019)".to_string(),
-            "Kaguya-sama - Fan Translated/Kaguya-sama - c001".to_string(),
+            "Kaguya-sama - Alt Translated/Kaguya-sama - c001".to_string(),
         ],
         "the three members, the chapter entry's among them, and not the container or the 7-Zip file"
     );
@@ -481,7 +481,7 @@ fn an_entry_whose_bytes_have_gone_before_its_first_derive_is_counted_not_an_erro
                     &root,
                     "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v02 (2019)"
                 ),
-                under(&root, "Kaguya-sama - Fan Translated/Kaguya-sama - c001"),
+                under(&root, "Kaguya-sama - Alt Translated/Kaguya-sama - c001"),
             ],
             ..derive::Unreadable::default()
         },
@@ -712,7 +712,7 @@ fn a_series_that_only_holds_chapters_gets_a_series_row_and_an_entry() {
     let held: i64 = conn
         .query_row(
             "SELECT count(*) FROM series JOIN work ON work.series_id = series.id
-             WHERE sort_title = 'Kaguya-sama - Fan Translated' AND work.chapter_entry = 1",
+             WHERE sort_title = 'Kaguya-sama - Alt Translated' AND work.chapter_entry = 1",
             [],
             |r| r.get(0),
         )
@@ -753,7 +753,7 @@ fn a_work_carries_the_series_and_volume_the_rules_resolved() {
     assert_eq!(
         volumes,
         vec![
-            ("Kaguya-sama - Fan Translated".to_string(), None),
+            ("Kaguya-sama - Alt Translated".to_string(), None),
             ("Go-Toubun no Hanayome".to_string(), Some(1.0)),
             ("Go-Toubun no Hanayome".to_string(), Some(2.0)),
         ],
@@ -1537,12 +1537,12 @@ fn a_derive_over_unchanged_files_writes_nothing() {
         .find(|r| r.path == chapters.path().canonicalize().expect("canonical"))
         .expect("the chapters' directory");
     let _volume = beside_their_volume(&conn, &chapters_root);
-    a_rule_setting(&conn, Some("bootleg"), Some("Japanese"));
+    a_rule_setting(&conn, Some("bonus"), Some("Japanese"));
     derive::derive(&conn).expect("first derive");
     record_known_title(
         &conn,
         "Go-Toubun no Hanayome",
-        "Kaguya-sama - Fan Translated",
+        "Kaguya-sama - Alt Translated",
     );
     a_kept_edition(&conn, chapters.path());
     // Hand and column set together, as the product's writers set them, so a
@@ -1645,7 +1645,7 @@ fn a_derive_takes_no_write_for_a_dismissed_proposal_whose_score_moved() {
     record_known_title(
         &conn,
         "Go-Toubun no Hanayome",
-        "Kaguya-sama - Fan Translated",
+        "Kaguya-sama - Alt Translated",
     );
     derive::derive(&conn).expect("raises the known title proposal");
     let dismissed = "SELECT count(*) FROM proposal
@@ -2044,7 +2044,7 @@ fn an_edition_kind_the_closed_set_does_not_hold_is_refused_and_counted() {
     let conn = library.conn();
     let root = scan::add_root(&conn, tree.path()).expect("add");
     scan::scan_root(&conn, &root).expect("scan");
-    a_rule_setting(&conn, Some("bootleg"), Some("Japanese"));
+    a_rule_setting(&conn, Some("bonus"), Some("Japanese"));
 
     let report = derive::derive(&conn).expect("derive");
 
@@ -8534,7 +8534,7 @@ fn one_pass_answers_for_every_series_it_was_asked_about() {
 
     let asked = std::collections::BTreeSet::from([
         "Go-Toubun no Hanayome",
-        "Kaguya-sama - Fan Translated",
+        "Kaguya-sama - Alt Translated",
         "A Series Nothing Here Is",
     ]);
     let together = derive::rel_paths_by_series(&conn, &asked).expect("one pass");
@@ -8554,7 +8554,7 @@ fn one_pass_answers_for_every_series_it_was_asked_about() {
     }
     assert!(
         !answered("Go-Toubun no Hanayome").is_empty()
-            && !answered("Kaguya-sama - Fan Translated").is_empty(),
+            && !answered("Kaguya-sama - Alt Translated").is_empty(),
         "and two of the three genuinely have entries, or this compares empty against empty: \
          {together:?}",
     );
@@ -11140,7 +11140,7 @@ fn two_releases_told_apart_only_by_their_directories_are_two_works() {
     write_archive(
         &tree
             .path()
-            .join("[Oshi no Ko] - Fan Translated")
+            .join("[Oshi no Ko] - Alt Translated")
             .join("[Oshi no Ko] - v01.cbz"),
         5,
     );
@@ -11166,7 +11166,7 @@ fn two_releases_told_apart_only_by_their_directories_are_two_works() {
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("rows");
-    assert_eq!(titles, ["[Oshi no Ko]", "[Oshi no Ko] - Fan Translated"]);
+    assert_eq!(titles, ["[Oshi no Ko]", "[Oshi no Ko] - Alt Translated"]);
 }
 
 // --- One derive across libraries (overlapping-libraries spec §3.2) ----------
@@ -18582,7 +18582,7 @@ fn an_edition_left_standing_on_a_spare_is_retired() {
          SELECT id, 'spread', 0 FROM edition WHERE key = 'raw-2';
          INSERT INTO page_flag (edition_id, kind, page)
          SELECT id, 'credit', 1 FROM edition WHERE key = 'raw-2';
-         INSERT INTO person (id, name) VALUES (1, 'a scanlator');
+         INSERT INTO person (id, name) VALUES (1, 'a translator');
          INSERT INTO credit (person_id, role, edition_id)
          SELECT 1, 'group', id FROM edition WHERE key = 'raw-2';
          UPDATE edition SET label = 'Second scan', label_hand = 'Second scan'
@@ -19537,7 +19537,7 @@ fn a_better_copy_drops_the_old_copys_page_flags() {
          SELECT id, 'spread', 1 FROM edition;
          INSERT INTO page_flag (edition_id, kind, page)
          SELECT id, 'credit', 2 FROM edition;
-         INSERT INTO person (id, name) VALUES (1, 'a scanlator');
+         INSERT INTO person (id, name) VALUES (1, 'a translator');
          INSERT INTO credit (person_id, role, edition_id)
          SELECT 1, 'group', id FROM edition;",
     )
@@ -21082,7 +21082,7 @@ fn files_by_edition(conn: &Connection, id: i64) -> Vec<(String, Vec<String>)> {
 }
 
 /// The three ranges of [`two_editions_stitched_before_ranges`]: two under
-/// the raws' directory and one under the scans'.
+/// the originals' directory and one under the scans'.
 const THREE_RANGES: [&str; 3] = [
     "Raw/Oshinoko/Oshinoko v01-03.cbz",
     "Raw/Oshinoko/Oshinoko v01-05.cbz",
@@ -21090,7 +21090,7 @@ const THREE_RANGES: [&str; 3] = [
 ];
 
 /// One work of two editions as a store before ranges held three ranges it
-/// read as one volume: `raw`, its hub, the raws' two stitched, and `scan`
+/// read as one volume: `raw`, its hub, the originals' two stitched, and `scan`
 /// the scans' one. With ranges read each file is a book of its own and no
 /// group writes this work: `raw`'s files sit on two works, `scan`'s on one.
 /// Answers the scans' directory and the work.
@@ -21101,7 +21101,7 @@ fn two_editions_stitched_before_ranges(
     let library = Library::open_in_memory().expect("open");
     let (scans, work) = {
         let conn = library.conn();
-        let raw = scan::add_root(&conn, &tree.path().join("Raw")).expect("adds the raws");
+        let raw = scan::add_root(&conn, &tree.path().join("Raw")).expect("adds the originals");
         let scans = scan::add_root(&conn, &tree.path().join("Scans")).expect("adds the scans");
         conn.execute(
             "UPDATE root SET edition_key = 'scan' WHERE id = ?1",
@@ -21214,7 +21214,7 @@ fn a_work_no_group_writes_loses_every_edition_once_other_works_hold_its_files() 
 
 /// [`two_editions_stitched_before_ranges`] with the scans' file gone from the
 /// scan and a place and a note on the stitched work. A file gone is
-/// accounted, as the retirement counts it, and the raws' files sit on two
+/// accounted, as the retirement counts it, and the originals' files sit on two
 /// works, so both editions go, `scan`'s gone file with its edition: each file
 /// still scanned is a member of one work, and the stitched work stands with no
 /// edition, not missing, its readers' rows as saved. A second derive writes
@@ -21325,9 +21325,9 @@ fn a_work_no_group_writes_loses_every_edition_though_one_of_its_files_is_gone() 
 /// and a place and a note on the stitched work. The scans' entry holds no
 /// digest and no held reading, so a frozen derive cannot read it and it
 /// waits, still scanned: the work keeps every edition, all or none, and its
-/// readers' rows, the raws' files standing on it beside their own books while
-/// the pause holds it, and no other file on two works. A second derive writes
-/// nothing.
+/// readers' rows, the originals' files standing on it beside their own books
+/// while the pause holds it, and no other file on two works. A second derive
+/// writes nothing.
 #[test]
 fn a_work_no_group_writes_keeps_every_edition_while_a_paused_directory_holds_one_of_its_files() {
     let (_tree, library, scans, stitched) =
@@ -22423,7 +22423,7 @@ fn by_shelf_mates(filed: &Filed) -> Vec<Shelved> {
 }
 
 /// A tree of one-directory-deep layouts the owner's library holds, scanned
-/// and derived, under seeded rule 1 where `old_seeds` is set; the fan
+/// and derived, under seeded rule 1 where `old_seeds` is set; the alt
 /// translation keyed apart and paired with the official volumes by content,
 /// as there, and derived again so it joins them as the guest a held series
 /// would keep from moving.
@@ -22434,15 +22434,15 @@ fn one_directory_deep(label: &str, old_seeds: bool) -> (crate::tests::TempDir, L
         "Series/Series - v02.cbz",
         "[Oshi no Ko]/[Oshi no Ko] - v01 (2023).cbz",
         "[Oshi no Ko]/[Oshi no Ko] - v02 (2023).cbz",
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v02.cbz",
         "Death Note (Colored Cabinet)/Death Note - v01 (Colored Cabinet).cbz",
         "Death Note (Colored Cabinet)/Death Note - v02 (Colored Cabinet).cbz",
         "GTO - 14 Days in Shonan/GTO - v01.cbz",
         "GTO - 14 Days in Shonan/GTO - v02.cbz",
-        "Kaguya-sama - Fan Translated/Kaguya-sama - c001.cbz",
-        "Kaguya-sama - Fan Translated/Kaguya-sama - c002.cbz",
-        "Kaguya-sama - Fan Translated/Kaguya-sama - c003.cbz",
+        "Kaguya-sama - Alt Translated/Kaguya-sama - c001.cbz",
+        "Kaguya-sama - Alt Translated/Kaguya-sama - c002.cbz",
+        "Kaguya-sama - Alt Translated/Kaguya-sama - c003.cbz",
         "Hunter x Hunter - Kurapika/Hunter x Hunter - Kurapika's Memories - v01.cbz",
         LOOK_BACK,
     ];
@@ -22461,9 +22461,9 @@ fn one_directory_deep(label: &str, old_seeds: bool) -> (crate::tests::TempDir, L
         conn.execute_batch(
             "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key, set_kind)
              VALUES (98, 'prefix', '[Oshi no Ko]/', 'path', NULL, 'official'),
-                    (99, 'prefix', '[Oshi no Ko] - Fan Translated/', 'path', 'fan', 'fan');",
+                    (99, 'prefix', '[Oshi no Ko] - Alt Translated/', 'path', 'fan', 'fan');",
         )
-        .expect("the official volumes host the fan translation, keyed apart");
+        .expect("the official volumes host the alt translation, keyed apart");
         let root = scanned_root(&conn, tree.path(), None);
         derive::derive(&conn).expect("derives");
         for v in ["v01", "v02"] {
@@ -22475,7 +22475,7 @@ fn one_directory_deep(label: &str, old_seeds: bool) -> (crate::tests::TempDir, L
             let fan = super::joins::tests::digest(
                 &conn,
                 &root,
-                &format!("[Oshi no Ko] - Fan Translated/[Oshi no Ko] - {v}.cbz"),
+                &format!("[Oshi no Ko] - Alt Translated/[Oshi no Ko] - {v}.cbz"),
             );
             super::joins::tests::read(&conn, &official, "whole");
             super::joins::tests::read(&conn, &fan, "whole");
@@ -22494,7 +22494,7 @@ fn one_directory_deep_layouts_keep_every_series() {
     let (tree, library) = one_directory_deep("derive-one-deep", true);
     let conn = library.conn();
     let was = filed(&conn, tree.path());
-    let chapters = "Kaguya-sama - Fan Translated";
+    let chapters = "Kaguya-sama - Alt Translated";
     let chapters_were = derive::rel_paths_for_series(&conn, chapters).expect("reads");
     let work_of = |filed: &Filed, path: &str| {
         filed
@@ -22504,9 +22504,9 @@ fn one_directory_deep_layouts_keep_every_series() {
             .3
     };
     assert_eq!(
-        work_of(&was, "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz"),
+        work_of(&was, "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz"),
         work_of(&was, "[Oshi no Ko]/[Oshi no Ko] - v01 (2023).cbz"),
-        "the fixture: the fan translation joined the official volume's work"
+        "the fixture: the alt translation joined the official volume's work"
     );
     assert_eq!(chapters_were.len(), 3, "the fixture: the series' chapters");
     let expected: Filed = was

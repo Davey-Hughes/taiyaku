@@ -31,7 +31,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   chapters_by_hand: 0,
   chapters_by_name: 0,
   folded_series: [],
-  tachidesk_thumbnails: 0,
+  titletree_thumbnails: 0,
   unreadable: {
     total: 0,
     refused_format: 0,
@@ -207,7 +207,7 @@ describe('ScanReport', () => {
     ['chapters_by_name', 'Chapters joined to their volume by name', 1],
     ['chapters_in_entries', "Chapters left in their series' chapter entry", 3],
     ['between_volumes', 'Extras and ranges listed between volumes', 5],
-    ['tachidesk_thumbnails', 'Tachidesk thumbnail(s) left unread', 1],
+    ['titletree_thumbnails', 'Cover thumbnail(s) left unread', 1],
     ['waiting_rows', 'Reading positions and notes left waiting', 5],
     ['read_through', 'Volumes counted as read', 7],
   ])(

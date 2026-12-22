@@ -139,10 +139,10 @@ pub fn is_page_name(name: &str) -> bool {
 /// Flatten an edition into one page sequence.
 ///
 /// An edition is a list of members, not a single file: one volume of the raw
-/// corresponds to five or six chapter archives of a fan translation. Both sides
-/// flatten before anything else happens, so volume-against-chapters stops being
-/// a special case. Members are ordered naturally rather than as given, because a
-/// shell glob sorts `c005.5` ahead of `c005`.
+/// corresponds to five or six chapter archives of an alt translation. Both
+/// sides flatten before anything else happens, so volume-against-chapters stops
+/// being a special case. Members are ordered naturally rather than as given,
+/// because a shell glob sorts `c005.5` ahead of `c005`.
 ///
 /// A zip entry name that is not valid UTF-8 does not fail this: `zip`'s decode
 /// cannot fail — a name that is valid UTF-8 is read as UTF-8 whatever the UTF-8

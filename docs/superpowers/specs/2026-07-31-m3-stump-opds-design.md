@@ -128,9 +128,9 @@ currently members of the work:
 | `en-color` | ❌ | 139,053,825 | 199 | ✅ `/data/Manga/Go-Toubun no Hanayome - Full Color Edition/… v01 (2021).cbz` |
 | `raw-color` | ❌ | 137,206,998 | — | ❌ |
 
-Stump indexes the English releases. **The raws and fan translations — the material
-taiyaku aligns English editions *against* — are not in it**, and a library of
-English releases is what a Stump instance normally is.
+Stump indexes the English releases. **The originals and alt translations — the
+material taiyaku aligns English editions *against* — are not in it**, and a
+library of English releases is what a Stump instance normally is.
 
 Read against the sidecar rather than the directory, the result is sharper still:
 **of the three editions this work actually has, Stump can serve exactly one.** A
@@ -141,7 +141,7 @@ The consequence is decisive: **`StumpLibrary` as a drop-in replacement for
 on its raw side. A trait implementation that serves nothing real is the
 untested-guess problem M2 and M3 were split apart to avoid, merely relocated.
 
-**Rejected: adding the raws to Stump as a library**, which would make
+**Rejected: adding the originals to Stump as a library**, which would make
 `StumpLibrary` a true replacement. Rejected on two grounds. It is not needed — the
 composite below covers the case, and the equivalence test only needs a member that
 exists in *both* sources, which `en-mono` already is. And it makes an existing
@@ -158,10 +158,11 @@ instance:
 /data/Manga/Go-Toubun no Hanayome - Full Color Edition   14 books
 ```
 
-Two unrelated series, adjacent in the library, for one work. Add the raws and the
-fan chapters and one work occupies four series with nothing relating them. Neither
-Stump nor Komga has a concept that groups them, and **the shortcoming extends to
-ebooks** — translations and revised editions of one novel have the same problem.
+Two unrelated series, adjacent in the library, for one work. Add the originals and
+the alt chapters and one work occupies four series with nothing relating them.
+Neither Stump nor Komga has a concept that groups them, and **the shortcoming
+extends to ebooks** — translations and revised editions of one novel have the same
+problem.
 
 **The honest caveat:** taiyaku's L0 correspondence is *page*-based, so it does not
 transfer to reflowable EPUB. The **grouping** problem generalises; the alignment
@@ -172,7 +173,7 @@ does not. Saying otherwise would overclaim.
 ### Pages come from a composite source, resolved per member
 
 Chosen against a whole-work choice (Stump *or* local per work) and against adding
-the raws to Stump.
+the originals to Stump.
 
 ```
 routes.rs
@@ -286,7 +287,7 @@ read-scoped key, sent as `Authorization: Bearer <secret>`, supplied by
 
 **Session passthrough is rejected**, on two grounds rather than preference:
 `taiyaku serve` resolves members when it loads a sidecar, before any reader has
-authenticated; and the raws never involve Stump at all, so a reader's Stump
+authenticated; and the originals never involve Stump at all, so a reader's Stump
 session cannot be what authorises reading a work.
 
 ### The OPDS tree groups editions under one work

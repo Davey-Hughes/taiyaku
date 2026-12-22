@@ -1187,7 +1187,7 @@ git commit -m "A range of the generated CBZ is the same bytes as that slice of t
 this module: `credit.role` is one of `author | artist | translator | group |
 publisher` (`schema/001_initial.sql:149`). `author` → `Writer`, `artist` →
 `Penciller`, `translator` → `Translator`, `publisher` → `Publisher`, and
-**`group` → `Publisher` as well** — a scanlation group is who published that
+**`group` → `Publisher` as well** — a translation group is who published that
 edition, which is the fact `credit.edition_id` exists to hold and the one Komga
 has nowhere to put. Several people in one role become one comma-separated
 element, which is what the format specifies.
@@ -1212,7 +1212,7 @@ fn full() -> ComicInfo {
             ("group".to_string(), "Some Group".to_string()),
             ("publisher".to_string(), "Kodansha".to_string()),
         ],
-        notes: Some("Japanese raw".to_string()),
+        notes: Some("Japanese edition".to_string()),
     }
 }
 
@@ -1226,7 +1226,7 @@ fn every_fact_that_exists_becomes_an_element() {
     assert!(out.contains("<LanguageISO>ja</LanguageISO>"));
     assert!(out.contains("<Writer>Negi Haruba</Writer>"));
     assert!(out.contains("<Translator>A Translator</Translator>"));
-    assert!(out.contains("<Notes>Japanese raw</Notes>"));
+    assert!(out.contains("<Notes>Japanese edition</Notes>"));
 }
 
 #[test]
@@ -1234,7 +1234,7 @@ fn a_group_and_a_publisher_share_one_element() {
     let out = xml(&full());
     assert!(
         out.contains("<Publisher>Some Group, Kodansha</Publisher>"),
-        "a scanlation group is who published that edition; got {out}"
+        "a translation group is who published that edition; got {out}"
     );
 }
 
@@ -1403,7 +1403,7 @@ pub(crate) fn read(
 
 /// Which element each `credit.role` becomes.
 ///
-/// **`group` is a `Publisher`**: a scanlation group is who published that
+/// **`group` is a `Publisher`**: a translation group is who published that
 /// edition, which is the fact `credit.edition_id` exists to hold and the one
 /// Komga has nowhere to put. A role this does not know is dropped rather than
 /// invented into an element name no reader would recognise.
@@ -1527,7 +1527,7 @@ fn read_gets_the_series_the_language_and_the_label_out_of_the_rows() {
     .unwrap();
     conn.execute(
         "INSERT INTO edition (id, work_id, key, label, language)
-         VALUES (1, 1, 'raw', 'Japanese raw', 'ja')",
+         VALUES (1, 1, 'raw', 'Japanese edition', 'ja')",
         [],
     )
     .unwrap();
@@ -1543,7 +1543,7 @@ fn read_gets_the_series_the_language_and_the_label_out_of_the_rows() {
 
     assert_eq!(info.series.as_deref(), Some("The Primary One"), "is_primary wins");
     assert_eq!(info.language.as_deref(), Some("ja"));
-    assert_eq!(info.notes.as_deref(), Some("Japanese raw"));
+    assert_eq!(info.notes.as_deref(), Some("Japanese edition"));
     assert_eq!(info.number, Some(1.0));
     assert_eq!(info.page_count, 194);
     assert_eq!(info.credits, vec![("author".to_string(), "Negi Haruba".to_string())]);

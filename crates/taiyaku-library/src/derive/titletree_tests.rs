@@ -1,4 +1,4 @@
-//! Tachidesk's download layout, `mangas/<source (LANG)>/<title>/<file>`, as
+//! Titletree's download layout, `mangas/<source (LANG)>/<title>/<file>`, as
 //! derive reads it: every file of a title is a chapter of the title's entry
 //! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
 //! §2). Each fixture puts the layout at its root's top unless its test names
@@ -50,7 +50,7 @@ fn entry_languages(conn: &Connection, series: &str) -> Vec<Option<String>> {
 /// entry's end.
 #[test]
 fn every_file_of_a_title_is_a_member_of_its_titles_entry() {
-    let tree = crate::tests::tempdir("tachidesk-title");
+    let tree = crate::tests::tempdir("titletree-title");
     archives(tree.path(), &DANDADAN, 2);
 
     let (library, _root) = derived(tree.path());
@@ -74,11 +74,11 @@ fn every_file_of_a_title_is_a_member_of_its_titles_entry() {
     assert_eq!(entry_languages(&conn, "Dandadan"), [Some("en".to_string())]);
 }
 
-/// Tachidesk saves a chapter as a directory of images where it saves no
+/// Titletree saves a chapter as a directory of images where it saves no
 /// archive; one of image directories is one chapter all the same.
 #[test]
 fn a_layout_chapter_saved_as_a_directory_of_images_is_one_member() {
-    let tree = crate::tests::tempdir("tachidesk-images");
+    let tree = crate::tests::tempdir("titletree-images");
     let title = tree.path().join("mangas").join("S (EN)").join("T");
     write_archive(&title.join("Ch.1.cbz"), 2);
     write_pages(&title.join("Oneshot").join("p1"), 2);
@@ -123,19 +123,19 @@ fn a_numberless_layout_chapter_naming_a_volume_goes_to_the_entry_with_matching_o
         Some(3.0),
         "the fixture"
     );
-    let tree = crate::tests::tempdir("tachidesk-volume-named");
+    let tree = crate::tests::tempdir("titletree-volume-named");
     archives(
         tree.path(),
         &[
-            "Tachidesk/mangas/S (EN)/T/Vol.1.cbz",
-            "Tachidesk/mangas/S (EN)/T/Vol.2.cbz",
-            "Tachidesk/mangas/S (EN)/T/Ch.3.cbz",
+            "Titletree/mangas/S (EN)/T/Vol.1.cbz",
+            "Titletree/mangas/S (EN)/T/Vol.2.cbz",
+            "Titletree/mangas/S (EN)/T/Ch.3.cbz",
         ],
         2,
     );
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    crate::derive::copy_sets::tests::shelved(&conn, tree.path(), "Tachidesk", &["Manga"], None);
+    crate::derive::copy_sets::tests::shelved(&conn, tree.path(), "Titletree", &["Manga"], None);
     matching_off(&conn, "Manga");
 
     derive::derive(&conn).expect("derives");
@@ -152,7 +152,7 @@ fn a_numberless_layout_chapter_naming_a_volume_goes_to_the_entry_with_matching_o
 /// entry; `ALL` names no language, so the other source's tag gives it.
 #[test]
 fn two_sources_of_one_title_share_its_entry() {
-    let tree = crate::tests::tempdir("tachidesk-two-sources");
+    let tree = crate::tests::tempdir("titletree-two-sources");
     archives(
         tree.path(),
         &[
@@ -174,11 +174,11 @@ fn two_sources_of_one_title_share_its_entry() {
     );
 }
 
-/// A source directory with no tag is not Tachidesk's, so a person's own
+/// A source directory with no tag is not Titletree's, so a person's own
 /// `mangas/<genre>/<title>/` tree keeps the volumes its names give.
 #[test]
 fn a_mangas_tree_without_source_tags_keeps_its_volumes() {
-    let tree = crate::tests::tempdir("tachidesk-untagged");
+    let tree = crate::tests::tempdir("titletree-untagged");
     archives(
         tree.path(),
         &[
@@ -205,7 +205,7 @@ fn a_mangas_tree_without_source_tags_keeps_its_volumes() {
 /// the layout alone marks is matched by content as any other is.
 #[test]
 fn the_match_pass_lists_a_numberless_layout_chapter() {
-    let tree = crate::tests::tempdir("tachidesk-match-pass");
+    let tree = crate::tests::tempdir("titletree-match-pass");
     archives(tree.path(), &DANDADAN, 2);
 
     let (library, _root) = derived(tree.path());
@@ -240,15 +240,15 @@ fn derived_with_report(tree: &std::path::Path) -> (Library, scan::Root, derive::
     (library, root, report)
 }
 
-/// Turns the seeded Tachidesk rule on or off.
-fn tachidesk_rule(conn: &Connection, enabled: bool) {
+/// Turns the seeded Titletree rule on or off.
+fn titletree_rule(conn: &Connection, enabled: bool) {
     let changed = conn
         .execute(
-            "UPDATE rule SET enabled = ?1 WHERE kind = 'builtin-tachidesk'",
+            "UPDATE rule SET enabled = ?1 WHERE kind = 'builtin-titletree'",
             [enabled],
         )
         .expect("sets the rule");
-    assert_eq!(changed, 1, "the fixture: one seeded Tachidesk rule");
+    assert_eq!(changed, 1, "the fixture: one seeded Titletree rule");
 }
 
 /// The pages the walk recorded on `root`'s row at `rel_path`.
@@ -261,12 +261,12 @@ fn walked_pages(conn: &Connection, root: &scan::Root, rel_path: &str) -> Option<
     .unwrap_or_else(|e| panic!("{rel_path} has a row: {e}"))
 }
 
-/// Tachidesk's covers beside `mangas` are no book: the derive refuses them
+/// Titletree's covers beside `mangas` are no book: the derive refuses them
 /// before anything hashes or sizes them, and counts them so the report says
 /// where the directory went.
 #[test]
 fn thumbnails_beside_mangas_are_neither_a_book_nor_hashed() {
-    let tree = crate::tests::tempdir("tachidesk-thumbnails");
+    let tree = crate::tests::tempdir("titletree-thumbnails");
     archives(tree.path(), &DANDADAN, 2);
     write_pages(&tree.path().join("thumbnails"), 2);
     derive::FOLDER_SIZINGS.with_borrow_mut(Vec::clear);
@@ -285,7 +285,7 @@ fn thumbnails_beside_mangas_are_neither_a_book_nor_hashed() {
         "the title's entry and no thumbnails book"
     );
     assert_eq!(
-        (report.tachidesk_thumbnails, report.unreadable.total()),
+        (report.titletree_thumbnails, report.unreadable.total()),
         (1, 0),
         "counted as the layout's, not as unreadable"
     );
@@ -299,11 +299,11 @@ fn thumbnails_beside_mangas_are_neither_a_book_nor_hashed() {
     );
 }
 
-/// A `thumbnails` directory with no `mangas` beside it is no Tachidesk
+/// A `thumbnails` directory with no `mangas` beside it is no Titletree
 /// directory's, so it is a book as any directory of images is.
 #[test]
 fn thumbnails_with_no_mangas_beside_them_stay_a_book() {
-    let tree = crate::tests::tempdir("tachidesk-thumbnails-alone");
+    let tree = crate::tests::tempdir("titletree-thumbnails-alone");
     write_pages(&tree.path().join("Art").join("thumbnails"), 2);
 
     let (library, _root, report) = derived_with_report(tree.path());
@@ -320,7 +320,7 @@ fn thumbnails_with_no_mangas_beside_them_stay_a_book() {
         1,
         "the book is the thumbnails directory"
     );
-    assert_eq!(report.tachidesk_thumbnails, 0);
+    assert_eq!(report.titletree_thumbnails, 0);
 }
 
 /// A paused directory whose `thumbnails` a derive under the old rules made a
@@ -330,14 +330,14 @@ fn thumbnails_with_no_mangas_beside_them_stay_a_book() {
 /// file is still scanned and placed nowhere.
 #[test]
 fn a_paused_directorys_thumbnails_are_left_unread_from_its_chapters_paths() {
-    let tree = crate::tests::tempdir("tachidesk-paused-thumbnails");
+    let tree = crate::tests::tempdir("titletree-paused-thumbnails");
     let chapter = "mangas/S (EN)/T/Ch.1";
     write_pages(&tree.path().join(chapter), 2);
     write_pages(&tree.path().join("thumbnails"), 2);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scanned_root(&conn, tree.path(), None);
-    tachidesk_rule(&conn, false);
+    titletree_rule(&conn, false);
     derive::derive(&conn).expect("derives without the rule");
     assert_eq!(
         scalar(
@@ -348,7 +348,7 @@ fn a_paused_directorys_thumbnails_are_left_unread_from_its_chapters_paths() {
         "the fixture: without the rule, thumbnails is a book"
     );
     pause(&conn, &root);
-    tachidesk_rule(&conn, true);
+    titletree_rule(&conn, true);
     let passed: Vec<String> = super::frozen_entries(&conn, &root)
         .expect("reads the frozen entries")
         .into_iter()
@@ -363,7 +363,7 @@ fn a_paused_directorys_thumbnails_are_left_unread_from_its_chapters_paths() {
     let report = derive::derive(&conn).expect("derives under the pause");
 
     assert_eq!(
-        (report.tachidesk_thumbnails, report.works),
+        (report.titletree_thumbnails, report.works),
         (1, 1),
         "the covers counted, and the title's entry the one work written"
     );
@@ -399,13 +399,13 @@ fn outside_entries(conn: &Connection) -> Vec<String> {
 /// works it did not fold.
 #[test]
 fn a_directory_derived_without_the_rule_keeps_its_old_works_beside_the_entry() {
-    let tree = crate::tests::tempdir("tachidesk-rule-turned-on");
+    let tree = crate::tests::tempdir("titletree-rule-turned-on");
     archives(tree.path(), &DANDADAN, 2);
     write_pages(&tree.path().join("thumbnails"), 2);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     scanned_root(&conn, tree.path(), None);
-    tachidesk_rule(&conn, false);
+    titletree_rule(&conn, false);
     derive::derive(&conn).expect("derives without the rule");
     let before = works(&conn);
     let old_works = ["thumbnails", DANDADAN[2], DANDADAN[3]].map(file_name);
@@ -422,12 +422,12 @@ fn a_directory_derived_without_the_rule_keeps_its_old_works_beside_the_entry() {
         ),
         "the fixture: without the rule, the covers are a book and each numberless file a work"
     );
-    tachidesk_rule(&conn, true);
+    titletree_rule(&conn, true);
 
     for pass in ["first", "second"] {
         let report = derive::derive(&conn).expect("derives with the rule");
         assert_eq!(
-            (report.tachidesk_thumbnails, report.unfolded_works),
+            (report.titletree_thumbnails, report.unfolded_works),
             (1, 2),
             "the {pass} derive with the rule counts the covers and the two works it did not fold"
         );
@@ -446,19 +446,19 @@ fn a_directory_derived_without_the_rule_keeps_its_old_works_beside_the_entry() {
     );
 }
 
-/// The layout is read wherever it sits under a root, so a Tachidesk directory
+/// The layout is read wherever it sits under a root, so a Titletree directory
 /// inside a library of volumes reads as one at the top does, and the volumes
 /// beside it are read as before.
 #[test]
 fn the_layout_deep_under_a_root_reads_the_same() {
-    let tree = crate::tests::tempdir("tachidesk-deep");
-    let deep = DANDADAN.map(|rel_path| format!("Chapters/Tachidesk/{rel_path}"));
+    let tree = crate::tests::tempdir("titletree-deep");
+    let deep = DANDADAN.map(|rel_path| format!("Chapters/Titletree/{rel_path}"));
     archives(
         tree.path(),
         &deep.iter().map(String::as_str).collect::<Vec<_>>(),
         2,
     );
-    write_pages(&tree.path().join("Chapters/Tachidesk/thumbnails"), 2);
+    write_pages(&tree.path().join("Chapters/Titletree/thumbnails"), 2);
     archives(
         tree.path(),
         &["Volumes/S/S - v01.cbz", "Volumes/S/S - v02.cbz"],
@@ -482,7 +482,7 @@ fn the_layout_deep_under_a_root_reads_the_same() {
     assert_eq!(entry_of(&conn, "Dandadan"), DANDADAN.map(file_name));
     assert_eq!(entry_title(&conn, "Dandadan"), "Chapters 0.1–1");
     assert_eq!(entry_languages(&conn, "Dandadan"), [Some("en".to_string())]);
-    assert_eq!(report.tachidesk_thumbnails, 1);
+    assert_eq!(report.titletree_thumbnails, 1);
 }
 
 /// Control (no defect): read as the derive tests read a quiet pass, no write
@@ -490,7 +490,7 @@ fn the_layout_deep_under_a_root_reads_the_same() {
 /// a standing fact.
 #[test]
 fn a_second_derive_over_the_layout_writes_nothing() {
-    let tree = crate::tests::tempdir("tachidesk-quiet");
+    let tree = crate::tests::tempdir("titletree-quiet");
     archives(tree.path(), &DANDADAN, 2);
     write_pages(&tree.path().join("thumbnails"), 2);
     let (library, _root) = derived(tree.path());
@@ -501,7 +501,7 @@ fn a_second_derive_over_the_layout_writes_nothing() {
     let quiet = quiet.expect("derives again");
 
     assert_eq!(
-        (commits, quiet.rekeyed, quiet.tachidesk_thumbnails),
+        (commits, quiet.rekeyed, quiet.titletree_thumbnails),
         (0, 0, 1),
         "{quiet:?}"
     );
@@ -514,7 +514,7 @@ fn a_second_derive_over_the_layout_writes_nothing() {
 /// pass is handed anything, so no directory above the covers, the root's own
 /// entry included, takes their pages as a book's.
 fn covers_alone_are_no_book(above: &str) {
-    let tree = crate::tests::tempdir("tachidesk-covers-alone");
+    let tree = crate::tests::tempdir("titletree-covers-alone");
     let at = tree.path().join(above);
     std::fs::create_dir_all(at.join("mangas").join("S (EN)").join("T")).expect("mkdir");
     write_pages(&at.join("thumbnails"), 2);
@@ -544,7 +544,7 @@ fn covers_alone_are_no_book(above: &str) {
         [],
         "no work, of the covers or of what holds them"
     );
-    assert_eq!(report.tachidesk_thumbnails, 1);
+    assert_eq!(report.titletree_thumbnails, 1);
     assert_eq!(
         (
             scalar(
@@ -569,7 +569,7 @@ fn covers_alone_are_no_book(above: &str) {
 
 #[test]
 fn covers_beside_a_mangas_holding_nothing_readable_make_no_book_of_their_directory() {
-    covers_alone_are_no_book("Tachidesk");
+    covers_alone_are_no_book("Titletree");
 }
 
 #[test]
@@ -582,7 +582,7 @@ fn covers_beside_a_mangas_holding_nothing_readable_make_no_book_of_the_root() {
 /// derive does.
 #[test]
 fn a_layout_chapter_inside_the_covers_is_read_by_no_pass() {
-    let tree = crate::tests::tempdir("tachidesk-covers-hold-a-chapter");
+    let tree = crate::tests::tempdir("titletree-covers-hold-a-chapter");
     let beside = "mangas/S (EN)/T/Ch.1.cbz";
     archives(
         tree.path(),

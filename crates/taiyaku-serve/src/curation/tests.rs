@@ -2174,11 +2174,11 @@ async fn no_curation_route_stalls_the_runtime() {
 
 /// The English volumes: edition key, kind and language.
 const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
-/// An English fan translation.
+/// An English alt translation.
 const FAN: (&str, &str, &str) = ("fan", "fan", "en");
-/// The Japanese raws.
+/// The Japanese editions.
 const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
-/// A Korean scanlation.
+/// A Korean alt translation.
 const KOREAN_SCANS: (&str, &str, &str) = ("ko", "fan", "ko");
 
 const OSHI: &str = "Oshi/v01/Oshi v01.cbz";
@@ -2575,9 +2575,13 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
         ]
     );
 
-    let (hosts, raws) = (slug(&t.state, host), slug(&t.state, freed));
+    let (hosts, originals) = (slug(&t.state, host), slug(&t.state, freed));
     let kept = |id: i64, series: &str, slug: &str| serde_json::json!({ "kind": "volume", "id": id, "split": official_raw, "series": series, "volume": 1.0, "volume_end": null, "slug": slug });
-    let raw_panel = get_json(&t.router, &format!("/api/library/works/{raws}/curation")).await;
+    let raw_panel = get_json(
+        &t.router,
+        &format!("/api/library/works/{originals}/curation"),
+    )
+    .await;
     assert_eq!(
         raw_panel["kept_apart"],
         serde_json::json!([
@@ -2590,8 +2594,8 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
     assert_eq!(
         host_panel["kept_apart"],
         serde_json::json!([
-            kept(official_raw, "Oshinoko", &raws),
-            kept(fan_raw, "Oshinoko", &raws)
+            kept(official_raw, "Oshinoko", &originals),
+            kept(fan_raw, "Oshinoko", &originals)
         ]),
         "{host_panel}"
     );
@@ -3005,7 +3009,7 @@ async fn split_answers_409_while_another_derive_holds_the_lease() {
 /// would be found); the fan's edition of two parts, which no derive marks, so
 /// it is marked here with the pair naming one of them and only its count
 /// refuses it; Oshi v02's English edition, which no pair joined; and the
-/// Korean scanlation, which moved with the raw's group and carries the pair
+/// Korean translation, which moved with the raw's group and carries the pair
 /// that names the raw, not it.
 #[tokio::test]
 async fn a_split_naming_what_the_store_does_not_hold_is_a_404_and_splits_nothing() {
@@ -3144,7 +3148,7 @@ async fn a_split_naming_an_edition_its_pair_did_not_join_is_a_404() {
 }
 
 /// A Split splits only what would join the file to its work again. The raw
-/// joins Oshi v01 at 0.95, pairs at 0.7 with the fan edition names put on that
+/// joins Oshi v01 at 0.95, pairs at 0.7 with the alt edition names put on that
 /// work, and at 0.9 with Other v01, which the English key Oshi v01 holds kept
 /// it from joining. Both stay scored, and the raw then joins Other v01.
 #[tokio::test]
@@ -3186,7 +3190,7 @@ async fn a_split_leaves_a_pair_under_the_bar_and_a_pair_with_another_work_scored
             ],
             vec![keyed("en", None)],
         ),
-        "the fixture: the raw joined Oshi v01, where names put the fan edition, \
+        "the fixture: the raw joined Oshi v01, where names put the alt edition, \
          and Other v01 holds only its own"
     );
 
@@ -5606,7 +5610,7 @@ async fn splitting_a_chapter_match_returns_chapter_and_copy_follower_to_entry_an
     let fan_ed = curation["editions"]
         .as_array()
         .and_then(|eds| eds.iter().find(|ed| ed["key"] == "fan"))
-        .expect("fan edition on vol 1");
+        .expect("alt edition on vol 1");
     assert_eq!(
         fan_ed["chapters"][0]["placement"],
         serde_json::json!({ "kind": "copy_anchor", "pair_id": p_a, "c": 0.95 }),
@@ -5777,7 +5781,7 @@ async fn putting_a_chapter_in_a_volume_derives_at_once_and_undo_returns_it() {
     let fan_ed = vol2_curation["editions"]
         .as_array()
         .and_then(|eds| eds.iter().find(|ed| ed["key"] == "fan"))
-        .expect("fan edition on vol 2");
+        .expect("alt edition on vol 2");
     assert_eq!(
         fan_ed["chapters"][0]["placement"],
         serde_json::json!({ "kind": "hand", "series": "Oshi", "volume": 2.0 })

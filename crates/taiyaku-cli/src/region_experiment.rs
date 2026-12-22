@@ -94,7 +94,7 @@ use crate::detect::{self, Block, Bounds};
 use crate::fingerprint::decode_luma;
 
 /// The nine editions `docs/notes.md`'s survey reports on, paired with the axis
-/// a healthy detector should find there — vertical for the Japanese raws,
+/// a healthy detector should find there — vertical for the Japanese editions,
 /// horizontal for the translated editions. Named rather than globbed; see the
 /// module header for why. The axis is carried purely so a wrong one can be
 /// *named* as such in the per-page table below — nothing here is graded
@@ -306,7 +306,7 @@ struct PageDiag {
     /// **Not what any block is stamped with.** The smear is a union of both
     /// axes, so the axis a `Region` carries is `SurvivorDiag::axis`, per block.
     /// This is worth printing — it is the page-level reading direction, and a
-    /// Japanese raw whose page-wide answer is horizontal is still saying
+    /// Japanese edition whose page-wide answer is horizontal is still saying
     /// something — but it is a summary of the page, not a claim about a region
     /// on it.
     axis: Option<Axis>,

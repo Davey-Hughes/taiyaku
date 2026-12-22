@@ -136,7 +136,7 @@ panel under the row; in `on-select` a card pointed at or focused opens it;
 row in `docs/status.md`.*
 
 **What the page must show that a Komga series page cannot.** Go-Toubun is 14
-volumes in `Manga`, 14 in `Manga (RAW)`, a fan chapter release — and **only
+volumes in `Manga`, 14 in `Manga (RAW)`, an alt chapter release — and **only
 volumes 1, 3 and 8 are actually aligned**. A series page that lists volumes and
 editions without saying which are aligned is a Komga screen with extra badges.
 So: an alignment mark on the cover (`⇄ 3`), the verdict and paired count in the
@@ -548,7 +548,7 @@ series on the home grid, 111 volumes for the largest series, both measured on
 2026-08-14. Covers get `loading="lazy"`, which is free.
 
 **The number that would change this is not the series count.** It is a
-chapter-organised edition — `Sousou no Frieren - Fan Translated` is 146 files,
+chapter-organised edition — `Sousou no Frieren - Alt Translated` is 146 files,
 and a future library of several thousand series is plausible. Virtualisation is
 deferred until a real library produces a figure that needs it, and the figure
 should be produced rather than imagined.

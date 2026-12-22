@@ -19,11 +19,11 @@ reader, is the thing worth building.
 Two editions of one volume rarely share a page numbering. Sources of drift, in rough
 order of how often they bite:
 
-1. **Release granularity.** Japanese raws are typically volume scans. English releases
-   are frequently per-chapter, assembled from magazine serialisation. One volume file
-   may correspond to seven chapter files.
-2. **Inserted pages.** Credit pages, scanlator notes, translator's notes, ads. Present
-   on one side only, and usually not at the start.
+1. **Release granularity.** Japanese editions are typically volume scans. English
+   releases are frequently per-chapter, assembled from magazine serialisation. One
+   volume file may correspond to seven chapter files.
+2. **Inserted pages.** Credit pages, a translation group's own notes, translator's
+   notes, ads. Present on one side only, and usually not at the start.
 3. **Spread handling.** A double-page spread joined into one wide image in one edition
    and split into two portrait pages in the other.
 4. **Colour inserts.** Present in the raw, dropped or greyscaled in the release.
@@ -213,7 +213,7 @@ the primary development corpus. Measured page counts for volume 1:
 | Raw, full colour | 195 |
 | English official, monochrome | 187 |
 | English official, Full Colour Edition | 199 |
-| English fan translation, per chapter | c000–c004 sum to 199 |
+| English alt translation, per chapter | c000–c004 sum to 199 |
 
 This yields a test matrix that isolates one variable at a time:
 

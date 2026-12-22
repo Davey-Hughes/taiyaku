@@ -13,13 +13,14 @@ say so; others go on with what they found. `fingerprint_and_lookup` fails
 only when no member could be read, so a run over the unaliased library would
 fingerprint 1,802 of 1,905 members and record the result as a measurement.
 
-Neither side can change to match the other: the library keeps its own names,
-and the data keeps its aliases.
+The library keeps its own names, so a run needs a way to read it under the
+committed paths.
 
 ## Goals
 
 - A run reads the library under the committed, aliased paths, with no name
-  the map replaces in the repository and none in what the run writes.
+  from the local map's `find` column in the repository or in what the run
+  writes.
 - A run pointed at anything but such a view refuses before it reads, and says
   why.
 - Nothing changes for CI and the ordinary tests: they set none of these
@@ -37,8 +38,8 @@ and the data keeps its aliases.
 
 ## Anti-goals
 
-- Local configuration (the alias table, the names it replaces, a home path)
-  committed in code, tests, docs or a run's output.
+- Local configuration (the alias table, a name from its `find` column, a home
+  path) committed in code, tests, docs or a run's output.
 - A view that maps a name differently from the committed paths, so that a run
   silently reads the wrong file or misses one.
 
@@ -82,7 +83,7 @@ Names are aliased by the rule the committed paths follow: exact case, one scan
 from the left, and at each place the longest find that matches. The builder
 applies this to each name on its own. Two names that alias to one refuse the
 build. Unit tests pin the rule on invented names, including overlapping finds;
-no test or fixture uses a name from the local table.
+no test or fixture uses a name from the map's `find` column.
 
 When the tree is built, the builder checks every path the committed data
 names (the manifest, the three member lists, the print rows, the NAS sample,
@@ -115,12 +116,11 @@ naming the filesystem it reads from, through the view, not the view's own.
    files need.
 2. Build a view of the test library and of every root a pending run needs;
    rebuild after the library changes.
-3. The local evidence directories of the match experiment hold unaliased
-   names. Move each original to a local backup, and put a copy aliased by the
-   same rule in its place. The seven pinned score files must then match their
-   committed digests.
-4. Give the one corpus directory the code names by an alias that name, then
-   run the gate with `TAIYAKU_CORPUS` set.
+3. Give the match experiment's local evidence directories the same aliases,
+   by the same rule, and keep each original in a local backup. The seven
+   pinned score files must match their committed digests.
+4. Give the one corpus directory that the code names the name the code uses,
+   then run the gate with `TAIYAKU_CORPUS` set.
 
 ## How we know it works
 

@@ -2336,9 +2336,9 @@ fn duplicates_flags_a_file_that_is_not_the_volume_it_claims() {
     );
 }
 
-/// Base selection against a reference edition: four Chainsaw Man raws against
-/// the English release. `src-b` holds 199 images to the others' 198 and wins on
-/// content.
+/// Base selection against a reference edition: four Japanese scans of Chainsaw
+/// Man against the English release. `src-b` holds 199 images to the others' 198 and
+/// wins on content.
 ///
 /// Not asserted: which of the two 198-image scans pair as an identity cluster.
 /// `notes.md` says two of the three are the same pagination, and the 198-image

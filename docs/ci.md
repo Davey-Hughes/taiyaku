@@ -1863,16 +1863,15 @@ base or a readable budget.
 
 ## The names-and-paths check
 
-**The forge mirrors every branch to a public copy**, so the names of source sites,
-scanlation groups and machines, real home paths and tailnet hosts must stay out of
-the files, the commits and the pull requests' text, which becomes the commit
-message on `main`. `scripts/check-names-and-paths.mjs` looks for them, in
-`names-and-paths.yml` and in `scripts/check-all.sh` after the comment guard. Both run
-the scripts' own tests first.
+**The forge mirrors every branch to a public copy**, so names from a local list, real
+home paths and tailnet hosts must stay out of the files, the commits and the pull
+requests' text, which becomes the commit message on `main`.
+`scripts/check-names-and-paths.mjs` looks for them, in `names-and-paths.yml` and in
+`scripts/check-all.sh` after the comment guard. Both run the scripts' own tests first.
 
 **The names come from a list that is a secret.** Committing it would publish what it
-keeps out, and so would committing hashes: anyone can hash a public list of manga
-sites and see which ones match. CI reads it from the forge secret `NAME_LIST`, and a
+keeps out, and so would committing hashes: anyone can hash a public list of names
+and see which ones match. CI reads it from the forge secret `NAME_LIST`, and a
 local run from the file that `TAIYAKU_NAME_LIST` points at. No output quotes a match,
 since a log would spread it. A line gives the place, the kind of hit and, where the
 name has one, the alias to write instead.

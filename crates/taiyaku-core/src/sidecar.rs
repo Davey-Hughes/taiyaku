@@ -215,7 +215,7 @@ pub struct Edition {
     #[serde(default)]
     pub spreads: Vec<u32>,
     /// Indices, in the flattened page sequence, of pages a reader can keep out
-    /// of the reading flow — a scanlation group's donation cards and staff
+    /// of the reading flow — a translation group's donation cards and staff
     /// credits.
     ///
     /// Page indices, like `spreads`, and not slots: both describe the page
@@ -619,7 +619,7 @@ impl std::fmt::Display for NotCorrected {
 /// Where a slot falls in a chapter-organised edition.
 ///
 /// `path` is the member's path as the sidecar records it, offered as a label.
-/// Nothing here parses it: a fan release's `c000.cbz` may or may not be
+/// Nothing here parses it: an alt release's `c000.cbz` may or may not be
 /// chapter zero, and inferring a chapter number from a filename is precisely
 /// what `Sidecar::chapter_at` exists to avoid — `notes.md` records series
 /// where the declared names are wrong and the content-derived answer is right.
@@ -630,8 +630,8 @@ pub struct ChapterAt {
     /// How many members that edition has.
     pub of: usize,
     /// The member's path exactly as the sidecar records it, offered as a
-    /// label. Nothing parses it: a fan group's `c000.cbz` may or may not be
-    /// chapter zero.
+    /// label. Nothing parses it: a translation group's `c000.cbz` may or may
+    /// not be chapter zero.
     pub path: String,
 }
 

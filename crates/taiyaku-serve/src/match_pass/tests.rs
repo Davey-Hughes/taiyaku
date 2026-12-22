@@ -1269,12 +1269,12 @@ fn stored_under_the_first_print(conn: &Connection, pair: &(String, String), v: f
 }
 
 /// A join holds through a new print (the owner's ruling): two English volumes
-/// and two raws of library `Manga`, each in a series of its own. The second
-/// raw, a pool of its own, was joined to the second English volume (D's
+/// and two originals of library `Manga`, each in a series of its own. The
+/// second raw, a pool of its own, was joined to the second English volume (D's
 /// prints) by a pair of the first print at 0.95; this print scores the two
 /// under the floor. The first raw carries B's prints and the first English
-/// volume A's, so the pass stores their pair at the bar and derives. The
-/// joined pair's row, its edition's join and that edition's work all stand.
+/// volume A's, so the pass stores their pair at the bar and derives. The joined
+/// pair's row, its edition's join and that edition's work all stand.
 #[test]
 fn a_joined_pair_that_scores_under_the_floor_again_stays_joined() {
     let fixture = Fixture::new("match-pass-joined-under-floor");
@@ -4650,8 +4650,8 @@ const KAGUYA_EN_V05: &str = "Kaguya/Kaguya v05.cbz";
 /// apart, beside [`KAGUYA_EN_V05`] in `Volumes`, scanned with the switch for
 /// each copy an edition off. A first pass pairs A with B and with the English
 /// volume, and its derive joins the two spellings onto the English volume's
-/// work under one key, so the two raws become one set and neither raw's mark
-/// holds. Answers the store and each file's digest by its path.
+/// work under one key, so the two originals become one set and neither raw's
+/// mark holds. Answers the store and each file's digest by its path.
 fn two_spellings_beside_a_translation(
     fixture: &Fixture,
 ) -> (Arc<Library>, BTreeMap<String, String>) {
@@ -5523,10 +5523,12 @@ const QUX_V01: &str = "Qux/Qux v01.cbz";
 /// Two raw volumes of two series, `Foo v01` and `Qux v01`, 4 bits apart,
 /// beside `Foo`'s English translation, 1 bit from it, and a French edition 1
 /// bit from `Qux`: each raw's votes go to its own neighbour, so no lookup
-/// scores the two raws together, nor a raw with the other's neighbour, until
-/// a rule makes them copies of one volume. Answers the store and each file's
-/// digest by its path.
-fn two_raws_a_rule_makes_copies(fixture: &Fixture) -> (Arc<Library>, BTreeMap<String, String>) {
+/// scores the two originals together, nor a raw with the other's neighbour,
+/// until a rule makes them copies of one volume. Answers the store and each
+/// file's digest by its path.
+fn two_originals_a_rule_makes_copies(
+    fixture: &Fixture,
+) -> (Arc<Library>, BTreeMap<String, String>) {
     let art = pool(20_000);
     let ordinary = |hashes: Vec<PageHash>| hashes.into_iter().map(page).collect::<Vec<_>>();
     scanned_with_prints(
@@ -5567,8 +5569,8 @@ fn qux_filed_as_foo(library: &Library) {
     derive::derive(&conn).expect("derives the rule");
 }
 
-/// The pairs [`two_raws_a_rule_makes_copies`] ends with once the rule has
-/// made the raws copies, as [`matching_left`] names them: every two files
+/// The pairs [`two_originals_a_rule_makes_copies`] ends with once the rule has
+/// made the originals copies, as [`matching_left`] names them: every two files
 /// but the translation and the French edition.
 fn the_rule_pairs() -> Vec<String> {
     [
@@ -5591,14 +5593,14 @@ fn the_rule_pairs() -> Vec<String> {
 #[test]
 fn copies_a_rule_makes_after_their_lookups_are_paired_as_when_the_rule_came_first() {
     let control_fixture = Fixture::new("match-pass-rule-first");
-    let (control, control_paths) = two_raws_a_rule_makes_copies(&control_fixture);
+    let (control, control_paths) = two_originals_a_rule_makes_copies(&control_fixture);
     let control_state =
         test_support::with_a_match_pass(Arc::clone(&control), &control_fixture, polling());
     qux_filed_as_foo(&control);
     each_copy_made_an_edition(&control);
     kicked(&control_state);
     let fixture = Fixture::new("match-pass-rule-later");
-    let (library, paths) = two_raws_a_rule_makes_copies(&fixture);
+    let (library, paths) = two_originals_a_rule_makes_copies(&fixture);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let settings = PassSettings {
         after_lookup: Some(noting_digests(&seen)),
@@ -5625,7 +5627,7 @@ fn copies_a_rule_makes_after_their_lookups_are_paired_as_when_the_rule_came_firs
     assert_eq!(
         again,
         in_order([&paths[COPY_V01], &paths[QUX_V01]]),
-        "the two raws looked up again, and no other file"
+        "the two originals looked up again, and no other file"
     );
     assert_eq!(
         matching_left(&library, &paths).0,
@@ -5683,19 +5685,19 @@ fn marks_by_path(
 
 /// As [`copies_a_rule_makes_after_their_lookups_are_paired_as_when_the_rule_came_first`],
 /// with the switch on before the first pass: the pass after the rule looks
-/// the two raws up again, and the store ends with the rule-first history's
+/// the two originals up again, and the store ends with the rule-first history's
 /// pairs, marks and library.
 #[test]
 fn copies_a_rule_makes_with_the_switch_on_are_paired_as_when_the_rule_came_first() {
     let control_fixture = Fixture::new("match-pass-switch-rule-first");
-    let (control, control_paths) = two_raws_a_rule_makes_copies(&control_fixture);
+    let (control, control_paths) = two_originals_a_rule_makes_copies(&control_fixture);
     let control_state =
         test_support::with_a_match_pass(Arc::clone(&control), &control_fixture, polling());
     qux_filed_as_foo(&control);
     each_copy_made_an_edition(&control);
     kicked(&control_state);
     let fixture = Fixture::new("match-pass-switch-then-rule");
-    let (library, paths) = two_raws_a_rule_makes_copies(&fixture);
+    let (library, paths) = two_originals_a_rule_makes_copies(&fixture);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let settings = PassSettings {
         after_lookup: Some(noting_digests(&seen)),
@@ -5722,7 +5724,7 @@ fn copies_a_rule_makes_with_the_switch_on_are_paired_as_when_the_rule_came_first
     assert_eq!(
         again,
         in_order([&paths[COPY_V01], &paths[QUX_V01]]),
-        "the two raws looked up again, and no other file"
+        "the two originals looked up again, and no other file"
     );
     let (pairs, _, marked) = matching_left(&library, &paths);
     let (control_pairs, _, control_marked) = matching_left(&control, &control_paths);
@@ -5750,7 +5752,7 @@ fn copies_a_rule_makes_with_the_switch_on_are_paired_as_when_the_rule_came_first
 }
 
 /// A rule save starts the pass once its derive commits, as a scan's end
-/// does: with the switch on, a save of the rule that makes the two raws
+/// does: with the switch on, a save of the rule that makes the two originals
 /// copies lists once and looks the two up again, with no Scan, then once
 /// more after the pass's own derive, and each pair is the rule-first
 /// history's. The rules saved again as stored list once
@@ -5759,7 +5761,7 @@ fn copies_a_rule_makes_with_the_switch_on_are_paired_as_when_the_rule_came_first
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rule_save_starts_the_pass_and_one_that_changes_nothing_looks_nothing_up() {
     let fixture = Fixture::new("match-pass-rule-save-starts");
-    let (library, paths) = two_raws_a_rule_makes_copies(&fixture);
+    let (library, paths) = two_originals_a_rule_makes_copies(&fixture);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let listings = Arc::new(AtomicUsize::new(0));
     let settings = PassSettings {
@@ -5826,7 +5828,7 @@ async fn a_rule_save_starts_the_pass_and_one_that_changes_nothing_looks_nothing_
     assert_eq!(
         again,
         in_order([&paths[COPY_V01], &paths[QUX_V01]]),
-        "the save that makes copies: the two raws looked up again, and no other file"
+        "the save that makes copies: the two originals looked up again, and no other file"
     );
     assert_eq!(
         matching_left(&library, &paths).0,

@@ -1,8 +1,8 @@
 //! One work, two sources, chosen per member.
 //!
-//! Stump indexes the English releases; the raws and fan translations taiyaku
-//! aligns them *against* are not in it, and a library of English releases is
-//! what a Stump instance normally is.
+//! Stump indexes the English releases; the originals and alt translations
+//! taiyaku aligns them *against* are not in it, and a library of English
+//! releases is what a Stump instance normally is.
 //!
 //! So a source that answered for a whole work would answer for no work here.
 //! Routing per member is what makes taiyaku run beside Stump rather than

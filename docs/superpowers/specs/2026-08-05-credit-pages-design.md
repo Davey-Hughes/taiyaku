@@ -1,10 +1,10 @@
-# Skipping scanlation credit pages — design
+# Skipping translation credit pages — design
 
 **Status: designed, not built. Revised 2026-08-05 after a prototype run against
 the corpus contradicted three of its claims.** Settled in brainstorming on
 2026-08-05. This builds §4 of [`../../status.md`](../../status.md), "Skipping
-scanlation credit pages", on the measurement recorded in
-[`../../notes.md`](../../notes.md) under "Scanlation credit pages are already
+translation credit pages", on the measurement recorded in
+[`../../notes.md`](../../notes.md) under "Translation credit pages are already
 visible in the alignment".
 
 Every figure quoted below is measured. Where this document expects a result it
@@ -56,7 +56,7 @@ A survey fixes it, and the design says what happens if no value fits.
 
 A reader setting that keeps donation pleas, credits cards and recruitment ads
 out of the reading flow and puts them in a section that can be opened
-deliberately. Not deleted and not hidden: a scanlation group's credit is what it
+deliberately. Not deleted and not hidden: a translation group's credit is what it
 asked for in exchange for the work, and a reader that silently discarded it
 would be taking a side.
 
@@ -75,7 +75,7 @@ Out of scope, deliberately: **a reader cannot tag or untag a page.** See
 ## The evidence, measured
 
 Reading `corpus/gotoubun-v01`'s `raw-mono → en-fan` alignment and asking which
-of the fan edition's 240 slots no run mentions gives 50 slots. **Split at member
+of the alt edition's 240 slots no run mentions gives 50 slots. **Split at member
 boundaries** — which the first draft did not do, and which is what makes the
 geometry mean anything — they are six groups. Page indices are zero-based:
 
@@ -108,7 +108,7 @@ end of its member *and* it is 42 pages long.
 
 **What the rule cannot see is the problem.** `c000` local 43 — the edition's page
 43 — is a credits page for a **different group**, `PRESENTED BY: umberfenscans +
-BELQO SCAN` over five staff names, where the pleas are `lumbertrellis`. One fan
+BELQO SCAN` over five staff names, where the pleas are `lumbertrellis`. One alt
 edition mixes releases from at least two groups. The solver **paired** that page,
 so it never enters the unpaired set and no amount of shape analysis reaches it.
 Precision on this volume is 4/4; recall is at best 4/5, and only 12 of 235 pages
@@ -218,7 +218,7 @@ checked by reproducing all five of its rows from the shipped sidecar. The draft
 guessed it was one-based because its lowest value is 1; the real reason is that
 page 0 is *paired*.
 
-The trap that is real is page against slot. `notes.md`'s prose says "the fan
+The trap that is real is page against slot. `notes.md`'s prose says "the alt
 edition's 235 slots" and the edition has 240 — 235 pages plus five edition-level
 spreads. The unpaired figure of 50 is the same either way here, purely because no
 spread falls inside an unpaired region, so this volume **cannot** catch a
@@ -346,7 +346,7 @@ field.
 
 "Unpaired" is unpaired *against something*. Where the named edition is a spoke,
 the counterpart is the hub it stores an edge to, which is the real case:
-scanlation credits live in fan editions and fan editions are spokes.
+translation groups' credits live in alt editions, and alt editions are spokes.
 
 Where the named edition is the hub, there is no single edge, and the command
 refuses until `--against` names a spoke rather than silently picking the first.
@@ -504,7 +504,7 @@ measurement rather than in the suite.
 ## Risks, named
 
 1. **Three groups is not the population, and one volume is the whole basis.**
-   Every number in this document comes from Go-Toubun v01's fan edition, of which
+   Every number in this document comes from Go-Toubun v01's alt edition, of which
    12 pages out of 235 have been looked at. Two groups appear in that one edition
    and a third is in Kaguya. The design's answer is that the bound is a
    measurement with a stated sample size, not a constant, and that the survey
@@ -544,7 +544,7 @@ Roughly in order, each a landable step:
    tests — including the spread-inside-a-run fixture risk 5 names.
 3. `taiyaku-cli/src/credits.rs`: the dhash recurrence pass, reported only.
 4. `main.rs::credits`: the command, its refusals, and the argument-rule wiring.
-5. `scripts/credit-survey.sh` and the survey run over both fan editions — **the
+5. `scripts/credit-survey.sh` and the survey run over both alt editions — **the
    bound is chosen here and the two corpus checks are written against what it
    measures**, not before.
 6. `taiyaku-wasm` and `resolver.ts`: `credits(edition)`.

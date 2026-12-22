@@ -86,8 +86,8 @@
 //!   for a lone book. It reads no `match_on` string; it counts as a capture and
 //!   as a directory-reading rule for O89, so a qualifier its directory carries
 //!   survives a filename capture.
-//! - [`RuleKind::BuiltinTachidesk`] — Tachidesk's download layout,
-//!   `mangas/<source (LANG)>/<title>/<chapter>` ([`tachidesk`]), read from the
+//! - [`RuleKind::BuiltinTitletree`] — Titletree's download layout,
+//!   `mangas/<source (LANG)>/<title>/<chapter>` ([`titletree`]), read from the
 //!   whole `rel_path` whatever `match_on` names. The title is the series,
 //!   counted as a capture and as directory-reading as the directory rule's is;
 //!   every file is a chapter ([`Resolved::is_chapter`]); and `LANG` gives the
@@ -185,7 +185,33 @@ pub enum RuleKind {
     BuiltinVolume,
     BuiltinChapter,
     BuiltinSeries,
-    BuiltinTachidesk,
+    BuiltinTitletree,
+}
+
+impl RuleKind {
+    /// Every kind. [`FromStr`] reads the names of these and no others, and
+    /// its refusal lists the same ones, so what it says to write is always
+    /// what it takes.
+    const ALL: [Self; 6] = [
+        Self::Prefix,
+        Self::Regex,
+        Self::BuiltinVolume,
+        Self::BuiltinChapter,
+        Self::BuiltinSeries,
+        Self::BuiltinTitletree,
+    ];
+
+    /// The value the `rule.kind` column holds for this kind.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prefix => "prefix",
+            Self::Regex => "regex",
+            Self::BuiltinVolume => "builtin-volume",
+            Self::BuiltinChapter => "builtin-chapter",
+            Self::BuiltinSeries => "builtin-series",
+            Self::BuiltinTitletree => "builtin-titletree",
+        }
+    }
 }
 
 impl FromStr for RuleKind {
@@ -193,34 +219,27 @@ impl FromStr for RuleKind {
 
     /// # Errors
     ///
-    /// Returns an error naming `s` if it is none of the six values the
-    /// `rule.kind` column holds.
+    /// Returns an error naming `s` and every kind there is, if `s` is none of
+    /// the six values the `rule.kind` column holds. A person with a rules file
+    /// from another build has only this message to correct it by.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "prefix" => Ok(Self::Prefix),
-            "regex" => Ok(Self::Regex),
-            "builtin-volume" => Ok(Self::BuiltinVolume),
-            "builtin-chapter" => Ok(Self::BuiltinChapter),
-            "builtin-series" => Ok(Self::BuiltinSeries),
-            "builtin-tachidesk" => Ok(Self::BuiltinTachidesk),
-            other => Err(format!("unknown rule kind {other:?}")),
-        }
+        (Self::ALL.into_iter())
+            .find(|kind| kind.name() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown rule kind {s:?}: this build reads {}",
+                    Self::ALL.map(Self::name).join(", ")
+                )
+            })
     }
 }
 
 impl std::fmt::Display for RuleKind {
-    /// The exact inverse of [`FromStr::from_str`] above, kept beside it so
-    /// the two cannot drift — [`replace_all`] writes this back to the same
-    /// `rule.kind` column [`read`] parses it from.
+    /// The exact inverse of [`FromStr::from_str`] above, both through
+    /// [`RuleKind::name`] so the two cannot drift — [`replace_all`] writes
+    /// this back to the same `rule.kind` column [`read`] parses it from.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Prefix => "prefix",
-            Self::Regex => "regex",
-            Self::BuiltinVolume => "builtin-volume",
-            Self::BuiltinChapter => "builtin-chapter",
-            Self::BuiltinSeries => "builtin-series",
-            Self::BuiltinTachidesk => "builtin-tachidesk",
-        })
+        f.write_str(self.name())
     }
 }
 
@@ -338,7 +357,7 @@ impl Resolved {
     }
 
     /// Whether the entry is a chapter: a rule read a chapter number, or the
-    /// layout's rule ([`RuleKind::BuiltinTachidesk`]) read it, where every
+    /// layout's rule ([`RuleKind::BuiltinTitletree`]) read it, where every
     /// file is a chapter whether its name gives a number or not.
     #[must_use]
     pub fn is_chapter(&self) -> bool {
@@ -346,7 +365,7 @@ impl Resolved {
     }
 
     /// The id of the rule that left the entry unread: the layout's, on a
-    /// `thumbnails` directory beside `mangas`, which holds Tachidesk's covers
+    /// `thumbnails` directory beside `mangas`, which holds Titletree's covers
     /// and no book.
     #[must_use]
     pub fn unread_by(&self) -> Option<i64> {
@@ -650,8 +669,8 @@ impl Engine {
                 // The whole path, whatever `match_on` names, as the directory
                 // rule reads the shape: the layout spans four names, more than
                 // `name` or `parent` holds.
-                RuleKind::BuiltinTachidesk => {
-                    if let Some(layout) = tachidesk::chapter(rel_path) {
+                RuleKind::BuiltinTitletree => {
+                    if let Some(layout) = titletree::chapter(rel_path) {
                         resolved.set(Field::Series, rule.id, layout.title.to_owned());
                         resolved.layout_chapter = true;
                         // Every other rule's language wins over the tag: one
@@ -665,7 +684,7 @@ impl Engine {
                             resolved.set(Field::Language, rule.id, language);
                         }
                         (true, None)
-                    } else if let Some(dir) = tachidesk::thumbnails_dir(rel_path)
+                    } else if let Some(dir) = titletree::thumbnails_dir(rel_path)
                         && shape.holds_mangas(dir)
                     {
                         resolved.unread_by = Some(rule.id);
@@ -688,7 +707,7 @@ impl Engine {
             // the store as a capture is, never typed in as a decision.
             let series_from_capture = matches!(
                 rule.kind,
-                RuleKind::BuiltinSeries | RuleKind::BuiltinTachidesk
+                RuleKind::BuiltinSeries | RuleKind::BuiltinTitletree
             ) || captures.as_ref().and_then(captured_series).is_some();
             if let Some(caps) = captures {
                 apply_captures(rule, &caps, &mut resolved);
@@ -708,7 +727,7 @@ impl Engine {
         self.read_chapter_after_title(rel_path, series_was_captured, &mut resolved);
         // O89: restore a qualifier a capture discarded.
         //
-        // The directory rule (or seeded rule 1) reads `[Oshi no Ko] - Fan
+        // The directory rule (or seeded rule 1) reads `[Oshi no Ko] - Alt
         // Translated` from the directory; seeded rule 4, the next rule to set
         // a series, captures `[Oshi no Ko]` from the filename. Only a *captured* series is reconciled — a literal
         // `set_series` is a decision and keeps its value — and only when the
@@ -809,7 +828,7 @@ impl Engine {
 fn reads_the_directory(rule: &Rule) -> bool {
     matches!(
         rule.kind,
-        RuleKind::BuiltinSeries | RuleKind::BuiltinTachidesk
+        RuleKind::BuiltinSeries | RuleKind::BuiltinTitletree
     ) || matches!(rule.match_on, MatchOn::Path | MatchOn::Parent)
 }
 
@@ -1021,7 +1040,7 @@ fn match_target(match_on: MatchOn, rel_path: &str) -> &str {
 /// not a qualified one: `One Piecey` is not `One Piece` with something added.
 const QUALIFIER_SEPARATORS: [char; 5] = [' ', '-', '_', '(', '['];
 
-/// Whether `directory` is `captured` plus a qualifier — `[Oshi no Ko] - Fan
+/// Whether `directory` is `captured` plus a qualifier — `[Oshi no Ko] - Alt
 /// Translated` against `[Oshi no Ko]`, or `Death Note (Colored Cabinet)`
 /// against `Death Note`.
 ///
@@ -1172,7 +1191,7 @@ pub(crate) fn fields_settable_by(rule: &Rule) -> std::collections::BTreeSet<Fiel
         RuleKind::BuiltinSeries => {
             fields.insert(Field::Series);
         }
-        RuleKind::BuiltinTachidesk => {
+        RuleKind::BuiltinTitletree => {
             fields.insert(Field::Series);
             fields.insert(Field::Language);
         }
@@ -1913,7 +1932,7 @@ pub fn import_json(conn: &Connection, json: &str) -> Result<Vec<i64>, String> {
 }
 
 pub mod shape;
-pub(crate) mod tachidesk;
+pub(crate) mod titletree;
 
 #[cfg(test)]
 mod tests;

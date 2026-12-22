@@ -5,11 +5,11 @@ Date: 2026-11-15. Status: approved by the owner 2026-11-16.
 ## Why
 
 The owner keeps two kinds of manga in Komga that taiyaku cannot take yet:
-`Manga/Chapters` (loose chapter files, fan translations and chapters newer than
+`Manga/Chapters` (loose chapter files, alt translations and chapters newer than
 the latest volume) and `Manga/Raw` (Japanese scans, many of them folders of
 images with duplicate copies and range packs). The goal is to move both off
 Komga onto the NAS taiyaku, with each series showing its English volumes and the
-raw and fan editions beside them.
+raw and alt editions beside them.
 
 Today the scanner matches files by name and rules only
 (`crates/taiyaku-library/src/derive.rs`, the seeded rules in
@@ -58,7 +58,7 @@ fingerprints and writes no `alignment` rows (`derive.rs:1692-1700`).
 
 - A raw volume joins the English work it matches, as an edition, whatever its
   folder or file is called.
-- Fan chapters that cover existing volumes become a fan edition of each volume
+- Alt chapters that cover existing volumes become an alt edition of each volume
   they cover, holding the chapters that alignment places in it, in order.
 - Chapters past the last volume form the "latest chapters" item (ruling 3).
 - Two copies of one volume under one edition key stop being joined end to end
@@ -78,7 +78,7 @@ fingerprints and writes no `alignment` rows (`derive.rs:1692-1700`).
   needs alignment across works, which the store has no shape for
   (`alignment` rows sit inside one work, `001_initial.sql:101`). Follow-up.
 - Credit-page detection. Credit pages stay unpaired gaps, as today; the paused
-  frontier decision (`docs/notes.md`, "Fourteen fan editions…") is not reopened.
+  frontier decision (`docs/notes.md`, "Fourteen alt editions…") is not reopened.
 - Matching by name similarity (romanisation, hyphens). Content replaces it; the
   names only break ties between content candidates.
 
@@ -199,7 +199,7 @@ start as suggestions only, and volume matches go automatic alone.
   last English one, chapters past them) go to that series too, instead of the
   series their own names give. Without this, `Raw/[Oshi no Ko]`'s files named
   `Oshinoko vNN` past the English v12 would stay in a series `Oshinoko`, and
-  the fan chapters matching them with it. Where a directory's matches point at
+  the alt chapters matching them with it. Where a directory's matches point at
   more than one series, the one most of its members match wins; a tie raises a
   suggestion instead.
 - **When content has nothing** (my call). A directory none of whose members
@@ -270,7 +270,7 @@ Several PRs, each through the usual plan and review:
    wrong ones (volume N↔N±1, chapter↔the neighbouring volume, other series),
    and the library-wide lookup's vote margins. Write the decision rule down
    before running it (as the credit survey did,
-   `docs/notes.md`, "Fourteen fan editions…"). Time fingerprinting on the NAS in
+   `docs/notes.md`, "Fourteen alt editions…"). Time fingerprinting on the NAS in
    a release build. Result: the score, the bar, and whether chapters can go
    automatic.
 2. **Fingerprints in the server** (Design §1): the job, storage, progress,

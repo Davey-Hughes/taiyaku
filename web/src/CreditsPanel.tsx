@@ -53,7 +53,7 @@ export interface CreditsPanelProps {
 }
 
 /**
- * The pages a scanlation group asked for in exchange for the work, gathered in
+ * The pages a translation group asked for in exchange for the work, gathered in
  * one place.
  *
  * **Set aside, never hidden.** `modules/credits.ts` is normative: a group's
@@ -73,7 +73,7 @@ export interface CreditsPanelProps {
  * The empty case is a sentence rather than an empty box, following
  * `chapterLine`'s rule that "an empty readout reads as a bug, a labelled one
  * reads as a fact about this particular work". It is the common case: a raw
- * edition has no scanlation credits at all.
+ * edition has no translation credits at all.
  */
 export function CreditsPanel({
   visible,

@@ -267,7 +267,7 @@ Lane D; no dependency. Split from Task 5 so the read itself is a task of its own
 // taiyaku_read
 pub fn member_unread_entries(path: &Path) -> Result<Vec<String>, String>;
 // every file entry that is neither a page nor a companion: ComicInfo.xml (any case), __MACOSX/ entries and
-// dot-files are companions, and so is any entry of a non-image type (txt nfo url sfv md5 sha1 xml json htm html md rtf ini db ds_store, any case, any depth: ComicInfo.xml, Thumbs.db, desktop.ini, credits files), ruled in Task 5a so an ordinary scanlation archive is not partial and re-read every deploy; a .jxl or .heic page, an unknown type, an encrypted or undecodable-method entry are not
+// dot-files are companions, and so is any entry of a non-image type (txt nfo url sfv md5 sha1 xml json htm html md rtf ini db ds_store, any case, any depth: ComicInfo.xml, Thumbs.db, desktop.ini, credits files), ruled in Task 5a so an ordinary translation archive is not partial and re-read every deploy; a .jxl or .heic page, an unknown type, an encrypted or undecodable-method entry are not
 
 // taiyaku_serve::about
 pub(crate) fn build_stamp(label: &BuildLabel) -> Option<String>;   // commit, "<commit>-dirty" when marked, None without one

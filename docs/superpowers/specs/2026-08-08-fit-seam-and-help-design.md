@@ -16,7 +16,7 @@ All three came from reading the corpus rather than from a review, which is the
 pattern `notes.md` keeps recording: **the browser is where the reader's own
 defects surface, and no amount of unit testing substitutes.**
 
-1. "The Japanese raw editions have large gaps and don't fill the page." Not the
+1. "The Japanese editions have large gaps and don't fill the page." Not the
    images and not the aspect difference — measured, §1.
 2. "Remove the gap between the images in the two-page reader."
 3. "Document somewhere what all the keybinds are."

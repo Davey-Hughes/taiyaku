@@ -12,8 +12,8 @@
  *
  * **A form and not a button, because the answer leaves fields undecided.**
  * "Yes, `Full Color Edition` is an edition of Go-Toubun" says nothing about
- * what that edition should be *called*, whether it is an official or a fan
- * edition, or what language it is in. `offered_rule` guesses the first two
+ * what that edition should be *called*, what kind of edition it is, or what
+ * language it is in. `offered_rule` guesses the first two
  * from the suffix that made the proposal and never guesses the third; each is
  * offered here so a person can correct it before it is written.
  *
@@ -111,6 +111,7 @@ import {
 import {
   acceptProposal,
   consequence,
+  editionKindLabel,
   THE_FOLD,
   type Resolution,
   refusals,
@@ -129,7 +130,7 @@ import { useRecordAcceptance } from './shell'
  *
  * The enum also holds the builtin kinds, which take no pattern: two read a
  * number out of a filename, `builtin-series` reads a series from the root's
- * shape, and `builtin-tachidesk` reads Tachidesk's download layout from the
+ * shape, and `builtin-titletree` reads Titletree's download layout from the
  * path. None answers "this directory is that series".
  */
 const MATCH_KINDS = ['prefix', 'regex']
@@ -379,7 +380,7 @@ export function AcceptForm({
           >
             {including(EDITION_KINDS, editionKind).map((kind) => (
               <option key={kind} value={kind}>
-                {kind === '' ? '(not set)' : kind}
+                {kind === '' ? '(not set)' : editionKindLabel(kind)}
               </option>
             ))}
           </select>

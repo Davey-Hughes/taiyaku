@@ -1,4 +1,4 @@
-//! An adjudicated fan edition: its unpaired-run structure, and a person's
+//! An adjudicated alt edition: its unpaired-run structure, and a person's
 //! verdict on what each candidate turned out to be.
 //!
 //! **The verdicts are not this crate's output.** Every one was earned by

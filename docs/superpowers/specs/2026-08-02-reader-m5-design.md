@@ -466,7 +466,7 @@ Four lines, appearing with the filmstrip.
 3. **Chapter** — a new `taiyaku-core` function, derived from the alignment
    rather than from filenames. `notes.md` already specifies this for AniList
    sync and records that it beats declared metadata on real material: Go-Toubun
-   volume 1 is c001–c005 *plus* c005.5, and Kaguya's fan release labels two
+   volume 1 is c001–c005 *plus* c005.5, and Kaguya's alt release labels two
    files `v1` and is wrong both times. The readouts are its first consumer.
    **Where the work holds no chapter-organised edition, it says so rather than
    guessing** — which is most works, so the empty case is the common one and

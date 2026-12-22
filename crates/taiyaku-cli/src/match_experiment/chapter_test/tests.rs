@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use taiyaku_core::PageHash;
@@ -16,11 +16,12 @@ use super::super::print_test::freeze::frozen_print;
 use super::super::rule::{GAP, MIN_CHAPTER_SLOTS, SHOWN_NEGATIVE, label_name};
 use super::super::score::ToJudge;
 use super::super::sheet::{Question, slug};
+use super::super::volume_test::bar::sha256_hex;
 use super::super::volume_test::members::{
     ROWS as O340_ROWS, committed as o340_members, to_manifest,
 };
 use super::super::volume_test::run::GitFacts;
-use super::bars::{Frozen, LINK_NUMBERS, WRONG_PLACEMENTS, derive, read_frozen};
+use super::bars::{Frozen, LINK_NUMBERS, WRONG_PLACEMENTS, derive, dev_verdicts, read_frozen};
 use super::control::control_pairs;
 use super::judge::{
     Judged, Outcome, Tables, VolumeLine, approach_b, chapter_in_volume, copy_rule, report_text,
@@ -393,7 +394,7 @@ const HELD_OUT_CHAPTERS: [(&str, usize); 11] = [
     ("kaguya-kataritai", 206),
 ];
 
-const DEV_TACHIDESK: &str = "Tachidesk/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid/";
+const DEV_TITLETREE: &str = "Titletree/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid/";
 
 #[test]
 fn the_held_out_chapters_are_the_designs() {
@@ -414,7 +415,7 @@ fn the_held_out_chapters_are_the_designs() {
     assert_eq!(by_series.values().sum::<usize>(), 1_254);
 
     let dev: Vec<&&Member> = (chapters.iter())
-        .filter(|x| x.path.starts_with(DEV_TACHIDESK))
+        .filter(|x| x.path.starts_with(DEV_TITLETREE))
         .collect();
     assert_eq!(dev.len(), 58);
     for x in dev {
@@ -423,12 +424,12 @@ fn the_held_out_chapters_are_the_designs() {
 }
 
 #[test]
-fn every_tachidesk_member_has_one_key() {
+fn every_titletree_member_has_one_key() {
     for row in &ROWS {
-        let tachidesk = row.dir.starts_with("Tachidesk/");
+        let titletree = row.dir.starts_with("Titletree/");
         assert_eq!(
             row.edition == "en-web",
-            tachidesk,
+            titletree,
             "{}: {}",
             row.dir,
             row.edition
@@ -436,10 +437,10 @@ fn every_tachidesk_member_has_one_key() {
     }
     let m = manifest();
     for x in &m.members {
-        let tachidesk = x.path.starts_with("Tachidesk/");
+        let titletree = x.path.starts_with("Titletree/");
         assert_eq!(
             x.edition == "en-web",
-            tachidesk,
+            titletree,
             "{}: {}",
             x.path,
             x.edition
@@ -513,6 +514,43 @@ fn unstamped(text: &str) -> &str {
 fn names_tsv_is_the_committed_list() {
     let written = names_tsv("# test", &manifest().members);
     assert_eq!(unstamped(&written), unstamped(include_str!("names.tsv")));
+}
+
+/// The digests in `bars.json` that cover committed text: the members, the
+/// names and the dev verdicts in `verdicts.json`. They need no library, so an
+/// edit to any of them that leaves its digest behind fails here. The other two
+/// cover the dev scores, which only a run with a library reads.
+#[test]
+fn the_frozen_bars_digest_the_committed_members_names_and_dev_verdicts() {
+    let frozen = read_frozen(include_str!("bars.json")).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(
+        frozen.members_sha256,
+        sha256_hex(include_str!("members.json")),
+        "members_sha256"
+    );
+    assert_eq!(
+        frozen.names_sha256,
+        sha256_hex(include_str!("names.tsv")),
+        "names_sha256"
+    );
+
+    let m = manifest();
+    let all: Vec<Adjudication> =
+        serde_json::from_str(include_str!("verdicts.json")).expect("verdicts.json parses");
+    let at: HashMap<&str, usize> = (m.members.iter().enumerate())
+        .map(|(k, x)| (x.path.as_str(), k))
+        .collect();
+    // The verdicts' own pairs stand in for the scored ones, so nothing here
+    // checks that a verdict's pair was scored.
+    let pairs: Vec<(usize, usize)> = (all.iter())
+        .map(|v| (at[v.a.as_str()], at[v.b.as_str()]))
+        .collect();
+    let dev = dev_verdicts(&m, &at, &pairs, &all).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(
+        frozen.dev_verdicts_sha256,
+        sha256_hex(&serde_json::to_string(&dev).expect("the verdicts serialise")),
+        "dev_verdicts_sha256"
+    );
 }
 
 /// Each held-out series' volumes the truth sheet may list, in number order:
@@ -1199,9 +1237,9 @@ type CopyCase = ((&'static str, String), (&'static str, String), CopyClass);
 #[test]
 fn copy_classes_by_example() {
     use CopyClass::{Copy, DifferentNumber, Unlabelled, Wrong};
-    const WITCH: &str = "Tachidesk/mangas/Cuvra (EN)/Witch Hat Atelier/";
-    const RURI: &str = "Tachidesk/mangas/Cuvra (EN)/RuriDragon/";
-    const KEYSITE: &str = "Tachidesk/mangas/Mossyharbour (EN)/";
+    const WITCH: &str = "Titletree/mangas/Cuvra (EN)/Witch Hat Atelier/";
+    const RURI: &str = "Titletree/mangas/Cuvra (EN)/RuriDragon/";
+    const KEYSITE: &str = "Titletree/mangas/Mossyharbour (EN)/";
     let cases: [CopyCase; 8] = [
         (
             ("tongari", format!("{WITCH}K Manga_Chapter 96.cbz")),
@@ -1448,7 +1486,7 @@ fn held(volumes: &[u32]) -> BTreeSet<u32> {
     volumes.iter().copied().collect()
 }
 
-/// Fan `c072` clears the bar against v09 too, and its contents page is
+/// Alt chapter `c072` clears the bar against v09 too, and its contents page is
 /// v10's (§4 step 1).
 #[test]
 fn an_anchor_takes_the_highest_c_volume() {
@@ -2141,7 +2179,7 @@ const V06: &str = "s/v06.cbz";
 const RAW_V05: &str = "s/raw/v05.cbz";
 const C041: &str = "s/fan/c041.cbz";
 const C060: &str = "s/fan/c060.cbz";
-const TACHIDESK_S: &str = "Tachidesk/mangas/Src (EN)/S";
+const TITLETREE_S: &str = "Titletree/mangas/Src (EN)/S";
 
 /// Bars frozen at `chapter_in_volume` and `copy`, the rest as `derive`
 /// writes them.
@@ -2358,8 +2396,8 @@ fn untested_when_held_out_has_no_negative() {
     assert_eq!((in_volume, copies), (Outcome::Passes, Outcome::Passes));
 }
 
-const DANDADAN: &str = "Tachidesk/mangas/Mossyharbour (EN)/Dandadan";
-const SPY: &str = "Tachidesk/mangas/Mossyharbour (EN)/Spy X Family";
+const DANDADAN: &str = "Titletree/mangas/Mossyharbour (EN)/Dandadan";
+const SPY: &str = "Titletree/mangas/Mossyharbour (EN)/Spy X Family";
 
 fn numbered(dir: &str, n: u32) -> String {
     format!("{dir}/Chapter {n}.cbz")
@@ -2422,13 +2460,13 @@ fn a_two_series_link_exactly_at_the_copy_bar_fails() {
 }
 
 /// Two folders of one series sharing copies of one number, from two
-/// scanlators, form no link; a copy of a second number links them.
+/// translators, form no link; a copy of a second number links them.
 #[test]
 fn copies_of_one_number_form_no_link() {
     let (alpha5, alpha6, beta5) = (
-        format!("{TACHIDESK_S}/Alpha_Chapter 5.cbz"),
-        format!("{TACHIDESK_S}/Alpha_Chapter 6.cbz"),
-        format!("{TACHIDESK_S}/Beta_Chapter 5.cbz"),
+        format!("{TITLETREE_S}/Alpha_Chapter 5.cbz"),
+        format!("{TITLETREE_S}/Alpha_Chapter 6.cbz"),
+        format!("{TITLETREE_S}/Beta_Chapter 5.cbz"),
     );
     let paths = [
         "s/fan/c005.cbz",
@@ -2452,11 +2490,11 @@ fn copies_of_one_number_form_no_link() {
     rows.push(pair_at(&m, "s/fan/c006.cbz", &alpha6, 0.9));
     assert_eq!(
         copy_judged(&m, &rows, &[]).1,
-        [pair_of(TACHIDESK_S, "s/fan")]
+        [pair_of(TITLETREE_S, "s/fan")]
     );
 }
 
-/// Series `s` holding v01 to v03, its fan c001 and c003 anchored in v01 and
+/// Series `s` holding v01 to v03, its alt c001 and c003 anchored in v01 and
 /// c005 and c007 in v02, so that c002 and c006 go by number; c006's truth
 /// puts it in v`c006`, every other chapter in the volume its anchors give.
 fn misplaced_series(c006: u32) -> (Manifest, Vec<PairRow>) {
@@ -2600,16 +2638,16 @@ fn a_verdict_below_the_bar_or_on_a_positive_is_refused() {
     }
 }
 
-/// A folder's numbers place its own chapters alone. The fan folder's c004
+/// A folder's numbers place its own chapters alone. The `fan` folder's c004
 /// lies below that folder's first anchor, in v02, and goes to the entry,
-/// though the Tachidesk folder's anchors 1 and 5 in v01 enclose its number.
-/// The Tachidesk title folder is one folder: one scanlator's anchors place
+/// though the Titletree folder's anchors 1 and 5 in v01 enclose its number.
+/// The Titletree title folder is one folder: one translator's anchors place
 /// another's chapter 3.
 #[test]
 fn numbers_compare_within_one_folder() {
-    let tachidesk = |name: &str| format!("{TACHIDESK_S}/{name}.cbz");
-    let (alpha1, alpha5) = (tachidesk("Alpha_Chapter 1"), tachidesk("Alpha_Chapter 5"));
-    let beta3 = tachidesk("Beta_Chapter 3");
+    let titletree = |name: &str| format!("{TITLETREE_S}/{name}.cbz");
+    let (alpha1, alpha5) = (titletree("Alpha_Chapter 1"), titletree("Alpha_Chapter 5"));
+    let beta3 = titletree("Beta_Chapter 3");
     let m = placed_series(
         &["s/v01.cbz", "s/v02.cbz"],
         &[
@@ -2642,7 +2680,7 @@ fn numbers_compare_within_one_folder() {
     };
     assert_eq!(
         lines,
-        [line(1, TACHIDESK_S, 5.0, 1), line(2, "s/fan", 12.0, 0)]
+        [line(1, TITLETREE_S, 5.0, 1), line(2, "s/fan", 12.0, 0)]
     );
 }
 
@@ -2707,12 +2745,12 @@ fn an_unlabelled_chapter_placed_by_number_goes_to_the_owner() {
 }
 
 /// A chapter under 8 slots takes no copy's anchor and goes by its number:
-/// fan c002 joins v01 between its folder's anchors, where at 100 slots it
-/// follows its Tachidesk copy's anchor into v02.
+/// alt c002 joins v01 between its folder's anchors, where at 100 slots it
+/// follows its Titletree copy's anchor into v02.
 #[test]
 fn a_short_chapter_takes_no_copy_anchor() {
     const C002: &str = "s/fan/c002.cbz";
-    let web2 = format!("{TACHIDESK_S}/Chapter 2.cbz");
+    let web2 = format!("{TITLETREE_S}/Chapter 2.cbz");
     let m = placed_series(
         &["s/v01.cbz", "s/v02.cbz"],
         &[
@@ -2806,7 +2844,7 @@ fn approach_b_reads_every_edition_and_refuses_a_missing_pair() {
 #[test]
 fn copies_anchored_in_two_volumes_give_no_copy_anchor() {
     const C002: &str = "s/fan/c002.cbz";
-    let web2 = format!("{TACHIDESK_S}/Chapter 2.cbz");
+    let web2 = format!("{TITLETREE_S}/Chapter 2.cbz");
     let m = placed_series(
         &["s/v01.cbz", "s/v02.cbz"],
         &[
@@ -2889,7 +2927,7 @@ fn line_six_is_untested_with_nothing_placed_by_number_or_no_bar() {
 }
 
 /// Step 4's chapters are listed by path on their volume's line, and step
-/// 3's are not. Fan c002, between anchors in v01 and v02, joins v02 on its
+/// 3's are not. Alt c002, between anchors in v01 and v02, joins v02 on its
 /// higher C; c004, between two anchors in v02, joins it by number.
 #[test]
 fn a_step_four_chapter_is_listed_on_its_volumes_line() {

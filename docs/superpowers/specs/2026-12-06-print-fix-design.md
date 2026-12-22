@@ -12,7 +12,7 @@ that by comparing page prints. On 2026-12-05 the O767 investigation found three 
 of copy whose prints never match their volumes, each refused by the solver at a
 separation of 0.090 to 0.098, under `MIN_SEPARATION` 0.10, so C is 0:
 
-- **Framing.** Frieren's fan chapters against VIZ's volumes: VIZ trims 111 px off each
+- **Framing.** Frieren's alt chapters against VIZ's volumes: VIZ trims 111 px off each
   side of every page, and the shift breaks the 16x16 hash.
 - **Tighter crop.** RuriDragon's MANGA Plus copies against the Official ones: same art
   and lettering, cropped closer.
@@ -181,7 +181,7 @@ Command-line tooling only; nothing the server runs changes.
    prediction per line: zero wrong pairs at or above the bar, and an expected share of
    true pairs per kind of copy, taken from dev.
 6. **Held out is the new material,** run once:
-   - 500 chapters queued in the NAS's Suwayomi on 2026-12-06 (432, then 68 more
+   - 500 chapters queued in the NAS's Titletree on 2026-12-06 (432, then 68 more
      MANGA Plus and Official copies inside the volumes: Jujutsu Kaisen 243 to 271,
      Akane-banashi 30 to 47): Jujutsu Kaisen 1 to 26
      (Official, TQZ Scans, Jesvoli's Box) and 1 to 7 in Mossyharbour's parts;
@@ -189,10 +189,10 @@ Command-line tooling only; nothing the server runs changes.
      Mossyharbour) and 228 to 232; Kimetsu no Yaiba 1 to 25 (Official, Buvz); Goblin
      Slayer 1 to 20 (Official, AlmondScans, Mossyharbour); Year One 1 to 20 (Official);
      Kusuriya (Square Enix) 54 to 80; Maomao's Notes 54 to 80. They land under the
-     NAS's `Manga/Chapters/Tachidesk/mangas/`.
+     NAS's `Manga/Chapters/Titletree/mangas/`.
    - Jujutsu Kaisen's Japanese volumes 0 to 24, fetched by the owner (left where the
-     owner keeps them), and any Kimetsu no Yaiba and Kusuriya raws (both
-     versions) that have arrived by staging.
+     owner keeps them), and any Japanese volumes of Kimetsu no Yaiba and
+     Kusuriya (both versions) that have arrived by staging.
    - Initial D's 11 omnibus volumes against its 48 singles (pack line), and the
      spin-off volumes Kimetsu Gakuen and Goblin Slayer's two side stories as wrong
      volume pairs; on the NAS and never scored.

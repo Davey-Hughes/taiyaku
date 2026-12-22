@@ -9,14 +9,15 @@ volume to keep.
 ## Pairing two editions
 
 ```sh
-# pair a Japanese raw against an English release and write the sidecar
+# pair a Japanese edition (`raw` here) with an English one and write the sidecar
 taiyaku align raw-v01.cbz -- en-v01.cbz \
     --name-a raw --name-b en --write taiyaku.json
 
 # one volume against the seven chapter files it corresponds to
 taiyaku align raw-v01.cbz -- en-c001.cbz en-c002.cbz en-c003.cbz
 
-# add a third edition to the same document — --write merges
+# add an alt edition, a translation other than the publisher's (`en-fan` here),
+# to the same document — --write merges
 taiyaku align raw-v01.cbz -- en-fan-c001.cbz --name-b en-fan --write taiyaku.json
 ```
 
@@ -50,7 +51,7 @@ taiyaku verify raw-v01.cbz -- en-v01.cbz --out report.html
 ## Looking up a page
 
 ```sh
-# reading raw page 47, which English page is in front of you?
+# reading page 47 of the Japanese edition, which English page is in front of you?
 taiyaku lookup taiyaku.json raw en 47
 
 # and between two editions that were never aligned to each other directly

@@ -929,8 +929,9 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 ///
 /// `series`/`works`/`editions`/`members` print unconditionally — a library that genuinely
 /// derived nothing is exactly as informative a zero as any other.
-/// `chapters_in_entries`, `chapters_by_pages`, `chapters_by_hand`, `chapters_by_name`, `between_volumes` and `tachidesk_thumbnails`
-/// print only when non-zero, `folded_series` only when it names a fold, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`,
+/// `chapters_in_entries`, `chapters_by_pages`, `chapters_by_hand`, `chapters_by_name`,
+/// `between_volumes` and `titletree_thumbnails` print only when non-zero, `folded_series`
+/// only when it names a fold, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`,
 /// `rekeyed`, `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
 /// `dropped_page_flags`, `dropped_alignments`, `unrecognised_kinds`, `emptied_works` and
 /// `moved_editions` (with what their folds and moves wrote, what stopped existing, what
@@ -938,14 +939,13 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 /// `unfolded_works` and `unmoved_editions`, `unreadable_hand`, `marked_missing`,
 /// `found_again`, `series_holding_no_work`, `repaired_documents`, `unwritable_documents`,
 /// `orphan_documents`, `declined_documents` and `stale_documents`:
-/// [`taiyaku_library::derive::DeriveReport`]'s own doc comment is explicit
-/// that each exists because a silent drop, a silent re-key, a silently
-/// orphaned edition, a silent merge, a silently refused edition kind or a
-/// hand document derivation could not read is indistinguishable from an empty
-/// library, from growth, from a clean derive, from a work that genuinely
-/// holds one volume, from a rule that never named a kind, or from a
-/// correction that was never written — a counter that never reaches this
-/// line is the failure they were added to prevent.
+/// [`taiyaku_library::derive::DeriveReport`]'s own doc comment is explicit that each
+/// exists because a silent drop, a silent re-key, a silently orphaned edition, a silent
+/// merge, a silently refused edition kind or a hand document derivation could not read is
+/// indistinguishable from an empty library, from growth, from a clean derive, from a work
+/// that genuinely holds one volume, from a rule that never named a kind, or from a
+/// correction that was never written — a counter that never reaches this line is the
+/// failure they were added to prevent.
 ///
 /// **`emptied_works` is the sharpest of them**, being the only derive outcome
 /// that deletes a `work` row: what moved with it, how many reading positions
@@ -1020,11 +1020,11 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
             report.folded_series.join("; ")
         );
     }
-    if report.tachidesk_thumbnails > 0 {
+    if report.titletree_thumbnails > 0 {
         let _ = write!(
             line,
-            ", {} Tachidesk thumbnail(s) left unread",
-            report.tachidesk_thumbnails
+            ", {} cover thumbnail(s) left unread",
+            report.titletree_thumbnails
         );
     }
     if report.unreadable.total() > 0 {

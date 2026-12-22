@@ -79,7 +79,7 @@ Append to `crates/taiyaku-library/src/rules/tests.rs` (the file already has `use
 #[test]
 fn a_directory_qualifies_a_series_only_across_a_separator_and_with_something_to_say() {
     // The three merged shapes measured in the real library, 2026-09-15.
-    assert!(qualifies("[Oshi no Ko] - Fan Translated", "[Oshi no Ko]"));
+    assert!(qualifies("[Oshi no Ko] - Alt Translated", "[Oshi no Ko]"));
     assert!(qualifies("Death Note (Colored Cabinet)", "Death Note"));
     assert!(qualifies("Yu Yu Hakusho - Colored (Colored Cabinet)", "Yu Yu Hakusho"));
 
@@ -113,8 +113,8 @@ fn a_directory_qualifies_a_series_only_across_a_separator_and_with_something_to_
 fn a_directory_that_qualifies_the_captured_series_keeps_its_qualifier() {
     let engine = engine_of(&defaults());
 
-    let fan = engine.resolve(&root(), "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz");
-    assert_eq!(fan.series.as_deref(), Some("[Oshi no Ko] - Fan Translated"));
+    let fan = engine.resolve(&root(), "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz");
+    assert_eq!(fan.series.as_deref(), Some("[Oshi no Ko] - Alt Translated"));
     assert_eq!(fan.volume, Some(1.0), "the volume still comes from rule 2");
 
     let official = engine.resolve(&root(), "[Oshi no Ko]/[Oshi no Ko] - v01.cbz");
@@ -166,7 +166,7 @@ Expected: a compile error, `cannot find function 'qualifies' in this scope`.
 /// not a qualified one: `One Piecey` is not `One Piece` with something added.
 const QUALIFIER_SEPARATORS: [char; 5] = [' ', '-', '_', '(', '['];
 
-/// Whether `directory` is `captured` plus a qualifier — `[Oshi no Ko] - Fan
+/// Whether `directory` is `captured` plus a qualifier — `[Oshi no Ko] - Alt
 /// Translated` against `[Oshi no Ko]`, or `Death Note (Colored Cabinet)`
 /// against `Death Note`.
 ///
@@ -257,7 +257,7 @@ After the loop, immediately before `apply_root_fallback(root, &mut resolved);`:
 ```rust
         // O89: restore a qualifier a capture discarded.
         //
-        // Seeded rule 1 reads `[Oshi no Ko] - Fan Translated` from the
+        // Seeded rule 1 reads `[Oshi no Ko] - Alt Translated` from the
         // directory; seeded rule 4, the next rule to set a series, captures
         // `[Oshi no Ko]` from the filename. Only a *captured* series is reconciled — a literal
         // `set_series` is a decision and keeps its value — and only when the
@@ -316,7 +316,7 @@ Expected: no output. If there is a diff, run `cargo fmt --all` and include the r
 git add crates/taiyaku-library/src/rules.rs crates/taiyaku-library/src/rules/tests.rs
 git commit -m "O89: a directory that qualifies a captured series keeps its qualifier
 
-Seeded rule 1 reads [Oshi no Ko] - Fan Translated from the directory and
+Seeded rule 1 reads [Oshi no Ko] - Alt Translated from the directory and
 seeded rule 4, the next rule to set a series, captures [Oshi no Ko],
 discarding the qualifier. Engine::resolve now restores it when the
 directory's value extends the captured one across a separator and the
@@ -374,8 +374,8 @@ Append:
 fn a_restored_series_is_credited_to_the_rule_that_read_the_directory() {
     let engine = engine_of(&defaults());
 
-    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz");
-    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan Translated"));
+    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz");
+    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Alt Translated"));
     assert_eq!(resolved.provenance[&Field::Series], 1);
 }
 
@@ -386,7 +386,7 @@ fn a_literal_series_on_a_name_rule_is_never_reconciled() {
     rules.push(rule(5, "prefix", "", "name").sets_series("[Oshi no Ko]"));
     let engine = engine_of(&rules);
 
-    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz");
+    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz");
     assert_eq!(
         resolved.series.as_deref(),
         Some("[Oshi no Ko]"),
@@ -403,8 +403,8 @@ fn a_captured_series_on_a_users_name_rule_is_reconciled_like_rule_four() {
     rules.push(rule(5, "regex", r"^(?<series>\[Oshi no Ko\])", "name"));
     let engine = engine_of(&rules);
 
-    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz");
-    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan Translated"));
+    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz");
+    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Alt Translated"));
     assert_eq!(resolved.provenance[&Field::Series], 1);
 }
 
@@ -432,9 +432,9 @@ fn a_series_read_by_a_parent_rule_is_restored_too() {
 
     let resolved = engine.resolve(
         &root(),
-        "Manga/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "Manga/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
-    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan Translated"));
+    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Alt Translated"));
     assert_eq!(resolved.provenance[&Field::Series], 1);
 }
 
@@ -447,7 +447,7 @@ fn a_literal_series_beside_a_capture_of_another_field_is_never_reconciled() {
     rules.push(rule(5, "regex", r"v(?<volume>\d+)", "name").sets_series("[Oshi no Ko]"));
     let engine = engine_of(&rules);
 
-    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz");
+    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz");
     assert_eq!(
         resolved.series.as_deref(),
         Some("[Oshi no Ko]"),
@@ -462,13 +462,13 @@ fn a_literal_series_beside_a_capture_of_another_field_is_never_reconciled() {
 fn the_last_directory_reading_rule_is_the_one_restored() {
     let engine = engine_of(&[
         rule(1, "regex", "^(?<series>[^/]+)/", "path"),
-        rule(2, "prefix", "", "path").sets_series("[Oshi no Ko] - Fan TL"),
+        rule(2, "prefix", "", "path").sets_series("[Oshi no Ko] - Alt TL"),
         rule(3, "builtin-volume", "", "name"),
         rule(4, "regex", "^(?<series>.+?)[ _-]+v", "name"),
     ]);
 
-    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz");
-    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan TL"));
+    let resolved = engine.resolve(&root(), "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz");
+    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Alt TL"));
     assert_eq!(resolved.provenance[&Field::Series], 2);
 }
 ```
@@ -540,7 +540,7 @@ fn two_releases_told_apart_only_by_their_directories_are_two_works() {
     write_archive(
         &tree
             .path()
-            .join("[Oshi no Ko] - Fan Translated")
+            .join("[Oshi no Ko] - Alt Translated")
             .join("[Oshi no Ko] - v01.cbz"),
         5,
     );
@@ -563,7 +563,7 @@ fn two_releases_told_apart_only_by_their_directories_are_two_works() {
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("rows");
-    assert_eq!(titles, ["[Oshi no Ko]", "[Oshi no Ko] - Fan Translated"]);
+    assert_eq!(titles, ["[Oshi no Ko]", "[Oshi no Ko] - Alt Translated"]);
 }
 ```
 
@@ -635,7 +635,7 @@ A mutation that fails nothing is a gap. Write the test that catches it before co
 - [ ] **Step 3:** `cargo build --release`, then `target/release/taiyaku library scan --db ~/temp/manga-test/library.db`. Quote the printed summary.
 - [ ] **Step 4:** Dump after, diff. Predicted in spec §1.2: `merged` 25 → **0**, works 1870 → **1895**, members **1895**, distinct series holding a member 129 → **133**. Changed lines come from exactly the seven directories tabled there, 61 members in all, and nothing else.
 - [ ] **Step 4b:** Check the diff for numbered or range directories, a shape like `Naruto 1-72/Naruto - v01.cbz`. A digit remainder qualifies, so such a directory would become its own series. The simulation predicts none in this library; record what the diff shows.
-- [ ] **Step 5:** Record the open `edition-of` proposals. Predicted: present for `[Oshi no Ko] - Fan Translated` and `Yu Yu Hakusho - Colored (Colored Cabinet)`, absent for `Death Note (Colored Cabinet)`.
+- [ ] **Step 5:** Record the open `edition-of` proposals. Predicted: present for `[Oshi no Ko] - Alt Translated` and `Yu Yu Hakusho - Colored (Colored Cabinet)`, absent for `Death Note (Colored Cabinet)`.
 
 ### Task 6 (controller): Close O89 in the docs
 

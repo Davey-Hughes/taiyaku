@@ -45,13 +45,13 @@ workstation:
   `- c001.cbz` in the chapters root.
 - **12 directory names appear in two or more roots**, and every one is
   genuinely the same series — including `Kaguya-sama wa Kokurasetai -
-  Tensai-tachi no Ren'ai Zunosen` and `[Oshi no Ko] - Fan Translated`, both of
+  Tensai-tachi no Ren'ai Zunosen` and `[Oshi no Ko] - Alt Translated`, both of
   which carry a ` - ` suffix. **Matching on the full name, suffix included, had
   no false positives.**
 - **57 directories carry a ` - ` suffix; 37 of those have an unsuffixed prefix
   that also exists as a directory.** Of those 37, classified **by hand**:
   roughly **20 are true editions** (`- Full Color Edition`, `- Kanzenban`,
-  `- Fan Translated`, `- Digital Colored Comics`) and roughly **17 are spin-offs
+  `- Alt Translated`, `- Digital Colored Comics`) and roughly **17 are spin-offs
   or separate manga** (`- Kanna no Nichijo`, `- Kimetsu Gakuen!`,
   `- Lost Girls`, `- Kurapika's Memories`).
 - **About 90% of the library is single-edition.** 127 series, 12 with a second
@@ -262,7 +262,7 @@ property is scoring low, because the true cases carried a vocabulary match *and*
 an equal volume count and these carry neither. One number, with the weak
 proposals hidden but reachable, is what that shape actually wants.
 
-Scored by an edition-word vocabulary — `Fan Translated`, `Color`/`Colour`,
+Scored by an edition-word vocabulary — `Translated`, `Color`/`Colour`,
 `Kanzenban`, `Perfect Edition`, `Definitive Edition`, `Deluxe Edition`,
 `Digital Colored Comics`, `Chromatic Edition`. **The vocabulary ranks; it never
 decides.** §1's roughly-20-to-17 is the whole argument, and the vocabulary does

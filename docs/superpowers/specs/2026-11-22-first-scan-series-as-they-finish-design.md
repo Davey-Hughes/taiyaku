@@ -212,7 +212,7 @@ The recon put eight questions; the owner answered "your picks" on
    Not series at once.
 3. **Hashing goes series by series across directories** (Volumes/X and
    Raw/X together), so a volume with a raw edition in another directory
-   waits only for that series' raws. A volume does not appear with one
+   waits only for that series' originals. A volume does not appear with one
    edition and gain another later in the same scan, except where the
    full derive at the end makes a change it would make today (content
    joins from the fingerprint pass, folds).
@@ -875,7 +875,7 @@ this document left open:
     than giving one view a rate of its own.
 18. **Raw series titles.** On the NAS, the folder names of the four
     excluded raw series match their Volumes series (checked 2026-11-16);
-    the other raws' titles are unverified. A raw whose title differs is a
+    the other originals' titles are unverified. A raw whose title differs is a
     work of its own until the match pass joins it after the job, as today
     (§7, "the fingerprint pass and content joins at 0.87"). No change to
     the design.

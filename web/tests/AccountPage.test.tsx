@@ -520,7 +520,7 @@ describe('the fields', () => {
     })
     const { host } = await show(other, [me, other], {
       actingAs: 1,
-      libraries: [MANGA, COMICS, lib(90, 'Raws', ['/media/Raws'])],
+      libraries: [MANGA, COMICS, lib(90, 'Originals', ['/media/Originals'])],
       onChanged: changed,
     })
 

@@ -28,7 +28,7 @@ export const RULE_KINDS = [
   'builtin-volume',
   'builtin-chapter',
   'builtin-series',
-  'builtin-tachidesk',
+  'builtin-titletree',
 ] as const
 
 /** Which of a `rel_path`'s three derived strings a rule is tested against. */
@@ -467,7 +467,7 @@ export function ruleMechanism(rule: Rule): string {
         ? ['chapter']
         : rule.kind === 'builtin-series'
           ? ['series']
-          : rule.kind === 'builtin-tachidesk'
+          : rule.kind === 'builtin-titletree'
             ? ['series', 'chapter', 'language']
             : (
                 [

@@ -11585,7 +11585,7 @@ mod narrowing {
     /// Manga alone writes back what it was sent with `en` changed: the change
     /// is taken, and `raw`'s entry, which it was not sent, kept.
     #[tokio::test]
-    async fn manga_alones_truth_keeps_raws_entry_as_stored() {
+    async fn manga_alones_truth_keeps_the_raw_entry_as_stored() {
         let merged = test_support::router_over_an_edition_merged_from_two_libraries();
         the_administrators_document(&merged).await;
         let held = the_truth(&merged);
@@ -11613,7 +11613,7 @@ mod narrowing {
     /// the shape, an edition the work does not have is refused in (O60), and
     /// a write of what was sent keeps raw's entry.
     #[tokio::test]
-    async fn a_hidden_raws_truth_entry_is_refused_as_one_the_work_does_not_have() {
+    async fn a_hidden_raw_entry_in_the_truth_is_refused_as_one_the_work_does_not_have() {
         let merged = test_support::router_over_an_edition_merged_from_two_libraries();
         the_administrators_document(&merged).await;
         let held = the_truth(&merged);
@@ -11658,7 +11658,7 @@ mod narrowing {
     /// Manga sees `raw` only in part; one sending the stored entry back as it
     /// was, as a client that read it before the grant narrowed does, is taken.
     #[tokio::test]
-    async fn manga_alones_truth_changing_raws_entry_is_refused() {
+    async fn manga_alones_truth_changing_the_raw_entry_is_refused() {
         let merged = test_support::router_over_an_edition_merged_from_two_libraries();
         the_administrators_document(&merged).await;
         let held = the_truth(&merged);

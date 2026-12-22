@@ -894,7 +894,7 @@ ritual, so they are easy to miss:
 
 - The `web/` row of the "What is built" table says the credits panel "waits on
   O25 and says so in its own doc comment".
-- §4's heading, "Skipping scanlation credit pages — shipped to the sidecar, and
+- §4's heading, "Skipping translation credit pages — shipped to the sidecar, and
   the reader's half waits on O25", and its closing paragraph, "mounting it waits
   on O25, since every panel below `App.tsx`'s `shown.kind === 'gap'` branch goes
   unrendered while a gap is showing".

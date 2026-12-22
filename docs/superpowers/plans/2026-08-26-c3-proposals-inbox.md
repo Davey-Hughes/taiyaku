@@ -225,7 +225,7 @@ fn preview_fills_the_edition_kind_the_vocabulary_implies() {
     // evidence of a language, and `comicinfo.rs` already refuses that reasoning.
     let library = library_with_series(&[
         "Sousou no Frieren",
-        "Sousou no Frieren - Fan Translated",
+        "Sousou no Frieren - Alt Translated",
     ]);
     let conn = library.conn();
     proposals::raise(&conn).expect("raise");
@@ -289,13 +289,13 @@ fn matched_edition_word(suffix: &str) -> Option<&'static str> {
 /// The `edition.kind` a matched vocabulary word implies.
 ///
 /// **This is a reading of the word, not a guess about the material.** Seven of
-/// the eight words name a publisher's own edition; `Fan Translated` names the
+/// the eight words name a publisher's own edition; `Translated` names the
 /// other thing entirely. `language` gets no such treatment and is left unset —
 /// an English-looking suffix is evidence about the *suffix*, and
 /// `serve/src/comicinfo.rs` already records why deriving a language from a key
 /// would be a guess presented as metadata.
 fn implied_edition_kind(word: &str) -> &'static str {
-    if word == "Fan Translated" { "fan" } else { "official" }
+    if word == "Translated" { "fan" } else { "official" }
 }
 ```
 

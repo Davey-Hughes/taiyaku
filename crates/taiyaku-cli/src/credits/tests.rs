@@ -572,7 +572,7 @@ fn fan_and_raw() -> Sidecar {
 
 #[test]
 fn page_order_comes_from_the_editions_own_member_order_not_the_argument_order() {
-    // fan page 3 — c1's last — is the one unpaired page. Handing
+    // `fan` page 3 — c1's last — is the one unpaired page. Handing
     // `classify` the two members' hashes in the opposite order from the
     // document's own `members` list (c2 before c1) must not move that
     // page onto c2, nor change either the row or the printed line.
@@ -730,7 +730,7 @@ fn a_path_a_flag_consumed_is_not_also_a_member() {
     );
 }
 
-/// A three-member fan edition against a one-member raw hub, with fan pages
+/// A three-member alt edition against a one-member raw hub, with alt pages
 /// 3 to 5 — the whole back half of `c1` — unpaired.
 ///
 /// `fan_and_raw`'s single unpaired page cannot separate a run's *length*
@@ -909,7 +909,7 @@ fn the_kaguya_v08_fixture_reproduces_its_one_candidate_and_it_is_a_false_positiv
     assert_eq!(
         tally.hits, 0,
         "page 37 is signal 1's second false positive ever — this edition, \
-             worked by three scanlation groups, carries no credit page at all"
+             worked by three translation groups, carries no credit page at all"
     );
     assert_eq!(tally.known, 0, "no group prints a credit page here");
 }

@@ -2,8 +2,8 @@
 
 Read the same manga page in two editions at once.
 
-`taiyaku` pairs up two releases of the same volume — a Japanese raw and an
-English translation, say — and lets a reader swap between them without losing
+`taiyaku` pairs up two editions of the same volume — the Japanese original and
+an English translation, say — and lets you swap between them without losing
 your place. Press a key and the page in front of you becomes the original.
 Press it again and you're back.
 
@@ -23,18 +23,18 @@ edition where the original and its translation sit facing each other.
 > position, from local disk or a Stump instance; and the browser reader draws them —
 > single-page, two-page and continuous-scroll modes, a swap between editions that
 > never loses your place, hand corrections written back into the sidecar, and notes
-> written on the raw that stay readable while you read the English. What is built,
+> written on the original that stay readable while you read the English. What is built,
 > what is known broken, and what comes next are in
 > [`docs/status.md`](docs/status.md).
 
 ## The problem
 
-Two editions of the same volume never line up page-for-page. Japanese raws are
-usually scanned from tankōbon; English releases are often assembled per
-chapter from magazine runs. Between any two releases you'll hit:
+Two editions of the same volume never line up page-for-page. A Japanese edition
+usually follows the tankōbon, the collected volume; an English one is often
+assembled chapter by chapter from the magazine run. Between any two you'll hit:
 
 - a constant page offset from differing front matter
-- credit pages, scanlator notes, and ads inserted on one side only
+- credit pages, translator's notes and ads that only one side has
 - double-page spreads joined in one edition and split in the other
 - colour inserts present in one edition and greyscaled or dropped in the other
 

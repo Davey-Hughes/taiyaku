@@ -2,7 +2,7 @@
 
 **Status: designed, not built.** Settled in brainstorming on 2026-08-07. This
 builds the remaining half of §4 of [`../../status.md`](../../status.md),
-"Skipping scanlation credit pages", whose sidecar half shipped in `#15` and
+"Skipping translation credit pages", whose sidecar half shipped in `#15` and
 whose reader half has never been wired at all.
 
 Every figure quoted below is measured or read out of the corpus. Where this
@@ -210,7 +210,7 @@ The pass therefore begins by producing one, on a **copy** of the sidecar:
 ```sh
 cp corpus/gotoubun-v01/taiyaku.json "$SCRATCH/credits-fixture.json"
 ./target/release/taiyaku credits \
-  'en-fan/Go-Toubun no Hanayome - Fan Translated - c00'{0,1,2,3,4,5}'.cbz' \
+  'en-fan/Go-Toubun no Hanayome - Alt Translated - c00'{0,1,2,3,4,5}'.cbz' \
   --sidecar "$SCRATCH/credits-fixture.json" --write
 ```
 
@@ -218,7 +218,7 @@ cp corpus/gotoubun-v01/taiyaku.json "$SCRATCH/credits-fixture.json"
 from it rather than retyping. `c005.5` is the seventh and contributes nothing.)
 
 `taiyaku credits` proposes and "writes nothing without `--write`", and the
-gated corpus check `gotoubun_fan_edition_classifies_four_credit_pages` pins
+gated corpus check `gotoubun_alt_edition_classifies_four_credit_pages` pins
 exactly what it should find:
 
 ```rust

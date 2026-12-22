@@ -8,7 +8,7 @@
 
 ## 1. Intent and why
 
-5e-1 placed chapters into volumes by their pages and 5e-2 added directory follow, chapter copies, and ⇄ alignments. Four pieces remain before `Manga/Chapters`, `Manga/Extras`, and `Tachidesk` can join the NAS library:
+5e-1 placed chapters into volumes by their pages and 5e-2 added directory follow, chapter copies, and ⇄ alignments. Four pieces remain before `Manga/Chapters`, `Manga/Extras`, and `Titletree` can join the NAS library:
 
 1. **Usable chapter & copy curation (`O911`):** Putting every chapter and spare inside the `i` popover (`VolumePanel`) crowds the popover on chapter entries and volumes holding placed chapters. Moving all match/copy/chapter curation onto a dedicated `/works/:slug` page keeps `i` fast and focused on quick actions while giving admins room for chapter lines, chapter-copy pick radios, `Split`, `Put in a volume`, and `Undo`.
 2. **Admin escape hatches (`O766`, §9):** Admins need `Split` ("not in this volume") to permanently keep a false-positive chapter out of a volume, `Put in a volume` to rescue missed chapters (e.g., 10-leader misses under `O766`, trim/crop misses under `O767`, or misnumbered chapters), `Undo` for both, and chapter-copy pick to override automatic height/page selection among copies of one chapter.
@@ -220,7 +220,7 @@ ALTER TABLE work ADD COLUMN between_end REAL;
   - `Place::Range { first, last }` (chapter range like `c182-228`).
   - `Place::Numberless` is **never** eligible and always remains at the end of the chapter entry.
 - **Within-directory anchor lookup (§6):**
-  - Scope comparison strictly to chapters sharing the same directory origin (where a Tachidesk title directory `mangas/<source>/<title>` is one directory, all scanlator prefixes together).
+  - Scope comparison strictly to chapters sharing the same directory origin (where a Titletree title directory `mangas/<source>/<title>` is one directory, all translator prefixes together).
   - **Sibling pool (*our call*):** Include all chapters of that directory **except** unplaced eligible extras/ranges (so consecutive unmatched extras like `c100.2` and `c100.5` after `c100` in Vol 14 never block each other; an extra that *was* anchored inside a volume by its pages remains in the pool).
   - **Comparison order (*our call*):** Compare using `chapter_entry::place_order` (`plain < extra < range` at equal number) rather than bare numeric `<`, so `c065_extra` sees `c065` as below it and `c001_extra` sits after Vol 1 rather than before it.
   - **Mixed-status sibling copies (*our call*):** If multiple copies of the same sibling number exist in the same directory and at least one sits in a single volume while another sits in the chapter entry (e.g., an unlinked `O767`/`O768` copy), treat that sibling number as volume-placed (picking the deterministic single volume — highest volume if split across volumes) so an unlinked spare does not trap the extra in the entry.

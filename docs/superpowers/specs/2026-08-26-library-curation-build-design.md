@@ -167,7 +167,7 @@ refuses the identical reasoning in its own header: *"deriving a language from
 the form offers it.
 
 **`set_kind` is derivable and should be pre-filled, which the spec does not
-say.** `EDITION_WORDS` has eight entries; `Fan Translated` is `fan` and the
+say.** `EDITION_WORDS` has eight entries; `Translated` is `fan` and the
 other seven are `official`. The matched vocabulary word *is* the signal that
 raised the proposal, so reading a kind off it asserts nothing the score does
 not already rest on. This is the one of the three that adds a default rather

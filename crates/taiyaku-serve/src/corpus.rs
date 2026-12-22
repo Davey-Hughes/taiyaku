@@ -218,7 +218,7 @@ fn stump_and_local_serve_the_same_bytes_for_the_same_member() {
             //
             // `Some(None)` is Stump answering that it has not got this member,
             // which is expected: Stump indexes the English releases and not the
-            // raws taiyaku aligns them against.
+            // originals taiyaku aligns them against.
             //
             // A **missing key** is not that. `resolve_work` inserts an entry
             // for every member it gets an answer about, and abandons the rest

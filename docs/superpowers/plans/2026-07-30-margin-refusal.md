@@ -750,7 +750,7 @@ for dir in corpus/*-v[0-9][0-9]; do
 done
 ```
 
-Expected, verified 2026-07-30: all four paths present, the fan glob matching **exactly one** file (`… - v1 c1.cbz`), and the discovery loop printing exactly **twelve** directories — Go-Toubun, Kaguya, Kobayashi and Oshi no Ko at v01, v03 and v08. That is the twelve-volume set `notes.md` measures, so twelve is the number to expect and anything else means the corpus moved.
+Expected, verified 2026-07-30: all four paths present, the alt glob matching **exactly one** file (`… - v1 c1.cbz`), and the discovery loop printing exactly **twelve** directories — Go-Toubun, Kaguya, Kobayashi and Oshi no Ko at v01, v03 and v08. That is the twelve-volume set `notes.md` measures, so twelve is the number to expect and anything else means the corpus moved.
 
 **If a path is missing, fix the script to name what is actually there before running the survey** — a row that silently fails is a hole in the evidence, and the whole point of step 4 is that holes are not allowed.
 

@@ -293,7 +293,7 @@ function readText(path) {
   return bytes.toString('utf8')
 }
 
-function writePrivate(path, text) {
+function writeForOwner(path, text) {
   onFile(path, () => {
     const file = openSync(path, 'w', 0o600)
     try {
@@ -325,7 +325,7 @@ function build(args) {
     allowed: allowed.map(readText),
     extras: extras === undefined ? undefined : readText(extras),
   })
-  writePrivate(out, formatList(list))
+  writeForOwner(out, formatList(list))
 }
 
 async function push(text) {

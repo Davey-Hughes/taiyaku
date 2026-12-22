@@ -2,7 +2,7 @@
 
 ## Why
 
-The owner wants raw and fan editions to join their English volumes by page content, with confident matches applied automatically. PR 1's volume rule failed on held-out because two different fan-extra chapters lined up page for page. The owner ruled on 2026-11-17 that a short new measurement comes before PR 3: a rule limited to volume-against-volume pairs, its bar frozen on the series already scored and tested on series never scored by this measurement. PR 3 compares only volumes, so this is the rule it would use.
+The owner wants raw and alt editions to join their English volumes by page content, with confident matches applied automatically. PR 1's volume rule failed on held-out because two different alt extras lined up page for page. The owner ruled on 2026-11-17 that a short new measurement comes before PR 3: a rule limited to volume-against-volume pairs, its bar frozen on the series already scored and tested on series never scored by this measurement. PR 3 compares only volumes, so this is the rule it would use.
 
 ## Goals
 
@@ -45,7 +45,7 @@ Every series below is new to the measurement, copied from the NAS into `~/temp/m
 | Parasyte | black and white 8, Full Color Collection 8, Colored Cabinet 10 | black and white against the Collection, v01 to v08 |
 | Yu Yu Hakusho | black and white 19, Colored Cabinet 4 | none |
 
-RuriDragon's raws are RAR5, which taiyaku refuses, so the test copies are repacked as zip. Every page image was checked identical to the original's.
+RuriDragon's Japanese volumes are RAR5, which taiyaku refuses, so the test copies are repacked as zip. Every page image was checked identical to the original's.
 
 Tongari stays in the test with its earlier work disclosed (owner's ruling, 2026-11-18). Its raw and English v01 and v09 went through the aligner in early project work (`docs/notes.md`, "Tongari confirms the pattern on a fifth series", "A letterbox has to come off both sides equally", and the rows `tongari-v01` and `tongari-v09-letterbox`), and the rule that trims page borders was designed on v09. An early survey also measured volume 13 for gatefolds (`docs/notes.md`, "No gatefolds exist in anything measured"). V was never computed on these volumes, and the bar comes only from PR 1's scores. The pre-registration and the result both say so, and the report shows Tongari's true pairs on their own line.
 

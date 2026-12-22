@@ -1231,7 +1231,7 @@ describe('Series, table layout', () => {
           // Deliberately not 'Manga (RAW)': real edition labels are
           // generated per volume from member filenames, so two volumes
           // sharing the `raw` key routinely disagree on the label (a real
-          // one: `Go-Toubun no Hanayome - Fan Translated - c000.cbz + 6
+          // one: `Go-Toubun no Hanayome - Alt Translated - c000.cbz + 6
           // more`). A fixture where every volume agreed on the label could
           // not tell first-seen from last-seen apart — see the "takes the
           // column label from the first volume" test below.

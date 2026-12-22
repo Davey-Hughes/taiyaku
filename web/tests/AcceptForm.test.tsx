@@ -330,6 +330,32 @@ describe('AcceptForm', () => {
     expect(language(host).value).toBe('en')
   })
 
+  it('shows the stored kind fan as other, and sends fan back', async () => {
+    // What is read and what is written differ for this one kind, so each is
+    // asserted: the option and the sentence for the word, the accept for the
+    // value the store takes.
+    const { host } = await ready({ set_kind: 'fan' })
+
+    expect(
+      [...editionKind(host).options].map((o) => [o.value, o.textContent]),
+    ).toEqual([
+      ['', '(not set)'],
+      ['raw', 'raw'],
+      ['official', 'official'],
+      ['fan', 'other'],
+    ])
+    expect(editionKind(host).selectedOptions[0]?.textContent).toBe('other')
+    const line = control(host, '.consequence').textContent
+    expect(line).toContain('kind other')
+    expect(line).not.toContain('kind fan')
+
+    await click(accept(host))
+    expect(curation.acceptProposal).toHaveBeenCalledWith(
+      1,
+      rule({ set_kind: 'fan' }),
+    )
+  })
+
   it('offers an empty key and kind for a rule that sets neither', async () => {
     // What `offered_rule` writes for a `same-series` proposal over these same
     // two series: that claim is about identity, not about a second edition,
@@ -504,7 +530,7 @@ describe('AcceptForm', () => {
 
     const line = control(host, '.consequence').textContent
     expect(line).toContain('add edition colour')
-    expect(line).toContain('kind fan')
+    expect(line).toContain('kind other')
     expect(line).toContain('language ja')
     expect(line).not.toContain('full-color-edition')
     expect(line).not.toContain('official')

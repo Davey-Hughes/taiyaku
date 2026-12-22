@@ -1,6 +1,6 @@
 # Wave 3 prediction, 2026-08-13, before any page was viewed
 
-`solo-leveling-v01` — fan chapters c001-c003 of a Korean webtoon against Yen
+`solo-leveling-v01` — alt chapters c001-c003 of a Korean webtoon against Yen
 Press's paginated volume 1. Ingested as the deliberate stress case: the design
 expected full colour to break the colour corroborator, which was already dead.
 What it actually stresses is something else.
@@ -8,7 +8,7 @@ What it actually stresses is something else.
 ## Two things already measured, before any adjudication
 
 **The alignment is REFUSED.** 1 run, **0 whole pairings**, 321 unmatched slots —
-`taiyaku align` correctly refuses, because the fan edition is 61 vertical scroll
+`taiyaku align` correctly refuses, because the alt edition is 61 vertical scroll
 strips and the official is 314 print pages. A strip carries what the print
 edition spreads over several pages, so there is no page correspondence to find.
 

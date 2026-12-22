@@ -15,9 +15,10 @@
 # is which editions to look at, and the reproducibility that the table in
 # notes.md can be rebuilt rather than retyped.
 #
-# Every edition of every work is surveyed, not only the raws: the axis split is
-# the cheapest check that detection is working at all, and it only means
-# something if a vertical edition and a horizontal one are both in the table.
+# Every edition of every work is surveyed, not only the originals: the axis
+# split is the cheapest check that detection is working at all, and it only
+# means something if a vertical edition and a horizontal one are both in the
+# table.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

@@ -1224,7 +1224,7 @@ fn names_parse_into_volumes_packs_chapters_and_copies() {
     let oshi = "Raw/[Oshi no Ko]";
     let kaguya = "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen";
     let kaguya_ch =
-        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated";
+        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated";
     let kaguya_name = "Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen";
     let issues = "Comics/Issues/Invincible/Invincible (2003-2018)";
 
@@ -1263,7 +1263,7 @@ fn names_parse_into_volumes_packs_chapters_and_copies() {
         ((Chapter, None, None, Some("5.5"), None, None), None)
     );
     let zero = parsed(
-        "Chapters/Bocchi the Rock! - Fan Translated",
+        "Chapters/Bocchi the Rock! - Alt Translated",
         "Bocchi the Rock - v1 c0.cbz",
     );
     assert_eq!(
@@ -1864,7 +1864,7 @@ fn printed_ranges_settle_chapters_at_both_ends_and_after_the_last_volume() {
     }
 }
 
-/// Fan chapter N of a renumbered edition is print chapter N + 7: the shift
+/// Alt chapter N of a renumbered edition is print chapter N + 7: the shift
 /// moves each end of each range, a fractional or zero chapter stays an extra,
 /// and another edition's chapters keep their own numbers.
 #[test]

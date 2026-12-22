@@ -66,8 +66,8 @@ cargo test --manifest-path $WT/Cargo.toml --release -p taiyaku-cli \
 
 ## Review Focus
 
-1. **A name read wrong.** `VIZ Media_Chapter 8_ Chapter 8 - Volume 2 (1v0k).cbz` must read chapter 8 with hint 2. `(1v0k)` and `(2020)` are not numbers, `c089_extra` is not `c089`, and the scanlator `_q_uintette_` holds underscores. Pinned by `names_read_as_section_1_says` and `the_number_check_keeps_extras_ranges_and_numberless_apart` (Task 2).
-2. **Two sources numbering extras differently.** Tachidesk's `Spy X Family` numbers 91 files from 0.1 to 127.5, and `Chapters/Spy × Family` numbers 9 from c098.1. A pair of one fractional number must stay unlabelled and reach the owner; it must never count as a copy. Pinned by `fractional_copies_stay_unlabelled` (Task 5).
+1. **A name read wrong.** `VIZ Media_Chapter 8_ Chapter 8 - Volume 2 (1v0k).cbz` must read chapter 8 with hint 2. `(1v0k)` and `(2020)` are not numbers, `c089_extra` is not `c089`, and the translator `_q_uintette_` holds underscores. Pinned by `names_read_as_section_1_says` and `the_number_check_keeps_extras_ranges_and_numberless_apart` (Task 2).
+2. **Two sources numbering extras differently.** Titletree's `Spy X Family` numbers 91 files from 0.1 to 127.5, and `Chapters/Spy × Family` numbers 9 from c098.1. A pair of one fractional number must stay unlabelled and reach the owner; it must never count as a copy. Pinned by `fractional_copies_stay_unlabelled` (Task 5).
 3. **A tie at the top of §4's choice.** A chapter that scores the same against two editions of its own volume anchors right; one that scores the same against a wrong volume fails line 1. Pinned by `a_tie_with_a_wrong_volume_fails` (Task 8).
 4. **A volume missing in the middle.** RuriDragon holds raw v03 and v05 and no v04. A chapter between their anchors must go to the entry, never into either volume by number. Pinned by `no_number_placement_across_a_missing_volume` (Task 6).
 5. **A held-out file read before the freeze.** A cache entry for a held-out member, left by a smoke run or a reused cache, must stop the held-out run. Pinned by `the_held_out_run_refuses_a_cached_held_out_member` (Task 8).
@@ -81,11 +81,11 @@ cargo test --manifest-path $WT/Cargo.toml --release -p taiyaku-cli \
 **Interfaces:**
 - Produces: the copied directories under `$LIB` (the design's "The copy"), which Task 2 lists by name.
 
-- [ ] **Step 1: OWNER STEP, unless already done.** If the controller has no record that the owner confirmed the design's held-out list, the Tachidesk Kobayashi folder in dev and the five points under "For the owner to confirm", stop with `NEEDS_OWNER` and the design's path.
+- [ ] **Step 1: OWNER STEP, unless already done.** If the controller has no record that the owner confirmed the design's held-out list, the Titletree Kobayashi folder in dev and the five points under "For the owner to confirm", stop with `NEEDS_OWNER` and the design's path.
 
 - [ ] **Step 2: Pre-flight**
 
-Run `rg -n '^\| (O340|O338|O336|O49) \|' $WT/docs/status.md` and read each row. Then run `rg -n -i '^\| O[0-9]+ \| \[x\] \|.*(chapter|tachidesk)' $WT/docs/status.md` and read each closed row's ruling.
+Run `rg -n '^\| (O340|O338|O336|O49) \|' $WT/docs/status.md` and read each row. Then run `rg -n -i '^\| O[0-9]+ \| \[x\] \|.*(chapter|titletree)' $WT/docs/status.md` and read each closed row's ruling.
 Expected: nothing that the design's "Checked against earlier rulings" does not cover. If a row rules otherwise, stop and report it.
 
 - [ ] **Step 3: Record the state before the copy**
@@ -94,12 +94,12 @@ Run `mkdir -p $EV/logs $EV/copy`, then `touch $EV/copy/start`, then `stat` `$LIB
 
 - [ ] **Step 4: List the fourteen sources on the NAS**
 
-The sources are the eight `Chapters/` folders, `Chapters/Tachidesk` and the five `Volumes/` folders the design names. Quote each remote path for the remote shell (zsh `${(q)…}`), since the root holds a space and two names hold `×` or two spaces. For each source run `ssh -o BatchMode=yes $NAS "find <quoted path> -type f -printf '%s\t%T@\t%C@\t%P\n'" | sort >| $EV/copy/before-<slug>.tsv`.
-Expected: 1,418 files in all: 678 in the Chapters folders (their `cover.jpg` and `cover.png` included), 645 in Tachidesk and 95 in the volumes. Write each source's count to `$EV/copy/counts.txt`. Report any count that differs: the design's figures date from 2026-12-02, and Tachidesk downloads on its own.
+The sources are the eight `Chapters/` folders, `Chapters/Titletree` and the five `Volumes/` folders the design names. Quote each remote path for the remote shell (zsh `${(q)…}`), since the root holds a space and two names hold `×` or two spaces. For each source run `ssh -o BatchMode=yes $NAS "find <quoted path> -type f -printf '%s\t%T@\t%C@\t%P\n'" | sort >| $EV/copy/before-<slug>.tsv`.
+Expected: 1,418 files in all: 678 in the Chapters folders (their `cover.jpg` and `cover.png` included), 645 in Titletree and 95 in the volumes. Write each source's count to `$EV/copy/counts.txt`. Report any count that differs: the design's figures date from 2026-12-02, and Titletree downloads on its own.
 
 - [ ] **Step 5: Copy from the listing**
 
-For each source run `rsync -a -s --files-from=<(cut -f4 $EV/copy/before-<slug>.tsv) "$NAS:<source>/" "$LIB/<destination>/" >| $EV/logs/rsync-<slug>.log 2>&1`, with no `--delete` and no `--remove-source-files`. The destinations are `Chapters/<NAS name>`, `Tachidesk/` (from `Chapters/Tachidesk`) and `Volumes/<NAS name>`.
+For each source run `rsync -a -s --files-from=<(cut -f4 $EV/copy/before-<slug>.tsv) "$NAS:<source>/" "$LIB/<destination>/" >| $EV/logs/rsync-<slug>.log 2>&1`, with no `--delete` and no `--remove-source-files`. The destinations are `Chapters/<NAS name>`, `Titletree/` (from `Chapters/Titletree`) and `Volumes/<NAS name>`.
 Expected: each rsync exits 0.
 
 - [ ] **Step 6: Check every copied directory against its listing**
@@ -142,21 +142,21 @@ Expected: every path in `local-newer.txt` is a destination, lies inside one, or 
 | `dir` (under `$LIB`) | `series` | `franchise` | `edition` |
 | --- | --- | --- | --- |
 | `Chapters/Grand Blue Dreaming` | `grand-blue` | `grand-blue` | `en-ch` |
-| `Chapters/Kaguya-sama wo Kataritai - Fan Translated` | `kaguya-kataritai` | `kaguya` | `en-fan-ch` |
-| `Chapters/Maoujou de Oyasumi - Fan Translated` | `maoujou` | `maoujou` | `en-fan-ch` |
-| `Chapters/Ore dake Level Up na Ken  - Fan Translated` (two spaces) | `ore-dake` | `ore-dake` | `en-fan-ch` |
+| `Chapters/Kaguya-sama wo Kataritai - Alt Translated` | `kaguya-kataritai` | `kaguya` | `en-fan-ch` |
+| `Chapters/Maoujou de Oyasumi - Alt Translated` | `maoujou` | `maoujou` | `en-fan-ch` |
+| `Chapters/Ore dake Level Up na Ken  - Alt Translated` (two spaces) | `ore-dake` | `ore-dake` | `en-fan-ch` |
 | `Chapters/Sousou no Frieren` | `frieren` | `frieren` | `en-ch` |
-| `Chapters/Sousou no Frieren - Fan Translated` | `frieren` | `frieren` | `en-fan-ch` |
+| `Chapters/Sousou no Frieren - Alt Translated` | `frieren` | `frieren` | `en-fan-ch` |
 | `Chapters/Spy × Family` | `spy-x-family` | `spy-x-family` | `en-ch` |
 | `Chapters/Tongari Boushi no Atelier` | `tongari` | `tongari` | `en-ch` |
-| `Tachidesk/mangas/Cuvra (EN)/RuriDragon` | `ruridragon` | `ruridragon` | `en-web` |
-| `Tachidesk/mangas/Cuvra (EN)/Witch Hat Atelier` | `tongari` | `tongari` | `en-web` |
-| `Tachidesk/mangas/MarshFen (EN)/Kobayashi-san Chi no Maid Dragon - Iruru wa Koi toka Wakarimasen!` | `kobayashi-iruru` | `kobayashi` | `en-web` |
-| `Tachidesk/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid` (dev) | `kobayashi` | `kobayashi` | `en-web` |
-| `Tachidesk/mangas/Mossyharbour (EN)/Chainsaw Man` | `chainsaw-man` | `chainsaw-man` | `en-web` |
-| `Tachidesk/mangas/Mossyharbour (EN)/Dandadan` | `dandadan` | `dandadan` | `en-web` |
-| `Tachidesk/mangas/Mossyharbour (EN)/Sousou No Frieren` | `frieren` | `frieren` | `en-web` |
-| `Tachidesk/mangas/Mossyharbour (EN)/Spy X Family` | `spy-x-family` | `spy-x-family` | `en-web` |
+| `Titletree/mangas/Cuvra (EN)/RuriDragon` | `ruridragon` | `ruridragon` | `en-web` |
+| `Titletree/mangas/Cuvra (EN)/Witch Hat Atelier` | `tongari` | `tongari` | `en-web` |
+| `Titletree/mangas/MarshFen (EN)/Kobayashi-san Chi no Maid Dragon - Iruru wa Koi toka Wakarimasen!` | `kobayashi-iruru` | `kobayashi` | `en-web` |
+| `Titletree/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid` (dev) | `kobayashi` | `kobayashi` | `en-web` |
+| `Titletree/mangas/Mossyharbour (EN)/Chainsaw Man` | `chainsaw-man` | `chainsaw-man` | `en-web` |
+| `Titletree/mangas/Mossyharbour (EN)/Dandadan` | `dandadan` | `dandadan` | `en-web` |
+| `Titletree/mangas/Mossyharbour (EN)/Sousou No Frieren` | `frieren` | `frieren` | `en-web` |
+| `Titletree/mangas/Mossyharbour (EN)/Spy X Family` | `spy-x-family` | `spy-x-family` | `en-web` |
 | `Volumes/Sousou no Frieren`, `Volumes/Spy × Family`, `Volumes/Grand Blue Dreaming`, `Volumes/Maoujou de Oyasumi`, `Volumes/Ore dake Level Up na Ken` (five rows) | `frieren`, `spy-x-family`, `grand-blue`, `maoujou`, `ore-dake` | as the series | `en` |
 
 `read_name` takes the chapter number from the first chapter marker (`Chapter N`, `Ch.N`, or a `c` token as PR 1's `chapter_at` reads it), never from bare digits. A `c` or `ch` token with a second number after `-` is a range. The volume hint comes from the first `Vol.N`, `Volume N` or `v` token. `extra` is true for a fractional number, or for `extra` joined to the number by `_` or a space (`c065_extra`); no other word marks an extra.
@@ -199,12 +199,12 @@ fn the_held_out_chapters_are_the_designs() {
     // Kind::Chapter members of manifest() per HELD_OUT series: chainsaw-man 57, dandadan 168,
     // ruridragon 156, tongari 25, frieren 186, spy-x-family 162, grand-blue 20, maoujou 56,
     // ore-dake 200, kobayashi-iruru 18, kaguya-kataritai 206; 1,254 in all, every one Split::HeldOut.
-    // The dev Tachidesk folder holds 58, every one Split::Dev.
+    // The dev Titletree folder holds 58, every one Split::Dev.
 }
 
 #[test]
-fn every_tachidesk_member_has_one_key() {
-    // Every member whose path starts "Tachidesk/" has edition "en-web", and no other member has it.
+fn every_titletree_member_has_one_key() {
+    // Every member whose path starts "Titletree/" has edition "en-web", and no other member has it.
 }
 
 #[test]
@@ -231,7 +231,7 @@ Expected: FAIL to compile, as `chapter_test` does not exist.
 - [ ] **Step 4: Draft the members and the names**
 
 Run the gated tests `draft_chapter_test_members`, then `chapter_test_names`.
-Expected: exit 0. Each chapter or volume folder's count equals its `$EV/copy/counts.txt` figure less any `cover.jpg` or `cover.png`, and the eight Tachidesk title folders sum to 636: its 645 less the 9 files in `thumbnails/`. `names.tsv` holds one line per member of `manifest()`.
+Expected: exit 0. Each chapter or volume folder's count equals its `$EV/copy/counts.txt` figure less any `cover.jpg` or `cover.png`, and the eight Titletree title folders sum to 636: its 645 less the 9 files in `thumbnails/`. `names.tsv` holds one line per member of `manifest()`.
 
 - [ ] **Step 5: Run the standing tests and verify they pass**
 
@@ -243,7 +243,7 @@ Apply each by hand, run the standing tests, see the named test fail, and restore
 - take the number from the first run of digits in the name (`names_read_as_section_1_says`, on `(1v0k)` and `(2020)`);
 - read the volume marker before the chapter marker (the same test, on the VIZ name);
 - drop the `extra` comparison from `same_number` (`the_number_check_keeps_extras_ranges_and_numberless_apart`);
-- give one Tachidesk row its source's name as edition (`every_tachidesk_member_has_one_key`);
+- give one Titletree row its source's name as edition (`every_titletree_member_has_one_key`);
 - leave PR 1's Chainsaw Man volumes in dev (`pr1_and_o340_members_keep_their_fields`).
 
 - [ ] **Step 7: Commit**
@@ -359,7 +359,7 @@ Commit `members.json`, `members.rs`, `truth.rs`, `chapter_test.rs`, the tests, a
   - `enum CopyClass { Copy, Unlabelled, Wrong, DifferentNumber }` and `copy_class(m: &Manifest, a: usize, b: usize) -> CopyClass`: `DifferentNumber` unless `same_number`; then `Wrong` for two series, `Unlabelled` for a fractional or zero number, `Copy` otherwise
 - Produces, in `control.rs`: `control_pairs() -> Vec<(String, String)>` from `include_str!("control_pairs.json")`; and `run(library: &Path, ev: &Path, pr1: &Path, log: &mut Log) -> Result<(), String>`, which fingerprints the pairs into a new `$EV/control/fp-cache-<unix seconds>`, refuses a cache hit, compares slots, long-paired slots, runs and verdict with each pair's row in `$PR1/dev/scores.tsv`, and ends with `control: 10 of 10 pairs reproduced`
 
-`control_pairs.json` holds ten pairs from `$PR1/dev/scores.tsv`, with paths in full. Two are named: Kaguya's fan `v20 c201.5` against `v22 c221.5`, the chapter rule's highest dev negative; and Kobayashi's fan `v4 c32` against raw v05, the exploratory line's. The other eight are the first row, in path order, of each of these: a `ChapterIn` chapter against an English volume; a `ChapterIn` chapter against a raw volume; a `ChapterNotIn` chapter against a neighbouring volume; an `after_volume` chapter against its series' last volume; an `OtherSeries` chapter against a volume; a `CoverStories` range against a One Piece volume; two chapters of one series; a chapter under 8 slots against a volume. No member of a held-out series may appear.
+`control_pairs.json` holds ten pairs from `$PR1/dev/scores.tsv`, with paths in full. Two are named: Kaguya's alt `v20 c201.5` against `v22 c221.5`, the chapter rule's highest dev negative; and Kobayashi's alt `v4 c32` against raw v05, the exploratory line's. The other eight are the first row, in path order, of each of these: a `ChapterIn` chapter against an English volume; a `ChapterIn` chapter against a raw volume; a `ChapterNotIn` chapter against a neighbouring volume; an `after_volume` chapter against its series' last volume; an `OtherSeries` chapter against a volume; a `CoverStories` range against a One Piece volume; two chapters of one series; a chapter under 8 slots against a volume. No member of a held-out series may appear.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -376,7 +376,7 @@ fn pair_families_by_example() {
 #[test]
 fn copy_classes_by_example() {
     // Copy: "K Manga_Chapter 96.cbz" and "Umlix_Chapter 96.cbz", both tongari.
-    // Unlabelled: Chapters/Spy × Family c112.1 and Tachidesk Spy X Family "Chapter 112.1"; ruridragon 0 with 0.
+    // Unlabelled: Chapters/Spy × Family c112.1 and Titletree Spy X Family "Chapter 112.1"; ruridragon 0 with 0.
     // Wrong: dandadan "Chapter 100" and spy-x-family "Chapter 100".
     // DifferentNumber: grand-blue c089 and c089_extra; dandadan "(1v0k)" and "Chapter 5"; a range and any chapter.
     // Each is asserted both ways round.

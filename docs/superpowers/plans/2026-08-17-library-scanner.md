@@ -1267,7 +1267,7 @@ fn fixture() -> crate::tests::TempDir {
     let series = root.join("Go-Toubun no Hanayome");
     write_pages(&series.join("Go-Toubun no Hanayome - v01 (2019)"), 3);
     write_pages(&series.join("Go-Toubun no Hanayome - v02 (2019)"), 4);
-    let chapters = root.join("Kaguya-sama - Fan Translated");
+    let chapters = root.join("Kaguya-sama - Alt Translated");
     write_pages(&chapters.join("Kaguya-sama - c001"), 2);
     // Recorded, not skipped (§3): a format nothing can read. Five bytes of
     // header is all `sniff` looks at.
@@ -2343,7 +2343,7 @@ fn the_four_defaults_read_a_real_library_path() {
 #[test]
 fn a_chapter_file_gets_a_chapter_and_no_volume() {
     let engine = engine_of(&defaults());
-    let resolved = engine.resolve(&root(), "Kaguya-sama - Fan Translated/Kaguya-sama - c001.cbz");
+    let resolved = engine.resolve(&root(), "Kaguya-sama - Alt Translated/Kaguya-sama - c001.cbz");
     assert_eq!(resolved.chapter, Some(1.0));
     assert_eq!(resolved.volume, None);
 }
@@ -3219,7 +3219,7 @@ The vocabulary is §6's list, verbatim, as a constant with the sentence that gov
 /// "Color Edition" and is the colour edition of a *spin-off*, so even the best
 /// signal available gets that one wrong.
 const EDITION_WORDS: [&str; 8] = [
-    "Fan Translated",
+    "Translated",
     "Color",
     "Colour",
     "Kanzenban",
@@ -3850,7 +3850,7 @@ A directory holding archives rather than loose page images gets `pages = Some(0)
 
 ### C2 — a scan overwrites the work block a document owns
 
-`update_work` writes `title`, `reading` and `hub` unconditionally; only `sidecar_path` is `COALESCE`d. `replace_editions` deletes every edition the incoming document does not name, under `Scope::Scan` too. Measured across three real commands: `library import` then `library scan` then `library export --in-place` rewrote the reader's own `taiyaku.json` from `"Go-Toubun no Hanayome, volume 1" / ltr / "Japanese raw"` to `"Series - v01" / rtl / "raw"`.
+`update_work` writes `title`, `reading` and `hub` unconditionally; only `sidecar_path` is `COALESCE`d. `replace_editions` deletes every edition the incoming document does not name, under `Scope::Scan` too. Measured across three real commands: `library import` then `library scan` then `library export --in-place` rewrote the reader's own `taiyaku.json` from `"Go-Toubun no Hanayome, volume 1" / ltr / "Japanese edition"` to `"Series - v01" / rtl / "raw"`.
 
 **`import::scanned`'s own doc enumerates what a scan speaks for and names exactly two exemptions.** The work block is not among them.
 

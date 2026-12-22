@@ -494,7 +494,7 @@ fn a_copy_pair_whose_readings_differ_now_links_nothing() {
     );
 
     let tree = crate::tests::tempdir("chapter-copy-numberless");
-    let directory = tree.path().join("Tachidesk/mangas/X (EN)/S");
+    let directory = tree.path().join("Titletree/mangas/X (EN)/S");
     let a = "GroupA_Chapter 5.cbz";
     let b = "GroupB_Chapter 5.cbz";
     for (name, label) in [(C004, "chapter 4"), (a, "copy C"), (b, "copy B")] {
@@ -509,7 +509,7 @@ fn a_copy_pair_whose_readings_differ_now_links_nothing() {
         assert_eq!(place_of(new, None), Place::Numberless);
         std::fs::rename(directory.join(old), directory.join(new)).expect("renames a chapter");
     }
-    crate::scan::scan_root(&conn, &root).expect("walks Tachidesk again");
+    crate::scan::scan_root(&conn, &root).expect("walks Titletree again");
 
     derive::derive(&conn).expect("derives after both copies lose their number");
 
@@ -1288,7 +1288,7 @@ fn chapters_in_one_volume_sit_in_number_order() {
 
 /// An extra, a range and a numberless chapter each anchor by their pages, and
 /// sit in v02's edition of them by place; an extra with no pair stays in the
-/// entry. A name giving no number is a chapter only in Tachidesk's layout, so
+/// entry. A name giving no number is a chapter only in Titletree's layout, so
 /// the oneshot sits in it beneath the `fan` directory.
 #[test]
 fn an_extra_a_range_and_a_numberless_chapter_anchor_by_their_pages() {
@@ -2137,25 +2137,25 @@ fn a_chapter_does_not_follow_into_an_entry_held_by_hand() {
 }
 
 /// v01 of `Spy × Family` under `raw`, reached by `raw_libraries`, and two
-/// Tachidesk sources' title directories of `Spy X Family` under the
-/// Tachidesk directory, keyed `Tachidesk` and reached by
-/// `tachidesk_libraries`: MarshFen's Chapters 1 to 3 and Mossyharbour's 7
+/// Titletree sources' title directories of `Spy X Family` under the
+/// Titletree directory, keyed `Titletree` and reached by
+/// `titletree_libraries`: MarshFen's Chapters 1 to 3 and Mossyharbour's 7
 /// and 8, derived once, then MarshFen's Chapter 1 paired with v01 at 0.95.
 fn spy_family(
     label: &str,
     raw_libraries: &[&str],
-    tachidesk_libraries: &[&str],
+    titletree_libraries: &[&str],
 ) -> (crate::tests::TempDir, Library) {
     let tree = crate::tests::tempdir(label);
     archives(
         tree.path(),
         &[
             "raw/Spy × Family/Spy × Family v01.cbz",
-            "Tachidesk/mangas/MarshFen (EN)/Spy X Family/Chapter 1.cbz",
-            "Tachidesk/mangas/MarshFen (EN)/Spy X Family/Chapter 2.cbz",
-            "Tachidesk/mangas/MarshFen (EN)/Spy X Family/Chapter 3.cbz",
-            "Tachidesk/mangas/Mossyharbour (EN)/Spy X Family/Chapter 7.cbz",
-            "Tachidesk/mangas/Mossyharbour (EN)/Spy X Family/Chapter 8.cbz",
+            "Titletree/mangas/MarshFen (EN)/Spy X Family/Chapter 1.cbz",
+            "Titletree/mangas/MarshFen (EN)/Spy X Family/Chapter 2.cbz",
+            "Titletree/mangas/MarshFen (EN)/Spy X Family/Chapter 3.cbz",
+            "Titletree/mangas/Mossyharbour (EN)/Spy X Family/Chapter 7.cbz",
+            "Titletree/mangas/Mossyharbour (EN)/Spy X Family/Chapter 8.cbz",
         ],
         3,
     );
@@ -2166,22 +2166,22 @@ fn spy_family(
         shelved_in(
             &conn,
             tree.path(),
-            "Tachidesk",
-            tachidesk_libraries,
-            Some("Tachidesk"),
+            "Titletree",
+            titletree_libraries,
+            Some("Titletree"),
         );
         derive::derive(&conn).expect("derives before pairing");
         assert_eq!(
             members_by_work(&conn),
             vec![
-                on_work("Spy X Family", None, "Tachidesk", "Chapter 1.cbz"),
-                on_work("Spy X Family", None, "Tachidesk", "Chapter 2.cbz"),
-                on_work("Spy X Family", None, "Tachidesk", "Chapter 3.cbz"),
-                on_work("Spy X Family", None, "Tachidesk", "Chapter 7.cbz"),
-                on_work("Spy X Family", None, "Tachidesk", "Chapter 8.cbz"),
+                on_work("Spy X Family", None, "Titletree", "Chapter 1.cbz"),
+                on_work("Spy X Family", None, "Titletree", "Chapter 2.cbz"),
+                on_work("Spy X Family", None, "Titletree", "Chapter 3.cbz"),
+                on_work("Spy X Family", None, "Titletree", "Chapter 7.cbz"),
+                on_work("Spy X Family", None, "Titletree", "Chapter 8.cbz"),
                 on_work("Spy × Family", Some(1.0), "raw", "Spy × Family v01.cbz"),
             ],
-            "the fixture: every chapter in Spy X Family's entry under Tachidesk"
+            "the fixture: every chapter in Spy X Family's entry under Titletree"
         );
         paired(&conn, "Chapter 1.cbz", "Spy × Family v01.cbz", 0.95);
     }
@@ -2191,11 +2191,11 @@ fn spy_family(
 /// Where each placed chapter of [`spy_family`] stands after its pair.
 fn spy_family_placed() -> Vec<OnWork> {
     vec![
-        on_work("Spy X Family", None, "Tachidesk", "Chapter 7.cbz"),
-        on_work("Spy X Family", None, "Tachidesk", "Chapter 8.cbz"),
-        on_work("Spy × Family", Some(1.0), "Tachidesk", "Chapter 1.cbz"),
-        on_work("Spy × Family", None, "Tachidesk", "Chapter 2.cbz"),
-        on_work("Spy × Family", None, "Tachidesk", "Chapter 3.cbz"),
+        on_work("Spy X Family", None, "Titletree", "Chapter 7.cbz"),
+        on_work("Spy X Family", None, "Titletree", "Chapter 8.cbz"),
+        on_work("Spy × Family", Some(1.0), "Titletree", "Chapter 1.cbz"),
+        on_work("Spy × Family", None, "Titletree", "Chapter 2.cbz"),
+        on_work("Spy × Family", None, "Titletree", "Chapter 3.cbz"),
         on_work("Spy × Family", Some(1.0), "raw", "Spy × Family v01.cbz"),
     ]
 }
@@ -2222,7 +2222,7 @@ fn entry_libraries_by_member(conn: &Connection) -> Vec<(String, Option<String>)>
     read
 }
 
-/// A Tachidesk title's origin is its own title directory under the source:
+/// A Titletree title's origin is its own title directory under the source:
 /// MarshFen's Chapter 1 placed in v01 leads MarshFen's `Spy X Family` to
 /// `Spy × Family`, while Mossyharbour's, which placed nothing, stays.
 #[test]
@@ -2235,12 +2235,12 @@ fn a_title_directory_follows_its_own_placed_chapters() {
     assert_eq!(
         members_by_work(&conn),
         spy_family_placed(),
-        "Chapter 1 on v01 under Tachidesk; MarshFen's Chapters 2 and 3 follow it into \
+        "Chapter 1 on v01 under Titletree; MarshFen's Chapters 2 and 3 follow it into \
          Spy × Family's entry; Mossyharbour's 7 and 8 stay in Spy X Family's"
     );
 }
 
-/// The Tachidesk directory in library A alone and v01's in A and B: the
+/// The Titletree directory in library A alone and v01's in A and B: the
 /// chapters MarshFen's directory takes into `Spy × Family` go to the entry A
 /// alone reaches, the libraries reaching their own directory.
 #[test]
@@ -2271,7 +2271,7 @@ fn a_followed_chapter_keeps_its_librarys_entry() {
             ("Chapter 7.cbz".to_owned(), only_a.clone()),
             ("Chapter 8.cbz".to_owned(), only_a),
         ],
-        "each entry is keyed by A alone, the library reaching the Tachidesk directory"
+        "each entry is keyed by A alone, the library reaching the Titletree directory"
     );
 }
 
@@ -2365,7 +2365,7 @@ fn a_place_on_a_chapter_that_follows_its_directory_moves_with_it() {
             (s_v01, Value::Text("fan".to_owned())),
             (t_v01, Value::Text("fan".to_owned()))
         ],
-        "the read-through rows are new, on the volumes' fan editions"
+        "the read-through rows are new, on the volumes' alt editions"
     );
     assert_eq!(
         (
@@ -3034,14 +3034,14 @@ fn a_chapter_no_rule_holds_stays_on_the_guest_shown_until_the_split() {
     }
 }
 
-/// Two Tachidesk sources' chapters of S, each paired with v01: the fixture
-/// keys the Tachidesk directory `Tachidesk`, so v01's work holds one
-/// `Tachidesk` edition of both, and S holds no entry.
+/// Two Titletree sources' chapters of S, each paired with v01: the fixture
+/// keys the Titletree directory `Titletree`, so v01's work holds one
+/// `Titletree` edition of both, and S holds no entry.
 #[test]
-fn two_tachidesk_sources_chapters_in_one_volume_are_one_edition() {
-    const ONE: &str = "Tachidesk/mangas/MarshFen (EN)/S/Chapter 1.cbz";
-    const TWO: &str = "Tachidesk/mangas/Mossyharbour (EN)/S/Chapter 2.cbz";
-    let tree = crate::tests::tempdir("placement-tachidesk");
+fn two_titletree_sources_chapters_in_one_volume_are_one_edition() {
+    const ONE: &str = "Titletree/mangas/MarshFen (EN)/S/Chapter 1.cbz";
+    const TWO: &str = "Titletree/mangas/Mossyharbour (EN)/S/Chapter 2.cbz";
+    let tree = crate::tests::tempdir("placement-titletree");
     archives(tree.path(), &["raw/S/S v01.cbz", ONE, TWO], 3);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
@@ -3049,19 +3049,19 @@ fn two_tachidesk_sources_chapters_in_one_volume_are_one_edition() {
     shelved_in(
         &conn,
         tree.path(),
-        "Tachidesk",
+        "Titletree",
         &["Manga"],
-        Some("Tachidesk"),
+        Some("Titletree"),
     );
     derive::derive(&conn).expect("derives");
     assert_eq!(
         held(&conn),
         [
             in_volume(1.0, "raw", "S v01.cbz"),
-            in_entry("Tachidesk", "Chapter 1.cbz"),
-            in_entry("Tachidesk", "Chapter 2.cbz"),
+            in_entry("Titletree", "Chapter 1.cbz"),
+            in_entry("Titletree", "Chapter 2.cbz"),
         ],
-        "the fixture: both sources' chapters in S's entry under Tachidesk"
+        "the fixture: both sources' chapters in S's entry under Titletree"
     );
     for chapter in ["Chapter 1.cbz", "Chapter 2.cbz"] {
         paired(&conn, chapter, "S v01.cbz", 0.95);
@@ -3072,15 +3072,15 @@ fn two_tachidesk_sources_chapters_in_one_volume_are_one_edition() {
     assert_eq!(
         held(&conn),
         [
-            in_volume(1.0, "Tachidesk", "Chapter 1.cbz"),
-            in_volume(1.0, "Tachidesk", "Chapter 2.cbz"),
+            in_volume(1.0, "Titletree", "Chapter 1.cbz"),
+            in_volume(1.0, "Titletree", "Chapter 2.cbz"),
             in_volume(1.0, "raw", "S v01.cbz"),
         ]
     );
 }
 
 #[test]
-fn copies_from_two_tachidesk_title_directories_show_one_in_the_volume() {
+fn copies_from_two_titletree_title_directories_show_one_in_the_volume() {
     let tree = crate::tests::tempdir("placement-kimetsu-copies");
     let volume = "Kimetsu no Yaiba v01.cbz";
     let group_a = "GroupA_Chapter 1.cbz";
@@ -3091,7 +3091,7 @@ fn copies_from_two_tachidesk_title_directories_show_one_in_the_volume() {
         &["raw/Kimetsu no Yaiba/Kimetsu no Yaiba v01.cbz"],
         3,
     );
-    let cirvox = tree.path().join("Tachidesk/mangas/Cirvox (EN)");
+    let cirvox = tree.path().join("Titletree/mangas/Cirvox (EN)");
     for (title, name, label) in [
         ("Demon Slayer_ Kimetsu no Yaiba", group_a, "copy C"),
         ("Demon Slayer_ Kimetsu no Yaiba", group_b, "copy B"),
@@ -3105,9 +3105,9 @@ fn copies_from_two_tachidesk_title_directories_show_one_in_the_volume() {
     shelved_in(
         &conn,
         tree.path(),
-        "Tachidesk",
+        "Titletree",
         &["Manga"],
-        Some("Tachidesk"),
+        Some("Titletree"),
     );
     derive::derive(&conn).expect("derives before pairing");
     for (name, height) in [(group_a, 1600), (group_b, 1800), (chapter, 1700)] {
@@ -3129,9 +3129,9 @@ fn copies_from_two_tachidesk_title_directories_show_one_in_the_volume() {
     assert_eq!(
         held(&conn),
         [
-            in_volume(1.0, "Tachidesk", group_b),
-            spare_in_volume(1.0, "Tachidesk", group_a),
-            spare_in_volume(1.0, "Tachidesk", chapter),
+            in_volume(1.0, "Titletree", group_b),
+            spare_in_volume(1.0, "Titletree", group_a),
+            spare_in_volume(1.0, "Titletree", chapter),
             in_volume(1.0, "raw", volume),
         ]
     );
@@ -6948,7 +6948,7 @@ fn chapters_anchored_in_two_editions_align_with_each() {
                 [paired_run((0, 2), (4, 6)), unpaired_run((3, 5))].as_slice()
             ),
         ],
-        "each volume edition gets its own alignment with each chapter's offset across the whole fan edition"
+        "each volume edition gets its own alignment with each chapter's offset across the whole alt edition"
     );
     assert_eq!(report.unwritten_alignments, 0, "no unwritten alignment");
 }
@@ -7061,7 +7061,7 @@ fn an_anchor_on_a_copy_its_edition_does_not_show_writes_none() {
             in_volume(1.0, "raw", "S v01.cbz"),
             spare_in_volume(1.0, "raw", "S v01 [scan].cbz"),
         ],
-        "c001 stays in v01's fan edition even when anchored on the spare copy"
+        "c001 stays in v01's alt edition even when anchored on the spare copy"
     );
     assert_eq!(
         alignments_of(&conn, v01),
@@ -7106,7 +7106,7 @@ fn an_equal_c_against_two_copies_aligns_from_the_shown_copys_pair() {
             in_volume(1.0, "raw", "S v01.cbz"),
             spare_in_volume(1.0, "raw", "S v01 [scan].cbz"),
         ],
-        "c001 placed in v01's fan edition"
+        "c001 placed in v01's alt edition"
     );
     assert_eq!(
         alignments_of(&conn, v01)

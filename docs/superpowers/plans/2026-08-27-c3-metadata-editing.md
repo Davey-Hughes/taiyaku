@@ -632,7 +632,7 @@ against the current display value:
 
 The existing comment at `import.rs:776` explains why a scan must not take the
 incoming label at face value — *"an import that took the incoming label at
-face value renamed a person's `Japanese raw` to `raw` on the next routine
+face value renamed a person's `Japanese edition` to `raw` on the next routine
 rescan"*, measured in C2's whole-branch review. That argument is the same one
 this step extends to the provenance columns; keep it and extend it rather than
 writing a second one.

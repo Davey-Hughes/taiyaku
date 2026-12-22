@@ -230,7 +230,7 @@ struct DownloadEngineTests {
         let rawEdition = Edition(
             id: "ed-raw",
             key: "raw",
-            label: "Japanese Raw",
+            label: "Japanese Edition",
             pageCount: 192,
             isDefault: true,
             mediaKind: .comic,
@@ -665,7 +665,7 @@ struct DownloadEngineTests {
         let edition = Edition(
             id: "ed-1",
             key: "raw",
-            label: "Japanese Raw",
+            label: "Japanese Edition",
             pageCount: 192,
             isDefault: true,
             mediaKind: .comic,

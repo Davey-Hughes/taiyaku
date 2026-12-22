@@ -127,7 +127,7 @@ fn a_chapter_file_gets_a_chapter_and_no_volume() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "Kaguya-sama - Fan Translated/Kaguya-sama - c001.cbz",
+        "Kaguya-sama - Alt Translated/Kaguya-sama - c001.cbz",
     );
     assert_eq!(resolved.chapter, Some(1.0));
     assert_eq!(resolved.volume, None);
@@ -210,8 +210,8 @@ fn load_reads_the_seeded_defaults_from_a_real_migration() {
     assert_eq!(resolved.volume, Some(1.0));
 
     let chapters = [
-        "Kaguya-sama - Fan Translated/Kaguya-sama - c001.cbz",
-        "Kaguya-sama - Fan Translated/Kaguya-sama - c002.cbz",
+        "Kaguya-sama - Alt Translated/Kaguya-sama - c001.cbz",
+        "Kaguya-sama - Alt Translated/Kaguya-sama - c002.cbz",
     ];
     let chapter_resolved = engine.resolve(&root(), &shape_of(&chapters), chapters[0]);
     assert_eq!(chapter_resolved.chapter, Some(1.0));
@@ -221,7 +221,7 @@ fn load_reads_the_seeded_defaults_from_a_real_migration() {
             chapter_resolved.series.as_deref(),
             chapter_resolved.provenance[&Field::Series]
         ),
-        (Some("Kaguya-sama - Fan Translated"), 5),
+        (Some("Kaguya-sama - Alt Translated"), 5),
         "the directory rule, which migration 38 adds as rule 5"
     );
 }
@@ -606,7 +606,7 @@ fn fields_settable_by_ignores_a_stray_set_column_a_builtin_rules_kind_can_never_
 /// stray `set_*` column included; its chapter mark is no field.
 #[test]
 fn fields_settable_by_names_the_layouts_series_and_language() {
-    let mut layout = rule(5, "builtin-tachidesk", "", "path");
+    let mut layout = rule(5, "builtin-titletree", "", "path");
     layout.set_edition_key = Some("stray".to_owned());
 
     assert_eq!(
@@ -676,18 +676,22 @@ fn rule_kind_and_match_on_refuse_a_string_outside_their_fixed_vocabulary() {
     assert!("nowhere".parse::<MatchOn>().is_err());
 }
 
+/// The six kinds and the value the `rule.kind` column holds for each.
+const KINDS: [(RuleKind, &str); 6] = [
+    (RuleKind::Prefix, "prefix"),
+    (RuleKind::Regex, "regex"),
+    (RuleKind::BuiltinVolume, "builtin-volume"),
+    (RuleKind::BuiltinChapter, "builtin-chapter"),
+    (RuleKind::BuiltinSeries, "builtin-series"),
+    (RuleKind::BuiltinTitletree, "builtin-titletree"),
+];
+
 /// [`replace_all`] writes a kind's `Display` to the column [`read`] parses it
 /// from, so each of the six must come back as itself.
 #[test]
 fn every_rule_kind_reads_back_from_the_string_it_writes() {
-    for (kind, column) in [
-        (RuleKind::Prefix, "prefix"),
-        (RuleKind::Regex, "regex"),
-        (RuleKind::BuiltinVolume, "builtin-volume"),
-        (RuleKind::BuiltinChapter, "builtin-chapter"),
-        (RuleKind::BuiltinSeries, "builtin-series"),
-        (RuleKind::BuiltinTachidesk, "builtin-tachidesk"),
-    ] {
+    assert_eq!(RuleKind::ALL, KINDS.map(|(kind, _)| kind));
+    for (kind, column) in KINDS {
         assert_eq!(kind.to_string(), column);
         assert_eq!(column.parse::<RuleKind>(), Ok(kind), "{column}");
     }
@@ -736,7 +740,7 @@ fn rules_export_and_import_round_trip() {
 }
 
 /// A fresh library's export is exactly the five seeded defaults, the
-/// directory rule in seeded rule 1's place and the Tachidesk rule last —
+/// directory rule in seeded rule 1's place and the Titletree rule last —
 /// pinned so the round trip above is proven against real content and not
 /// against two empty tables agreeing with nothing.
 #[test]
@@ -748,7 +752,7 @@ fn a_fresh_librarys_export_names_the_five_seeded_defaults() {
         r#""kind": "builtin-volume""#,
         r#""kind": "builtin-chapter""#,
         r#""pattern": "^(?<series>.+?)[ _-]+v""#,
-        r#""kind": "builtin-tachidesk""#,
+        r#""kind": "builtin-titletree""#,
     ] {
         assert!(json.contains(pattern), "{pattern} missing from {json}");
     }
@@ -957,6 +961,36 @@ fn importing_a_rule_scoped_to_an_unknown_root_refuses_and_leaves_the_rule_set_un
         export_json(&conn).expect("export"),
         before,
         "a rule naming an unknown root must not touch the existing rule set at all"
+    );
+}
+
+/// A rules file from another build may hold a kind this one does not read, and
+/// the refusal is all its owner has to correct it by: the rule, the kind it
+/// holds and every kind it could hold instead.
+#[test]
+fn importing_a_rule_of_an_unknown_kind_lists_every_kind_and_leaves_the_rule_set_untouched() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let before = export_json(&conn).expect("export");
+
+    let json = r#"[
+        {"ordinal": 7, "enabled": true, "root_path": null, "kind": "bogus-kind",
+         "pattern": "", "match_on": "path", "set_edition_key": null,
+         "set_kind": null, "set_language": null,
+         "set_series": null, "note": null}
+    ]"#;
+
+    let err = import_json(&conn, json).unwrap_err();
+    let kinds = KINDS.map(|(_, column)| column).join(", ");
+    assert_eq!(
+        err,
+        format!("rule at ordinal 7: unknown rule kind \"bogus-kind\": this build reads {kinds}")
+    );
+
+    assert_eq!(
+        export_json(&conn).expect("export"),
+        before,
+        "a rule of an unknown kind must not touch the existing rule set at all"
     );
 }
 
@@ -1953,7 +1987,7 @@ fn created_rule_reads_back_with_the_content_it_was_given() {
 #[test]
 fn a_directory_qualifies_a_series_only_across_a_separator_and_with_something_to_say() {
     // Directories that qualify the captured series.
-    assert!(qualifies("[Oshi no Ko] - Fan Translated", "[Oshi no Ko]"));
+    assert!(qualifies("[Oshi no Ko] - Alt Translated", "[Oshi no Ko]"));
     assert!(qualifies("Death Note (Colored Cabinet)", "Death Note"));
     assert!(qualifies(
         "Yu Yu Hakusho - Colored (Colored Cabinet)",
@@ -2006,9 +2040,9 @@ fn a_directory_that_qualifies_the_captured_series_keeps_its_qualifier() {
     let fan = engine.resolve(
         &root(),
         &Shape::default(),
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
-    assert_eq!(fan.series.as_deref(), Some("[Oshi no Ko] - Fan Translated"));
+    assert_eq!(fan.series.as_deref(), Some("[Oshi no Ko] - Alt Translated"));
     assert_eq!(fan.volume, Some(1.0), "the volume still comes from rule 2");
 
     let official = engine.resolve(
@@ -2073,11 +2107,11 @@ fn a_restored_series_is_credited_to_the_rule_that_read_the_directory() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
         resolved.series.as_deref(),
-        Some("[Oshi no Ko] - Fan Translated")
+        Some("[Oshi no Ko] - Alt Translated")
     );
     assert_eq!(resolved.provenance[&Field::Series], 1);
 }
@@ -2092,7 +2126,7 @@ fn a_literal_series_on_a_name_rule_is_never_reconciled() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
         resolved.series.as_deref(),
@@ -2113,11 +2147,11 @@ fn a_captured_series_on_a_users_name_rule_is_reconciled_like_rule_four() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
         resolved.series.as_deref(),
-        Some("[Oshi no Ko] - Fan Translated")
+        Some("[Oshi no Ko] - Alt Translated")
     );
     assert_eq!(resolved.provenance[&Field::Series], 1);
 }
@@ -2147,11 +2181,11 @@ fn a_series_read_by_a_parent_rule_is_restored_too() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "Manga/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "Manga/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
         resolved.series.as_deref(),
-        Some("[Oshi no Ko] - Fan Translated")
+        Some("[Oshi no Ko] - Alt Translated")
     );
     assert_eq!(resolved.provenance[&Field::Series], 1);
 }
@@ -2168,7 +2202,7 @@ fn a_literal_series_beside_a_capture_of_another_field_is_never_reconciled() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
         resolved.series.as_deref(),
@@ -2184,7 +2218,7 @@ fn a_literal_series_beside_a_capture_of_another_field_is_never_reconciled() {
 fn the_last_directory_reading_rule_is_the_one_restored() {
     let engine = engine_of(&[
         rule(1, "regex", "^(?<series>[^/]+)/", "path"),
-        rule(2, "prefix", "", "path").sets_series("[Oshi no Ko] - Fan TL"),
+        rule(2, "prefix", "", "path").sets_series("[Oshi no Ko] - Alt TL"),
         rule(3, "builtin-volume", "", "name"),
         rule(4, "regex", "^(?<series>.+?)[ _-]+v", "name"),
     ]);
@@ -2192,9 +2226,9 @@ fn the_last_directory_reading_rule_is_the_one_restored() {
     let resolved = engine.resolve(
         &root(),
         &Shape::default(),
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
-    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan TL"));
+    assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Alt TL"));
     assert_eq!(resolved.provenance[&Field::Series], 2);
 }
 
@@ -2344,8 +2378,8 @@ fn a_later_rule_that_gives_a_series_wins_over_the_directory_rule() {
 #[test]
 fn a_qualifying_directory_keeps_its_qualifier_under_the_directory_rule() {
     let shape = shape_of(&[
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v02.cbz",
         "Downloads/One Piece - v01.cbz",
         "Downloads/Naruto - v01.cbz",
     ]);
@@ -2353,13 +2387,13 @@ fn a_qualifying_directory_keeps_its_qualifier_under_the_directory_rule() {
         let engine = engine_of(&the_directory_rule_then_defaults(match_on));
         for (rel_path, series, decided_by) in [
             (
-                "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
-                "[Oshi no Ko] - Fan Translated",
+                "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
+                "[Oshi no Ko] - Alt Translated",
                 1,
             ),
             (
-                "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
-                "[Oshi no Ko] - Fan Translated",
+                "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v02.cbz",
+                "[Oshi no Ko] - Alt Translated",
                 1,
             ),
             ("Downloads/One Piece - v01.cbz", "One Piece", 4),
@@ -2385,8 +2419,8 @@ fn the_directory_rules_series_counts_as_captured() {
     let shape = shape_of(&[
         "Vagabond/Vagabond 01.cbz",
         "Vagabond/Vagabond 02.cbz",
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v02.cbz",
     ]);
     let alone = engine_of(&[rule(1, "builtin-series", "", "parent")]);
     let decided = alone.resolve(&root(), &shape, "Vagabond/Vagabond 01.cbz");
@@ -2398,7 +2432,7 @@ fn the_directory_rules_series_counts_as_captured() {
     let restored = layered.resolve(
         &root(),
         &shape,
-        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(restored.provenance[&Field::Series], 1);
     assert!(
@@ -2760,9 +2794,9 @@ fn kept_seed_rule_names_the_kept_rule() {
     }
 }
 
-// --- Tachidesk's download layout --------------------------------------------
+// --- Titletree's download layout --------------------------------------------
 
-/// A RuriDragon chapter as Tachidesk downloads it; its name reads chapter 10.
+/// A RuriDragon chapter as Titletree downloads it; its name reads chapter 10.
 const RURI: &str = "mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 10_ Put It to Use.cbz";
 
 /// A Dandadan chapter whose name reads no chapter number.
@@ -2775,7 +2809,7 @@ const ALL_SOURCE: &str = "mangas/Cirvox (Understory) (ALL)/Kimetsu no Yaiba/Chap
 /// the seed puts it.
 fn the_directory_rule_defaults_and_the_layout(match_on: &str) -> Vec<Rule> {
     let mut rules = the_directory_rule_then_defaults("parent");
-    rules.push(rule(5, "builtin-tachidesk", "", match_on));
+    rules.push(rule(5, "builtin-titletree", "", match_on));
     rules
 }
 

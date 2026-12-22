@@ -96,7 +96,7 @@ question.
 four zips and one rar stamps the four and says so; a work holding no zip
 member at all has no control, not a disabled one.
 
-The cost accepted: a work holding both a fan edition and a 430 MB-per-page
+The cost accepted: a work holding both an alt edition and a 430 MB-per-page
 archival edition rewrites both, and §1.3 is what keeps that from being paid
 twice.
 
@@ -114,7 +114,7 @@ codebase reads a chapter number out of a `ComicInfo.xml`.
 `librarydoc.rs`'s `from_json` parses it, so a person can hand-write it into a
 `.library.json` — but the scanner's only ComicInfo read is
 `taiyaku-cli/src/credits.rs`, which pulls `<ScanInformation>` for the
-scanlation group, and `comicinfo::xml` writes a group as `<Publisher>`. The
+translation group, and `comicinfo::xml` writes a group as `<Publisher>`. The
 round trip is open at neither end.
 
 So no column, and no scanner branch, per the standing rule that a decision

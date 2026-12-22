@@ -25,7 +25,7 @@ import { zoomModule } from './zoom'
  * `settingsModule` claims one key (`s`) for the panel and nothing else, so
  * `Settings.tsx`'s generated panel renders no section for it — see that
  * module's own doc. `creditsModule` claims `C` for the panel that lists a
- * scanlation group's own pages — one key, the same shape as `settingsModule`'s
+ * translation group's own pages — one key, the same shape as `settingsModule`'s
  * single claim. `annotationsModule` claims more than one key (`n`, `r`, `a`,
  * `z`, `Z`); `buildRegistry`'s collision check treats them as separate
  * claims, so a later module taking any one of them fails at import rather

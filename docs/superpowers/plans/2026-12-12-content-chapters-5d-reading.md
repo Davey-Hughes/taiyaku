@@ -290,7 +290,7 @@ Davey took the recommended labels (open question 2, 2026-12-12).
 - Modify: `docs/status.md`, `docs/notes.md`.
 
 - [ ] **Step 1: Close O801** as a five-part edit (memory "Open items ritual"): row ticked, closed by this PR, saying what follows, what waits and why (decisions 1 to 4); the "N are now closed" sentence; "What remains"; the Rust test count (gated by `scripts/status-test-count.mjs`); the web counts measured with `vitest run --project node` and `--project jsdom`, not added up.
-- [ ] **Step 2: Narrow O243**: shape (c) for chapter editions retires (Task 4); shapes (a), (b), (c) for volume material, the Tachidesk shape (a) and the measurement rows of decision 4 remain.
+- [ ] **Step 2: Narrow O243**: shape (c) for chapter editions retires (Task 4); shapes (a), (b), (c) for volume material, the Titletree shape (a) and the measurement rows of decision 4 remain.
 - [ ] **Step 3: One sentence each on O811 and O815**: the entry offered next, and a grown entry, are further Continue cards each covers.
 - [ ] **Step 4: Open one row** (number from the coordinator): a derive cancelled between its writes and its tail marks no volume read for the chapters it moved, since the next derive's snapshot is taken after those writes. Head count word, "leaving N", row, bullet, "What remains".
 - [ ] **Step 5: notes.md section** "Content matching PR 5d: reading (<date>)": the decisions above, what each flipped test now pins, pack cuts B's calls, and no measurement this plan has not run.

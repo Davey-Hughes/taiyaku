@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Copy one volume's worth of a fan edition off the NAS into a corpus work, and
+# Copy one volume's worth of an alt edition off the NAS into a corpus work, and
 # print the provenance rows that docs/notes.md's "Provenance: where the
 # measured material came from" table wants.
 #
-#   scripts/ingest-fan-edition.sh \
-#     "/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated" \
+#   scripts/ingest-alt-edition.sh \
+#     "/srv/manga/Lanterns of Quillmere - Alt Translated" \
 #     ' - v1 c' \
-#     corpus/kobayashi-v01
+#     corpus/quillmere-v01
 #
 # The filter is a fixed string matched against the file name, not a glob and
 # not a regex: the names hold brackets, apostrophes and multiplication signs,
@@ -15,7 +15,7 @@
 # It may also be a COMMA-SEPARATED LIST of fixed strings, and a file is taken
 # when any one of them matches:
 #
-#   scripts/ingest-fan-edition.sh "$src" ' - c001., - c002., - c003.' <work>
+#   scripts/ingest-alt-edition.sh "$src" ' - c001., - c002., - c003.' <work>
 #
 # Volume-marked editions need one substring - ' - v1 c' takes a whole volume.
 # Editions numbered only by chapter need the range spelled out, because there
@@ -28,9 +28,9 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-src="${1:?usage: ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>}"
-filter="${2:?usage: ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>}"
-work="${3:?usage: ingest-fan-edition.sh <source-dir> <name-filter> <corpus-work>}"
+src="${1:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>}"
+filter="${2:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>}"
+work="${3:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>}"
 
 [ -d "$src" ] || { echo "error: $src is not a directory" >&2; exit 2; }
 [ -d "$work" ] || { echo "error: $work is not a corpus work directory" >&2; exit 2; }
@@ -88,4 +88,4 @@ done < <(find "$src" -maxdepth 1 -type f -name '*.cbz' -print0 | sort -z)
   exit 4
 }
 
-echo "ingest-fan-edition: $copied member(s) into $dest" >&2
+echo "ingest-alt-edition: $copied member(s) into $dest" >&2

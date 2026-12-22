@@ -150,7 +150,7 @@ const CONTINUING = Array.from({ length: 6 }, (_, i) => ({
 const EDITIONS = [
   'Manga (RAW)',
   'Go-Toubun no Hanayome v03 (RAW) [c024-036].cbz + 11 more',
-  'Go-Toubun no Hanayome - Fan Translated - c000.cbz + 6 more',
+  'Go-Toubun no Hanayome - Alt Translated - c000.cbz + 6 more',
   'Manga',
   'Go-Toubun no Hanayome - Full Color Edition [Digital] v01.cbz',
 ].map((label, i) => edition(`e${i}`, label))

@@ -14,7 +14,7 @@ fn full() -> ComicInfo {
             ("group".to_string(), "Some Group".to_string()),
             ("publisher".to_string(), "Kodansha".to_string()),
         ],
-        notes: Some("Japanese raw".to_string()),
+        notes: Some("Japanese edition".to_string()),
     }
 }
 
@@ -32,7 +32,7 @@ fn every_fact_that_exists_becomes_an_element() {
     assert!(out.contains("<Writer>Negi Haruba</Writer>"));
     assert!(out.contains("<Penciller>An Artist</Penciller>"));
     assert!(out.contains("<Translator>A Translator</Translator>"));
-    assert!(out.contains("<Notes>Japanese raw</Notes>"));
+    assert!(out.contains("<Notes>Japanese edition</Notes>"));
 }
 
 /// Every one of `element_for`'s five roles, pinned to the exact element it must
@@ -63,7 +63,7 @@ fn a_group_and_a_publisher_share_one_element() {
     let out = xml(&full());
     assert!(
         out.contains("<Publisher>Some Group, Kodansha</Publisher>"),
-        "a scanlation group is who published that edition; got {out}"
+        "a translation group is who published that edition; got {out}"
     );
 }
 
@@ -168,7 +168,7 @@ fn read_gets_the_series_the_language_and_the_label_out_of_the_rows() {
     .unwrap();
     conn.execute(
         "INSERT INTO edition (id, work_id, key, label, language)
-         VALUES (1, 1, 'raw', 'Japanese raw', 'ja')",
+         VALUES (1, 1, 'raw', 'Japanese edition', 'ja')",
         [],
     )
     .unwrap();
@@ -191,7 +191,7 @@ fn read_gets_the_series_the_language_and_the_label_out_of_the_rows() {
         "is_primary wins"
     );
     assert_eq!(info.language.as_deref(), Some("ja"));
-    assert_eq!(info.notes.as_deref(), Some("Japanese raw"));
+    assert_eq!(info.notes.as_deref(), Some("Japanese edition"));
     assert_eq!(info.number, Some(1.0));
     assert_eq!(info.page_count, 194);
     assert_eq!(

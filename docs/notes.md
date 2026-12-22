@@ -158,9 +158,9 @@ the hub's page count losing under 0.5% against each other and the two furthest
 losing 3.5% — so it is worth choosing on evidence rather than convention.
 
 The preference to encode is: **one edition is the base, chosen for quality and
-coverage, and everything else layers onto it.** Official releases are usually the
-cleaner scan, but not always; some fan releases beat the official one, and the
-raw is not automatically the most complete either.
+coverage, and everything else layers onto it.** Official releases are usually
+cleaner scans, but some alt releases (translations other than the publisher's,
+keyed `en-fan`) beat them, and the raw is not always the most complete either.
 
 All three criteria are things an alignment already measures:
 
@@ -208,7 +208,7 @@ page.
 **Distance from the hub predicts loss**, which is the useful finding for where to
 spend a direct edge. In Go-Toubun the raw colour edition, which shares the raw
 mono hub's page count exactly, loses 0.0–0.5% against the other spokes. The two
-editions furthest from the hub, the English Full Colour release and the fan
+editions furthest from the hub, the English Full Colour release and the alt
 translation, lose 3.5–3.7% against each other. If any pair earns a direct edge it
 is that one, and the mitigation already designed above covers it.
 
@@ -303,7 +303,7 @@ editions:
 - Kaguya: 2,499 = 3 × (214 + 211 + 210 + **198**); today 3 × (214 + 211 + 210 + **226**).
 
 Every edition matches its old page count except `en-fan`, which has gained 44
-pages in Go-Toubun and 28 in Kaguya. Both are the multi-file fan translations —
+pages in Go-Toubun and 28 in Kaguya. Both are the multi-file alt translations —
 seven chapter archives and twelve respectively — so the corpus grew them at some
 point between the two runs. **Record the spoke page counts with any future
 run**, since the comparison total is the only thing that caught this.
@@ -377,7 +377,7 @@ implement it."
 
 The first half is right and the corpus has confirmed it five times over. The
 parenthetical is wrong, and a *cleaned* Berserk edition — a tankōbon scan with
-the speech-bubble text digitally removed, the base scanlators typeset onto — is
+the speech-bubble text digitally removed, the base translators typeset onto — is
 what showed it.
 
 | Pair | Similarity peak | Monotonic |
@@ -451,9 +451,9 @@ volume-organised library counts volumes. Aligning a volume edition against a
 chapter edition *is* the mapping, and the corpus already shows it beating
 declared metadata:
 
-- Go-Toubun volume 1 is fan chapters c001–c005 **plus c005.5**, not the c000–c004
+- Go-Toubun volume 1 is alt chapters c001–c005 **plus c005.5**, not the c000–c004
   the page-count arithmetic suggested.
-- Kaguya volume 1 is c1–c10. Its fan release names two further files `v1 c5.5`
+- Kaguya volume 1 is c1–c10. Its alt release names two further files `v1 c5.5`
   and `v1 c10.5`; both filenames say volume 1 and both are wrong.
 
 A metadata-derived chapter-to-volume map would be wrong in both cases. The
@@ -511,7 +511,7 @@ survives both colourisation and translation.
 | 1 | raw mono ↔ raw colour (195/195) | 99.5% argmax on the identity diagonal |
 | 2 | raw mono ↔ EN official (195/187) | 92.8% of pages on a monotonic staircase |
 | 3 | EN mono ↔ EN Full Colour (187/199) | 96.8% |
-| 4 | raw mono ↔ EN fan chapters (195/…) | 91.3% |
+| 4 | raw mono ↔ EN alt chapters (195/…) | 91.3% |
 
 Mean similarity on correct pairs is 0.85 against 0.52 for incorrect ones —
 **separation 0.33**. These are raw argmax numbers with no sequencing at all; the
@@ -544,7 +544,7 @@ Margin over the runner-up is the discriminating signal, and it is sharp:
 `margin < 0.05` isolates the one-sided pages exactly, with no DP involved.
 
 The same raw pages get flagged against the EN official release *and* against the
-independent fan translation — {5,6,7}, {53,54}, {95,96}, {127,128}, {159,160} —
+independent alt translation — {5,6,7}, {53,54}, {95,96}, {127,128}, {159,160} —
 which is two independent editions agreeing on which raw pages the margin cannot
 place. That is about as good as unlabelled cross-validation gets, and it means
 the confidence heat strip the correction UI needs comes for free.
@@ -581,8 +581,8 @@ archives, and worth nothing today.
   independently of the source.
 - **Landscape pages exist only in the English editions** — 7 in the official, 5
   in the Full Colour, none in either raw, each exactly double width. So the
-  English releases *join* spreads that the raws *split*. Spread handling is not
-  hypothetical; it is present in volume 1 and it is the main reason the page
+  English releases *join* spreads that the originals *split*. Spread handling is
+  not hypothetical; it is present in volume 1 and it is the main reason the page
   counts move.
 - **Entry names carry structure worth reading.** The EN official encodes chapter
   and role in every filename (`c001 (v01) - p000 [Cover]`, `[ToC]`), and the EN
@@ -592,7 +592,7 @@ archives, and worth nothing today.
 ### Hazards found by getting them wrong
 
 **Lexicographic filename sort is incorrect for this corpus.** `c005.5.cbz` sorts
-*before* `c005.cbz`, so a naive glob orders the fan translation wrongly. Measured
+*before* `c005.cbz`, so a naive glob orders the alt translation wrongly. Measured
 cost of the bug: 88.7% monotonic against 91.3% once fixed. Natural-order sorting
 is required, for entries within an archive and for archives within an edition.
 
@@ -601,7 +601,7 @@ is required, for entries within an archive and for archives within an edition.
 correct, but `describe_edition` writes `members` straight from the command line.
 A glob that is not already in natural order therefore produces a document whose
 member list disagrees with the page sequence its own runs address. Kaguya v01's
-fan translation reproduces it: `*.cbz` gives `c10.5, c10, c1, c2, …` and the
+alt translation reproduces it: `*.cbz` gives `c10.5, c10, c1, c2, …` and the
 solve used `c1, c2, … c10, c10.5`. Nothing in this repository reads member order
 — `Edition::slots` sums page counts and nothing else — so the bug is invisible
 until an external reader concatenates the members itself, which is precisely what
@@ -686,7 +686,7 @@ perfect.
 
 ### Chapter-to-volume grouping cannot be assumed
 
-The design doc records that fan chapters c000–c004 sum to 199 pages and treats
+The design doc records that alt chapters c000–c004 sum to 199 pages and treats
 that as volume 1. **It is the wrong grouping.** Aligned against c000–c004, the
 raw volume's last 33 pages have no counterpart at all. The volume is
 **c001–c005, plus c005.5**.
@@ -709,11 +709,11 @@ content outside it. Extras, side stories, and omake are routinely released as
 fractional chapters and then collected in the volume. So a fractional chapter is
 a *candidate member* by default. Which pages of it land, and where, is for the
 alignment to decide — c005.5's first four pages correspond to nothing, while its
-last five are volume content. **Those four were called "scanlator title and
+last five are volume content. **Those four were called "translator title and
 credit pages" here until 2026-08-05; they are the volume's own front matter** —
 cover, title page, table of contents, decorative half-title — and they pair with
 nothing only because `c000` carries a second copy of the same front matter that
-the 1:1 rule matched first. See "Scanlation credit pages are already visible in
+the 1:1 rule matched first. See "Translation credit pages are already visible in
 the alignment", which corrects the same mistake in its own table.
 
 More broadly: editions vary in what extras they carry, so the members of an
@@ -767,9 +767,9 @@ separates the two editions, and the corpus contains at least three different one
 ## Cross-series validation, 2026-07-28
 
 Volume 1 of all four series, same hash and settings throughout (dhash, 16×16,
-luma, no crop). Corpus copied to `corpus/` — note that three of the four raws are
-**directories of loose images rather than cbz archives**, so archive reading
-cannot assume zip.
+luma, no crop). Corpus copied to `corpus/` — note that three of the four Japanese
+editions are **directories of loose images rather than cbz archives**, so
+archive reading cannot assume zip.
 
 ### The core case generalises
 
@@ -802,14 +802,14 @@ Testing the convention that fractional chapters hold volume content:
 
 So a fractional chapter is a strong *candidate* and must be offered to the
 solver, but membership is decided by alignment, not by the number. Note that
-Kaguya's fan release declares `v1` in the filename for both, and is wrong both
+Kaguya's alt release declares `v1` in the filename for both, and is wrong both
 times: page counts also lie, since c1–c10 plus c5.5 sums to exactly the raw's 213
 pages, and adding c5.5 changes the result not at all (175/213 either way).
 
 **Declared metadata is a hint. The alignment is the authority.**
 
-**Where fan editions sit.** The preference is official and clean where possible,
-but that is a default rather than a rule — some fan releases are better than the
+**Where alt editions sit.** The preference is official and clean where possible,
+but that is a default rather than a rule — some alt releases are better than the
 official one, and the chapter releases in this corpus are the messiest input by
 some distance. Nothing needs deciding in the abstract: an edition earns the base
 position by measuring better, and any edition that is not the base is a spoke
@@ -1090,10 +1090,10 @@ should be looking at.
 **This is a schema gap, found before writing the sidecar rather than after.**
 
 Go-Toubun volume 1, English official release: seven pages are landscape at
-4294×3056, exactly double the 2147×3056 of every other page. The raws have none.
-The English filenames say so outright — `p004-005`, `p046-047`, `p048-049`,
-`p052-053`, `p094-095`, `p126-127`, `p158-159`. The English edition **joins**
-double-page spreads that the raw **splits**.
+4294×3056, exactly double the 2147×3056 of every other page. The originals have
+none. The English filenames say so outright — `p004-005`, `p046-047`,
+`p048-049`, `p052-053`, `p094-095`, `p126-127`, `p158-159`. The English edition
+**joins** double-page spreads that the raw **splits**.
 
 Checking the solver's output against those seven indices: all seven are
 unreached, no raw page maps to any of them. And the gaps account for it exactly:
@@ -1331,11 +1331,11 @@ Trading a correctness property for a diagnostic convenience is a bad trade, so
 the refusal stays by design and there is now a test pinning it so the same trade
 is not made again by accident.
 
-## New raws, 2026-07-29: both schema questions closed
+## New Japanese editions, 2026-07-29: both schema questions closed
 
-Berserk, Monster and Tongari Boushi no Atelier raws obtained specifically to test
-the two things the sidecar draft left open. Neither changed the format, and three
-other things fell out.
+Japanese editions of Berserk, Monster and Tongari Boushi no Atelier were obtained
+specifically to test the two things the sidecar draft left open. Neither changed
+the format, and three other things fell out.
 
 ### No gatefolds exist in anything measured
 
@@ -1376,7 +1376,7 @@ exactly where Japanese volume 1 ends**, as an offset change rather than a
 failure. Nothing in the format needed to change, because both sides flatten
 before anything else happens.
 
-### Physically scanned raws work
+### Physically scanned Japanese editions work
 
 Monster's Japanese original is a genuine physical scan from 2002 — pages
 alternate between 736×1072 and 744×1072, which is what per-page crop variation
@@ -1654,11 +1654,11 @@ Every naming scheme below is one the corpus actually contains, for four series:
 | Go-Toubun raw | `001.jpg` … `195.jpg` — 3-digit, 1-based |
 | Kaguya raw | `0001.jpg` — 4-digit, 1-based |
 | Kaguya raw, other copy | `000.jpg` — 3-digit, **0-based** |
-| Kobayashi raw | `DQRIM.TO_001.jpg` — source-site prefix |
+| Kobayashi raw | `DQRIM.TO_001.jpg` — a prefix before the number |
 | [Oshi no Ko] raw | `0001.jpg`…`0215.jpg` **plus** `_01.jpg`…`_08.jpg` |
 | Go-Toubun EN official | `… - c001 (v01) - p000 [Cover] [dig] [Kodansha Comics] {HQ}.jpg` |
 | Go-Toubun EN colour | `…(KiteNine Scans)/Chapter 1 - The Five-part Bride/001.jpg` |
-| Fan chapters | `- c000.cbz`, `- v1 c5.5.cbz`, `- v12 c114.5.cbz`, `- c131 (2023).cbz` |
+| Alt chapters | `- c000.cbz`, `- v1 c5.5.cbz`, `- v12 c114.5.cbz`, `- c131 (2023).cbz` |
 
 Eight schemes, four series. Two of them are actively wrong before anything is
 decoded: the 0-based copy produces a constant one-page offset against its 1-based
@@ -1671,13 +1671,13 @@ Worth doing — it removes a whole class of ingestion bugs for the cost of a ren
 pass:
 
 - Zero-padding width, and 0-based versus 1-based numbering.
-- Source prefixes (`DQRIM.TO_`) and mixed schemes inside one directory.
+- A prefix before the number (`DQRIM.TO_`), and mixed schemes in one directory.
 - Nested per-chapter folders, which sort correctly only until `Chapter 10`.
 - Padding entries like Go-Toubun's `ZBlank (1).jpg`.
 
 Not fixed by any rename, because the information was never in the filename:
 
-- **Membership.** Kaguya's fan release declares `v1` for c5.5 and c10.5; neither
+- **Membership.** Kaguya's alt release declares `v1` for c5.5 and c10.5; neither
   is in the volume. Page counts agree with the wrong grouping by coincidence.
 - **Insert position.** That the colour inserts belong at the front is a fact
   about the volume, not about their names.
@@ -1715,7 +1715,7 @@ Ranked by what each actually prevents, measured against this library:
    offsetting by one against its 1-based twin, and `_01.jpg` inserts sorting to
    the end of a volume that numbers its other pages `0001.jpg`.
 2. **Put the volume number in every member's filename, and the chapter number
-   too where it applies** — `Series - v01 c005.5.cbz`. Kaguya's fan release
+   too where it applies** — `Series - v01 c005.5.cbz`. Kaguya's alt release
    already does this and it is the only membership hint in the library, even
    though it is wrong twice. A wrong hint that can be checked beats no hint.
 3. **Keep role tags rather than stripping them.** `[Cover]`, `[ToC]`, `p046-047`
@@ -1917,7 +1917,7 @@ pairing measured; the run counts do not.
 
 ### New corpus material, surveyed not yet ingested
 
-Everything below has a Japanese raw and at least one English counterpart already in
+Everything below has a Japanese edition and at least one English one already in
 the library, which roughly triples the number of series available for testing.
 
 | Series | Raw | English editions |
@@ -1951,7 +1951,7 @@ is the material base selection needed and never had.
 
 ### Chainsaw Man volume 1, three scans and a colour edition
 
-Four independent raws of one volume, each aligned against the same English release:
+Four independent scans of one Japanese volume, aligned against one English release:
 
 | Raw scan | pages | runs | paired |
 | -------- | ----- | ---- | ------ |
@@ -1989,8 +1989,8 @@ alignments on the distinct ones.
 counts unmatched slots for the A side, so a zero there says the left-hand scan
 is wholly covered and says nothing about the right-hand one — and `v01b` carries
 a slot the other two do not, which is the whole reason it wins the table above.
-Run as a duplicate set, the corpus's three raws come out as one identity pair
-and one *containment* pair rather than two identity pairs; see "Duplicate
+Run as a duplicate set, the corpus's three Japanese scans come out as one identity
+pair and one *containment* pair rather than two identity pairs; see "Duplicate
 resolution as a command, and half the identity claims above are
 containment" below.
 
@@ -2287,7 +2287,7 @@ bocchi, three copies  0-1    2 runs  124 of 125  sound, 1 within 0
                       the Gaiden file flagged and excluded from the ranking
 
 chainsawman, four     0-1    2 runs  198 of 198  sound, 0 within 1 (199 slots)
-raws (a, b, c,        0-2    1 run   198 of 198  sound, identity
+scans (a, b, c,       0-2    1 run   198 of 198  sound, identity
 colour) against       0-3    6 runs  195 of 198  sound
 the English release   1-2    3 runs  198 of 199  sound, 2 within 1
                       1-3    4 runs  197 of 199  sound
@@ -2336,7 +2336,7 @@ agreeing copies rank with `hamaji` first on 125 slots. With a reference the set 
 authority: every cluster representative is aligned against the reference, the
 flagged ones included, and the only copy that pairs anything with
 `en-gaiden-v01.cbz` is `mesvozux`. `hamaji` and `krc` pair nothing with it — the
-main-series raws refuse the Gaiden edition, which the table in that earlier
+main-series scans refuse the Gaiden edition, which the table in that earlier
 section already recorded — so they are what `flagged=2` now names, and
 `mesvozux` is the only copy left to rank, at 185 slots against the 125 that won
 the first run.
@@ -2469,7 +2469,7 @@ that has to be settled before the rest of this argument rather than after it**
 script once the point below was worked out, so the table above already shows a
 single `needle` row.
 Kaguya volume 1 genuinely is chapters c1–c10 (recorded above, under "`x.y`
-chapters are a prior, not a rule"), so the fan chapter aligned in
+chapters are a prior, not a rule"), so the alt chapter aligned in
 one-chapter-to-volume is a real subset of the raw volume rather than
 unrelated material offered a lot of candidates. Its margin of 0.152 is
 signal, not the noise this guard exists to catch — which is exactly why it
@@ -2724,10 +2724,10 @@ Three locations, all on the NAS:
 | Art books | `Color Walk 10/`, `Color Walk Compendium 2/` | loose TIFFs, not archived |
 
 English counterparts are in `Manga/` under the obvious names, except two worth
-noting because the name does not match the raw: the Monster raws pair against
-**`Monster - The Perfect Edition`** (9 volumes, not the 18-volume `Monster`), and
-the mislabelled Bocchi file pairs against **`Bocchi the Rock! - Gaiden - Hiroi
-Kikuri no Fukazake Nikki`**.
+noting because the name does not match the raw: the Monster originals pair
+against **`Monster - The Perfect Edition`** (9 volumes, not the 18-volume
+`Monster`), and the mislabelled Bocchi file pairs against **`Bocchi the Rock! -
+Gaiden - Hiroi Kikuri no Fukazake Nikki`**.
 
 ### Extracting selectively, and the one thing that goes wrong
 
@@ -2782,8 +2782,8 @@ three unrelated files when two of them are an exact identity.
 
 ### `kobayashi-v01/en-fan`, ingested 2026-08-13
 
-Ten members, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/kobayashi-v01/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated`,
+Ten members, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/kobayashi-v01/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Alt Translated`,
 filter `' - v1 c'`:
 
 | sha256 | Member |
@@ -2801,8 +2801,8 @@ filter `' - v1 c'`:
 
 ### `kobayashi-v03/en-fan`, ingested 2026-08-13
 
-Ten members, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/kobayashi-v03/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated`,
+Ten members, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/kobayashi-v03/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Alt Translated`,
 filter `' - v3 c'`:
 
 | sha256 | Member |
@@ -2820,8 +2820,8 @@ filter `' - v3 c'`:
 
 ### `kobayashi-v08/en-fan`, ingested 2026-08-13
 
-Ten members, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/kobayashi-v08/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Fan Translated`,
+Ten members, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/kobayashi-v08/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kobayashi-san cno Meidoragon - Alt Translated`,
 filter `' - v8 c'`:
 
 | sha256 | Member |
@@ -2839,8 +2839,8 @@ filter `' - v8 c'`:
 
 ### `kaguya-v03/en-fan`, ingested 2026-08-13
 
-Twelve members, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/kaguya-v03/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated`,
+Twelve members, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/kaguya-v03/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated`,
 filter `' - v3 c'`:
 
 | sha256 | Member |
@@ -2860,8 +2860,8 @@ filter `' - v3 c'`:
 
 ### `kaguya-v08/en-fan`, ingested 2026-08-13
 
-Eleven members, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/kaguya-v08/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated`,
+Eleven members, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/kaguya-v08/en-fan` from `/mnt/nasshare/nfs/media 1/Manga (Chapters)/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated`,
 filter `' - v8 c'`:
 
 | sha256 | Member |
@@ -2880,8 +2880,8 @@ filter `' - v8 c'`:
 
 ### `oshinoko-v01/en-fan`, ingested 2026-08-13
 
-One member, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/oshinoko-v01/en-fan` from `/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Fan Translated`,
+One member, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/oshinoko-v01/en-fan` from `/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Alt Translated`,
 filter `' - v01'`:
 
 | sha256 | Member |
@@ -2890,8 +2890,8 @@ filter `' - v01'`:
 
 ### `oshinoko-v03/en-fan`, ingested 2026-08-13
 
-One member, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/oshinoko-v03/en-fan` from `/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Fan Translated`,
+One member, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/oshinoko-v03/en-fan` from `/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Alt Translated`,
 filter `' - v03'`:
 
 | sha256 | Member |
@@ -2900,8 +2900,8 @@ filter `' - v03'`:
 
 ### `oshinoko-v08/en-fan`, ingested 2026-08-13
 
-One member, copied with `scripts/ingest-fan-edition.sh` into
-`corpus/oshinoko-v08/en-fan` from `/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Fan Translated`,
+One member, copied with `scripts/ingest-alt-edition.sh` into
+`corpus/oshinoko-v08/en-fan` from `/mnt/nasshare/nfs/media 1/Manga/[Oshi no Ko] - Alt Translated`,
 filter `' - v08'`:
 
 | sha256 | Member |
@@ -2921,7 +2921,7 @@ hundred:
   extension says jpeg  bytes say png      : 114 entries
 ```
 
-All 114 are in one fan-translated chapter of Go-Toubun v01 —
+All 114 are in one alt-translated chapter of Go-Toubun v01 —
 `en-fan/… - c005.5.cbz`, whose entries are named `002.jpg` and hold PNG data.
 Nothing else in the corpus disagrees with its own extension.
 
@@ -2968,10 +2968,10 @@ print(total, 'page entries;', bad)
 PY
 ```
 
-## Scanlation credit pages are already visible in the alignment
+## Translation credit pages are already visible in the alignment
 
 Measured 2026-07-31 on `corpus/gotoubun-v01`, while planning M3. The question was
-whether a reader could skip a scanlation group's donation and credits pages
+whether a reader could skip a translation group's donation and credits pages
 without anyone hand-tagging them. **The alignment already knows where they are.**
 
 **Two of the five rows below were mislabelled, and the labels were corrected on
@@ -2981,12 +2981,12 @@ section beneath it, because a table quietly edited teaches nobody what the
 mistake was. The arithmetic was never wrong — the same five groups and the same
 fifty slots reproduce exactly — only the reading of what the pages *are*.
 
-A credits page exists in the fan edition and in no other, so it pairs with
-nothing. Reading the `raw-mono → en-fan` alignment and asking which of the fan
+A credits page exists in the alt edition and in no other, so it pairs with
+nothing. Reading the `raw-mono → en-fan` alignment and asking which of the alt
 edition's 240 slots no run ever mentions gives 50 slots in five groups. Page
 indices are zero-based:
 
-| Fan pages | Count | Member | Local | What it is |
+| Alt pages | Count | Member | Local | What it is |
 | --------- | ----- | ------ | ----- | ---------- |
 | 1–42 | 42 | `c000` | 1–42 | the prototype one-shot; the raw volume has no such chapter |
 | 95 | 1 | `c001` | 51 of 52 | **donation plea** |
@@ -3019,8 +3019,8 @@ members. Split at the member boundary it is two groups, and the first is a staff
 credits page naming three people. **It is a true positive that this section's own
 rule catches and this section's own table threw away.**
 
-**2. `c005.5` locals 0–3 are the volume's front matter, not scanlator matter.**
-They were described elsewhere in this file as "scanlator title and credit pages
+**2. `c005.5` locals 0–3 are the volume's front matter, not translator matter.**
+They were described elsewhere in this file as "translator title and credit pages
 that do not correspond to anything". Extracted, they are the tankōbon cover, the
 volume title page (`Gotoubun no hanayome / Negi Haruba / 1`), the table of
 contents listing chapters 1–5 with page numbers, and a decorative half-title.
@@ -3040,7 +3040,7 @@ page-for-slot substitution.
 `c000` local 43, the edition's page 43, is a credits page for a **different
 group**: a pink disc reading `PRESENTED BY: umberfenscans + BELQO SCAN` over
 `rp / tl / prf / edt / qc` names, where the three pleas are `lumbertrellis`. So
-one fan edition mixes releases from at least two groups. The solver **paired**
+one alt edition mixes releases from at least two groups. The solver **paired**
 that page, so it is not in the unpaired set at all and no unpaired-based signal
 can reach it. Precision on this volume is four of four; recall is at best four of
 five, and only twelve of 235 pages have been looked at, so the true denominator
@@ -3123,7 +3123,7 @@ estimate of it**.
 **What is still not measured:** the other 223 pages of this edition, the whole of
 `corpus/kaguya-v01/en-fan`'s 12 chapter files from a third group, groups that put
 credits at a member's *first* index rather than its last, and the false-positive
-rate against colour inserts and author afterwords. The Go-Toubun fan edition is
+rate against colour inserts and author afterwords. The Go-Toubun alt edition is
 two groups' habits, not the population.
 
 **Two signals, then, and they are not equals.** Signal 1 — unpaired against the
@@ -3227,8 +3227,8 @@ NEWS!! The War of Love and Brains moves to a new stage!! Volume 1 will be
 released on 3/18!!! Kaguya is moving to a new magazine, and will return in issue
 17 of Young Jump on 3/24… as a weekly series!!"*
 
-It is the **publisher's** own matter, not the scanlation group's, and the rule's
-own definition is "a scanlation group's own matter rather than the work". It is
+It is the **publisher's** own matter, not the translation group's, and the rule's
+own definition is "a translation group's own matter rather than the work". It is
 unpaired for the mechanical reason `c005.5`'s front matter was: `raw-mono` is a
 tankōbon scan and this page belongs to the magazine serialisation, so there is
 nothing on the raw side for it to pair with. The section above listed "the
@@ -3295,8 +3295,8 @@ its member's last index* — exactly the shape the rule is built for — and sig
 unpaired runs. This is the recall ceiling the section above records, confirmed
 by extraction rather than inferred.
 
-**Sample size, stated plainly.** Two volumes, two fan editions, 461 pages, 15
-unpaired runs, four scanlation groups, one of which prints no credits. Five true
+**Sample size, stated plainly.** Two volumes, two alt editions, 461 pages, 15
+unpaired runs, four translation groups, one of which prints no credits. Five true
 credit pages exist; signal 1 finds four of them and adds one false positive.
 Precision four of five, recall four of five. Both denominators are of *known*
 credit pages, and the corpus has been swept for unknown ones on Kaguya only.
@@ -3304,13 +3304,13 @@ credit pages, and the corpus has been swept for unknown ones on Kaguya only.
 *Superseded 2026-08-13 by the ten-edition survey below, which is the figure to
 quote. This section is kept because it is where the bound and both signals were
 first measured, and because three of the four things it argues from turned out
-to be properties of two groups rather than of scanlations.*
+to be properties of two groups rather than of translation groups in general.*
 
-## Fourteen fan editions, and the four signals that did not survive them
+## Fourteen alt editions, and the four signals that did not survive them
 
 Measured 2026-08-13. The two-edition survey above was judged too small to
 support turning page-skipping on by default — one page moves either of its
-figures by twenty points — so eight more fan editions were ingested from the
+figures by twenty points — so eight more alt editions were ingested from the
 NAS and adjudicated by extraction. **Every candidate below was extracted and
 looked at by a person.**
 
@@ -3332,7 +3332,7 @@ looked at by a person.**
 | `solo-leveling-v01` | Fovra Scans vs Yen Press | 61 | 3 | 0 | 0 | **9** | no |
 
 **2,557 pages, fourteen editions, twelve groups, 41 known credit pages.** The
-last four are series with no raw anywhere on the NAS, so the fan edition is
+last four are series with no raw anywhere on the NAS, so the alt edition is
 aligned against **official English** and the work lives under
 `corpus/incoming/fan-vs-official/` rather than as a settled directory — `corpus/README.md`
 reserves those for works holding every edition that exists with `raw-mono` as
@@ -3451,7 +3451,7 @@ fails, an input that does not exist.
 
 **It carries six credit pages, the densest in the corpus.** Fovra Scans prints
 two per chapter: a staff banner at each chapter's start, naming translator,
-proofreader, cleaner, typesetter, quality checker and raws provider, and a
+proofreader, cleaner, typesetter, quality checker and scan provider, and a
 recruiting card at each chapter's end carrying Discord, Patreon, Ko-fi and
 PayPal links. The end cards are byte-identical across all three chapters.
 
@@ -3562,7 +3562,7 @@ more than a missed card favours the left-hand end.
 ### Three signals died here, and one of them was this survey's own
 
 **Colour, refuted.** The tier design argued from Kaguya that colour marks
-publisher and magazine matter while a scanlation group's card is
+publisher and magazine matter while a translation group's card is
 near-universally greyscale. Every one of Candlewisp's twenty cards is in colour,
 and the one non-credits page in `kobayashi-v01`'s candidate region — the
 Futabasha colophon — is greyscale. The sign is the opposite of what was argued.
@@ -3595,8 +3595,8 @@ these: they sit in no unpaired run at all.
 
 ### Three things this survey retires
 
-**That a series' fan edition is one group's habit.** `kobayashi-v08` is TZWK,
-not the Candlewisp that scanlated v01 and v03 of the same series, and
+**That a series' alt edition is one group's habit.** `kobayashi-v08` is TZWK,
+not the Candlewisp that translated v01 and v03 of the same series, and
 `kaguya-v08` names three groups on one volume. Group identity is per volume, and
 `ComicInfo.xml` is the only thing that says so — 12 of 57 archives carry one.
 
@@ -5978,7 +5978,7 @@ cannot collide with the real ones. Removed afterwards; the corpus's own three
 JSON files diffed identical to a backup taken first.
 
 It wrote `en-fan credits = [95, 168, 198, 225]`, exactly the set
-`gotoubun_fan_edition_classifies_four_credit_pages` asserts, and the command
+`gotoubun_alt_edition_classifies_four_credit_pages` asserts, and the command
 printed its own reasoning:
 
 ```
@@ -6945,7 +6945,7 @@ with absolute member paths so nothing written landed in the gitignored
 
 ### The complaint was not the images and not the aspect
 
-"The Japanese raw editions have large gaps and don't fill the page." At a
+"The Japanese editions have large gaps and don't fill the page." At a
 1400×1263 page area, `en-mono` drew at 887×1263 and `raw-mono` at 685×1024 —
 its own natural size, 239px of height unused. `PageView`'s fit rule was
 `max-width`/`max-height: 100%` with `width`/`height: auto`, which downscales a
@@ -7308,7 +7308,7 @@ the design states — and named two candidates to try against today's `all`:
 **A candidate is promoted only if it beats `all` on both**, measured over the
 same nine editions the original survey covered: `blocks_per_page` clears 2
 (the design's own bar), and the v/h split follows the edition — a Japanese
-raw majority-vertical and an English edition majority-horizontal — on both
+edition majority-vertical and an English edition majority-horizontal — on both
 editions of at least one work. `median_area` is deliberately excluded, for
 the reason the brief gives: `MAX_BLOCK_AREA` already discards anything above
 0.15 before a region is constructed, so a passing median has never been
@@ -10523,8 +10523,8 @@ mean one of the two was measuring something else.
 **Every dialogue hit is on an English edition.** Per edition: gotoubun en-mono
 13/49, en-fan 9/30, kaguya en-mono 7/58, kobayashi en-mono 8/47, oshinoko
 en-mono 6/38 — and **0 of 38, 0 of 40, 0 of 45 and 0 of 44 on the four raw-mono
-editions**, which is every Japanese raw in the dev set. The sound effects run the
-other way, thinly: 2 of the 5 are on `kaguya-v01/raw-mono` and 1 on
+editions**, which is every Japanese edition in the dev set. The sound effects
+run the other way, thinly: 2 of the 5 are on `kaguya-v01/raw-mono` and 1 on
 `oshinoko-v01/raw-mono`. So this candidate finds a little English typeset
 dialogue and essentially nothing else; it is not the "finds dialogue and no
 sound effects" result or the "a little of each" one, but a third, sharper split
@@ -10567,8 +10567,8 @@ beside each:
 **The scan-scale explanation is refused. Page height does not track the zero;
 the script does, exactly.** Two rows do the refusing on their own:
 `kobayashi-v01/raw-mono` at 2,164–2,168px scores **0 of 45** while
-`oshinoko-v01/en-mono` at 1,350px scores **6 of 38** — a Japanese raw with 1.6
-times the page height of an English edition that finds text — and
+`oshinoko-v01/en-mono` at 1,350px scores **6 of 38** — a Japanese edition with
+1.6 times the page height of an English edition that finds text — and
 `oshinoko-v01/raw-mono` at 2,160px scores **0 of 44** against
 `gotoubun-v01/en-fan` at 1,364–1,600px scoring **9 of 30**. The four zeros sit
 at 1,024, 1,200, 2,160 and ~2,165px; the five non-zeros at 1,350, ~1,500,
@@ -10612,7 +10612,7 @@ getting the *shape* wrong — a segmentation failure, not a detection one, and
 the same failure the whole candidate's largest column already names. The other
 two fail the other way: `gotoubun-v01/raw-mono` misses 26 of 44 and
 `kobayashi-v01/raw-mono` misses 28 of 55, so on those the type is not being
-reached at all. Nothing here says why the four Japanese raws split into two
+reached at all. Nothing here says why the four Japanese editions split into two
 kinds of failure, and this branch cannot: it has one detector at one band, and
 the question is about what the smear does to a column of glyphs.
 
@@ -10969,8 +10969,8 @@ over dialogue drawn, per edition:
 **0 of 167 is 47 of 167**, and it is not bought by trading the English side
 away: the English pool moves 43 → 77 at the same time. The model takes more 1:1
 than the classical detector in **every one of the nine editions**, English
-included, and its spurious-per-page is 0.00 on all four Japanese raws and 0.40
-at worst anywhere.
+included, and its spurious-per-page is 0.00 on all four Japanese editions and
+0.40 at worst anywhere.
 
 ### The verdict, stated against the rule rather than against the outcome
 
@@ -11766,13 +11766,13 @@ Borrowing was concentrated, not evenly spread:
 
 | reading | borrowed |
 | --- | ---: |
-| a fan translation (`en-fan` as authority) | 13.42%–21.67% |
+| an alt translation (`en-fan` as authority) | 13.42%–21.67% |
 | an official edition against another | 0.45%–4.46% |
 
 The worst pair is `gotoubun-v01`, `en-fan → en-mono`: 52 of 240 positions,
 21.67% — roughly one in five. The same volume read the other way,
 `raw-mono → en-fan`, is 2.56%: the authority defines the slot space, and the
-fan release carries 240 slots against the official volume's 194.
+alt release carries 240 slots against the official volume's 194.
 
 ### Who actually lent
 
@@ -11809,7 +11809,7 @@ other 174 are in the two three-edition volumes.
 | 4 or more | 12 |
 | longest | 43 |
 
-The 43-slot run is `gotoubun-v01`, `en-fan → en-mono` again — the fan release
+The 43-slot run is `gotoubun-v01`, `en-fan → en-mono` again — the alt release
 ships a 44-page `c000` member the official volume has no counterpart for.
 
 ### What the 228 figure decided
@@ -12950,7 +12950,7 @@ close to a straight copy — just not because generation *is* one.
 
 Spec C2 §3's single-file passthrough only has somewhere to apply when a
 directory holds exactly one archive with pages in it; a directory holding
-more (a chaptered fan release, a set of alternates) always generates. Same
+more (a chaptered alt release, a set of alternates) always generates. Same
 corpus walk, grouped by parent directory and counting only archives with at
 least one image entry:
 
@@ -13676,7 +13676,7 @@ and every source file was still in place.
 
 **The decision holds, and the interiors are what carry it.** The two covers
 are two entirely different illustrations — the Full Color edition's Latin-titled
-cover against the raw Japanese one — and *both are in colour*, because a manga
+cover against the Japanese original's — and *both are in colour*, because a manga
 cover always is. A reader comparing covers alone sees two unrelated pictures
 and learns nothing about whether one edition is the other colourised. The
 interior pages answer it immediately: one side's are colour, the other's are
@@ -14838,7 +14838,7 @@ series holding no work` and 29 proposals raised.
 
 **25 works across three series hold two members each, and the two members are
 different releases of the same volume.** `[Oshi no Ko]` 12, `Death Note` 9,
-`Yu Yu Hakusho` 4. A reader opening `[Oshi no Ko]` volume 1 gets the fan
+`Yu Yu Hakusho` 4. A reader opening `[Oshi no Ko]` volume 1 gets the alt
 translation followed by the official 2023 release as one page sequence.
 
 The mechanism is exact, and it is about where the distinguishing text sits:
@@ -14847,7 +14847,7 @@ The mechanism is exact, and it is about where the distinguishing text sits:
 separate series:
   Monster - The Perfect Edition/Monster - The Perfect Edition - v01.cbz
 merged into one edition:
-  [Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz
+  [Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz
   [Oshi no Ko]/[Oshi no Ko] - v01 (2023).cbz
   Death Note (Colored Cabinet)/Death Note - v01 (Colored Cabinet).cbz
   Death Note/Death Note - v01 (2005).cbz
@@ -20200,10 +20200,10 @@ existing test tightened. `web/`: `node` stays at 1,158, and `jsdom` goes 971 →
 
 O76 recorded that `fold::DISCARDED` took an emptied work's `alignment` rows
 whoever wrote them, so a person's correction went with a folded work, counted
-as one more row beside a scanlation credit. The user chose to carry alignments
-rather than refuse the fold: nothing undoes a correction short of making
-another (`web/src/correction.ts`), so a refusal would leave a duplicate work
-standing for good.
+as one more row beside a translation group's credit. The user chose to carry
+alignments rather than refuse the fold: nothing undoes a correction short of
+making another (`web/src/correction.ts`), so a refusal would leave a duplicate
+work standing for good.
 
 ### The brief, and the premise that was false
 
@@ -20532,8 +20532,8 @@ O89's row said two releases of one volume merge "when only the directory, or a
 suffix after the volume marker, tells them apart", and offered three fixes: a rule
 that reads the directory, an edition key derived from it, or attribution so the
 inbox could offer the split. **Rule 1 already reads the directory.** For
-`[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz` seeded rule 1 captures
-`[Oshi no Ko] - Fan Translated`. Seeded rule 4 then captures `[Oshi no Ko]` from the
+`[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz` seeded rule 1 captures
+`[Oshi no Ko] - Alt Translated`. Seeded rule 4 then captures `[Oshi no Ko]` from the
 filename, and `Resolved::set` overwrites. The qualifier is discarded by the next rule
 to set a series, after it was read correctly, and `classify` merges what is left, as it should for two
 entries that really resolve to one `(series, volume)`. The defect was upstream of
@@ -20598,7 +20598,7 @@ proposal(s) raised`, against `130 series, 1870 works, … 25 merged, 1 series ho
 work` before.
 
 A diff of member path → series changed **61 members across exactly the seven
-predicted directories**: `[Oshi no Ko] - Fan Translated` 13,
+predicted directories**: `[Oshi no Ko] - Alt Translated` 13,
 `One Piece - Definitive Edition (Colored)` 23,
 `Parasyte - Full Color (Colored Cabinet)` 10, `Death Note (Colored Cabinet)` 9,
 `Yu Yu Hakusho - Colored (Colored Cabinet)` 4,
@@ -20609,7 +20609,7 @@ or lost, and no numbered or range directory moved. Of O95's 178 overridden files
 measured total exactly.
 
 Open proposals went from 29 to 35. `edition-of` was raised for
-`[Oshi no Ko] - Fan Translated`, `Yu Yu Hakusho - Colored (Colored Cabinet)`, the three
+`[Oshi no Ko] - Alt Translated`, `Yu Yu Hakusho - Colored (Colored Cabinet)`, the three
 renamed series and `Kurapika's Memories` (score 0.0). `Death Note (Colored Cabinet)`
 was **not** proposed, as predicted: `raise_edition_of` matches only a `" - "` suffix.
 That is O126.
@@ -27801,8 +27801,8 @@ corrections. The owner also approved three readings:
   Go-Toubun v14 ends at 122 and Dungeon Meshi v14 at 97.
 - Dungeon Meshi v05 keeps its contents page's number for its first
   chapter, 29, over the 26 its title page prints.
-- One-Punch Man's fan chapter N is print Punch N+7. Three titles match:
-  fan c150 is print 157, c157 is 164 and c162 is 169. Its fan chapters
+- One-Punch Man's alt chapter N is print Punch N+7. Three titles match:
+  alt c150 is print 157, c157 is 164 and c162 is 169. Its alt chapters
   are labelled through this reading. They are reported as their own
   sub-class, because the web and print pages may be redrawn.
 
@@ -27880,7 +27880,7 @@ Two scores are computed from them:
 
 - **The volume rule, on V.** Positives are `SameVolume` pairs: two
   members of one series with the same volume number or range. They may
-  be two editions, a colour or fan variant, or copies. Negatives are
+  be two editions, a colour or alt variant, or copies. Negatives are
   every other labelled pair except `Omnibus` and `PackOverlap`. So
   `ChapterIn`, `InPack` and `InCollected` pairs are volume-rule
   negatives.
@@ -28145,7 +28145,7 @@ harness's paired slots (224), runs (7) and verdict (Sound).
 | Pack, on C | 428 | 713 | 0.3457 | 0.4957 | 389 |
 
 - The volume and chapter rules' highest negative is the same pair:
-  Kaguya's fan chapters `v20 c201.5` and `v22 c221.5`, two extras
+  Kaguya's alt chapters `v20 c201.5` and `v22 c221.5`, two extras
   whose pages align in long runs. The owner judged them different.
 - The pre-registration expected `InPack` pairs to lift the volume bar
   to about 0.65 at most, but Kobayashi's raw v10 against the raw pack
@@ -28169,7 +28169,7 @@ harness's paired slots (224), runs (7) and verdict (Sound).
   order the scores listed them: 16 same and 24 different, with no
   "can't tell".
 - 12 verdicts relabelled a pair, all from `ChapterNotIn` to
-  `ChapterIn`. Kaguya's fan chapters c28, c31, c50 and c51 carry the
+  `ChapterIn`. Kaguya's alt chapters c28, c31, c50 and c51 carry the
   wrong volume in their names. The owner judged all 12 of these pairs
   inside: c28 inside v04, c31 inside v03, c50 inside v06 and c51
   inside v05, in each edition or pack shown.
@@ -28223,7 +28223,7 @@ informs PR 5's design only.
   an omnibus or a pack a chapter's highest negative is far lower
   (below).
 - Its bar, on C, is its highest dev negative plus the pre-registered
-  0.15. That negative is Kobayashi's fan `v4 c32` against the raw v05
+  0.15. That negative is Kobayashi's alt `v4 c32` against the raw v05
   (`ChapterNotIn`), at C 0.4602, so the bar is 0.6102. Its exact value
   is `chapter_in_volume_exploratory` in `bars.json`.
 - 2,129 of its 2,642 dev positives clear it.
@@ -28261,29 +28261,29 @@ more, below every bar and the line. The owner judged all 23 on
 - Before answering, the owner asked what to answer when some lined-up
   pages are the same and some are not. The guidance given:
   - judge the whole of A on its story pages, not each lined-up pair;
-  - pages a scanlator added (credits, recruitment, notes) and blank
+  - pages a translator added (credits, recruitment, notes) and blank
     pages count neither way;
   - a page matched in the B pages shown either side counts as matched;
   - answer "same" or "inside" only if every story page of A is the same
     drawing in B, and otherwise "different" or "not inside";
   - answer "can't tell" when unsure.
-- The owner answered eight pairs "mostly the same": Bisque Doll fan
-  `c015.1` against v02, fan `c072` against v09 in two editions, fan
-  `c090.5` against v12 in two editions, Go-Toubun fan `c000` against
-  fan `c001`, Invincible #13 against v03, and Zelda's EN v07 against
+- The owner answered eight pairs "mostly the same": Bisque Doll alt
+  `c015.1` against v02, alt `c072` against v09 in two editions, alt
+  `c090.5` against v12 in two editions, Go-Toubun alt `c000` against
+  alt `c001`, Invincible #13 against v03, and Zelda's EN v07 against
   the raw pack `v06-07`. One
   question, covering all eight, asked which answer that meant. The
   owner chose "same" or "inside": every story page of A matches a page
-  in B, and what differs is only added pages (scanlator credits, ads,
+  in B, and what differs is only added pages (translator credits, ads,
   blank pages) or translation, lettering or colour.
 - The two `c072` pairs and `c000` against `c001` were then asked
   again, one by one, with the evidence beside them. Invincible #13
   against v03 was not asked again.
-  - The two pairs of fan `c072` against v09 came with three facts:
+  - The two pairs of alt `c072` against v09 came with three facts:
     v10's contents page lists chapter 72; `c072` scores C 0.91 against
     v10; and 17 of its 22 slots paired against v09. The owner kept
     "inside".
-  - On Go-Toubun fan `c000` against fan `c001`, the owner said:
+  - On Go-Toubun alt `c000` against alt `c001`, the owner said:
 
     > oh I think this is actually because c000 is the "one shot" and
     > was essentially remade for c001
@@ -28295,17 +28295,17 @@ more, below every bar and the line. The owner judged all 23 on
 
 **Relabels: 3 on held-out.**
 
-- Bisque Doll fan `c072` against v09, in two editions: `ChapterNotIn`
+- Bisque Doll alt `c072` against v09, in two editions: `ChapterNotIn`
   to `ChapterIn`.
 - Invincible #13 against v03: `NotInCollected` to `InCollected`.
 - Three unlabelled pairs took their first label, `ChapterIn`, and are
-  not relabels: fan `c015.1` against v02, and fan `c090.5` against v12
+  not relabels: alt `c015.1` against v02, and alt `c090.5` against v12
   in two editions.
 - Zelda's EN v07, judged inside the raw pack `v06-07`, kept `InPack`.
 
 Two verdicts contradict the manifest's truth:
 
-- The verdicts put fan `c072` inside v09 in both editions. The
+- The verdicts put alt `c072` inside v09 in both editions. The
   manifest, from v10's owner-confirmed contents page, places it in v10,
   so it now holds `c072` inside both v09 and v10.
 - The verdict puts Invincible #13 inside v03, whose owner-confirmed
@@ -28319,7 +28319,7 @@ Two verdicts contradict the manifest's truth:
 | Chapter, on C, A a chapter | none | 790 | 1,982 | none | none | no bar, not tested |
 | Pack, on C | 0.4957 | 18 | 34 | 0 | 18 | passes |
 
-- **The volume rule fails.** Both failures are pairs of Bisque Doll fan
+- **The volume rule fails.** Both failures are pairs of Bisque Doll alt
   chapters labelled `ChapterNotIn` by their names, and the owner judged
   both different:
   - `c023.5` against `c055.5`: 12 pages and 12 slots each, 12 slots
@@ -28352,7 +28352,7 @@ issues are suggestions only whatever the comics score.
 pre-registered.**
 
 - Before the round, 5 pairs failed its line of 0.6102:
-  - fan `c072` against v09, in two editions, `ChapterNotIn`, C 0.6818
+  - alt `c072` against v09, in two editions, `ChapterNotIn`, C 0.6818
     each. `c072` has 22 pages and 22 slots. The Semi-Colored v09 has 195
     pages and 198 slots, and the other v09 194 pages and 196 slots.
     Against each, 17 slots paired and 15 fell in long runs.
@@ -28485,7 +28485,7 @@ is automatic, and the result goes back to the owner before PR 2."
 
 - **The scores** are V and C as pre-registered, unchanged since.
 - **The volume rule, on V,** froze its bar at 0.9147 on dev and fails
-  on held-out ("Held out" above). Both failures pair two Bisque Doll fan
+  on held-out ("Held out" above). Both failures pair two Bisque Doll alt
   extras, `c023.5` with `c055.5` and `c063.5` with `c071.5`, each at
   V 1.0000, and the owner judged both different ("Held out" above).
 - **Chapters cannot go automatic.** The chapter rule has no bar: its
@@ -28531,7 +28531,7 @@ P2 holds:
 **Names in PR 3 (the owner, 2026-11-16).** PR 3 examines names as a
 penalty across series, or to rank candidates, and never as a boost
 within one series, because a same-series pair sets the volume bar.
-Kaguya's fan extras `v20 c201.5` and `v22 c221.5`, two chapters of one
+Kaguya's alt extras `v20 c201.5` and `v22 c221.5`, two chapters of one
 series, are dev's highest volume-rule negative at V 0.7647, which sets
 the volume bar, and its highest chapter-rule negative at C 0.8667 ("Dev"
 above).
@@ -28576,10 +28576,10 @@ corrected in docs-only commits before the run read any test page, and
 nothing in it changes once the run begins. The run's fingerprint cache
 did not exist when the bar was frozen.
 
-**What is measured, and why.** The owner wants raw and fan editions to
+**What is measured, and why.** The owner wants raw and alt editions to
 join their English volumes by page content, with confident matches
 applied automatically. PR 1's volume rule failed on held-out on two
-pairs of Bisque Doll fan extras the owner judged different. The owner
+pairs of Bisque Doll alt extras the owner judged different. The owner
 ruled on 2026-11-17 that a short new measurement comes before PR 3: a
 rule limited to volume-against-volume pairs, which is all PR 3 compares,
 its bar frozen on the series already scored and tested on series never
@@ -28750,7 +28750,7 @@ first launch was run too, and it lists no path either
 (`isolation-since-first-launch.txt`). All three are in
 `.superpowers/sdd/content-matching-o340-evidence/logs/`.
 
-**Against the bar.** The bar is the 0.72 of `[Oshi no Ko]` fan v10
+**Against the bar.** The bar is the 0.72 of `[Oshi no Ko]` alt v10
 against v12, the highest volume-rule negative among the pairs of two
 volumes in PR 1's dev and held-out scores, plus the gap of 0.15. The run scored 59 true pairs, 1 damaged pair, 236
 different-split pairs and 11,950 other wrong pairs. The highest wrong
@@ -28828,9 +28828,9 @@ scored, from both of its splits, with PR 1's truth and the owner's
 verdicts, except Chainsaw Man's and Dandadan's volumes, which move to
 held out with their series. Second, the volumes O340 scored of
 Hunter × Hunter, Parasyte and Yu Yu Hakusho, which have no chapters.
-Third, Tachidesk's `MarshFen (EN)/Miss Kobayashi's Dragon Maid`: 58
+Third, Titletree's `MarshFen (EN)/Miss Kobayashi's Dragon Maid`: 58
 chapters, numbered 142 to 195. That folder cannot be held out, because
-PR 1 scored its series' fan chapters as dev, and it gives dev its only
+PR 1 scored its series' alt chapters as dev, and it gives dev its only
 copies. The members PR 5a adds are `chapter_test/members.json`, drafted
 from directory names without opening an archive. Line 7 counts 2020 dev
 members and 1432 held out. The held-out series are the eleven below,
@@ -28857,16 +28857,16 @@ when either member is (`manifest::split_of`).
   series' chapters were scored against them, never their own.
 - Tongari's and RuriDragon's volumes were O340's test series, scored on
   V, with O340's disclosures: Tongari's early alignment work and
-  RuriDragon's raws repacked as zip ("Edition matching by content: the
-  volume-against-volume test (2026-11-18)", above).
+  RuriDragon's Japanese volumes repacked as zip ("Edition matching by
+  content: the volume-against-volume test (2026-11-18)", above).
 - For the truth, `truth_extract` decoded the first 12 pages of the
   held-out volumes `truth::SHEET_VOLUMES` names into images, and their
   contents pages were transcribed from those images and put to the owner
   on the truth sheet. Nothing was fingerprinted or scored from them.
-- The credit survey of 2026-08-13 ("Fourteen fan editions, and the four
+- The credit survey of 2026-08-13 ("Fourteen alt editions, and the four
   signals that did not survive them", above) aligned ten of the held-out
   chapter files, the same files by name and size, against the v01 this
-  test holds for their series. Frieren's fan c001 to c007 were aligned
+  test holds for their series. Frieren's alt c001 to c007 were aligned
   against VIZ Media's v01, and the survey records that alignment as
   sound. Ore dake's Fovra Scans c001 to c003 were aligned against Yen
   Press's v01; that alignment was refused, with 0 whole pairings. People
@@ -28892,7 +28892,7 @@ and Ore dake, over all series and over every series but the four
 disclosed, worked from the report's rows. The result says all of this
 again.
 
-**The truth.** Dev keeps PR 1's truth and verdicts; the Tachidesk
+**The truth.** Dev keeps PR 1's truth and verdicts; the Titletree
 Kobayashi folder takes its truth as a held-out folder does. A held-out
 chapter's truth comes from the printed contents pages of its series'
 held volumes, every range of which the owner confirmed on 2026-12-02: a
@@ -28972,7 +28972,7 @@ reported and have no bar.
   truth puts in it ranks among the volume's leaders, beside how many
   chapter files it holds.
 - Line 6, approach B. The harness places each folder's chapters by §4
-  steps 1 to 6; a Tachidesk title folder counts as one folder. Anchors
+  steps 1 to 6; a Titletree title folder counts as one folder. Anchors
   use the frozen chapter-in-volume bar and step 2 the frozen copy rule,
   and the anchors and step 4's scores read only pairs where the chapter
   is A. In step 4 a volume's score is the chapter's best over that
@@ -29005,19 +29005,19 @@ then `held-out members printed: 0`.
 
 **The owner's dev rounds.** Round 1 put 8 pairs, all labelled negatives.
 The owner called two of them inside, and both were relabelled: Kaguya
-fan v4 c31 against the colour edition's v01-03, and Kobayashi fan v14
+alt v4 c31 against the colour edition's v01-03, and Kobayashi alt v14
 c124 against raw v12-13s. The other six were called not inside. Round 2
-put 5 unlabelled pairs: Bocchi fan v1 c0 against v01, not inside;
-Go-Toubun fan c000 against v01, inside; Go-Toubun fan c068.5 against raw
-v03, not inside; Bisque Doll fan c015.1 against the Semi-Colored v02,
+put 5 unlabelled pairs: Bocchi alt v1 c0 against v01, not inside;
+Go-Toubun alt c000 against v01, inside; Go-Toubun alt c068.5 against raw
+v03, not inside; Bisque Doll alt c015.1 against the Semi-Colored v02,
 inside; and Zelda raw ch01-15 against v01-05b, inside. A third round
 found no pair awaiting the owner. `verdicts.json` holds these 13
 verdicts.
 
 **How the chapter bar rests on those verdicts.** The bar stands on
-Go-Toubun fan c068.5 against raw v03, which was unlabelled until the
+Go-Toubun alt c068.5 against raw v03, which was unlabelled until the
 owner called it not inside in round 2. Round 1's relabels decided
-whether there is a bar at all. Kobayashi fan v14 c124 against raw
+whether there is a bar at all. Kobayashi alt v14 c124 against raw
 v12-13s scores C 0.928571, with the chapter as A and inside the rule.
 Had the owner called it not inside, it would have been the highest dev
 negative, the bar would have been above 1, and the rule would have had
@@ -29026,14 +29026,14 @@ same holds for it.
 
 **Dev's result, from `dev/report.txt`.**
 
-- Lines 1 and 2: the bar is 0.9000, Go-Toubun fan c068.5 against raw v03
+- Lines 1 and 2: the bar is 0.9000, Go-Toubun alt c068.5 against raw v03
   at C 0.75 plus the gap. Line 1 anchored 612 of its 890 positives
   right, and 4 of 5 extras and ranges. Line 2 found a wrong pair at or
   above the bar for 0 of its 222 chapters, and for 0 of 17 extras and
   ranges. Dev passes after 2 relabels.
-- Line 3: the bar is 0.5667, Kaguya fan v5 c50.5 against Go-Toubun fan
+- Line 3: the bar is 0.5667, Kaguya alt v5 c50.5 against Go-Toubun alt
   c050.5 at C 0.416667 plus the gap. 21 of 21 copies reach it, and they
-  link one pair of folders: Kobayashi's fan chapters and Tachidesk's
+  link one pair of folders: Kobayashi's alt chapters and Titletree's
   Miss Kobayashi's Dragon Maid, one series. Dev passes.
 - Line 4 lists 31 chapters under 8 slots, 96 extras, 20 ranges and 0
   numberless chapters.
@@ -29046,7 +29046,7 @@ same holds for it.
 **Changed after the dev result.** Before the change, line 6 failed on
 dev: 147 of 148 chapters placed by number landed right
 (`dev/report-before-volume-one-change.txt`). The one wrong placement was
-Bocchi fan v1 c0, which the rule "a chapter numbered below volume 1's
+Bocchi alt v1 c0, which the rule "a chapter numbered below volume 1's
 first anchor goes into volume 1" (§4 step 3, a controller's call) put
 into v01, and which the owner called not inside in round 2. The owner
 dropped that rule after seeing this result, on 2026-12-03 at about
@@ -29111,13 +29111,13 @@ above, Chainsaw Man's and Dandadan's volumes were PR 1 dev members,
 against which other series' chapters were scored, never their own, and
 Tongari's and RuriDragon's volumes were O340's test series, scored on V,
 with O340's disclosures: Tongari's early alignment work and RuriDragon's
-raws repacked as zip. These four are the series marked "(disclosed)"
-below, on rows of their own and left out of "every series but the four
-disclosed". Before the freeze, `truth_extract` decoded the first 12
+Japanese volumes repacked as zip. These four are the series marked
+"(disclosed)" below, on rows of their own and left out of "every series but the
+four disclosed". Before the freeze, `truth_extract` decoded the first 12
 pages of the held-out volumes `truth::SHEET_VOLUMES` names into images
 for the truth sheet, and nothing was fingerprinted or scored from them.
 The credit survey of 2026-08-13 aligned ten of the held-out chapter
-files against their series' v01: Frieren's fan c001 to c007, an
+files against their series' v01: Frieren's alt c001 to c007, an
 alignment it records as sound, and Ore dake's Fovra Scans c001 to c003,
 refused with 0 whole pairings. People viewed nine of those chapters'
 pages, which they judged credit pages, and three of their story panels,
@@ -29212,7 +29212,7 @@ images. Two sets were put to the owner again:
   made positive (`judge.rs`'s `Tally::count`), so the four added four
   copies at or above the bar and no relabel.
 
-- Pairs 17 to 34 are 18 archives in Tachidesk's Mossyharbour
+- Pairs 17 to 34 are 18 archives in Titletree's Mossyharbour
   `Spy X Family`: Chapter 1.4, 1.6, 1.8, 2.3, 2.5, 2.7, 2.9, 3.1, 3.4,
   3.5, 3.8, 3.9, 4.2, 4.3, 4.6, 4.7, 5.1 and 17.1. Each holds one of
   v04's two extras, lining up with v04's pages 162 to 169 or 172 to 180
@@ -29251,9 +29251,9 @@ verdicts, and no pair of them was put to the owner.
 against 159 of 197 before the round, and no wrong pair does. The copies
 link three pairs of folders, each within one series:
 `Chapters/Sousou no Frieren` with
-`Chapters/Sousou no Frieren - Fan Translated` and with Tachidesk's
+`Chapters/Sousou no Frieren - Alt Translated` and with Titletree's
 Mossyharbour `Sousou No Frieren`, and `Chapters/Spy × Family` with
-Tachidesk's Mossyharbour `Spy X Family`. Below the bar, Frieren fan c118
+Titletree's Mossyharbour `Spy X Family`. Below the bar, Frieren alt c118
 to c140 score C 0 against their Mossyharbour copies, all but c131, and
 so do the official `Chapters/Sousou no Frieren` c138, c139 and c140
 against theirs, and RuriDragon's MangaPlus, Official and VIZ copies of
@@ -29263,14 +29263,14 @@ one chapter wherever the report lists them (O767).
 controller set the pages of two Frieren pairs side by side
 (`look/frieren-fan-c029-vs-viz-v04-p0-53.png`,
 `look/frieren-fan-c120-vs-mossyharbour-c120.png`), and `file` read every
-page of the four archives (`logs/task11-look.txt`). By eye, fan c029 and
+page of the four archives (`logs/task11-look.txt`). By eye, alt c029 and
 "Chapter 29: Ideal Adult" in VIZ Media's v04 are the same drawings with
-different English lettering; the fan chapter's 18 pages are 1114x1600,
+different English lettering; the alt chapter's 18 pages are 1114x1600,
 and 188 of the volume's 189 pages are 1500x2250, a different proportion.
-By eye, Tachidesk's Mossyharbour `Chapter 120.cbz` holds the art of fan
+By eye, Titletree's Mossyharbour `Chapter 120.cbz` holds the art of alt
 c120 cut into WebP strips: 57 of its 59 images come in 19 runs of three,
 1500, 1500 and 200 pixels high and 2227 or 2228 wide, which together
-have the proportion of the fan chapter's 19 JPEG pages of 1200x1724. Why
+have the proportion of the alt chapter's 19 JPEG pages of 1200x1724. Why
 the prints miss pages lettered or cut like these is not established, and
 RuriDragon's copies have not been looked at (O767). The PR 5 design
 holds the server's C equal to the CLI's (§3), so 5b would score pairs
@@ -29297,37 +29297,37 @@ by number:
 
 | Folder | Volume | Placed by number | Right |
 | --- | --- | --- | --- |
-| `Chapters/Sousou no Frieren - Fan Translated` | v01 | 1 | 1 |
+| `Chapters/Sousou no Frieren - Alt Translated` | v01 | 1 | 1 |
 | | v02 | 7 | 7 |
 | | v03 | 11 | 8 |
 | | v04 | 6 | 6 |
 | | v05 | 4 | 4 |
 | | v08 | 3 | 3 |
-| Tachidesk's Cuvra `RuriDragon` | v03 | 1 | 1 |
+| Titletree's Cuvra `RuriDragon` | v03 | 1 | 1 |
 | | v05 | 4 | 4 |
-| Tachidesk's Mossyharbour `Chainsaw Man` | v20 | 3 | 3 |
-| Tachidesk's Mossyharbour `Dandadan` | v13 | 1 | 1 |
+| Titletree's Mossyharbour `Chainsaw Man` | v20 | 3 | 3 |
+| Titletree's Mossyharbour `Dandadan` | v13 | 1 | 1 |
 | | v14 | 2 | 2 |
 | | v15 | 2 | 2 |
 | | v17 | 5 | 5 |
-| Tachidesk's Mossyharbour `Spy X Family` | v15 | 4 | 4 |
+| Titletree's Mossyharbour `Spy X Family` | v15 | 4 | 4 |
 
-The three wrong are Frieren fan c029, c032 and c035, each placed in v03
-at C 0.000000. The fan folder's last anchor in v03 is c020 and its first
+The three wrong are Frieren alt c029, c032 and c035, each placed in v03
+at C 0.000000. The alt directory's last anchor in v03 is c020 and its first
 in v04 is c036, and step 4 placed every chapter between them: c021 to
 c027, c029, c032 and c035 in v03, and c028, c030, c031, c033 and c034 in
 v04. The truth ends v03 at chapter 27, so the three are v04's. Each
-scores C 0 against both volumes (`held-out/scores.tsv`), and a fan file
+scores C 0 against both volumes (`held-out/scores.tsv`), and an alt file
 names no volume, so step 4 took the earlier volume (`place.rs`). Taking
 the earlier volume at a tie with no hint is a pre-flight ruling of the
 controller's on 2026-12-02, which read §4 as silent there and was never
 put to the owner; the PR 5 design's §4 step 4 and the plan give the
 earlier volume only when neither volume can be scored. Read after the
 result from the run's scores, with nothing scored again: held out, step
-4 placed 18 chapters, the 15 above, fan c037 in v04, and Tachidesk's
+4 placed 18 chapters, the 15 above, alt c037 in v04, and Titletree's
 Mossyharbour `Dandadan` c112 and c120 in v14 (`held-out/report.txt`).
 The 13 whose two volumes scored differently all landed right. The other
-5, fan c023, c029, c032, c035 and c037, scored C 0 against both with no
+5, alt c023, c029, c032, c035 and c037, scored C 0 against both with no
 hint and went to the earlier volume: c023 and c037 right, and the three
 wrong. The verdict stands, and which tie rule 5e takes is the owner's to
 decide (O765). No line-6 pair awaited the owner, so the owner has made
@@ -29352,8 +29352,8 @@ would pass. Over every series but the four disclosed, line 1 reads 35 of
 **Why dev's line 1 counts 890 positives and its P2 884.** P2 reads the
 members' truth alone (`judge.rs`'s line 5), while line 1 also counts a
 chapter that an owner's verdict, PR 1's or this test's, put in a volume;
-the six such dev chapters are Go-Toubun fan c000, Kobayashi fan v15
-c141.5 and c141.6, Bisque Doll fan c015.1 and c090.5, and Zelda raw
+the six such dev chapters are Go-Toubun alt c000, Kobayashi alt v15
+c141.5 and c141.6, Bisque Doll alt c015.1 and c090.5, and Zelda raw
 ch01-15, none of which the truth puts in a volume
 (`logs/task11-checks.txt`).
 
@@ -31809,7 +31809,7 @@ scoring higher against colour (v02 0.977376 against 0.950450, v03 0.995238
 against 0.980952), which is the design's "two possible hosts" rule (§4). Raw
 Kaguya-sama v01, a folder of two-page spreads, scored 0.706422 against the
 English v01, under the bar. Kobayashi-san Chi no Meidoragon v03, v05 and
-v11 stayed apart from their raws: all six files were looked up and read
+v11 stayed apart from their originals: all six files were looked up and read
 whole, and no pair naming any of them reached the floor among each lookup's
 three leaders. The store does not say whether a partner was offered and
 scored under 0.6 or not offered at all; O392 records the case. The by-hand
@@ -31915,9 +31915,9 @@ arriving group, so a work placed for files yet to arrive still takes them
   hub, else the higher kind (official, fan, raw), else the smaller key: a
   pair names already put in one work has no host and guest to go by.
 - **Split splits every pair tying the file to its work.** In a triangle of
-  official, fan and raw volumes pairwise at the bar, splitting one pair
+  official, alt and raw volumes pairwise at the bar, splitting one pair
   would leave another joining the file again, and Split would seem to do
-  nothing. The route names the edition it splits, because where the fan and
+  nothing. The route names the edition it splits, because where the alt and
   raw pair is the highest both files carry it as `joined_by`, and the pair
   alone cannot say which file leaves. Undo takes back the whole Split, every
   pair it set apart, with one derive (the owner's ruling of 2026-11-19, which
@@ -33476,7 +33476,7 @@ What the drive found:
   writing 14 works, before the process exited (`store-log.jsonl`).
 - **The grid moves (O453).** Under the Added sort every arrival moved the
   cards in view, with scroll anchoring on or off. Under the title sort
-  "[Oshi no Ko]" and its Fan Translated series were hashed last and drawn
+  "[Oshi no Ko]" and its Alt Translated series were hashed last and drawn
   first, so the last pass put them above all 45 series drawn
   (`arrivals-vs-title-order.txt`).
 - **A stale scan line (O451).** A tab going back to the Library view after
@@ -33753,9 +33753,9 @@ O336 (2026-11-25)", below.*
 O550 is a matched file moved onto the path of a file already there. A scratch
 test, run once on the branch with the narrowing in and then removed; its
 source and output are in `logs/o550-gap.log` under the uncommitted directory
-named above. English 5 of "Oshi" and raws 5 and 7 of "Oshinoko", raw 5 joined
-to English 5 by a stored match; raw 5 is renamed onto raw 7's path and its
-time moved on, as both files have one size and were written in one second, a
+named above. English 5 of "Oshi" and originals 5 and 7 of "Oshinoko", raw 5
+joined to English 5 by a stored match; raw 5 is renamed onto raw 7's path and
+its time moved on, as both files have one size and were written in one second, a
 new raw 4 is written beside it, the directory is walked, and the job runs a
 pass after every group. From its output:
 
@@ -33769,8 +33769,8 @@ GAP after the job: raw 4's work 4 = ("Oshi", Some(4.0), "ja")
 At the one write a pass made, work 4 read `series=Some("Oshinoko")
 volume=Some(4.0)`. So the row at raw 7's path held raw 7's old digest as its
 reading, the stray statement passed it over, raw 4 was written early in the
-raws' series, and the job ended with it in the English one, the moved file an
-edition of English 5's work. The run had raw 4 before the moved-onto path in
+originals' series, and the job ended with it in the English one, the moved file
+an edition of English 5's work. The run had raw 4 before the moved-onto path in
 the queue, a pass after every group, and no other file in the directory that a
 stored match names.
 
@@ -33778,7 +33778,7 @@ The whole-range review ran the test again with two variants
 (`logs/final-review-2-o550-variants.log`, uncommitted as the rest). Laid out
 as above, it hashed the two files in the same order, wrote raw 4 early in
 "Oshinoko" and ended the job with it in "Oshi". With English 6 and raw 6
-added, paired and joined, in the raws' directory, it gave `written_so_far:
+added, paired and joined, in the originals' directory, it gave `written_so_far:
 []`: the first statement names a directory for any file there that a stored
 match names, not for the old occupant alone. With a new raw 9 in raw 4's
 place, so that the moved-onto path is hashed first, it gave `written_so_far:
@@ -33800,7 +33800,7 @@ The whole-range review found it with a scratch test, since removed
 (`logs/final-review-2-copy-elsewhere.log`): English 5 of "Oshi", raw 5 of
 "Oshinoko" and a byte copy of raw 5 in a third directory, raw 5 joined to
 English 5 by a stored match; raw 5 is moved to `Moved/` in its directory, a
-new raw 4 is written beside it there, the raws' directory is walked, and the
+new raw 4 is written beside it there, the originals' directory is walked, and the
 job runs a pass after every group. From its output:
 
 ```
@@ -34017,7 +34017,7 @@ The offset's `rtrim(r.path, '/')` is not watched: it differs from
   raw 5 touched, walked and its directory paused; each of two jobs over the
   English directory writes early beside a file at raw 5's page count.
 - `a_pass_leaves_a_volume_beside_a_joined_volume_moved_where_the_job_does_not_read_frozen`:
-  the third layout in the raws, paused and named fresh to the job, as a
+  the third layout in the originals, paused and named fresh to the job, as a
   Scan whose unpause the store refused is; paused once the job has begun, as
   the cancel of a second scan waiting behind it pauses; and with another
   directory paused. Raw 4 waits in each.
@@ -34163,13 +34163,13 @@ file is, through Raw2's Scan.
   volume's work at the job's end with the work the pass wrote. A pair stored
   after the pass, so the full derive joins and the directory follows, fails
   each chapter test there, in a fixture with an English volume 6 added; the
-  tail test fails it with Inner in Manga's library and keyed as raws, Manga
+  tail test fails it with Inner in Manga's library and keyed as originals, Manga
   as the official English
   (`logs/task-3-review-tail-pair-inner-raw-manga-official-one-library.log`).
 
 **What the recons left.**
 
-- O580. With the raws' directory removed by `scan::remove_root` and added
+- O580. With the originals' directory removed by `scan::remove_root` and added
   again with a new raw 4 beside raw 5, a pass wrote raw 4 in "Oshinoko" and
   the job ended with it in "Oshi": on main and under Q
   (`logs/f2-run2-main.log`, `logs/f2-run2-AQ.log`).
@@ -36565,7 +36565,7 @@ chapter's lookup scores 10 volume files instead of 3.
 The server takes a same-number pair's A side by digest, where 5a took it
 by path. Over 5a's pairs of one number and equal length, that changes C in
 none of dev's 98 and in 2 of held out's 384, and moves one pair across the
-copy bar: Spy × Family c111 against Tachidesk's Mossyharbour copy, under 8
+copy bar: Spy × Family c111 against Titletree's Mossyharbour copy, under 8
 slots, which the copy rule does not ask about.
 
 ### Why the prints miss: the O767 investigation
@@ -36579,9 +36579,9 @@ found, from its report:
 - **Each of the three failing shapes it examined dies at calibration,
   before any run of matched pages exists.** The separation falls at 0.090
   to 0.098, under `MIN_SEPARATION` 0.10, so `solve` refuses and C is 0.
-  (a) The same drawing is framed differently: Frieren's fan c029 against
+  (a) The same drawing is framed differently: Frieren's alt c029 against
   VIZ Media's v04, where the 111 px trimmed off each side of every VIZ
-  page adds to the shift. (b) Tachidesk's Mossyharbour strips: each
+  page adds to the shift. (b) Titletree's Mossyharbour strips: each
   2228x1500 strip is read as a joined spread and cut in half, so no slot
   is a page. (c) RuriDragon's MangaPlus chapter 12 against the Official
   copy: the same art and the same lettering, cropped tighter. In (a) and
@@ -36595,8 +36595,8 @@ found, from its report:
   so it has no leader at all). Dev's Kobayashi shows the same in 38 of its
   40 misses. That is the lookup 5b changed, and RuriDragon's P2 over
   volume files is 85 of 96 at 3 leaders (the table above). Sousou no
-  Frieren's 130 misses are the prints. Its fan directory misses 110 of
-  137, shape (a), and about 21 of the 128 fan chapters with a VIZ chapter
+  Frieren's 130 misses are the prints. Its alt directory misses 110 of
+  137, shape (a), and about 21 of the 128 alt chapters with a VIZ chapter
   in the library carry enough fan art to cap C under 0.9 on their own (a
   count of images, not slots). Its Mossyharbour copies miss all 20, 19 of
   them strip archives. Maoujou's 9 misses and Dandadan's 13 are not
@@ -36604,7 +36604,7 @@ found, from its report:
 
 - **Candidate fixes, tried on these pairs only.** A strict strip join
   before printing, which joins same-width images of equal height only
-  where the run ends in a shorter remnant, takes fan c120 against
+  where the run ends in a shorter remnant, takes alt c120 against
   Mossyharbour's c120 from C 0 to 1.0; a looser rule joined Go-Toubun
   v04's spreads. A per-page ink box before hashing (rows and columns with
   at least 1% of pixels below 128) takes c029 against v04 from 0 to 0.944
@@ -36839,8 +36839,8 @@ flags and removes the retired `attach-chapters` proposals. Derive records
 each copy's classification as it writes it; old rows fall back to available
 evidence (O823).
 
-The owner split 5c here: 5c-2 adds Tachidesk's layout as a rule kind of its
-own and checks it on the Tachidesk material (ruling 1). Chapter-copy matching
+The owner split 5c here: 5c-2 adds Titletree's layout as a rule kind of its
+own and checks it on the Titletree material (ruling 1). Chapter-copy matching
 waits for 5e (ruling 2). No stored chapter pair is applied in 5c-1 and every
 chapter copy shows in the entry, subject to ordinary identical-byte alias
 handling. Fixtures that needed a multi-file volume moved from `cN` to
@@ -36864,7 +36864,7 @@ control chapter by name. The control still showed its volume file, with the
 chapter as a spare. The series responses and ordered store snapshots agreed
 with the predicted titles, member order and Cover Stories ranges. Kataritai
 stayed in its entry in both runs: the copy held no volume for it to join. This
-was a selected material check, not the standing corpus or the Tachidesk test.
+was a selected material check, not the standing corpus or the Titletree test.
 
 **The deploy inventory.** The consistent NAS DB and WAL copy was at schema
 038. Manga and Light Novels both had matching on; the copy held no
@@ -37124,13 +37124,13 @@ Chapter 2 - Eastern Union Arc - v01" to "v03", run through a scratch derive
 test under the seeded rules, read as chapter 2 and went to one chapter entry
 titled "Chapter 2", with matching on and with it off.
 
-## Content matching PR 5c-2: Tachidesk's layout (2026-12-11)
+## Content matching PR 5c-2: Titletree's layout (2026-12-11)
 
-Tachidesk saves each chapter it downloads as
+Titletree saves each chapter it downloads as
 `mangas/<source (LANG)>/<title>/<chapter>`, and the covers it fetched in a
 `thumbnails` directory beside `mangas`. This PR reads that layout with a
-rule kind of its own, `builtin-tachidesk` (`rules::tachidesk`), and closes
-O800. The Tachidesk rule's migration seeds it after every rule, enabled, on
+rule kind of its own, `builtin-titletree` (`rules::titletree`), and closes
+O800. The Titletree rule's migration seeds it after every rule, enabled, on
 every root and with no `set_*` column, so a store reads the layout with no
 setting up; an admin can edit it, move it or turn it off as any seeded rule.
 Like `builtin-series`, it reads the whole path whatever its `match_on`
@@ -37156,12 +37156,12 @@ it sits under a root.
   follows 5c-1's rule unchanged.
 - The tag, lower-cased, is the language where no other rule, before or
   after this one in order, sets one, and it wins over the directory's
-  default. `ALL`, Tachidesk's tag for a source of several languages, names
+  default. `ALL`, Titletree's tag for a source of several languages, names
   none.
 - `thumbnails`, and anything under it, is left unread wherever the root's
   shape knows a `mangas` beside it. Derive refuses the entry before
   anything hashes or sizes it, counts it in
-  `DeriveReport::tachidesk_thumbnails`, and counts it as claimed, so no
+  `DeriveReport::titletree_thumbnails`, and counts it as claimed, so no
   directory above it, the root's own entry included, takes the covers for a
   book. The shape learns `mangas` from the chapters' own paths too, so a
   paused directory's frozen entries still give it. The rule preview lists
@@ -37198,7 +37198,7 @@ otherwise"). The ones a later reader is most likely to question:
   whole-branch review). It is left so: the owner's ruling is per file, and a
   rule can set the edition's language.
 
-**Real material, 2026-12-11.** A copy of the kept test library's Tachidesk
+**Real material, 2026-12-11.** A copy of the kept test library's Titletree
 directory, eight titles under three sources in 636 chapter archives beside
 its `thumbnails`, was scanned into a scratch store as one library matching
 by content, the directory given the key `en-web`, the kind `fan` and no
@@ -37225,16 +37225,16 @@ migration on the copy wrote the rule one past the largest ordinal. A no-walk
 derive by the branch's build and by the merge-base's, each in a sandbox
 where no root was reachable, wrote, rekeyed and folded no work: the work,
 edition, member, series, series title and spare rows were the same before
-and after. The owner keeps the Tachidesk directory out of the live library
+and after. The owner keeps the Titletree directory out of the live library
 until 5e, and sets its key, kind and language on its row when it is added
 (the plan suggests `en-web`, `fan` and `en`). The directory to add is
 the one holding `mangas`: the rule reads only the names below a root, so a
 root that is `mangas` itself is not read as the layout.
 
-**A store that derived a Tachidesk directory without the rule.** In a
+**A store that derived a Titletree directory without the rule.** In a
 store that never derived the directory without the rule, the `thumbnails`
 book goes and Dandadan's numberless files stand only in its entry. Where a
-derive did, before the Tachidesk rule's migration or with the rule off, the
+derive did, before the Titletree rule's migration or with the rule off, the
 next derive with the rule leaves the old works standing. The covers book
 keeps its member, since derive retires no work whose file is still scanned
 and placed nowhere, while the report counts the covers as unread. Each
@@ -37244,14 +37244,13 @@ too, and every derive reports the fold it refuses, as in O243's shape (a).
 pins the book under a pause, and
 `a_directory_derived_without_the_rule_keeps_its_old_works_beside_the_entry`
 pins both on a directory that is not paused. O243 records the numberless
-works and O854 the book. No live library holds a Tachidesk directory, so
+works and O854 the book. No live library holds a Titletree directory, so
 nothing live shows either.
 
 **Words.** The owner chose "thumbnail(s)" on 2026-12-11: the scan report
-reads "Tachidesk thumbnail(s) left unread" and the CLI ", N Tachidesk
-thumbnail(s) left unread". The seed's note is provisional until the owner
-gives other words (the plan's Call 9). The rule list's line comes from the
-field names.
+reads "Cover thumbnail(s) left unread" and the CLI ", N cover thumbnail(s)
+left unread". The seed's note is provisional until the owner gives other
+words (the plan's Call 9). The rule list's line comes from the field names.
 
 **The reviews.** Task 1's narrowed the tag, as above. Task 4's found that
 where nothing readable is left under
@@ -38096,7 +38095,7 @@ highest wrong pair's score, and the true pairs at the bar against all.
 | pack, C 0.49565584854631506 | kept; 0.3456558485463151; 407 of 446 | kept; 0.36360698125404; 432 | kept; 0.33006242855886747; 210 | kept; 0.3456558485463151; 407 |
 
 C′'s highest wrong pair is today's on every line: Parasyte's Full Color v10
-against the Full Color Collection's v08 (volume), Go-Toubun's fan c068.5
+against the Full Color Collection's v08 (volume), Go-Toubun's alt c068.5
 against its raw v03 (chapter in volume), Kaguya-sama's v5 c50.5 against
 Go-Toubun's c050.5 (copy), and Kaguya-sama's raw v19 against Oshi no Ko's
 raw v01-03 (pack). A's chapter-in-volume wrong pair at 0.9, Kaguya-sama's v5
@@ -38157,30 +38156,30 @@ against this host's bad reads (the SDD ledger above, Task 10).
 The rebase onto main and the squash merge give the freeze a new commit, so
 `rejudge_print_held_out` would refuse the recorded `scores.tsv`, whose
 header names the freeze commit as it was at the run ("not from this
-freeze"). The lasting link between this evidence and the merged files is the
-two sha256 lines in E/`held-out/run.txt`, the frozen files' hashes, which
-the merged files keep.
+freeze").
 
 ### The new material, and the strip check
 
 The held-out set is new material (the owner's choice of 2026-12-06):
 chapters newly downloaded, and volumes no measurement had scored, from the
-NAS and the owner's raws, staged under
+NAS and the owner's Japanese volumes, staged under
 `~/temp/o776-material/library`: 831 members, of them 508 chapters,
 181 English single volumes, 16 omnibuses and 126 raw volumes
-(R/`task-8-resume-report.md`). Most chapters came from the NAS's Suwayomi;
+(R/`task-8-resume-report.md`). Most chapters came from the NAS's Titletree;
 the owner's raw RARs were unpacked into stored zips, and Zelda's Legendary
 Editions, RARs under `.cbz` names, were repacked as stored zips. Until the
 freeze nobody read them beyond entry names and header sizes.
 
 The strip check, by header sizes under the strict join, found runs in 62 of
 135 Mossyharbour archives, 2 of 126 raw, 1 of 192 official, 1 of 132
-scanlation, and none of 49 MANGA Plus or 197 volumes
-(E/`staging/task8-resume/strips.tsv`). In the four Cirvox "Mossyharbour"
-archives of Jujutsu Kaisen and Akane-banashi whose sizes were read, every
-page is two images, 1067×1500 then 1067×100, which neither strip join puts
-together, the strict one nor C′'s, since each starts a run only at an image
-wider than tall; their runs are spreads and their tails
+`translation`, and none of 49 MANGA Plus or 197 volumes
+(E/`staging/task8-resume/strips.tsv`). `translation` is the family of a chapter
+whose path names neither a publisher nor Mossyharbour: a translation group's
+own copy. In the four Cirvox "Mossyharbour" archives of Jujutsu Kaisen and
+Akane-banashi whose sizes were read, every page is two images, 1067×1500 then
+1067×100, which neither strip join puts together, the strict one nor C′'s, since
+each starts a run only at an image wider than tall; their runs are spreads and
+their tails
 (`.superpowers/sdd/2026-12-06-o776-print-fix/sdd-workspace/task-8-report.md`,
 check (c)). Dai Dark 46 to 50 from MivzoGrak cut each page into three
 entries, which it joins (R/`task-8-resume-report.md`).
@@ -38230,14 +38229,14 @@ prediction, for each kind the held-out set holds (E/`held-out/report.txt`):
 | chapter in volume | mossyharbour in volume | 35 of 122 | 68 of 116 |
 | chapter in volume | mangaplus in volume | 41 of 49 | 17 of 24 |
 | chapter in volume | official in volume | 174 of 184 | 37 of 40 |
-| chapter in volume | scanlation in volume | 75 of 103 | 789 of 1291 |
+| chapter in volume | translation in volume | 75 of 103 | 789 of 1291 |
 | copy | mossyharbour+mangaplus | 0 of 3 | unpredicted |
 | copy | mossyharbour+official | 0 of 25 | unpredicted |
-| copy | mossyharbour+scanlation | 6 of 6 | 50 of 51 |
+| copy | mossyharbour+translation | 6 of 6 | 50 of 51 |
 | copy | mangaplus+official | 23 of 23 | 59 of 70 |
 | copy | official+official | 23 of 23 | 21 of 22 |
-| copy | official+scanlation | 121 of 121 | 24 of 24 |
-| copy | scanlation+scanlation | 26 of 26 | 35 of 35 |
+| copy | official+translation | 121 of 121 | 24 of 24 |
+| copy | translation+translation | 26 of 26 | 35 of 35 |
 | pack | pack | 31 of 32 | 407 of 446 |
 
 The Mossyharbour rows' misses are the two-image pages above. None of Jujutsu
@@ -38536,7 +38535,7 @@ and Raw `ja`. Every prediction held (L/`evidence/real/report.txt`):
   one job of 12 is the evidence of "once" (L/`evidence/real/job-feed.txt`).
   The feed was read up to 11 of the 12 done; the twelfth row's one
   `read_at` is in L/`evidence/real/samples.json`.
-- Eleven files' print blobs equal main's byte for byte. Tachidesk's
+- Eleven files' print blobs equal main's byte for byte. Titletree's
   Mossyharbour `Chapter 120.cbz` kept `pages` 59 and a blob of 59 records,
   39 of them continuation records, which decodes to 20 pages.
 - Every volume and chapter was looked up once: the 6 `match_lookup` rows and
@@ -38547,7 +38546,7 @@ and Raw `ja`. Every prediction held (L/`evidence/real/report.txt`):
   stayed joined by it. RuriDragon v03's pair, split on main, stayed split,
   re-scored in place. Parasyte v03's pair, at the bar and unjoined since its
   two editions share a key, kept id 1 at V 0.96206896551724142.
-- Sousou no Frieren's fan c120 and Mossyharbour's Chapter 120, for which
+- Sousou no Frieren's alt c120 and Mossyharbour's Chapter 120, for which
   main stored no row, gained a same-number pair at C 1.0. RuriDragon's 8
   chapter rows came back at versions (2, 1), with the same partners at
   C 1.0.
@@ -38956,10 +38955,10 @@ chapter 2, placed as 2, to no chapter and numberless; no other entry changes
 its series, volume, chapter or place.
 
 **What ran.** Every name in the NAS listings of Books/Light Novels and of
-Manga's Chapters, Ecchi, Extras, Raw, Volumes and Web, the Tachidesk names
+Manga's Chapters, Ecchi, Extras, Raw, Volumes and Web, the Titletree names
 from 5c-2, each top-level directory of the corpus but its hidden cache
 (`incoming` included) and manga-test's Books, Chapters, Comics, Raw,
-Tachidesk and Volumes, read by name alone. A path ending in an archive, EPUB
+Titletree and Volumes, read by name alone. A path ending in an archive, EPUB
 or PDF extension is one entry, and a directory holding images is one. Each
 listing's entries give its shape, and the seeded rules of a fresh store
 resolve them on a root with nothing configured. A scratch test, never
@@ -38978,11 +38977,11 @@ rules' reading, and the second run changed exactly the three predicted
 entries. The prediction's text stays as committed. A third branch run, after
 the check was held to a title that reads a chapter of its own, changed the
 same three entries. A fourth, rebased onto #404, changed the same three
-against #404's main, where the Tachidesk rule gives every listed
+against #404's main, where the Titletree rule gives every listed
 `Bivu Bivu Scans_…` chapter its title directory's series.
 
 Seeded rule 4 capturing a series at a " vs" word is a separate, pre-existing
-behaviour that O836 leaves as it is. Outside Tachidesk's layout it still
+behaviour that O836 leaves as it is. Outside Titletree's layout it still
 captures `Bivu Bivu Scans_Vol.15 Ch.61 - Fox` from that name
 (`a_series_captured_from_the_name_before_a_word_starting_with_v_keeps_the_chapter`).
 
@@ -39029,7 +39028,7 @@ it.
   chapter is unrecorded and nothing is declared.
 
 The listings, each version of the scratch test and each run's output are
-local-only. The NAS listings and the Tachidesk names stay where 5c's and 5c-2's
+local-only. The NAS listings and the Titletree names stay where 5c's and 5c-2's
 lanes keep them, in
 `~/.local/state/agents/taiyaku/content-chapters-5c/corpus-regression/` and
 `content-chapters-5c2/evidence/real/`; the rest are under
@@ -40646,7 +40645,7 @@ build follows them; what it adds or changes:
   series keeps its chapter. A series an admin set on a chapter entry is ruling
   (a) below.
 - **Ruling 2, O767.** A chapter its prints miss by trim or crop waits in its
-  entry; the real-material check below reads Frieren's fan c029 so.
+  entry; the real-material check below reads Frieren's alt c029 so.
 
 ### Rulings the owner may reverse
 
@@ -40735,7 +40734,7 @@ committed). Most tests are in `derive/placement/tests.rs`.
   volume read from the store's rows and an entry's group taken for a volume's;
   `a_chapter_held_in_two_libraries_directories_anchors_once` against a member,
   and a count, per directory;
-  `two_tachidesk_sources_chapters_in_one_volume_are_one_edition` against an
+  `two_titletree_sources_chapters_in_one_volume_are_one_edition` against an
   edition per source; `a_chapter_goes_with_its_volume_where_a_join_moves_it`
   against placement run before the joins. The library rule's four tests
   (matching off, no shared library, a volume only a library with matching off
@@ -40891,7 +40890,7 @@ set's row already draws each of its copies.
 
 Measured on main as of #421, on the dev desktop (the plan's
 "After the tasks", step 1). The material: every file of the NAS's
-Manga/Chapters, its Tachidesk directory and Manga/Extras, with the Volumes and
+Manga/Chapters, its Titletree directory and Manga/Extras, with the Volumes and
 Raw directories of their series, copied from the NAS by reading only into a
 scratch library of five directories with matching on, Frieren's v13 held back.
 The startup match pass looked up 876 volumes and then 2,953 chapters, the
@@ -40912,9 +40911,9 @@ not committed).
 ### The real-material check
 
 Run on 2026-12-14 on the dev desktop with the branch's release build, over a
-copy of the local test library's `Volumes`, `Raw`, `Chapters` and `Tachidesk`
+copy of the local test library's `Volumes`, `Raw`, `Chapters` and `Titletree`
 directories as four roots of one library with matching on, keyed `volumes`,
-`raw`, `chapters` and `tachidesk`. Its prediction, from 5a's scores and the
+`raw`, `chapters` and `titletree`. Its prediction, from 5a's scores and the
 code, was written before the run (`prediction.md`, beside the run's
 `report.md` and the per-file `compare/` in
 `~/.local/state/agents/taiyaku/content-matching-5e/evidence/real/`, not
@@ -40924,7 +40923,7 @@ committed).
   said 545; the second scan's report read 1,889 chapters left in their series'
   chapter entry and 579 placed by their pages. Every placement is a member
   under its own directory's key, 411 under `chapters` and 168 under
-  `tachidesk`: placement made no spare, and no chapter joined its volume by
+  `titletree`: placement made no spare, and no chapter joined its volume by
   name. Each rests on a stored pair at the bar to a file of its own work, with
   at least 8 slots and no more than the volume's, and none sits in a range
   work.
@@ -40939,7 +40938,7 @@ committed).
   prediction did not have and stays; and 5 went to the other edition's work. 3
   were looked up with no volume pair stored and stay, and the stored rows do not
   show why. The other 4 are three of
-  O766's misses that this run's lookup found, which placed (Frieren's fan
+  O766's misses that this run's lookup found, which placed (Frieren's alt
   c036, RuriDragon's MangaPlus Chapter 34 and its Official Chapter 23), and a
   Raw file the prediction read as one chapter that the copy holds as a
   directory of 15 archives. The controller ruled no 5e-1 code change from the
@@ -40949,14 +40948,14 @@ committed).
   ruling 8's decisions.
 - **Named cases.** All 19 One Piece Cover Stories ranges stay in their own
   entry. All 18 of Spy × Family's Mossyharbour archives are members of v04's
-  `tachidesk` edition, none under 8 slots (O768). Frieren's fan translation
+  `titletree` edition, none under 8 slots (O768). Frieren's alt translation
   placed 12 chapters in v01 to v05, the predicted 11 and c036; c029, the O767
-  trim miss, stays, as do the official c138–147 and Tachidesk's Chapter
+  trim miss, stays, as do the official c138–147 and Titletree's Chapter
   118–147. RuriDragon placed 87, the predicted 85 and the two above, all
-  `tachidesk` members of v01, v02, v03 and Raw's `第05巻`, and 69 stay. Bocchi
+  `titletree` members of v01, v02, v03 and Raw's `第05巻`, and 69 stay. Bocchi
   placed the predicted 16 into `Bocchi the Rock!`'s v01 to v07, and its other
   78 stay in two entries.
-- **Copies of one number.** RuriDragon's `tachidesk` editions hold two to four
+- **Copies of one number.** RuriDragon's `titletree` editions hold two to four
   copies of one chapter number, since 5e-1 folds no copies; copies of one
   chapter are 5e-2's.
 - **Times.** The pass's chapter derive took 1.70 s, read from the derive lease
@@ -40973,8 +40972,8 @@ in their entries, each a member under its directory's key and none a spare
 (`~/.local/state/agents/taiyaku/content-matching-5e/evidence/probe/report.md`,
 not committed). Under the copy's Chapters root 9 of 18 directories place, and
 Grand Blue, Kaguya-sama wo Kataritai, Maoujou, Megami Cafe, One Piece, Ore
-dake Level Up, Sousou no Frieren (not its fan translation), Spy × Family and
-Oshi no Ko place nothing. Under its Tachidesk root 13 of 18 place, and Witch
+dake Level Up, Sousou no Frieren (not its alt translation), Spy × Family and
+Oshi no Ko place nothing. Under its Titletree root 13 of 18 place, and Witch
 Hat Atelier, Iruru, Robota and Pokota, the Apothecary Diaries and
 Mossyharbour's Frieren place nothing. The per-directory decisions are the
 owner's (ruling 8), and none is made yet.
@@ -41006,9 +41005,9 @@ owner's (ruling 8), and none is made yet.
 ### What 5e-2 and 5e-3 carry (ruling 4)
 
 - **5e-2.** Directories following their placed chapters (§4 "Series":
-  Tachidesk's layout, a hand's link with the follow, the follower's library
+  Titletree's layout, a hand's link with the follow, the follower's library
   entry); copies of one chapter by their pages (§5, and §4 step 2, a copy's
-  anchor), with O779's reading and its library check and Tachidesk's copies
+  anchor), with O779's reading and its library check and Titletree's copies
   competing in one edition; and ⇄ between a volume's editions and the chapters
   placed in it, which would land a reader on the volume's own page, where 5e-1
   lands a spare's reader by the spare's `pages_before`.
@@ -41573,7 +41572,7 @@ the ledger):
   loose chapter in an unheld entry whose origin leads elsewhere moves, under
   its own key, into that series' chapter entry for the libraries reaching its
   primary directory (created where none stands), staying counted in
-  `chapters_in_entries`. A Tachidesk title's origin is its own
+  `chapters_in_entries`. A Titletree title's origin is its own
   `mangas/<source>/<title>` directory, so two sources follow independently.
 - **Decision 2, copies of one number (closes O779).** A copy link is a readable
   `same_number` pair accepted by `chapter_matches::links_copies` (`COPY_BAR`
@@ -41663,7 +41662,7 @@ the ledger):
   `file_joined` -> spare chapter `pages_before` -> counts, returning
   `Placement { groups, unmeasured, anchored }`.
 - **Owner question 4 (A), Kimetsu.** Pinned with a fixture of three copies from
-  two Tachidesk title directories (Task 6) and checked on RuriDragon's real
+  two Titletree title directories (Task 6) and checked on RuriDragon's real
   copies on `manga-test`; no NAS copy rebuilt.
 
 ### Findings settled during implementation and review
@@ -41781,7 +41780,7 @@ committed). Tests are in `derive/placement/tests.rs` unless named otherwise.
   `a_held_copy_follows_only_into_its_series`,
   `a_copy_no_matching_library_shares_neither_links_nor_follows`,
   `a_copy_follows_its_split_guest_volume_unless_held_by_a_rule`,
-  `copies_from_two_tachidesk_title_directories_show_one_in_the_volume` (the
+  `copies_from_two_titletree_title_directories_show_one_in_the_volume` (the
   Kimetsu fixture), `a_copy_a_library_would_lose_stays_shown_beside_it` and
   `a_library_showing_each_copy_keeps_chapter_copies_apart` against leaving
   followers in entries, uncounted followers, taking first or last anchor on
@@ -41876,9 +41875,9 @@ other **3** were confirmed equivalent under `derive_in`:
 
 Run on 2026-12-16 on the dev desktop with the branch's release build over a
 hard-linked copy of the local test library's `Volumes`, `Raw`, `Chapters` and
-`Tachidesk/mangas` directories (four roots of one library `Manga` with
+`Titletree/mangas` directories (four roots of one library `Manga` with
 `match_by_content = 1`, `each_copy_an_edition = 0`, keyed `volumes`, `raw`,
-`chapters` and `tachidesk`). The prediction (`prediction.md` and
+`chapters` and `titletree`). The prediction (`prediction.md` and
 `prediction-files.tsv` over 2,469 tracked files) was written strictly before
 any copy, build or scan
 (`~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-2/real/`, not
@@ -41895,9 +41894,9 @@ committed).
   ran in 0.450 s.
 - **Prediction vs actual (2,445 / 2,469 files exact).** 100% agreement on
   placement (**583** predicted / **583** actual: 532 shown members — 412
-  `chapters`, 120 `tachidesk` — plus 51 `tachidesk` chapter-copy spares),
+  `chapters`, 120 `titletree` — plus 51 `titletree` chapter-copy spares),
   chapter entries (**1,885** predicted / **1,885** actual: 1,842 shown members
-  + 43 chapter-copy spares), copy followers (**4**: Kobayashi `tachidesk` c155,
+  + 43 chapter-copy spares), copy followers (**4**: Kobayashi `titletree` c155,
   Kobayashi `chapters` c161, RuriDragon `MangaPlus` 17 and `Official` 17),
   directory follow (**907** loose chapters moved across **11** origins in 10
   directories, including Kaguya-sama's 63 vs 61 margin; all 14 zero-placement
@@ -41906,7 +41905,7 @@ committed).
   `name`; total store spares **120** = 26 volume + 94 chapter; `merged` =
   2,239; `joined` = 73, `followed` = 6). All **24** file differences were **12**
   copy-pick flips where measured page height (> 3%) overrode the unmeasured
-  fallback flagged in `prediction.md`: Frieren c138–140 (3 sets: Fan Translated
+  fallback flagged in `prediction.md`: Frieren c138–140 (3 sets: Alt Translated
   1580 px > Official 1145 px, +38.0%) and RuriDragon v02 ch 7–15 (9 sets: VIZ
   Media 2250 px > Official 1800 px, +25.0%).
 - **⇄ alignments.** **130** volume-to-chapter solver alignments were written
@@ -41922,7 +41921,7 @@ committed).
   were chapter-alignment overlaps (0 volume-to-volume, 0 spare-volume, 0
   page-count mismatches): **16** real duplicate-content overlaps in
   `spy-family-v04` (O768), **1** real overlap in `ruridragon-v02`
-  (`raw → tachidesk`, VIZ ch 9 vs unlinked MangaPlus ch 9), **1** real 1-page
+  (`raw → titletree`, VIZ ch 9 vs unlinked MangaPlus ch 9), **1** real 1-page
   boundary overlap in `bocchi-the-rock-v06` (`c65` ending and `c66` starting on
   vol page 81), and **108** entire chapters (20.4% of 530 anchored shown
   chapters across 15 series: Dungeon Meshi 46 of 92, Kaguya Zunousen 21, Sono
@@ -41937,17 +41936,17 @@ committed).
 - **Named cases.** **Bocchi (O884):** 16 placed in `Bocchi the Rock!` v01–v07
   (`chapters`); all 72 loose `vN cM` chapters followed into `Bocchi the Rock!`'s
   `chapters` entry (retiring `bocchi-the-rock-chapters` to 0 editions); the 6
-  `c82–87` files stayed in `Bocchi the Rock! - Fan Translated`. **RuriDragon
+  `c82–87` files stayed in `Bocchi the Rock! - Alt Translated`. **RuriDragon
   (O767):** 89 placed (87 anchors + `MangaPlus 17` and `Official 17` copy
   followers in `ruridragon-v03`), folded into 30 volume copy sets (51 spares,
   38 shown = 32 chapters + 6 unlinked O767 crop-miss copies: MangaPlus ch 7, 9,
   12, 14, 15 in v02 and VIZ ch 22 in v03); entry holds 67 chapters folded into
-  18 copy sets (33 spares, 34 shown). **Frieren:** 134 Fan Translated chapters
+  18 copy sets (33 spares, 34 shown). **Frieren:** 134 Alt Translated chapters
   followed into `Sousou no Frieren`'s `chapters` entry beside 10 Official
-  chapters (`c138–147`), folding c138–140 with Fan Translated showing. **Spy ×
+  chapters (`c138–147`), folding c138–140 with Alt Translated showing. **Spy ×
   Family (O768):** all 18 Mossyharbour archives anchored in `spy-family-v04`
-  (`tachidesk`); 2 contributed runs (17 paired pages) and 16 were refused by
-  overlap; 103 loose chapters followed into `Spy × Family`'s `tachidesk` entry
+  (`titletree`); 2 contributed runs (17 paired pages) and 16 were refused by
+  overlap; 103 loose chapters followed into `Spy × Family`'s `titletree` entry
   beside 24 `chapters` files. All 19 One Piece Cover Stories stayed as
   `volumes` members; Raw Zelda (`ch01-15`) derived as 15 one-file volume works.
 - **Decision 12 and isolation.** File, placement and alignment snapshots after
@@ -42155,7 +42154,7 @@ finish (`docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`,
   a read-only `bwrap` sandbox copy of `library.db` (original
   `~/temp/manga-test/library.db` untouched, identical SHA-256 before and after)
   with two independent Playwright Chromium contexts signed in as `checker`:
-  - Comic two-tab conflict (`oshi-no-ko-fan-translated-v12`): `409` showed
+  - Comic two-tab conflict (`oshi-no-ko-alt-translated-v12`): `409` showed
     `Continue from page 4` (`role="status"`); **Close** sent `slot=1` with
     the offered id in `knew` (`204`), held `ArrowLeft` (`repeat: true`) sent
     `0` `PUT`s, fresh `ArrowLeft` dismissed and saved `204`, and clicking
@@ -42921,7 +42920,7 @@ Evidence retained in
 ### Real-material verification (`CHAPTER_SCORER_VERSION = 3` and live curation)
 
 Run against a disposable hard-linked copy of `~/temp/manga-test`
-(`3,319` archives across `Volumes`, `Raw`, `Chapters`, `Tachidesk`; source
+(`3,319` archives across `Volumes`, `Raw`, `Chapters`, `Titletree`; source
 `library.db` never opened; evidence in
 `~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-3a/`).
 
@@ -42970,7 +42969,7 @@ Run against a disposable hard-linked copy of `~/temp/manga-test`
     Undo restored `chapters_by_hand = 0` and returned `Ch. 5` to
     `sousou-no-frieren-chapters-2`.
   - `POST` / `DELETE /api/library/copies/d6d1f39da681.../pick` (`ruridragon-v02`,
-    `tachidesk` `Ch. 7` from `VIZ` to `Official`): flipped only that chapter row
+    `titletree` `Ch. 7` from `VIZ` to `Official`): flipped only that chapter row
     (`picked: true`, `shown_by: "pick"`) while leaving the other `13` chapter
     rows untouched; Unpick restored all `14` rows identically.
   - `GET /api/library/copies/487ff5447653.../pages/1?width=1200&v=...` and
@@ -43524,9 +43523,9 @@ type-to-filter `role="combobox"` picker (`"Search volumes…"`,
 ### Live verification (`manga-test` disposable copy)
 
 Run on 2026-12-19 against a disposable hard-linked copy of
-`~/temp/manga-test` (`Volumes`, `Chapters`, `Raw`, `Tachidesk`;
+`~/temp/manga-test` (`Volumes`, `Chapters`, `Raw`, `Titletree`;
 `442` directories, `3,319` hard-linked archives, `62,334` copied files; stock
-default rules including `builtin-tachidesk`; source `library.db` never opened;
+default rules including `builtin-titletree`; source `library.db` never opened;
 release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
 `fp-cache`). Evidence retained in
 `~/.local/state/agents/taiyaku/content-matching-5e/evidence/5e-3b/live-verification.md`.
@@ -43546,9 +43545,9 @@ release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
   `1,756 + 595 + 117 = 2,468`), `0` by hand, `0` by name, `117` extras and
   ranges listed between volumes (**`116`** works because
   `ruridragon-extra-37-1` merges `2` `Extra 37.1` files sharing
-  `(series, place, libraries)` into one `tachidesk` edition with `2` shown
+  `(series, place, libraries)` into one `titletree` edition with `2` shown
   members and `0` spares, not by copy folding), `1`
-  Tachidesk thumbnail left unread, `5` unreadable (`5` holding no page images),
+  Titletree thumbnail left unread, `5` unreadable (`5` holding no page images),
   `183` suppressed, `2,120` merged, `4` series holding no work, and `0`
   proposals raised. `unwritten_alignments` is omitted by the CLI's
   `derive_summary` (`crates/taiyaku-cli/src/library.rs`) and
@@ -43585,7 +43584,7 @@ release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
     `92.3..92.5`) to `after v5.0`; trailing `211.1` and `231.1` stayed in the
     chapter entry.
   - `RuriDragon` (`6` works, `7` primaries): `15.5` after `v2.0`; `22.1`,
-    `24.1`, `24.5` after `v3.0`; `37.1` (`2` shown members in `1` `tachidesk`
+    `24.1`, `24.5` after `v3.0`; `37.1` (`2` shown members in `1` `titletree`
     edition, `0` spares, `0` `same_number` pairs: `MangaPlus` + `VIZ Media`
     merged by sharing `(series, place, libraries)`) and `37.5` after `v5.0`
     (joined from `Raw/RuriDragon`, missed by the pre-run prediction); `33.1`,
@@ -43599,7 +43598,7 @@ release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
     after `v16` and `161.5` after `v17` in `DQRIM.TO_Kobayashi-san_Maid_Drago`).
   - Unanchored copy-series merge and non-merges: `Miss Kobayashi's Dragon Maid`
     linked via `21` `same_number` pairs at `c = 1.0` to
-    `Chapters/Kobayashi-san cno Meidoragon - Fan Translated`, merging all `58`
+    `Chapters/Kobayashi-san cno Meidoragon - Alt Translated`, merging all `58`
     `Miss Kobayashi's Dragon Maid` members into
     `DQRIM.TO_Kobayashi-san_Maid_Drago` (stock default rules kept `Raw/`
     directory names, splitting Kobayashi across `4` series IDs). Cross-series
@@ -44044,7 +44043,7 @@ and both are equivalent:
 ### The real-material check
 
 Done on a hard-linked copy of `manga-test`'s `Volumes`, `Raw`, `Chapters` and
-`Tachidesk/mangas`. The 3,319 archives were linked and the other 62,325 files
+`Titletree/mangas`. The 3,319 archives were linked and the other 62,325 files
 copied. The prediction was written before the copy. The store was built and
 passed by main's release build (`3f3d50a81`): four roots under `Manga`, the
 5e-2 edition keys, matching on. The pass was interrupted twice, once by a
@@ -44072,14 +44071,14 @@ is shown beside another copy of its set.
 
 The four followers are the ones 5e-2 found. In
 `dqrim-to-kobayashi-san-maid-drago-v17`, `chapters` c161 (14 pages, at offset 85)
-follows `tachidesk` c161, and `tachidesk` c155 (16 pages, at offset 15) follows
+follows `titletree` c161, and `titletree` c155 (16 pages, at offset 15) follows
 `chapters` c155. In `ruridragon-v03`, MangaPlus 17 and Official 17 are spares of
 VIZ 17. Main's derive of the passed store changed no member or spare row.
 
 **The two changed alignments are v17's and nothing else moved.** `raw →
 chapters` gains c161's run, raw 130-143 on `chapters` 85-98: paired 84 to 98,
-and the floor 0.572265625 to 0.568359375, the floor of tachidesk c161's own
-pair. `raw → tachidesk` gains c155's run, raw 34-47 on `tachidesk` 16-29:
+and the floor 0.572265625 to 0.568359375, the floor of titletree c161's own
+pair. `raw → titletree` gains c155's run, raw 34-47 on `titletree` 16-29:
 paired 88 to 102, and avg_run 14.66667 to 14.57143. No composed run met the
 overlap rule: `unwritten_alignments` is 21 on both. 5e-3a counted 21 as well,
 O768's among them.
@@ -44111,8 +44110,9 @@ in the code (`docs/superpowers/specs/2026-12-21-alias-view-design.md`).
 
 ### The first build
 
-Over the local test library, the view has 125 directories and 16,596 links;
-16,443 names in it are aliased. The build's check of the committed paths:
+Over the local test library, the view of 2026-12-21 had 125 directories and
+16,596 links, and 16,443 names in it were aliased. The build's check of the
+committed paths:
 
 | File | Present |
 |---|---|
@@ -44153,19 +44153,19 @@ pages is listed.
 ### What was checked
 
 - **The map against the committed paths.** Applied by the rule to the
-  unaliased form of each path in the eight files, the map gives the paths the
-  files hold, for all 4,412 entries.
+  library's form of each path in the eight files, the map gave the paths the
+  files held on 2026-12-21, for all 4,412 entries.
 - **A run through the view.** `volume_test::draft_volume_test_members` found
   every row's directory and rewrote `volume_test/members.json` byte for byte,
   157 members.
 - **The guard.** The same draft pointed at the library itself panicked before
   reading, naming the marker.
-- **The digests.** The local evidence directories were aliased by the same
-  rule. The seven score files whose digests
+- **The digests.** The local evidence directories use the same aliases, by the
+  same rule. The seven score files whose digests
   `volume_test/bar.json`, `chapter_test/bars.json` and
   `print_test/bars.json` pin match them, and
   `chapter_test::the_frozen_bars_are_their_own_arithmetic`, which reads only
-  the evidence, passes on the aliased copies with the view as its library.
+  the evidence, passes on them with the view as its library.
 
 ## Page matching across editions: measurements and a prototype (2026-12-21)
 

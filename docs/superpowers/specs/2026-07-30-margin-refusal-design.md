@@ -120,7 +120,7 @@ Four groups, run through `--stats` and collected into a table:
 | ----- | ------- | ---- |
 | Confirmed good | Go-Toubun, Kaguya, Kobayashi, Oshi no Ko at v01/v03/v08; Tongari v01 and v09; Monster 2:1; Nausicaä 4:1; the four oplabel all-spread pairs; Chainsaw Man's four scans; the One Piece identity pairs | stay accepted |
 | Known bad | `oshinoko-v01/raw-mono-BADCOPY`, Kobayashi Chromatic, One Piece v077 c0 against c1 | stay flagged |
-| Needles | Color Walk pages against One Piece v105; one fan chapter against a whole volume | be refused |
+| Needles | Color Walk pages against One Piece v105; one alt chapter against a whole volume | be refused |
 | Unrelated | Go-Toubun raw against Kaguya English; the mislabelled Bocchi file against the main series | stay refused |
 
 The exact member list is fixed when the survey script is written and recorded

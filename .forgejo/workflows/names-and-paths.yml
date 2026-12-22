@@ -1,4 +1,4 @@
-# Fails a pull request that holds a name from the name list, a real home path or a tailnet host, in
+# Fails a pull request that holds a name from a local list, a real home path or a tailnet host, in
 # its title or description, in its commits or in its files. The script is
 # scripts/check-names-and-paths.mjs; docs/ci.md, "The names-and-paths check", says why the list is a
 # secret and how to read a failure.

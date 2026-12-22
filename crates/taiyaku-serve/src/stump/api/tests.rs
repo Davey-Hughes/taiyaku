@@ -54,8 +54,8 @@ fn a_book_is_found_by_stem_size_and_page_count() {
 }
 
 /// A member Stump does not have is not an error. It is the ordinary case
-/// for every raw scan in this library, and the composite falls through to
-/// local disk on it — so it must be `Ok(None)`, not `Err`.
+/// for every Japanese edition in this library, and the composite falls
+/// through to local disk on it — so it must be `Ok(None)`, not `Err`.
 #[test]
 fn a_member_stump_does_not_have_is_absent_rather_than_an_error() {
     let fake = FakeTransport::new().on_post("/api/graphql", r#"{"data":{"media":{"nodes":[]}}}"#);

@@ -1615,8 +1615,8 @@ Create `scripts/region-survey.sh`:
 # is which editions to look at, and the reproducibility that the table in
 # notes.md can be rebuilt rather than retyped.
 #
-# Every edition of every work is surveyed, not only the raws: the axis split is
-# the cheapest check that detection is working at all, and it only means
+# Every edition of every work is surveyed, not only the originals: the axis split
+# is the cheapest check that detection is working at all, and it only means
 # something if a vertical edition and a horizontal one are both in the table.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -1726,7 +1726,7 @@ Judge each against what the L2 design fixed:
   the detector is merging balloons; lower `SMEAR_K` first.
 - **`blocks_per_page` must sit above 2** on ordinary volumes. Below it, the
   detector is missing text; raise `SMEAR_K` or lower `MIN_STROKES`.
-- **The `v`/`h` split must follow the edition.** A Japanese raw coming back
+- **The `v`/`h` split must follow the edition.** A Japanese edition coming back
   mostly `h`, or an English edition mostly `v`, means `axis_of` is wrong and is
   a defect rather than a constant to tune.
 
@@ -1949,7 +1949,7 @@ covered, it beats `all` on both of these:**
 - **`blocks_per_page` clears 2** — the design's own bar, failed today on all
   nine editions, best 1.86.
 - **The v/h split follows the edition** on both editions of at least one work —
-  a Japanese raw majority-vertical and an English edition majority-horizontal,
+  a Japanese edition majority-vertical and an English edition majority-horizontal,
   the same volume, which no edition manages today.
 
 **`median_area` is deliberately not a criterion, and the reason is a defect the

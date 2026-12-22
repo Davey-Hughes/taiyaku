@@ -460,9 +460,9 @@ export function DeriveSection({
           paths={derive.folded_series}
         />
         <Count
-          field="tachidesk_thumbnails"
-          label="Tachidesk thumbnail(s) left unread"
-          n={derive.tachidesk_thumbnails}
+          field="titletree_thumbnails"
+          label="Cover thumbnail(s) left unread"
+          n={derive.titletree_thumbnails}
         />
         <Count
           field="lost_positions"
