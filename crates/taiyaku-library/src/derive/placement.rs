@@ -7,7 +7,7 @@
 //! only where one library with matching on reaches both of a pair's files.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rusqlite::Connection;
 
@@ -16,18 +16,26 @@ use super::{
     chapter_entry_key, copy_sets, joins, measure_files, reaching_of,
 };
 use crate::chapter_entry::{self, Place};
-use crate::chapter_matches::{self, ChapterPair};
+use crate::chapter_matches::{self, ChapterPair, NewChapterPair};
 use crate::chapter_placements::{self, HandPlacement};
 use crate::copies::How;
 use crate::progress::Watch;
 
 /// Each anchor whose chapter went to its volume's group as a member of an
-/// edition of its own, keyed as `derive_in` writes the group.
+/// edition of its own, keyed as `derive_in` writes the group, and the copy
+/// followers aligned there, each of which reaches its volume through an anchor
+/// of its copy set.
 pub(super) struct Anchored {
     pub chapter: String,
     pub key: String,
     pub into: GroupKey,
+    /// The anchor's own pair, or for a follower its anchored copy's.
     pub pair: ChapterPair,
+    /// Empty for an anchor. For a follower, the copy pairs linking it to that
+    /// anchored copy, in turn from the follower, each turned to name first the
+    /// copy nearer the follower, so its pages reach the volume's through each
+    /// copy's (O910).
+    pub through: Vec<NewChapterPair>,
 }
 
 /// What [`place_chapters`] answers.
@@ -107,7 +115,8 @@ pub(super) fn place_chapters(
         .map(|hand| hand.movement.chapter.as_str())
         .collect();
     let anchors = anchors(&groups, &volumes, &reach, &pairs, &hands, &hand_chapters);
-    let sets = chapter_copy_sets(&groups, &pairs, &reach);
+    let links = copy_links(&groups, &pairs, &reach);
+    let sets = chapter_copy_sets(&links);
     let followers = followers(
         &groups,
         &sets,
@@ -197,33 +206,130 @@ pub(super) fn place_chapters(
     report.merged = (report.merged + after.0).saturating_sub(before.0);
     report.spares = (report.spares + after.1).saturating_sub(before.1);
     groups.retain(|_, group| !group.editions.is_empty());
-    let anchored = moved_anchors
+    let by_chapter: HashMap<&str, &Anchor> = moved_anchors
+        .iter()
+        .map(|anchor| (anchor.movement.chapter.as_str(), anchor))
+        .collect();
+    let mut shown_followers: Vec<(usize, usize, Anchored)> = followers
+        .iter()
+        .filter_map(|movement| {
+            let (key, at) = chapter_edition_holding(&groups, movement)?;
+            let &set = sets.get(movement.chapter.as_str())?;
+            let (anchor, through) = copy_route(movement, &links, &by_chapter)?;
+            Some((
+                set,
+                at,
+                Anchored {
+                    chapter: movement.chapter.clone(),
+                    key,
+                    into: movement.group.clone(),
+                    pair: anchor.pair.clone(),
+                    through,
+                },
+            ))
+        })
+        .collect();
+    let mut anchored: Vec<Anchored> = moved_anchors
         .into_iter()
         .filter_map(|anchor| {
-            let group = groups.get(&anchor.movement.group)?;
-            let key = group
-                .editions
-                .iter()
-                .find(|(_, candidates)| {
-                    candidates.iter().all(Candidate::is_chapter)
-                        && candidates
-                            .iter()
-                            .any(|candidate| candidate.sha256 == anchor.movement.chapter)
-                })
-                .map(|(key, _)| key.clone())?;
+            let (key, _) = chapter_edition_holding(&groups, &anchor.movement)?;
             Some(Anchored {
                 chapter: anchor.movement.chapter,
                 key,
                 into: anchor.movement.group,
                 pair: anchor.pair,
+                through: Vec::new(),
             })
         })
         .collect();
+    // A follower's volume pages are some of its anchor's, so it is left out
+    // beside an anchor of its set or a follower of it shown before (O910).
+    let mut aligned_sets: BTreeSet<(GroupKey, String, usize)> = anchored
+        .iter()
+        .filter_map(|anchor| {
+            let &set = sets.get(anchor.chapter.as_str())?;
+            Some((anchor.into.clone(), anchor.key.clone(), set))
+        })
+        .collect();
+    shown_followers.sort_by(|(_, a_at, a), (_, b_at, b)| {
+        (&a.into, &a.key, a_at).cmp(&(&b.into, &b.key, b_at))
+    });
+    for (set, _, follower) in shown_followers {
+        if aligned_sets.insert((follower.into.clone(), follower.key.clone(), set)) {
+            anchored.push(follower);
+        }
+    }
     Ok(Placement {
         groups,
         unmeasured,
         anchored,
     })
+}
+
+/// The key of the edition of `movement`'s group that holds its chapter as a
+/// member and holds only chapters, and the chapter's place among its members
+/// as they are shown, in page order, where `groups` keeps them in the order
+/// they moved in: a chapter filed as a spare, or a member beside a volume's own
+/// file, has no runs of its own to write.
+fn chapter_edition_holding(
+    groups: &BTreeMap<GroupKey, Group>,
+    movement: &ChapterMove,
+) -> Option<(String, usize)> {
+    groups
+        .get(&movement.group)?
+        .editions
+        .iter()
+        .filter(|(_, candidates)| candidates.iter().all(Candidate::is_chapter))
+        .find_map(|(key, candidates)| {
+            super::in_page_order(candidates)
+                .iter()
+                .position(|candidate| candidate.sha256 == movement.chapter)
+                .map(|at| (key.clone(), at))
+        })
+}
+
+/// The anchor nearest the follower `movement` over its copy links, and the
+/// copy pairs leading to it from the follower, each turned to name first the
+/// copy nearer the follower; `None` where no anchor of its set moved. Nearest
+/// by the fewest links, then by the digest order of the copies along the way,
+/// the one nearer the follower first ([`copy_links`] sorts each copy's
+/// links), so a derive takes the same route as the last.
+fn copy_route<'a>(
+    movement: &ChapterMove,
+    links: &BTreeMap<&str, Vec<(&str, &NewChapterPair)>>,
+    anchors: &HashMap<&str, &'a Anchor>,
+) -> Option<(&'a Anchor, Vec<NewChapterPair>)> {
+    let start = movement.chapter.as_str();
+    let mut seen = HashSet::from([start]);
+    let mut reached_by: HashMap<&str, (&str, &NewChapterPair)> = HashMap::new();
+    let mut pending = VecDeque::from([start]);
+    while let Some(at) = pending.pop_front() {
+        // Every placed copy of a follower's set moved into the follower's
+        // group ([`followers`]), so any anchor reached is there; a follower is
+        // no anchor, so the start is never one.
+        if let Some(&anchor) = anchors.get(at) {
+            let mut through = Vec::new();
+            let mut to = at;
+            while to != start {
+                let (from, pair) = reached_by[to];
+                through.push(if pair.chapter == from {
+                    pair.clone()
+                } else {
+                    pair.turned()
+                });
+                to = from;
+            }
+            through.reverse();
+            return Some((anchor, through));
+        }
+        for &(next, pair) in links.get(at).into_iter().flatten() {
+            if seen.insert(next) {
+                reached_by.insert(next, (at, pair));
+                pending.push_back(next);
+            }
+        }
+    }
+    None
 }
 
 /// Move loose chapters to the entry their origin leads to, keeping the
@@ -567,16 +673,17 @@ fn counted_in(groups: &BTreeMap<GroupKey, Group>) -> (usize, usize) {
         .fold((0, 0), |(merged, spares), (m, s)| (merged + m, spares + s))
 }
 
-/// The component of each linked loose chapter, keyed by digest. The pair's
-/// stored orientation has no bearing on which files are in the same set.
+/// Each linked loose chapter's links, keyed by digest: the chapters a pair
+/// links it to as copies, in digest order, each with that pair. The pair's
+/// stored orientation has no bearing on which files are linked.
 /// A rename can leave a readable pair whose chapters no longer agree.
 /// A byte spare has no place of its own; its primary's reading applies.
 /// The store also keeps pairs after a library stops reaching both files.
-fn chapter_copy_sets<'p>(
+fn copy_links<'p>(
     groups: &BTreeMap<GroupKey, Group>,
     pairs: &'p [ChapterPair],
     reach: &HashMap<i64, BTreeSet<i64>>,
-) -> HashMap<&'p str, usize> {
+) -> BTreeMap<&'p str, Vec<(&'p str, &'p NewChapterPair)>> {
     let loose: HashMap<&str, &Candidate> = groups
         .values()
         .filter(|group| group.entry)
@@ -584,7 +691,7 @@ fn chapter_copy_sets<'p>(
         .filter(|file| file.place.is_some())
         .map(|file| (file.sha256.as_str(), file))
         .collect();
-    let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut links: BTreeMap<&str, Vec<(&str, &NewChapterPair)>> = BTreeMap::new();
     for pair in pairs.iter().map(|pair| &pair.new) {
         let (a, b) = (pair.chapter.as_str(), pair.other.as_str());
         if chapter_matches::links_copies(pair)
@@ -593,10 +700,20 @@ fn chapter_copy_sets<'p>(
             && a_file.place == b_file.place
             && shares_matching(a_file, b_file, reach)
         {
-            links.entry(a).or_default().push(b);
-            links.entry(b).or_default().push(a);
+            links.entry(a).or_default().push((b, pair));
+            links.entry(b).or_default().push((a, pair));
         }
     }
+    for linked in links.values_mut() {
+        linked.sort_by_key(|&(digest, _)| digest);
+    }
+    links
+}
+
+/// The component of each linked chapter of `links`, keyed by digest.
+fn chapter_copy_sets<'p>(
+    links: &BTreeMap<&'p str, Vec<(&'p str, &'p NewChapterPair)>>,
+) -> HashMap<&'p str, usize> {
     let mut sets = HashMap::new();
     for (set, &start) in links.keys().enumerate() {
         if sets.contains_key(start) {
@@ -606,7 +723,7 @@ fn chapter_copy_sets<'p>(
         while let Some(digest) = pending.pop() {
             if let std::collections::hash_map::Entry::Vacant(entry) = sets.entry(digest) {
                 entry.insert(set);
-                pending.extend(&links[digest]);
+                pending.extend(links[digest].iter().map(|&(linked, _)| linked));
             }
         }
     }

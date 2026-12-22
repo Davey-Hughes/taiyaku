@@ -43914,3 +43914,186 @@ the update is applied, so a float asked for earlier in the commit stands.
   bar had been above it, and then at 16 px, with the fix and without it.
 - **Not checked:** a real phone or iPad. In the phone layout `/` was sent as a
   key, as from an attached keyboard.
+
+## O910: a copy follower's ⇄ through its anchored copy (2026-12-20)
+
+Content matching PR 5e-2 moved a copy follower (decision 3) into its
+anchored copy's volume but gave it no runs, since only an anchor has a volume
+pair (decision 6). Where the copy pick showed the follower in the volume's
+chapter edition, its pages read on no run. The follower now reaches its
+volume through its anchored copy.
+
+### What was built
+
+- **The route.** `place_chapters` answers a follower that is a member of an
+  all-chapter edition in `Placement.anchored`, beside the anchors. It carries
+  the anchor's pair and `through`, the copy pairs from the follower to that
+  anchor, each turned so its chapter side is the copy nearer the follower.
+  `copy_route` walks the copy links breadth first, so the anchor is the one the
+  fewest links reach. `copy_links` sorts each chapter's links by digest, so
+  among anchors as near, the one reached along the copies of smaller digest
+  wins, the copy nearer the follower compared first, whatever order the store
+  keeps the pairs in. At one link that is the anchor of smaller digest. A
+  follower linked to its anchor only through another copy goes through both
+  pairs. The walk back from the anchor ends at the follower by its own
+  condition, and the follower starts the walk as already reached.
+- **A follower is aligned only where no anchor of its set, and no follower of
+  it shown earlier, is in the same chapter edition.** A follower's volume pages
+  are some of its anchor's. Where the pick shows a follower in the same chapter
+  edition as its own anchor (a library would lose one of them, or
+  `each_copy_an_edition` is on: O912's state), the follower is left out, and
+  the anchor's runs stand. Where two followers of one set are shown there with
+  no anchor beside them, only the one shown first is aligned. Otherwise the
+  overlap rule could take the follower's runs over the anchor's, and count a
+  refusal that is no defect.
+- **The composition.** `alignments::route` carries each follower page through
+  each copy pair in turn and then the anchor's pair, page for page. A page that
+  some pair leaves unpaired reads on no run, and consecutive pages on both
+  sides form one run. The floor is the lowest of the pairs' floors that have
+  one.
+- **Decision 6's rules, unchanged and applied to the result.** The follower's
+  pages as its first copy pair numbers them are checked against its member's
+  pages, and the volume's as the anchor's pair numbers them against the volume
+  file's. At each copy, the pair before and the pair after must number its pages
+  alike. A copy pair whose runs leave either side's pages, differ in length
+  between sides, or pair one page twice is refused as an anchor's
+  self-overlapping run is, and on a follower's route so is the anchor's own
+  pair. An anchor's own runs are checked for bounds and overlap but not length
+  (`shift_runs`), so an anchor pair whose runs differ in length between sides
+  refuses its followers while the anchor itself is still aligned from those
+  runs, though no scan stores such a pair: `volume_match::page_runs`, which
+  makes every chapter pair's runs, grows both sides of a run together. Each
+  refusal counts once in `unwritten_alignments` for each volume edition that
+  shows the volume file, as an anchor's does. The composed runs then go
+  through the from-side order and the overlap rule with the anchors' runs. The
+  overlap rule itself is untouched (O768's lane).
+- **What it leaves.** A follower filed as a spare gives nothing and counts
+  nothing, as a spare anchor does. A follower filed as a spare of its
+  volume's own file keeps its copy's `pages_before` (O949), because decision
+  6's last sentence reads only an anchor's pair (`place_spare_chapters`). No
+  follower on `manga-test` is one: both spare followers there are spares of
+  another copy of their chapter. A follower whose nearest anchor's route is
+  refused tries no other anchor of its set; that is a question for the owner,
+  not a row.
+
+### Tests and hand mutations
+
+Ten tests in `derive/placement/tests.rs`, each fixture's placement asserted
+first. Four of them failed on main for the reason each names: no alignment
+written, or `unwritten_alignments` 0 where 1 was expected. The malformed-runs
+and two-anchors tests were written after the change, and fail the same way with
+the follower's route dropped (the first mutation below). Three more came with
+the branch review's fix wave. Two of them failed on the branch before it, for
+the reason each names. The follower beside its own anchor took the anchor's
+volume pages 5-8 onto its own, where the anchor's 5-9 were wanted. Two
+followers beside each other counted `unwritten_alignments` 1 where 0 was
+wanted. The hand-placement test passed as written, and fails with hand moves
+taken out of the anchors. The tenth came with the review of that wave: of two
+followers beside each other, the one moved into the edition first took the
+volume's pages 5-8, where the one shown first was wanted, because the
+follower's place was read in the order the chapters moved in. The ten are:
+`a_follower_shown_in_its_volume_aligns_through_its_anchored_copy` (both
+orientations of the stored copy pair; offset and partial copy runs over an
+anchor run with a gap, asserted per page, and the floor; and a page the
+follower holds and its anchored copy lacks, which reads on no run while the
+pages either side of it read on consecutive volume pages);
+`a_follower_whose_copy_pair_numbers_other_pages_adds_no_run`;
+`a_follower_whose_copy_pair_runs_are_malformed_adds_no_run` (five cases);
+`a_follower_as_near_two_anchors_goes_through_the_smaller_digest`;
+`a_followers_runs_over_an_anchors_volume_pages_are_refused`;
+`a_follower_linked_through_another_copy_aligns_through_both_pairs`;
+`a_follower_shown_beside_its_own_anchor_leaves_the_anchors_runs` (both orders
+of the two in the edition); `two_followers_shown_beside_each_other_align_once`;
+`the_first_shown_of_two_followers_is_aligned_where_the_other_moved_in_first`;
+and `a_follower_of_a_hand_placed_chapter_aligns_through_its_pair`.
+
+27 hand mutations, each run against the whole `derive::placement::tests`
+module (142 tests), each under a 6 GB memory cap and a 900 s timeout. 25 were
+caught. Dropping the follower's route, which is the defect itself, fails nine
+of the ten tests, all but the beside-its-own-anchor test, where no follower is
+aligned anyway. The others: never or always turning a copy pair; dropping the
+check at the middle copy, or reading the follower's pages from the anchor's
+pair (in the writer or in `route`); turning the overlap rule off, which also
+fails two existing overlap tests; one link only; an off-by-one in the page
+map; the anchor's runs taken as the follower's; the highest floor, or none
+where any pair lacks one; runs merged on the from side only, which fails the
+first test, at its copy runs over an anchor run with a gap, and
+`a_follower_of_a_hand_placed_chapter_aligns_through_its_pair`; runs merged on
+the to side only, which fails only the first test, at the follower page its
+anchored copy lacks; dropping either bound check, the length check, or either
+twice-paired check; the links left unsorted; every follower kept, which fails
+the three beside-tests; anchors not counted in their edition's sets; the last
+follower kept instead of the first, which fails both two-follower tests; the
+first moved in kept instead of the first shown, which fails only the tenth
+test; and hand moves taken out of the anchors, which also fails
+`hand_placement_records_best_qualifying_anchor_and_spare_offset`. Two survive,
+and both are equivalent:
+
+- `chapter_edition_holding` without its every-member-a-chapter condition. That
+  condition moved from the anchors' code unchanged. It is equivalent because
+  `file_joined` leaves no placed chapter as a member beside a volume file:
+  each becomes the volume's spare, or an edition of its own.
+- `copy_route` without the follower's own entry in the set of copies reached.
+  The walk back from the anchor ends when it reaches the follower, so a second
+  entry for the follower changes nothing. It ran in 36 s. Before the fix wave,
+  the walk back ended only because the follower had no entry. The same slip
+  then made two entries point at each other, and
+  `a_follower_linked_through_another_copy_aligns_through_both_pairs` (three
+  copies) ran until the kernel killed it.
+
+### The real-material check
+
+Done on a hard-linked copy of `manga-test`'s `Volumes`, `Raw`, `Chapters` and
+`Tachidesk/mangas`. The 3,319 archives were linked and the other 62,325 files
+copied. The prediction was written before the copy. The store was built and
+passed by main's release build (`3f3d50a81`): four roots under `Manga`, the
+5e-2 edition keys, matching on. The pass was interrupted twice, once by a
+restart of the coordinating session and once to run it again without `nice`.
+Each time it resumed from the store. On its first resumption the server logged
+12 files whose read the restart cut short, each counted once (3 marks a file
+unreadable). The pass ended where 5e-3b's run did: 3,476 fingerprints, 2,468
+chapter lookups, 2,116 `volume` and 214 `same_number` pairs, 368 content pairs,
+and 595 chapters placed by their pages. The store after the pass was copied
+twice, and one copy was derived by main's binary and the other by the branch's,
+before it left a follower out beside an anchor of its set or a follower of it
+shown before. A third copy derived by the build that does matched the branch's:
+the same member and spare rows and the same 274 alignments, as no follower here
+is shown beside another copy of its set.
+
+| | predicted | main | branch |
+| --- | ---: | ---: | ---: |
+| copy followers in volumes' chapter editions | 4 (2 shown, 2 spares) | 4 (2, 2) | 4 (2, 2) |
+| followers shown with no paired page | 2 | 2 | 0 |
+| member and spare rows that differ from main | 0 | — | 0 |
+| solver alignments | unchanged | 274 | 274 |
+| alignments that differ from main | v17's two | — | 2 |
+| `unwritten_alignments` (a scan of root 1) | unchanged | 21 | 21 |
+| `dropped_alignments` | unchanged | 0 | 0 |
+
+The four followers are the ones 5e-2 found. In
+`dqrim-to-kobayashi-san-maid-drago-v17`, `chapters` c161 (14 pages, at offset 85)
+follows `tachidesk` c161, and `tachidesk` c155 (16 pages, at offset 15) follows
+`chapters` c155. In `ruridragon-v03`, MangaPlus 17 and Official 17 are spares of
+VIZ 17. Main's derive of the passed store changed no member or spare row.
+
+**The two changed alignments are v17's and nothing else moved.** `raw →
+chapters` gains c161's run, raw 130-143 on `chapters` 85-98: paired 84 to 98,
+and the floor 0.572265625 to 0.568359375, the floor of tachidesk c161's own
+pair. `raw → tachidesk` gains c155's run, raw 34-47 on `tachidesk` 16-29:
+paired 88 to 102, and avg_run 14.66667 to 14.57143. No composed run met the
+overlap rule: `unwritten_alignments` is 21 on both. 5e-3a counted 21 as well,
+O768's among them.
+
+**The page-by-page check of c155.** Its copy pair (C 1.0, pages 16 against 15,
+floor 0.730) runs its pages 0-14 onto `chapters` c155's 0-14. That anchor's own
+pair (C 0.933, 15 against 152, floor 0.641) runs its pages 1-14 onto raw 34-47.
+So c155's page 0 reads on no run, because the anchor's page 0 pairs with no
+volume page. Its pages 1-14 read on raw 34-47, and page 15 reads on none,
+because the anchor has no 16th page. The written alignment pairs every page so,
+and c161 checks the same way (`raw → chapters`, 14 of 14 pages).
+
+Three manifests of `manga-test` were taken: one before the copy, one just after
+it, and one at 09:37 UTC, after the copy was deleted. The before-copy manifest
+and the later one agree on every entry's type, size, modification time, inode
+and path. 2,957 archives differ in link count alone, from the other lanes'
+copies of the same tree.

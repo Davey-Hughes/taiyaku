@@ -341,11 +341,18 @@ alignment (or skips that chapter's runs) and counts it under "Alignments not
 written for volumes joined by content", a row that counts volume pairs joined
 by name and placed chapters too. A chapter that followed an anchored copy into
 the chapter edition has no volume pair of its own, so where it is the shown
-copy its pages are left unpaired. Any other pair — such as two volume editions
-scored below the bar, chapter files joined to a volume by name rather than
-placed by their pages, chapters placed by hand without a volume pair at the bar,
-two volume editions where either holds several files, or a pair in a library
-where matching is off — is aligned with `taiyaku align`.
+copy its pages are aligned through that copy: each page goes to the anchored
+copy's page the copy pair linking them found, and on to the volume page that
+copy's own pair found (through each copy in turn, where the follower links to
+the anchored copy only through another). The same checks hold, and the copy
+pairs must count each copy's pages alike. A follower shown in one edition
+with an anchored copy of its chapter adds nothing there, and of two followers of
+one chapter shown together without such a copy, only the first is aligned. Any
+other pair — such as two volume editions scored below the bar, chapter files
+joined to a volume by name rather than placed by their pages, chapters placed by
+hand without a volume pair at the bar, two volume editions where either holds
+several files, or a pair in a library where matching is off — is aligned with
+`taiyaku align`.
 A scan's alignment is in whole pages: where one edition holds a spread as one
 image and the other as two pages, that stretch is left unpaired, so a raw made
 of spreads is aligned only in fragments. A scan detects joined spreads from

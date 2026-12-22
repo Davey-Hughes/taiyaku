@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use taiyaku_core::{PageRange, SolverInfo};
 
 use super::Anchored;
+use crate::chapter_matches::NewChapterPair;
 use crate::derive::{DeriveReport, GroupKey, joins};
 
 /// A member's position and length within its edition.
@@ -36,11 +37,21 @@ struct CandidateRuns {
     floor: Option<f32>,
 }
 
+/// What one placed chapter reads onto its volume file: its pages as its pairs
+/// number them, its runs, chapter pages to volume pages, and the lowest floor
+/// among the pairs they came from.
+struct Route {
+    chapter_pages: u32,
+    runs: Vec<(PageRange, PageRange)>,
+    floor: Option<f32>,
+}
+
 /// Write one solver alignment between each chapter edition `anchored` names
 /// and each edition holding, as a member, a volume file its anchors pair with,
-/// offsetting every run by the pages of the members before its file. Drop any
-/// other solver alignment touching such a chapter edition, counted in
-/// `report.dropped_alignments`.
+/// offsetting every run by the pages of the members before its file. A copy
+/// follower's runs are its copy pairs' carried onto its anchored copy's
+/// ([`route`]), and taken as an anchor's are. Drop any other solver alignment
+/// touching such a chapter edition, counted in `report.dropped_alignments`.
 ///
 /// # Errors
 ///
@@ -97,22 +108,27 @@ pub(in crate::derive) fn write_chapter_alignments(
                         continue;
                     }
                     let pair = &anchor.pair.new;
+                    let route = route(anchor);
                     for (v_key, v_span) in volume_editions {
-                        if pair.chapter_pages != k_span.pages || pair.other_pages != v_span.pages {
+                        let Some(route) = &route else {
+                            report.unwritten_alignments += 1;
+                            continue;
+                        };
+                        if route.chapter_pages != k_span.pages || pair.other_pages != v_span.pages {
                             report.unwritten_alignments += 1;
                             continue;
                         }
-                        if pair.runs.is_empty() {
+                        if route.runs.is_empty() {
                             continue;
                         }
-                        let Some(shifted) = shift_runs(&pair.runs, k_span, v_span) else {
+                        let Some(shifted) = shift_runs(&route.runs, k_span, v_span) else {
                             report.unwritten_alignments += 1;
                             continue;
                         };
                         by_volume.entry(v_key).or_default().push(CandidateRuns {
                             k_ordinal: k_span.ordinal,
                             runs: shifted,
-                            floor: pair.floor,
+                            floor: route.floor,
                         });
                     }
                 }
@@ -188,6 +204,77 @@ pub(in crate::derive) fn write_chapter_alignments(
         }
     }
     Ok(())
+}
+
+/// `anchor`'s [`Route`]: an anchor's pair as stored, or a follower's copy
+/// pairs and then its anchored copy's pair, each page carried through each
+/// copy in turn. A page a pair leaves unpaired reads on no run. A follower's
+/// is `None` where two pairs number one copy's pages differently or
+/// [`page_map`] refuses any of its pairs, the anchor's included, as decision 6
+/// refuses an anchor's pair counting other pages than its files hold;
+/// [`shift_runs`] checks an anchor's own runs, and not their lengths, which
+/// the scan's `volume_match::page_runs` always makes equal.
+fn route(anchor: &Anchored) -> Option<Route> {
+    let pair = &anchor.pair.new;
+    let Some(first) = anchor.through.first() else {
+        return Some(Route {
+            chapter_pages: pair.chapter_pages,
+            runs: pair.runs.clone(),
+            floor: pair.floor,
+        });
+    };
+    let mut pages: BTreeMap<u32, u32> = (0..first.chapter_pages).map(|page| (page, page)).collect();
+    let mut along = first.chapter_pages;
+    let mut floor: Option<f32> = None;
+    for step in anchor.through.iter().chain(std::iter::once(pair)) {
+        if step.chapter_pages != along {
+            return None;
+        }
+        let onto = page_map(step)?;
+        pages = pages
+            .into_iter()
+            .filter_map(|(page, at)| onto.get(&at).map(|&to| (page, to)))
+            .collect();
+        along = step.other_pages;
+        floor = match (floor, step.floor) {
+            (Some(lowest), Some(this)) => Some(lowest.min(this)),
+            (lowest, this) => lowest.or(this),
+        };
+    }
+    let mut runs: Vec<(PageRange, PageRange)> = Vec::new();
+    for (page, to) in pages {
+        match runs.last_mut() {
+            Some((from, onto)) if from.end + 1 == page && onto.end + 1 == to => {
+                from.end = page;
+                onto.end = to;
+            }
+            _ => runs.push((PageRange::new(page, page), PageRange::new(to, to))),
+        }
+    }
+    Some(Route {
+        chapter_pages: first.chapter_pages,
+        runs,
+        floor,
+    })
+}
+
+/// The page of `pair`'s other side each page of its chapter side reads on,
+/// `None` where a run leaves either side's pages, the two sides of a run differ
+/// in length, or a page is paired twice on either side.
+fn page_map(pair: &NewChapterPair) -> Option<BTreeMap<u32, u32>> {
+    let mut onto = BTreeMap::new();
+    let mut taken = BTreeSet::new();
+    for &(from, to) in &pair.runs {
+        if from.end >= pair.chapter_pages || to.end >= pair.other_pages || from.len() != to.len() {
+            return None;
+        }
+        for k in 0..from.len() {
+            if onto.insert(from.start + k, to.start + k).is_some() || !taken.insert(to.start + k) {
+                return None;
+            }
+        }
+    }
+    Some(onto)
 }
 
 /// Every edition of `work_id` that holds at least one member, with each

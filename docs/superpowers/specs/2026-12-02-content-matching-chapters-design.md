@@ -542,6 +542,22 @@ What a placement does:
   another copy of its chapter) gives nothing and counts nothing. A copy follower
   placed through its anchored copy has no volume pair of its own, so where it is
   the copy shown in the chapter edition ⇄ leaves its pages unpaired (`O910`).*
+  *Since O910 closed, such a follower takes its runs through the anchor nearest
+  it over its copy links (fewest links, then the digest order of the copies
+  along the way, the one nearer the follower first): each of its pages
+  carried through each copy pair in turn and then the anchor's pair, page for
+  page, at the lowest of those pairs' floors, and held to the anchor's rules
+  above; a copy pair numbering a copy's pages otherwise than the next pair does,
+  or with runs out of bounds, of two lengths or pairing a page twice, gives no
+  run and counts in `unwritten_alignments`, and on the follower's route the
+  anchor's own pair is checked the same way. An anchor's own runs are checked
+  for bounds and overlap but not length, so an anchor pair with runs of two
+  lengths refuses its followers while the anchor is still aligned from them,
+  though no scan stores such a pair: `volume_match::page_runs`, which makes
+  every chapter pair's runs, grows both sides of a run together. A follower is
+  aligned only where no anchor of its set, and no follower of it shown
+  earlier, is in the same chapter edition, so a follower beside its own anchor
+  takes none of the anchor's volume pages.*
 - **Series.** A placed chapter takes its volume's series, and a directory
   follows its placed chapters as PR 3's directories follow their joined volumes
   (parent `:197-204`; PR 3 design `:194-207`): its other chapters move to that
