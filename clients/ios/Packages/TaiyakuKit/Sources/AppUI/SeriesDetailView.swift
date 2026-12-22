@@ -584,18 +584,17 @@ public struct SeriesDetailView: View {
             }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                ZStack(alignment: .bottom) {
-                    AuthenticatedCoverImage(
-                        url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
-                        fallbackURL: environment.fallbackCoverURL(for: volume),
-                        authHeader: environment.authHeader(for: volume.sourceID),
-                        sourceID: volume.sourceID,
-                        title: volume.title,
-                        author: volume.author,
-                        cornerRadius: TaiyakuTheme.cardCornerRadius
-                    )
-
-                    volumeProgressBar(for: volume, editions: editions)
+                AuthenticatedCoverImage(
+                    url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
+                    fallbackURL: environment.fallbackCoverURL(for: volume),
+                    authHeader: environment.authHeader(for: volume.sourceID),
+                    sourceID: volume.sourceID,
+                    title: volume.title,
+                    author: volume.author,
+                    cornerRadius: TaiyakuTheme.cardCornerRadius
+                )
+                .overlay {
+                    readLine(for: volume, editions: editions, cornerRadius: TaiyakuTheme.cardCornerRadius)
                 }
                 .overlay {
                     if isSelected {
@@ -638,7 +637,7 @@ public struct SeriesDetailView: View {
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if volume.isFinished {
+                    if environment.preferences.readingProgress, volume.isFinished {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white, TaiyakuTheme.accent)
@@ -656,10 +655,9 @@ public struct SeriesDetailView: View {
                         .frame(maxWidth: .infinity, alignment: .topLeading)
 
                     if let subtitle = volumeSubtitle(volume, editions: editions) {
-                        Text(subtitle)
+                        CoverCaption(text: subtitle)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                 }
             }
@@ -687,6 +685,7 @@ public struct SeriesDetailView: View {
         let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
         let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
         let isSelected = isSelecting && selectedLocalVolumeIDs.contains(volume.id)
+        let listCoverRadius: CGFloat = 6
 
         let button = Button {
             if isSelecting {
@@ -703,17 +702,17 @@ public struct SeriesDetailView: View {
                         .accessibilityHidden(true)
                 }
 
-                ZStack(alignment: .bottom) {
-                    AuthenticatedCoverImage(
-                        url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
-                        fallbackURL: environment.fallbackCoverURL(for: volume),
-                        authHeader: environment.authHeader(for: volume.sourceID),
-                        sourceID: volume.sourceID,
-                        title: volume.title,
-                        author: volume.author,
-                        cornerRadius: 6
-                    )
-                    volumeProgressBar(for: volume, editions: editions)
+                AuthenticatedCoverImage(
+                    url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
+                    fallbackURL: environment.fallbackCoverURL(for: volume),
+                    authHeader: environment.authHeader(for: volume.sourceID),
+                    sourceID: volume.sourceID,
+                    title: volume.title,
+                    author: volume.author,
+                    cornerRadius: listCoverRadius
+                )
+                .overlay {
+                    readLine(for: volume, editions: editions, cornerRadius: listCoverRadius)
                 }
                 .frame(width: 54)
 
@@ -723,30 +722,13 @@ public struct SeriesDetailView: View {
                         .foregroundStyle(volume.isFinished ? .secondary : .primary)
                         .lineLimit(2)
 
-                    HStack(spacing: 8) {
-                        if let subtitle = volumeSubtitle(volume, editions: editions) {
-                            Text(subtitle)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                    // The labels keep their width, and at the largest text sizes leave no room for words beside them.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            volumeListDetails(volume, editions: editions, isBook: isBook)
                         }
-                        if isBook {
-                            Text("EPUB")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.14), in: Capsule())
-                        }
-                        if editions.count > 1 {
-                            Text("\(editions.count) editions")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(TaiyakuTheme.accent)
-                                .fixedSize()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())
+                        VStack(alignment: .leading, spacing: 4) {
+                            volumeListDetails(volume, editions: editions, isBook: isBook)
                         }
                     }
                 }
@@ -754,7 +736,7 @@ public struct SeriesDetailView: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 8) {
-                    if volume.isFinished {
+                    if environment.preferences.readingProgress, volume.isFinished {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(TaiyakuTheme.accent)
                             .font(.subheadline)
@@ -786,6 +768,34 @@ public struct SeriesDetailView: View {
         }
     }
 
+    /// How far the volume is read or how long it is, and the labels beside it in the list.
+    @ViewBuilder
+    private func volumeListDetails(_ volume: Volume, editions: [Edition], isBook: Bool) -> some View {
+        if let subtitle = volumeSubtitle(volume, editions: editions) {
+            CoverCaption(text: subtitle)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        if isBook {
+            Text("EPUB")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.secondary.opacity(0.14), in: Capsule())
+        }
+        if editions.count > 1 {
+            Text("\(editions.count) editions")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(TaiyakuTheme.accent)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())
+        }
+    }
+
     @ViewBuilder
     private func gridSelectionBadge(isSelected: Bool) -> some View {
         if isSelected {
@@ -806,27 +816,11 @@ public struct SeriesDetailView: View {
     }
 
     @ViewBuilder
-    private func volumeProgressBar(for volume: Volume, editions: [Edition]) -> some View {
-        if !volume.isFinished, let progress = volume.progress {
-            let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions)
-            let fraction = VolumeProgressFormatter.progressFraction(for: progress, isBook: isBook)
-            if fraction > 0 {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Color.black.opacity(0.45))
-                        Rectangle()
-                            .fill(TaiyakuTheme.accent)
-                            .frame(width: proxy.size.width * fraction)
-                    }
-                }
-                .frame(height: 3.5)
-                .clipShape(
-                    UnevenRoundedRectangle(
-                        bottomLeadingRadius: TaiyakuTheme.cardCornerRadius,
-                        bottomTrailingRadius: TaiyakuTheme.cardCornerRadius
-                    )
-                )
-            }
+    private func readLine(for volume: Volume, editions: [Edition], cornerRadius: CGFloat) -> some View {
+        if environment.preferences.readingProgress,
+           let fraction = VolumeProgressFormatter.lineFraction(for: volume, editions: editions)
+        {
+            ReadLine(fraction: fraction, spoken: true, cornerRadius: cornerRadius)
         }
     }
 
@@ -1257,7 +1251,11 @@ public struct SeriesDetailView: View {
     }
 
     private func volumeSubtitle(_ volume: Volume, editions: [Edition]) -> String? {
-        VolumeProgressFormatter.seriesVolumeSubtitle(for: volume, editions: editions)
+        VolumeProgressFormatter.seriesVolumeSubtitle(
+            for: volume,
+            editions: editions,
+            showProgress: environment.preferences.readingProgress
+        )
     }
 
     private func editionOptionSubtitle(for edition: Edition) -> String? {

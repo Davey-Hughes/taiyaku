@@ -31,9 +31,13 @@ OPDS servers that expose multiple libraries (such as Komga) become first-class b
 
 For Taiyaku sources, read and unread marks sync with the web library through `POST /api/library/marks` and the server's finished counts on series and work cards:
 
-- Marking a volume **Read** or **Unread** updates series badges, checkmarks, Continue Reading and **Download Unread** immediately, queues the mark while offline (collapsing rapid toggles to the latest action), and flushes queued marks before any pending page-turn `PUT` or catalog/series refresh.
+- Marking a volume **Read** or **Unread** updates each series tile's “N read”, checkmarks, Continue Reading and **Download Unread** immediately, queues the mark while offline (collapsing rapid toggles to the latest action), and flushes queued marks before any pending page-turn `PUT` or catalog/series refresh.
 - Volumes marked **Read** on the web show as completed and are skipped by **Download Unread** after a library or series refresh without opening each reader. Volumes marked **Unread** on the web clear synced local progress across all editions while leaving unsynced offline turns for conflict resolution.
 - In-progress volumes offer both **Mark as Read** and **Mark as Unread**. On older Taiyaku servers without `/api/library/marks`, the app falls back to legacy progress updates. On OPDS and local sources, **Mark as Unread** clears all local reading progress for the volume.
+
+## Reading progress on covers
+
+A part-read volume or book carries a thin line at the foot of its cover, and a series tile says how many of its volumes are finished (“5 volumes · 2 read”, or only “5 volumes” when none is) in place of an unread badge. **Settings → Library** has two settings, both stored on the device: **Continue** (Off, Covers or Progress) and **Reading Progress**, which shows or hides the lines in grids and series pages, the “N read” counts and, on series pages, the finished checkmarks, “Completed” and the page or percent. See [Reading progress in the iOS app](../../docs/guide/reading.md#reading-progress-in-the-ios-app).
 
 ## Local imports
 
@@ -92,7 +96,7 @@ All `TaiyakuKit` modules (`CoreModels`, `TaiyakuDesign`, `Storage`, `ArchiveRead
 swift test --package-path clients/ios/Packages/TaiyakuKit
 ```
 
-Run the UIKit cover-rendering test on an iPhone simulator from the package directory:
+Run the UIKit cover tests on an iPhone simulator from the package directory:
 
 ```bash
 cd clients/ios/Packages/TaiyakuKit
@@ -100,6 +104,9 @@ xcodebuild test -scheme TaiyakuKit-Package \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -parallel-testing-enabled NO \
   -only-testing:AppUITests/AuthenticatedCoverImageTests \
+  -only-testing:AppUITests/ContinueReadLineLayoutTests \
+  -only-testing:AppUITests/CoverCaptionLayoutTests \
+  -only-testing:AppUITests/ReadingProgressSettingTests \
   CODE_SIGNING_ALLOWED=NO
 ```
 

@@ -641,6 +641,25 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v18_server_place") { db in
+            let volumeColumns = Set(try db.columns(in: "volumes").map(\.name))
+            if !volumeColumns.contains("volumeEnd") {
+                try db.alter(table: "volumes") { t in
+                    t.add(column: "volumeEnd", .double)
+                }
+            }
+            if !volumeColumns.contains("serverPlacePage") {
+                try db.alter(table: "volumes") { t in
+                    t.add(column: "serverPlacePage", .integer)
+                }
+            }
+            if !volumeColumns.contains("serverPlacePercent") {
+                try db.alter(table: "volumes") { t in
+                    t.add(column: "serverPlacePercent", .integer)
+                }
+            }
+        }
+
         return migrator
     }
 }

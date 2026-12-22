@@ -57,6 +57,20 @@ public struct SettingsView: View {
                 Text("Instant page turns disable slide animations when tapping to turn pages. Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly.")
             }
 
+            Section {
+                Picker("Continue", selection: $env.preferences.continueStrip) {
+                    Text("Off").tag(ContinueStripMode.off)
+                    Text("Covers").tag(ContinueStripMode.covers)
+                    Text("Progress").tag(ContinueStripMode.progress)
+                }
+
+                Toggle("Reading Progress", isOn: $env.preferences.readingProgress)
+            } header: {
+                Text("Library")
+            } footer: {
+                Text("Continue lists what you are reading, as covers alone or with your place. Reading Progress shows how far you have read, read counts and finished checkmarks in library grids and series pages.")
+            }
+
             Section("Appearance") {
                 NavigationLink {
                     AppIconPickerView(model: iconModel)

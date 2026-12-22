@@ -231,6 +231,9 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
     public let editions: [TaiyakuEditionCardDTO]
     public let author: String?
     public let cleared: String?
+    /// Absent for an unread or finished work, where the newest position is in an edition `opens` does not name, and
+    /// where the server cannot tell the place.
+    public let place: ServerPlace?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -246,6 +249,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         case editions
         case author
         case cleared
+        case place
     }
 
     public init(
@@ -261,7 +265,8 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         finished: Bool? = nil,
         editions: [TaiyakuEditionCardDTO],
         author: String? = nil,
-        cleared: String? = nil
+        cleared: String? = nil,
+        place: ServerPlace? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -276,6 +281,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         self.editions = editions
         self.author = author
         self.cleared = cleared
+        self.place = place
     }
 }
 

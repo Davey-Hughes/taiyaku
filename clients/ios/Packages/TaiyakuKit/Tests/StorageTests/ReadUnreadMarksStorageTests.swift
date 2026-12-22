@@ -243,6 +243,297 @@ struct ReadUnreadMarksStorageTests {
         #expect(whilePendingCatalog.serverReadState == .unread)
     }
 
+    @Test func testServerPlaceRoundTrips() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let source = Source(id: "src-1", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://taiyaku.example"))
+        try catalog.upsertSources([source])
+
+        let series = Series(id: "src-1:series:1", sourceID: source.id, title: "Series", volumeCount: 1, unreadCount: 1)
+        let book = Series(
+            id: "src-1:unfiled:solo",
+            sourceID: source.id,
+            title: "Solo Book",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            standaloneVolumeID: "src-1:work:solo"
+        )
+        let volume = Volume(
+            id: "src-1:work:v1",
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Vols 1-3",
+            volumeNumber: 1,
+            volumeEnd: 3,
+            remoteWorkID: 42,
+            serverReadState: .inProgress,
+            serverPlace: ServerPlace(page: 19, percent: 40)
+        )
+        let solo = Volume(
+            id: "src-1:work:solo",
+            sourceID: source.id,
+            seriesID: book.id,
+            title: "Solo Book",
+            volumeNumber: 4,
+            volumeEnd: 5.5,
+            remoteWorkID: 99,
+            serverReadState: .inProgress,
+            serverPlace: ServerPlace(page: 7, percent: 62)
+        )
+        try await catalog.upsertTaiyakuCatalog(
+            sourceID: source.id,
+            series: [series, book],
+            volumes: [volume, solo],
+            libraries: [],
+            seriesMemberships: [],
+            volumeMemberships: []
+        )
+        try ProgressStore(database: db).saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 5, totalPages: 50),
+            needsSync: false
+        )
+
+        // Each fetch lists its columns by hand, and a column it leaves out reads as nil without an error.
+        let withSeries = try catalog.fetchVolumesWithSeries(volumeIDs: [volume.id])
+        let standalone = try catalog.fetchStandaloneVolumes(for: [book], includeEPUB: true)
+        let fetched: [(String, Volume?, Volume)] = [
+            ("fetchVolume", try catalog.fetchVolume(id: volume.id), volume),
+            ("fetchVolumes", try catalog.fetchVolumes(seriesID: series.id, includeEPUB: true).first, volume),
+            ("fetchVolumesWithSeries", withSeries[volume.id]?.volume, volume),
+            (
+                "fetchContinueReading",
+                try catalog.fetchContinueReading(limit: 10, sourceID: source.id, includeEPUB: true).first,
+                volume
+            ),
+            ("fetchStandaloneVolumes", standalone[book.id], solo),
+        ]
+        for (name, found, expected) in fetched {
+            #expect(found?.serverPlace == expected.serverPlace, "\(name)")
+            #expect(found?.volumeEnd == expected.volumeEnd, "\(name)")
+        }
+
+        // Half a place is no place.
+        for column in ["serverPlacePage", "serverPlacePercent"] {
+            try catalog.upsertSeriesDetail(sourceID: source.id, series: series, volumes: [volume])
+            try await db.dbQueue.write { db in
+                try db.execute(sql: "UPDATE volumes SET \(column) = NULL WHERE id = ?", arguments: [volume.id])
+            }
+            let half = try #require(try catalog.fetchVolume(id: volume.id))
+            #expect(half.serverPlace == nil, "\(column)")
+            #expect(half.serverReadState == .inProgress, "\(column)")
+        }
+
+        // The end is written like the number: a volume that covers one number again loses it.
+        var single = volume
+        single.volumeEnd = nil
+        try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [single], pruneMissing: false)
+        #expect(try catalog.fetchVolume(id: volume.id)?.volumeEnd == nil)
+    }
+
+    @Test func testServerPlaceFollowsTheReadStateThatWinsTheUpsert() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let source = Source(id: "src-1", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://taiyaku.example"))
+        try catalog.upsertSources([source])
+        let series = Series(id: "src-1:series:1", sourceID: source.id, title: "Series", volumeCount: 1, unreadCount: 1)
+        let volumeID = "src-1:work:v1"
+        let first = ServerPlace(page: 19, percent: 40)
+        let second = ServerPlace(page: 30, percent: 63)
+
+        func write(
+            _ state: ServerReadState?,
+            _ place: ServerPlace?,
+            _ update: CatalogStore.VolumeServerReadStateUpdate
+        ) throws {
+            let volume = Volume(
+                id: volumeID,
+                sourceID: source.id,
+                seriesID: series.id,
+                title: "Vol 1",
+                remoteWorkID: 42,
+                serverReadState: state,
+                serverPlace: place
+            )
+            try catalog.upsertCatalog(
+                sourceID: source.id,
+                series: [series],
+                volumes: [volume],
+                pruneMissing: false,
+                volumeServerReadStateUpdate: update
+            )
+        }
+        func expectStored(
+            _ state: ServerReadState?,
+            _ place: ServerPlace?,
+            _ comment: Comment,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) throws {
+            let stored = try #require(try catalog.fetchVolume(id: volumeID), sourceLocation: sourceLocation)
+            #expect(stored.serverReadState == state, comment, sourceLocation: sourceLocation)
+            #expect(stored.serverPlace == place, comment, sourceLocation: sourceLocation)
+        }
+
+        try write(nil, nil, .replaceFromServer)
+        try write(.inProgress, first, .preserveExisting)
+        try expectStored(.inProgress, first, "no stored state: the incoming state and its place")
+
+        try write(.finished, second, .preserveExisting)
+        try expectStored(.inProgress, first, "a stored state keeps its own place")
+
+        try write(.inProgress, second, .replaceFromServer)
+        try expectStored(.inProgress, second, "a refresh brings its place")
+
+        try write(.inProgress, nil, .replaceFromServer)
+        try expectStored(.inProgress, nil, "a refresh without a place takes the old one away")
+
+        try write(.inProgress, first, .preserveExisting)
+        try expectStored(.inProgress, nil, "a stored state without a place gets none from another refresh")
+
+        try write(.inProgress, first, .replaceFromServer)
+        try write(nil, nil, .replaceFromServer)
+        try expectStored(nil, nil, "a refresh without a state takes the stored state and its place away")
+
+        try write(.inProgress, first, .replaceFromServer)
+        try catalog.upsertPendingLibraryMark(
+            PendingLibraryMark(volumeID: volumeID, sourceID: source.id, remoteWorkID: 42, action: .unread)
+        )
+        try write(.finished, second, .replaceFromServer)
+        try expectStored(.inProgress, first, "a queued mark keeps the stored state and its place")
+
+        try catalog.setServerReadState(.unread, forVolumeID: volumeID)
+        try write(.inProgress, second, .replaceFromServer)
+        try expectStored(.unread, nil, "a queued mark keeps the stored state, which has no place")
+    }
+
+    @Test func testChangingOrClearingTheServerReadStateDropsItsPlace() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let source = Source(id: "src-1", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://taiyaku.example"))
+        try catalog.upsertSources([source])
+        let series = Series(id: "src-1:series:1", sourceID: source.id, title: "Series", volumeCount: 1, unreadCount: 1)
+        let volume = Volume(
+            id: "src-1:work:v1",
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Vols 1-3",
+            volumeNumber: 1,
+            volumeEnd: 3,
+            remoteWorkID: 42,
+            serverReadState: .inProgress,
+            serverPlace: ServerPlace(page: 19, percent: 40)
+        )
+
+        func placeColumns(after change: () throws -> Void) throws -> [Int?] {
+            try catalog.upsertSeriesDetail(sourceID: source.id, series: series, volumes: [volume])
+            #expect(try catalog.fetchVolume(id: volume.id)?.serverPlace == volume.serverPlace)
+            try change()
+            #expect(try catalog.fetchVolume(id: volume.id)?.volumeEnd == 3)
+            return try db.dbQueue.read { db in
+                let row = try #require(try Row.fetchOne(
+                    db,
+                    sql: "SELECT serverPlacePage, serverPlacePercent FROM volumes WHERE id = ?",
+                    arguments: [volume.id]
+                ))
+                return [row["serverPlacePage"], row["serverPlacePercent"]]
+            }
+        }
+
+        // The state can stay the same and the place still goes: it came with the server's earlier answer.
+        #expect(try placeColumns { try catalog.setServerReadState(.inProgress, forVolumeID: volume.id) } == [nil, nil])
+        for clearsWorkIDs in [false, true] {
+            let columns = try placeColumns {
+                try catalog.clearServerReadState(forSourceID: source.id, clearRemoteWorkIDs: clearsWorkIDs)
+            }
+            #expect(columns == [nil, nil], "clearRemoteWorkIDs: \(clearsWorkIDs)")
+        }
+    }
+
+    @Test func testCopiesOfAVolumeKeepItsEndAndServerPlace() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let source = Source(id: "opds-1", kind: .opds, name: "OPDS", baseURL: URL(string: "https://opds.example"))
+        try catalog.upsertSources([source])
+        let series = Series(id: "opds-1:series:1", sourceID: source.id, title: "Series", volumeCount: 2, unreadCount: 2)
+        let listed = Volume(
+            id: "opds-1:vol:listed",
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Vols 1-3",
+            volumeNumber: 1,
+            volumeEnd: 3,
+            remoteWorkID: 42,
+            serverReadState: .inProgress,
+            serverPlace: ServerPlace(page: 19, percent: 40)
+        )
+
+        let renamed = listed.named("opds-1:vol:renamed")
+        #expect(renamed.id == "opds-1:vol:renamed")
+        #expect(renamed.volumeEnd == 3)
+        #expect(renamed.remoteWorkID == 42)
+        #expect(renamed.serverReadState == .inProgress)
+        #expect(renamed.serverPlace == listed.serverPlace)
+
+        // The volume with the download is kept, and takes its number and end from the one the catalog lists.
+        let downloaded = Volume(id: "opds-1:vol:downloaded", sourceID: source.id, seriesID: series.id, title: "Old", volumeNumber: 7)
+        try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [listed, downloaded])
+        let join = try #require(VolumeJoin(
+            DuplicateVolume(listedID: listed.id, otherID: downloaded.id),
+            listedDownload: .remote,
+            otherDownload: .completed(localPath: "v7.cbz", byteSize: 1),
+            openVolumeIDs: []
+        ))
+        try catalog.join([join])
+        let kept = try #require(try catalog.fetchVolume(id: downloaded.id))
+        #expect(kept.volumeNumber == 1)
+        #expect(kept.volumeEnd == 3)
+    }
+
+    @Test func testV18MigrationAddsTheMissingVolumeColumnsAndKeepsRows() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v18-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let columns = ["volumeEnd", "serverPlacePage", "serverPlacePercent"]
+        let source = Source(id: "src-1", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://taiyaku.example"))
+        let series = Series(id: "src-1:series:1", sourceID: source.id, title: "Series", volumeCount: 1, unreadCount: 1)
+        let volume = Volume(
+            id: "src-1:work:v1",
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Vol 1",
+            volumeNumber: 1,
+            serverReadState: .inProgress
+        )
+
+        // A database can already have any one of the columns; adding it twice would fail the migration.
+        for present in [nil] + columns.map(Optional.some) {
+            let dbURL = tempDir.appendingPathComponent("pre-v18-\(present ?? "none").sqlite")
+            do {
+                let db = try DatabaseManager.onDisk(url: dbURL)
+                let catalog = CatalogStore(database: db)
+                try catalog.upsertSources([source])
+                try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [volume])
+                try db.dbQueue.write { db in
+                    for column in columns where column != present {
+                        try db.execute(sql: "ALTER TABLE volumes DROP COLUMN \(column)")
+                    }
+                    try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v18_server_place'")
+                }
+            }
+
+            let migrated = try DatabaseManager.onDisk(url: dbURL)
+            let names = Set(try migrated.dbQueue.read { db in try db.columns(in: "volumes").map(\.name) })
+            #expect(names.isSuperset(of: columns))
+            let stored = try #require(try CatalogStore(database: migrated).fetchVolume(id: volume.id))
+            #expect(stored.volumeNumber == 1)
+            #expect(stored.serverReadState == .inProgress)
+            #expect(stored.serverPlace == nil)
+            #expect(stored.volumeEnd == nil)
+        }
+    }
+
     @Test func testPendingLibraryMarksCRUDLastWriteWinsConditionalDeleteAndSourceCleanup() throws {
         let db = try DatabaseManager.inMemory()
         let catalog = CatalogStore(database: db)

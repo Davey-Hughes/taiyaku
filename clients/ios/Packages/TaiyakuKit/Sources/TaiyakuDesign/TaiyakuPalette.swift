@@ -84,6 +84,12 @@ public enum TaiyakuPalette: Sendable {
 public enum TaiyakuTheme: Sendable {
     public static let coverAspectRatio: CGFloat = 2.0 / 3.0
     public static let coverLongEdges: [Int] = [256, 512, 768]
+    /// The reading line on a cover (`readLine` in `docs/contracts/cover-geometry.json`); `readLineTrackMix`
+    /// is the percent of the page's colour in its track and edge.
+    public static let readLineHeight: CGFloat = 2
+    public static let readLineEdge: CGFloat = 1
+    public static let readLineMinFill: CGFloat = 4
+    public static let readLineTrackMix = 80
     public static let cardCornerRadius: CGFloat = 8
     public static let heroCornerRadius: CGFloat = 12
     public static let accent = TaiyakuPalette.appAccent

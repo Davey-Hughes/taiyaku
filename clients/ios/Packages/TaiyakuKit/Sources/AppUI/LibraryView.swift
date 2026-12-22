@@ -154,12 +154,10 @@ public enum LibraryMediaClassifier: Sendable {
 
 /// Shared progress fraction and caption formatters for comics and EPUBs across library and detail views.
 public enum VolumeProgressFormatter: Sendable {
-    public static func progressFraction(for volume: Volume) -> Double {
-        guard let progress = volume.progress else {
-            return volume.isFinished ? 1.0 : 0.0
-        }
-        let isBook = LibraryMediaClassifier.effectiveMediaKind(for: volume) == .epub
-        return progressFraction(for: progress, isBook: isBook)
+    /// The server's place, for a volume the server calls part-read and the device holds no position for. A position
+    /// of the device's own always wins: its figures are the ones this app's reader shows.
+    private static func serverPlace(for volume: Volume) -> ServerPlace? {
+        volume.progress == nil && volume.serverReadState == .inProgress ? volume.serverPlace : nil
     }
 
     public static func progressFraction(for progress: ReadingProgress, isBook: Bool) -> Double {
@@ -183,43 +181,104 @@ public enum VolumeProgressFormatter: Sendable {
     }
 
     public static func bookProgressPercentText(for progress: ReadingProgress) -> String? {
+        bookProgressPercent(for: progress).map { "\($0)%" }
+    }
+
+    private static func bookProgressPercent(for progress: ReadingProgress) -> Int? {
         if progress.isCompleted {
-            return "100%"
+            return 100
         }
         if let bookProgress = progress.bookLocator?.bookProgress, bookProgress.isFinite {
-            let pct = Int((min(max(bookProgress, 0.0), 1.0) * 100.0).rounded())
-            return "\(pct)%"
+            return Int((min(max(bookProgress, 0.0), 1.0) * 100.0).rounded())
         }
         if progress.totalPages > 0 {
-            let pct = Int((progressFraction(for: progress, isBook: true) * 100.0).rounded())
-            return "\(pct)%"
+            return Int((progressFraction(for: progress, isBook: true) * 100.0).rounded())
         }
-        return progress.pageIndex == 0 ? "0%" : nil
+        return progress.pageIndex == 0 ? 0 : nil
     }
 
-    public static func continueReadingCaption(for volume: Volume) -> String {
-        guard let progress = volume.progress else { return "" }
-        if LibraryMediaClassifier.effectiveMediaKind(for: volume) == .epub {
-            return bookProgressPercentText(for: progress) ?? ""
+    /// How far along its cover's foot a volume's line reaches, or nil for a cover without one. Only a part-read
+    /// volume carries a line, and only where the figure is known: unread and finished covers stay clean, and a line
+    /// drawn for an unknown place would say the volume was just begun.
+    public static func lineFraction(for volume: Volume, editions: [Edition]) -> Double? {
+        guard volume.isInProgress else { return nil }
+        guard let progress = volume.progress else {
+            return serverPlace(for: volume).map { min(max(Double($0.percent) / 100.0, 0.0), 1.0) }
         }
-        if progress.totalPages > 0 {
-            return "p. \(progress.pageIndex + 1) / \(progress.totalPages)"
-        }
-        return "p. \(progress.pageIndex + 1)"
+        let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions)
+        let isKnown = isBook ? bookProgressPercent(for: progress) != nil : progress.totalPages > 0
+        return isKnown ? progressFraction(for: progress, isBook: isBook) : nil
     }
 
-    public static func seriesVolumeSubtitle(for volume: Volume, editions: [Edition]) -> String? {
-        if volume.isFinished {
+    /// The words both clients share for a reader's place (`docs/contracts/browse-terminology.json`):
+    /// a book's percent, a comic's page, or "Up next" for a volume with no place of its own.
+    public static func placeWords(page: Int?, percent: Int?, isBook: Bool, upNext: Bool) -> String? {
+        if isBook, let percent {
+            return "\(percent)%"
+        }
+        if !isBook, let page {
+            return "page \(page)"
+        }
+        return upNext ? "Up next" : nil
+    }
+
+    /// A Continue card's caption: the volume, then the place words.
+    public static func continueCaption(volume: Double?, end: Double?, words: String?) -> String {
+        let volumeText = volume.map { TaiyakuFormatters.volumeNumberText($0, end: end) }
+        return [volumeText, words].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private static func placeWords(for progress: ReadingProgress, isBook: Bool) -> String? {
+        placeWords(
+            page: progress.pageIndex + 1,
+            percent: bookProgressPercent(for: progress),
+            isBook: isBook,
+            upNext: false
+        )
+    }
+
+    /// The words for the server's place. The place is in the edition the server opens, stored as the default one, so
+    /// that edition's kind decides: a volume with both kinds is stored as a comic, and its book's block number would
+    /// read as a page.
+    private static func serverPlaceWords(for volume: Volume, editions: [Edition]) -> String? {
+        guard let place = serverPlace(for: volume) else { return nil }
+        let isBook = editions.first(where: \.isDefault).map { $0.mediaKind == .epub }
+            ?? LibraryMediaClassifier.isBookVolume(volume, editions: editions)
+        return placeWords(page: place.page, percent: place.percent, isBook: isBook, upNext: false)
+    }
+
+    private static func continuePlaceWords(for volume: Volume) -> String? {
+        guard let progress = volume.progress else {
+            return serverPlaceWords(for: volume, editions: volume.editions)
+        }
+        let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: volume.editions)
+        return placeWords(for: progress, isBook: isBook)
+    }
+
+    /// What a Continue card's one line may say, the whole caption first: the card shows the first that fits. The
+    /// volume gives way to the place, as on the web, so that neither number is cut in the middle. An import's volume
+    /// is not named: the app numbers imports in the order they came. Empty when there is nothing to say.
+    public static func continueCaptions(for volume: Volume, sourceKind: SourceKind?, showPlace: Bool) -> [String] {
+        let words = showPlace ? continuePlaceWords(for: volume) : nil
+        let number = sourceKind == .local ? nil : volume.volumeNumber
+        let whole = continueCaption(volume: number, end: volume.volumeEnd, words: words)
+        guard let words, whole != words else {
+            return whole.isEmpty ? [] : [whole]
+        }
+        return [whole, words]
+    }
+
+    /// Without `showProgress` the row says nothing about reading: a comic gives its page count.
+    public static func seriesVolumeSubtitle(for volume: Volume, editions: [Edition], showProgress: Bool) -> String? {
+        if showProgress, volume.isFinished {
             return "Completed"
         }
-        if let progress = volume.progress {
-            if LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions) {
-                return bookProgressPercentText(for: progress)
-            }
-            if progress.totalPages > 0 {
-                return "p. \(progress.pageIndex + 1) / \(progress.totalPages)"
-            }
-            return "p. \(progress.pageIndex + 1)"
+        if showProgress, let progress = volume.progress {
+            let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions)
+            return placeWords(for: progress, isBook: isBook)
+        }
+        if showProgress, let words = serverPlaceWords(for: volume, editions: editions) {
+            return words
         }
         if !LibraryMediaClassifier.isBookVolume(volume, editions: editions),
            let pages = editions.first(where: \.isDefault)?.pageCount ?? editions.first?.pageCount,
@@ -249,13 +308,15 @@ public enum SeriesVolumeSelector: Sendable {
 public enum BrowseLabelFormatter: Sendable {
     public static let sidebarHeading = "Libraries"
 
-    public static func tileSubtitle(for series: Series) -> String? {
+    public static func tileSubtitle(for series: Series, showReadCount: Bool) -> String? {
         switch series.itemKind {
         case .book:
             return series.editionCount > 1 ? "\(series.editionCount) editions" : "Book"
         case .series:
             guard series.volumeCount > 0 else { return nil }
-            return series.volumeCount == 1 ? "1 volume" : "\(series.volumeCount) volumes"
+            let volumes = series.volumeCount == 1 ? "1 volume" : "\(series.volumeCount) volumes"
+            let read = series.volumeCount - series.unreadCount
+            return showReadCount && read > 0 ? "\(volumes) · \(read) read" : volumes
         }
     }
 
@@ -454,10 +515,9 @@ public struct LibraryBrowseSnapshot: Sendable, Equatable {
             sortOrder: effectiveSortOrder,
             statusFilter: statusFilter
         )
-        let scopedContinueReading = environment.scopedContinueReading(
-            for: scope,
-            statusFilter: statusFilter
-        )
+        let scopedContinueReading = environment.preferences.continueStrip == .off
+            ? []
+            : environment.scopedContinueReading(for: scope, statusFilter: statusFilter)
         let mediaKindsBySeriesID = environment.cachedMediaKindsBySeriesID
         let showMediaChips = LibraryMediaClassifier.shouldShowMediaFilterChips(
             for: scopedSeries,
@@ -1187,9 +1247,11 @@ public struct LibraryView: View {
                             coverURL: environment.preferredCoverURL(for: volume),
                             fallbackCoverURL: environment.fallbackCoverURL(for: volume),
                             authHeader: environment.authHeader(for: volume.sourceID),
+                            sourceKind: environment.source(id: volume.sourceID)?.kind,
                             isOffline: volume.editions.contains {
                                 environment.isEditionAvailableOffline(volume: volume, edition: $0)
-                            }
+                            },
+                            showsProgress: environment.preferences.continueStrip == .progress
                         ) {
                             environment.openReader(volume: volume)
                         }
@@ -1334,7 +1396,9 @@ public struct LibraryView: View {
                     fallbackCoverURL: fallbackCoverURL,
                     authHeader: environment.authHeader(for: item.sourceID),
                     source: source,
+                    standaloneVolume: standaloneVolume,
                     isOffline: false,
+                    showsProgress: environment.preferences.readingProgress,
                     isSelecting: true,
                     isSelected: isSelected
                 )
@@ -1360,7 +1424,9 @@ public struct LibraryView: View {
                     fallbackCoverURL: bookFallbackCoverURL,
                     authHeader: environment.authHeader(for: item.sourceID),
                     source: source,
-                    isOffline: isStandaloneBookOffline(standaloneVolume)
+                    standaloneVolume: standaloneVolume,
+                    isOffline: isStandaloneBookOffline(standaloneVolume),
+                    showsProgress: environment.preferences.readingProgress
                 )
             }
             .buttonStyle(.plain)
@@ -1375,7 +1441,9 @@ public struct LibraryView: View {
                     fallbackCoverURL: nil,
                     authHeader: environment.authHeader(for: item.sourceID),
                     source: source,
-                    isOffline: false
+                    standaloneVolume: nil,
+                    isOffline: false,
+                    showsProgress: environment.preferences.readingProgress
                 )
             }
             .buttonStyle(.plain)
@@ -1697,8 +1765,14 @@ public struct LibraryView: View {
 
 // MARK: - Subviews
 
+private extension EnvironmentValues {
+    /// Whether a `SeriesGridTile` is as tall with a short caption or none as with one of two lines. A lazy row takes
+    /// its height from its first tile, and a taller one after it would shrink its cover to fit.
+    @Entry var reservesCaptionLines = false
+}
+
 @MainActor
-private struct SourceSearchRow<Tile: View>: View {
+struct SourceSearchRow<Tile: View>: View {
     let row: LibrarySearch.SourceRow
     let columns: [GridItem]
     @ViewBuilder let tile: (Series) -> Tile
@@ -1745,6 +1819,7 @@ private struct SourceSearchRow<Tile: View>: View {
                             tile(item).frame(width: tileWidth)
                         }
                     }
+                    .environment(\.reservesCaptionLines, true)
                     .scrollTargetLayout()
                 }
                 .contentMargins(.horizontal, 16, for: .scrollContent)
@@ -1756,61 +1831,45 @@ private struct SourceSearchRow<Tile: View>: View {
 }
 
 @MainActor
-private struct ContinueReadingCard: View {
+struct ContinueReadingCard: View {
     let volume: Volume
     let coverURL: URL?
     let fallbackCoverURL: URL?
     let authHeader: SourceAuthorization?
+    let sourceKind: SourceKind?
     let isOffline: Bool
+    /// Whether the card says how far the volume is read, with the line and the place in the caption.
+    let showsProgress: Bool
     let onTap: () -> Void
 
-    private var progressFraction: Double {
-        VolumeProgressFormatter.progressFraction(for: volume)
-    }
-
-    private var progressCaption: String {
-        VolumeProgressFormatter.continueReadingCaption(for: volume)
+    private var lineFraction: Double? {
+        showsProgress ? VolumeProgressFormatter.lineFraction(for: volume, editions: volume.editions) : nil
     }
 
     var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 6) {
-                ZStack(alignment: .bottom) {
-                    AuthenticatedCoverImage(
-                        url: coverURL,
-                        fallbackURL: fallbackCoverURL,
-                        authHeader: authHeader,
-                        sourceID: volume.sourceID,
-                        title: volume.title,
-                        author: volume.author,
-                        cornerRadius: TaiyakuTheme.cardCornerRadius
-                    )
-
-                    if progressFraction > 0 {
-                        GeometryReader { proxy in
-                            ZStack(alignment: .leading) {
-                                Rectangle()
-                                    .fill(Color.black.opacity(0.45))
-                                Rectangle()
-                                    .fill(TaiyakuTheme.accent)
-                                    .frame(width: proxy.size.width * progressFraction)
-                            }
-                        }
-                        .frame(height: 3.5)
-                        .clipShape(
-                            UnevenRoundedRectangle(
-                                bottomLeadingRadius: TaiyakuTheme.cardCornerRadius,
-                                bottomTrailingRadius: TaiyakuTheme.cardCornerRadius
-                            )
+                AuthenticatedCoverImage(
+                    url: coverURL,
+                    fallbackURL: fallbackCoverURL,
+                    authHeader: authHeader,
+                    sourceID: volume.sourceID,
+                    title: volume.title,
+                    author: volume.author,
+                    cornerRadius: TaiyakuTheme.cardCornerRadius
+                )
+                .overlay {
+                    if let lineFraction {
+                        ReadLine(
+                            fraction: lineFraction,
+                            spoken: false,
+                            cornerRadius: TaiyakuTheme.cardCornerRadius
                         )
                     }
                 }
                 .overlay(alignment: .topTrailing) {
                     if isOffline {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white, Color.green)
-                            .padding(6)
+                        OfflineArrow()
                     }
                 }
                 .frame(width: 112)
@@ -1823,17 +1882,64 @@ private struct ContinueReadingCard: View {
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
 
-                    if !progressCaption.isEmpty {
-                        Text(progressCaption)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    ContinueReadingCaption(
+                        captions: VolumeProgressFormatter.continueCaptions(
+                            for: volume,
+                            sourceKind: sourceKind,
+                            showPlace: showsProgress
+                        )
+                    )
                 }
                 .frame(width: 112, alignment: .leading)
             }
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// The first of `captions` that fits, on one line that takes its height with or without words, so that every card
+/// in the row is as tall. VoiceOver hears the whole caption whichever is shown.
+@MainActor
+private struct ContinueReadingCaption: View {
+    let captions: [String]
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Text(verbatim: " ")
+                .hidden()
+            ViewThatFits(in: .horizontal) {
+                ForEach(captions, id: \.self) { caption in
+                    Text(caption)
+                        .lineLimit(1)
+                        // Only the last is ever shown where it does not fit. It may shrink from the largest text
+                        // size to about the default one, at which a number has room.
+                        .minimumScaleFactor(0.25)
+                }
+            }
+            .accessibilityLabel(captions.first ?? "")
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// The words for a volume or a series beside its cover. What one line cannot hold takes a second, and then shrinks, so
+/// a tile's caption is whole at every text size. In a series page's list, "Completed" beside the icons at the end of
+/// its row can still be cut off at the largest sizes in a narrow window.
+@MainActor
+struct CoverCaption: View {
+    let text: String
+
+    var body: some View {
+        // The space before a "·" does not break, so that no line starts with one. A single word stays on one line,
+        // because on two it would be hyphenated.
+        Text(text.replacingOccurrences(of: " ·", with: "\u{00A0}·"))
+            .lineLimit(text.contains(" ") ? 2 : 1)
+            .multilineTextAlignment(.leading)
+            .minimumScaleFactor(0.25)
+            // Only the width may shrink it. A grid offers each tile the height of the tallest in the row, and a
+            // caption that shrank to that would leave its cover lower than its neighbours.
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -1902,19 +2008,40 @@ private struct FilterChipLabel: View {
     }
 }
 
+/// The mark in a cover's corner that says the volume can be read offline.
+private struct OfflineArrow: View {
+    var body: some View {
+        Image(systemName: "arrow.down.circle.fill")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white, Color.green)
+            .padding(6)
+    }
+}
+
 @MainActor
-private struct SeriesGridTile: View {
+struct SeriesGridTile: View {
     let series: Series
     let coverURL: URL?
     let fallbackCoverURL: URL?
     let authHeader: SourceAuthorization?
     let source: Source?
+    /// A standalone book's own volume, whose line the cover carries; nil for a series, which has none.
+    let standaloneVolume: Volume?
     let isOffline: Bool
+    /// Whether the tile says how much is read: a book's line, a series' count.
+    let showsProgress: Bool
     var isSelecting: Bool = false
     var isSelected: Bool = false
 
+    @Environment(\.reservesCaptionLines) private var reservesCaptionLines
+
+    private var lineFraction: Double? {
+        guard showsProgress, let standaloneVolume else { return nil }
+        return VolumeProgressFormatter.lineFraction(for: standaloneVolume, editions: standaloneVolume.editions)
+    }
+
     var body: some View {
-        let subtitle = BrowseLabelFormatter.tileSubtitle(for: series)
+        let subtitle = BrowseLabelFormatter.tileSubtitle(for: series, showReadCount: showsProgress)
 
         VStack(alignment: .leading, spacing: 7) {
             AuthenticatedCoverImage(
@@ -1927,6 +2054,11 @@ private struct SeriesGridTile: View {
                 cornerRadius: TaiyakuTheme.cardCornerRadius
             )
             .overlay {
+                if let lineFraction {
+                    ReadLine(fraction: lineFraction, spoken: true, cornerRadius: TaiyakuTheme.cardCornerRadius)
+                }
+            }
+            .overlay {
                 if isSelecting && isSelected {
                     RoundedRectangle(cornerRadius: TaiyakuTheme.cardCornerRadius)
                         .strokeBorder(TaiyakuTheme.accent, lineWidth: 2.5)
@@ -1936,24 +2068,8 @@ private struct SeriesGridTile: View {
                 if isSelecting {
                     selectionBadge
                         .padding(6)
-                } else if isOffline || series.unreadCount > 0 {
-                    HStack(spacing: 4) {
-                        if isOffline {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white, Color.green)
-                        }
-                        if series.unreadCount > 0 {
-                            Text("\(series.unreadCount)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .taiyakuCoverBadge(in: Capsule())
-                        }
-                    }
-                    .padding(6)
+                } else if isOffline {
+                    OfflineArrow()
                 }
             }
             .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
@@ -1979,12 +2095,20 @@ private struct SeriesGridTile: View {
                     .accessibilityLabel("Source: \(source.name)")
                 }
 
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                if reservesCaptionLines || subtitle != nil {
+                    ZStack(alignment: .topLeading) {
+                        if reservesCaptionLines {
+                            Text(verbatim: " ")
+                                .lineLimit(2, reservesSpace: true)
+                                .hidden()
+                        }
+                        if let subtitle {
+                            CoverCaption(text: subtitle)
+                        }
+                    }
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
                 }
             }
         }

@@ -668,6 +668,84 @@ struct LibrarySpeedTests {
         #expect(smallQueries <= 10)
     }
 
+    @Test("A standalone book's cached volume follows a library refresh, reading on the device and a mark")
+    @MainActor
+    func testStandaloneBookCacheFollowsRefreshAndReading() async throws {
+        let db = try DatabaseManager.inMemory()
+        // No handler is registered for the server's host, so a mark stays on the device, as it does offline.
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db, session: URLSession(configuration: config))
+        defer { defaultsCleanup(suiteName) }
+
+        let source = Source(id: "tyk-line", kind: .taiyaku, name: "Books", baseURL: URL(string: "https://line.local")!)
+        try env.catalogStore.upsertSources([source])
+        let volumeID = TaiyakuClient.volumeID(sourceID: source.id, slug: "book")
+        let book = Series(
+            id: "tyk-line:book",
+            sourceID: source.id,
+            title: "Book",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            standaloneVolumeID: volumeID
+        )
+        let edition = Edition(id: "raw", key: "raw", label: "Japanese Edition", pageCount: 48, isDefault: true, mediaKind: .comic, volumeID: volumeID)
+        /// What a tile of the grid draws, once the library has loaded what the last change left to load.
+        func lineFraction() async -> Double? {
+            await env.loadLibraryMetadataIfNeeded()
+            return env.cachedStandaloneVolumesBySeriesID[book.id].flatMap {
+                VolumeProgressFormatter.lineFraction(for: $0, editions: $0.editions)
+            }
+        }
+        func refresh(_ state: ServerReadState, _ place: ServerPlace?) throws {
+            let volume = Volume(
+                id: volumeID,
+                sourceID: source.id,
+                seriesID: book.id,
+                title: "Book",
+                mediaKind: .comic,
+                editions: [edition],
+                remoteWorkID: 1,
+                serverReadState: state,
+                serverPlace: place
+            )
+            try env.catalogStore.upsertCatalog(
+                sourceID: source.id,
+                series: [book],
+                volumes: [volume],
+                volumeServerReadStateUpdate: .replaceFromServer
+            )
+            env.reloadFromStore()
+        }
+        func read() {
+            env.saveProgress(
+                ReadingProgress(volumeID: volumeID, editionKey: "raw", pageIndex: 11, totalPages: 48),
+                sourceID: source.id,
+                seriesID: book.id
+            )
+            env.finishReaderSession(seriesID: book.id)
+        }
+        func mark(completed: Bool) throws {
+            try env.markVolume(#require(env.cachedStandaloneVolumesBySeriesID[book.id]), completed: completed)
+        }
+
+        try refresh(.unread, nil)
+        #expect(await lineFraction() == nil)
+        try refresh(.inProgress, ServerPlace(page: 19, percent: 40))
+        #expect(await lineFraction() == 0.4)
+
+        // Marked while the place is the server's, which reading on the device would clear.
+        try mark(completed: true)
+        #expect(await lineFraction() == nil)
+
+        read()
+        #expect(await lineFraction() == 0.25)
+        try mark(completed: false)
+        #expect(await lineFraction() == nil)
+        await env.waitForPendingProgressSyncs()
+    }
+
     @Test("Returning to the library with unchanged dataVersion does zero database work")
     @MainActor
     func testReturningToLibraryWithNoDataChangeDoesZeroDatabaseWork() async throws {
