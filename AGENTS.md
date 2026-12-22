@@ -6,10 +6,14 @@ comes next. This file adds the conventions and traps they leave out.
 
 ## Build and test
 
-- Quote `scripts/check-all.sh`'s last line (`all green`, or
-  `all green, except NOT MEASURED:` and its list) when you report a run.
-- The gate also runs web's `browser` test project when Playwright's browsers
-  are installed. CI never runs it, so only a local gate covers it.
+- Before a push, run `scripts/check-all.sh --local-only`, not the full gate:
+  CI's required checks cover the rest (docs/ci.md, "What to run before a push").
+- Quote `scripts/check-all.sh`'s closing line when you report a run:
+  `local checks green, CI's jobs not run` with `--local-only`, `all green` for
+  the full gate, and either one's `except NOT MEASURED:` list.
+- Both modes run web's `browser` test project when Playwright's browsers are
+  installed; it needs the wasm package too. CI never runs it, so only a local
+  run covers it.
 - Web tests live in `web/tests/`, and the file name picks the project
   (`web/vite.config.ts`): `*.test.ts` runs in `node`, `*.test.tsx` in
   `jsdom`, `*.browser.test.tsx` in `browser`. `pnpm -C web test` is the

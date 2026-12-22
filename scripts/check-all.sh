@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# The local mirror of CI (.forgejo/workflows/ci.yml). Run it yourself before pushing a branch —
-# nothing runs it for you, and the forge runs its jobs after the push rather than before. This runs all
-# five whatever the branch changed, where a pull request runs only those its changes need.
+# The local mirror of CI (.forgejo/workflows/ci.yml), and with `--local-only` the part CI cannot run.
+# Run `--local-only` yourself before pushing a branch; nothing runs it for you. The full run is for
+# when waiting on CI would be slower: it runs all five jobs whatever the branch changed, where a pull
+# request runs only those its changes need.
 #
+#   scripts/check-all.sh --local-only    # before a push: what CI cannot run, and the quick checks
 #   scripts/check-all.sh                 # everything CI runs, plus the corpus checks
 #   scripts/check-all.sh --no-wasm       # skip the whole `wasm` job
 #   scripts/check-all.sh --no-web        # skip the whole `web` job
@@ -66,11 +68,13 @@ cd "$(git rev-parse --show-toplevel)"
 no_wasm=0
 no_web=0
 corpus_debug=0
+local_only=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-wasm)      no_wasm=1 ;;
     --no-web)       no_web=1 ;;
     --corpus-debug) corpus_debug=1 ;;
+    --local-only)   local_only=1 ;;
     *)              echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -86,6 +90,92 @@ note_skip() {
   skipped+=("$1")
   echo
   echo "==> NOT MEASURED: $1"
+}
+
+# --- the comment guard ---
+# The last step of CI's `changes` job, mirrored here. It reads the tree and the branch's diff against
+# its merge base with origin/main, so it needs node and git alone, and runs
+# whether or not the coverage tools are installed.
+comment_guard() {
+  if ! command -v node >/dev/null 2>&1; then
+    note_skip "the comment guard (node not on PATH)"
+  else
+    run node scripts/check-comments.mjs --self-test
+    run node scripts/check-comments.mjs
+  fi
+}
+
+# --- the names-and-paths check ---
+# The `names-and-paths` workflow, mirrored here over the branch's commits and this checkout's tracked
+# files. The names come from a file outside the repository, so without one only the fixed rules run.
+# A file that is named and cannot be read fails the gate, since falling back would hide that no name
+# was looked for.
+names_and_paths() {
+  if ! command -v node >/dev/null 2>&1; then
+    note_skip "the names-and-paths check (node not on PATH)"
+  else
+    run node --test scripts/name-match.test.mjs scripts/name-list.test.mjs scripts/check-names-and-paths.test.mjs
+    if [ -n "${TAIYAKU_NAME_LIST:-}" ]; then
+      run node scripts/check-names-and-paths.mjs
+    else
+      run node scripts/check-names-and-paths.mjs --fixed-only
+      note_skip "names from the name list (TAIYAKU_NAME_LIST unset)"
+    fi
+  fi
+}
+
+# --- the standing corpus checks ---
+# Not a CI job: CI has no corpus, so these skip there. `cargo test` captures stderr for passing tests, so a check that skipped and
+# one that measured real pages are indistinguishable in the `test` job's output. These run with
+# output, or say plainly that they were not run at all. A gate that quietly covers less than it
+# claims is the defect this repository exists to avoid in the aligner; it should not ship in the
+# gate itself.
+corpus_checks() {
+  if [ -n "${TAIYAKU_CORPUS:-}" ]; then
+    # Already validated and made absolute at the top of this file.
+    echo; echo "==> corpus: ${TAIYAKU_CORPUS}"
+    if [ "$corpus_debug" -eq 1 ]; then
+      echo "==> profile: debug (--corpus-debug) — overflow checks and debug_assert! are live, and this is slow"
+      run cargo test --workspace --all-features corpus:: -- --nocapture --test-threads=1
+    else
+      # The second naming the header promised. A reader who scrolled past the top of this file still
+      # sees, right next to the checks themselves, which invariants this pass cannot fail on.
+      echo "==> profile: release — no overflow checks, and PageRange/Run's debug_assert!s do not fire"
+      echo "    over corpus material; pass --corpus-debug for those. The \`test\` job's unit tests cover them."
+      run cargo test --workspace --all-features --release corpus:: -- --nocapture --test-threads=1
+    fi
+  else
+    note_skip "standing corpus checks (TAIYAKU_CORPUS unset)"
+  fi
+}
+
+# --- the browser tests, which are not a CI job ---
+# The forge runs the `node` and `jsdom` projects alone, since its `web` job would download a
+# browser on every run. So these are local-only, and named when they cannot run.
+#
+# They exist for what neither `node` nor `jsdom` can answer: `jsdom` has no
+# layout engine and no real `HTMLImageElement.decode()`, and every defect
+# this reader has shipped in the page area was visual. See
+# `web/tests/PageView.browser.test.tsx`.
+browser_tests() {
+  if [ ! -d "${HOME}/.cache/ms-playwright" ]; then
+    note_skip "the browser tests (no Playwright browsers — run \`pnpm -C web exec playwright install chromium webkit firefox\`)"
+  else
+    run pnpm -C web run test:browser
+  fi
+}
+
+# The last line of either mode, given what that mode says when nothing was skipped.
+closing() {
+  echo
+  if [ "${#skipped[@]}" -eq 0 ]; then
+    echo "$1"
+  else
+    echo "$1, except NOT MEASURED:"
+    for what in "${skipped[@]}"; do
+      echo "  - ${what}"
+    done
+  fi
 }
 
 # --- resolve TAIYAKU_CORPUS before anything runs ---
@@ -124,11 +214,15 @@ if [ -n "${hidden_rust}" ]; then
   exit 1
 fi
 
+# In `--local-only` the corpus checks alone link these two, so without a corpus it needs neither.
+links_native=1
+if [ "$local_only" -eq 1 ] && [ -z "${TAIYAKU_CORPUS:-}" ]; then links_native=0; fi
+
 # --- libarchive's development files, which are not a CI job ---
 # The lint and test jobs below build with --all-features, which links libarchive through
 # compress-tools' build script, and that script finds it by pkg-config. Without it the gate would
 # stop inside clippy with a panic in a crate this repository does not own. CI's jobs install it.
-if ! pkg-config --exists libarchive 2>/dev/null; then
+if [ "$links_native" -eq 1 ] && ! pkg-config --exists libarchive 2>/dev/null; then
   cat >&2 <<'EOF'
 error: libarchive's development files were not found (pkg-config libarchive).
 The gate builds with --all-features, which turns on taiyaku-read's rar-libarchive
@@ -140,7 +234,7 @@ fi
 
 # --- dav1d's development files, which are not a CI job ---
 # --all-features also turns on taiyaku-serve's avif-dav1d feature, which links libdav1d via pkg-config.
-if ! pkg-config --exists 'dav1d >= 1.3.0' 2>/dev/null; then
+if [ "$links_native" -eq 1 ] && ! pkg-config --exists 'dav1d >= 1.3.0' 2>/dev/null; then
   cat >&2 <<'EOF'
 error: dav1d 1.3.0 or newer is required (pkg-config 'dav1d >= 1.3.0').
 The gate builds with --all-features, which turns on taiyaku-serve's avif-dav1d
@@ -148,6 +242,48 @@ feature and links libdav1d. Install libdav1d-dev and pkg-config (Debian, Ubuntu)
 dav1d and pkgconf (Arch), or dav1d (Homebrew), then run this again. A plain cargo build does not need them.
 EOF
   exit 1
+fi
+
+# --- `--local-only`: what CI cannot run, and the checks that take seconds ---
+# The run to make before a push. The jobs it leaves out are required checks on the pull request, so a
+# failure there holds the merge. Cheapest first, so a formatting slip is not reported after the
+# browser tests. The names-and-paths check is here although CI has it, because a pushed branch may
+# be mirrored publicly before CI has read it. Its closing line never says "all green", which is the
+# full run's alone.
+if [ "$local_only" -eq 1 ]; then
+  run cargo fmt --all -- --check
+  comment_guard
+  names_and_paths
+  if [ "$no_web" -eq 1 ]; then
+    note_skip "the web checks and the browser tests (--no-web)"
+  else
+    run pnpm -C web install --frozen-lockfile --lockfile-only
+    if [ ! -d web/node_modules ]; then
+      note_skip "the web lint, typecheck and browser tests (web/node_modules absent — run \`pnpm -C web install\`)"
+    else
+      run pnpm -C web run lint
+      # Rebuilt every time: the typecheck below reads the package's types, and no pull request job
+      # checks web against them, since CI's `web` job has no package.
+      if [ "$no_wasm" -eq 1 ]; then
+        note_skip "web's types against the current wasm binding (--no-wasm)"
+      elif ! command -v wasm-pack >/dev/null 2>&1; then
+        note_skip "web's types against the current wasm binding (wasm-pack not on PATH)"
+      else
+        run ./scripts/build-wasm.sh
+      fi
+      run pnpm -C web run typecheck
+      # Without a package Vite cannot scan these tests' dependencies up front, so it reloads their
+      # pages in mid-test.
+      if [ ! -f crates/taiyaku-wasm/pkg/package.json ]; then
+        note_skip "the browser tests (crates/taiyaku-wasm/pkg absent)"
+      else
+        browser_tests
+      fi
+    fi
+  fi
+  corpus_checks
+  closing "local checks green, CI's jobs not run"
+  exit 0
 fi
 
 # --- a coverage build another rustc made, which is not a CI job ---
@@ -346,33 +482,8 @@ else
   run node --test scripts/ci-changes.test.mjs
 fi
 
-# --- the comment guard ---
-# The last step of CI's `changes` job, mirrored here. It reads the tree and the branch's diff against
-# its merge base with origin/main, so it needs node and git alone, and runs
-# whether or not the coverage tools are installed.
-if ! command -v node >/dev/null 2>&1; then
-  note_skip "the comment guard (node not on PATH)"
-else
-  run node scripts/check-comments.mjs --self-test
-  run node scripts/check-comments.mjs
-fi
-
-# --- the names-and-paths check ---
-# The `names-and-paths` workflow, mirrored here over the branch's commits and this checkout's tracked
-# files. The names come from a file outside the repository, so without one only the fixed rules run.
-# A file that is named and cannot be read fails the gate, since falling back would hide that no name
-# was looked for.
-if ! command -v node >/dev/null 2>&1; then
-  note_skip "the names-and-paths check (node not on PATH)"
-else
-  run node --test scripts/name-match.test.mjs scripts/name-list.test.mjs scripts/check-names-and-paths.test.mjs
-  if [ -n "${TAIYAKU_NAME_LIST:-}" ]; then
-    run node scripts/check-names-and-paths.mjs
-  else
-    run node scripts/check-names-and-paths.mjs --fixed-only
-    note_skip "names from the name list (TAIYAKU_NAME_LIST unset)"
-  fi
-fi
+comment_guard
+names_and_paths
 
 # --- the `default-features` job ---
 # Every build above turns every feature on, so this is the only one of what a plain `cargo build`
@@ -417,29 +528,7 @@ else
   run env -u TAIYAKU_CORPUS cargo nextest run --workspace
 fi
 
-# --- the standing corpus checks ---
-# Not a CI job: CI has no corpus, so these skip there and are the one thing this script measures
-# that the forge cannot. `cargo test` captures stderr for passing tests, so a check that skipped and
-# one that measured real pages are indistinguishable in the output above. These run again with
-# output, or say plainly that they were not run at all. A gate that quietly covers less than it
-# claims is the defect this repository exists to avoid in the aligner; it should not ship in the
-# gate itself.
-if [ -n "${TAIYAKU_CORPUS:-}" ]; then
-  # Already validated and made absolute at the top of this file.
-  echo; echo "==> corpus: ${TAIYAKU_CORPUS}"
-  if [ "$corpus_debug" -eq 1 ]; then
-    echo "==> profile: debug (--corpus-debug) — overflow checks and debug_assert! are live, and this is slow"
-    run cargo test --workspace --all-features corpus:: -- --nocapture --test-threads=1
-  else
-    # The second naming the header promised. A reader who scrolled past the top of this file still
-    # sees, right next to the checks themselves, which invariants this pass cannot fail on.
-    echo "==> profile: release — no overflow checks, and PageRange/Run's debug_assert!s do not fire"
-    echo "    over corpus material; pass --corpus-debug for those. The unit tests above cover them."
-    run cargo test --workspace --all-features --release corpus:: -- --nocapture --test-threads=1
-  fi
-else
-  note_skip "standing corpus checks (TAIYAKU_CORPUS unset)"
-fi
+corpus_checks
 
 # --- the `wasm` job ---
 # taiyaku-core is built for wasm32 in CI, so a change that compiles natively but not for wasm (a
@@ -532,31 +621,8 @@ else
     [ "${web_coverage_status}" -eq 0 ] || exit "${web_coverage_status}"
     [ "${web_floor_status}" -eq 0 ] || exit "${web_floor_status}"
 
-    # --- the browser tests, which are not a CI job ---
-    # `test:coverage` above is the `node` and `jsdom` projects, which is exactly
-    # what the forge runs: a browser project would need a
-    # Chromium download on every CI run, as the `web` job has no cache for one. So
-    # these are local-only, and named here when they cannot run rather than
-    # passed over.
-    #
-    # They exist for what neither `node` nor `jsdom` can answer: `jsdom` has no
-    # layout engine and no real `HTMLImageElement.decode()`, and every defect
-    # this reader has shipped in the page area was visual. See
-    # `web/tests/PageView.browser.test.tsx`.
-    if [ ! -d "${HOME}/.cache/ms-playwright" ]; then
-      note_skip "the browser tests (no Playwright browsers — run \`pnpm -C web exec playwright install chromium webkit firefox\`)"
-    else
-      run pnpm -C web run test:browser
-    fi
+    browser_tests
   fi
 fi
 
-echo
-if [ "${#skipped[@]}" -eq 0 ]; then
-  echo "all green"
-else
-  echo "all green, except NOT MEASURED:"
-  for what in "${skipped[@]}"; do
-    echo "  - ${what}"
-  done
-fi
+closing "all green"

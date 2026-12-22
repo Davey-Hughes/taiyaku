@@ -173,8 +173,8 @@ steps, only this job's compiles the production code under `taiyaku-read`'s
 `#[cfg(not(rar))]` and `#[cfg(not(pdf))]`, since the `lint` job's builds with
 every feature on, which compiles that code out. `check-all.sh` runs the same
 steps after the test job's, on a machine that has libarchive and libdav1d, so
-there the guard is what shows the default graph does without them; and it
-refuses to start at all without libarchive's (`pkg-config libarchive`) and
+there the guard is what shows the default graph does without them; and its full
+run refuses to start at all without libarchive's (`pkg-config libarchive`) and
 dav1d's (`pkg-config dav1d`) development files, naming the packages to install,
 because the lint and test jobs need them (`rar-libarchive` and `avif-dav1d`).
 
@@ -298,9 +298,39 @@ The check at the declared Rust version runs locally only where its toolchain is
 already installed. CI installs that toolchain; the script never downloads one,
 and names the check under `NOT MEASURED` instead.
 
-The corpus checks are the one thing the script measures that the forge cannot,
-since CI has no corpus. Everything else runs in both places — with one
-exception.
+The corpus checks and web's browser tests are what the script measures and the
+forge cannot: CI has no corpus and no browsers. Its web typecheck also reads the
+wasm package, rebuilt just before unless `--no-wasm` is given, where CI's `web`
+job has none.
+
+### What to run before a push
+
+**`scripts/check-all.sh --local-only`, and not the full run.** The five jobs are
+required checks on the pull request, so running them here as well finds a failure
+sooner, but it is CI's run that holds the merge. The mode keeps what CI cannot do
+in time, or at all:
+
+| Runs | Why here |
+| --- | --- |
+| the browser tests | CI has no browsers |
+| the corpus checks, when `TAIYAKU_CORPUS` is set | CI has no corpus |
+| the check for Rust sources that `.gitignore` hides | CI sees only a missing module |
+| the wasm package build, then web's typecheck | CI's `web` job has no package, so nothing there checks web against the binding |
+| the names-and-paths check | a pushed branch may be mirrored publicly before CI has read it |
+| `cargo fmt`, the comment guard, the lockfile, web's lint | they are quick |
+
+Without a corpus nothing in it links libarchive or dav1d, so it does not ask for
+them. The browser tests need the wasm package too: with none on disk, as in a new
+worktree, Vite cannot scan their dependencies up front and reloads their pages in
+mid-test. `--no-wasm` skips the build, and a run that could not make the package
+says so.
+
+What it gives up is time to a red result: a clippy, test, coverage or wasm smoke
+failure shows first on the pull request. Run the tests for what you change while working,
+and the full script when waiting on CI would be slower.
+
+It closes with `local checks green, CI's jobs not run` and never with `all green`,
+so a report that quotes the closing line says which of the two ran.
 
 ## Two profiles, and the gate that took an hour
 
@@ -2085,9 +2115,9 @@ below does that work instead, once, in a container that already has Rust.
 `typecheck` checks that file against no real types at all here, so a call in
 `wasmResolver` that no longer matches the generated `.d.ts` (a renamed method,
 a changed argument) goes green in `web` regardless of what `wasm` catches.
-That risk is carried by `pnpm -C web run build` after `./scripts/build-wasm.sh`
-locally — the one discipline this project still asks of a human rather than
-a gate. Revisit if that discipline slips.
+Both modes of `scripts/check-all.sh` cover it, by rebuilding the package before
+web's typecheck, but nothing makes anyone run the script; see "What to run before
+a push". A mismatch that slips past it first fails in the image build, on `main`.
 
 **Node 26 is Current, not LTS, and that was chosen rather than defaulted into.**
 Per `nodejs/Release`'s own schedule, 26 goes LTS on 2026-10-28 and reaches EOL
