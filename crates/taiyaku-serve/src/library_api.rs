@@ -113,6 +113,9 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
     if let Some(cleared) = &w.cleared {
         obj["cleared"] = serde_json::json!(cleared);
     }
+    if let Some(place) = &w.place {
+        obj["place"] = serde_json::json!({"page": place.page, "percent": place.percent});
+    }
     obj
 }
 

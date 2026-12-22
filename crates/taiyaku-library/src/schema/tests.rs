@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_four() {
-    assert_eq!(SCHEMA_VERSION, 54);
+fn the_schema_version_is_fifty_five() {
+    assert_eq!(SCHEMA_VERSION, 55);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -6522,6 +6522,22 @@ fn progress_clear_cascades_on_work_and_user_delete() {
         .is_empty(),
         "deleting user cascades to progress_clear"
     );
+}
+
+#[test]
+fn migration_55_adds_block_starts_to_entries_and_members() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    migrate_with(&conn, &MIGRATIONS[..54]).expect("migrates to 54");
+
+    migrate_with(&conn, &MIGRATIONS[..55]).expect("migrates to 55");
+
+    assert_eq!(version(&conn), Ok(55));
+    for table in ["scan_entry", "member"] {
+        assert!(
+            columns_of(&conn, table).iter().any(|c| c == "block_starts"),
+            "{table} holds block_starts"
+        );
+    }
 }
 
 #[test]

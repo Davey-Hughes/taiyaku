@@ -44,6 +44,7 @@ import {
 } from 'react-router'
 import { preloadBook } from './bookPreload'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
+import { continueCaption, placeWords } from './browseTerminology'
 import { useContinueRow } from './continueRow'
 import { Cover } from './Cover'
 import type { CoverKey } from './coverSelection'
@@ -98,7 +99,7 @@ import {
   useLibraryStatus,
   useStatusFailed,
 } from './shell'
-import { volumeWords } from './readerTitle'
+import { ReadLine } from './ReadLine'
 import { useDocumentTitle } from './title'
 import { messageOf } from './message'
 import { ViewMenu } from './ViewMenu'
@@ -115,6 +116,7 @@ import { VolumePanel } from './VolumePanel.tsx'
 /** What this page's View panel offers: the preferences that act here. */
 const LIBRARY_VIEW: readonly (keyof BrowsePrefs)[] = [
   'continueStrip',
+  'readingProgress',
   'backFromReading',
   'panel',
   'coverSize',
@@ -132,24 +134,55 @@ const CHIPS: { id: Chip; label: string }[] = [
 /**
  * One card in the continue strip — spec 2026-09-17 §7.2. The cover is the
  * thumbnail of the edition the reader will open for this account (`opens`,
- * O84), not the series cover, because the strip is about a volume. What the
- * card cannot show is where the reader is in it: `progress` holds a slot, and
- * the home route sends no page — O132.
+ * O84), not the series cover, because the strip is about a volume. Under
+ * Progress the caption says where the reader is in it, and a part-read cover
+ * carries its line, hidden from assistive tech as the caption says the same
+ * (O132). The caption keeps one line, empty or not, and the volume's words
+ * give way to the place's (`library.css`), so the card is as tall either way.
  */
 function ContinueCard({ w, eager }: { w: WorkCard; eager: boolean }) {
+  const progress = useBrowsePrefs().continueStrip === 'progress'
   const opened = w.editions.find((e) => e.key === w.opens)
+  // A suggested next volume is the one card with no position (`unread`):
+  // up next, never part-read, whatever place it carries.
+  const place = w.unread ? undefined : w.place
+  const words = progress
+    ? placeWords(place, opened?.book === true, w.unread)
+    : null
+  const caption = continueCaption(w.volume, w.volume_end ?? null, words)
+  // The contract's caption, cut where the place's words begin: the volume's
+  // part, joiner and all, is what wraps out of the line when both do not fit.
+  const volumePart = words === null ? caption : caption.slice(0, -words.length)
+  // Its number, "4" or "100–120", in a span of its own that never breaks: a
+  // range split at its dash reads as two numbers, so a wrap falls after
+  // "Vol.". Cut from the text as it is, which keeps the caption the contract's.
+  const start = volumePart.indexOf(' ') + 1
+  const end = volumePart.indexOf(' ', start)
+  const number = volumePart.slice(start, end === -1 ? undefined : end)
   return (
     <>
-      <Cover
-        src={opened?.cover ?? null}
-        title={w.title}
-        author={opened?.author ?? w.author}
-        eager={eager}
-      />
+      <span className="cover-box">
+        <Cover
+          src={opened?.cover ?? null}
+          title={w.title}
+          author={opened?.author ?? w.author}
+          eager={eager}
+        />
+        {progress && place && (
+          <ReadLine percent={place.percent} spoken={false} />
+        )}
+      </span>
       <span className="title">{w.title}</span>
-      {w.volume !== null && (
-        <span className="meta">{volumeWords(w.volume, w.volume_end)}</span>
-      )}
+      <span className="meta">
+        {volumePart !== '' && (
+          <span className="meta-volume">
+            {volumePart.slice(0, start)}
+            <span className="meta-number">{number}</span>
+            {volumePart.slice(start + number.length)}
+          </span>
+        )}
+        {words !== null && <span className="meta-place">{words}</span>}
+      </span>
     </>
   )
 }
@@ -409,7 +442,7 @@ export function Library() {
   const q = unsearchable ? '' : (params.get('q') ?? '')
   const searching = q !== ''
   const location = useLocation()
-  const selectionScope = `${location.key}:${location.search}:${prefs.continueStrip}:${offered}`
+  const selectionScope = `${location.key}:${location.search}:${prefs.continueStrip !== 'off'}:${offered}`
   const arrival = useNavigationType()
   // The box writes `?q=` with `replace` and its tag (O223). Back or Forward
   // restores an entry with the tag it was left with, a push is never the
@@ -500,7 +533,7 @@ export function Library() {
   // One condition for the strip and its hook, so they cannot disagree.
   const stripDrawn =
     !searching &&
-    prefs.continueStrip &&
+    prefs.continueStrip !== 'off' &&
     home !== undefined &&
     home.continuing.length > 0
   const coverSize = coverSizeOf(prefs)

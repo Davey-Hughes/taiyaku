@@ -113,14 +113,19 @@ function reporter() {
 }
 
 /**
- * A child that reports `continueStrip` from `BrowsePrefsContext`, as a reader
- * that is neither the View panel nor the page, so the assertion reads the
- * provider's value directly.
+ * A child that reports `continueStrip` and `readingProgress` from
+ * `BrowsePrefsContext`, as a reader that is neither the View panel nor the
+ * page, so the assertion reads the provider's value directly.
  */
-function continueStripProbe() {
+function prefsProbe() {
   function Probe() {
     const prefs = useBrowsePrefs()
-    return <p data-testid="continue-strip">{String(prefs.continueStrip)}</p>
+    return (
+      <>
+        <p data-testid="reading-progress">{String(prefs.readingProgress)}</p>
+        <p data-testid="continue-strip">{prefs.continueStrip}</p>
+      </>
+    )
   }
   return <Probe />
 }
@@ -935,7 +940,7 @@ describe('Shell', () => {
         <Library />
       </Shell>,
     )
-    const stripBefore = checkboxLabelled(before, 'Continue strip')
+    const stripBefore = checkboxLabelled(before, 'Reading progress')
     expect(stripBefore.checked).toBe(true)
     act(() => {
       stripBefore.click()
@@ -956,7 +961,7 @@ describe('Shell', () => {
         <Library />
       </Shell>,
     )
-    expect(checkboxLabelled(after, 'Continue strip').checked).toBe(true)
+    expect(checkboxLabelled(after, 'Reading progress').checked).toBe(true)
   })
 
   /**
@@ -973,22 +978,59 @@ describe('Shell', () => {
     const host = await settle(
       <Shell>
         <Library />
-        {continueStripProbe()}
+        {prefsProbe()}
       </Shell>,
     )
     expect(
-      host.querySelector('[data-testid="continue-strip"]')?.textContent,
+      host.querySelector('[data-testid="reading-progress"]')?.textContent,
     ).toBe('true')
 
-    const strip = checkboxLabelled(host, 'Continue strip')
+    const strip = checkboxLabelled(host, 'Reading progress')
     expect(strip.checked).toBe(true)
     act(() => {
       strip.click()
     })
 
     expect(
-      host.querySelector('[data-testid="continue-strip"]')?.textContent,
+      host.querySelector('[data-testid="reading-progress"]')?.textContent,
     ).toBe('false')
+  })
+
+  it('threads and keeps a Continue strip choice made in the library page’s View', async () => {
+    const storage = fakeStorage()
+    vi.stubGlobal('localStorage', storage)
+    const host = await settle(
+      <Shell>
+        <Library />
+        {prefsProbe()}
+      </Shell>,
+    )
+    const strip = () =>
+      host.querySelector('[data-testid="continue-strip"]')?.textContent
+    expect(strip()).toBe('progress')
+    const choice = controlLabelled(
+      openView(host),
+      'Continue strip',
+    ) as HTMLSelectElement
+    act(() => {
+      choice.value = 'off'
+      choice.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(strip()).toBe('off')
+    expect(
+      JSON.parse(storage.getItem('taiyaku.prefs.browse') ?? '{}').continueStrip,
+    ).toBe('off')
+    host.remove()
+
+    const after = await settle(
+      <Shell>
+        <Library />
+        {prefsProbe()}
+      </Shell>,
+    )
+    expect(
+      after.querySelector('[data-testid="continue-strip"]')?.textContent,
+    ).toBe('off')
   })
 
   /**
@@ -1008,7 +1050,7 @@ describe('Shell', () => {
         <Library />
       </Shell>,
     )
-    const stripBefore = checkboxLabelled(before, 'Continue strip')
+    const stripBefore = checkboxLabelled(before, 'Reading progress')
     expect(stripBefore.checked).toBe(true)
     act(() => {
       stripBefore.click()
@@ -1024,13 +1066,16 @@ describe('Shell', () => {
         <Library />
       </Shell>,
     )
-    expect(checkboxLabelled(after, 'Continue strip').checked).toBe(false)
+    expect(checkboxLabelled(after, 'Reading progress').checked).toBe(false)
   })
 
   /**
    * Spec §2: Reset restores every browse preference from either page. The
-   * library page's View shows four of them, so a Reset that restored only
-   * what its panel shows would leave the series page's four as they were.
+   * library page's View does not show the series page's four (Layout,
+   * Edition selector, Panel, Always show aligned), so a Reset that restored
+   * only what its panel shows would leave them as they were. Continue strip
+   * and Reading progress are stored non-default too, to see Reset restore the
+   * library page's own rows.
    */
   it('restores the series page’s four as well on a Reset from the library page', async () => {
     const s = fakeStorage()
@@ -1041,7 +1086,8 @@ describe('Shell', () => {
         editionSelector: false,
         panel: 'off',
         coverSize: 104,
-        continueStrip: false,
+        continueStrip: 'off',
+        readingProgress: false,
         alwaysShowAligned: true,
         backFromReading: 'whereYouCameFrom',
       }),
@@ -1095,7 +1141,11 @@ describe('Shell', () => {
       (controlLabelled(panel, 'Back from reading') as HTMLSelectElement).value
 
     await follow(host, '.sidebar-heading a[href="/"]')
-    expect(checkboxLabelled(host, 'Continue strip').checked).toBe(false)
+    expect(checkboxLabelled(host, 'Reading progress').checked).toBe(false)
+    expect(
+      (controlLabelled(openView(host), 'Continue strip') as HTMLSelectElement)
+        .value,
+    ).toBe('off')
     expect(coverSize(openView(host))).toEqual(['8', '104 px'])
     expect(backFromReading(openView(host))).toBe('whereYouCameFrom')
     const reset = resetIn(host)
@@ -1104,9 +1154,13 @@ describe('Shell', () => {
     })
     const libraryView = openView(host)
     expect(
-      (controlLabelled(libraryView, 'Continue strip') as HTMLInputElement)
+      (controlLabelled(libraryView, 'Reading progress') as HTMLInputElement)
         .checked,
     ).toBe(true)
+    expect(
+      (controlLabelled(libraryView, 'Continue strip') as HTMLSelectElement)
+        .value,
+    ).toBe('progress')
     expect(coverSize(libraryView)).toEqual(['48', '144 px'])
     expect(backFromReading(libraryView)).toBe('seriesPage')
 

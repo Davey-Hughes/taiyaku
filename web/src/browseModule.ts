@@ -101,6 +101,21 @@ export function keepsApart(prefs: BrowsePrefs): boolean {
   return prefs.seriesAndBooks === 'apart'
 }
 
+export type ContinueStrip = 'off' | 'covers' | 'progress'
+
+/**
+ * `continueStrip` as stored: a boolean reads as `'progress'` or `'off'`, so
+ * preferences stored as on or off still load; anything unrecognised reads as
+ * the default.
+ */
+export function continueStripOf(stored: unknown): ContinueStrip {
+  if (stored === true) return 'progress'
+  if (stored === false) return 'off'
+  return stored === 'off' || stored === 'covers' || stored === 'progress'
+    ? stored
+    : browseModule.defaults.continueStrip
+}
+
 export interface BrowsePrefs {
   /** §3's two presentations. */
   layout: 'grid' | 'table'
@@ -125,8 +140,13 @@ export interface BrowsePrefs {
    * Series then Books, each in it.
    */
   seriesAndBooks: 'together' | 'apart'
-  /** Whether the library screen opens on what you were reading. */
-  continueStrip: boolean
+  /**
+   * What the library screen opens on: nothing, the covers of what you were
+   * reading, or those covers with where you are in each.
+   */
+  continueStrip: ContinueStrip
+  /** Whether a part-read cover carries its place, and a series tile its read count (O132). */
+  readingProgress: boolean
   /**
    * Whether the marks on the covers, ⇄ and the editions mark, stay shown in
    * a series page's grid and the library's where every pointer can hover,
@@ -155,7 +175,8 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
     coverSize: COVER_DEFAULT,
     showFullGridTitles: false,
     seriesAndBooks: 'together',
-    continueStrip: true,
+    continueStrip: 'progress',
+    readingProgress: true,
     alwaysShowAligned: false,
     backFromReading: 'seriesPage',
   },
@@ -163,12 +184,19 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
     layout: ['grid', 'table'],
     panel: ['off', 'button', 'on-select'],
     seriesAndBooks: ['together', 'apart'],
+    continueStrip: ['off', 'covers', 'progress'],
     backFromReading: ['seriesPage', 'whereYouCameFrom'],
   },
   // A slider rather than a number box: a few px is judged by eye, and the
   // covers move as it is dragged.
   sliders: { coverSize: coverSizeScale },
-  fieldLabels: { showFullGridTitles: 'Show full grid titles' },
+  optionWords: {
+    continueStrip: { off: 'Off', covers: 'Covers', progress: 'Progress' },
+  },
+  fieldLabels: {
+    showFullGridTitles: 'Show full grid titles',
+    readingProgress: 'Reading progress',
+  },
 }
 
 /**
@@ -200,6 +228,11 @@ export function loadBrowsePrefs(id: string, defaults: object): object {
     ...rest,
     coverSize,
     showFullGridTitles: rest.showFullGridTitles === true,
+    continueStrip: continueStripOf(rest.continueStrip),
+    readingProgress:
+      typeof rest.readingProgress === 'boolean'
+        ? rest.readingProgress
+        : browseModule.defaults.readingProgress,
   }
 }
 

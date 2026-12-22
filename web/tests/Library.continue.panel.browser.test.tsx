@@ -24,6 +24,8 @@ import { inProgress, seriesCard } from './support/continueRow'
 import { homePage } from './support/homePage'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
+import { rootFontAt } from './support/rootFont'
+import { serveFeed } from './support/scanFeed'
 
 /**
  * The Continue row's panel (O417) as a browser styles it. The panel is a
@@ -107,16 +109,18 @@ const WAITING = { opacity: '0', pointerEvents: 'none' }
  * `coverSize` where given, `entries` cards in the row (`ENTRIES` unless
  * given) and `page`'s browse preferences and routes, once the row's cards
  * are drawn and the fonts are in. The pointer is moved off every card
- * first: a card drawn under it would be hovered.
+ * first: a card drawn under it would be hovered. `continuing` is the row's
+ * cards, `entries` volumes in progress unless given.
  */
 async function drawn(
   width: number,
   coverSize?: number,
   entries = ENTRIES,
   page: Pick<Parameters<typeof homePage>[0], 'browse' | 'routes'> = {},
+  continuing = inProgress(entries),
 ) {
   vi.mocked(library.home).mockResolvedValue({
-    continuing: inProgress(entries),
+    continuing,
     added: [],
     read: [],
   })
@@ -226,6 +230,21 @@ describe('the Continue row’s panel beside the row’s list (O417)', () => {
 // tile's `i` keeps (`library.css`), and jsdom draws no hover: so a real
 // mouse, outside `act`, under each device's pointer rules.
 describe('i on a Continue card at rest, held with a real mouse (O417)', () => {
+  beforeEach(() => {
+    // The shell's scan feed and an administrator's open proposals, answered
+    // here rather than sent on to a server that is not there.
+    const before = globalThis.fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).startsWith('/api/library/proposals')
+          ? Promise.resolve(Response.json({ proposals: [], counts: {} }))
+          : before(input, init),
+      ),
+    )
+    serveFeed({ ended: 0, libraries: [] })
+  })
+
   it('hides every i but the hovered card’s, where every pointer hovers', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const { cards, heading } = await drawn(1280)
@@ -304,17 +323,37 @@ describe('i on a Continue card at rest, held with a real mouse (O417)', () => {
   })
 
   it.each([
-    ['96 px covers', 1280, 96, 'mouse'],
-    ['144 px covers', 1280, 144, 'mouse'],
-    ['240 px covers', 1280, 240, 'mouse'],
-    ['390 px', 390, undefined, 'phone'],
+    ['96 px covers', 1280, 96, 'mouse', ''],
+    ['144 px covers', 1280, 144, 'mouse', ''],
+    ['240 px covers', 1280, 240, 'mouse', ''],
+    ['390 px', 390, undefined, 'phone', ''],
+    ['144 px covers and a 10 px root', 1280, 144, 'mouse', '10px'],
   ] as const)(
-    'sets each i inside its cover, 0.25rem in from the bottom-right corner, at %s',
-    async (_, width, coverSize, device) => {
+    'sets each i inside its cover, 0.25rem and at least 4 px in from the bottom-right corner, clear of the reading line, at %s',
+    async (_, width, coverSize, device, root) => {
       onTestFinished(pointerRulesAs(device))
-      const { cards } = await drawn(width, coverSize)
+      rootFontAt(root)
+      const inset = Math.max(
+        4,
+        0.25 *
+          Number.parseFloat(
+            getComputedStyle(document.documentElement).fontSize,
+          ),
+      )
+      const { cards } = await drawn(
+        width,
+        coverSize,
+        ENTRIES,
+        {},
+        inProgress(ENTRIES).map((card) => ({
+          ...card,
+          place: { page: 90, percent: 50 },
+        })),
+      )
       for (const [n, card] of cards.entries()) {
-        const cover = rect(need(linkOf(card), ':scope > .cover-missing'))
+        const box = need(linkOf(card), ':scope > .cover-box')
+        const cover = rect(need(box, ':scope > .cover-missing'))
+        const line = rect(need(box, ':scope > .read-line'))
         const i = rect(iOf(card))
         expect
           .soft(
@@ -323,14 +362,17 @@ describe('i on a Continue card at rest, held with a real mouse (O417)', () => {
               bottom: cover.bottom - i.bottom,
               left: i.left >= cover.left,
               top: i.top >= cover.top,
+              // Above the line's 1 px edge.
+              clear: i.bottom <= line.top - 1,
             },
             `card ${n + 1}’s i`,
           )
           .toEqual({
-            right: expect.closeTo(4, 0),
-            bottom: expect.closeTo(4, 0),
+            right: expect.closeTo(inset, 0),
+            bottom: expect.closeTo(inset, 0),
             left: true,
             top: true,
+            clear: true,
           })
       }
     },

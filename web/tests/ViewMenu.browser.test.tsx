@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { userEvent } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import * as aboutApi from '../src/about'
 import '../src/index.css'
 import * as library from '../src/library'
@@ -269,16 +269,16 @@ describe('the View panel’s rows', () => {
     })
   })
 
-  /** The panel open beside a drawn Continue strip, and the strip's row. */
+  /** The panel open beside a drawn Continue strip, and the Reading progress row. */
   async function continueRow() {
     const { host, panel } = await openView()
     const strip = () => host.querySelector('[data-testid="continue"]')
     await expect.poll(strip).not.toBeNull()
     const words = [...panel.querySelectorAll('label > span')].find(
-      (span) => span.textContent === 'Continue strip',
+      (span) => span.textContent === 'Reading progress',
     )
     if (!(words?.parentElement instanceof HTMLLabelElement)) {
-      throw new Error('no Continue strip row')
+      throw new Error('no Reading progress row')
     }
     const row = words.parentElement
     const box = need<HTMLInputElement>(row, ':scope > input[type="checkbox"]')
@@ -286,23 +286,32 @@ describe('the View panel’s rows', () => {
   }
 
   it.each([1, 4])(
-    'toggles the Continue strip once for a press on its words moved %i px',
+    'toggles Reading progress once for a press on its words moved %i px',
     async (by) => {
-      const { words, box, strip, changes } = await continueRow()
+      const { words, box, changes } = await continueRow()
       expect(box.checked).toBe(true)
       const { x, y } = middleOf(words)
       await pressAt(x, y, by)
       expect(changes()).toBe(1)
       expect(box.checked).toBe(false)
-      await expect.poll(strip).toBeNull()
-      await expect.poll(() => storedBrowse().continueStrip).toBe(false)
+      await expect.poll(() => storedBrowse().readingProgress).toBe(false)
       await pressAt(x, y, by)
       expect(changes()).toBe(2)
       expect(box.checked).toBe(true)
-      await expect.poll(strip).not.toBeNull()
-      await expect.poll(() => storedBrowse().continueStrip).toBe(true)
+      await expect.poll(() => storedBrowse().readingProgress).toBe(true)
     },
   )
+
+  it('hides the strip and stores off when Off is chosen in Continue strip', async () => {
+    const { strip } = await continueRow()
+    await act(async () => {
+      await page
+        .getByRole('combobox', { name: 'Continue strip' })
+        .selectOptions('off')
+    })
+    await expect.poll(strip).toBeNull()
+    await expect.poll(() => storedBrowse().continueStrip).toBe('off')
+  })
 
   it('takes a click on a row’s words over from the label', async () => {
     const { words, box } = await continueRow()

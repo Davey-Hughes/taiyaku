@@ -1268,6 +1268,7 @@ fn derive_in(
     // rolled-back preview predicts the mark as it predicts everything else.
     digest_held_members(conn, roots, frozen, watch, &mut report.unreadable)?;
     (report.marked_missing, report.found_again) = mark_missing(conn)?;
+    refresh_block_starts(conn)?;
 
     // After the folds, because a fold is what empties a series — but over the
     // whole library rather than over the works just folded, for the reason
@@ -6374,6 +6375,50 @@ fn missing() -> String {
                            JOIN member_root mr ON mr.member_id = m.id
                           WHERE e.work_id = work.id AND {})",
         crate::browse::held_by("m", "mr")
+    )
+}
+
+/// Give each member the block offsets of the newest scan row of its digest
+/// (O132).
+///
+/// One digest is one set of bytes, so its rows agree; the newest was counted by
+/// the current reader. Here, not where a member is written, because a book
+/// counted again under its digest leaves its member as it is ([`unchanged`]).
+/// A read decides first: even an `UPDATE` matching nothing takes the write lock
+/// a derive over unchanged files must not take (O272).
+fn refresh_block_starts(conn: &Connection) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("giving the books their block offsets: {e}");
+    let (owed, write) = block_starts_statements();
+    let owed: bool = conn.query_row(&owed, [], |r| r.get(0)).map_err(failed)?;
+    if !owed {
+        return Ok(());
+    }
+    conn.execute(&write, []).map(|_| ()).map_err(failed)
+}
+
+/// [`refresh_block_starts`]'s read and its write.
+///
+/// The row is chosen the same way by both statements, by an order that names
+/// one row: if two rows of a digest held different offsets, a choice that moved
+/// would leave a member owed a write at every derive. `scan_entry_by_block_starts`
+/// serves the lookup and its order, so a derive costs one seek per member.
+/// Nothing is materialized: a temporary table of every member would copy every
+/// book's offsets on a derive that finds nothing owed.
+fn block_starts_statements() -> (String, String) {
+    const OWED: &str = "WITH chosen AS (
+            SELECT m.id AS id, m.block_starts AS have,
+                   (SELECT e.block_starts FROM scan_entry AS e
+                     WHERE e.block_starts IS NOT NULL AND e.sha256 = m.sha256
+                     ORDER BY e.last_seen DESC, e.root_id, e.rel_path
+                     LIMIT 1) AS want
+              FROM member AS m)
+        SELECT id, want FROM chosen WHERE want IS NOT NULL AND have IS NOT want";
+    (
+        format!("SELECT EXISTS ({OWED})"),
+        format!(
+            "UPDATE member SET block_starts = owed.want
+               FROM ({OWED}) AS owed WHERE member.id = owed.id"
+        ),
     )
 }
 

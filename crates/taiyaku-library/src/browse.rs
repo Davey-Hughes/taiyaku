@@ -268,6 +268,23 @@ pub struct WorkCard {
     pub custom_cover_sha256: Option<String>,
     /// The latest mark-as-unread clear id recorded for this user and work, when any.
     pub cleared: Option<String>,
+    /// Where the caller's reader stands in a work it has read part of, in the
+    /// edition `opens` names (O132). `None` for an unread or finished work,
+    /// where the newest position is in an edition this card does not open, or
+    /// where `finished::places` gives none: a position in a member the account
+    /// does not see or past the edition's end, a book with no usable block
+    /// offsets, or members of mixed or unconfirmed formats.
+    pub place: Option<Place>,
+}
+
+/// A part-read work's place as its reader shows it (O132).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// The page the reader shows there, from 1: a comic's page in the
+    /// account's numbering, or a book's block.
+    pub page: u32,
+    /// How far through, rounded to a whole percent as the reader rounds it.
+    pub percent: u8,
 }
 
 /// One edition pair's alignment, as §3's panel shows it.
@@ -1554,12 +1571,16 @@ type WorkRow = (
     Option<String>,
 );
 
-/// Precomputed newest positions and finished work IDs from one snapshot,
-/// avoiding redundant progress and layout queries in `home` and `search`.
+/// Precomputed newest positions, finished work IDs and part-read works'
+/// places from one snapshot, avoiding redundant progress and layout queries in
+/// `home` and `search`.
 #[derive(Clone, Copy)]
 struct KnownPositions<'a> {
     newest: &'a HashMap<i64, Newest>,
     done: &'a HashSet<i64>,
+    /// [`crate::finished::places`] of every work the listing can hold that is
+    /// in `newest` and not in `done`.
+    places: &'a HashMap<i64, Place>,
 }
 
 /// SQL filter and ordering fragments for [`works_of`], always literal SQL.
@@ -1631,12 +1652,15 @@ fn works_of(
     let mut editions = editions_by_work(conn, access, account, &ids)?;
     let owned_positions;
     let owned_done;
-    let (positions, done) = if let Some(known) = known {
-        (known.newest, known.done)
+    let owned_places;
+    let (positions, done, places) = if let Some(known) = known {
+        (known.newest, known.done, known.places)
     } else {
         owned_positions = crate::finished::newest_positions_for(conn, user_id, &ids)?;
         owned_done = crate::finished::finished(conn, account, &owned_positions)?;
-        (&owned_positions, &owned_done)
+        let part_read = crate::finished::part_read(&ids, &owned_done);
+        owned_places = crate::finished::places(conn, account, &owned_positions, &part_read)?;
+        (&owned_positions, &owned_done, &owned_places)
     };
 
     Ok(rows
@@ -1658,6 +1682,12 @@ fn works_of(
                     .and_then(|e| e.author.clone())
                     .or_else(|| editions.iter().find_map(|e| e.author.clone()));
                 let opens = opened.map_or(hub, |e| e.key.clone());
+                // The place is counted in the newest position's edition: on a
+                // card that opens another, its page and percent would name
+                // pages the card does not open.
+                let place = position
+                    .filter(|at| at.edition == opens)
+                    .and_then(|_| places.get(&id).copied());
                 WorkCard {
                     id,
                     slug,
@@ -1673,6 +1703,7 @@ fn works_of(
                     author,
                     custom_cover_sha256,
                     cleared,
+                    place,
                 }
             },
         )
@@ -2115,9 +2146,14 @@ pub fn home(
     let newest = crate::finished::newest_positions(conn, user_id)?;
     let done = crate::finished::finished(conn, access, &newest)?;
     let nexts = crate::next_volume::next_volumes(conn, access, &newest, &done)?;
+    // Once for every part-read work rather than per list, so Home's cost does
+    // not turn on which of its lists happen to hold one.
+    let part_read = crate::finished::part_read(newest.keys(), &done);
+    let places = crate::finished::places(conn, access, &newest, &part_read)?;
     let known = KnownPositions {
         newest: &newest,
         done: &done,
+        places: &places,
     };
     let positioned = works_of(
         conn,

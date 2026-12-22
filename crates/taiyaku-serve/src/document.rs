@@ -38,7 +38,9 @@ pub(crate) struct DocumentPresentation {
     series_and_books: Grouping,
     #[serde(default)]
     show_full_grid_titles: bool,
-    continue_strip: bool,
+    continue_strip: ContinueStrip,
+    #[serde(default = "reading_progress_default")]
+    reading_progress: bool,
     panel: Panel,
     always_show_aligned: bool,
     layout: Layout,
@@ -59,6 +61,43 @@ enum Layout {
 enum Grouping {
     Together,
     Apart,
+}
+
+/// The strip's three states. A boolean reads as Progress or Off, so cookies
+/// from clients that store the strip as on or off still parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ContinueStrip {
+    Off,
+    Covers,
+    Progress,
+}
+
+impl<'de> Deserialize<'de> for ContinueStrip {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Flag(bool),
+            Word(Word),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum Word {
+            Off,
+            Covers,
+            Progress,
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Flag(true) | Stored::Word(Word::Progress) => Self::Progress,
+            Stored::Flag(false) | Stored::Word(Word::Off) => Self::Off,
+            Stored::Word(Word::Covers) => Self::Covers,
+        })
+    }
+}
+
+const fn reading_progress_default() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize)]
@@ -451,7 +490,7 @@ pub(crate) async fn render(
             (PageStart::Library { grid, home, .. }, Some(chip)) => {
                 let continuing = home["continuing"]
                     .as_array()
-                    .filter(|_| start.presentation.continue_strip)
+                    .filter(|_| start.presentation.continue_strip != ContinueStrip::Off)
                     .into_iter()
                     .flatten()
                     .filter_map(|work| work["title"].as_str());

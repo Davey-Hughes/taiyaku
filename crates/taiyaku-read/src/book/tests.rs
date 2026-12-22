@@ -2154,6 +2154,6 @@ fn member_cover_sniffs_misnamed_archives_and_reader_signature() {
 
     assert_eq!(
         crate::reader_signature("epub-reflow"),
-        Some("epub-reflow:v1".to_string())
+        Some("epub-reflow:v2".to_string())
     );
 }

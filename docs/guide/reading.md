@@ -125,9 +125,37 @@ Select the destination again to retry without waiting for the abandoned
 switch to finish.
 
 A page's **View** button holds the browse preferences that act there — layout,
-edition selector, panel and density on a series page, the continue strip and
-density on the library. The reader's own chrome has a `Library` button for the
-way back out.
+edition selector, panel, cover size and reading progress on a series page, the
+continue strip, reading progress and cover size on the library. The
+reader's own chrome has a `Library` button for the way back out.
+
+A part-read volume or book shows how far you are through it: a thin line at
+the foot of its cover, filled with the accent colour to the share you have
+read. It appears in Continue, the library grid, a series page's volume list
+and search results. Unread, finished and suggested covers carry no line. A
+series tile says how many of its volumes are finished ("5 volumes · 2 read",
+and nothing about reading when none is). The share follows what the reader
+shows for the edition the cover opens: for a comic, your page and its share of
+the edition's slots (a joined spread counts two); for a book, the share of its
+text. A book scanned before this was added shows no line until its next scan.
+
+Continue's caption says where you are: "Vol. 4 · 62%" for a book, "Vol. 3 ·
+page 19" for a comic, and "Vol. 2 · Up next" for a volume suggested because
+the one before it is finished. A work with no volume number drops the "Vol. N
+· " part ("45%"). On a very small cover the volume part is dropped first. Two
+settings in **View** control this. **Continue strip** is Off, Covers (the strip
+without the line and the place words) or Progress (the default). **Reading
+progress** is a checkbox, on by default, on the Library's and the series
+page's View; it turns the grid's and the series page's lines, and the series
+tiles' count of finished volumes, on and off. It also gates the lines on search
+results, and it does not touch Continue, which follows its own Continue strip
+setting. On a series page's "All editions" view a cover draws a line only when
+the edition it shows is the one that opens. For an account limited to some
+libraries, the percent counts only the pages that account can see.
+
+Marking a part-read volume as unread can leave it in Continue as "Up next":
+the volume before it is finished, so it comes back as the suggested next
+volume.
 
 You can select covers to mark works read or unread on the library page (the
 Continue strip, the library grid and search results) and on a series page's

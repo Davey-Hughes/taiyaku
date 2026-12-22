@@ -35,7 +35,7 @@ import {
   scrollerOf,
   wheeledTo,
 } from './support/motion'
-import { mount } from './support/mount'
+import { mount, unmount } from './support/mount'
 import { mouse } from './support/mouse'
 import { coarseRulesOn } from './support/pointer'
 import { rootFontAt } from './support/rootFont'
@@ -2074,3 +2074,397 @@ function unregister(name: string) {
   }
   throw new Error(`no @property rule registers ${name}`)
 }
+
+/**
+ * Continue's reading progress (O132): each part-read card's line lies at the
+ * foot of its cover box, inside it, so the row's lines share one height
+ * whatever shape each cover's image is, and a card is no taller for one.
+ */
+describe('the Continue row’s reading progress (O132)', () => {
+  /**
+   * A `width` by `height` px image, as a blob's address with a `#` before
+   * the size `coverSources` adds, as `Cover.browser.test.tsx` makes one.
+   */
+  async function imageOf(width: number, height: number, fill: string) {
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (context === null) throw new Error('no 2d context')
+    context.fillStyle = fill
+    context.fillRect(0, 0, width, height)
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((made) => {
+        if (made === null) reject(new Error('no image made'))
+        else resolve(made)
+      }, 'image/png')
+    })
+    const address = URL.createObjectURL(blob)
+    onTestFinished(() => URL.revokeObjectURL(address))
+    return `${address}#cover`
+  }
+
+  /** `colour` as `scope` computes it, read from a box painted in it. */
+  function painted(scope: Element, colour: string) {
+    const probe = document.createElement('span')
+    probe.style.backgroundColor = colour
+    scope.append(probe)
+    try {
+      return getComputedStyle(probe).backgroundColor
+    } finally {
+      probe.remove()
+    }
+  }
+
+  /**
+   * The home page at 1280 px, its covers `size` px, with `continuing`,
+   * once each image is in.
+   */
+  async function rowUnder(
+    continueStrip: 'covers' | 'progress',
+    size: number,
+    continuing: library.WorkCard[],
+  ) {
+    vi.mocked(library.home).mockResolvedValue({
+      continuing,
+      added: [],
+      read: [],
+    })
+    const host = await homePage({
+      width: 1280,
+      coverSize: size,
+      browse: { continueStrip },
+    })
+    await settleUntil(
+      'the Continue row and the grid',
+      () =>
+        host.querySelectorAll('.continue ul > li').length ===
+          continuing.length &&
+        host.querySelectorAll('main .grid > li').length === SERIES,
+      2000,
+    )
+    await expect
+      .poll(
+        () =>
+          [...host.querySelectorAll<HTMLImageElement>('.continue img')].map(
+            (img) => img.complete && img.naturalWidth > 0,
+          ),
+        POLL,
+      )
+      .toEqual([true, true])
+    await document.fonts.ready
+    return host
+  }
+
+  /** `words` in `part`'s text, as a range over the one text node holding them. */
+  function rangeOf(part: Element | null, words: string) {
+    if (part === null) throw new Error(`no ${words}`)
+    const walker = document.createTreeWalker(part, NodeFilter.SHOW_TEXT)
+    for (
+      let text = walker.nextNode();
+      text !== null;
+      text = walker.nextNode()
+    ) {
+      const at = (text as Text).data.indexOf(words)
+      if (at === -1) continue
+      const range = document.createRange()
+      range.setStart(text, at)
+      range.setEnd(text, at + words.length)
+      return range
+    }
+    throw new Error(`no ${words}`)
+  }
+
+  /** Where the joiner's dot in a caption's volume part ends, as drawn. */
+  const dotRight = (part: Element | null) =>
+    rangeOf(part, '·').getBoundingClientRect().right
+
+  const heights = (host: HTMLElement) =>
+    [...host.querySelectorAll('.continue ul > li')].map(
+      (card) => card.getBoundingClientRect().height,
+    )
+
+  /**
+   * Each row's covers are a 2:3 image, a 3:2 one and none, part-read to
+   * 62 %, 1 % (under the fill's 4 px least at either size) and 97 %. Its
+   * volume words are on the caption's line, wrapped out of it where the
+   * whole caption does not fit, or none.
+   */
+  it.each([
+    {
+      row: 'three cover shapes at 144 px',
+      size: 144,
+      volumes: [1, 2, 3],
+      page: 19,
+      volume: 'shown',
+    },
+    {
+      row: '“Vol. 12 · page 188” at 96 px',
+      size: 96,
+      volumes: [12, 12, 12],
+      page: 188,
+      volume: 'dropped',
+    },
+    {
+      row: 'no volume numbers at 144 px',
+      size: 144,
+      volumes: [null, null, null],
+      page: 19,
+      volume: 'none',
+    },
+  ] as const)(
+    'continue_lines_share_one_height: $row',
+    async ({ size, volumes, page: at, volume }) => {
+      serveFeed({ ended: 0, libraries: [] })
+      const [tall, wide] = await Promise.all([
+        imageOf(200, 300, '#2f4f7f'),
+        imageOf(300, 200, '#b0361d'),
+      ])
+      const percents = [62, 1, 97]
+      const continuing = inProgress(3).map((card, i) => ({
+        ...card,
+        volume: volumes[i],
+        editions: card.editions.map((edition) => ({
+          ...edition,
+          cover: [tall, wide, null][i],
+        })),
+        place: { page: at, percent: percents[i] },
+      }))
+      const covers = await rowUnder('covers', size, continuing)
+      const without = heights(covers)
+      // The fixture tells: Covers draws no line, and the row holds a 2:3
+      // image, a 3:2 one and a missing cover.
+      expect({
+        lines: covers.querySelectorAll('.read-line').length,
+        shapes: [...covers.querySelectorAll<HTMLImageElement>('.continue img')]
+          .map((img) => img.naturalWidth / img.naturalHeight)
+          .map((shape) => shape.toFixed(3)),
+        missing: covers.querySelectorAll('.continue .cover-missing').length,
+      }).toEqual({ lines: 0, shapes: ['0.667', '1.500'], missing: 1 })
+      unmount(covers)
+
+      const host = await rowUnder('progress', size, continuing)
+      const section = need(host, '[data-testid="continue"]')
+      const page = painted(
+        section,
+        'color-mix(in srgb, var(--bg) 80%, transparent)',
+      )
+      const accent = painted(section, 'var(--accent)')
+      const drawn = [...section.querySelectorAll(':scope > ul > li')].map(
+        (card, i) => {
+          const box = need(card, '.cover-box').getBoundingClientRect()
+          const cover = need(
+            card,
+            '.cover-box > :is(img, .cover-missing)',
+          ).getBoundingClientRect()
+          const line = need(card, '.cover-box > .read-line')
+          const at = line.getBoundingClientRect()
+          const style = getComputedStyle(line)
+          const fill = getComputedStyle(line, '::before')
+          return {
+            // Each is its distance from the cover box's edge, 0 within 0.5 px.
+            cover: near(cover.bottom - box.bottom, 0),
+            foot: near(at.bottom - box.bottom, 0),
+            sides: [near(at.left - box.left, 0), near(at.width - box.width, 0)],
+            height: at.height,
+            track: style.backgroundColor,
+            edge: style.boxShadow,
+            accent: fill.backgroundColor,
+            // The share is an attribute, never a style: the server's content
+            // security policy drops a style attribute from the first page.
+            styled: line.hasAttribute('style'),
+            // Less the share's width, at least 4 px.
+            fill: near(
+              pxOf(fill.width) - Math.max(4, (percents[i] / 100) * box.width),
+              0,
+            ),
+            bottom: at.bottom,
+          }
+        },
+      )
+      expect(drawn.map(({ bottom: _, ...line }) => line)).toEqual(
+        drawn.map(() => ({
+          cover: 0,
+          foot: 0,
+          sides: [0, 0],
+          height: 2,
+          track: page,
+          edge: `${page} 0px -1px 0px 0px`,
+          accent,
+          styled: false,
+          fill: 0,
+        })),
+      )
+      // The fixture tells: the page colour is not the accent's.
+      expect(page).not.toBe(accent)
+      expect(drawn.map(({ bottom }) => near(bottom, drawn[0].bottom))).toEqual(
+        drawn.map(() => drawn[0].bottom),
+      )
+      // The caption's one line: the place's words whole inside it, and the
+      // volume's beside them, wrapped below the line, or absent.
+      const captions = [...section.querySelectorAll(':scope > ul > li')].map(
+        (card) => {
+          const line = need(card, '.meta').getBoundingClientRect()
+          const words = need(card, '.meta-place').getBoundingClientRect()
+          const part = card.querySelector('.meta-volume')
+          const head = part?.getBoundingClientRect()
+          const inside = (box: DOMRect) =>
+            box.width > 0 &&
+            box.left >= line.left - 0.5 &&
+            box.right <= line.right + 0.5 &&
+            box.top >= line.top - 0.5 &&
+            box.bottom <= line.bottom + 0.5
+          const placed =
+            head === undefined
+              ? 'none'
+              : inside(head) &&
+                  Math.abs(head.top - words.top) <= 0.5 &&
+                  head.right <= words.left + 0.5
+                ? 'shown'
+                : head.top >= line.bottom - 0.5
+                  ? 'dropped'
+                  : 'cut'
+          return {
+            words: inside(words),
+            volume: placed,
+            // A space between the joiner's dot and the place's words.
+            spaced: placed !== 'shown' || words.left - dotRight(part) >= 1,
+            // The fixture tells: whether the whole caption fits the line.
+            fits: head === undefined || head.width + words.width <= line.width,
+          }
+        },
+      )
+      expect(captions).toEqual(
+        captions.map(() => ({
+          words: true,
+          volume,
+          spaced: true,
+          fits: volume !== 'dropped',
+        })),
+      )
+      expect(heights(host)).toEqual(without)
+    },
+  )
+
+  /**
+   * The widest realistic range, "Vol. 100–120", on 96 px covers: under Covers
+   * it is whole, and under Progress it is whole or wholly dropped beside the
+   * place's words, never cut. A 24 px root draws it wider than a card.
+   */
+  it.each([
+    ['a 16 px root', '', 1],
+    ['a 24 px root', '24px', 2],
+  ] as const)(
+    'keeps a long volume range whole in the caption at 96 px, with %s',
+    async (_, root, coverLines) => {
+      serveFeed({ ended: 0, libraries: [] })
+      rootFontAt(root)
+      const ranged = inProgress(3).map((card, i) => ({
+        ...card,
+        volume: 100,
+        volume_end: 120,
+        // The middle card is part-read with no place: its caption is the
+        // volume's words alone under Progress too.
+        place: i === 1 ? undefined : { page: 188, percent: 40 },
+      }))
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: ranged,
+        added: [],
+        read: [],
+      })
+      /** Each card's caption parts: whole, wrapped out of view, or cut. */
+      const captionsUnder = async (continueStrip: 'covers' | 'progress') => {
+        const host = await homePage({
+          width: 1280,
+          coverSize: 96,
+          browse: { continueStrip },
+        })
+        await settleUntil(
+          'the Continue row',
+          () => host.querySelectorAll('.continue ul > li').length === 3,
+          2000,
+        )
+        await document.fonts.ready
+        const drawn = [...host.querySelectorAll('.continue ul > li')].map(
+          (card) => {
+            const meta = need(card, '.meta')
+            const line = meta.getBoundingClientRect()
+            const lineHeight = pxOf(getComputedStyle(meta).lineHeight)
+            const whole = (box: DOMRect) =>
+              box.left >= line.left - 0.5 &&
+              box.right <= line.right + 0.5 &&
+              box.top >= line.top - 0.5 &&
+              box.bottom <= line.bottom + 0.5
+            const shown = (part: Element | null) => {
+              if (part === null) return 'none'
+              const box = part.getBoundingClientRect()
+              return whole(box)
+                ? 'whole'
+                : box.top >= line.bottom - 0.5
+                  ? 'dropped'
+                  : 'cut'
+            }
+            // The lines the range's number is drawn across.
+            const tops = [
+              ...rangeOf(
+                card.querySelector('.meta-volume'),
+                '100–120',
+              ).getClientRects(),
+            ].map((box) => Math.round(box.top))
+            return {
+              text: meta.textContent,
+              volume: shown(card.querySelector('.meta-volume')),
+              words: shown(card.querySelector('.meta-place')),
+              lines: Math.round(line.height / lineHeight),
+              number: new Set(tops).size,
+              height: card.getBoundingClientRect().height,
+            }
+          },
+        )
+        unmount(host)
+        return drawn
+      }
+      const covers = await captionsUnder('covers')
+      const progress = await captionsUnder('progress')
+      // Under Covers the caption is the contract's words, whole, and the
+      // number "100–120" stays on one line. The line count proves the 24 px
+      // case wraps: there the range alone is wider than a card, and breaks
+      // after "Vol.".
+      expect(covers.map(({ height: _, ...caption }) => caption)).toEqual(
+        covers.map(() => ({
+          text: 'Vol. 100–120',
+          volume: 'whole',
+          words: 'none',
+          lines: coverLines,
+          number: 1,
+        })),
+      )
+      expect(
+        progress.map(({ text, volume, words, number }, i) => ({
+          text,
+          volume: volume === 'cut' ? 'cut' : i === 1 ? volume : 'kept whole',
+          words,
+          number,
+        })),
+      ).toEqual([
+        {
+          text: 'Vol. 100–120 · page 188',
+          volume: 'kept whole',
+          words: 'whole',
+          number: 1,
+        },
+        { text: 'Vol. 100–120', volume: 'whole', words: 'none', number: 1 },
+        {
+          text: 'Vol. 100–120 · page 188',
+          volume: 'kept whole',
+          words: 'whole',
+          number: 1,
+        },
+      ])
+      // No card is taller with progress than without.
+      expect(
+        progress.map(({ height }, i) => height <= covers[i].height + 0.5),
+      ).toEqual([true, true, true])
+    },
+  )
+})

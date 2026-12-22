@@ -1626,8 +1626,9 @@ async fn a_reader_cannot_mark_explicit_hidden_targets_and_a_series_skips_hidden_
 
 /// A next volume is listed on Continue as the ordinary card, so the client
 /// draws and opens it as any other: its keys are a continuing card's, at the
-/// top and on each edition. It opens the hub, `en`, though volume 1 was read
-/// in `raw`, and is unread.
+/// top and on each edition, but for the place a started card alone carries
+/// (O132). It opens the hub, `en`, though volume 1 was read in `raw`, and is
+/// unread.
 #[tokio::test]
 async fn a_next_volume_card_has_a_continuing_cards_keys() {
     let (router, state, _fixture, [v01, v02]) = two_volumes_of_two_editions();
@@ -1674,7 +1675,14 @@ async fn a_next_volume_card_has_a_continuing_cards_keys() {
         "volume 1 is finished"
     );
     let next = card_on(&home, "continuing", &v02);
-    assert_eq!(keys_of(next), keys_of(continuing), "the card's keys");
+    assert_eq!(
+        continuing["place"],
+        serde_json::json!({"page": 1, "percent": 33}),
+        "the fixture: the started card's place"
+    );
+    let mut started = keys_of(continuing);
+    started.retain(|key| key != "place");
+    assert_eq!(keys_of(next), started, "the card's keys");
     let editions = |card: &serde_json::Value| -> Vec<Vec<String>> {
         card["editions"]
             .as_array()
@@ -3567,6 +3575,7 @@ fn a_work_card_carries_the_end_of_its_range() {
         author: None,
         custom_cover_sha256: None,
         cleared: None,
+        place: None,
     };
     assert_eq!(
         (
@@ -3577,6 +3586,39 @@ fn a_work_card_carries_the_end_of_its_range() {
         ),
         (Some(serde_json::json!(3.0)), Some(serde_json::Value::Null)),
     );
+}
+
+/// A part-read work's card carries its place as `place`, its page and
+/// percent; a card with none has no such key.
+#[test]
+fn work_json_carries_place_only_when_part_read() {
+    use taiyaku_library::browse::{Place, WorkCard};
+    let card = |place| WorkCard {
+        id: 7,
+        slug: "w".into(),
+        title: "W".into(),
+        volume: Some(1.0),
+        volume_end: None,
+        editions: Vec::new(),
+        aligned: false,
+        pages: 40,
+        opens: "en".into(),
+        unread: false,
+        finished: false,
+        author: None,
+        custom_cover_sha256: None,
+        cleared: None,
+        place,
+    };
+    assert_eq!(
+        super::work_json(&card(Some(Place {
+            page: 19,
+            percent: 40
+        })))
+        .get("place"),
+        Some(&serde_json::json!({"page": 19, "percent": 40}))
+    );
+    assert_eq!(super::work_json(&card(None)).get("place"), None);
 }
 
 /// A series row's `cover` is null when the series has no cover edition, or
@@ -3652,6 +3694,7 @@ fn a_cover_with_no_page_zero_is_null() {
         author: None,
         custom_cover_sha256: None,
         cleared: None,
+        place: None,
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);

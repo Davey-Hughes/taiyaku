@@ -27,7 +27,8 @@ const start: DocumentStart = {
   library: null,
   presentation: {
     coverSize: 144,
-    continueStrip: true,
+    continueStrip: 'progress',
+    readingProgress: true,
     seriesAndBooks: 'together',
     panel: 'button',
     alwaysShowAligned: false,

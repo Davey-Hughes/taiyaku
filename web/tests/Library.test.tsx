@@ -364,6 +364,42 @@ describe('the library screen', () => {
     ])
   })
 
+  it('keeps a selection when Continue switches between Covers and Progress', async () => {
+    const lamp = work({ id: 14, slug: 'lamp', title: 'Lamp' })
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: [lamp],
+      added: [],
+      read: [],
+    })
+    const screen = (continueStrip: 'covers' | 'progress') => (
+      <BrowsePrefsContext value={{ ...browseModule.defaults, continueStrip }}>
+        <MemoryRouter initialEntries={['/?library=1']}>
+          <StatusContext.Provider value={defaultStatus}>
+            <Library />
+          </StatusContext.Provider>
+        </MemoryRouter>
+      </BrowsePrefsContext>
+    )
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(screen('progress'))
+    })
+    await land()
+    await press(
+      host.querySelector('.continue button[aria-label="Select Lamp"]')!,
+    )
+    const chosen = () =>
+      host
+        .querySelector('.continue button[aria-label="Lamp"]')
+        ?.getAttribute('aria-pressed')
+    expect(host.textContent).toContain('1 selected')
+    expect(chosen()).toBe('true')
+    await flush(() => rerender(screen('covers')))
+    await land()
+    expect(host.textContent).toContain('1 selected')
+    expect(chosen()).toBe('true')
+  })
+
   it('keeps the mark refusal with the Select row until Escape', async () => {
     vi.mocked(library.grid).mockResolvedValue({
       series: [series()],
@@ -648,6 +684,27 @@ describe('the library screen', () => {
     expect(strip?.textContent).toContain('A Series v01')
     expect(strip?.querySelector('.unreadable')?.textContent).toBeTruthy()
   })
+
+  it.each([
+    ['off', false],
+    ['covers', true],
+    ['progress', true],
+  ] as const)(
+    'draws the Continue strip for %s: %s',
+    async (continueStrip, drawn) => {
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [work({ slug: 'half-read-v02' })],
+        added: [],
+        read: [],
+      })
+      const host = await showAt('/', defaultStatus, undefined, {
+        continueStrip,
+      })
+      expect(host.querySelector('[data-testid="continue"]') !== null).toBe(
+        drawn,
+      )
+    },
+  )
 
   it('keeps the continue-strip link when the edition it opens is the intact one', async () => {
     vi.mocked(library.home).mockResolvedValue({
@@ -2656,16 +2713,41 @@ describe('the library screen', () => {
     ])
   })
 
-  it('says which volume a continue card is, and nothing where it has no number', async () => {
+  it('says which volume a continue card is, an empty line where it has no number, and draws no line with no place', async () => {
     vi.mocked(library.home).mockResolvedValue({
       continuing: [
-        work({ slug: 'numbered', title: 'Numbered v03', volume: 3 }),
-        work({ slug: 'special', title: 'A Special', volume: null }),
+        // Part-read with no place, as a book counted before its offsets
+        // were kept is: no words after the volume's, and no line.
+        work({
+          slug: 'numbered',
+          title: 'Numbered v03',
+          volume: 3,
+          unread: false,
+          editions: [
+            {
+              key: 'en',
+              label: 'En',
+              members: 1,
+              pages: 40,
+              missing: 0,
+              cover: coverOf('numbered', 'en'),
+              book: true,
+            },
+          ],
+          opens: 'en',
+        }),
+        work({
+          slug: 'special',
+          title: 'A Special',
+          volume: null,
+          unread: false,
+        }),
         work({
           slug: 'ranged',
           title: 'Volumes 1–3',
           volume: 1,
           volume_end: 3,
+          unread: false,
         }),
       ],
       added: [],
@@ -2673,12 +2755,125 @@ describe('the library screen', () => {
     })
     const host = await show()
     const cards = [...host.querySelectorAll('[data-testid="continue"] li')]
-    expect(cards.map((c) => c.querySelector('.meta')?.textContent)).toEqual([
-      'Vol. 3',
-      undefined,
-      'Vol. 1–3',
+    expect(
+      cards.map((c) => ({
+        meta: c.querySelector('.meta')?.textContent,
+        lines: c.querySelectorAll('.read-line').length,
+      })),
+    ).toEqual([
+      { meta: 'Vol. 3', lines: 0 },
+      { meta: '', lines: 0 },
+      { meta: 'Vol. 1–3', lines: 0 },
     ])
   })
+
+  /**
+   * O132: a book's share, a comic's page and a suggestion's "Up next" after
+   * the volume, and a line on each part-read cover, under Progress; the
+   * volume alone, and no line, under Covers; no strip at all under Off.
+   */
+  it.each([
+    [
+      'progress',
+      [
+        {
+          meta: 'Vol. 4 · 62%',
+          lines: [{ read: '62', hidden: 'true', styled: false }],
+        },
+        {
+          meta: 'Vol. 3 · page 19',
+          lines: [{ read: '40', hidden: 'true', styled: false }],
+        },
+        { meta: 'Vol. 2 · Up next', lines: [] },
+        {
+          meta: '45%',
+          lines: [{ read: '45', hidden: 'true', styled: false }],
+        },
+      ],
+    ],
+    [
+      'covers',
+      [
+        { meta: 'Vol. 4', lines: [] },
+        { meta: 'Vol. 3', lines: [] },
+        { meta: 'Vol. 2', lines: [] },
+        { meta: '', lines: [] },
+      ],
+    ],
+    ['off', null],
+  ] as const)(
+    'says how far each continue card is read, and draws its line, under %s',
+    async (continueStrip, expected) => {
+      const ebook = (slug: string): library.EditionCard => ({
+        key: 'en',
+        label: 'En',
+        members: 1,
+        pages: 40,
+        missing: 0,
+        cover: coverOf(slug, 'en'),
+        book: true,
+      })
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [
+          work({
+            slug: 'lamp-v04',
+            title: 'A Lamp v04',
+            volume: 4,
+            unread: false,
+            editions: [ebook('lamp-v04')],
+            opens: 'en',
+            place: { page: 25, percent: 62 },
+          }),
+          work({
+            slug: 'kagami-v03',
+            title: 'Kagami v03',
+            volume: 3,
+            unread: false,
+            place: { page: 19, percent: 40 },
+          }),
+          // A suggested next volume. The server sends one no place; one
+          // that carried a place would still be up next, not part-read.
+          work({
+            slug: 'harbor-v02',
+            title: 'Harbor v02',
+            volume: 2,
+            unread: true,
+            place: { page: 5, percent: 3 },
+          }),
+          work({
+            slug: 'a-special',
+            title: 'A Special',
+            volume: null,
+            unread: false,
+            editions: [ebook('a-special')],
+            opens: 'en',
+            place: { page: 9, percent: 45 },
+          }),
+        ],
+        added: [],
+        read: [],
+      })
+      const host = await showAt('/', defaultStatus, undefined, {
+        continueStrip,
+      })
+      const strip = host.querySelector('[data-testid="continue"]')
+      expect(
+        strip &&
+          [...strip.querySelectorAll(':scope > ul > li')].map((card) => ({
+            meta: card.querySelector('.meta')?.textContent,
+            lines: [
+              ...card.querySelectorAll<HTMLElement>('.cover-box > .read-line'),
+            ].map((line) => ({
+              read: line.getAttribute('data-read'),
+              // The server's content security policy drops a style
+              // attribute from the first page.
+              styled: line.hasAttribute('style'),
+              hidden: line.getAttribute('aria-hidden'),
+            })),
+          })),
+      ).toEqual(expected)
+    },
+  )
 
   it('keeps the cover on a continue card whose files are gone', async () => {
     vi.mocked(library.home).mockResolvedValue({
@@ -2885,7 +3080,7 @@ describe('the library page’s View panel — spec §2', () => {
     ).toEqual(['Search', 'Select', 'View'])
   })
 
-  it('holds Continue strip, Back from reading, Panel, Cover size, Show full grid titles, Series and books, Always show aligned and Reset, in sentence case', async () => {
+  it('holds Continue strip, Reading progress, Back from reading, Panel, Cover size, Show full grid titles, Series and books, Always show aligned and Reset, in sentence case', async () => {
     const panel = openView(await mountWithView())
     // `control`, as the slider's label names its range by `for`.
     expect(
@@ -2898,7 +3093,8 @@ describe('the library page’s View panel — spec §2', () => {
         ]
       }),
     ).toEqual([
-      ['Continue strip', 'checkbox', []],
+      ['Continue strip', 'SELECT', ['Off', 'Covers', 'Progress']],
+      ['Reading progress', 'checkbox', []],
       ['Back from reading', 'SELECT', ['Series page', 'Where you came from']],
       ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
       ['Cover size', 'range', []],

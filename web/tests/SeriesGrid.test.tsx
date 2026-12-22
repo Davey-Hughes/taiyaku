@@ -350,6 +350,80 @@ describe('SeriesGrid, the marks on a cover', () => {
   })
 })
 
+/** A tile's reading-progress lines, as its cover box holds them. */
+const linesIn = (li: Element) =>
+  [...li.querySelectorAll<HTMLElement>('.cover-box > .read-line')].map(
+    (line) => ({
+      role: line.getAttribute('role'),
+      label: line.getAttribute('aria-label'),
+      read: line.getAttribute('data-read'),
+      // The server's content security policy drops a style attribute from
+      // the first page.
+      styled: line.hasAttribute('style'),
+    }),
+  )
+
+describe('SeriesGrid, reading progress (O132)', () => {
+  it.each([true, false])(
+    'draws a part-read book’s line, an image saying how far, only with Reading progress on (%s), and none on an unread one or one with no place',
+    async (readingProgress) => {
+      const host = await drawn(
+        [
+          bookTile(
+            book({
+              unread: false,
+              editions: [edition('a-lamp-alone', 'raw', { book: true })],
+              place: { page: 25, percent: 62 },
+            }),
+          ),
+          bookTile(book({ id: 2, slug: 'unopened', title: 'Unopened' })),
+          // Part-read with no place, as a book counted before its offsets
+          // were kept is.
+          bookTile(
+            book({
+              id: 3,
+              slug: 'placeless',
+              title: 'Placeless',
+              unread: false,
+              editions: [edition('placeless', 'raw', { book: true })],
+            }),
+          ),
+        ],
+        { readingProgress },
+      )
+      expect([...host.querySelectorAll('ul.grid > li')].map(linesIn)).toEqual([
+        readingProgress
+          ? [{ role: 'img', label: '62% read', read: '62', styled: false }]
+          : [],
+        [],
+        [],
+      ])
+    },
+  )
+
+  it.each([
+    [true, ['5 volumes · 2 read', '5 volumes']],
+    [false, ['5 volumes', '5 volumes']],
+  ])(
+    'counts a series’ read volumes only with Reading progress on (%s), and draws no line on a series',
+    async (readingProgress, metas) => {
+      const host = await drawn(
+        [
+          seriesTile(series({ works: 5, finished: 2 })),
+          seriesTile(series({ id: 2, title: 'Unstarted', works: 5 })),
+        ],
+        { readingProgress },
+      )
+      expect({
+        metas: [...host.querySelectorAll('ul.grid > li .meta')].map(
+          (meta) => meta.textContent,
+        ),
+        lines: host.querySelectorAll('.read-line').length,
+      }).toEqual({ metas, lines: 0 })
+    },
+  )
+})
+
 describe('SeriesGrid, together and apart', () => {
   const tiles = [
     bookTile(book({ slug: 'winter-lamp', title: 'Winter Lamp' })),

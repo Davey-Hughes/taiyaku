@@ -1,7 +1,7 @@
 import { useId, useRef } from 'react'
 import { Link } from 'react-router'
 import { coverSizeOf, useBrowsePrefs } from './browseModule'
-import { editionCount, volumeCount } from './browseTerminology'
+import { editionCount, seriesCaption } from './browseTerminology'
 import { Cover } from './Cover'
 import { type CoverKey, gridParts } from './coverSelection'
 import { CoverToggle } from './CoverSelect'
@@ -115,7 +115,8 @@ function TileList({
   selection?: CoverSelection
   order: readonly CoverKey[]
 }) {
-  const { alwaysShowAligned, showFullGridTitles } = useBrowsePrefs()
+  const { alwaysShowAligned, showFullGridTitles, readingProgress } =
+    useBrowsePrefs()
   const list = useRef<HTMLUListElement>(null)
   useReseat(list, true)
   return (
@@ -166,7 +167,9 @@ function TileList({
               )}
             </span>
             <span className="title">{s.title}</span>
-            <span className="meta">{volumeCount(s.works)}</span>
+            <span className="meta">
+              {seriesCaption(s.works, s.finished ?? 0, readingProgress)}
+            </span>
           </>
         )
         return (

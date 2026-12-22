@@ -16007,7 +16007,7 @@ fn epub_scan_stores_cover_entry_author_and_counted_by() {
         EpubRow {
             cover_entry: Some("OEBPS/images/z_cover.jpg".to_owned()),
             author: Some("Ada Lovelace".to_owned()),
-            counted_by: Some("epub-reflow:v1".to_owned()),
+            counted_by: Some("epub-reflow:v2".to_owned()),
             held_cover_entry: None,
             held_author: None,
         }
@@ -16017,7 +16017,7 @@ fn epub_scan_stores_cover_entry_author_and_counted_by() {
         EpubRow {
             cover_entry: None,
             author: Some("Grace Hopper".to_owned()),
-            counted_by: Some("epub-reflow:v1".to_owned()),
+            counted_by: Some("epub-reflow:v2".to_owned()),
             held_cover_entry: None,
             held_author: None,
         }
@@ -16025,7 +16025,7 @@ fn epub_scan_stores_cover_entry_author_and_counted_by() {
     assert_eq!(
         scanned_reading(&conn, &root).1,
         Some(0),
-        "already counted by epub-reflow:v1"
+        "already counted by epub-reflow:v2"
     );
 }
 
@@ -16058,14 +16058,14 @@ fn epub_recount_populates_cover_and_author_without_clearing_sha256() {
     assert_eq!((report.updated, report.added), (0, 0));
     assert_eq!(
         count_at(&conn, root.id, "book.epub"),
-        (Some(2), Some(digest), Some("epub-reflow:v1".to_owned()))
+        (Some(2), Some(digest), Some("epub-reflow:v2".to_owned()))
     );
     assert_eq!(
         epub_cover_author_at(&conn, root.id, "book.epub"),
         EpubRow {
             cover_entry: Some("OEBPS/images/z_cover.jpg".to_owned()),
             author: Some("Ada Lovelace".to_owned()),
-            counted_by: Some("epub-reflow:v1".to_owned()),
+            counted_by: Some("epub-reflow:v2".to_owned()),
             held_cover_entry: None,
             held_author: None,
         }
@@ -16131,7 +16131,7 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
             EpubRow {
                 cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
                 author: Some("Ada Lovelace".to_owned()),
-                counted_by: Some("epub-reflow:v1".to_owned()),
+                counted_by: Some("epub-reflow:v2".to_owned()),
                 held_cover_entry: None,
                 held_author: None,
             },
@@ -16148,7 +16148,7 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
             EpubRow {
                 cover_entry: Some("OEBPS/images/v2_cover.jpg".to_owned()),
                 author: Some("Grace Hopper".to_owned()),
-                counted_by: Some("epub-reflow:v1".to_owned()),
+                counted_by: Some("epub-reflow:v2".to_owned()),
                 held_cover_entry: Some("OEBPS/images/v1_cover.jpg".to_owned()),
                 held_author: Some("Ada Lovelace".to_owned()),
             },
@@ -16170,7 +16170,7 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
             EpubRow {
                 cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
                 author: Some("Ada Lovelace".to_owned()),
-                counted_by: Some("epub-reflow:v1".to_owned()),
+                counted_by: Some("epub-reflow:v2".to_owned()),
                 held_cover_entry: None,
                 held_author: None,
             },
@@ -16187,7 +16187,7 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
             EpubRow {
                 cover_entry: Some("OEBPS/images/v2_cover.jpg".to_owned()),
                 author: Some("Grace Hopper".to_owned()),
-                counted_by: Some("epub-reflow:v1".to_owned()),
+                counted_by: Some("epub-reflow:v2".to_owned()),
                 held_cover_entry: Some("OEBPS/images/v1_cover.jpg".to_owned()),
                 held_author: Some("Ada Lovelace".to_owned()),
             },
@@ -16208,7 +16208,7 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
             EpubRow {
                 cover_entry: Some("OEBPS/images/v2_cover.jpg".to_owned()),
                 author: Some("Grace Hopper".to_owned()),
-                counted_by: Some("epub-reflow:v1".to_owned()),
+                counted_by: Some("epub-reflow:v2".to_owned()),
                 held_cover_entry: None,
                 held_author: None,
             },
@@ -16228,7 +16228,7 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
         EpubRow {
             cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
             author: Some("Ada Lovelace".to_owned()),
-            counted_by: Some("epub-reflow:v1".to_owned()),
+            counted_by: Some("epub-reflow:v2".to_owned()),
             held_cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
             held_author: Some("Ada Lovelace".to_owned()),
         },
@@ -16248,11 +16248,145 @@ fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
             EpubRow {
                 cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
                 author: Some("Ada Lovelace".to_owned()),
-                counted_by: Some("epub-reflow:v1".to_owned()),
+                counted_by: Some("epub-reflow:v2".to_owned()),
                 held_cover_entry: None,
                 held_author: None,
             },
         ),
         "derive::digest clears held_cover_entry and held_author when bytes match"
     );
+}
+
+#[test]
+fn block_starts_that_are_not_a_list_of_offsets_decode_to_nothing() {
+    for length in [0, 4, 9] {
+        assert_eq!(
+            decode_block_starts(&vec![0_u8; length]),
+            None,
+            "{length} bytes"
+        );
+    }
+    assert_eq!(decode_block_starts(&[0_u8; 8]), Some(vec![0, 0]));
+}
+
+/// `member.block_starts` of the one member, decoded.
+fn member_block_starts(conn: &Connection) -> Option<Vec<u32>> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row("SELECT block_starts FROM member", [], |r| r.get(0))
+        .expect("one member");
+    blob.map(|blob| decode_block_starts(&blob).expect("a well-formed offset list"))
+}
+
+/// A book's offsets count UTF-16 code units, the unit a place in the reader
+/// is measured in: an emoji is two, a CJK character one.
+#[test]
+fn scan_stores_utf16_block_starts_for_an_epub() {
+    let top = crate::tests::tempdir("scan-block-starts");
+    let _ = taiyaku_read::test_support::epub(top.path(), "Story v01.epub", &["ab", "日本", "😀"]);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("add");
+
+    scan_root(&conn, &root).expect("scan");
+    crate::derive::derive(&conn).expect("derives");
+
+    assert_eq!(member_block_starts(&conn), Some(vec![0, 2, 4, 6]));
+}
+
+#[test]
+fn a_comic_has_no_block_starts() {
+    let top = crate::tests::tempdir("scan-comic-no-block-starts");
+    let _ = taiyaku_read::test_support::cbz_pages(top.path(), "Story v01.cbz", 3, 1);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("add");
+
+    scan_root(&conn, &root).expect("scan");
+    crate::derive::derive(&conn).expect("derives");
+
+    assert_eq!(member_block_starts(&conn), None);
+    let entry: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT block_starts FROM scan_entry WHERE kind = 'file'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the entry");
+    assert_eq!(entry, None);
+}
+
+/// Seeds the store as a build from before the offsets left it: counted under
+/// the first signature, no offsets on the entry or the member.
+fn as_counted_before_block_starts(conn: &Connection) {
+    conn.execute_batch(
+        "UPDATE scan_entry SET counted_by = 'epub-reflow:v1', block_starts = NULL
+          WHERE format = 'epub-reflow';
+         UPDATE member SET block_starts = NULL;",
+    )
+    .expect("seeds an older count");
+}
+
+#[test]
+fn an_existing_book_gets_offsets_after_its_recount() {
+    let top = crate::tests::tempdir("scan-block-starts-recount");
+    let _ = taiyaku_read::test_support::epub(top.path(), "Story v01.epub", &["ab", "日本", "😀"]);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("add");
+    scan_root(&conn, &root).expect("scan");
+    crate::derive::derive(&conn).expect("derives");
+    as_counted_before_block_starts(&conn);
+    assert_eq!(member_block_starts(&conn), None);
+
+    let (_, of) = scanned_reading(&conn, &root);
+    crate::derive::derive(&conn).expect("derives again");
+
+    assert_eq!(of, Some(1), "the book is counted again");
+    assert_eq!(member_block_starts(&conn), Some(vec![0, 2, 4, 6]));
+}
+
+#[test]
+fn a_recount_keeps_positions_and_finished_states() {
+    let top = crate::tests::tempdir("scan-block-starts-keeps");
+    let _ = taiyaku_read::test_support::epub(top.path(), "Story v01.epub", &["ab", "日本", "😀"]);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("add");
+    scan_root(&conn, &root).expect("scan");
+    crate::derive::derive(&conn).expect("derives");
+    conn.execute(
+        "INSERT INTO user (name, password_hash, role) VALUES ('reader', 'x', 'user')",
+        [],
+    )
+    .expect("a reader");
+    conn.execute(
+        "INSERT INTO progress
+             (user_id, work_id, edition, slot, updated, completed_at, read_count,
+              end_observation, at_sha256, at_nth, at_page, at_half, save_id)
+         SELECT user.id, work.id, 'raw', 2, '2026-01-01T00:00:00Z', '2026-01-02T03:04:05Z', 3,
+                '{\"kind\":\"epub\"}', 'abc', 1, 2, 'left', 'save-1'
+           FROM user, work WHERE user.name = 'reader'",
+        [],
+    )
+    .expect("a finished reading");
+    let kept = |conn: &Connection| -> String {
+        conn.query_row(
+            "SELECT quote(user_id) || quote(work_id) || quote(edition) || quote(slot)
+                    || quote(updated) || quote(completed_at) || quote(read_count)
+                    || quote(end_observation) || quote(at_sha256) || quote(at_nth)
+                    || quote(at_page) || quote(at_half) || quote(save_id)
+               FROM progress",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the reading")
+    };
+    let before = kept(&conn);
+    as_counted_before_block_starts(&conn);
+
+    scan_root(&conn, &root).expect("scan again");
+    crate::derive::derive(&conn).expect("derives again");
+
+    assert_eq!(member_block_starts(&conn), Some(vec![0, 2, 4, 6]));
+    assert_eq!(kept(&conn), before);
 }

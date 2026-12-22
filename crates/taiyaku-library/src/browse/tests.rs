@@ -5056,6 +5056,130 @@ fn a_finished_volume_brings_the_next_into_continue() {
     assert_eq!(card.finished, want.finished, "finished");
 }
 
+/// Continue's part-read card carries its place; the finished volume, in Read,
+/// and the next volume Continue suggests after it carry none. A series
+/// listing, which reads its own positions, sends the same.
+#[test]
+fn home_sends_a_place_for_part_read_works_only() {
+    let s = shelves(&[&[("Series", 1), ("Series", 2), ("Other", 1)]]);
+    let conn = s.library.conn();
+    let (v1, v2, other) = (
+        work_in(&conn, "Series", 1),
+        work_in(&conn, "Series", 2),
+        work_in(&conn, "Other", 1),
+    );
+    position_at(&conn, v1, true, "2026-08-02 09:00:00");
+    position_at(&conn, other, false, "2026-08-02 10:00:00");
+    let part_read = Some(Place {
+        page: 1,
+        percent: 50,
+    });
+    let place_in = |cards: &[WorkCard], work| {
+        cards
+            .iter()
+            .find(|card| card.id == work)
+            .map(|card| card.place)
+    };
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        place_in(&home.continuing, other),
+        Some(part_read),
+        "the part-read volume, on its first of two pages"
+    );
+    assert_eq!(
+        place_in(&home.continuing, v2),
+        Some(None),
+        "the next volume"
+    );
+    assert_eq!(place_in(&home.read, v1), Some(None), "the finished volume");
+
+    let series_of = |title: &str| -> i64 {
+        conn.query_row(
+            "SELECT id FROM series WHERE sort_title = ?1",
+            [title],
+            |row| row.get(0),
+        )
+        .expect("the series")
+    };
+    let listed = |title| {
+        one_series(&conn, &Access::Every, 1, series_of(title), None)
+            .expect("lists the series")
+            .expect("the series is visible")
+            .1
+    };
+    let series = listed("Series");
+    assert_eq!(
+        (place_in(&series, v1), place_in(&series, v2)),
+        (Some(None), Some(None)),
+        "the finished volume and the next, listed in their series"
+    );
+    assert_eq!(
+        place_in(&listed("Other"), other),
+        Some(part_read),
+        "the part-read volume, listed in its series"
+    );
+}
+
+/// A search listing a series and unfiled works hands the unfiled cards their
+/// places as Home does: the part-read hit carries one, the finished hit none.
+#[test]
+fn search_sends_a_place_for_part_read_unfiled_hits_only() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Alpha Shelf');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+         VALUES (1, 'Alpha Shelf', 'romaji', 1);
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+         VALUES (1, 1, 'ck-1', 'alpha-v1', 'Alpha Vol 1', 'ltr', 'raw'),
+                (2, NULL, 'ck-2', 'solo-alpha', 'Alpha Solo', 'ltr', 'raw'),
+                (3, NULL, 'ck-3', 'done-alpha', 'Alpha Done', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'raw', 'Raw'), (2, 2, 'raw', 'Raw'), (3, 3, 'raw', 'Raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/a1.cbz', 'msha-1', 10, 1),
+                (2, 2, 0, '/library/solo.cbz', 'msha-2', 10, 1),
+                (3, 3, 0, '/library/done.cbz', 'msha-3', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+         VALUES (1, 'solo.cbz', 'file', 'zip', 100, 0),
+                (1, 'done.cbz', 'file', 'zip', 100, 0);
+         INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, 2, 'raw', 3, '2026-12-14 10:00:00');",
+    )
+    .expect("seeding");
+    comic_position(&conn, 3, "raw", 9, "2026-12-14 09:00:00");
+
+    let found = search(&conn, &Access::Every, 1, "Alpha", None).expect("searches");
+    assert_eq!(
+        found.series.len(),
+        1,
+        "the fixture: a series hit, so the unfiled cards share its positions"
+    );
+    let mut unfiled: Vec<(&str, bool, Option<Place>)> = found
+        .unfiled
+        .iter()
+        .map(|card| (card.slug.as_str(), card.finished, card.place))
+        .collect();
+    unfiled.sort_by_key(|(slug, ..)| *slug);
+    assert_eq!(
+        unfiled,
+        [
+            ("done-alpha", true, None),
+            (
+                "solo-alpha",
+                false,
+                Some(Place {
+                    page: 4,
+                    percent: 40
+                })
+            ),
+        ],
+        "slot 3 of 10, and the finished volume"
+    );
+}
+
 /// 5 finished and read last, 6 never opened, 7 half-read: the furthest read
 /// is 7, unfinished, so Continue holds 7 and not 6.
 #[test]
