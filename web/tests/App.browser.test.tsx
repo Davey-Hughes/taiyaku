@@ -356,6 +356,23 @@ describe('comic progress follows the presented end', () => {
     })
   }
 
+  /**
+   * Wheels `area` to its end. Chromium stops the first wheel after an area's
+   * content grows, as a page landing makes it, at the end it had before, so a
+   * wheel that falls short is followed by another. None is sent at the end,
+   * where a wheel asks for the next volume.
+   */
+  async function wheelToEnd(area: HTMLElement) {
+    const atEnd = () => area.scrollTop + area.clientHeight === area.scrollHeight
+    for (let turn = 0; turn < 3 && !atEnd(); turn++) {
+      const from = area.scrollTop
+      await wheel(20000)
+      await until(() => area.scrollTop !== from)
+      await scrollFrame()
+    }
+    expect(atEnd()).toBe(true)
+  }
+
   it('observes deliberate hand scroll to the end and saves a partial position when scrolling away', async () => {
     await serveComicArtwork()
     localStorage.setItem(
@@ -584,9 +601,7 @@ describe('comic progress follows the presented end', () => {
 
   it('discards a pending end after a backward wheel and reflow, even if the viewport returns', async () => {
     const { area, end, last } = await pendingScrollEnd(1200)
-    await wheel(20000)
-    await until(() => area.scrollTop + area.clientHeight === area.scrollHeight)
-    await scrollFrame()
+    await wheelToEnd(area)
     expect(end.getBoundingClientRect().top).toBeLessThanOrEqual(
       area.getBoundingClientRect().bottom + 1,
     )

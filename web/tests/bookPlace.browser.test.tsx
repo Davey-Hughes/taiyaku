@@ -3091,15 +3091,64 @@ const progressSent = () =>
     )
 
 /** Report a bundled family completing even if this browser has it warm. */
-function fontCompletes() {
-  const face = [...document.fonts].find((font) =>
-    font.family.includes('Shippori Mincho B1'),
-  )
-  if (!face) throw new Error('no bundled Japanese face')
+function fontCompletes(family = 'Shippori Mincho B1') {
+  const face = [...document.fonts].find((font) => font.family.includes(family))
+  if (!face) throw new Error(`no bundled face of ${family}`)
   document.fonts.dispatchEvent(
     new FontFaceSetLoadEvent('loadingdone', { fontfaces: [face] }),
   )
 }
+
+describe('a font completing in horizontal text, paged', () => {
+  // On both sides is what a book opened with its fonts loading hears, from
+  // `loadingdone` and then from `document.fonts.ready`.
+  it.each([
+    { order: 'ahead of the move', ahead: true, behind: false },
+    { order: 'before the scroll event', ahead: false, behind: true },
+    { order: 'after the scroll event', ahead: false, behind: true },
+    { order: 'on both sides of the move', ahead: true, behind: true },
+  ])(
+    'keeps and saves the page turned when the font completes $order',
+    async ({ order, ahead, behind }) => {
+      const text = textOf(await opened(PHONE, 'ja', 12, { paged: true }, {}))
+      // The face the text is set in: the reader stays put for any other.
+      const family = 'Lora'
+      expect(getComputedStyle(text).fontFamily).toContain(family)
+      const before = placeOf(text)
+      const originalSlot = resumeBlock(text)
+      let turned = before
+      let slot = originalSlot
+      await act(async () => {
+        if (ahead) fontCompletes(family)
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'PageDown',
+            cancelable: true,
+            bubbles: true,
+          }),
+        )
+        turned = placeOf(text)
+        slot = resumeBlock(text)
+        if (order === 'after the scroll event') {
+          text.dispatchEvent(new Event('scroll'))
+        }
+        if (behind) fontCompletes(family)
+      })
+      expect(turned.left).toBeGreaterThan(before.left)
+      expect(slot).not.toBe(originalSlot)
+      await settled()
+      const shown = placeOf(text)
+      await leftAt(originalSlot)
+      const saved = progressSent().map(([, init]) =>
+        JSON.parse(String(init?.body)),
+      )
+      expect({ shown, saved }).toEqual({
+        shown: turned,
+        saved: [expect.objectContaining({ edition: 'ja', slot })],
+      })
+    },
+  )
+})
 
 describe('a font completing in vertical text', () => {
   const openedVertically = (paged = false, pageTransition = 'instant') =>
@@ -3111,13 +3160,20 @@ describe('a font completing in vertical text', () => {
       { writingDirection: 'vertical' },
     )
   it.each([
-    { input: 'PageDown', order: 'before', paged: false },
-    { input: 'PageDown', order: 'after', paged: false },
-    { input: 'a downward wheel', order: 'before', paged: false },
-    { input: 'PageDown', order: 'before', paged: true },
-    { input: 'PageDown', order: 'after', paged: true },
+    { input: 'PageDown', order: 'ahead of the move', paged: false },
+    { input: 'PageDown', order: 'before the scroll event', paged: false },
+    { input: 'PageDown', order: 'after the scroll event', paged: false },
+    { input: 'a downward wheel', order: 'ahead of the move', paged: false },
+    {
+      input: 'a downward wheel',
+      order: 'before the scroll event',
+      paged: false,
+    },
+    { input: 'PageDown', order: 'ahead of the move', paged: true },
+    { input: 'PageDown', order: 'before the scroll event', paged: true },
+    { input: 'PageDown', order: 'after the scroll event', paged: true },
   ])(
-    'keeps and saves $input when the font completes $order the scroll event, paged=$paged',
+    'keeps and saves $input when the font completes $order, paged=$paged',
     async ({ input, order, paged }) => {
       const text = textOf(await openedVertically(paged))
       const before = placeOf(text)
@@ -3125,6 +3181,9 @@ describe('a font completing in vertical text', () => {
       let turned = before
       let slot = originalSlot
       await act(async () => {
+        // The move then comes in the same task, before React would draw an
+        // update the notification left for its next render.
+        if (order === 'ahead of the move') fontCompletes()
         if (input === 'PageDown') {
           window.dispatchEvent(
             new KeyboardEvent('keydown', {
@@ -3142,8 +3201,10 @@ describe('a font completing in vertical text', () => {
         slot = resumeBlock(text)
         // Deliver the notification in the same task as the turn, on either
         // side of the scroll event and before a progress frame can run.
-        if (order === 'after') text.dispatchEvent(new Event('scroll'))
-        fontCompletes()
+        if (order === 'after the scroll event') {
+          text.dispatchEvent(new Event('scroll'))
+        }
+        if (order !== 'ahead of the move') fontCompletes()
       })
       if (paged) expect(turned.top).toBeGreaterThan(before.top)
       else expect(turned.left).toBeLessThan(before.left)

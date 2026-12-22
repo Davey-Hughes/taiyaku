@@ -27,7 +27,7 @@ import { lengthOf } from './support/length'
 import { mount, rerender } from './support/mount'
 import { coarseRulesOn } from './support/pointer'
 import { rootFontAt } from './support/rootFont'
-import { watchDrawn } from './support/wait'
+import { holdTheClock, pass, watchDrawn } from './support/wait'
 
 /**
  * The report a save's re-derive draws on the Rules screen. `ScanReport`'s
@@ -1544,6 +1544,8 @@ describe('the Rules screen’s held controls, in a real browser', () => {
     files.items.add(
       new File(['[]'], 'rules.json', { type: 'application/json' }),
     )
+    // The key's trip through the runner can outlast the wait's delay.
+    holdTheClock()
     await act(async () => {
       input.files = files.files
       input.dispatchEvent(new Event('change', { bubbles: true }))
@@ -1557,7 +1559,9 @@ describe('the Rules screen’s held controls, in a real browser', () => {
     expect(picker).toHaveBeenCalledTimes(1)
     expect(host.querySelector('p.refused')).toBeNull()
     expect(document.activeElement).toBe(importButton)
-    await settle(WAIT_DRAWN_AFTER_MS + 100)
+    pass(WAIT_DRAWN_AFTER_MS)
+    vi.useRealTimers()
+    await settle()
     expect(rulesApi.importRules).toHaveBeenCalledTimes(1)
     expect(document.activeElement).toBe(importButton)
     expect([importButton.textContent, holdOf(importButton)]).toEqual([

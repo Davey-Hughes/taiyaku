@@ -356,6 +356,26 @@ const apart = (one: Box, other: Box) =>
 const reseatOf = (tile: Element) =>
   contentOf(tile).getAnimations().find(scripted)
 
+/**
+ * Holds each glide in `list` where it stands, and gives what lets them run on
+ * from there. A press through the test runner is a round trip that can outlast
+ * a glide (`docs/notes.md`, "O348: the glide-after-a-scroll case's second
+ * change, mid-glide"), so a case that presses mid-glide holds the glides for
+ * the trip and lets them go as the press lands.
+ */
+function holdGlides(list: Element): () => void {
+  const held = [...list.children].flatMap((tile) => reseatOf(tile) ?? [])
+  for (const glide of held) glide.pause()
+  return () => {
+    // By its start time, as `reseat.ts` starts one: `play()` would leave it
+    // where it is until the browser is next ready.
+    const now = frameTime()
+    for (const glide of held) {
+      glide.startTime = now - Number(glide.currentTime)
+    }
+  }
+}
+
 /** A transform's matrix, `none` as the identity. */
 const matrixOf = (transform: string) =>
   new DOMMatrixReadOnly(transform === 'none' ? undefined : transform)
@@ -793,11 +813,13 @@ describe('a glide ends clean', () => {
     const pressedMoving: boolean[] = []
     const drive = async ({ list }: Drawn) => {
       await dragging([[edge - 10, edge - 6, edge - 2, edge + 2]])
+      const letGo = holdGlides(list)
       const chip = page.getByRole('button', { name: 'Multi-edition' })
       chip.element().addEventListener(
         'click',
         () => {
           pressedMoving.push([...list.children].some((tile) => reseatOf(tile)))
+          letGo()
         },
         { once: true },
       )
@@ -1002,6 +1024,7 @@ describe('a glide and the pages around it', () => {
     await act(async () => {
       await dragged([{ width: edge - 4 }, { width: edge + 2 }])
     })
+    const letGo = holdGlides(grid)
     // A cover on screen that glides, a short way, so it stays under the
     // pointer from its press to its release.
     const tile = [...grid.children].find((each) => {
@@ -1020,6 +1043,7 @@ describe('a glide and the pages around it', () => {
     const pressedMoving: boolean[] = []
     link.addEventListener('click', () => {
       pressedMoving.push(reseatOf(tile) !== undefined)
+      letGo()
     })
     const { left, top, width, height } = link.getBoundingClientRect()
     await outsideAct(async () => {
@@ -1249,6 +1273,10 @@ describe('what snaps', () => {
         await act(async () => {
           await dragged([{ width: edge - 4 }, { width: edge + 2 }])
         })
+        page
+          .getByRole('button', { name: 'Multi-edition' })
+          .element()
+          .addEventListener('click', holdGlides(list), { once: true })
       } else {
         // Sized as React draws the filtered list, before the next frame,
         // which then lays both.
