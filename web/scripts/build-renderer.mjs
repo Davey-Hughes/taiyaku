@@ -155,7 +155,7 @@ function routeCss(manifest, entry, linked) {
 /**
  * @param {string} clientDir
  * @param {string} rendererDir
- * @param {Pick<import('vite').UserConfig, 'resolve' | 'plugins'>} [options]
+ * @param {Pick<import('vite').UserConfig, 'resolve' | 'plugins' | 'logLevel'>} [options]
  */
 export async function buildRenderer(clientDir, rendererDir, options) {
   // Invalidate any old pair before a rebuild that could fail partway through.

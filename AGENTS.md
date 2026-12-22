@@ -44,6 +44,8 @@ comes next. This file adds the conventions and traps they leave out.
 - In a second worktree, copy `web/node_modules` rather than symlinking it:
   the fonts and licence texts resolve inside it, and Vite will not serve
   them through a link.
+- Serve a branch for someone to try with `scripts/try-server.mjs`, and stop it
+  by the pid it prints ([web/README.md](web/README.md#trying-a-branch-on-a-server)).
 - Before trusting a new test, apply the defect it names by hand and watch it
   fail (docs/ci.md, "Hand-mutation, and the two ways it lies").
 - `scripts/mutants.sh --since main` mutation-tests the branch and is not a
