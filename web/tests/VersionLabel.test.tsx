@@ -191,3 +191,42 @@ describe('the version label', () => {
     },
   )
 })
+
+describe('the version label on a try server', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_TAIYAKU_TRY', 'library-groups')
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it.each([
+    {
+      build: 'a build with a commit',
+      answer: ABOUT,
+      text: 'library-groups · 5ee5159',
+      name: 'About, library-groups, build 5ee5159',
+    },
+    {
+      build: 'a build with uncommitted changes',
+      answer: DIRTY_BUILD,
+      text: 'library-groups · 5ee5159*',
+      name: 'About, library-groups, build 5ee5159, with uncommitted changes',
+    },
+    {
+      build: 'a build with no commit',
+      answer: UNKNOWN_BUILD,
+      text: 'library-groups · unknown build',
+      name: 'About, library-groups, unknown build',
+    },
+  ])(
+    'puts the server’s name before $build, in the text and in the link’s name',
+    async ({ answer, text, name }) => {
+      vi.mocked(aboutApi.about).mockResolvedValue(answer)
+      const link = linkIn(await shellAt('/'))
+      expect(link.textContent).toBe(text)
+      expect(link.getAttribute('aria-label')).toBe(name)
+    },
+  )
+})

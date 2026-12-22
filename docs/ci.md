@@ -9,7 +9,7 @@ to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
 | --- | ---- |
 | `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs` — see "What a pull request runs" and "The comment guard" |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
-| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the commit-message script's tests |
+| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the commit-message script and of the try server and its proxy |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
@@ -23,11 +23,11 @@ exported before the script runs, both sides are what `taiyaku-serve`'s build
 script read from git: HEAD, with `dirty` true when tracked files differed from
 it, or `null` and `false` where it read no commit.
 
-The `test` job installs node for its three node steps: the per-file floor, the
-test count and the commit-message script's tests. `rust:1-trixie` carries none, and the
-per-file floor is a node script because it is the *same*
-script the `web` job runs — see "The other half" below for why one file rather
-than two.
+The `test` job installs node for its four node steps: the per-file floor, the
+test count, the commit-message script's tests and the tests of the try server and
+its proxy. `rust:1-trixie` carries none, and the per-file floor is a node script
+because it is the *same* script the `web` job runs — see "The other half" below
+for why one file rather than two.
 
 The `wasm` job is the one worth keeping even when it feels redundant. The design
 depends on the core being shareable between the browser reader and a future

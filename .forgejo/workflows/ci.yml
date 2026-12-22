@@ -449,6 +449,11 @@ jobs:
       # network. Mirrored in scripts/check-all.sh.
       - name: Test the commit-message script
         run: node --test scripts/forge-commit-message.test.mjs
+      # A developer's tool that no other workflow or image runs. Node and `ps`
+      # alone: the tests stand in for the server and for tailscale, and reach no
+      # network. Mirrored in scripts/check-all.sh.
+      - name: Test the try server and its proxy
+        run: node --test scripts/try-proxy.test.mjs scripts/try-server.test.mjs
 
   # The jobs above turn every feature on, so this is the one that builds and
   # tests what a plain `cargo build` makes: no RAR or PDF backend, where

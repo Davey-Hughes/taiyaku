@@ -111,6 +111,65 @@ See `docs/notes.md`, "Spec A2's measurements".
 The session cookie carries no `Secure` here, correctly: nothing configures
 `--trusted-proxy`, so it has to survive a plain-HTTP hop to `localhost`.
 
+## Trying a branch on a server
+
+`scripts/try-server.mjs` serves the branch of the worktree it is in, on a copy
+of a library. Several can run at once, one for each branch, and none asks for a
+password. The tab and the build's label carry the branch's name. From the
+repository root:
+
+```sh
+export TAIYAKU_TRY_DB=/path/to/library.db   # or --db FILE on each run
+scripts/try-server.mjs                      # the branch's name; stop it with Ctrl-C
+scripts/try-server.mjs other-name           # another name, with a copy of its own
+scripts/try-server.mjs --fresh              # a new copy of the library
+scripts/try-server.mjs --login              # with the sign-in screen
+scripts/try-server.mjs -- --log-requests requests.jsonl   # flags for `taiyaku serve`
+```
+
+It needs `web/node_modules`, and `wasm-pack` when the browser's WASM module has
+to be built. It builds the server and the web app, then prints the address on
+the tailnet, the address on this machine, the account, and the pid to stop it by.
+It also stops on a `kill` of that pid, and takes its port off the tailnet either
+way. With no working `tailscale` it says so and serves this machine only. A name
+keeps its port, from 4500 to 4899, unless something else has it. Run the command
+again after a change: nothing reloads by itself. The server gets none of the
+shell's `TAIYAKU_*` variables, so such settings go after `--` as flags, except
+`TAIYAKU_SSR`, which has no flag and cannot be set here.
+
+- **The library must be one no server has open.** It is copied as a file, and a
+  copy taken while a server writes to it can be broken.
+- **The copy is kept between runs**, in `taiyaku-try/<name>` under
+  `$XDG_CACHE_HOME` or `~/.cache`, so what was tried is still there. `--fresh`
+  takes a new one. Use it too when an older branch cannot read the copy, or when
+  the account's password was changed. Delete that directory once the branch is
+  finished with: it holds a server binary, a library copy and a page cache.
+- **The library's directories are the real ones.** In a new copy each is paused
+  and none keeps documents, and no account may write `ComicInfo.xml` into
+  archives. What is done in a try server can still change the real files, and the
+  library that was copied does not know of it:
+  - Correcting an alignment rewrites the work's `taiyaku.json`, if it has one.
+  - A change to what a work holds, by an edit, a rule or a match, can rename the
+    document it already has in `.taiyaku`.
+  - Scan still reaches a paused directory, and the administrator can turn
+    scanning, documents and writing `ComicInfo.xml` back on.
+  - Adding a new directory puts a short-lived file in it and leaves it unpaused.
+  - `--stump-url` with `--stump-key` after `--` makes the server write a
+    `*.stump.json` beside a work's `taiyaku.json`, from the start on.
+
+  To be safe from all of it, copy a library whose directories are on a read-only
+  mount.
+- **RAR and PDF files do not open**, because the server is a plain `cargo build`
+  ([Building with RAR and PDF](../docs/guide/files.md#building-with-rar-and-pdf)).
+- **Anyone on the tailnet is signed in**, as the library's first administrator.
+  Signing out lasts until the next load. With `--login` that account's password
+  is `pw`, and two servers open with `--login` sign each other out.
+- **A load right after visiting another try server can skip the server-rendered
+  page**, because the browser shares the `taiyaku_display` cookie between them.
+  Try that page with one server open.
+- **A branch from before this command** has neither it nor the name in the tab.
+  Rebase it first.
+
 ## The WASM dependency
 
 `taiyaku-wasm` is a `link:` dependency on `../crates/taiyaku-wasm/pkg`, which

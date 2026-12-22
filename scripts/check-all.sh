@@ -474,6 +474,15 @@ else
   run node --test scripts/forge-commit-message.test.mjs
 fi
 
+# --- the tests of the try server and its proxy ---
+# A step of CI's `test` job, mirrored here. Node and `ps` alone, stand-ins for the server and for
+# tailscale, so it needs none of the coverage tools and reaches no network.
+if ! command -v node >/dev/null 2>&1; then
+  note_skip "the tests of the try server and its proxy (node not on PATH)"
+else
+  run node --test scripts/try-proxy.test.mjs scripts/try-server.test.mjs
+fi
+
 # --- the tests of the script that picks a pull request's jobs ---
 # A step of CI's `changes` job, mirrored here. This script runs every job itself, whatever changed.
 if ! command -v node >/dev/null 2>&1; then
