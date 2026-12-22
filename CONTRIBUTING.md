@@ -7,25 +7,36 @@ request**. `main` is protected: it does not accept a direct push, so the PR is
 the only way in.
 
     git switch -c my-change
-    scripts/check-all.sh                # the local mirror of CI — all five jobs
-    scripts/check-all.sh --no-wasm      # same, skipping the wasm job
-    scripts/check-all.sh --no-web       # same, skipping the web job
-    scripts/check-all.sh --corpus-debug # corpus checks in debug, for overflow checks
+    scripts/check-all.sh --local-only   # what CI cannot run, and the quick checks
     git push -u origin my-change
     gt pr create                    # or open it in the web UI, then once CI is green:
     forge-merge <N>
 
-Run `scripts/check-all.sh` before pushing anyway, even though CI runs the same
-five jobs on the PR, less any that read nothing it changes (`docs/ci.md`, "What
-a pull request runs"). It is the same gate several minutes earlier, and it is
-the reason a red PR is unusual rather than routine. It prints what it did
-**not** measure as its last line rather than a bare `all green`, so a skipped
-corpus, a missing `wasm-pack` or an absent `web/node_modules` is stated rather
-than assumed away. The gate needs development files for libarchive and dav1d 1.3.0 or newer
+Run `scripts/check-all.sh --local-only` before pushing. It runs what CI cannot:
+the web browser tests, the corpus checks, and a check for Rust sources that
+`.gitignore` hides. It adds the quick checks: formatting, the comment guard, the
+names-and-paths check, the lockfile, and web's lint and typecheck, with the wasm
+package rebuilt for the typecheck to read. Clippy, the test suites and coverage
+are left to the PR's five CI jobs, less any that read nothing it changes. They are required checks, so a failure there
+holds the merge. Run the tests for what you change while you work on it. See
+`docs/ci.md`, "What to run before a push".
+
+The full run mirrors all five CI jobs, for when waiting on CI would be slower:
+
+    scripts/check-all.sh                # all five jobs, and everything above
+    scripts/check-all.sh --no-wasm      # same, skipping the wasm job
+    scripts/check-all.sh --no-web       # same, skipping the web job
+    scripts/check-all.sh --corpus-debug # corpus checks in debug, for overflow checks
+
+The same three options work with `--local-only`. Either mode ends
+by listing what it did **not** measure, so a skipped corpus, a missing
+`wasm-pack` or an absent `web/node_modules` is stated rather than assumed away,
+and only the full run says `all green`. The full run, and `--local-only` with a
+corpus, need development files for libarchive and dav1d 1.3.0 or newer
 (`libarchive-dev`, `libdav1d-dev`, and `pkg-config` on Debian and Ubuntu;
-`libarchive`, `dav1d`, and `pkgconf` on Arch; `dav1d` on Homebrew), because it
-builds with every feature on, RAR and AVIF custom cover support among them, and
-it stops first if either prerequisite is unmet; a plain `cargo build` does
+`libarchive`, `dav1d`, and `pkgconf` on Arch; `dav1d` on Homebrew), because they
+build with every feature on, RAR and AVIF custom cover support among them, and
+they stop first if either prerequisite is unmet; a plain `cargo build` does
 not need them.
 
 The lockfile check is mirrored too: `pnpm -C web install --frozen-lockfile
