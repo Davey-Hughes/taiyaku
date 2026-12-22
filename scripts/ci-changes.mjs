@@ -21,6 +21,9 @@ const RULES = [
   { pattern: /^clients\/ios\/Resources\/AppIcon\//, rust: false, web: true },
   { pattern: /^clients\/ios\//, rust: false, web: false },
   { pattern: /^\.forgejo\/workflows\/ios\.yml$/, rust: false, web: false },
+  // The `names-and-paths` workflow runs these scripts' tests itself, on every pull request.
+  { pattern: /^\.forgejo\/workflows\/names-and-paths\.yml$/, rust: false, web: false },
+  { pattern: /^scripts\/(check-names-and-paths|name-(entities|list|match))(\.test)?\.mjs$/, rust: false, web: false },
   { pattern: /^web\/public\/theme\.js$/, rust: true, web: true },
   { pattern: /^web\//, rust: false, web: true },
   { pattern: /^(crates|\.cargo)\//, rust: true, web: false },
