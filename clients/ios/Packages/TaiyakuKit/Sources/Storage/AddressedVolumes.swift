@@ -598,6 +598,20 @@ extension Database {
             sql: "UPDATE volumes SET seriesID = :new WHERE seriesID = :old",
             arguments: ["old": oldID, "new": newID]
         )
+        // Copy memberships before deleting `oldID` so ON DELETE CASCADE cannot drop them on merge.
+        try execute(
+            sql: """
+            INSERT OR IGNORE INTO opds_library_series (libraryID, seriesID, sourceID)
+            SELECT libraryID, :new, sourceID
+            FROM opds_library_series
+            WHERE seriesID = :old
+            """,
+            arguments: ["old": oldID, "new": newID]
+        )
+        try execute(
+            sql: "DELETE FROM opds_library_series WHERE seriesID = :old",
+            arguments: ["old": oldID]
+        )
         try execute(
             sql: "DELETE FROM series WHERE id = :old",
             arguments: ["old": oldID]

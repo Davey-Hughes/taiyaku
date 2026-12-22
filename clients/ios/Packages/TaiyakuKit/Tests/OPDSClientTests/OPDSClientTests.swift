@@ -2795,6 +2795,1477 @@ struct OPDSClientTests {
         #expect(!pool.hasCookies(for: feedURL, authHeader: auth))
     }
 
+    // MARK: - OPDS Library Discovery, Per-Library Crawl & Facet Skipping
+
+    @Test func testKomgaOPDS2DiscoversLibrariesAndSkipsPublisherFacetsAndGlobalBrowse() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Komga" },
+          "links": [
+            { "rel": "self", "href": "/opds/v2/catalog", "type": "application/opds+json" },
+            { "rel": "start", "href": "/opds/v2/catalog", "type": "application/opds+json" }
+          ],
+          "navigation": [
+            { "title": "Recommended", "href": "/opds/v2/catalog", "type": "application/opds+json" },
+            { "title": "Browse", "href": "/opds/v2/libraries/browse", "type": "application/opds+json" },
+            { "title": "Collections", "href": "/opds/v2/collections", "type": "application/opds+json" },
+            { "title": "Read lists", "href": "/opds/v2/readlists", "type": "application/opds+json" }
+          ],
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Comics", "href": "/opds/v2/libraries/0000000COMICS", "type": "application/opds+json" },
+                { "title": "Manga", "href": "/opds/v2/libraries/00000000MANGA", "type": "application/opds+json" }
+              ]
+            },
+            {
+              "metadata": { "title": "Keep Reading", "numberOfItems": 1 },
+              "links": [{ "rel": "self", "href": "/opds/v2/keep-reading", "type": "application/opds+json" }],
+              "publications": [
+                {
+                  "metadata": {
+                    "identifier": "komga-c1-1",
+                    "title": "Saga Vol. 1",
+                    "belongsTo": { "series": { "name": "Saga", "identifier": "series-saga", "position": 1 } }
+                  },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/saga-1.cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            },
+            {
+              "metadata": { "title": "Latest Books", "numberOfItems": 1 },
+              "links": [{ "rel": "self", "href": "/opds/v2/books/latest", "type": "application/opds+json" }],
+              "publications": []
+            },
+            {
+              "metadata": { "title": "Latest Series", "numberOfItems": 1 },
+              "links": [{ "rel": "self", "href": "/opds/v2/series/latest", "type": "application/opds+json" }],
+              "navigation": []
+            }
+          ]
+        }
+        """
+
+        let comicsLibraryJSON = """
+        {
+          "metadata": { "title": "Comics" },
+          "navigation": [
+            { "title": "Recommended", "href": "/opds/v2/libraries/0000000COMICS", "type": "application/opds+json" },
+            { "title": "Browse", "href": "/opds/v2/libraries/0000000COMICS/browse", "type": "application/opds+json" },
+            { "title": "Collections", "href": "/opds/v2/libraries/0000000COMICS/collections", "type": "application/opds+json" },
+            { "title": "Read lists", "href": "/opds/v2/libraries/0000000COMICS/readlists", "type": "application/opds+json" }
+          ]
+        }
+        """
+
+        let comicsBrowsePage0JSON = """
+        {
+          "metadata": { "title": "Comics Browse" },
+          "links": [
+            { "rel": "self", "href": "/opds/v2/libraries/0000000COMICS/browse", "type": "application/opds+json" },
+            { "rel": "next", "href": "/opds/v2/libraries/0000000COMICS/browse?page=1", "type": "application/opds+json" }
+          ],
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 2 },
+              "navigation": [
+                { "title": "Saga", "href": "/opds/v2/series/series-saga", "type": "application/opds+json" }
+              ]
+            },
+            {
+              "metadata": { "title": "Publisher" },
+              "navigation": [
+                { "title": "Image Comics", "href": "/opds/v2/libraries/0000000COMICS/browse?publisher=Image+Comics", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let comicsBrowsePage1JSON = """
+        {
+          "metadata": { "title": "Comics Browse" },
+          "links": [
+            { "rel": "self", "href": "/opds/v2/libraries/0000000COMICS/browse?page=1", "type": "application/opds+json" }
+          ],
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 2 },
+              "navigation": [
+                { "title": "Hellboy", "href": "/opds/v2/series/series-hellboy", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let mangaLibraryJSON = """
+        {
+          "metadata": { "title": "Manga" },
+          "navigation": [
+            { "title": "Recommended", "href": "/opds/v2/libraries/00000000MANGA", "type": "application/opds+json" },
+            { "title": "Browse", "href": "/opds/v2/libraries/00000000MANGA/browse", "type": "application/opds+json" }
+          ]
+        }
+        """
+
+        let mangaBrowseJSON = """
+        {
+          "metadata": { "title": "Manga Browse" },
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 1 },
+              "navigation": [
+                { "title": "Yotsuba&!", "href": "/opds/v2/series/series-yotsuba", "type": "application/opds+json" }
+              ]
+            },
+            {
+              "metadata": { "title": "Publisher" },
+              "navigation": [
+                { "title": "Yen Press", "href": "/opds/v2/libraries/00000000MANGA/browse?publisher=Yen+Press", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+
+        @Sendable func seriesJSON(seriesID: String, seriesName: String, bookID: String, bookTitle: String) -> String {
+            """
+            {
+              "metadata": { "title": "\(seriesName)" },
+              "publications": [
+                {
+                  "metadata": {
+                    "identifier": "\(bookID)",
+                    "title": "\(bookTitle)",
+                    "belongsTo": { "series": { "name": "\(seriesName)", "identifier": "\(seriesID)", "position": 1 } }
+                  },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/\(bookID).cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            }
+            """
+        }
+
+        let requestedURLs = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            requestedURLs.modify { $0.append(pathAndQuery) }
+            let body: String
+            switch pathAndQuery {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/libraries/0000000COMICS": body = comicsLibraryJSON
+            case "/opds/v2/libraries/0000000COMICS/browse": body = comicsBrowsePage0JSON
+            case "/opds/v2/libraries/0000000COMICS/browse?page=1": body = comicsBrowsePage1JSON
+            case "/opds/v2/libraries/00000000MANGA": body = mangaLibraryJSON
+            case "/opds/v2/libraries/00000000MANGA/browse": body = mangaBrowseJSON
+            case "/opds/v2/series/series-saga":
+                body = seriesJSON(seriesID: "series-saga", seriesName: "Saga", bookID: "komga-c1-1", bookTitle: "Saga Vol. 1")
+            case "/opds/v2/series/series-hellboy":
+                body = seriesJSON(seriesID: "series-hellboy", seriesName: "Hellboy", bookID: "komga-c2-1", bookTitle: "Hellboy Vol. 1")
+            case "/opds/v2/series/series-yotsuba":
+                body = seriesJSON(seriesID: "series-yotsuba", seriesName: "Yotsuba&!", bookID: "komga-m1-1", bookTitle: "Yotsuba&! Vol. 1")
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "komga",
+            authHeader: nil
+        )
+
+        #expect(index.isComplete)
+        #expect(index.libraries == [
+            OPDSLibrary(sourceID: "komga", remoteKey: "0000000COMICS", name: "Comics", sortOrder: 0),
+            OPDSLibrary(sourceID: "komga", remoteKey: "00000000MANGA", name: "Manga", sortOrder: 1),
+        ])
+        let comicsID = OPDSLibrary.makeID(sourceID: "komga", remoteKey: "0000000COMICS")
+        let mangaID = OPDSLibrary.makeID(sourceID: "komga", remoteKey: "00000000MANGA")
+        #expect(index.seriesLibraryIDs["komga:series:series-saga"] == [comicsID])
+        #expect(index.seriesLibraryIDs["komga:series:series-hellboy"] == [comicsID])
+        #expect(index.seriesLibraryIDs["komga:series:series-yotsuba"] == [mangaID])
+
+        let requested = requestedURLs.get()
+        #expect(!requested.contains { $0.contains("publisher=") })
+        #expect(!requested.contains("/opds/v2/libraries/browse"))
+        #expect(!requested.contains { $0.contains("collections") || $0.contains("readlists") || $0.contains("keep-reading") || $0.contains("latest") })
+    }
+
+    @Test func testSharedSeriesAcrossTwoLibrariesFetchedOnceAndRecordsBothMemberships() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Komga" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Library A", "href": "/opds/v2/libraries/lib-a", "type": "application/opds+json" },
+                { "title": "Library B", "href": "/opds/v2/libraries/lib-b", "type": "application/opds+json" }
+              ]
+            },
+            {
+              "metadata": { "title": "Keep Reading" },
+              "publications": [
+                {
+                  "metadata": {
+                    "identifier": "only-a-book",
+                    "title": "Only A Vol. 1",
+                    "belongsTo": { "series": { "name": "Only A", "identifier": "only-a", "position": 1 } }
+                  },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/only-a.cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let libAJSON = """
+        {
+          "metadata": { "title": "Library A" },
+          "navigation": [
+            { "title": "Browse", "href": "/opds/v2/libraries/lib-a/browse", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let libABrowseJSON = """
+        {
+          "metadata": { "title": "Browse" },
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 2 },
+              "navigation": [
+                { "title": "Shared Series", "href": "/opds/v2/series/shared", "type": "application/opds+json" },
+                { "title": "Only A", "href": "/opds/v2/series/only-a", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let libBJSON = """
+        {
+          "metadata": { "title": "Library B" },
+          "navigation": [
+            { "title": "Browse", "href": "/opds/v2/libraries/lib-b/browse", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let libBBrowseJSON = """
+        {
+          "metadata": { "title": "Browse" },
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 1 },
+              "navigation": [
+                { "title": "Shared Series", "href": "/opds/v2/series/shared", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let sharedPage1JSON = """
+        {
+          "metadata": { "title": "Shared Series" },
+          "links": [{ "rel": "next", "href": "/opds/v2/series/shared?page=2", "type": "application/opds+json" }],
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "shared-1",
+                "title": "Shared Vol. 1",
+                "belongsTo": { "series": { "name": "Shared Series", "identifier": "shared", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let sharedPage2JSON = """
+        {
+          "metadata": { "title": "Shared Series" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "shared-2",
+                "title": "Shared Page 2 Vol. 1",
+                "belongsTo": { "series": { "name": "Shared Page 2", "identifier": "shared-page2", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-2.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let onlyAJSON = """
+        {
+          "metadata": { "title": "Only A" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "only-a-book",
+                "title": "Only A Vol. 1",
+                "belongsTo": { "series": { "name": "Only A", "identifier": "only-a", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/only-a.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            requested.modify { $0.append(pathAndQuery) }
+            let body: String
+            switch pathAndQuery {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/libraries/lib-a": body = libAJSON
+            case "/opds/v2/libraries/lib-a/browse": body = libABrowseJSON
+            case "/opds/v2/libraries/lib-b": body = libBJSON
+            case "/opds/v2/libraries/lib-b/browse": body = libBBrowseJSON
+            case "/opds/v2/series/shared": body = sharedPage1JSON
+            case "/opds/v2/series/shared?page=2": body = sharedPage2JSON
+            case "/opds/v2/series/only-a": body = onlyAJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "komga",
+            authHeader: nil
+        )
+
+        #expect(index.isComplete)
+        #expect(requested.get().filter { $0 == "/opds/v2/series/shared" }.count == 1)
+        #expect(requested.get().filter { $0 == "/opds/v2/series/shared?page=2" }.count == 1)
+        let libAID = OPDSLibrary.makeID(sourceID: "komga", remoteKey: "lib-a")
+        let libBID = OPDSLibrary.makeID(sourceID: "komga", remoteKey: "lib-b")
+        #expect(index.seriesLibraryIDs["komga:series:shared"] == [libAID, libBID])
+        #expect(index.seriesLibraryIDs["komga:series:shared-page2"] == [libAID, libBID])
+        #expect(index.seriesLibraryIDs["komga:series:only-a"] == [libAID])
+        #expect(index.volumes.count == 3)
+    }
+
+    @Test func testStumpOPDS2DiscoversLibrariesViaAllSeriesAndSkipsPreviewGroups() async throws {
+        let mangaUUID = "11111111-0000-4000-8000-000000000001"
+        let comicsUUID = "11111111-0000-4000-8000-000000000002"
+        let rootJSON = """
+        {
+          "metadata": { "title": "Stump" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Manga", "href": "/opds/v2.0/libraries/\(mangaUUID)", "type": "application/opds+json" },
+                { "title": "Comics", "href": "/opds/v2.0/libraries/\(comicsUUID)", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+
+        @Sendable func stumpLibraryJSON(name: String, uuid: String) -> String {
+            """
+            {
+              "metadata": { "title": "\(name)" },
+              "navigation": [
+                { "title": "All Series", "href": "/opds/v2.0/libraries/\(uuid)/series", "type": "application/opds+json" }
+              ],
+              "groups": [
+                {
+                  "metadata": { "title": "Library Books - All", "numberOfItems": 10 },
+                  "links": [{ "rel": "self", "href": "/opds/v2.0/libraries/\(uuid)/books", "type": "application/opds+json" }],
+                  "publications": []
+                },
+                {
+                  "metadata": { "title": "Library Books - Latest", "numberOfItems": 10 },
+                  "links": [{ "rel": "self", "href": "/opds/v2.0/libraries/\(uuid)/books/latest", "type": "application/opds+json" }],
+                  "publications": []
+                },
+                {
+                  "metadata": { "title": "Library Series", "numberOfItems": 10 },
+                  "links": [{ "rel": "self", "href": "/opds/v2.0/libraries/\(uuid)/series/preview", "type": "application/opds+json" }],
+                  "navigation": []
+                }
+              ]
+            }
+            """
+        }
+
+        let mangaSeriesList = """
+        {
+          "metadata": { "title": "All Series" },
+          "navigation": [
+            { "title": "Akira", "href": "/opds/v2.0/series/akira", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let comicsSeriesList = """
+        {
+          "metadata": { "title": "All Series" },
+          "navigation": [
+            { "title": "Watchmen", "href": "/opds/v2.0/series/watchmen", "type": "application/opds+json" }
+          ]
+        }
+        """
+        @Sendable func seriesFeed(id: String, title: String) -> String {
+            """
+            {
+              "metadata": { "title": "\(title)" },
+              "publications": [
+                {
+                  "metadata": {
+                    "identifier": "\(id)-1",
+                    "title": "\(title) Vol. 1",
+                    "belongsTo": { "series": { "name": "\(title)", "identifier": "\(id)", "position": 1 } }
+                  },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/\(id)-1.cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            }
+            """
+        }
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requested.modify { $0.append(url.path) }
+            let body: String
+            switch url.path {
+            case "/opds/v2.0/catalog": body = rootJSON
+            case "/opds/v2.0/libraries/\(mangaUUID)": body = stumpLibraryJSON(name: "Manga", uuid: mangaUUID)
+            case "/opds/v2.0/libraries/\(comicsUUID)": body = stumpLibraryJSON(name: "Comics", uuid: comicsUUID)
+            case "/opds/v2.0/libraries/\(mangaUUID)/series": body = mangaSeriesList
+            case "/opds/v2.0/libraries/\(comicsUUID)/series": body = comicsSeriesList
+            case "/opds/v2.0/series/akira": body = seriesFeed(id: "akira", title: "Akira")
+            case "/opds/v2.0/series/watchmen": body = seriesFeed(id: "watchmen", title: "Watchmen")
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2.0/catalog")!,
+            sourceID: "stump2",
+            authHeader: nil
+        )
+
+        #expect(index.isComplete)
+        #expect(index.libraries == [
+            OPDSLibrary(sourceID: "stump2", remoteKey: mangaUUID, name: "Manga", sortOrder: 0),
+            OPDSLibrary(sourceID: "stump2", remoteKey: comicsUUID, name: "Comics", sortOrder: 1),
+        ])
+        let mangaID = OPDSLibrary.makeID(sourceID: "stump2", remoteKey: mangaUUID)
+        let comicsID = OPDSLibrary.makeID(sourceID: "stump2", remoteKey: comicsUUID)
+        #expect(index.seriesLibraryIDs["stump2:series:akira"] == [mangaID])
+        #expect(index.seriesLibraryIDs["stump2:series:watchmen"] == [comicsID])
+        let paths = requested.get()
+        #expect(!paths.contains { $0.contains("/books") || $0.contains("/preview") })
+    }
+
+    @Test func testStumpAndKavitaOPDS12PreferLibrariesAndSkipAllBooks() async throws {
+        let rootXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:stump:catalog</id>
+          <title>Stump</title>
+          <entry>
+            <id>allSeries</id>
+            <title>All series</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="/opds/v1.2/series"/>
+          </entry>
+          <entry>
+            <id>allLibraries</id>
+            <title>All libraries</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="/opds/v1.2/libraries"/>
+          </entry>
+        </feed>
+        """
+        let librariesXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:stump:libraries</id>
+          <title>All libraries</title>
+          <entry>
+            <id>lib-1</id>
+            <title>Comics</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="/opds/v1.2/libraries/1"/>
+          </entry>
+          <entry>
+            <id>lib-2</id>
+            <title>Manga</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="/opds/v1.2/libraries/2"/>
+          </entry>
+        </feed>
+        """
+        @Sendable func libraryXML(id: String, name: String, seriesID: String, seriesTitle: String) -> String {
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <id>urn:stump:lib:\(id)</id>
+              <title>\(name)</title>
+              <entry>
+                <id>allBooks</id>
+                <title>All books</title>
+                <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="/opds/v1.2/libraries/\(id)/books"/>
+              </entry>
+              <entry>
+                <id>\(seriesID)</id>
+                <title>\(seriesTitle)</title>
+                <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="/opds/v1.2/series/\(seriesID)"/>
+              </entry>
+            </feed>
+            """
+        }
+        @Sendable func seriesXML(id: String, title: String) -> String {
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <id>urn:stump:series:\(id)</id>
+              <title>\(title)</title>
+              <entry>
+                <id>\(id)-1</id>
+                <title>\(title) Vol. 1</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/books/\(id)-1.cbz"/>
+              </entry>
+            </feed>
+            """
+        }
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requested.modify { $0.append(url.path) }
+            let body: String
+            switch url.path {
+            case "/opds/v1.2/catalog": body = rootXML
+            case "/opds/v1.2/libraries": body = librariesXML
+            case "/opds/v1.2/libraries/1": body = libraryXML(id: "1", name: "Comics", seriesID: "batman", seriesTitle: "Batman")
+            case "/opds/v1.2/libraries/2": body = libraryXML(id: "2", name: "Manga", seriesID: "naruto", seriesTitle: "Naruto")
+            case "/opds/v1.2/series/batman": body = seriesXML(id: "batman", title: "Batman")
+            case "/opds/v1.2/series/naruto": body = seriesXML(id: "naruto", title: "Naruto")
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/atom+xml"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v1.2/catalog")!,
+            sourceID: "stump1",
+            authHeader: nil
+        )
+
+        #expect(index.isComplete)
+        #expect(index.libraries == [
+            OPDSLibrary(sourceID: "stump1", remoteKey: "1", name: "Comics", sortOrder: 0),
+            OPDSLibrary(sourceID: "stump1", remoteKey: "2", name: "Manga", sortOrder: 1),
+        ])
+        let comicsID = OPDSLibrary.makeID(sourceID: "stump1", remoteKey: "1")
+        let mangaID = OPDSLibrary.makeID(sourceID: "stump1", remoteKey: "2")
+        #expect(index.seriesLibraryIDs["stump1:series:batman"] == [comicsID])
+        #expect(index.seriesLibraryIDs["stump1:series:naruto"] == [mangaID])
+
+        let paths = requested.get()
+        #expect(!paths.contains("/opds/v1.2/series"))
+        #expect(!paths.contains { $0.hasSuffix("/books") })
+    }
+
+    @Test func testSingleLibraryServerPersistsLibraryAndTaxonomyServerLeavesLibrariesEmpty() async throws {
+        let singleRootJSON = """
+        {
+          "metadata": { "title": "Single Library Komga" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Manga", "href": "/opds/v2/libraries/ONLY1", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let singleLibJSON = """
+        {
+          "metadata": { "title": "Manga" },
+          "navigation": [
+            { "title": "Browse", "href": "/opds/v2/libraries/ONLY1/browse", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let singleBrowseJSON = """
+        {
+          "metadata": { "title": "Browse" },
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 1 },
+              "navigation": [
+                { "title": "Blame!", "href": "/opds/v2/series/blame", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let blameJSON = """
+        {
+          "metadata": { "title": "Blame!" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "blame-1",
+                "title": "Blame! Vol. 1",
+                "belongsTo": { "series": { "name": "Blame!", "identifier": "blame", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/blame-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let calibreRootXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:calibre:root</id>
+          <title>Calibre-Web</title>
+          <entry>
+            <id>urn:calibre:authors</id>
+            <title>Authors</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="/opds/author"/>
+          </entry>
+          <entry>
+            <id>urn:calibre:books</id>
+            <title>Books</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="/opds/books"/>
+          </entry>
+        </feed>
+        """
+        let calibreBooksXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:calibre:books</id>
+          <title>Books</title>
+          <entry>
+            <id>book-1</id>
+            <title>Kokoro</title>
+            <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/books/kokoro.epub"/>
+          </entry>
+        </feed>
+        """
+        let emptyHubJSON = """
+        {
+          "metadata": { "title": "Empty Hub" },
+          "groups": [
+            { "metadata": { "title": "Libraries" }, "navigation": [] }
+          ],
+          "navigation": [
+            { "title": "All Series", "href": "/empty/series", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let emptySeriesJSON = """
+        {
+          "metadata": { "title": "All Series" },
+          "navigation": [
+            { "title": "Blame!", "href": "/opds/v2/series/blame", "type": "application/opds+json" }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let body: String
+            let contentType: String
+            switch url.path {
+            case "/single/catalog":
+                body = singleRootJSON; contentType = "application/opds+json"
+            case "/opds/v2/libraries/ONLY1":
+                body = singleLibJSON; contentType = "application/opds+json"
+            case "/opds/v2/libraries/ONLY1/browse":
+                body = singleBrowseJSON; contentType = "application/opds+json"
+            case "/opds/v2/series/blame":
+                body = blameJSON; contentType = "application/opds+json"
+            case "/opds":
+                body = calibreRootXML; contentType = "application/atom+xml"
+            case "/opds/books":
+                body = calibreBooksXML; contentType = "application/atom+xml"
+            case "/empty/catalog":
+                body = emptyHubJSON; contentType = "application/opds+json"
+            case "/empty/series":
+                body = emptySeriesJSON; contentType = "application/opds+json"
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": contentType])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let singleIndex = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/single/catalog")!,
+            sourceID: "single",
+            authHeader: nil
+        )
+        #expect(singleIndex.libraries.count == 1)
+        #expect(singleIndex.libraries[0].remoteKey == "ONLY1")
+        #expect(singleIndex.seriesLibraryIDs["single:series:blame"] == [singleIndex.libraries[0].id])
+
+        let calibreIndex = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!,
+            sourceID: "calibre",
+            authHeader: nil
+        )
+        #expect(calibreIndex.libraries.isEmpty)
+        #expect(calibreIndex.seriesLibraryIDs.isEmpty)
+        #expect(calibreIndex.volumes.map(\.title) == ["Kokoro"])
+
+        let emptyHubIndex = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/empty/catalog")!,
+            sourceID: "empty",
+            authHeader: nil
+        )
+        #expect(emptyHubIndex.libraries.isEmpty)
+        #expect(emptyHubIndex.seriesLibraryIDs.isEmpty)
+        #expect(emptyHubIndex.volumes.map(\.title) == ["Blame! Vol. 1"])
+    }
+
+    @Test func testLibrariesHubPointingToSeriesFeedsPreservesSeriesContextWithoutFakeLibraries() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Flat Catalog" },
+          "navigation": [
+            { "title": "All Libraries", "href": "/api/opds/KEY/libraries", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let librariesJSON = """
+        {
+          "metadata": { "title": "All Libraries" },
+          "navigation": [
+            { "title": "Dune", "href": "/series/dune", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let seriesJSON = """
+        {
+          "metadata": { "title": "Dune" },
+          "publications": [
+            {
+              "metadata": { "identifier": "dune-1", "title": "Dune 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/dune-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let body: String
+            switch url.path {
+            case "/opds": body = rootJSON
+            case "/api/opds/KEY/libraries": body = librariesJSON
+            case "/series/dune": body = seriesJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!,
+            sourceID: "flat-lib",
+            authHeader: nil
+        )
+        #expect(index.libraries.isEmpty)
+        #expect(index.seriesLibraryIDs.isEmpty)
+        #expect(index.series.map(\.title) == ["Dune"])
+    }
+
+    @Test func testSameBatchSetAsideSharedURLRecordsBothLibraryMemberships() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Root" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Library A", "href": "/opds/v2/libraries/lib-a", "type": "application/opds+json" },
+                { "title": "Library B", "href": "/opds/v2/libraries/lib-b", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let libAJSON = """
+        {
+          "metadata": { "title": "Library A" },
+          "navigation": [
+            { "title": "All Series", "href": "/opds/v2/libraries/lib-a/series", "type": "application/opds+json" },
+            { "title": "Shared Extras", "href": "/opds/v2/extras/shared", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let libBJSON = """
+        {
+          "metadata": { "title": "Library B" },
+          "navigation": [
+            { "title": "All Series", "href": "/opds/v2/libraries/lib-b/series", "type": "application/opds+json" },
+            { "title": "Shared Extras", "href": "/opds/v2/extras/shared", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let emptySeriesJSON = """
+        { "metadata": { "title": "All Series" }, "navigation": [] }
+        """
+        let sharedPage1JSON = """
+        {
+          "metadata": { "title": "Shared Extras" },
+          "links": [{ "rel": "next", "href": "/opds/v2/extras/shared?page=2", "type": "application/opds+json" }],
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "shared-p1",
+                "title": "Shared P1 Vol. 1",
+                "belongsTo": { "series": { "name": "Shared P1", "identifier": "shared-p1", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-p1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let sharedPage2JSON = """
+        {
+          "metadata": { "title": "Shared Extras" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "shared-p2",
+                "title": "Shared P2 Vol. 1",
+                "belongsTo": { "series": { "name": "Shared P2", "identifier": "shared-p2", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-p2.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            requested.modify { $0.append(pathAndQuery) }
+            let body: String
+            switch pathAndQuery {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/libraries/lib-a": body = libAJSON
+            case "/opds/v2/libraries/lib-b": body = libBJSON
+            case "/opds/v2/libraries/lib-a/series", "/opds/v2/libraries/lib-b/series": body = emptySeriesJSON
+            case "/opds/v2/extras/shared":
+                Thread.sleep(forTimeInterval: 0.03)
+                body = sharedPage1JSON
+            case "/opds/v2/extras/shared?page=2": body = sharedPage2JSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "batch",
+            authHeader: nil
+        )
+
+        #expect(index.isComplete)
+        #expect(requested.get().filter { $0 == "/opds/v2/extras/shared" }.count == 1)
+        #expect(requested.get().filter { $0 == "/opds/v2/extras/shared?page=2" }.count == 1)
+        let libAID = OPDSLibrary.makeID(sourceID: "batch", remoteKey: "lib-a")
+        let libBID = OPDSLibrary.makeID(sourceID: "batch", remoteKey: "lib-b")
+        #expect(index.seriesLibraryIDs["batch:series:shared-p1"] == [libAID, libBID])
+        #expect(index.seriesLibraryIDs["batch:series:shared-p2"] == [libAID, libBID])
+    }
+
+    @Test func testLibrariesHubExcludesPathAndTitleShelvesWhileKeepingRealLibraries() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Root" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Comics", "href": "/opds/v2/libraries/comics", "type": "application/opds+json" },
+                { "title": "Light Novels", "href": "/opds/v2/libraries/ln", "type": "application/opds+json" },
+                { "title": "Unread seinen", "href": "/api/opds/KEY/smart-filters/1", "type": "application/opds+json" },
+                { "title": "Favorites", "href": "/api/opds/KEY/reading-list", "type": "application/opds+json" },
+                { "title": "Reading List", "href": "/opds/v2/libraries/rl", "type": "application/opds+json" },
+                { "title": "My Bookshelf", "href": "/opds/v2/series", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let emptyJSON = """
+        { "metadata": { "title": "Empty" }, "publications": [] }
+        """
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requested.modify { $0.append(url.path) }
+            let body = url.path == "/opds/v2/catalog" ? rootJSON : emptyJSON
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "shelves",
+            authHeader: nil
+        )
+
+        #expect(index.libraries == [
+            OPDSLibrary(sourceID: "shelves", remoteKey: "comics", name: "Comics", sortOrder: 0),
+            OPDSLibrary(sourceID: "shelves", remoteKey: "ln", name: "Light Novels", sortOrder: 1),
+        ])
+        let paths = requested.get()
+        #expect(!paths.contains { $0.contains("smart-filters") || $0.contains("reading-list") || $0.hasSuffix("/rl") || $0 == "/opds/v2/series" })
+    }
+
+    @Test func testRootGroupWholeListSkipsGlobalLibrariesBrowseAndSeries() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Komga" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Comics", "href": "/opds/v2/libraries/comics", "type": "application/opds+json" }
+              ]
+            },
+            {
+              "metadata": { "title": "All Works", "numberOfItems": 50 },
+              "links": [{ "rel": "self", "href": "/opds/v2/libraries/browse", "type": "application/opds+json" }],
+              "publications": []
+            },
+            {
+              "metadata": { "title": "All Books", "numberOfItems": 50 },
+              "links": [{ "rel": "self", "href": "/opds/v2/series", "type": "application/opds+json" }],
+              "publications": []
+            }
+          ]
+        }
+        """
+        let comicsLibJSON = """
+        {
+          "metadata": { "title": "Comics" },
+          "navigation": [
+            { "title": "Browse", "href": "/opds/v2/libraries/comics/browse", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let comicsBrowseJSON = """
+        {
+          "metadata": { "title": "Browse" },
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 1 },
+              "navigation": [
+                { "title": "Saga", "href": "/opds/v2/series/saga", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let sagaJSON = """
+        {
+          "metadata": { "title": "Saga" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "saga-1",
+                "title": "Saga Vol. 1",
+                "belongsTo": { "series": { "name": "Saga", "identifier": "saga", "position": 1 } }
+              },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/saga-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requested.modify { $0.append(url.path) }
+            let body: String
+            switch url.path {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/libraries/comics": body = comicsLibJSON
+            case "/opds/v2/libraries/comics/browse": body = comicsBrowseJSON
+            case "/opds/v2/series/saga": body = sagaJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "komga",
+            authHeader: nil
+        )
+
+        #expect(index.isComplete)
+        let paths = requested.get()
+        #expect(!paths.contains("/opds/v2/libraries/browse"))
+        #expect(!paths.contains("/opds/v2/series"))
+        #expect(index.series.map(\.title) == ["Saga"])
+    }
+
+    @Test func testSeriesGroupKeepsFacetNamedSeriesWhileSkippingFacetGroupsAndLinks() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Komga" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Comics", "href": "/opds/v2/libraries/comics", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let comicsJSON = """
+        {
+          "metadata": { "title": "Comics" },
+          "navigation": [
+            { "title": "All Books", "href": "/opds/v2/books", "type": "application/opds+json" },
+            { "title": "Language", "href": "/opds/v2/language", "type": "application/opds+json" }
+          ],
+          "groups": [
+            {
+              "metadata": { "title": "Series", "numberOfItems": 3 },
+              "navigation": [
+                { "title": "Tag", "href": "/opds/v2/tag", "type": "application/opds+json" },
+                { "title": "Author", "href": "/opds/v2/series/author", "type": "application/opds+json" },
+                { "title": "Books", "href": "/opds/v2/series/books", "type": "application/opds+json" }
+              ]
+            },
+            {
+              "metadata": { "title": "Genre", "numberOfItems": 1 },
+              "navigation": [
+                { "title": "Action", "href": "/opds/v2/genres/action", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        func singleBookFeed(title: String, id: String, file: String) -> String {
+            """
+            {
+              "metadata": { "title": "\(title)" },
+              "publications": [
+                {
+                  "metadata": { "identifier": "\(id)", "title": "\(title) 1" },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/\(file).cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            }
+            """
+        }
+
+        let tagJSON = singleBookFeed(title: "Tag", id: "tag-1", file: "tag-1")
+        let authorJSON = singleBookFeed(title: "Author", id: "author-1", file: "author-1")
+        let booksJSON = singleBookFeed(title: "Books", id: "books-1", file: "books-1")
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requested.modify { $0.append(url.path) }
+            let body: String
+            switch url.path {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/libraries/comics": body = comicsJSON
+            case "/opds/v2/tag": body = tagJSON
+            case "/opds/v2/series/author": body = authorJSON
+            case "/opds/v2/series/books": body = booksJSON
+            case "/opds/v2/books": body = """
+                { "metadata": { "title": "All Books" }, "publications": [] }
+                """
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "komga",
+            authHeader: nil
+        )
+
+        #expect(Set(index.series.map(\.title)) == ["Tag", "Author", "Books"])
+        let paths = requested.get()
+        #expect(!paths.contains("/opds/v2/language"))
+        #expect(!paths.contains("/opds/v2/genres/action"))
+    }
+
+    @Test func testBookLoreFlatLibrariesMergeRootSeriesContextAcrossBothLibraries() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "BookLore" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "navigation": [
+                { "title": "Comics", "href": "/opds/v2/catalog?libraryId=1", "type": "application/opds+json" },
+                { "title": "Manga", "href": "/opds/v2/catalog?libraryId=2", "type": "application/opds+json" }
+              ]
+            }
+          ],
+          "navigation": [
+            { "title": "Series", "href": "/opds/v2/series", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let lib1JSON = """
+        {
+          "metadata": { "title": "Comics" },
+          "publications": [
+            {
+              "metadata": { "identifier": "book-shared", "title": "Shared 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            },
+            {
+              "metadata": { "identifier": "book-1", "title": "Solo Comics 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/solo-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let lib2JSON = """
+        {
+          "metadata": { "title": "Manga" },
+          "publications": [
+            {
+              "metadata": { "identifier": "book-shared", "title": "Shared 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            },
+            {
+              "metadata": { "identifier": "book-2", "title": "Solo Manga 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/solo-2.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let seriesHubJSON = """
+        {
+          "metadata": { "title": "Series" },
+          "navigation": [
+            { "title": "Shared Saga", "href": "/opds/v2/series/shared-saga", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let sharedSeriesJSON = """
+        {
+          "metadata": { "title": "Shared Saga" },
+          "publications": [
+            {
+              "metadata": { "identifier": "book-shared", "title": "Shared 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/shared-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let key = url.query.map { "\(url.path)?\($0)" } ?? url.path
+            let body: String
+            switch key {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/catalog?libraryId=1": body = lib1JSON
+            case "/opds/v2/catalog?libraryId=2": body = lib2JSON
+            case "/opds/v2/series": body = seriesHubJSON
+            case "/opds/v2/series/shared-saga": body = sharedSeriesJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "booklore",
+            authHeader: nil
+        )
+
+        #expect(index.libraries.count == 2)
+        let lib1ID = OPDSLibrary.makeID(sourceID: "booklore", remoteKey: "/opds/v2/catalog?libraryId=1")
+        let lib2ID = OPDSLibrary.makeID(sourceID: "booklore", remoteKey: "/opds/v2/catalog?libraryId=2")
+        let sharedSeries = try #require(index.series.first { $0.title == "Shared Saga" })
+        #expect(index.seriesLibraryIDs[sharedSeries.id] == [lib1ID, lib2ID])
+    }
+
+    @Test func testUnnamedGroupsDoNotMergeTotalsAndSuppressCutOffGroup() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Unnamed Groups" },
+          "groups": [
+            {
+              "metadata": { "title": "", "numberOfItems": 2 },
+              "publications": [
+                {
+                  "metadata": { "identifier": "u-1", "title": "Book 1" },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/u-1.cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            },
+            {
+              "metadata": { "title": "   ", "numberOfItems": 2 },
+              "publications": [
+                {
+                  "metadata": { "identifier": "u-2", "title": "Book 2" },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/u-2.cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            guard url.path == "/opds/v2/catalog" else {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(rootJSON.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "unnamed",
+            authHeader: nil
+        )
+
+        #expect(index.gaps.passedOverLists == true)
+    }
+
+    @Test func testLibrariesGroupSelfHubFallsBackWhenEmptyAndDoesNotPolluteRootKeys() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Root" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries" },
+              "links": [{ "rel": "self", "href": "/opds/v2/libraries-hub", "type": "application/opds+json" }],
+              "navigation": []
+            }
+          ]
+        }
+        """
+        let hubJSON = """
+        {
+          "metadata": { "title": "Libraries" },
+          "navigation": [
+            { "title": "Solo", "href": "/opds/v2/series/solo", "type": "application/opds+json" }
+          ]
+        }
+        """
+        let soloJSON = """
+        {
+          "metadata": { "title": "Solo" },
+          "publications": [
+            {
+              "metadata": { "identifier": "solo-1", "title": "Solo 1" },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/books/solo-1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let body: String
+            switch url.path {
+            case "/opds/v2/catalog": body = rootJSON
+            case "/opds/v2/libraries-hub": body = hubJSON
+            case "/opds/v2/series/solo": body = soloJSON
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "group-fallback",
+            authHeader: nil
+        )
+
+        #expect(index.libraries.isEmpty)
+        #expect(index.volumes.map(\.title) == ["Solo 1"])
+    }
+
+    @Test func testRootLibrariesGroupSkipsSelfHubFetchWhenPagedTotalsMatchNumberOfItems() async throws {
+        let page1JSON = """
+        {
+          "metadata": { "title": "Root" },
+          "links": [{ "rel": "next", "href": "/opds/v2/catalog?page=2", "type": "application/opds+json" }],
+          "groups": [
+            {
+              "metadata": { "title": "Libraries", "numberOfItems": 2 },
+              "links": [{ "rel": "self", "href": "/opds/v2/libraries", "type": "application/opds+json" }],
+              "navigation": [
+                { "title": "Comics", "href": "/opds/v2/libraries/comics", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let page2JSON = """
+        {
+          "metadata": { "title": "Root" },
+          "groups": [
+            {
+              "metadata": { "title": "Libraries", "numberOfItems": 2 },
+              "links": [{ "rel": "self", "href": "/opds/v2/libraries", "type": "application/opds+json" }],
+              "navigation": [
+                { "title": "Manga", "href": "/opds/v2/libraries/manga", "type": "application/opds+json" }
+              ]
+            }
+          ]
+        }
+        """
+        let emptyFeed = """
+        { "metadata": { "title": "Empty" }, "publications": [] }
+        """
+
+        let requested = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let key = url.query.map { "\(url.path)?\($0)" } ?? url.path
+            requested.modify { $0.append(key) }
+            let body: String
+            switch key {
+            case "/opds/v2/catalog": body = page1JSON
+            case "/opds/v2/catalog?page=2": body = page2JSON
+            case "/opds/v2/libraries/comics", "/opds/v2/libraries/manga": body = emptyFeed
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(body.utf8)
+            )
+        }
+        defer { cleanup() }
+
+        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "paged-libs",
+            authHeader: nil
+        )
+
+        #expect(index.libraries.map(\.remoteKey) == ["comics", "manga"])
+        #expect(!requested.get().contains("/opds/v2/libraries"))
+    }
+
+    @Test func testLibraryRemoteKeyIsHostIndependentAndFacetHelpersRecognizeFacets() throws {
+        let oldRoot = try #require(URL(string: "https://old.example/opds/v2/catalog"))
+        let newRoot = try #require(URL(string: "http://198.51.100.9:7070/opds/v2/catalog"))
+        let oldURL = try #require(URL(string: "https://old.example/opds/v2/libraries/0000000COMICS"))
+        let newURL = try #require(URL(string: "http://198.51.100.9:7070/opds/v2/libraries/0000000COMICS"))
+        let oldKey = OPDSAdapter.libraryRemoteKey(for: oldURL, rootURL: oldRoot)
+        let newKey = OPDSAdapter.libraryRemoteKey(for: newURL, rootURL: newRoot)
+        #expect(oldKey == "0000000COMICS")
+        #expect(oldKey == newKey)
+
+        let shelfURL = try #require(URL(string: "https://old.example/opds/v2/libraries/browse"))
+        #expect(OPDSAdapter.libraryRemoteKey(for: shelfURL, rootURL: oldRoot) == "/opds/v2/libraries/browse")
+
+        let customOld = try #require(URL(string: "https://old.example/opds/custom/My%20Shelf/?sort=asc"))
+        let customNew = try #require(URL(string: "http://198.51.100.9:7070/opds/custom/My%20Shelf?sort=asc"))
+        #expect(OPDSAdapter.libraryRemoteKey(for: customOld, rootURL: oldRoot) == "/opds/custom/My Shelf?sort=asc")
+        #expect(OPDSAdapter.libraryRemoteKey(for: customOld, rootURL: oldRoot) == OPDSAdapter.libraryRemoteKey(for: customNew, rootURL: newRoot))
+
+        #expect(CatalogList.facetGroupTitles.contains("publisher"))
+        #expect(CatalogList.facetGroupTitles.contains("publishers"))
+        #expect(CatalogList.facetGroupTitles.contains("author"))
+        #expect(CatalogList.facetGroupTitles.contains("authors"))
+        #expect(CatalogList.facetGroupTitles.contains("genre"))
+        #expect(CatalogList.facetGroupTitles.contains("genres"))
+        #expect(CatalogList.facetGroupTitles.contains("tag"))
+        #expect(CatalogList.facetGroupTitles.contains("tags"))
+        #expect(CatalogList.facetGroupTitles.contains("language"))
+        #expect(CatalogList.facetGroupTitles.contains("languages"))
+
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/libraries/1/browse?publisher=Viz"))))
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/browse?author=Azuma"))))
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/browse?genre=Comedy"))))
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/browse?tag=seinen"))))
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/browse?language=ja"))))
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/browse?rating=5"))))
+        #expect(CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/browse?format=cbz"))))
+        #expect(!CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/libraries/1/browse?page=2"))))
+    }
+
     // MARK: - Test Helpers
 
     private func authorization(_ headerValue: String, host: String) -> SourceAuthorization? {

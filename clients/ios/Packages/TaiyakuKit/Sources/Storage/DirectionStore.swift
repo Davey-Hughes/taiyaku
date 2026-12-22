@@ -633,6 +633,8 @@ public struct DirectionStore: Sendable {
             ["work", slug]
         case .localSource:
             ["localSource"]
+        case .localLibrary(let key):
+            ["local_library", key]
         case .localSeries(let key):
             ["localSeries", key]
         case .localTitle(let key):
@@ -641,7 +643,7 @@ public struct DirectionStore: Sendable {
         return try encodeStringArray(parts)
     }
 
-    private static func decodeTargetKey(_ raw: String) throws -> DirectionTarget {
+    fileprivate static func decodeTargetKey(_ raw: String) throws -> DirectionTarget {
         guard let data = raw.data(using: .utf8),
               let parts = try? JSONDecoder().decode([String].self, from: data),
               let kind = parts.first
@@ -666,6 +668,8 @@ public struct DirectionStore: Sendable {
             return .work(slug: parts[1])
         case "localSource" where parts.count == 1:
             return .localSource
+        case "local_library" where parts.count == 2:
+            return .localLibrary(parts[1])
         case "localSeries" where parts.count == 2:
             return .localSeries(parts[1])
         case "localTitle" where parts.count == 2:
@@ -757,11 +761,43 @@ extension Database {
         )
     }
 
+    func deleteDirection(ofOPDSLibrary remoteKey: String, sourceID: String) throws {
+        try cachedStatement(sql: "DELETE FROM direction_clean_choices WHERE scopeKey = ? AND targetKey = ?").execute(
+            arguments: [
+                DirectionStore.encodeScopeKey(.local(sourceID: sourceID)),
+                DirectionStore.encodeTargetKey(.localLibrary(remoteKey)),
+            ]
+        )
+    }
+
+    func deleteAllOPDSLibraryDirections(
+        sourceID: String,
+        protectedTargets: Set<DirectionTarget> = []
+    ) throws {
+        let scopeKey = try DirectionStore.encodeScopeKey(.local(sourceID: sourceID))
+        let targetKeys = try String.fetchAll(
+            self,
+            sql: "SELECT targetKey FROM direction_clean_choices WHERE scopeKey = ?",
+            arguments: [scopeKey]
+        )
+        for targetKey in targetKeys {
+            guard let target = try? DirectionStore.decodeTargetKey(targetKey),
+                  case .localLibrary = target,
+                  !protectedTargets.contains(target)
+            else {
+                continue
+            }
+            try cachedStatement(sql: "DELETE FROM direction_clean_choices WHERE scopeKey = ? AND targetKey = ?").execute(
+                arguments: [scopeKey, targetKey]
+            )
+        }
+    }
+
     /// The direction targets of downloads whose volume is not in the library, as a version of the app leaves them
-    /// that removes volumes at once. Such a download opens in the direction of the series that it notes itself.
+    /// that removes volumes at once. Such a download opens in the direction of the series and libraries it notes itself.
     func directionTargetsOfDownloadsWithoutVolume(sourceID: String) throws -> Set<DirectionTarget> {
         let decoder = JSONDecoder()
-        return Set(try Data.fetchAll(
+        let payloads = try Data.fetchAll(
             self,
             sql: """
             SELECT directionContext FROM downloads
@@ -769,6 +805,17 @@ extension Database {
                 AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.id = downloads.volumeID)
             """,
             arguments: [sourceID]
-        ).compactMap { (try? decoder.decode(DirectionContext.self, from: $0))?.target })
+        )
+        var targets: Set<DirectionTarget> = []
+        for payload in payloads {
+            guard let context = try? decoder.decode(DirectionContext.self, from: payload) else {
+                continue
+            }
+            if let target = context.target {
+                targets.insert(target)
+            }
+            targets.formUnion(context.libraries)
+        }
+        return targets
     }
 }

@@ -392,7 +392,9 @@ public struct TaiyakuClient: Sendable {
             itemKind: .series,
             editionCount: max(1, detail.series.editions),
             standaloneVolumeID: nil,
-            author: normalizedAuthor(detail.series.author)
+            author: normalizedAuthor(detail.series.author),
+            addedOrder: detail.series.added,
+            finishedCount: detail.series.finished
         )
         return TaiyakuSeriesDetailHydration(
             series: series,
@@ -911,7 +913,9 @@ public struct TaiyakuClient: Sendable {
                     itemKind: .series,
                     editionCount: max(1, card.editions),
                     standaloneVolumeID: nil,
-                    author: normalizedAuthor(card.author)
+                    author: normalizedAuthor(card.author),
+                    addedOrder: card.added,
+                    finishedCount: card.finished
                 )
             )
         }
@@ -940,7 +944,9 @@ public struct TaiyakuClient: Sendable {
                         itemKind: .book,
                         editionCount: max(1, workCard.editions.count),
                         standaloneVolumeID: volume.id,
-                        author: volume.author
+                        author: volume.author,
+                        addedOrder: workCard.id,
+                        finishedCount: workCard.finished.map { $0 ? 1 : 0 }
                     )
                 )
             }
@@ -972,7 +978,9 @@ public struct TaiyakuClient: Sendable {
                             itemKind: .series,
                             editionCount: max(1, card.editions),
                             standaloneVolumeID: nil,
-                            author: author
+                            author: author,
+                            addedOrder: card.added,
+                            finishedCount: card.finished
                         )
                     )
                 }
@@ -987,7 +995,9 @@ public struct TaiyakuClient: Sendable {
                             editionCount: max(1, card.editions),
                             unreadCount: Self.unfinishedCount(for: card),
                             sortOrder: sortOrder,
-                            author: author
+                            author: author,
+                            addedOrder: card.added,
+                            finishedCount: card.finished
                         )
                     )
                     sortOrder += 1
@@ -1023,7 +1033,9 @@ public struct TaiyakuClient: Sendable {
                                 itemKind: .book,
                                 editionCount: max(1, workCard.editions.count),
                                 standaloneVolumeID: volume.id,
-                                author: volume.author
+                                author: volume.author,
+                                addedOrder: workCard.id,
+                                finishedCount: workCard.finished.map { $0 ? 1 : 0 }
                             )
                         )
                     }
@@ -1048,7 +1060,9 @@ public struct TaiyakuClient: Sendable {
                             editionCount: max(1, workCard.editions.count),
                             unreadCount: Self.unfinishedCount(for: workCard),
                             sortOrder: sortOrder,
-                            author: author
+                            author: author,
+                            addedOrder: workCard.id,
+                            finishedCount: workCard.finished.map { $0 ? 1 : 0 }
                         )
                     )
                     sortOrder += 1

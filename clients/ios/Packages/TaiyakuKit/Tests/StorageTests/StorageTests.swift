@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import SQLite3
 import Testing
 @testable import CoreModels
@@ -2937,5 +2938,648 @@ struct StorageTests {
         let store = ReaderLayoutStore(database: migrated)
         try store.saveLandscapePages([1, 6], volumeID: "vol-migrated", editionKey: "default")
         #expect(try store.fetchLandscapePages(volumeID: "vol-migrated", editionKey: "default") == [1, 6])
+    }
+
+    @Test func testV17OPDSLibrariesMigrationOnExistingDatabase() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v17-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("pre-v17.sqlite")
+
+        do {
+            let db = try DatabaseManager.onDisk(url: dbURL)
+            try db.dbQueue.write { db in
+                try db.execute(sql: "DROP TABLE IF EXISTS opds_library_series")
+                try db.execute(sql: "DROP TABLE IF EXISTS opds_libraries")
+                try db.execute(sql: "ALTER TABLE series DROP COLUMN addedOrder")
+                try db.execute(sql: "ALTER TABLE series DROP COLUMN finishedCount")
+                try db.execute(sql: "ALTER TABLE taiyaku_library_series DROP COLUMN addedOrder")
+                try db.execute(sql: "ALTER TABLE taiyaku_library_series DROP COLUMN finishedCount")
+                let seriesColumns = Set(try db.columns(in: "series").map(\.name))
+                let lsColumns = Set(try db.columns(in: "taiyaku_library_series").map(\.name))
+                #expect(!seriesColumns.contains("addedOrder"))
+                #expect(!seriesColumns.contains("finishedCount"))
+                #expect(!lsColumns.contains("addedOrder"))
+                #expect(!lsColumns.contains("finishedCount"))
+                try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v17_opds_libraries'")
+            }
+        }
+
+        let migrated = try DatabaseManager.onDisk(url: dbURL)
+        let catalog = CatalogStore(database: migrated)
+        try catalog.upsertSources([Source(id: "opds-m", kind: .opds, name: "OPDS")])
+        let lib = OPDSLibrary(sourceID: "opds-m", remoteKey: "LIB1", name: "Manga", sortOrder: 0)
+        try migrated.dbQueue.write { db in
+            let seriesColumns = Set(try db.columns(in: "series").map(\.name))
+            let lsColumns = Set(try db.columns(in: "taiyaku_library_series").map(\.name))
+            #expect(seriesColumns.contains("addedOrder"))
+            #expect(seriesColumns.contains("finishedCount"))
+            #expect(lsColumns.contains("addedOrder"))
+            #expect(lsColumns.contains("finishedCount"))
+            try db.execute(
+                sql: "INSERT INTO opds_libraries (id, sourceID, remoteKey, name, sortOrder) VALUES (?, ?, ?, ?, ?)",
+                arguments: [lib.id, lib.sourceID, lib.remoteKey, lib.name, lib.sortOrder]
+            )
+        }
+        #expect(try catalog.fetchOPDSLibraries(sourceID: "opds-m") == [lib])
+    }
+
+    @Test func testOPDSLibraryPersistencePartialCrawlSafetyAndJoinUnion() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let directions = DirectionStore(database: db)
+        let downloads = DownloadStore(database: db)
+
+        let sourceID = "opds-1"
+        let source = Source(id: sourceID, kind: .opds, name: "OPDS", baseURL: URL(string: "https://old.example/opds")!)
+        try catalog.upsertSources([source])
+        let localScope = DirectionScope.local(sourceID: sourceID)
+
+        let libA = OPDSLibrary(sourceID: sourceID, remoteKey: "A", name: "Manga", sortOrder: 1)
+        let libB = OPDSLibrary(sourceID: sourceID, remoteKey: "B", name: "Novels", sortOrder: 0)
+        let libC = OPDSLibrary(sourceID: sourceID, remoteKey: "C", name: "Kept Dropped", sortOrder: 2)
+
+        func makeSeries(_ id: String, title: String, kind: CatalogItemKind = .series) -> Series {
+            Series(id: id, sourceID: sourceID, title: title, volumeCount: 1, unreadCount: 1, itemKind: kind)
+        }
+        func makeVolume(_ id: String, seriesID: String, title: String, mediaKind: MediaKind = .comic) -> Volume {
+            let edition = Edition(
+                id: "\(id):default",
+                key: "default",
+                label: mediaKind == .epub ? "EPUB" : "CBZ",
+                pageCount: 20,
+                isDefault: true,
+                mediaKind: mediaKind,
+                volumeID: id,
+                remoteURL: URL(string: "https://old.example/files/\(title).cbz")
+            )
+            return Volume(id: id, sourceID: sourceID, seriesID: seriesID, title: title, mediaKind: mediaKind, editions: [edition])
+        }
+
+        let sA = makeSeries("\(sourceID):series:a", title: "Alpha")
+        let vA = makeVolume("\(sourceID):vol:https://old.example/a1", seriesID: sA.id, title: "Alpha 1", mediaKind: .comic)
+        let sB = makeSeries("\(sourceID):series:b", title: "Beta")
+        let vB = makeVolume("\(sourceID):vol:https://old.example/b1", seriesID: sB.id, title: "Beta 1", mediaKind: .epub)
+        let sC = makeSeries("\(sourceID):series:c", title: "Gamma")
+        let vC = makeVolume("\(sourceID):vol:https://old.example/c1", seriesID: sC.id, title: "Gamma 1", mediaKind: .comic)
+
+        try await catalog.addCrawled(
+            series: [sA, sB, sC],
+            volumes: [vA, vB, vC],
+            sourceID: sourceID,
+            isComplete: true,
+            libraries: [libA, libB, libC],
+            seriesLibraryIDs: [sA.id: [libA.id], sB.id: [libB.id], sC.id: [libC.id]]
+        )
+        try directions.edit(.localLibrary("B"), direction: .ltr, scope: localScope)
+        try directions.edit(.localLibrary("C"), direction: .rtl, scope: localScope)
+        try downloads.updateState(
+            sourceID: sourceID,
+            volumeID: vC.id,
+            editionKey: "default",
+            state: .completed(localPath: "\(sourceID)/c1/default.cbz", byteSize: 512)
+        )
+
+        #expect(try catalog.fetchOPDSLibraries(sourceID: sourceID) == [libB, libA, libC])
+        #expect(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: sA.id, sourceID: sourceID) == ["A"])
+        #expect(try catalog.fetchMediaKindsBySeriesID(opdsLibraryID: libA.id) == [sA.id: [.comic]])
+        #expect(try catalog.fetchMediaKindsBySeriesID(opdsLibraryID: libB.id) == [sB.id: [.epub]])
+        #expect(try catalog.fetchSeries(opdsLibraryID: libA.id).map(\.id) == [sA.id])
+        #expect(try catalog.fetchVolumeSearchMetadata(sourceID: nil, taiyakuLibraryID: nil, opdsLibraryID: libB.id).map(\.title) == ["Beta 1"])
+
+        // Partial crawl omitting libB and libC preserves all libraries and memberships.
+        try await catalog.addCrawled(
+            series: [sA],
+            volumes: [vA],
+            sourceID: sourceID,
+            isComplete: false,
+            libraries: [libA],
+            seriesLibraryIDs: [sA.id: [libA.id]]
+        )
+        #expect(Set(try catalog.fetchOPDSLibraries(sourceID: sourceID).map(\.id)) == [libA.id, libB.id, libC.id])
+        #expect(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: sB.id, sourceID: sourceID) == ["B"])
+        #expect(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: sC.id, sourceID: sourceID) == ["C"])
+
+        // Complete crawl drops libB (no kept volumes) and libC (has downloaded vC).
+        // libB and its direction are removed; libC and its direction stay.
+        try await catalog.addCrawled(
+            series: [sA],
+            volumes: [vA],
+            sourceID: sourceID,
+            isComplete: true,
+            libraries: [libA],
+            seriesLibraryIDs: [sA.id: [libA.id]]
+        )
+        try catalog.finishCompleteCrawl(
+            sourceID: sourceID,
+            goneVolumeIDs: [vB.id, vC.id],
+            openVolumeIDs: [],
+            crawledLibraryIDs: [libA.id],
+            crawledSeriesIDs: [sA.id]
+        )
+
+        #expect(Set(try catalog.fetchOPDSLibraries(sourceID: sourceID).map(\.id)) == [libA.id, libC.id])
+        let remainingChoices = try directions.choices(in: localScope)
+        #expect(remainingChoices[.localLibrary("B")] == nil)
+        #expect(remainingChoices[.localLibrary("C")] == .rtl)
+
+        // Joining duplicate volumes unions opds_library_series from dropped series onto surviving series.
+        let sDup = makeSeries("\(sourceID):series:dup", title: "Alpha Dup")
+        let vDup = makeVolume("\(sourceID):vol:https://old.example/a1-dup", seriesID: sDup.id, title: "Alpha 1")
+        try await catalog.addCrawled(
+            series: [sDup],
+            volumes: [vDup],
+            sourceID: sourceID,
+            isComplete: false,
+            libraries: [libC],
+            seriesLibraryIDs: [sDup.id: [libC.id]]
+        )
+        let join = try #require(VolumeJoin(
+            DuplicateVolume(listedID: vA.id, otherID: vDup.id),
+            listedDownload: .remote,
+            otherDownload: .remote,
+            openVolumeIDs: []
+        ))
+        try catalog.join([join])
+        #expect(Set(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: sA.id, sourceID: sourceID)) == ["A", "C"])
+    }
+
+    @Test func testFinishCompleteCrawlPrunesDroppedLibraryFromSurvivingSeries() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let sourceID = "opds-prune"
+        try catalog.upsertSources([Source(id: sourceID, kind: .opds, name: "OPDS")])
+
+        let keptLib = OPDSLibrary(sourceID: sourceID, remoteKey: "kept", name: "Kept", sortOrder: 0)
+        let droppedLib = OPDSLibrary(sourceID: sourceID, remoteKey: "dropped", name: "Dropped", sortOrder: 1)
+        let shared = Series(id: "\(sourceID):series:shared", sourceID: sourceID, title: "Shared", volumeCount: 1, unreadCount: 1)
+        let volume = Volume(id: "\(sourceID):vol:shared-1", sourceID: sourceID, seriesID: shared.id, title: "Shared 1")
+
+        try await catalog.addCrawled(
+            series: [shared],
+            volumes: [volume],
+            sourceID: sourceID,
+            isComplete: true,
+            libraries: [keptLib, droppedLib],
+            seriesLibraryIDs: [shared.id: [keptLib.id, droppedLib.id]]
+        )
+        #expect(Set(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: shared.id, sourceID: sourceID)) == ["kept", "dropped"])
+
+        try catalog.finishCompleteCrawl(
+            sourceID: sourceID,
+            goneVolumeIDs: [],
+            openVolumeIDs: [],
+            crawledLibraryIDs: [keptLib.id],
+            crawledSeriesIDs: [shared.id]
+        )
+
+        #expect(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: shared.id, sourceID: sourceID) == ["kept"])
+        #expect(try catalog.fetchOPDSLibraries(sourceID: sourceID) == [keptLib])
+    }
+
+    @Test func testFetchSeriesThrowsOnInvalidSourceKindInTaiyakuLibraryBranch() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let sourceID = "taiyaku-bad-kind"
+        let libraryID = "\(sourceID):library:1"
+        try db.dbQueue.write { db in
+            try db.execute(sql: "PRAGMA foreign_keys = OFF")
+            defer { try? db.execute(sql: "PRAGMA foreign_keys = ON") }
+            try db.execute(
+                sql: "INSERT INTO sources (id, kind, name) VALUES (?, ?, ?)",
+                arguments: [sourceID, "bogus-kind", "Bad"]
+            )
+            try db.execute(
+                sql: "INSERT INTO taiyaku_libraries (id, sourceID, remoteID, name) VALUES (?, ?, ?, ?)",
+                arguments: [libraryID, sourceID, 1, "Main"]
+            )
+            try db.execute(
+                sql: "INSERT INTO series (id, sourceID, title, volumeCount, unreadCount, updatedAt, itemKind) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                arguments: ["\(sourceID):s:1", sourceID, "One", 1, 1, 0.0, CatalogItemKind.series.rawValue]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO taiyaku_library_series (libraryID, seriesID, sourceID, volumeCount, unreadCount, sortOrder)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [libraryID, "\(sourceID):s:1", sourceID, 1, 1, 0]
+            )
+        }
+
+        do {
+            _ = try catalog.fetchSeries(sourceID: sourceID, taiyakuLibraryID: libraryID)
+            Issue.record("Expected StorageError.invalidEnumValue")
+        } catch StorageError.invalidEnumValue(let column, let value) {
+            #expect(column == "sources.kind")
+            #expect(value == "bogus-kind")
+        }
+    }
+
+    @Test func testOPDSServerMoveAndUnrecognizedMoveLibraryDirections() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let directions = DirectionStore(database: db)
+        let downloads = DownloadStore(database: db)
+
+        // Recognized move migrates opds_library_series across moveSeries and preserves .localLibrary("1").
+        let movedSourceID = "opds-moved"
+        let oldBase = URL(string: "https://old.example/opds")!
+        let newBase = URL(string: "https://new.example/opds")!
+        try catalog.upsertSources([Source(id: movedSourceID, kind: .opds, name: "Moved", baseURL: oldBase)])
+        let movedScope = DirectionScope.local(sourceID: movedSourceID)
+        let movedLib1 = OPDSLibrary(sourceID: movedSourceID, remoteKey: "1", name: "Manga", sortOrder: 0)
+        let oldSeriesID = "\(movedSourceID):series:https://old.example/opds/series/1"
+        let newSeriesID = "\(movedSourceID):series:https://new.example/opds/series/1"
+        let oldSeries = Series(id: oldSeriesID, sourceID: movedSourceID, title: "Shared", volumeCount: 1, unreadCount: 1)
+        let oldVol = Volume(
+            id: "\(movedSourceID):vol:https://old.example/opds/book/1",
+            sourceID: movedSourceID,
+            seriesID: oldSeriesID,
+            title: "Vol 1",
+            volumeNumber: 1,
+            mediaKind: .comic,
+            editions: [Edition(
+                id: "\(movedSourceID):vol:https://old.example/opds/book/1:default",
+                key: "default",
+                label: "CBZ",
+                pageCount: 10,
+                isDefault: true,
+                mediaKind: .comic,
+                volumeID: "\(movedSourceID):vol:https://old.example/opds/book/1",
+                remoteURL: URL(string: "https://old.example/files/1.cbz")
+            )],
+            author: "Aoki"
+        )
+        try await catalog.addCrawled(
+            series: [oldSeries],
+            volumes: [oldVol],
+            sourceID: movedSourceID,
+            isComplete: true,
+            libraries: [movedLib1],
+            seriesLibraryIDs: [oldSeriesID: [movedLib1.id]]
+        )
+        try directions.edit(.localLibrary("1"), direction: .ltr, scope: movedScope)
+
+        let serversBefore = try #require(try catalog.volumeServers(sourceID: movedSourceID))
+        try catalog.upsertSources([Source(id: movedSourceID, kind: .opds, name: "Moved", baseURL: newBase)])
+        let movedSeries = Series(id: newSeriesID, sourceID: movedSourceID, title: "Shared", volumeCount: 1, unreadCount: 1)
+        let movedVol = Volume(
+            id: "\(movedSourceID):vol:https://new.example/opds/book/1",
+            sourceID: movedSourceID,
+            seriesID: newSeriesID,
+            title: "Vol 1",
+            volumeNumber: 1,
+            mediaKind: .comic,
+            editions: [Edition(
+                id: "\(movedSourceID):vol:https://new.example/opds/book/1:default",
+                key: "default",
+                label: "CBZ",
+                pageCount: 10,
+                isDefault: true,
+                mediaKind: .comic,
+                volumeID: "\(movedSourceID):vol:https://new.example/opds/book/1",
+                remoteURL: URL(string: "https://new.example/files/1.cbz")
+            )],
+            author: "Aoki"
+        )
+        let recognizedCrawl = try await catalog.addCrawled(
+            series: [movedSeries],
+            volumes: [movedVol],
+            sourceID: movedSourceID,
+            isComplete: true,
+            servers: [WebOrigin(newBase)!],
+            formerAddresses: [oldBase],
+            serversBeforeMove: serversBefore,
+            serverMoveIsConfirmed: false,
+            libraries: [movedLib1],
+            seriesLibraryIDs: [newSeriesID: [movedLib1.id]]
+        )
+        #expect(recognizedCrawl.recognisedExistingBook == true)
+        #expect(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: newSeriesID, sourceID: movedSourceID) == ["1"])
+        #expect(try directions.choices(in: movedScope)[.localLibrary("1")] == .ltr)
+
+        // Direct moveSeries merge case also unions opds_library_series onto existing target series.
+        let libMerge = OPDSLibrary(sourceID: movedSourceID, remoteKey: "M", name: "Merge", sortOrder: 1)
+        let mergeSrcID = "\(movedSourceID):series:https://new.example/opds/series/merge-src"
+        try await catalog.addCrawled(
+            series: [Series(id: mergeSrcID, sourceID: movedSourceID, title: "Src", volumeCount: 1, unreadCount: 1)],
+            volumes: [Volume(id: "\(movedSourceID):vol:merge-src", sourceID: movedSourceID, seriesID: mergeSrcID, title: "S")],
+            sourceID: movedSourceID,
+            isComplete: false,
+            libraries: [libMerge],
+            seriesLibraryIDs: [mergeSrcID: [libMerge.id]]
+        )
+        try await db.dbQueue.write { db in
+            try db.moveSeries(from: mergeSrcID, to: newSeriesID, sourceID: movedSourceID)
+        }
+        #expect(Set(try catalog.fetchOPDSLibraryRemoteKeys(forSeriesID: newSeriesID, sourceID: movedSourceID)) == ["1", "M"])
+
+        // Unrecognized move drops .localLibrary("1") even when the new server exposes remoteKey "1",
+        // while keeping .localLibrary("2") referenced by an orphaned download.
+        let diffSourceID = "opds-diff"
+        let oldDiffBase = URL(string: "https://server-a.example/opds")!
+        let newDiffBase = URL(string: "https://server-b.example/opds")!
+        try catalog.upsertSources([Source(id: diffSourceID, kind: .opds, name: "Diff", baseURL: oldDiffBase)])
+        let diffScope = DirectionScope.local(sourceID: diffSourceID)
+        let diffLib1 = OPDSLibrary(sourceID: diffSourceID, remoteKey: "1", name: "Lib 1", sortOrder: 0)
+        let diffOldSeries = Series(id: "\(diffSourceID):series:a", sourceID: diffSourceID, title: "Old Book", volumeCount: 1, unreadCount: 1)
+        let diffOldVol = Volume(
+            id: "\(diffSourceID):vol:https://server-a.example/opds/book/a",
+            sourceID: diffSourceID,
+            seriesID: diffOldSeries.id,
+            title: "Completely Different Old Book",
+            volumeNumber: 1,
+            mediaKind: .comic,
+            editions: [Edition(
+                id: "\(diffSourceID):vol:https://server-a.example/opds/book/a:default",
+                key: "default",
+                label: "CBZ",
+                pageCount: 50,
+                isDefault: true,
+                mediaKind: .comic,
+                volumeID: "\(diffSourceID):vol:https://server-a.example/opds/book/a",
+                remoteURL: URL(string: "https://server-a.example/files/a.cbz")
+            )],
+            author: "Author A"
+        )
+        try await catalog.addCrawled(
+            series: [diffOldSeries],
+            volumes: [diffOldVol],
+            sourceID: diffSourceID,
+            isComplete: true,
+            libraries: [diffLib1],
+            seriesLibraryIDs: [diffOldSeries.id: [diffLib1.id]]
+        )
+        try directions.edit(.localLibrary("1"), direction: .ltr, scope: diffScope)
+        try directions.edit(.localLibrary("2"), direction: .rtl, scope: diffScope)
+        try downloads.enqueue(
+            sourceID: diffSourceID,
+            volumeID: "\(diffSourceID):vol:orphan-2",
+            editionKey: "default",
+            directionContext: DirectionContext(target: nil, libraries: [.localLibrary("2")])
+        )
+        try downloads.updateState(
+            sourceID: diffSourceID,
+            volumeID: "\(diffSourceID):vol:orphan-2",
+            editionKey: "default",
+            state: .completed(localPath: "\(diffSourceID)/orphan-2/default.cbz", byteSize: 100)
+        )
+
+        let diffServersBefore = try #require(try catalog.volumeServers(sourceID: diffSourceID))
+        try catalog.upsertSources([Source(id: diffSourceID, kind: .opds, name: "Diff", baseURL: newDiffBase)])
+        let diffNewSeries = Series(id: "\(diffSourceID):series:b", sourceID: diffSourceID, title: "New Book", volumeCount: 1, unreadCount: 1)
+        let diffNewVol = Volume(
+            id: "\(diffSourceID):vol:https://server-b.example/opds/book/b",
+            sourceID: diffSourceID,
+            seriesID: diffNewSeries.id,
+            title: "Brand New Title",
+            volumeNumber: 1,
+            mediaKind: .comic,
+            editions: [Edition(
+                id: "\(diffSourceID):vol:https://server-b.example/opds/book/b:default",
+                key: "default",
+                label: "CBZ",
+                pageCount: 80,
+                isDefault: true,
+                mediaKind: .comic,
+                volumeID: "\(diffSourceID):vol:https://server-b.example/opds/book/b",
+                remoteURL: URL(string: "https://server-b.example/files/b.cbz")
+            )],
+            author: "Author B"
+        )
+        let unrecognisedCrawl = try await catalog.addCrawled(
+            series: [diffNewSeries],
+            volumes: [diffNewVol],
+            sourceID: diffSourceID,
+            isComplete: true,
+            servers: [WebOrigin(newDiffBase)!],
+            formerAddresses: [oldDiffBase],
+            serversBeforeMove: diffServersBefore,
+            serverMoveIsConfirmed: false,
+            libraries: [diffLib1],
+            seriesLibraryIDs: [diffNewSeries.id: [diffLib1.id]]
+        )
+        #expect(unrecognisedCrawl.recognisedExistingBook == false)
+        let diffChoices = try directions.choices(in: diffScope)
+        #expect(diffChoices[.localLibrary("1")] == nil)
+        #expect(diffChoices[.localLibrary("2")] == .rtl)
+    }
+
+    @Test func testSortOrderStatusFiltersAndPreserveUpdatedAtOnSeriesDetail() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+        let downloads = DownloadStore(database: db)
+
+        let tyk = Source(id: "tyk", kind: .taiyaku, name: "Taiyaku")
+        let opds = Source(id: "opds", kind: .opds, name: "OPDS")
+        let local = Source(id: "local", kind: .local, name: "Local")
+        try catalog.upsertSources([tyk, opds, local])
+
+        let tykLib = TaiyakuLibrary(id: "tyk:library:1", sourceID: tyk.id, remoteID: 1, name: "Manga", scanned: true, sortOrder: 0)
+        let syncTime = Date(timeIntervalSince1970: 10_000)
+
+        let sMid = Series(id: "tyk:series:mid", sourceID: tyk.id, title: "Series 10", volumeCount: 5, unreadCount: 2, updatedAt: syncTime, addedOrder: 30, finishedCount: 2)
+        let sPartial = Series(id: "tyk:series:partial", sourceID: tyk.id, title: "Series 2", volumeCount: 5, unreadCount: 4, updatedAt: syncTime, addedOrder: 50, finishedCount: 1)
+        let sLocalProg = Series(id: "tyk:series:localprog", sourceID: tyk.id, title: "Alpha", volumeCount: 5, unreadCount: 5, updatedAt: syncTime, addedOrder: 10, finishedCount: 0)
+        let sServerProg = Series(id: "tyk:series:serverprog", sourceID: tyk.id, title: "Beta", volumeCount: 5, unreadCount: 5, updatedAt: syncTime, addedOrder: 40, finishedCount: 0)
+        let sUnread = Series(id: "tyk:series:unread", sourceID: tyk.id, title: "Gamma", volumeCount: 5, unreadCount: 5, updatedAt: syncTime, addedOrder: 20, finishedCount: 0)
+        let sSuperseded = Series(id: "tyk:series:superseded", sourceID: tyk.id, title: "Delta", volumeCount: 2, unreadCount: 0, updatedAt: syncTime, addedOrder: 5, finishedCount: 2)
+
+        let vLocalProg = Volume(id: "tyk:work:lp1", sourceID: tyk.id, seriesID: sLocalProg.id, title: "LP 1")
+        let vServerProg = Volume(id: "tyk:work:sp1", sourceID: tyk.id, seriesID: sServerProg.id, title: "SP 1", serverReadState: .inProgress)
+        let vSuperseded = Volume(id: "tyk:work:sup1", sourceID: tyk.id, seriesID: sSuperseded.id, title: "Sup 1")
+
+        let tykMemberships: [TaiyakuLibrarySeriesMembership] = [
+            .init(libraryID: tykLib.id, seriesID: sMid.id, sourceID: tyk.id, volumeCount: 5, unreadCount: 2, sortOrder: 2, addedOrder: 30, finishedCount: 2),
+            .init(libraryID: tykLib.id, seriesID: sPartial.id, sourceID: tyk.id, volumeCount: 5, unreadCount: 4, sortOrder: 0, addedOrder: 50, finishedCount: 1),
+            .init(libraryID: tykLib.id, seriesID: sLocalProg.id, sourceID: tyk.id, volumeCount: 5, unreadCount: 5, sortOrder: 3, addedOrder: 10, finishedCount: 0),
+            .init(libraryID: tykLib.id, seriesID: sServerProg.id, sourceID: tyk.id, volumeCount: 5, unreadCount: 5, sortOrder: 1, addedOrder: 40, finishedCount: 0),
+            .init(libraryID: tykLib.id, seriesID: sUnread.id, sourceID: tyk.id, volumeCount: 5, unreadCount: 5, sortOrder: 4, addedOrder: 20, finishedCount: 0),
+            .init(libraryID: tykLib.id, seriesID: sSuperseded.id, sourceID: tyk.id, volumeCount: 2, unreadCount: 0, sortOrder: 5, addedOrder: 5, finishedCount: 2),
+        ]
+
+        try await catalog.upsertTaiyakuCatalog(
+            sourceID: tyk.id,
+            series: [sMid, sPartial, sLocalProg, sServerProg, sUnread, sSuperseded],
+            volumes: [vLocalProg, vServerProg, vSuperseded],
+            libraries: [tykLib],
+            seriesMemberships: tykMemberships,
+            volumeMemberships: [
+                .init(libraryID: tykLib.id, volumeID: vLocalProg.id, sourceID: tyk.id),
+                .init(libraryID: tykLib.id, volumeID: vServerProg.id, sourceID: tyk.id),
+                .init(libraryID: tykLib.id, volumeID: vSuperseded.id, sourceID: tyk.id),
+            ]
+        )
+
+        try progressStore.saveProgress(ReadingProgress(volumeID: vLocalProg.id, editionKey: "a", pageIndex: 5, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 2_000)))
+        // Older incomplete edition "a" superseded by newer completed edition "b".
+        try progressStore.saveProgress(ReadingProgress(volumeID: vSuperseded.id, editionKey: "a", pageIndex: 5, totalPages: 100, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 1_000)))
+        try progressStore.saveProgress(ReadingProgress(volumeID: vSuperseded.id, editionKey: "b", pageIndex: 99, totalPages: 100, isCompleted: true, updatedAt: Date(timeIntervalSince1970: 2_000)))
+
+        // upsertSeriesDetail must not bump series.updatedAt (both scoped and global).
+        let laterTime = Date(timeIntervalSince1970: 99_999)
+        let detail = Series(id: sMid.id, sourceID: tyk.id, title: "Series 10 Updated", volumeCount: 5, unreadCount: 2, updatedAt: laterTime, addedOrder: 30, finishedCount: 2)
+        try catalog.upsertSeriesDetail(sourceID: tyk.id, series: detail, volumes: [], taiyakuLibraryID: tykLib.id)
+        try catalog.upsertSeriesDetail(sourceID: tyk.id, series: detail, volumes: [], taiyakuLibraryID: nil)
+        let afterDetail = try #require(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id).first { $0.id == sMid.id })
+        #expect(afterDetail.updatedAt == syncTime)
+        #expect(afterDetail.addedOrder == 30)
+        #expect(afterDetail.finishedCount == 2)
+
+        // Taiyaku library sorting.
+        #expect(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, sortOrder: .default).map(\.id) == [
+            sPartial.id, sServerProg.id, sMid.id, sLocalProg.id, sUnread.id, sSuperseded.id,
+        ])
+        #expect(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, sortOrder: .recentlyUpdated).map(\.id) == [
+            sPartial.id, sServerProg.id, sMid.id, sUnread.id, sLocalProg.id, sSuperseded.id,
+        ])
+        #expect(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, sortOrder: .titleAscending).map(\.id) == [
+            sLocalProg.id, sServerProg.id, sSuperseded.id, sUnread.id, sPartial.id, sMid.id,
+        ])
+        #expect(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, sortOrder: .titleDescending).map(\.id) == [
+            sMid.id, sPartial.id, sUnread.id, sSuperseded.id, sServerProg.id, sLocalProg.id,
+        ])
+        #expect(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, sortOrder: .mostUnread).map(\.id) == [
+            sLocalProg.id, sServerProg.id, sUnread.id, sPartial.id, sMid.id, sSuperseded.id,
+        ])
+
+        // Taiyaku status filters.
+        #expect(Set(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, statusFilter: .inProgress).map(\.id)) == [
+            sMid.id, sPartial.id, sLocalProg.id, sServerProg.id,
+        ])
+        #expect(Set(try catalog.fetchSeries(sourceID: tyk.id, taiyakuLibraryID: tykLib.id, statusFilter: .unread).map(\.id)) == [
+            sMid.id, sPartial.id, sLocalProg.id, sServerProg.id, sUnread.id,
+        ])
+
+        // OPDS + Local items (older updatedAt than Taiyaku syncTime!) to verify Ruling 3 on .all + .recentlyUpdated.
+        let opdsLibA = OPDSLibrary(sourceID: opds.id, remoteKey: "A", name: "Lib A", sortOrder: 0)
+        let opdsLibB = OPDSLibrary(sourceID: opds.id, remoteKey: "B", name: "Lib B", sortOrder: 1)
+        let opdsOld = Series(id: "opds:s:old", sourceID: opds.id, title: "OPDS Old", volumeCount: 5, unreadCount: 3, updatedAt: Date(timeIntervalSince1970: 500))
+        let opdsPartialOnly = Series(id: "opds:s:partialonly", sourceID: opds.id, title: "OPDS Partial", volumeCount: 5, unreadCount: 3, updatedAt: Date(timeIntervalSince1970: 600))
+        let opdsNew = Series(id: "opds:s:new", sourceID: opds.id, title: "OPDS New", volumeCount: 3, unreadCount: 3, updatedAt: Date(timeIntervalSince1970: 1_500))
+        let vOpdsOld = Volume(id: "opds:v:old", sourceID: opds.id, seriesID: opdsOld.id, title: "Old 1")
+        let vOpdsPartial1 = Volume(id: "opds:v:p1", sourceID: opds.id, seriesID: opdsPartialOnly.id, title: "P1")
+        let vOpdsPartial2 = Volume(id: "opds:v:p2", sourceID: opds.id, seriesID: opdsPartialOnly.id, title: "P2")
+        let vOpdsNew = Volume(id: "opds:v:new", sourceID: opds.id, seriesID: opdsNew.id, title: "New 1")
+        try await catalog.addCrawled(
+            series: [opdsOld, opdsPartialOnly, opdsNew],
+            volumes: [vOpdsOld, vOpdsPartial1, vOpdsPartial2, vOpdsNew],
+            sourceID: opds.id,
+            isComplete: true,
+            libraries: [opdsLibA, opdsLibB],
+            seriesLibraryIDs: [opdsOld.id: [opdsLibA.id], opdsPartialOnly.id: [opdsLibA.id], opdsNew.id: [opdsLibB.id]]
+        )
+        // addCrawled recalculates volumeCount/unreadCount from stored volumes; mark 1 of 2 finished.
+        try progressStore.saveProgress(ReadingProgress(volumeID: vOpdsPartial1.id, editionKey: "default", pageIndex: 10, totalPages: 10, isCompleted: true, updatedAt: Date(timeIntervalSince1970: 2_000)))
+        try catalog.recalculateUnreadCount(seriesID: opdsPartialOnly.id)
+        try downloads.updateState(
+            sourceID: opds.id,
+            volumeID: vOpdsOld.id,
+            editionKey: "default",
+            state: .completed(localPath: "opds/old/default.cbz", byteSize: 123)
+        )
+        try progressStore.saveProgress(ReadingProgress(volumeID: vOpdsOld.id, editionKey: "default", pageIndex: 10, totalPages: 50, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 4_000)))
+        try progressStore.saveProgress(ReadingProgress(volumeID: vOpdsNew.id, editionKey: "default", pageIndex: 10, totalPages: 50, isCompleted: false, updatedAt: Date(timeIntervalSince1970: 5_000)))
+
+        let localSeries = Series(id: "local:s:1", sourceID: local.id, title: "Local Book", volumeCount: 1, unreadCount: 1, updatedAt: Date(timeIntervalSince1970: 1_000))
+        let localVol = Volume(id: "local:v:1", sourceID: local.id, seriesID: localSeries.id, title: "Local 1")
+        try catalog.upsertCatalog(sourceID: local.id, series: [localSeries], volumes: [localVol])
+
+        // .all under .recentlyUpdated puts OPDS/Local (updatedAt DESC) before Taiyaku (addedOrder DESC).
+        #expect(try catalog.fetchSeries(sortOrder: .recentlyUpdated).map(\.id) == [
+            opdsNew.id, localSeries.id, opdsPartialOnly.id, opdsOld.id,
+            sPartial.id, sServerProg.id, sMid.id, sUnread.id, sLocalProg.id, sSuperseded.id,
+        ])
+        // .all under .default uses localizedStandardCompare Title (A-Z).
+        #expect(try catalog.fetchSeries(sortOrder: .default).map(\.id) == [
+            sLocalProg.id, sServerProg.id, sSuperseded.id, sUnread.id, localSeries.id, opdsNew.id, opdsOld.id, opdsPartialOnly.id, sPartial.id, sMid.id,
+        ])
+        // .downloaded includes completed downloads AND .local items.
+        #expect(Set(try catalog.fetchSeries(statusFilter: .downloaded).map(\.id)) == [opdsOld.id, localSeries.id])
+        // OPDS partial progress with finishedCount == nil (no incomplete reading_progress) counts as .inProgress.
+        #expect(Set(try catalog.fetchSeries(opdsLibraryID: opdsLibA.id, statusFilter: .inProgress).map(\.id)) == [opdsOld.id, opdsPartialOnly.id])
+        #expect(try catalog.fetchSeries(opdsLibraryID: opdsLibB.id, statusFilter: .inProgress).map(\.id) == [opdsNew.id])
+        // fetchContinueReading narrows to libA and offline items only.
+        #expect(try catalog.fetchContinueReading(limit: 10, opdsLibraryID: opdsLibA.id, statusFilter: .downloaded).map(\.id) == [vOpdsOld.id])
+        #expect(try catalog.fetchContinueReading(limit: 10, opdsLibraryID: opdsLibB.id, statusFilter: .downloaded).isEmpty)
+        #expect(try catalog.fetchContinueReading(limit: 10, opdsLibraryID: opdsLibB.id, statusFilter: .all).map(\.id) == [vOpdsNew.id])
+    }
+
+    @Test func testRecalculateSeriesCountsClearsFinishedCountOnPartialMultiLibraryHydration() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+
+        let source = Source(id: "tyk-partial", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let lib1 = TaiyakuLibrary(id: "tyk-partial:library:1", sourceID: source.id, remoteID: 1, name: "Lib 1", scanned: true, sortOrder: 0)
+        let lib2 = TaiyakuLibrary(id: "tyk-partial:library:2", sourceID: source.id, remoteID: 2, name: "Lib 2", scanned: true, sortOrder: 1)
+
+        let series = Series(
+            id: "tyk-partial:series:1",
+            sourceID: source.id,
+            title: "Multi Lib Series",
+            volumeCount: 5,
+            unreadCount: 4,
+            finishedCount: 1
+        )
+        let v1 = Volume(id: "tyk-partial:work:1", sourceID: source.id, seriesID: series.id, title: "Vol 1", serverReadState: .finished)
+        let v2 = Volume(id: "tyk-partial:work:2", sourceID: source.id, seriesID: series.id, title: "Vol 2", serverReadState: .unread)
+
+        let partialSeries = Series(
+            id: "tyk-partial:series:2",
+            sourceID: source.id,
+            title: "Unhydrated Partial Series",
+            volumeCount: 5,
+            unreadCount: 4,
+            finishedCount: 1
+        )
+        let p1 = Volume(id: "tyk-partial:work:p1", sourceID: source.id, seriesID: partialSeries.id, title: "P Vol 1", serverReadState: .unread)
+        let p2 = Volume(id: "tyk-partial:work:p2", sourceID: source.id, seriesID: partialSeries.id, title: "P Vol 2", serverReadState: .unread)
+
+        try await catalog.upsertTaiyakuCatalog(
+            sourceID: source.id,
+            series: [series, partialSeries],
+            volumes: [v1, v2, p1, p2],
+            libraries: [lib1, lib2],
+            seriesMemberships: [
+                .init(libraryID: lib1.id, seriesID: series.id, sourceID: source.id, volumeCount: 2, unreadCount: 1, sortOrder: 0, finishedCount: 1),
+                .init(libraryID: lib2.id, seriesID: series.id, sourceID: source.id, volumeCount: 3, unreadCount: 3, sortOrder: 0, finishedCount: 0),
+                .init(libraryID: lib1.id, seriesID: partialSeries.id, sourceID: source.id, volumeCount: 2, unreadCount: 2, sortOrder: 1, finishedCount: 0),
+                .init(libraryID: lib2.id, seriesID: partialSeries.id, sourceID: source.id, volumeCount: 3, unreadCount: 2, sortOrder: 1, finishedCount: 1),
+            ],
+            volumeMemberships: [
+                .init(libraryID: lib1.id, volumeID: v1.id, sourceID: source.id),
+                .init(libraryID: lib1.id, volumeID: v2.id, sourceID: source.id),
+                .init(libraryID: lib1.id, volumeID: p1.id, sourceID: source.id),
+                .init(libraryID: lib1.id, volumeID: p2.id, sourceID: source.id),
+            ]
+        )
+
+        #expect(Set(try catalog.fetchSeries(statusFilter: .inProgress).map(\.id)) == [series.id, partialSeries.id])
+
+        // Mark the sole finished volume in hydrated lib1 unread while lib2 remains unhydrated.
+        try catalog.setServerReadState(.unread, forVolumeID: v1.id)
+        try catalog.recalculateUnreadCount(seriesID: series.id)
+        try catalog.recalculateUnreadCount(seriesID: partialSeries.id)
+
+        let globalSeries = try #require(try catalog.fetchSeries().first { $0.id == series.id })
+        #expect(globalSeries.unreadCount == 5)
+        #expect(globalSeries.finishedCount == nil)
+
+        let lib1Series = try #require(try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: lib1.id).first { $0.id == series.id })
+        #expect(lib1Series.unreadCount == 2)
+        #expect(lib1Series.finishedCount == 0)
+
+        let lib2Series = try #require(try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: lib2.id).first { $0.id == series.id })
+        #expect(lib2Series.unreadCount == 3)
+        #expect(lib2Series.finishedCount == 0)
+
+        // With finishedCount cleared to nil on partial hydration, series drops out of .inProgress,
+        // while partialSeries (0 < unreadCount 4 < volumeCount 5) still matches via fallback clause.
+        #expect(try catalog.fetchSeries(statusFilter: .inProgress).map(\.id) == [partialSeries.id])
+        #expect(try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: lib1.id, statusFilter: .inProgress).isEmpty)
     }
 }

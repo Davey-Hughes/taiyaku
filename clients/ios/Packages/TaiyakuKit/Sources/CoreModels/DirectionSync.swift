@@ -111,7 +111,7 @@ extension DirectionTarget {
         switch self {
         case .global, .library, .series, .work:
             true
-        case .localSource, .localSeries, .localTitle:
+        case .localSource, .localLibrary, .localSeries, .localTitle:
             false
         }
     }
@@ -125,7 +125,7 @@ extension DirectionTarget {
             id > 0
         case .work(let slug):
             !slug.isEmpty
-        case .localSource, .localSeries, .localTitle:
+        case .localSource, .localLibrary, .localSeries, .localTitle:
             false
         }
     }
@@ -291,7 +291,7 @@ private struct DirectionWireTarget: Codable, Hashable, Sendable {
         case .work(let slug):
             try container.encode("work", forKey: .kind)
             try container.encode(slug, forKey: .slug)
-        case .localSource, .localSeries, .localTitle:
+        case .localSource, .localLibrary, .localSeries, .localTitle:
             throw DirectionWireError.localTargetNotAllowed(target)
         }
     }

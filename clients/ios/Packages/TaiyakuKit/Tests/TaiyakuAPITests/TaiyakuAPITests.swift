@@ -3522,6 +3522,106 @@ struct TaiyakuAPITests {
             try await client.postLibraryMarks(action: .read, works: [42])
         }
     }
+
+    @Test func testTaiyakuClientMapsAddedOrderAndFinishedCount() async throws {
+        let globalGrid = """
+        {
+          "series": [
+            { "id": 10, "title": "Series Ten", "works": 5, "editions": 1, "aligned": 0, "added": 77, "unread": 2, "finished": 2 },
+            { "id": 11, "title": "Legacy Series", "works": 4, "editions": 1, "aligned": 0, "added": 12, "unread": 3 }
+          ],
+          "unfiled": [
+            {
+              "id": 501,
+              "slug": "book-done",
+              "title": "Book Done",
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": false,
+              "finished": true,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 100, "missing": 0 }]
+            },
+            {
+              "id": 502,
+              "slug": "book-progress",
+              "title": "Book Progress",
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": false,
+              "finished": false,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 100, "missing": 0 }]
+            },
+            {
+              "id": 503,
+              "slug": "book-legacy",
+              "title": "Book Legacy",
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": true,
+              "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 100, "missing": 0 }]
+            }
+          ]
+        }
+        """
+        let seriesDetail = """
+        {
+          "series": { "id": 10, "title": "Series Ten", "works": 5, "editions": 1, "aligned": 0, "added": 77, "unread": 2, "finished": 2 },
+          "works": []
+        }
+        """
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let headers = ["Content-Type": "application/json"]
+            if url.path == "/api/library/status" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(#"{"libraries":[{"id":1,"name":"Manga","scanned":true}],"restricted":false}"#.utf8))
+            }
+            if url.path == "/api/library/series" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(globalGrid.utf8))
+            }
+            if url.path == "/api/library/series/10" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(seriesDetail.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let snapshot = try await client.fetchCatalogSnapshot(sourceID: "tyk")
+        let seriesByID = Dictionary(uniqueKeysWithValues: snapshot.series.map { ($0.id, $0) })
+        let memberBySeriesID = Dictionary(uniqueKeysWithValues: snapshot.librarySeries.map { ($0.seriesID, $0) })
+
+        #expect(seriesByID["tyk:series:10"]?.addedOrder == 77)
+        #expect(seriesByID["tyk:series:10"]?.finishedCount == 2)
+        #expect(memberBySeriesID["tyk:series:10"]?.addedOrder == 77)
+        #expect(memberBySeriesID["tyk:series:10"]?.finishedCount == 2)
+
+        #expect(seriesByID["tyk:series:11"]?.addedOrder == 12)
+        #expect(seriesByID["tyk:series:11"]?.finishedCount == nil)
+        #expect(memberBySeriesID["tyk:series:11"]?.addedOrder == 12)
+        #expect(memberBySeriesID["tyk:series:11"]?.finishedCount == nil)
+
+        #expect(seriesByID["tyk:unfiled:book-done"]?.addedOrder == 501)
+        #expect(seriesByID["tyk:unfiled:book-done"]?.finishedCount == 1)
+        #expect(memberBySeriesID["tyk:unfiled:book-done"]?.addedOrder == 501)
+        #expect(memberBySeriesID["tyk:unfiled:book-done"]?.finishedCount == 1)
+
+        #expect(seriesByID["tyk:unfiled:book-progress"]?.addedOrder == 502)
+        #expect(seriesByID["tyk:unfiled:book-progress"]?.finishedCount == 0)
+        #expect(memberBySeriesID["tyk:unfiled:book-progress"]?.addedOrder == 502)
+        #expect(memberBySeriesID["tyk:unfiled:book-progress"]?.finishedCount == 0)
+
+        #expect(seriesByID["tyk:unfiled:book-legacy"]?.addedOrder == 503)
+        #expect(seriesByID["tyk:unfiled:book-legacy"]?.finishedCount == nil)
+        #expect(memberBySeriesID["tyk:unfiled:book-legacy"]?.addedOrder == 503)
+        #expect(memberBySeriesID["tyk:unfiled:book-legacy"]?.finishedCount == nil)
+
+        let detail = try #require(try await client.fetchSeriesVolumes(sourceID: "tyk", remoteSeriesID: 10))
+        #expect(detail.series.addedOrder == 77)
+        #expect(detail.series.finishedCount == 2)
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {

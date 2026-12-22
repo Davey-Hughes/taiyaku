@@ -585,6 +585,62 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v17_opds_libraries") { db in
+            try db.create(table: "opds_libraries", options: [.ifNotExists]) { t in
+                t.primaryKey("id", .text).notNull()
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("remoteKey", .text).notNull()
+                t.column("name", .text).notNull()
+                t.column("sortOrder", .integer).notNull().defaults(to: 0)
+            }
+            try db.create(
+                index: "idx_opds_libraries_sourceID",
+                on: "opds_libraries",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_opds_libraries_source_remoteKey",
+                on: "opds_libraries",
+                columns: ["sourceID", "remoteKey"],
+                unique: true,
+                ifNotExists: true
+            )
+
+            try db.create(table: "opds_library_series", options: [.ifNotExists]) { t in
+                t.column("libraryID", .text).notNull().references("opds_libraries", onDelete: .cascade)
+                t.column("seriesID", .text).notNull().references("series", onDelete: .cascade)
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.primaryKey(["libraryID", "seriesID"])
+            }
+            try db.create(
+                index: "idx_opds_library_series_seriesID",
+                on: "opds_library_series",
+                columns: ["seriesID"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_opds_library_series_sourceID",
+                on: "opds_library_series",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            for table in ["series", "taiyaku_library_series"] {
+                let columns = Set(try db.columns(in: table).map(\.name))
+                if !columns.contains("addedOrder") {
+                    try db.alter(table: table) { t in
+                        t.add(column: "addedOrder", .integer)
+                    }
+                }
+                if !columns.contains("finishedCount") {
+                    try db.alter(table: table) { t in
+                        t.add(column: "finishedCount", .integer)
+                    }
+                }
+            }
+        }
+
         return migrator
     }
 }
