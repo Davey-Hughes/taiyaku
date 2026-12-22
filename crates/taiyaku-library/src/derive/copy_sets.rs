@@ -359,8 +359,11 @@ struct Seat {
 }
 
 /// A series name with case, spaces and punctuation folded away, so
-/// `Kaguya-sama Zunousen` and `Kaguya-sama_Zunousen` agree (§4).
-fn folded(series: &str) -> String {
+/// `Kaguya-sama Zunousen` and `Kaguya-sama_Zunousen` agree (§4). The one
+/// fold derive reads two spellings of a series by, so a copy linked across
+/// them and a chapter series read as its volumes' ([`super::series_fold`])
+/// agree on which names are one.
+pub(super) fn folded(series: &str) -> String {
     series
         .chars()
         .filter(|c| c.is_alphanumeric())

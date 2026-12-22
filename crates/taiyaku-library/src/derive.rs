@@ -207,6 +207,13 @@ pub struct DeriveReport {
     /// Chapters placed with their named volume, once per primary, even
     /// when kept as a spare of the whole volume.
     pub chapters_by_name: usize,
+    /// Each chapter series read as the one volume series its name matches
+    /// without punctuation ([`series_fold`], O884), as
+    /// `Bocchi the Rock → Bocchi the Rock! (72 chapters)`, by name. Counted
+    /// once per primary on every derive, as [`Self::chapters_by_name`] is: the
+    /// fold is read anew from the names each derive, and a person who finds
+    /// one wrong holds the chapters apart with a rule's literal `set_series`.
+    pub folded_series: Vec<String>,
     /// Entries left unread as Tachidesk's covers: a `thumbnails` directory
     /// beside a `mangas` one, and each entry beneath it
     /// ([`crate::rules::Resolved::unread_by`]). [`admit`] refuses them
@@ -1425,6 +1432,15 @@ fn grouped(
             // The full derive that hashes it counts it, so an early pass,
             // which opens no file, only notes the group it holds back.
             if mode == Mode::Early && hashes(&admitted) {
+                // A volume still to hash names its series to the fold as the
+                // full derive's would, so a pass folds a chapter the full
+                // derive folds and holds back the group it joins.
+                if let Some(series) = &admitted.series
+                    && admitted.resolved.volume.is_some()
+                    && !admitted.resolved.is_chapter()
+                {
+                    waiting.volumes.insert((series.clone(), root.id));
+                }
                 let key = own_key_of(&admitted, root, matched, reaching);
                 if key.1.is_some() && admitted.resolved.is_chapter() {
                     waiting_chapters.insert((key.clone(), reaching_of(reaching, root.id).to_vec()));
@@ -1463,7 +1479,7 @@ fn grouped(
         conn,
         staged,
         &mut named_series,
-        &mut waiting.keys,
+        &mut waiting,
         &waiting_chapters,
         reaching,
         report,
@@ -1512,6 +1528,9 @@ struct Waiting {
     /// The roots the job reads frozen, for rule 3, which asks about them only
     /// beside an entry here: empty where none waits.
     frozen: HashSet<i64>,
+    /// The series and directory of each that reads as a volume, which
+    /// [`series_fold`] reads as the staged volumes it will join.
+    volumes: BTreeSet<(String, i64)>,
 }
 
 /// Every root's entries as derivation reads them: each admitted, any that
@@ -3072,7 +3091,7 @@ fn place(
     conn: &Connection,
     mut staged: Vec<Staged>,
     named_series: &mut BTreeSet<String>,
-    waiting: &mut BTreeSet<GroupKey>,
+    waiting: &mut Waiting,
     waiting_chapters: &BTreeSet<(GroupKey, Vec<i64>)>,
     reaching: &HashMap<i64, Vec<i64>>,
     report: &mut DeriveReport,
@@ -3116,13 +3135,25 @@ fn place(
         }
     }
 
+    // Before the join by name, so a chapter read as its volumes' series joins
+    // them as one their own name would.
+    let fold = series_fold::Fold::read(&staged, &waiting.volumes, reaching);
+    report.folded_series = fold.apply(
+        &mut staged,
+        &is_copy,
+        &placement::hand_entry_works(conn)?,
+        &placement::held_entry_addresses(conn)?,
+        &crate::matches::reach(conn)?,
+        reaching,
+    );
+    let waiting_chapters = fold.hold_back(&mut waiting.keys, waiting_chapters);
     let hand_placed = crate::chapter_placements::read_all(conn)?;
     join_by_name(
         &mut staged,
         &is_copy,
         &hand_placed,
-        waiting,
-        waiting_chapters,
+        &mut waiting.keys,
+        &waiting_chapters,
         reaching,
     );
     let mut slots: Vec<Option<Staged>> = staged.into_iter().map(Some).collect();
@@ -7130,6 +7161,7 @@ mod fill;
 mod joins;
 mod placement;
 mod reading;
+mod series_fold;
 pub(crate) mod spreads;
 
 #[cfg(test)]

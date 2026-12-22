@@ -288,6 +288,12 @@ export interface Derived {
   chapters_by_hand: number
   chapters_by_name: number
   /**
+   * Each chapter series read as the one volume series its name matches
+   * without punctuation (O884), as `Bocchi the Rock → Bocchi the Rock! (72
+   * chapters)`.
+   */
+  folded_series: string[]
+  /**
    * Entries left unread as Tachidesk's covers: a `thumbnails` directory
    * beside a `mangas` one, and each entry beneath it.
    */

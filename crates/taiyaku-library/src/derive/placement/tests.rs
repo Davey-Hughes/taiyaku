@@ -81,7 +81,7 @@ pub(crate) fn volume_pair(
 }
 
 /// A `(start, end)` page span in a test fixture's paired runs.
-type PageSpan = (u32, u32);
+pub(crate) type PageSpan = (u32, u32);
 
 /// A `volume` pair (10 slots against 30) from `chapter` to `volume` at `c`,
 /// with `runs` (chapter pages to volume pages) and the page counts given,
@@ -161,7 +161,7 @@ pub(crate) fn copy_pair(conn: &Connection, a: &str, b: &str, c: f64, a_slots: u3
 /// The digest of the one file the walk found named `name`, in whichever
 /// directory, whether a member, a spare or neither holds it: a copy picked out
 /// of view, or a chapter once it is a spare, is no member.
-fn digest_named(conn: &Connection, name: &str) -> String {
+pub(crate) fn digest_named(conn: &Connection, name: &str) -> String {
     let found: BTreeSet<String> = conn
         .prepare("SELECT rel_path, sha256 FROM scan_entry WHERE sha256 IS NOT NULL")
         .and_then(|mut stmt| {
@@ -4407,7 +4407,7 @@ fn beside_an_admins_pick(label: &str) -> (crate::tests::TempDir, Library, derive
 }
 
 /// The id of volume `volume`'s work.
-fn work_of(conn: &Connection, volume: f64) -> i64 {
+pub(crate) fn work_of(conn: &Connection, volume: f64) -> i64 {
     conn.query_row("SELECT id FROM work WHERE volume = ?1", [volume], |r| {
         r.get(0)
     })
@@ -5143,7 +5143,7 @@ fn unpaired_run(from: (u32, u32)) -> RunEntry {
 }
 
 /// A work's alignments, as `project::sidecar` reads them back.
-fn alignments_of(conn: &Connection, work: i64) -> Vec<Alignment> {
+pub(crate) fn alignments_of(conn: &Connection, work: i64) -> Vec<Alignment> {
     project::sidecar(conn, work)
         .unwrap_or_else(|e| panic!("projects work {work}: {e}"))
         .alignments
@@ -5695,7 +5695,7 @@ fn a_chapter_copy_shown_anew_is_aligned_again_not_dropped() {
 /// stored with `chapter`'s lookup at [`VERSION`] and, for two chapters,
 /// `other`'s marked.
 /// The store turns a `same_number` pair to name the smaller digest first.
-fn pair_with_runs(
+pub(crate) fn pair_with_runs(
     conn: &Connection,
     kind: Kind,
     (chapter, other): (&str, &str),
@@ -5743,7 +5743,7 @@ fn pair_with_runs(
 
 /// The page of `alignment`'s from side each of the first `pages` pages of its
 /// to side reads on, `None` for a page on no paired run.
-fn from_page_of_each(alignment: &Alignment, pages: u32) -> Vec<Option<u32>> {
+pub(crate) fn from_page_of_each(alignment: &Alignment, pages: u32) -> Vec<Option<u32>> {
     let mut on = vec![None; usize::try_from(pages).expect("a fixture's pages")];
     for run in &alignment.runs {
         if let Some(to) = run.b {
@@ -5761,10 +5761,10 @@ fn from_page_of_each(alignment: &Alignment, pages: u32) -> Vec<Option<u32>> {
 /// The anchor's runs onto v01 in [`a_follower_shown_beside_its_anchor`]: its
 /// pages 0-1 on v01's 5-6 and 2-4 on 8-10, v01's page 7 being one the chapter
 /// does not print.
-const ANCHOR_RUNS: &[(PageSpan, PageSpan)] = &[((0, 1), (5, 6)), ((2, 4), (8, 10))];
+pub(crate) const ANCHOR_RUNS: &[(PageSpan, PageSpan)] = &[((0, 1), (5, 6)), ((2, 4), (8, 10))];
 
 /// The copy pair's runs there: the follower's pages 1-3 on the anchor's 0-2.
-const COPY_RUNS: &[(PageSpan, PageSpan)] = &[((1, 3), (0, 2))];
+pub(crate) const COPY_RUNS: &[(PageSpan, PageSpan)] = &[((1, 3), (0, 2))];
 
 /// v01 of 14 pages under `raw`, c004 of 3 under `fan`, unpaired, and two
 /// 5-page copies of c005 under `fan`: the anchor, its pair onto v01 at floor

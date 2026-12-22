@@ -44366,3 +44366,434 @@ The cost is linear in the books, so 1,000 books cost about a tenth of that. The
 check now runs without `MATERIALIZED`, and `the_block_offsets_refresh_looks_each_digest_up_by_index`
 fails on a plan step that materializes. Taking `MATERIALIZED` back in makes it
 fail on `MATERIALIZE chosen`.
+
+## O884: chapter series read as their volumes' (2026-12-20)
+
+The owner's narrow fold (option C, ruling 5 of the 5e-1 plan): a chapter
+series no volume names takes the one volume series it matches without
+punctuation, in a library they share, and never two volume series.
+`derive::series_fold::Fold` reads the volume series, `Fold::apply` renames
+the chapters' series, and `derive::place` runs it after byte copies are found
+and before `join_by_name`, so the join by name, the chapter entry, placement
+by pages and the follow all meet the chapter in its volumes' series.
+
+### The calls it makes
+
+- **The fold is copies' own.** `copy_sets::folded`, unchanged (made
+  `pub(super)`): letters and digits of any script, lower-cased; punctuation,
+  symbols and whitespace dropped. So case and spacing fold too, as the owner
+  ruled on 2026-12-20 (`Sousou No Frieren` → `Sousou no Frieren`,
+  `BOCCHI_THE_ROCK` → `Bocchi the Rock!`), and
+  `×` drops while `X` stays, so `Spy X Family` and `Spy × Family` stay
+  apart. A name that folds to nothing matches nothing.
+- **Never two counts every volume series in the derive**, not only those in a
+  library the chapter shares: `Foo!` in one library and `Foo?` in another
+  take no chapter of `Foo`, as the owner ruled on 2026-12-20.
+- **A volume** is any staged entry with a series, a volume and no chapter, a
+  byte copy too; in an early pass also every entry still to hash that reads
+  so. **A chapter** is a primary, not a byte copy; a rule's literal
+  `set_series` holds it. An entry an admin gave a series keeps every chapter it
+  holds and takes in a folded one as it takes a chapter new to it ("Review 1:
+  entries an admin gave a series" and "Review 2: a folded chapter goes where
+  its volumes' name would put it", below), except where a library with
+  matching on reaches the chapter ("Independent review: no fold into a held
+  entry with matching on", below). Its libraries are those reaching its
+  own directory, which key its entry; a byte copy's directory does not count.
+- **An early pass folds as the full derive will**, as `Fold::read` takes the
+  volumes still to hash. `Fold::hold_back` adds, for each key a chapter still
+  to hash holds back, the key it takes once folded, so the volume or entry it
+  will join waits for it as one its own name gives it does.
+- **The scan report names each fold**: `folded_series`, a line per pair of
+  series with the chapters it took, in the CLI, `derive_report_json` and the
+  web report ("Chapter series read as their volumes' series").
+
+### Tests and hand mutations
+
+Thirteen tests in `derive/series_fold/tests.rs` (twenty-four after review 1,
+twenty-eight after review 2, twenty-nine with the folded follower's,
+thirty-three after the independent review and thirty-five after its re-review,
+all below), one in the CLI's
+`library/tests.rs`, one in `config_api/tests.rs` and one web case in
+`ScanReport.test.tsx`. Twenty hand mutations, each run against the fold's
+tests and each failing at least one: waiting volumes dropped (the early-pass
+test); the first candidate taken for the one (`two_volume_series_…`);
+candidates counted only in a shared library (that test and
+`a_series_a_volume_names_is_never_folded`); the rule hold dropped; the library
+check dropped; the hand-entry check dropped, or made per chapter (both
+`an_entry_an_admin_gave_a_series_keeps_its_chapters`, the second by its new
+chapter); the empty-fold check dropped; the no-op guard dropped (`Bar → Bar`
+in the report); byte copies read as chapters (the copy test's count); the fold
+run after the join by name; the report not kept; waiting chapters read as
+volumes; staged chapters read as volumes; the plural flipped; the count
+doubled; either half of `hold_back` dropped, its twins kept from the join by
+name, or a twin keeping its own series (the two hold-back tests). A
+pages-above-zero check on waiting volumes was a mutant nothing could kill:
+`hashes` already requires pages, so the check was dropped.
+
+### On a copy of the test library
+
+A hard-linked copy of `manga-test`'s `Volumes`, `Chapters`, `Raw` and
+`Titletree` in one library, stock default rules, each directory keyed by its
+name; scanned and hashed by main's release build (`3f3d50a81`, matching on,
+no fingerprints, so no pairs), then derived from that store by main's build
+and the branch's, matching on, and again after switching matching off. Every
+command ran under `bwrap` with `manga-test` and the copy read-only: each
+watch probe was refused (EROFS), `find -newer` over `manga-test` afterwards
+found nothing, and its `library.db` was never opened.
+
+The prediction, written first from the names alone, gave three folds, and
+they were the three the report printed in both modes: `Bocchi the Rock →
+Bocchi the Rock! (88 chapters)`, `One Punch Man → One-Punch Man (69
+chapters)` (files named `One-Punch Man - cNNN (year)` in a directory without
+the hyphen, so the directory's name stood) and `Sousou No Frieren → Sousou no
+Frieren (30 chapters)` (Titletree's Mossyharbour title, case only). Against
+main, exactly those 187 members changed work in each mode, and no other:
+
+| | main | branch |
+|---|---|---|
+| on: works / chapters left in entries | 926 / 2,468 | 925 / 2,468 |
+| on: the 187 chapters | own series' entries | volume series' entries |
+| off: works / by name / between volumes / in entries | 932 / 152 / 7 / 2,309 | 936 / 234 / 13 / 2,221 |
+| off: Bocchi's 88 | its own entry | 82 on v01–v07 by name, 6 extras after their volumes |
+
+The six `Bocchi the Rock - c82`–`c87` files stay in `Bocchi the Rock! - Alt
+Translated` in every run: their series is the directory's, which carries a
+qualifier rather than punctuation. A second derive by the branch in each mode
+wrote nothing (`.dump` identical).
+
+What the branch's report adds, each traced: the `Sousou No Frieren` entry
+folds away into the `Sousou no Frieren` entry, which now holds the
+`chapters` and `titletree` sequences and keeps its slug
+`sousou-no-frieren-chapters-2`; "1 row discarded" (on) is that entry's
+`titletree` edition row with language `en`, which the derive writes again on
+the target's; "19" (off, from main's matching-off store) adds the 18 spread
+flags of Bocchi's retired chapter edition, measured again on the editions its
+chapters went to (9, 3, 4, 1 and 1 on v01, v03, v04, v05 and the c13.5 extra).
+`page_flag` holds 6,493 spread flags and `edition` 8 described rows in every
+store. "3 series holding no work" (on; 2 off) are the three source series,
+whose rows stay: on, the `Bocchi the Rock` and `One Punch Man` entries keep
+their rows and slugs (`bocchi-the-rock-chapters`, `one-punch-man-chapters`),
+found by their files in their new series; off, `Bocchi the Rock`'s entry row
+stays at its address with no edition, as an entry whose chapters join several
+volumes does on main.
+
+That run was on the branch before its reviews. Repeated with the fold as it
+stood before the independent review, before the branch was stacked on O910's,
+on a fresh copy scanned and hashed again, it gave the same three folds and the
+same member tables in both modes, and a second derive wrote nothing.
+
+Neither store held a pair. A third run took a store holding a full match pass's
+(2,116 volume pairs and 214 same-number, one library, matching on) and derived
+copies of it with main's build (`0095de656`), O910's and the branch's as it
+stood before the independent review. The fold names the same 187 chapters and
+changes no row: 23 of them anchor, and the rest stood in their volumes' series
+already, put there, by reading, by the directory rule and the copy merge.
+O910's build differs from main's in two alignments, both Kobayashi v17's, 14
+more pages paired in each; `unwritten_alignments` is 21 in all three, and a
+second derive writes nothing. None of the 187 follows an anchored copy; the
+unit test `a_folded_follower_aligns_through_its_volume_named_anchor` covers
+one. Three hand mutations each fail it: the follower's runs dropped, the fold
+dropped, and the fold clearing the chapter's place.
+
+With matching switched off on copies of that store, main's build left the old
+alignment on nine Kobayashi editions whose members had changed, and this PR's
+on those and on Bocchi's seven (O953). Seven of the nine and six of the seven
+then pair pages with another chapter's: `taiyaku lookup` sends Kobayashi v02's
+page 17, paired with c12's first page before, to c11's first. With matching on,
+splitting c12's pair where c11 and c13 were placed by hand left its runs on
+c13's pages. With c11 alone placed and c12's score set under the bar in the
+store, the alignment stayed, its pages past the edition's end.
+
+### Review 1: entries an admin gave a series
+
+The whole-branch review found the fold reading the chapters of a chapter entry
+an admin gave a series each by its own name. Placement keeps such an entry
+whole (`kept_by_hand`) and takes no follower into one
+(`follow_directories`); the fold had neither rule. A chapter folded into a
+held entry, and the next derive, finding its digest held, read it under its
+own name again, so it took the admin's series with it and left the entry's
+own chapter on a new row. An entry the fold had filled split once an admin
+held it, its chapters read apart.
+
+`Fold::apply` now reads a held entry's chapters together.
+`placement::hand_entry_works` names each held entry's work by its members'
+digests (`Hands::entries`, a set before, maps each to its work), and the
+chapters of one held work in one set of libraries take the one series every
+one of them reads or folds into (`series_fold::one_series`). Where they all
+read one series that folds into a volume series, either would do and none
+moves, so an entry held before its volumes came keeps its chapters as before.
+Any other chapter does not fold where its own series and libraries name a
+held entry, where it waits as a chapter new to one does. Review 1's fix also
+refused the fold where the volume series and libraries named a held entry, or
+a held entry stood at their address (`placement::held_entry_addresses`), and
+review 2 found that too wide and dropped both (below).
+
+Eleven tests. The review's two reproductions
+(P1a's, `a_held_entry_takes_in_a_folded_chapter_as_one_new_to_it` since
+review 2 rewrote it,
+`an_entry_an_admin_gives_a_series_after_a_fold_keeps_the_chapters_it_holds`)
+and the address case (`…_an_admin_gave_its_volumes_series`, also rewritten)
+each failed on the branch before the fix for the reason it names; for P1a's
+and the address case, that was their review-1 versions (review 2 records the
+rewritten ones). The review's six probes of
+claims no test held: one library of two reaching the volumes, a volume's byte
+copy under another spelling, a book that is no chapter, the hand's libraries,
+and an early pass's libraries and never two. Two hold the fix's own reading
+and passed before it: `two_entries_an_admin_gave_series_in_one_library_keep_apart`
+and `a_chapter_folds_beside_an_entry_an_admin_gave_a_series_in_another_library`.
+
+Thirty-nine hand mutations, each run against the fold's tests on the final
+code: the twenty above, rewritten where the code moved, the review's eight
+and eleven of the fix's, and every one fails at least one test. The hand-entry
+check made per chapter, which is the branch before the fix, fails P1b's test. The review's six
+survivors now fail their probes' tests: `.any` made `.all` (the
+one-library-of-two test); volumes' byte copies not counted (the byte-copy
+test); the own-series hold read by series alone (the hand's-libraries test);
+waiting volumes reaching every library and never two blind to a waiting
+series (the two early-pass tests); the chapter filter dropped (the
+no-chapter test). Of the fix's: the held-target check dropped, or the series
+the entry keeps not recorded (P1a's and P1b's tests); the address check
+dropped, or its address read without libraries (the address test); the
+own-series check dropped, or a split entry recording nothing (the hand-entry
+tests); the entry's series read from fold targets alone (those and the
+two-entries test) or by `any` (P1b's test); its works keyed without
+libraries (five tests) or every held work made one (the two-entries test);
+and the held-target check read by series alone, which survived the whole
+crate until
+`a_chapter_folds_beside_an_entry_an_admin_gave_a_series_in_another_library`
+was added.
+
+What it leaves: where a later derive no longer reads a held entry's chapters
+as one series, as when a second volume series folding alike arrives, each
+keeps its own and the entry splits. In a probe, not committed, the held row
+kept the folded chapter and the other went to a new row without the admin's
+series, and stayed so. Keeping such an entry whole needs a rule the code does
+not have (a hand overriding never two, or the entry's series stored), which
+is the owner's call: O948 (review 2, below).
+
+On the copy of the test library, from the same hashed store, by main's build,
+the branch's before the fix and the fix's, under `bwrap` with `manga-test`
+read-only (nothing under it newer than the run's start, its `library.db`
+untouched), the copy deleted after. With no admin hands the fix's member
+tables equal the branch's before it, byte for byte, matching on and off;
+against main's the same 187 members differ; a second derive writes nothing.
+Then `Sousou no Frieren`'s chapter entry, its 10 `chapters` members and the 30
+folded Titletree ones, was given an admin's series. The fix kept all 40 on
+that row on two derives, the report still naming the Frieren fold. The build
+before the fix split them, the 10 keeping the row and the 30 going to a new
+`Sousou No Frieren` row without the admin's series; the next derive joined
+them again and the one after split them, flipping on every derive. The
+prediction, written first, had the split and not its shape: it gave the row
+to the 30 and called the split stable, as the unit probe's had been.
+
+### Review 2: a folded chapter goes where its volumes' name would put it
+
+The second review found review 1's two refusals too wide. With matching off,
+the fold refused every chapter of a volume series in the libraries of an
+entry an admin held under that series, or in those of one standing at its
+address, and not only the chapters that would sit in that entry. So a chapter
+that would join its volume by name stayed out of it, or left it once the admin
+held the entry (review 2's probes, not committed).
+
+The branch's coordinator ruled on 2026-12-20, taking review 2's way (a), that
+the fold names a chapter as a file named with the volume series is named, so a
+held entry takes a folded chapter as `kept_by_hand` takes a chapter new to it,
+and the hand still wins: the entry keeps the admin's series. `Fold::apply`
+drops both refusals, and `placement::held_entry_addresses` is private to
+placement again. A held chapter is read with its entry alone: read again as
+any other chapter, one the entry's series moved would fold a second time, and
+the report would name a fold of a series into itself.
+
+Files named `Bocchi the Rock! - v01 c001` and `… - v03 c015`, under
+`fan/Bocchi the Rock!`, went to the same works and rows as the folded files in
+each shape tried: an entry held before `c001` and `c015` arrive, the address
+case, and the matching-on case below (fix 2's probes, not committed).
+
+- **The three reproductions are tests**, each failing on the branch before
+  the fix for its reason, `c001` kept out of volume 1 or taken out of it:
+  `a_hold_on_the_volumes_entry_keeps_no_chapter_from_its_volume`,
+  `a_hold_on_the_volumes_entry_takes_no_chapter_out_of_its_volume` and
+  `an_entry_an_admin_gave_the_volumes_series_keeps_no_chapter_from_its_volume`.
+  Review 1's two tests that held "gains none" now hold what the fold does:
+  `a_held_entry_takes_in_a_folded_chapter_as_one_new_to_it` (`c015` joins
+  `Custom` and stays), and
+  `a_chapter_folds_beside_an_entry_an_admin_gave_its_volumes_series` (`c015`
+  sits in a second `Bocchi the Rock!` entry beside the held one, as a file
+  named so does). Where a held entry gains a chapter, its test compares the
+  entry's row derive to derive, not with its row before the chapter came: a
+  held entry that gains a chapter moves to a new row with no fold in play too
+  (row 1 to 2 in review 2's probe).
+- **With matching on, a hold now takes a chapter a pair placed in a volume
+  into the held entry.** In review 2's probe, `c001` sits in volume 1 by its
+  pair; once `Bocchi the Rock!`'s entry is held, `c001` is in `Custom` and
+  stays there. Before the fix it stayed in volume 1, refused the fold. A file
+  named `Bocchi the Rock! - v01 c001` goes the same way, as `kept_by_hand`
+  lets no chapter of a held entry's group anchor (review 3, below, and O950).
+- **A sibling arriving after an entry the fold filled was held** joins its
+  siblings in it, so review 2's R2-M1 no longer arises. Across two libraries,
+  the chapter in a directory both reach joins the held entry, and the one in a
+  directory only one reaches folds into a new entry of the volume series
+  there.
+- **A rule on one of a held entry's chapters**: the chapters of an entry held
+  before its volumes came all read `Bocchi the Rock`, and a rule's literal
+  series on one leaves it no volume series to fold into, so the entry's series
+  is `Bocchi the Rock` alone and a chapter new to it waits there, as with no
+  rule. With the fix, recording that series no longer showed in any test of
+  the crate, and `a_rule_on_a_held_entrys_chapter_keeps_a_new_chapter_waiting_there`
+  now holds it.
+- **Left for O948**: the second volume series that splits a held entry and the
+  tie, where every chapter of an entry the fold filled reads `Bocchi the Rock`
+  and holding it pulls `c001` out of volume 1 into it. Both give on the fix
+  what they gave on the branch before it. Neither is a test, since each could
+  assert only the defect.
+
+Thirty-eight hand mutations, each run against the fold's tests on the final
+code, and every one fails at least one: review 1's thirty-nine less the four
+whose code is gone (the held-target and address checks, the address read
+without libraries, the held-target check by series alone), and three of this
+fix's. Restoring the held-target refusal fails `a_held_entry_takes_in_…` and
+the two `a_hold_on_the_volumes_entry_…` tests; restoring the held-address
+refusal, the rewritten address test and `an_entry_an_admin_gave_the_volumes_series_…`;
+dropping the held chapters' skip, P1b's test (a `Bocchi the Rock! → Bocchi
+the Rock!` line in the report) and the three that fold into a held entry. Not
+recording the series a held entry keeps survived the whole crate until the
+rule test above was added, and fails it now.
+
+### Review 3: a hold with matching on (O950)
+
+The third review found no new Critical or Important breakage in review 2's fix
+and one effect to rule on. On main, `placement::anchors` passes over every
+entry group that `kept_by_hand` holds, and a group is held once any of its
+files is a held entry's. So with matching on, an admin's hold on a chapter
+entry stops every chapter of its group anchoring, and a chapter a pair had
+placed in a volume goes into the entry. On main that was so for files named
+with the volume series; the fold now reads a chapter named without the
+punctuation as one, so it goes the same way. In the probes' logs, not
+committed, the branch before review 2's fix keeps the paired `c001` in volume
+1 once `Bocchi the Rock!`'s entry is held; with the fix it goes into `Custom`,
+and so does a file named `Bocchi the Rock! - v01 c001`. The branch's
+coordinator accepted it under way (a) on 2026-12-20, as `kept_by_hand`'s rule
+on main: on a library with matching on, a hold on a chapter entry can pull
+every chapter of that series its pairs placed out of its volumes, up to
+Bocchi's 88 folded chapters on the test library, until O950 is fixed. The
+independent review's fix, below, keeps the folded ones in their volumes.
+
+Two tests' docs claimed more than holds and now say "with matching off"
+(`a_hold_on_the_volumes_entry_keeps_no_chapter_from_its_volume`, which also
+names O948, and `a_hold_on_the_volumes_entry_takes_no_chapter_out_of_its_volume`).
+Review 2's two rewritten tests, run on the branch before its fix, each fail
+for the reason they name:
+`a_held_entry_takes_in_a_folded_chapter_as_one_new_to_it` with `c015` in
+`Bocchi the Rock`'s own entry, and
+`a_chapter_folds_beside_an_entry_an_admin_gave_its_volumes_series` with one
+`Bocchi the Rock!` entry where it wants two.
+
+### Independent review: no fold into a held entry with matching on
+
+An independent review of the whole branch found that O950's folded half
+changes main's behaviour without the owner's ruling. On main,
+`placement::follow_directories` and `merge_unanchored_copy_series` add no
+chapter to an entry an admin holds, found by its files or at its address,
+and the fold had no such check. With matching on, holding `Bocchi the
+Rock!`'s chapter entry pulled a folded `c001`, which its pair had placed in
+volume 1, into the held entry; main, with no fold, leaves it in volume 1. The
+owner ruled on 2026-12-22 for the review's second option: with matching on,
+the fold takes no chapter into an entry an admin holds.
+
+`Fold::apply` passes over a chapter whose volume series and libraries name
+an entry a held entry keeps (`kept`), or whose volume series stands at a
+held entry's address (`placement::held_entry_addresses`, `pub(super)` again
+for this), where a library with matching on (`matches::reach`) reaches the
+chapter through its own directory or a byte copy's. It reads that by the
+chapter's digest across every staged file, as placement's `matching` reads a
+file's directory and its copies'. Only there can a pair place the chapter,
+now or once one comes, so only there does a hold cost it its place.
+`follow_directories` reads no matching itself: its leads come from chapters
+a pair placed and from chapters an admin placed by hand, which
+`kept_by_hand` does not stop. With matching off in every library reaching
+the chapter, the fold does what it did: review 1's refusals were dropped for
+keeping chapters out of their volumes with matching off, and they stay
+dropped there.
+
+The check's first version also asked that the library reach the volumes, and
+read the chapter's own directory alone. Its re-review found two chapters it
+took into a held entry where main's pair placed them: one whose byte copy
+alone lay in a library with matching on, and one in a library with matching
+on while no such library reached the volumes, placed once one did. The review
+option the owner approved reads "with matching on in the chapter's
+libraries", and the branch's coordinator ruled on 2026-12-22 that the check
+read those words, byte copies included.
+
+Six tests:
+
+- `with_matching_on_a_hold_on_the_volumes_entry_takes_no_placed_chapter_out_of_its_volume`,
+  the review's probe. On the branch before the check it failed with `c001` in
+  `Custom` and `chapters_by_pages` 0 on both derives.
+- `with_matching_on_a_chapter_is_not_folded_to_an_entry_an_admin_gave_its_volumes_series`,
+  the address. Before the check it failed with two `Bocchi the Rock!`
+  entries where it wants one, `c001` in the second.
+- `with_matching_on_for_the_chapter_alone_a_held_entry_takes_no_folded_chapter`:
+  matching on for the chapter's library and not the volumes'. `c001` keeps
+  its own series' entry. Its first version held the opposite; this one failed
+  on the first version's code with `c001` in `Custom`.
+- `a_chapter_kept_from_a_held_entry_is_placed_once_matching_reaches_its_volumes`,
+  the re-review's probe: the case above, then the volumes' library switches
+  matching on and a pair comes. On the first version's code it failed with
+  `c001` in `Custom` and `chapters_by_pages` 0 on both derives.
+- `a_byte_copy_where_matching_is_on_keeps_its_chapter_from_a_held_entry`, the
+  re-review's other probe. On the first version's code `c003` was in
+  `Custom` once it arrived.
+- `with_matching_on_for_the_volumes_alone_a_hold_keeps_no_chapter_from_its_volume`:
+  matching on for the volumes' library alone, so `c001` folds and joins
+  volume 1 by name, as with matching off. It passes with the check dropped.
+
+Six hand mutations of the final check, each run against the fold's tests, and
+each fails at least one:
+
+- the check dropped: the first five tests;
+- the check inverted: eleven, the five with matching off that fold a chapter
+  into or beside a held entry and the six above;
+- byte copies not read: the byte-copy test;
+- the volumes' reach required again: the chapter-alone and switched-on tests;
+- the address check alone: four, the probe's, the chapter-alone, the
+  switched-on and the byte-copy tests;
+- the held entry's key alone: the address test.
+
+No other test changed, and the whole `taiyaku-library` crate passes.
+
+What the check leaves, two cases. In each the fold puts a chapter in a held
+entry that then keeps it from its pages, where without the fold it would sit
+in its own series' entry, which that hold does not cover, and a pair would
+place it wherever a library with matching on reaches its volumes too:
+
+- a folded chapter that sat in the volumes' entry, not yet placed, when an
+  admin gave that entry a series;
+- a folded chapter a held entry took in while every library reaching it,
+  through its directory or a byte copy's, had matching off, once a library
+  with matching on reaches it: its library switching matching on, a byte copy
+  arriving in such a library, or its directory added to one.
+
+In probes, not committed, on the final check, each chapter stayed in
+`Custom` on two derives with `chapters_by_pages` 0: `c001` folded, then
+the hold and a pair; `c003`, numbered with no volume, taken in with matching
+off and then its library switched on and a pair; and `c003` again, then a
+byte copy in `Elsewhere` and a pair. A directory added to a library is from
+reading: a held chapter is read with its entry ahead of the check, however
+matching came to reach it. The re-review ran the first two on the first
+version's code with the fold switched off, standing in for main, and each
+chapter went into volume 1. Keeping them out would mean reading a held
+entry's chapters apart, which split entries in review 1. O950's row records
+both.
+
+Both store runs in "On a copy of the test library", above, were repeated on
+2026-12-22 with the code this PR merges and with main as it then stood
+(`7dd0f6210`), from the same two stores and in the same modes. On the store
+with no pairs, matching on and off, the report named the same three folds,
+the same 187 files moved and no other, and every table is as in the earlier
+runs but for the import time a derive stamps on the works it makes with
+matching off. On the store with pairs, matching on, all 76 tables are the same
+row for row with and without the fold, its 275 alignments and 3,462 runs among
+them, as the 187 chapters stand in their volumes' series in main's store. A
+second derive wrote nothing in every case. Neither store holds an entry an
+admin gave a series, so neither run reaches the held-entry check: what the
+check does rests on the unit tests and hand mutations above.

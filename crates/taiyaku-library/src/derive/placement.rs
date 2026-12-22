@@ -412,7 +412,13 @@ fn follow_directories(
 
 /// The `(sort_title, entry_libraries)` addresses of chapter entries whose
 /// series an admin set by hand.
-fn held_entry_addresses(conn: &Connection) -> Result<HashSet<(String, Option<String>)>, String> {
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub(super) fn held_entry_addresses(
+    conn: &Connection,
+) -> Result<HashSet<(String, Option<String>)>, String> {
     conn.prepare(
         "SELECT s.sort_title, w.entry_libraries FROM work w
            JOIN series s ON s.id = w.series_id
@@ -1313,8 +1319,8 @@ struct Hands {
     /// the hand's, by work, under the digest of each member it holds that is
     /// no guest.
     series: HashMap<String, BTreeMap<i64, String>>,
-    /// The digest of each member a chapter entry's such work holds.
-    entries: HashSet<String>,
+    /// The work of each member a chapter entry's such work holds, by digest.
+    entries: HashMap<String, i64>,
     /// As `series`, of each such work a file is a guest on: every file of an
     /// edition a join brought, the copies it sets aside included, as a
     /// chapter's pair may name any copy. Where a guest shares its host's key
@@ -1391,7 +1397,7 @@ impl Hands {
                 continue;
             }
             if entry {
-                hands.entries.insert(sha256.clone());
+                hands.entries.insert(sha256.clone(), work);
             }
             hands.series.entry(sha256).or_default().insert(work, series);
         }
@@ -1404,6 +1410,18 @@ impl Hands {
         }
         Ok(hands)
     }
+}
+
+/// The work of each member a chapter entry holds whose work an admin gave a
+/// series by hand, by the member's digest: the entry keeps every chapter it
+/// holds ([`kept_by_hand`]), so [`super::series_fold`] reads its chapters
+/// together.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub(super) fn hand_entry_works(conn: &Connection) -> Result<HashMap<String, i64>, String> {
+    Ok(Hands::read(conn)?.entries)
 }
 
 /// Every file `group` holds: each candidate and each of its spares.
@@ -1422,7 +1440,7 @@ fn files(group: &Group) -> impl Iterator<Item = &Candidate> {
 /// so a chapter new to the entry waits with the rest. A hand series on a
 /// volume's work holds only the chapters in that work ([`held_in`]).
 fn kept_by_hand(entry: &Group, hands: &Hands) -> bool {
-    files(entry).any(|file| hands.entries.contains(&file.sha256))
+    files(entry).any(|file| hands.entries.contains_key(&file.sha256))
 }
 
 /// The series `chapter` is held in against an anchor in the volume file of

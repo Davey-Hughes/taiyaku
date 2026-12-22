@@ -1561,6 +1561,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         chapters_by_pages,
         chapters_by_hand,
         chapters_by_name,
+        folded_series,
         tachidesk_thumbnails,
         unreadable,
         suppressed,
@@ -1665,6 +1666,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
     json["between_volumes"] = serde_json::json!(between_volumes);
     json["chapters_by_pages"] = serde_json::json!(chapters_by_pages);
     json["chapters_by_hand"] = serde_json::json!(chapters_by_hand);
+    json["folded_series"] = serde_json::json!(folded_series);
     json["tachidesk_thumbnails"] = serde_json::json!(tachidesk_thumbnails);
     json["waiting_rows"] = serde_json::json!(waiting_rows);
     json["read_through"] = serde_json::json!(read_through);
