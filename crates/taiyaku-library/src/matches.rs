@@ -18,6 +18,12 @@ use crate::{Nested, scan};
 /// holds this equal to.
 pub const BAR: f64 = 0.87;
 
+/// The C from which a candidate's stretch of a pack counts, a stretch exactly
+/// at it included: the bar the print test froze for its `pack` line
+/// (`print_test/bars.json`), which `taiyaku-cli`'s
+/// `the_server_pack_bar_is_the_frozen_bar` holds this equal to.
+pub const PACK_BAR: f64 = 0.495_655_848_546_315_06;
+
 /// The V from which a pair is stored; under it only the file's lookup is.
 /// Pairs between this and [`BAR`] are kept for the align suggestions of spec
 /// §7, which score nothing of their own.
