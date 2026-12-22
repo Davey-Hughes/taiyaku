@@ -1,0 +1,169 @@
+{
+  "about": "Generated page pairs for the page matcher, docs/superpowers/specs/2026-12-21-page-matching-design.md, \"The measurement\". No published page is used. A page is width by height pixels of grey 255. A scene's shapes are in units of its art's height, from the art's top-left; a page's art places the scene at [left, top, height] in pixels. A pixel takes the ink of the last shape holding its centre (x + 0.5, y + 0.5): a rect holds x0 <= u < x1 and y0 <= v < y1, a disc the points within its radius. s is the scale B needs, drawn at A's height, to match A; dx and dy are B's offset in A's page heights.",
+  "matchScore": 0.45,
+  "blankDeviation": 20,
+  "landscapeAspect": 1,
+  "grayHeight": 480,
+  "tolerance": { "s": 0.004, "dx": 0.003, "dy": 0.003 },
+  "scenes": {
+    "panels": {
+      "width": 0.68,
+      "shapes": [
+        { "rect": [0.02, 0.02, 0.66, 0.3], "ink": 0 },
+        { "rect": [0.028, 0.028, 0.652, 0.292], "ink": 255 },
+        { "rect": [0.02, 0.33, 0.32, 0.7], "ink": 0 },
+        { "rect": [0.028, 0.338, 0.312, 0.692], "ink": 255 },
+        { "rect": [0.35, 0.33, 0.66, 0.7], "ink": 0 },
+        { "rect": [0.358, 0.338, 0.652, 0.692], "ink": 255 },
+        { "rect": [0.02, 0.73, 0.66, 0.98], "ink": 0 },
+        { "rect": [0.028, 0.738, 0.652, 0.972], "ink": 255 },
+        { "disc": [0.15, 0.16, 0.08], "ink": 60 },
+        { "rect": [0.3, 0.06, 0.55, 0.12], "ink": 120 },
+        { "disc": [0.5, 0.22, 0.05], "ink": 30 },
+        { "rect": [0.06, 0.4, 0.2, 0.62], "ink": 90 },
+        { "disc": [0.24, 0.5, 0.06], "ink": 150 },
+        { "rect": [0.4, 0.38, 0.62, 0.46], "ink": 40 },
+        { "disc": [0.52, 0.58, 0.09], "ink": 110 },
+        { "rect": [0.42, 0.62, 0.48, 0.68], "ink": 0 },
+        { "disc": [0.12, 0.85, 0.07], "ink": 70 },
+        { "rect": [0.25, 0.78, 0.6, 0.82], "ink": 20 },
+        { "rect": [0.3, 0.86, 0.5, 0.95], "ink": 130 },
+        { "disc": [0.58, 0.9, 0.04], "ink": 50 }
+      ]
+    },
+    "other": {
+      "width": 0.68,
+      "shapes": [
+        { "rect": [0.02, 0.02, 0.4, 0.55], "ink": 0 },
+        { "rect": [0.028, 0.028, 0.392, 0.542], "ink": 255 },
+        { "rect": [0.43, 0.02, 0.66, 0.98], "ink": 0 },
+        { "rect": [0.438, 0.028, 0.652, 0.972], "ink": 255 },
+        { "rect": [0.02, 0.58, 0.4, 0.98], "ink": 0 },
+        { "rect": [0.028, 0.588, 0.392, 0.972], "ink": 255 },
+        { "disc": [0.3, 0.25, 0.1], "ink": 40 },
+        { "rect": [0.06, 0.1, 0.18, 0.45], "ink": 140 },
+        { "disc": [0.55, 0.4, 0.07], "ink": 90 },
+        { "rect": [0.47, 0.6, 0.62, 0.9], "ink": 30 },
+        { "disc": [0.2, 0.78, 0.12], "ink": 160 },
+        { "rect": [0.1, 0.66, 0.36, 0.7], "ink": 10 }
+      ]
+    },
+    "bands": {
+      "width": 0.68,
+      "shapes": [
+        { "rect": [0, 0, 0.68, 0.06], "ink": 0 },
+        { "rect": [0, 0.94, 0.68, 1], "ink": 0 }
+      ]
+    },
+    "speck": {
+      "width": 0.68,
+      "shapes": [
+        { "rect": [0.32, 0.47, 0.36, 0.53], "ink": 0 }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "the same page",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "expect": { "kind": "matched", "s": 1, "dx": 0, "dy": 0 }
+    },
+    {
+      "name": "b printed smaller and lower",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [30.6, 44, 410] },
+      "expect": { "kind": "matched", "s": 1.05366, "dx": 0, "dy": 0.01976 }
+    },
+    {
+      "name": "the same pair the other way",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [30.6, 44, 410] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "expect": { "kind": "matched", "s": 0.94907, "dx": 0, "dy": -0.01875 }
+    },
+    {
+      "name": "b printed larger on a narrower page",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 322, "height": 480, "scene": "panels", "art": [7.32, 14, 452] },
+      "expect": { "kind": "matched", "s": 0.95575, "dx": 0, "dy": 0 }
+    },
+    {
+      "name": "b shifted left and up",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [13.12, 16, 432] },
+      "expect": { "kind": "matched", "s": 1, "dx": -0.02083, "dy": -0.01667 }
+    },
+    {
+      "name": "b shifted far down",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 43, 432] },
+      "expect": { "kind": "matched", "s": 1, "dx": 0, "dy": 0.03958 }
+    },
+    {
+      "name": "b with wide side margins and a shift",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 372, "height": 480, "scene": "panels", "art": [50.2, 25, 420] },
+      "expect": { "kind": "matched", "s": 1.02857, "dx": 0.015, "dy": -0.01071 }
+    },
+    {
+      "name": "b much smaller",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [44.8, 56, 380] },
+      "expect": { "kind": "matched", "s": 1.13684, "dx": 0.00947, "dy": 0.01421 }
+    },
+    {
+      "name": "b much larger",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [34, 40, 400] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [9.92, 11, 462] },
+      "expect": { "kind": "matched", "s": 0.8658, "dx": -0.00541, "dy": 0.00361 }
+    },
+    {
+      "name": "a different page",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "other", "art": [23.12, 24, 432] },
+      "expect": { "kind": "weak" }
+    },
+    {
+      "name": "a different page the other way",
+      "a": { "width": 340, "height": 480, "scene": "other", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "expect": { "kind": "weak" }
+    },
+    {
+      "name": "art only outside the middle",
+      "a": { "width": 340, "height": 480, "scene": "bands", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "expect": { "kind": "weak" }
+    },
+    {
+      "name": "a page with one small mark",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "speck", "art": [23.12, 24, 432] },
+      "expect": { "kind": "blank" }
+    },
+    {
+      "name": "an empty page",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 340, "height": 480 },
+      "expect": { "kind": "blank" }
+    },
+    {
+      "name": "an empty read page",
+      "a": { "width": 340, "height": 480 },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "expect": { "kind": "blank" }
+    },
+    {
+      "name": "a landscape page",
+      "a": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "b": { "width": 700, "height": 480, "scene": "panels", "art": [203.12, 24, 432] },
+      "expect": { "kind": "landscape" }
+    },
+    {
+      "name": "a square page",
+      "a": { "width": 480, "height": 480, "scene": "panels", "art": [93.12, 24, 432] },
+      "b": { "width": 340, "height": 480, "scene": "panels", "art": [23.12, 24, 432] },
+      "expect": { "kind": "landscape" }
+    }
+  ]
+}

@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import {
   type Book,
@@ -44,6 +42,13 @@ import {
   type WritingDirection,
   isVertical,
 } from '../src/modules/bookText'
+import {
+  BLANK_DEVIATION,
+  GRAY_HEIGHT,
+  LANDSCAPE_ASPECT,
+  MATCH_SCORE,
+  measurePair,
+} from '../src/pageMatch/matcher'
 import { searchRead } from '../src/pageReads'
 import {
   classifyRefusal,
@@ -60,8 +65,27 @@ import libraryCssSource from '../src/styles/library.css?raw'
 import readerCssSource from '../src/styles/reader.css?raw'
 import tokensCssSource from '../src/styles/tokens.css?raw'
 import routeStabilitySource from './routeStability.browser.test.tsx?raw'
+import { loadContract } from './support/contracts'
+import { type Scene, type ScenePage, sceneGray } from './support/pageScenes'
 
 type Rgb = readonly [number, number, number]
+
+interface PageMatchContract {
+  matchScore: number
+  blankDeviation: number
+  landscapeAspect: number
+  grayHeight: number
+  tolerance: { s: number; dx: number; dy: number }
+  scenes: Record<string, Scene>
+  cases: Array<{
+    name: string
+    a: ScenePage
+    b: ScenePage
+    expect:
+      | { kind: 'matched'; s: number; dx: number; dy: number }
+      | { kind: 'weak' | 'blank' | 'landscape' }
+  }>
+}
 
 interface BrowseTerminologyContract {
   sidebarHeading: string
@@ -469,13 +493,6 @@ interface LibrarySearchRankingContract {
     expected: string[]
   }>
 }
-function loadContract<T>(name: string): T {
-  const path = fileURLToPath(
-    new URL(`../../docs/contracts/${name}.json`, import.meta.url),
-  )
-  return JSON.parse(readFileSync(path, 'utf8')) as T
-}
-
 function parseHexRgb(hex: string): Rgb {
   const n = Number.parseInt(hex.slice(1), 16)
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
@@ -864,4 +881,35 @@ describe('cross-client parity contracts', () => {
       expect(actual, vector.name).toEqual(vector.expected)
     }
   })
+})
+
+// Each case is a full search, so a loaded runner can take seconds.
+describe('page-match contract', { timeout: 30_000 }, () => {
+  const contract = loadContract<PageMatchContract>('page-match')
+  it('shares the thresholds the matcher uses', () => {
+    expect(contract.matchScore).toBe(MATCH_SCORE)
+    expect(contract.blankDeviation).toBe(BLANK_DEVIATION)
+    expect(contract.landscapeAspect).toBe(LANDSCAPE_ASPECT)
+    expect(contract.grayHeight).toBe(GRAY_HEIGHT)
+  })
+  for (const c of contract.cases) {
+    it(`measures ${c.name}`, () => {
+      const got = measurePair(
+        sceneGray(c.a, contract.scenes),
+        sceneGray(c.b, contract.scenes),
+      )
+      expect(got.kind).toBe(c.expect.kind)
+      if (got.kind === 'matched' && c.expect.kind === 'matched') {
+        expect(Math.abs(got.s - c.expect.s)).toBeLessThanOrEqual(
+          contract.tolerance.s,
+        )
+        expect(Math.abs(got.dx - c.expect.dx)).toBeLessThanOrEqual(
+          contract.tolerance.dx,
+        )
+        expect(Math.abs(got.dy - c.expect.dy)).toBeLessThanOrEqual(
+          contract.tolerance.dy,
+        )
+      }
+    })
+  }
 })

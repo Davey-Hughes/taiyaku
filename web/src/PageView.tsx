@@ -1,4 +1,10 @@
-import { type CSSProperties, useEffect, useRef, useState } from 'react'
+import {
+  type CSSProperties,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import { noCohort, type Cohort } from './cohort'
 import { createOrdering, type Ordering } from './ordering'
 import {
@@ -8,11 +14,25 @@ import {
   type ImageFactory,
 } from './decode'
 import {
+  DEFAULT_HUG,
   fitModule,
   pageStyle,
   type ArtworkHug,
   type FitPrefs,
 } from './modules/fit'
+import type { DrawFit } from './pageMatch/cache'
+import {
+  correction,
+  frameFor,
+  gatedImage,
+  naturalFor,
+  noteFrame,
+  type PageMatch,
+  RAPID_MS,
+  shapeFor,
+  WAIT_CAP_MS,
+} from './pageMatch/draw'
+import type { Frame } from './viewport'
 
 /**
  * One page, drawn through `fit.ts`'s `pageStyle` — what the CSS values are
@@ -54,6 +74,66 @@ const newImage: ImageFactory = () => {
   const image = new Image()
   image.fetchPriority = 'high'
   return image
+}
+
+/**
+ * What the picture on screen is lined up by: the role it was chosen in, and the
+ * measurement with both frames or nothing. It follows that picture
+ * (`displayed`), not `src`, or the outgoing picture would wear the incoming
+ * page's correction for a whole decode. Chosen as a picture is presented and
+ * kept while it shows, so a page never moves on screen: only a new picture, a
+ * change of role (see `sameRole`) or a resize redraws it, the last from the
+ * kept measurement. The wait sits in the decode gate.
+ */
+interface Chosen {
+  picture: string | undefined
+  key: string | undefined
+  upscale: boolean
+  by?: { fit: DrawFit; anchor: Frame; drawn: Frame }
+}
+
+/**
+ * Whether `kept` was chosen for this picture in this role: the same anchor
+ * (`match.key`, or none) and the same Upscale to fit, which decides whether
+ * the anchor's shape or its natural size counts (`choose`). Kept under the
+ * other, a shape one unit high would be read as a page one pixel high.
+ */
+function sameRole(
+  kept: Chosen,
+  picture: string | undefined,
+  match: PageMatch | undefined,
+  upscale: boolean,
+): boolean {
+  return (
+    kept.picture === picture &&
+    kept.key === match?.key &&
+    kept.upscale === upscale
+  )
+}
+
+/**
+ * All three or no correction: a measurement without a frame for either page
+ * has no art height to scale by. Upscaled, an art height depends on the page's
+ * shape alone, so any rendition of the anchor serves, or failing that the
+ * shape the measurement saw; not upscaled, the natural size counts, so only
+ * a frame that address decodes to does (`naturalFor`).
+ */
+function choose(
+  picture: string | undefined,
+  match: PageMatch | undefined,
+  upscale: boolean,
+): Chosen {
+  const plain = { picture, key: match?.key, upscale }
+  if (picture === undefined || match === undefined) return plain
+  const fit = match.fit()
+  if (fit === undefined) return plain
+  const drawn = frameFor(picture)
+  const anchor = upscale
+    ? (shapeFor(match.anchor) ??
+      (fit.aspectA === undefined ? undefined : { w: fit.aspectA, h: 1 }))
+    : naturalFor(match.anchor)
+  if (drawn === undefined || anchor === undefined) return plain
+  return { ...plain, by: { fit, anchor, drawn } }
 }
 
 export interface PageViewProps {
@@ -131,6 +211,8 @@ export interface PageViewProps {
    * passes `right-edge`.
    */
   hug?: ArtworkHug
+  /** The read page this page lines up with; without it the page is drawn as it always was. */
+  match?: PageMatch
 }
 
 /**
@@ -154,7 +236,7 @@ export interface PageViewProps {
  * `<img>`'s `src` is decided by `ordering.ts`, not by `presentWhenDecoded`'s
  * `stale()` check: that function presents a superseded decode too, so a flick
  * shows pages on the way, and this component hands it `inOrder`, which draws an
- * attempt only if nothing newer has been drawn (O113).
+ * attempt only if nothing newer has been drawn (O113). `match`: see `Chosen`.
  */
 export function PageView({
   src,
@@ -169,10 +251,16 @@ export function PageView({
   fit,
   hug,
   eager,
+  match,
 }: PageViewProps) {
   // `undefined` is a held first page: nothing drawn yet.
   const [shown, setShown] = useState<string | undefined>(
     holdFirst ? undefined : src,
+  )
+  const upscale = (fit ?? fitModule.defaults).upscaleToFit
+  // What the picture on screen is drawn against; see `Chosen`.
+  const [chosen, setChosen] = useState<Chosen>(() =>
+    choose(holdFirst ? undefined : src, match, upscale),
   )
   // Whether anything has been drawn, read when the queue reaches a decode.
   const drewRef = useRef(!holdFirst)
@@ -181,9 +269,15 @@ export function PageView({
   // instead, the picture is on screen in the old layout first. The closure is
   // the one from the render that asked for `next`, which is how the caller
   // knows what it asked for.
+  // The correction is chosen in the same batch, with the match that came with
+  // `next`; the picture already on screen keeps its own, and the render rule
+  // below chooses again for a change of role, in the same render.
   const show = (next: string) => {
     drewRef.current = true
     setShown(next)
+    setChosen((kept) =>
+      kept.picture === next ? kept : choose(next, match, upscale),
+    )
     onShown?.(next)
   }
   // Read inside `presentWhenDecoded`'s `stale` callback at decode-settle
@@ -196,6 +290,14 @@ export function PageView({
   const orderRef = useRef<Ordering>(undefined)
   if (orderRef.current === undefined) orderRef.current = createOrdering()
   const order = orderRef.current
+  // When `src` last changed: a change that follows another sooner than
+  // `RAPID_MS` is a reader pressing on, who would rather see the page than
+  // wait for its measurement. Mounting is not a change.
+  const changedAtRef = useRef(Number.NEGATIVE_INFINITY)
+  const boxRef = useRef<HTMLDivElement>(null)
+  const imgRef = useRef<HTMLImageElement>(null)
+  // The latest `place` (below), for the `ResizeObserver`, which outlives renders.
+  const placeRef = useRef(() => {})
 
   // A held cell says it draws nothing: the caller's record outlives this
   // component, and would go on naming what was drawn before it mounted.
@@ -213,11 +315,15 @@ export function PageView({
   // start".
   // biome-ignore lint/correctness/useExhaustiveDependencies: shown changes as a result of this effect; adding it would tear the in-flight decode down and restart it the moment it settles. See above.
   useEffect(() => {
+    const now = performance.now()
+    const rapid = now - changedAtRef.current < RAPID_MS
+    if (latestRef.current !== src) changedAtRef.current = now
     latestRef.current = src
     // The number this `src` occupies among this instance's own `src` changes —
     // the only thing that can order two finished decodes. See `ordering.ts` for
     // why `decode.ts` cannot do it and what goes wrong without it.
     const attempt = order.next()
+    const measured = match?.measured
     // **A `src` that starts no decode takes a number too, and is drawn under
     // it.** Two cases start none: a return to the page already drawn, and the
     // unbuffered path. Without a number, `ordering.ts` would have nothing newer
@@ -249,7 +355,17 @@ export function PageView({
     // wait on a decode that will never start. It does take a number first, and
     // a number orders only what this one cell draws.
     void presentWhenDecoded(
-      makeImage ?? newImage,
+      // Every decode notes the frame it decoded to, so a page is known when it
+      // is next an anchor. A page whose match has a measurement to wait on
+      // waits for it too, unless the reader is pressing on. `match` is the one
+      // that came with `src` and describes it, and is no dependency: a new
+      // match for the same page starts no decode, and a change of role is
+      // handled below.
+      gatedImage(
+        makeImage ?? newImage,
+        measured !== undefined && !rapid ? measured : undefined,
+        WAIT_CAP_MS,
+      ),
       decodeQueue ?? unboundedDecodeQueue,
       src,
       // Never superseded while nothing is drawn: the skip is decided for both
@@ -266,12 +382,19 @@ export function PageView({
   }, [src, buffered])
 
   const displayed = buffered ? shown : src
+  // Another role while the picture on screen is the page asked for (the
+  // setting turned off, another anchor, Upscale to fit turned) is not a new
+  // measurement, so it is chosen again in this render, before anything paints.
+  // While another page decodes, the match describes that page, and the picture
+  // on screen keeps what it was drawn with.
+  if (displayed === src && !sameRole(chosen, displayed, match, upscale))
+    setChosen(choose(displayed, match, upscale))
   // Cheap and derived from a prop plus a constant, so computed on every
   // render rather than memoised — the same call `App.tsx` makes for every
   // `sliceFor` read, per that file's own doc on why.
-  // `hug` is passed through rather than defaulted here: `pageStyle`'s own
-  // default is `'centre'`, and undefined reaches it as "not given", so there
-  // is one place the centred case is written down.
+  // `hug` is passed through rather than defaulted here: undefined reaches
+  // `pageStyle` as "not given", and its default and the correction's below
+  // are `DEFAULT_HUG`, so there is one place the centred case is written down.
   const style = pageStyle(fit ?? fitModule.defaults, hug)
   // A held first page has no `src`, rather than a hidden one, so nothing that
   // reads the `<img>` takes it for a page on screen: the end of the volume, the
@@ -280,8 +403,55 @@ export function PageView({
   const drawn: CSSProperties =
     displayed === undefined ? { ...style, visibility: 'hidden' } : style
 
+  // Set on the element rather than through `style`: the transform has to land
+  // in the commit that draws the picture, before it paints, and to follow a
+  // resize of the box with no render. `pageStyle` sets neither property, so
+  // React never writes over them.
+  useLayoutEffect(() => {
+    const place = () => {
+      const img = imgRef.current
+      const box = boxRef.current
+      if (img === null || box === null) return
+      // Kept under the other Upscale to fit while the next page decodes, the
+      // anchor's frame may be the wrong kind for how the page is drawn now.
+      const by = chosen.upscale === upscale ? chosen.by : undefined
+      const at =
+        by &&
+        correction(by.fit, {
+          box: { width: box.clientWidth, height: box.clientHeight },
+          anchor: by.anchor,
+          drawn: by.drawn,
+          upscale,
+          hug: hug ?? DEFAULT_HUG,
+        })
+      if (at) {
+        img.style.transform = `translate(${at.x}px, ${at.y}px) scale(${at.k})`
+        img.style.transformOrigin = at.origin
+        img.setAttribute('data-lined-up', '')
+      } else if (img.hasAttribute('data-lined-up')) {
+        img.style.removeProperty('transform')
+        img.style.removeProperty('transform-origin')
+        img.removeAttribute('data-lined-up')
+      }
+    }
+    placeRef.current = place
+    place()
+  })
+
+  // Only while a measurement is kept: scroll mode mounts every page, and a
+  // page with nothing to correct has nothing to redo on a resize.
+  const lined = chosen.by !== undefined
+  useEffect(() => {
+    const box = boxRef.current
+    if (!lined || box === null || typeof ResizeObserver === 'undefined') return
+    const resized = new ResizeObserver(() => placeRef.current())
+    resized.observe(box)
+    return () => resized.disconnect()
+  }, [lined])
+
   return (
     <div
+      ref={boxRef}
       style={{
         width: '100%',
         height: '100%',
@@ -302,6 +472,7 @@ export function PageView({
         scroll mode, where every page is mounted and none is first.
       */}
       <img
+        ref={imgRef}
         src={displayed}
         alt={alt}
         data-comic-end-cell={endCell || undefined}
@@ -309,6 +480,15 @@ export function PageView({
         fetchPriority={buffered || eager ? 'high' : undefined}
         style={drawn}
         draggable={false}
+        // A page drawn the plain way, with no decode first, is noted here so it
+        // is known when it is next an anchor; under the address this component
+        // gave, since a real image reads its `src` back resolved.
+        onLoad={(event) => {
+          const img = event.currentTarget
+          const at = img.getAttribute('src')
+          if (at !== null && img.naturalWidth > 0 && img.naturalHeight > 0)
+            noteFrame(at, { w: img.naturalWidth, h: img.naturalHeight })
+        }}
       />
     </div>
   )

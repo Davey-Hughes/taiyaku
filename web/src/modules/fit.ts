@@ -60,6 +60,13 @@ export const fitModule: ReaderModule<FitPrefs> = {
 export type ArtworkHug = 'centre' | 'left-edge' | 'right-edge'
 
 /**
+ * The hug a page has when nothing asks for an edge. `pageStyle` and
+ * `PageView`'s correction both default to it, so the art the correction
+ * scales about is where `pageStyle` draws it.
+ */
+export const DEFAULT_HUG: ArtworkHug = 'centre'
+
+/**
  * Which edge a cell's artwork is pulled to — the translation from
  * `viewport.ts`'s `Cell` to the hug above, and nothing else.
  *
@@ -128,7 +135,7 @@ export function hugForCell(cell: Cell): ArtworkHug {
  */
 export function pageStyle(
   prefs: FitPrefs,
-  hug: ArtworkHug = 'centre',
+  hug: ArtworkHug = DEFAULT_HUG,
 ): CSSProperties {
   const filling = prefs.upscaleToFit
   return {

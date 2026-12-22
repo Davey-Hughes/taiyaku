@@ -44166,3 +44166,127 @@ pages is listed.
   `print_test/bars.json` pin match them, and
   `chapter_test::the_frozen_bars_are_their_own_arithmetic`, which reads only
   the evidence, passes on the aliased copies with the view as its library.
+
+## Page matching across editions: measurements and a prototype (2026-12-21)
+
+Why two editions of a page are drawn at different sizes, by how much, and what
+measuring each pair on the device costs. The design is
+`docs/superpowers/specs/2026-12-21-page-matching-design.md`.
+
+- **The pairs.** The real library has no work with two editions yet, so its
+  Japanese volumes were paired with their English volumes by volume number,
+  read-only: 479 page pairs from 30 volumes of 11 series. A synthetic control,
+  a page scaled and shifted by known amounts, came back within about 0.3%. Two
+  Monster Kanzenban volumes (3 and 8) found no pairs.
+- **Two causes.** Drawn at equal heights, the art of a pair differs in size by
+  0.5% typically (3.1% at the 90th percentile). Drawn at equal widths, it
+  differs by 4.1% (6.2%). The worst volumes at equal heights are RuriDragon v01
+  at 5%, Oshi no Ko v01 at 3.5% and Monster at 2 to 3%.
+- **Where it shows.** Simulated from the page shapes, the share of pages more
+  than 2% off with today's fitting is 64% side by side on a 13-inch iPad in
+  landscape, 20% on an 11-inch iPad, and 15% in a 1440 by 800 browser window.
+- **The matcher** (the design's "The measurement"). On 119 pairs, correct pairs
+  scored at least 0.56 and deliberately wrong pairs at most 0.32, and the
+  largest difference from a slower, finer reference search was 1.25%. About 5%
+  of the pages in seven volumes are nearly blank.
+- **Its cost on an M2 Max**, not an iPad. Comparing two prepared pages took
+  9 ms in Swift, 50 ms in Chromium, 66 ms in Firefox and 38 ms in WebKit. With
+  loading and shrinking both pages, it took 26 ms typically and 84 ms at worst in
+  Swift, and 79 to 89 ms typically and 125 to 166 ms at worst in the browsers.
+- **The prototype**, web only and not committed, served four volumes:
+  RuriDragon v01, Kaguya-sama v01, Miss Kobayashi's Dragon Maid v08 and Oshi no
+  Ko v01. Screenshots of 32 comparable pairs per layout were measured; 6 more
+  pairs were too unlike to compare and 2 had no counterpart page.
+
+  | Layout | Size mismatch, off: typical, 90th, worst | Matched |
+  | --- | --- | --- |
+  | One page, flipping | 0.7%, 5.2%, 5.5% | 0%, 0.5%, 0.5% |
+  | Compare editions | 5.2%, 6.5%, 6.8% | 0.3%, 0.5%, 0.5% |
+
+  Flipping, the sideways offset went from 1.8% typically to 0. The pairs the
+  matcher refused that were looked at were different pages (a magazine scan
+  against the book) or a spread against a single page.
+- **Speed**, key press to screen in headless Chromium on the same Mac over
+  loopback, typical (90th percentile) in ms, two rounds each:
+
+  | Action | Off | Measured ahead of time |
+  | --- | --- | --- |
+  | First flip to a page | 7 (23 to 28) | 8 (24 to 27) |
+  | Repeat flip | 7 to 8 (8) | 8 (8) |
+  | Page turn | 7 (7 to 8) | 7 (8) |
+  | Fast page turning | 8 (8 to 9) | 8 (8) |
+  | Page turn, Compare editions | 7 to 8 (48 to 49) | 8 (9 to 13) |
+  | Fast page turning, Compare editions | 8 (49) | 9 (49 to 50) |
+
+  Measured on the first flip instead, a first flip took about 91 ms (125 to
+  133), and a page turn in Compare editions about 81 ms (166 to 173).
+- **Not measured:** an iPad, the prototype in Firefox and WebKit, a real
+  network, and the Two pages and scroll layouts.
+- **The owner's pick.** Having tried the three modes on 2026-12-21, the owner
+  chose measuring ahead of time.
+- **The built reader's line-up**, checked with copies of the same four volumes
+  served by `taiyaku serve` over loopback and driven from outside in headless
+  Chromium, the module off and on, One page at 1032 by 1376 and Compare
+  editions at 1376 by 1032. The read page's painted art and the same box on
+  the other edition were screenshotted and compared with the committed
+  matcher: 32 comparable pairs per layout, with 6 too unlike to compare and 2
+  without a counterpart page, the same in every run. The matcher's finest
+  scale step is 0.25%.
+
+  | Layout | Size mismatch, off: typical, 90th, worst | On |
+  | --- | --- | --- |
+  | One page, flipping | 0.75%, 5.25%, 5.5% | 0%, 0.5%, 0.5% |
+  | Compare editions | 5.5%, 6.75%, 6.75% | 0%, 0.5%, 0.5% |
+
+  Flipping, the sideways offset went from 1.8% typically to 0. Compared, the
+  companion is scaled about the seam and keeps its sideways offset, about 2%.
+- **The built reader's speed**, key press to the first frame after the
+  pictures changed, at 1376 by 1032 and device scale 2, typical (90th
+  percentile) in ms over two rounds each, off and on passes taken in turn,
+  with the 1-minute load average (12 cores) over those passes:
+
+  | Action | Off | On | Load |
+  | --- | --- | --- | --- |
+  | First flip to a page | 14 to 15 (26 to 31) | 16 to 17 (27 to 33) | 3.4 to 10.4 |
+  | Repeat flip | 16 (17) | 16 (17) | 3.4 to 10.4 |
+  | Page turn | 13 (14 to 15) | 11 (14 to 15) | 3.4 to 10.4 |
+  | Fast page turning | 15 to 16 (17) | 15 to 16 (17) | 3.4 to 10.4 |
+  | Flip right after fast page turning | 23 (66 to 75) | 23 (67 to 76) | 2.4 to 6.3 |
+  | Fast flips, with 2 and 1 or Space | 16 (17) | 16 (17 to 19) | 2.4 to 6.3 |
+  | Page turn, Compare editions | 13 (14 to 15) | 11 to 12 (14 to 15) | 2.8 to 4.5 |
+  | Fast page turning, Compare editions | 16 (51 to 56) | 16 (50 to 57) | 2.8 to 4.5 |
+  | Page turn every 500 ms, Compare editions | 11 to 12 (14 to 15) | 10 to 11 (14 to 15) | 3.0 to 4.4 |
+
+  On stayed within off's range, widened by 3 ms, for every action. Each flip
+  right after fast page turning found its pair not yet measured, as nothing
+  is measured while the reader presses on. One flip back to the read page
+  took 600 ms with matching on; a flip back never waits for a measurement, and 30 more
+  cycles of those presses on and 24 off, on Miss Kobayashi's Dragon Maid v08,
+  gave no flip over 132 ms.
+- **The cold first flip**, One page, in a fresh browser context, 2 pressed 3
+  to 13 ms after the read page was drawn, before the 150 ms rest, ten times
+  each at a load of 2.9 to 3.1: 117 ms typically and 199 ms at the 90th
+  percentile and worst on, 23 and 75 ms off. Every flip with matching on
+  waited for its own pair, stored 2 to 7 ms before the page was drawn, and was drawn lined up.
+- **A cold turn in Compare editions**, in a fresh context after a 400 ms
+  rest, longer than `RAPID_MS`, ten times each at a load of 3.2 to 3.4: the
+  read page took 7 ms typically and 14 at worst on, 11 and 15 off, and the
+  companion came in the same frame every time. The turned-to pair had always
+  been measured ahead during the rest. With the measurer's small renditions
+  held back for 3 s, so that the pair was still unmeasured (load 2.8 to 3.2),
+  the read page took 11 and 14 ms on, 10 and 13 off, and the companion came
+  uncorrected in the same frame.
+- **The constants stand.** `WAIT_CAP_MS` (500): the cold first flip's 90th
+  percentile, 199 ms, is far below it, so the cap does not cut measurements
+  short. `RAPID_MS` (350): presses made as fast as each lands came 25 ms
+  apart typically and at most 42 ms at the 90th percentile, well inside it,
+  and the flips among them did not wait (above). Compare editions no longer
+  waits at all.
+- **The gate** on the Mac these were measured on: `scripts/check-all.sh`
+  stopped at the Rust test job on 40 failures that `main` has there too (the
+  branch changes no Rust), so it printed no last line. Run one by one, the
+  jobs after it passed, except where they meet the same Rust failures (the
+  default-features tests and the test count) and the browser tests, whose
+  failures are all in files this branch does not touch.
+- **Not measured:** the built reader in Firefox and WebKit, over a real
+  network, and on an iPad.

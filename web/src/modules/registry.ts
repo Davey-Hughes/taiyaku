@@ -8,6 +8,7 @@ import { fullscreenModule } from './fullscreen'
 import { helpModule } from './help'
 import { layoutModule } from './layout'
 import { motionModule } from './motion'
+import { pageMatchModule } from './pageMatch'
 import { prefetchModule } from './prefetch'
 import { readoutsModule } from './readouts'
 import { regroupModule } from './regroup'
@@ -73,10 +74,10 @@ import { zoomModule } from './zoom'
  * `App.tsx` would be shorter but would be the first stored value that was not
  * a module's.
  *
- * `borrowModule` claims no keys, and its generated section is the one
- * `enabled` toggle; `App.tsx` wraps `display` with its `withBorrow`. Its
- * behaviour is a *pure function over `Display`* rather than a keypress or a
- * style, which is why registration plus one wrapped binding is the whole of it.
+ * `borrowModule` and `pageMatchModule` claim no keys; each section is one
+ * `enabled` toggle. Borrowing is a *pure function over `Display`*, so
+ * `App.tsx` wrapping `display` with `withBorrow` is the whole of it. While
+ * page matching and `prefetch` are on, `App.tsx` hands `PageView` a `match`.
  */
 const modules = [
   fullscreenModule,
@@ -93,6 +94,7 @@ const modules = [
   helpModule,
   layoutModule,
   borrowModule,
+  pageMatchModule,
 ]
 
 export const registry = buildRegistry(modules)

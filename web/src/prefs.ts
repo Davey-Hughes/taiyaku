@@ -19,21 +19,21 @@
  * The prefix every key this reader writes to `localStorage` begins with.
  *
  * **One namespace, one writer.** This module is the only thing in `web/src`
- * that touches `localStorage` at all, and that is worth keeping true: a value
- * stored anywhere else would be the first one whose key nobody thought about,
- * on an origin this reader may share with whatever else is served from it. One
- * *reader* sits outside `web/src`: the pre-paint script `public/theme.js` reads
- * `taiyaku.prefs.theme`, which `theme.ts` writes through this module and
- * `theme.test.ts` holds the script to.
+ * that stores a preference in `localStorage`, and that is worth keeping true:
+ * a value stored anywhere else would be the first one whose key nobody thought
+ * about, on an origin this reader may share with whatever else is served from
+ * it. One *reader* sits outside `web/src`: the pre-paint script
+ * `public/theme.js` reads `taiyaku.prefs.theme`, which `theme.ts` writes
+ * through this module and `theme.test.ts` holds the script to.
  *
  * That is also why the reading mode is a `ReaderModule` rather than a direct
  * `loadPrefs('mode', …)` call — see `modules/layout.ts`. Anything the reader
  * remembers about a person is a module's slice, so it is namespaced by
  * construction and nobody has to remember to do it.
  *
- * `prefs` is a second segment rather than part of one prefix so that a later
- * kind of stored value — a cache, a draft — gets its own sibling instead of
- * being mixed in with preferences.
+ * `prefs` is a second segment rather than part of one prefix so that another
+ * kind of stored value gets a sibling instead of being mixed in with
+ * preferences, as `pageMatch/cache.ts` does with `taiyaku.page-match.`.
  */
 export const NAMESPACE = 'taiyaku.prefs'
 

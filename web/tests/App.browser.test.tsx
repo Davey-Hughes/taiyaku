@@ -2738,6 +2738,12 @@ describe('compare-mode prefetch and cohort deferral', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'compare' }),
     )
+    // Off: measuring a pair asks for both pages again at the matcher's size,
+    // which this count would take for a miss.
+    localStorage.setItem(
+      'taiyaku.prefs.page-match',
+      JSON.stringify({ enabled: false }),
+    )
     const requested = await interceptPages()
     // Distinct viewport keeps this test's URLs isolated from other tests' cache entries.
     await reader(1120, 760)

@@ -149,6 +149,7 @@ import {
   type HelpPrefs,
 } from './modules/help'
 import { isAnimating, motionModule } from './modules/motion'
+import { pageMatchModule, pageMatchNote } from './modules/pageMatch'
 import {
   comparePrefetchTargets,
   prefetchModule,
@@ -222,6 +223,16 @@ import {
 import { NoteList } from './NoteList'
 import { NotePanel } from './NotePanel'
 import { work as workDetail, type WorkDetail } from './library'
+import type { PageMatch } from './pageMatch/draw'
+import { pageMeasurer } from './pageMatch/measurer'
+import {
+  flipTarget,
+  MEASURE_LONG_EDGE,
+  matchJob,
+  pageMatchFor,
+  pairsAround,
+  REST_MS,
+} from './pageMatch/plan'
 import {
   cellOf,
   cellsFor,
@@ -231,7 +242,7 @@ import {
   type Mode,
 } from './pairing'
 import { loadPrefs, resetPrefs, savePrefs } from './prefs'
-import { display, navigate, swap } from './reading'
+import { display, navigate, swap, type ReadingState } from './reading'
 import { labelOf, readerName, titleLines } from './readerTitle'
 import { ReaderFailed, type LoadFailure } from './ReaderFailed'
 import { ReaderHeading } from './ReaderHeading'
@@ -244,6 +255,7 @@ import { allSlots, openWork, type Session, type StartupPorts } from './startup'
 import {
   carrySwap,
   frameOf,
+  linedUp,
   swapStep,
   type CarriedSwap,
   type DrawnPage,
@@ -697,6 +709,60 @@ function compareCompanion(
     (session.editions.indexOf(session.state.viewing) + 1) %
       session.editions.length
   ]
+}
+
+/**
+ * Whether the page drawn at `url` has its art where the read page's art is
+ * drawn: it is the read page, or `PageView` drew it lined up with that page.
+ * Flipping in One page only: Compare editions zooms its two cells as one
+ * group, and the pillarbox carry maps that group.
+ */
+function artOnReadPage(
+  layout: Layout,
+  state: ReadingState | undefined,
+  host: ParentNode,
+  url: string,
+): boolean {
+  if (layout !== 'single' || !state) return false
+  return (
+    state.viewing === state.authority ||
+    linedUp(host.querySelectorAll('img'), url)
+  )
+}
+
+/**
+ * The slot of `other` a swap from `read`'s `slot` lands on, or `undefined`
+ * for a gap. Prefetching a companion's pages and measuring pairs ahead both
+ * find counterparts here, so each warms or measures the page a swap draws.
+ */
+function counterpartAt(
+  resolver: Resolver,
+  read: string,
+  slot: number,
+  other: string,
+): number | undefined {
+  const there = display(
+    swap({ authority: read, slot, viewing: read }, other),
+    resolver,
+  )
+  return there.kind === 'at' ? there.slot : undefined
+}
+
+/**
+ * Whether a window planned for `queuedFor` beside `queuedCompanion` is for a
+ * place or a companion the reader has left. The prefetch and measuring-ahead
+ * windows ask it before each job.
+ */
+function windowLeft(
+  now: Session | undefined,
+  companionNow: string | undefined,
+  queuedFor: { edition: string; slot: number },
+  queuedCompanion: string | undefined,
+): boolean {
+  return (
+    companionNow !== queuedCompanion ||
+    superseded(queuedFor, now && display(now.state, now.resolver))
+  )
 }
 
 function isCompareCompanionSlot(
@@ -1278,6 +1344,12 @@ function App({
   const borrowPrefs = sliceFor(prefsMap, borrowModule)
   const borrowPrefsRef = useRef(borrowPrefs)
   borrowPrefsRef.current = borrowPrefs
+  const pageMatchPrefs = sliceFor(prefsMap, pageMatchModule)
+  // Only a buffered `PageView` (`buffered` below) decodes a page and waits for
+  // its measurement before showing it; drawn the plain way, a page would be
+  // lined up only when its frame and measurement were known already. So
+  // without Prefetch nothing is handed a match or measured.
+  const pageMatching = pageMatchPrefs.enabled && prefetchPrefs.enabled
   const comicEndViewRef = useRef<ComicEndView | undefined>(undefined)
   // Read here rather than beside `creditsPrefs` further down, because two
   // effects declared above the `if (!session) return null` guard close over
@@ -2259,6 +2331,14 @@ function App({
           : undefined,
         sessionRef.current?.state.viewing,
         zoomPrefsRef.current.enabled,
+        host !== null &&
+          drawn !== undefined &&
+          artOnReadPage(
+            layoutRef.current,
+            sessionRef.current?.state,
+            host,
+            drawn.url,
+          ),
       )
     }
     window.addEventListener('keydown', onKeyDown)
@@ -2926,20 +3006,15 @@ function App({
             edition: companion,
             resolve: (slot) => {
               if (shownNow.kind !== 'at') return undefined
-              const there = display(
-                swap(
-                  {
-                    authority: shownNow.edition,
-                    slot,
-                    viewing: shownNow.edition,
-                  },
-                  companion,
-                ),
+              const there = counterpartAt(
                 current.resolver,
+                shownNow.edition,
+                slot,
+                companion,
               )
-              if (there.kind !== 'at') return undefined
-              const at = current.resolver.slotAt(companion, there.slot)
-              return at ? { slot: there.slot, page: at.page } : undefined
+              if (there === undefined) return undefined
+              const at = current.resolver.slotAt(companion, there)
+              return at ? { slot: there, page: at.page } : undefined
             },
           },
     )
@@ -2953,13 +3028,13 @@ function App({
     // nobody asks.
     const queuedFor = { edition: shownNow.edition, slot: shownNow.slot }
     const queuedCompanion = companion
-    const stale = () => {
-      const now = sessionRef.current
-      return (
-        companionRef.current !== queuedCompanion ||
-        superseded(queuedFor, now && display(now.state, now.resolver))
+    const stale = () =>
+      windowLeft(
+        sessionRef.current,
+        companionRef.current,
+        queuedFor,
+        queuedCompanion,
       )
-    }
     let cancelled = false
     // Wait until visible decodes settle so fetch-ahead does not compete with
     // them on server resize slots or HTTP/1.1 connections, and fast flicks
@@ -3013,6 +3088,90 @@ function App({
     pageCohort,
     staged,
     viewSettled,
+  ])
+
+  // `sideAt` from below the `if (!session) return null` guard, for the effect
+  // below: a page's member file and the address it is measured from, built as
+  // a flip's are. Assigned during render like `groupedRef`, for its reason.
+  const sideAtRef = useRef<
+    (edition: string, slot: number) => Parameters<typeof matchJob>[0]
+  >(() => ({ at: undefined, small: undefined }))
+
+  // Measures the pairs around the place once the reader rests there, so a
+  // flip or a compared page usually finds its pair measured and is drawn lined
+  // up without waiting on it: "Ahead of time" in
+  // `docs/superpowers/specs/2026-12-21-page-matching-design.md`. Declared ahead
+  // of the `if (!session) return null` below for the prefetch effect's reason.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the three `session?.state.*` deps and `session?.previous` are triggers, not closure reads — this effect reads `sessionRef.current` and plans a new window when the place or the edition Space goes to changes. Removing them, which is what this rule suggests, would measure around the first place and never again.
+  useEffect(() => {
+    const current = sessionRef.current
+    // Only where pages are lined up: `mode` is `single` in One page and in
+    // Compare editions.
+    if (
+      !pageMatching ||
+      mode !== 'single' ||
+      staged ||
+      !current ||
+      !viewSettled
+    )
+      return
+    const { state, previous, resolver, editions } = current
+    const shownNow = display(state, resolver)
+    if (shownNow.kind !== 'at') return
+    const read = shownNow.edition
+    // The companion when comparing, else the edition Space goes to.
+    const other = companion ?? flipTarget(state, previous, editions)
+    if (other === undefined) return
+    const sideAt = sideAtRef.current
+    const jobs = pairsAround(
+      groupedRef.current ?? [],
+      shownNow.slot,
+      (slot) => {
+        const there = counterpartAt(resolver, read, slot, other)
+        return there === undefined
+          ? undefined
+          : matchJob(sideAt(read, slot), sideAt(other, there))
+      },
+    )
+    if (jobs.length === 0) return
+    const queuedFor = { edition: read, slot: shownNow.slot }
+    const queuedCompanion = companion
+    let cancelled = false
+    // Asked again before each pair starts: a window for a place the reader has
+    // left, for another edition Space goes to, or for a reader that has closed
+    // or turned page matching off is dropped.
+    const stale = () =>
+      cancelled ||
+      sessionRef.current?.previous !== previous ||
+      windowLeft(
+        sessionRef.current,
+        companionRef.current,
+        queuedFor,
+        queuedCompanion,
+      )
+    // Only once the reader has stayed `REST_MS` and the visible decodes have
+    // settled: turning quickly schedules nothing, and no measurement competes
+    // with the page the reader waits for.
+    const rest = setTimeout(() => {
+      void pageCohort.settled().then(() => {
+        if (!stale()) pageMeasurer.ahead(jobs, stale)
+      })
+    }, REST_MS)
+    return () => {
+      cancelled = true
+      clearTimeout(rest)
+    }
+  }, [
+    pageMatching,
+    mode,
+    companion,
+    staged,
+    viewSettled,
+    pageCohort,
+    session?.state.authority,
+    session?.state.slot,
+    session?.state.viewing,
+    session?.previous,
   ])
 
   // The wheel, subscribed by hand rather than through React's `onWheel`.
@@ -3092,7 +3251,7 @@ function App({
   // not bubble, but it does capture, so one listener on the page area hears
   // whichever of its images settles.
   //
-  // Which of the four answers a carried swap is owed is `swapView.ts`'s
+  // Which of the five answers a carried swap is owed is `swapView.ts`'s
   // `swapStep` — including the one that makes `done` a separate kind from
   // `drop`, which is what stops a swap pressed faster than a page decodes from
   // throwing away the newer swap's carry. What is left here is the two DOM
@@ -3129,10 +3288,13 @@ function App({
         host.getBoundingClientRect(),
         session?.state.viewing,
         mapKind,
+        to !== undefined &&
+          artOnReadPage(layoutRef.current, session?.state, host, to.url),
       )
       if (step.kind === 'wait') return false
       // `done` is finished without clearing: a later swap replaced this one
       // while it waited, and that newer swap's own effect owns the carry now.
+      // `keep` clears it and leaves `view` where it is.
       if (step.kind !== 'done') swapRef.current = undefined
       if (step.kind === 'apply')
         setView((rect) =>
@@ -3293,17 +3455,18 @@ function App({
     borrowPrefs,
   )
 
-  // The one entry `<Settings>`'s `notes` map carries — `editions.length` is
-  // exactly the count `lenderFor`'s candidates come from (`editions` minus
-  // the edition being viewed minus the authority), so this is computed here,
-  // beside `shown`, from the same `editions` `withBorrow` was just handed.
+  // `<Settings>`'s `notes` map. `editions.length` is exactly the count
+  // `lenderFor`'s candidates come from (`editions` minus the edition being
+  // viewed minus the authority), so borrow's note is computed here, beside
+  // `shown`, from the same `editions` `withBorrow` was just handed.
   // `borrowNote` returns `undefined` at three editions or more, which is
-  // what keeps `borrow` out of this object entirely rather than in it with
-  // an empty string.
+  // what keeps `borrow` out of this object rather than in it with an empty
+  // string; page matching's says why it does nothing without Prefetch.
   const borrowingNote = borrowNote(editions.length)
-  const settingsNotes = borrowingNote
-    ? { [borrowModule.id]: borrowingNote }
-    : undefined
+  const matchingNote = pageMatchNote(prefetchPrefs.enabled)
+  const settingsNotes: Record<string, string> = {}
+  if (borrowingNote) settingsNotes[borrowModule.id] = borrowingNote
+  if (matchingNote) settingsNotes[pageMatchModule.id] = matchingNote
 
   // The page-drawing half of `Display`, or `undefined` while showing a gap.
   //
@@ -3951,6 +4114,62 @@ function App({
       spreadSlots.has(slot) ? spreadLongEdge : pageLongEdge,
       assetVersion(resolver, shown.edition, slot, pageSuffix, renderTags),
     )
+  // Any edition's page at `longEdge`, addressed as `pageAt` addresses the
+  // drawn one; `undefined` where the edition has no page at the slot.
+  const pageOf = (
+    edition: string,
+    slot: number,
+    longEdge: number | undefined,
+  ) => {
+    const position = resolver.slotAt(edition, slot)
+    return (
+      position &&
+      pageUrl(
+        work,
+        edition,
+        position.page,
+        longEdge,
+        assetVersion(resolver, edition, slot, pageSuffix, renderTags),
+      )
+    )
+  }
+  // The rendition the matcher measures a page from.
+  const smallAt = (edition: string, slot: number) =>
+    pageOf(edition, slot, MEASURE_LONG_EDGE)
+  const sideAt = (edition: string, slot: number) => ({
+    at: resolver.memberPage(edition, slot),
+    small: smallAt(edition, slot),
+  })
+  sideAtRef.current = sideAt
+  // Flipping in One page, the page drawn for another edition is lined up with
+  // the authority's page at this place, the one being read. The anchor is the
+  // address that page was drawn under, which is where its frame is noted.
+  // `pageLongEdge` is that address's size, as only Two pages draws a spread at
+  // `spreadLongEdge`; `frameFor` needs it exact when upscaling is off.
+  const flipJob =
+    pageMatching && layout === 'single' && at && at.edition !== state.authority
+      ? matchJob(
+          sideAt(state.authority, state.slot),
+          sideAt(at.edition, at.slot),
+        )
+      : undefined
+  const flipAnchor =
+    flipJob && pageOf(state.authority, state.slot, pageLongEdge)
+  const flipMatch =
+    flipJob && flipAnchor ? pageMatchFor(flipJob, flipAnchor) : undefined
+  // Compared, the companion is lined up with the read cell's page, which is
+  // drawn as always. The two cells are presented together, in one cohort, so
+  // the companion does not wait for its measurement, which would hold the
+  // read page as long: unmeasured, it draws its pair's typical correction, or
+  // none, and its own measurement the next time it is presented.
+  const companionMatch = (
+    edition: string,
+    slot: number,
+  ): PageMatch | undefined => {
+    if (!pageMatching || !at) return undefined
+    const job = matchJob(sideAt(shown.edition, at.slot), sideAt(edition, slot))
+    return job && { ...pageMatchFor(job, pageAt(at.slot)), measured: undefined }
+  }
   const finalGroup = grouped.at(-1)
   let comicEndView: ComicEndView | undefined
   if (
@@ -4522,6 +4741,7 @@ function App({
       cohort={pageCohort}
       fit={fitPrefs}
       onShown={showDrawn}
+      match={flipMatch}
     />
   )
 
@@ -4583,16 +4803,12 @@ function App({
     const there = display(swap(state, edition), resolver)
     const slot = there.kind === 'at' ? there.slot : undefined
     const at = slot === undefined ? undefined : resolver.slotAt(edition, slot)
+    const src =
+      slot === undefined ? undefined : pageOf(edition, slot, pageLongEdge)
     const label = labelOf(detail, edition)
-    return slot !== undefined && at ? (
+    return slot !== undefined && at && src ? (
       <PageView
-        src={pageUrl(
-          work,
-          edition,
-          at.page,
-          pageLongEdge,
-          assetVersion(resolver, edition, slot, pageSuffix, renderTags),
-        )}
+        src={src}
         alt={`${label}, page ${at.page + 1}`}
         hug={hugForCell(readCell === 'first' ? 'second' : 'first')}
         buffered={buffered}
@@ -4601,6 +4817,7 @@ function App({
         holdFirst
         fit={fitPrefs}
         eager={staged}
+        match={companionMatch(edition, slot)}
       />
     ) : (
       <p className="compared-none">{label} has no page here.</p>

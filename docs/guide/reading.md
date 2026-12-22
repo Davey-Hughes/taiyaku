@@ -205,6 +205,23 @@ reflect your edits in either panel.
 For automatic series artwork, volumes with no cover are skipped when another
 volume has artwork. An explicitly selected cover volume keeps precedence.
 
+### Lining up two editions
+
+In **One page**, flipping with **Space** or `1` to `9`, and in **Compare
+editions**, the other edition's page is scaled and moved so its art sits on
+the art of the page being read, which is drawn as always. The browser
+measures each pair of pages itself, a moment after you stop on a page, and
+keeps what it measured, so this fetches small copies of the other edition's
+pages while you read. A pair it cannot match (a nearly blank page, or pages too
+unlike) is drawn with the usual correction for that pair of files, or as it
+is; a wide page or a joined spread is drawn as it is. Zoomed in One page, a
+flip onto a lined-up page keeps the same view, since its art is where the
+other page's was, unless
+**Settings**, **Zoom**, **on swap** is **reset**. **Two pages** and **Scroll
+through the pages** are drawn as they are. **Settings**, **Page matching**,
+turns it off. Page matching needs **Prefetch**, which decodes each page before
+showing it: with **Prefetch** off, both editions are drawn as they are.
+
 ### Moving between volumes
 
 At the last page of a comic or book, try to turn forward once more. If there
