@@ -93,8 +93,10 @@ The text a book gives for readers without scripts (`<noscript>`) is shown. If a 
 All `TaiyakuKit` modules (`CoreModels`, `TaiyakuDesign`, `Storage`, `ArchiveReader`, `TaiyakuAPI`, `OPDSClient`, `DownloadEngine`, `ReaderEngine`, `AppUI`) run directly on macOS without booting an iOS Simulator:
 
 ```bash
-swift test --package-path clients/ios/Packages/TaiyakuKit
+swift test --no-parallel --package-path clients/ios/Packages/TaiyakuKit
 ```
+
+`--no-parallel` runs one test at a time, as CI does. Without it, tests can fail on a busy Mac because their time limits run out while they wait their turn (docs/ci.md, "The workflows that are not jobs").
 
 Run the UIKit cover tests on an iPhone simulator from the package directory:
 

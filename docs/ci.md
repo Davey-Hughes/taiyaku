@@ -236,14 +236,14 @@ published advisory cannot hold up the image. See "The advisory check" below.
 `ios.yml` runs on the optional `macos` host runner on every push to `main` and on pull
 requests that touch `clients/ios/**`, `docs/contracts/**`, `LICENSE` or itself,
 plus `workflow_dispatch`. Its single `test` job runs the `TaiyakuKit` SwiftPM
-unit tests on macOS (`swift test --package-path clients/ios/Packages/TaiyakuKit`)
+unit tests on macOS (`swift test --no-parallel --package-path clients/ios/Packages/TaiyakuKit`)
 and `xcodegen` plus a generic iOS Simulator app build (`clients/ios/README.md`).
 It sets `TAIYAKU_SKIP_LOOPBACK_TESTS=1` to skip the tests that connect to a
 server they start themselves, because the runner's sandbox blocks `127.0.0.1`
 TCP connections: the suites `CredentialScopeTests` and `SourceEditTests`, and
 `testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession`. Such
 a test carries the `.needsLoopback` trait from the package's `TestSupport`
-target. Run `swift test` locally without that variable when sign-ins, redirects,
+target. Run `swift test --no-parallel` locally without that variable when sign-ins, redirects,
 cookies (`AuthenticatedSessionPool`) or downloads change. Default `swift test`
 and `ios.yml` always run `ProgressServerStubContractTests` (every `"server"`
 verdict in `docs/contracts/position-saves.json`) and
@@ -268,6 +268,14 @@ they remain a local check. `ios.yml` is its own workflow, and never a required
 status on `main`, so an offline macOS runner never blocks pull requests or
 `ci.yml`'s `docker` job. `concurrency` cancels superseded runs on the same pull
 request or branch so pushes made while the Mac is offline do not pile up.
+
+`--no-parallel` runs one test at a time. `swift test --help` calls it the
+default, but without the flag Swift Testing starts every test of a target that
+no `.serialized` suite holds back, and most of `AppUITests` then queues for the
+main actor. A suite's `.timeLimit`, a stub's held answer and the app's own
+12-second metadata timeout all keep counting in that queue, so on a busy Mac
+they can run out before the test gets its turn, and the test fails with nothing
+wrong in the code.
 
 ## The local mirror, and the one thing it cannot mirror
 
