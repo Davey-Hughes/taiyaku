@@ -5690,6 +5690,869 @@ fn a_chapter_copy_shown_anew_is_aligned_again_not_dropped() {
     );
 }
 
+/// A pair of `kind` from the chapter file `chapter` to the file `other`, with
+/// `runs` (`chapter`'s pages to `other`'s), the page counts given and `floor`,
+/// stored with `chapter`'s lookup at [`VERSION`] and, for two chapters,
+/// `other`'s marked.
+/// The store turns a `same_number` pair to name the smaller digest first.
+fn pair_with_runs(
+    conn: &Connection,
+    kind: Kind,
+    (chapter, other): (&str, &str),
+    runs: &[(PageSpan, PageSpan)],
+    (chapter_pages, other_pages): (u32, u32),
+    floor: Option<f32>,
+) {
+    let (chapter, other) = (digest_named(conn, chapter), digest_named(conn, other));
+    let volume = kind == Kind::Volume;
+    let volumes: Vec<&str> = if volume {
+        vec![other.as_str()]
+    } else {
+        Vec::new()
+    };
+    chapter_matches::store(
+        conn,
+        &chapter,
+        &[NewChapterPair {
+            kind,
+            chapter: chapter.clone(),
+            other: other.clone(),
+            c: if volume { 0.95 } else { 0.8 },
+            long_paired: 10,
+            span: 10,
+            chapter_slots: 10,
+            other_slots: if volume { 30 } else { 10 },
+            chapter_pages,
+            other_pages,
+            floor,
+            runs: runs
+                .iter()
+                .map(|&((cs, ce), (os, oe))| (PageRange::new(cs, ce), PageRange::new(os, oe)))
+                .collect(),
+            volume_pages: None,
+        }],
+        &volumes,
+        &mark(VERSION),
+    )
+    .expect("stores the pair with runs");
+    if !volume {
+        chapter_matches::store(conn, &other, &[], &[], &mark(VERSION))
+            .expect("marks the other copy");
+    }
+}
+
+/// The page of `alignment`'s from side each of the first `pages` pages of its
+/// to side reads on, `None` for a page on no paired run.
+fn from_page_of_each(alignment: &Alignment, pages: u32) -> Vec<Option<u32>> {
+    let mut on = vec![None; usize::try_from(pages).expect("a fixture's pages")];
+    for run in &alignment.runs {
+        if let Some(to) = run.b {
+            for k in 0..=(to.end.page - to.start.page) {
+                if let Some(page) = on.get_mut(usize::try_from(to.start.page + k).expect("a page"))
+                {
+                    *page = Some(run.a.start.page + k);
+                }
+            }
+        }
+    }
+    on
+}
+
+/// The anchor's runs onto v01 in [`a_follower_shown_beside_its_anchor`]: its
+/// pages 0-1 on v01's 5-6 and 2-4 on 8-10, v01's page 7 being one the chapter
+/// does not print.
+const ANCHOR_RUNS: &[(PageSpan, PageSpan)] = &[((0, 1), (5, 6)), ((2, 4), (8, 10))];
+
+/// The copy pair's runs there: the follower's pages 1-3 on the anchor's 0-2.
+const COPY_RUNS: &[(PageSpan, PageSpan)] = &[((1, 3), (0, 2))];
+
+/// v01 of 14 pages under `raw`, c004 of 3 under `fan`, unpaired, and two
+/// 5-page copies of c005 under `fan`: the anchor, its pair onto v01 at floor
+/// 0.6, and the taller follower, which the pick shows, its copy pair to the
+/// anchor at floor 0.5 numbering their pages as `copy_pages` gives. The
+/// follower's digest is the smaller when `follower_first`, so the store keeps
+/// the copy pair's runs as given, else they are stored turned round. Answers
+/// the follower's name, then the anchor's; not derived since the pairs.
+fn a_follower_shown_beside_its_anchor(
+    label: &str,
+    follower_first: bool,
+    (copy_runs, copy_pages): (&[(PageSpan, PageSpan)], (u32, u32)),
+    anchor_runs: &[(PageSpan, PageSpan)],
+) -> (crate::tests::TempDir, Library, &'static str, &'static str) {
+    let tree = crate::tests::tempdir(label);
+    archives(tree.path(), &["raw/S/S v01.cbz"], 14);
+    archives(tree.path(), &["fan/S/S - c004.cbz"], 3);
+    for (name, bytes) in [(GROUP_A, "copy C"), (GROUP_B, "copy B")] {
+        write_archive_labelled(&tree.path().join("fan/S").join(name), 5, "jpg", bytes);
+    }
+    let (tree, library) = walked(tree);
+    let (follower, anchor) = {
+        let conn = library.conn();
+        let a_first = digest_named(&conn, GROUP_A) < digest_named(&conn, GROUP_B);
+        let (follower, anchor) = if a_first == follower_first {
+            (GROUP_A, GROUP_B)
+        } else {
+            (GROUP_B, GROUP_A)
+        };
+        for (name, height) in [(follower, 1800), (anchor, 1600)] {
+            crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+                .expect("stores the height");
+        }
+        pair_with_runs(
+            &conn,
+            Kind::Volume,
+            (anchor, "S v01.cbz"),
+            anchor_runs,
+            (5, 14),
+            Some(0.6),
+        );
+        pair_with_runs(
+            &conn,
+            Kind::SameNumber,
+            (follower, anchor),
+            copy_runs,
+            copy_pages,
+            Some(0.5),
+        );
+        let stored_first: String = conn
+            .query_row(
+                "SELECT chapter FROM chapter_match WHERE kind = 'same_number'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("the copy pair");
+        assert_eq!(
+            stored_first == digest_named(&conn, follower),
+            follower_first,
+            "the fixture: the stored copy pair names the follower first"
+        );
+        (follower, anchor)
+    };
+    (tree, library, follower, anchor)
+}
+
+/// O910: a copy follower the pick shows in v01's chapter edition, its anchor
+/// its spare there, pairs each page through the copy pair onto the page the
+/// anchor's own pair puts the anchor's on, whichever side of the stored copy
+/// pair names it, at the lower of the two pairs' floors. A follower page its
+/// anchored copy lacks reads on no run, though the volume pages either side of
+/// it are consecutive.
+#[test]
+fn a_follower_shown_in_its_volume_aligns_through_its_anchored_copy() {
+    for follower_first in [true, false] {
+        let (_tree, library, follower, anchor) = a_follower_shown_beside_its_anchor(
+            &format!("placement-align-follower-{follower_first}"),
+            follower_first,
+            (COPY_RUNS, (5, 5)),
+            ANCHOR_RUNS,
+        );
+        let conn = library.conn();
+
+        let report = derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            held(&conn),
+            [
+                in_volume(1.0, "fan", follower),
+                spare_in_volume(1.0, "fan", anchor),
+                in_volume(1.0, "raw", "S v01.cbz"),
+                in_entry("fan", C004),
+            ],
+            "the fixture: the follower shown in v01's fan, its anchor its spare"
+        );
+        assert_eq!(hub_of(&conn, 1.0), "raw", "the fixture: v01's hub is raw");
+        let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+        assert_eq!(
+            aligned
+                .iter()
+                .map(|a| (a.from.as_str(), a.to.as_str(), a.by, a.runs.as_slice()))
+                .collect::<Vec<_>>(),
+            [(
+                "raw",
+                "fan",
+                Source::Solver,
+                [
+                    unpaired_run((0, 4)),
+                    paired_run((5, 6), (1, 2)),
+                    unpaired_run((7, 7)),
+                    paired_run((8, 8), (3, 3)),
+                    unpaired_run((9, 13)),
+                ]
+                .as_slice()
+            )],
+            "follower first in the copy pair: {follower_first}"
+        );
+        assert_eq!(
+            from_page_of_each(&aligned[0], 5),
+            [None, Some(5), Some(6), Some(8), None],
+            "each follower page on the v01 page its anchored copy's page reads on \
+             (follower first: {follower_first})"
+        );
+        assert_eq!(
+            aligned[0].solver.as_ref().map(|solver| solver.floor),
+            Some(0.5),
+            "the lower of the copy pair's and the anchor's floors"
+        );
+        assert_eq!(
+            (report.unwritten_alignments, report.dropped_alignments),
+            (0, 0),
+            "nothing unwritten or dropped (follower first: {follower_first})"
+        );
+    }
+
+    // The follower's page 2 is one its anchored copy lacks, so its pages 1 and
+    // 3 sit on consecutive volume pages, v01's 6 and 7, in two runs.
+    let (_tree, library, follower, anchor) = a_follower_shown_beside_its_anchor(
+        "placement-align-follower-gap",
+        true,
+        (&[((0, 1), (0, 1)), ((3, 4), (2, 3))], (5, 5)),
+        &[((0, 4), (5, 9))],
+    );
+    let conn = library.conn();
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", follower),
+            spare_in_volume(1.0, "fan", anchor),
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_entry("fan", C004),
+        ],
+        "the fixture: the follower shown in v01's fan, its anchor its spare \
+         (follower page 2 not in its anchored copy)"
+    );
+    let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+    assert_eq!(
+        aligned
+            .iter()
+            .map(|a| (a.from.as_str(), a.to.as_str(), a.by))
+            .collect::<Vec<_>>(),
+        [("raw", "fan", Source::Solver)],
+        "one solver alignment from raw to fan (follower page 2 not in its anchored copy)"
+    );
+    assert_eq!(
+        from_page_of_each(&aligned[0], 5),
+        [Some(5), Some(6), None, Some(7), Some(8)],
+        "the follower's page 2, which its anchored copy lacks, on no v01 page"
+    );
+}
+
+/// Decision 6's page check along a follower's way to its volume: a copy pair
+/// that numbers the follower's pages otherwise than its file holds them, or
+/// its anchor's otherwise than the anchor's own pair does, adds no run.
+#[test]
+fn a_follower_whose_copy_pair_numbers_other_pages_adds_no_run() {
+    for (side, copy_pages) in [("the follower's", (4, 5)), ("the anchor's", (5, 4))] {
+        let (_tree, library, follower, anchor) = a_follower_shown_beside_its_anchor(
+            &format!("placement-align-follower-pages-{}", copy_pages.0),
+            true,
+            (COPY_RUNS, copy_pages),
+            ANCHOR_RUNS,
+        );
+        let conn = library.conn();
+
+        let report = derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            held(&conn),
+            [
+                in_volume(1.0, "fan", follower),
+                spare_in_volume(1.0, "fan", anchor),
+                in_volume(1.0, "raw", "S v01.cbz"),
+                in_entry("fan", C004),
+            ],
+            "the fixture: placed as before ({side} pages)"
+        );
+        let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+        assert!(
+            aligned.is_empty(),
+            "no alignment where the copy pair counts {side} pages otherwise: {aligned:?}"
+        );
+        assert_eq!(
+            report.unwritten_alignments, 1,
+            "the follower counted unwritten ({side} pages)"
+        );
+    }
+}
+
+/// Decision 6 refuses an anchor whose runs leave its pages or pair a page
+/// twice, and a follower's copy pair is held to the same: each case adds no
+/// run and counts the follower unwritten. Where the anchor pairs its page 1
+/// with no page of v01, a copy pair putting two follower pages on it is
+/// refused too, though neither page would reach v01.
+#[test]
+fn a_follower_whose_copy_pair_runs_are_malformed_adds_no_run() {
+    let gapped: &[(PageSpan, PageSpan)] = &[((0, 0), (5, 5)), ((2, 4), (8, 10))];
+    for (case, copy_runs, anchor_runs) in [
+        (
+            "past the follower's last page",
+            &[((3, 5), (0, 2))][..],
+            ANCHOR_RUNS,
+        ),
+        (
+            "past the anchor's last page",
+            &[((1, 3), (3, 5))][..],
+            ANCHOR_RUNS,
+        ),
+        (
+            "a follower page twice",
+            &[((1, 2), (0, 1)), ((2, 3), (3, 4))][..],
+            ANCHOR_RUNS,
+        ),
+        (
+            "an anchor page twice",
+            &[((1, 1), (1, 1)), ((3, 3), (1, 1))][..],
+            gapped,
+        ),
+        ("sides of two lengths", &[((1, 3), (0, 1))][..], ANCHOR_RUNS),
+    ] {
+        let (_tree, library, follower, anchor) = a_follower_shown_beside_its_anchor(
+            &format!(
+                "placement-align-follower-malformed-{}",
+                case.replace([' ', '\''], "-")
+            ),
+            true,
+            (copy_runs, (5, 5)),
+            anchor_runs,
+        );
+        let conn = library.conn();
+
+        let report = derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            held(&conn),
+            [
+                in_volume(1.0, "fan", follower),
+                spare_in_volume(1.0, "fan", anchor),
+                in_volume(1.0, "raw", "S v01.cbz"),
+                in_entry("fan", C004),
+            ],
+            "the fixture: placed as before ({case})"
+        );
+        let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+        assert!(aligned.is_empty(), "no alignment ({case}): {aligned:?}");
+        assert_eq!(
+            report.unwritten_alignments, 1,
+            "the follower unwritten ({case})"
+        );
+    }
+}
+
+/// A follower linked as near to two anchors goes through the one whose digest
+/// is the smaller, however the store ordered their pairs: c005 [GroupC],
+/// shown, pairs its pages 1-3 with each anchor's 0-2, and the anchors put
+/// those on v01's 5-7 and 6-8. The pair to the larger digest is stored first.
+#[test]
+fn a_follower_as_near_two_anchors_goes_through_the_smaller_digest() {
+    const GROUP_C: &str = "S - c005 [GroupC].cbz";
+    let tree = crate::tests::tempdir("placement-align-follower-two-anchors");
+    archives(tree.path(), &["raw/S/S v01.cbz"], 14);
+    for (name, bytes) in [
+        (GROUP_A, "copy A"),
+        (GROUP_B, "copy B"),
+        (GROUP_C, "copy C"),
+    ] {
+        write_archive_labelled(&tree.path().join("fan/S").join(name), 5, "jpg", bytes);
+    }
+    let (_tree, library) = walked(tree);
+    let conn = library.conn();
+    let (smaller, larger) = if digest_named(&conn, GROUP_A) < digest_named(&conn, GROUP_B) {
+        (GROUP_A, GROUP_B)
+    } else {
+        (GROUP_B, GROUP_A)
+    };
+    for (name, height) in [(GROUP_C, 1800), (smaller, 1600), (larger, 1500)] {
+        crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+            .expect("stores the height");
+    }
+    for (anchor, onto) in [(larger, (6, 10)), (smaller, (5, 9))] {
+        pair_with_runs(
+            &conn,
+            Kind::SameNumber,
+            (GROUP_C, anchor),
+            &[((1, 3), (0, 2))],
+            (5, 5),
+            None,
+        );
+        pair_with_runs(
+            &conn,
+            Kind::Volume,
+            (anchor, "S v01.cbz"),
+            &[((0, 4), onto)],
+            (5, 14),
+            None,
+        );
+    }
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", GROUP_C),
+            spare_in_volume(1.0, "fan", GROUP_A),
+            spare_in_volume(1.0, "fan", GROUP_B),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ],
+        "the fixture: GroupC shown in v01's fan, both anchors its spares"
+    );
+    let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+    assert_eq!(
+        aligned
+            .iter()
+            .map(|a| from_page_of_each(a, 5))
+            .collect::<Vec<_>>(),
+        [[None, Some(5), Some(6), Some(7), None]],
+        "GroupC's pages through {smaller}, the smaller digest"
+    );
+    assert_eq!(report.unwritten_alignments, 0, "nothing unwritten");
+}
+
+/// v01 of 14 pages under `raw` (libraries A and B), GroupA under `fanA` (A
+/// alone) and GroupB under `fanB` (A and B), both keyed `fan`, 5 pages each,
+/// GroupA the taller, so B would lose GroupB were GroupA shown alone and the
+/// pick shows both. `anchor`'s pair runs its pages 0-4 onto v01's 5-9, and
+/// `follower`'s copy pair runs its 0-3 onto the anchor's 0-3. Not derived since
+/// the pairs.
+fn a_follower_beside_its_anchor(
+    label: &str,
+    follower: &str,
+    anchor: &str,
+) -> (crate::tests::TempDir, Library) {
+    let tree = crate::tests::tempdir(label);
+    archives(tree.path(), &["raw/S/S v01.cbz"], 14);
+    for (directory, name, bytes) in [("fanA", GROUP_A, "copy C"), ("fanB", GROUP_B, "copy B")] {
+        write_archive_labelled(
+            &tree.path().join(directory).join("S").join(name),
+            5,
+            "jpg",
+            bytes,
+        );
+    }
+    let library = Library::open_in_memory().expect("open");
+    {
+        let conn = library.conn();
+        shelved_in(&conn, tree.path(), "raw", &["A", "B"], None);
+        shelved_in(&conn, tree.path(), "fanA", &["A"], Some("fan"));
+        shelved_in(&conn, tree.path(), "fanB", &["A", "B"], Some("fan"));
+        derive::derive(&conn).expect("derives before pairing");
+        for (name, height) in [(GROUP_A, 1800), (GROUP_B, 1600)] {
+            crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+                .expect("stores the height");
+        }
+        pair_with_runs(
+            &conn,
+            Kind::Volume,
+            (anchor, "S v01.cbz"),
+            &[((0, 4), (5, 9))],
+            (5, 14),
+            None,
+        );
+        pair_with_runs(
+            &conn,
+            Kind::SameNumber,
+            (follower, anchor),
+            &[((0, 3), (0, 3))],
+            (5, 5),
+            None,
+        );
+    }
+    (tree, library)
+}
+
+/// A follower the pick shows beside its own anchor, in the edition the anchor
+/// is shown in, adds nothing there: its pages are a copy of pages the anchor's
+/// runs already pair, so the anchor keeps all five of its pages on v01 and
+/// nothing is counted unwritten, in either order of the two in the edition.
+#[test]
+fn a_follower_shown_beside_its_own_anchor_leaves_the_anchors_runs() {
+    for (follower, anchor, at) in [(GROUP_A, GROUP_B, 5), (GROUP_B, GROUP_A, 0)] {
+        let (_tree, library) = a_follower_beside_its_anchor(
+            &format!("placement-align-follower-beside-{at}"),
+            follower,
+            anchor,
+        );
+        let conn = library.conn();
+
+        let report = derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            held(&conn),
+            [
+                in_volume(1.0, "fan", GROUP_A),
+                in_volume(1.0, "fan", GROUP_B),
+                in_volume(1.0, "raw", "S v01.cbz"),
+            ],
+            "the fixture: both copies shown in v01's fan (anchor {anchor})"
+        );
+        assert_eq!(
+            alignments_of(&conn, work_of(&conn, 1.0))
+                .iter()
+                .map(|a| (a.from.as_str(), a.to.as_str(), a.runs.as_slice()))
+                .collect::<Vec<_>>(),
+            [(
+                "raw",
+                "fan",
+                [
+                    unpaired_run((0, 4)),
+                    paired_run((5, 9), (at, at + 4)),
+                    unpaired_run((10, 13)),
+                ]
+                .as_slice()
+            )],
+            "the anchor {anchor}'s five pages, at {at} in fan"
+        );
+        assert_eq!(
+            report.unwritten_alignments, 0,
+            "nothing unwritten (anchor {anchor})"
+        );
+    }
+}
+
+/// v01 of 14 pages under `raw` and three 5-page copies of c005: GroupA and
+/// GroupB, both keyed `fan`, and GroupC under `oth`, whose pair anchors them
+/// in v01. `moved_first`'s directory is in library A alone and the others' in A
+/// and B, so its entry sorts before the others' and it is moved into v01's
+/// `fan` first; it is the taller, so B would lose the other follower were it
+/// shown alone and the pick shows both. Asserts GroupA shown first and aligned
+/// through GroupC, and GroupB neither aligned nor counted as a refusal.
+fn assert_the_first_shown_of_two_followers_is_aligned(label: &str, moved_first: &str) {
+    const GROUP_C: &str = "S - c005 [GroupC].cbz";
+    let tree = crate::tests::tempdir(label);
+    archives(tree.path(), &["raw/S/S v01.cbz"], 14);
+    for (directory, name, bytes) in [
+        ("fanA", GROUP_A, "copy C"),
+        ("fanB", GROUP_B, "copy B"),
+        ("oth", GROUP_C, "copy A"),
+    ] {
+        write_archive_labelled(
+            &tree.path().join(directory).join("S").join(name),
+            5,
+            "jpg",
+            bytes,
+        );
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["A", "B"], None);
+    for (directory, name) in [("fanA", GROUP_A), ("fanB", GROUP_B)] {
+        let libraries: &[&str] = if name == moved_first {
+            &["A"]
+        } else {
+            &["A", "B"]
+        };
+        shelved_in(&conn, tree.path(), directory, libraries, Some("fan"));
+    }
+    shelved_in(&conn, tree.path(), "oth", &["A", "B"], Some("oth"));
+    derive::derive(&conn).expect("derives before pairing");
+    for name in [GROUP_A, GROUP_B, GROUP_C] {
+        let height = if name == moved_first { 1800 } else { 1600 };
+        crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+            .expect("stores the height");
+    }
+    pair_with_runs(
+        &conn,
+        Kind::Volume,
+        (GROUP_C, "S v01.cbz"),
+        &[((0, 4), (5, 9))],
+        (5, 14),
+        None,
+    );
+    for follower in [GROUP_A, GROUP_B] {
+        pair_with_runs(
+            &conn,
+            Kind::SameNumber,
+            (follower, GROUP_C),
+            &[((0, 3), (0, 3))],
+            (5, 5),
+            None,
+        );
+    }
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", GROUP_A),
+            in_volume(1.0, "fan", GROUP_B),
+            in_volume(1.0, "oth", GROUP_C),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ],
+        "the fixture: both followers shown in v01's fan, the anchor in its own oth"
+    );
+    assert_eq!(
+        alignments_of(&conn, work_of(&conn, 1.0))
+            .iter()
+            .map(|a| (a.from.as_str(), a.to.as_str(), a.runs.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "raw",
+                "fan",
+                [
+                    unpaired_run((0, 4)),
+                    paired_run((5, 8), (0, 3)),
+                    unpaired_run((9, 13))
+                ]
+                .as_slice()
+            ),
+            (
+                "raw",
+                "oth",
+                [
+                    unpaired_run((0, 4)),
+                    paired_run((5, 9), (0, 4)),
+                    unpaired_run((10, 13))
+                ]
+                .as_slice()
+            ),
+        ],
+        "GroupA, shown first in fan, through GroupC; GroupC in oth"
+    );
+    assert_eq!(report.unwritten_alignments, 0, "GroupB is no refusal");
+}
+
+/// Two followers of one set that pair the same volume pages, shown beside each
+/// other with their anchor in an edition of its own: the first shown takes the
+/// pages, and the other is no refusal to count.
+#[test]
+fn two_followers_shown_beside_each_other_align_once() {
+    assert_the_first_shown_of_two_followers_is_aligned(
+        "placement-align-two-followers-beside",
+        GROUP_A,
+    );
+}
+
+/// The follower shown first takes the pages, not the one moved into the
+/// edition first: members stand in page order, whatever order they came in.
+#[test]
+fn the_first_shown_of_two_followers_is_aligned_where_the_other_moved_in_first() {
+    assert_the_first_shown_of_two_followers_is_aligned(
+        "placement-align-two-followers-moved-in-first",
+        GROUP_B,
+    );
+}
+
+/// A follower of a chapter placed by hand, where that placement has a pair
+/// into its volume, goes through that pair as through an anchor's: GroupA pairs
+/// with v01 and v02 alike, an admin put it in v01, and GroupB, the taller copy,
+/// follows it there and pairs its pages through GroupA's v01 pair.
+#[test]
+fn a_follower_of_a_hand_placed_chapter_aligns_through_its_pair() {
+    let tree = crate::tests::tempdir("placement-align-follower-by-hand");
+    archives(tree.path(), &["raw/S/S v01.cbz", "raw/S/S v02.cbz"], 14);
+    for (name, bytes) in [(GROUP_A, "copy C"), (GROUP_B, "copy B")] {
+        write_archive_labelled(&tree.path().join("fan/S").join(name), 5, "jpg", bytes);
+    }
+    let (_tree, library) = walked(tree);
+    let conn = library.conn();
+    for (name, height) in [(GROUP_B, 1800), (GROUP_A, 1600)] {
+        crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+            .expect("stores the height");
+    }
+    pair_with_runs(
+        &conn,
+        Kind::Volume,
+        (GROUP_A, "S v01.cbz"),
+        ANCHOR_RUNS,
+        (5, 14),
+        None,
+    );
+    pair_with_runs(
+        &conn,
+        Kind::Volume,
+        (GROUP_A, "S v02.cbz"),
+        &[((0, 4), (0, 4))],
+        (5, 14),
+        None,
+    );
+    pair_with_runs(
+        &conn,
+        Kind::SameNumber,
+        (GROUP_B, GROUP_A),
+        COPY_RUNS,
+        (5, 5),
+        None,
+    );
+    crate::chapter_placements::put(&conn, &digest_named(&conn, GROUP_A), "S", 1.0, None)
+        .expect("hand-places GroupA into S v01");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", GROUP_B),
+            spare_in_volume(1.0, "fan", GROUP_A),
+            in_volume(1.0, "raw", "S v01.cbz"),
+            in_volume(2.0, "raw", "S v02.cbz"),
+        ],
+        "the fixture: GroupA in v01 by hand, GroupB shown there"
+    );
+    assert_eq!(
+        report.chapters_by_hand, 1,
+        "the fixture: one chapter placed by hand"
+    );
+    let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+    assert_eq!(
+        aligned
+            .iter()
+            .map(|a| from_page_of_each(a, 5))
+            .collect::<Vec<_>>(),
+        [[None, Some(5), Some(6), Some(8), None]],
+        "GroupB's pages through GroupA's v01 pair"
+    );
+    assert!(
+        alignments_of(&conn, work_of(&conn, 2.0)).is_empty(),
+        "nothing on v02"
+    );
+    assert_eq!(report.unwritten_alignments, 0, "nothing unwritten");
+}
+
+/// Decision 6's overlap rule holds for a follower's runs as for an anchor's:
+/// c004, anchored on v01's pages 4-6, comes first in from-side order, so the
+/// follower's 5-6 overlap it and the follower gives no run.
+#[test]
+fn a_followers_runs_over_an_anchors_volume_pages_are_refused() {
+    let (_tree, library, follower, anchor) = a_follower_shown_beside_its_anchor(
+        "placement-align-follower-overlap",
+        true,
+        (COPY_RUNS, (5, 5)),
+        ANCHOR_RUNS,
+    );
+    let conn = library.conn();
+    volume_pair_runs(&conn, C004, "S v01.cbz", 0.95, &[((0, 2), (4, 6))], (3, 14));
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", C004),
+            in_volume(1.0, "fan", follower),
+            spare_in_volume(1.0, "fan", anchor),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ],
+        "the fixture: c004 and the follower shown in v01's fan"
+    );
+    assert_eq!(
+        alignments_of(&conn, work_of(&conn, 1.0))
+            .iter()
+            .map(|a| (a.from.as_str(), a.to.as_str(), a.runs.as_slice()))
+            .collect::<Vec<_>>(),
+        [(
+            "raw",
+            "fan",
+            [
+                unpaired_run((0, 3)),
+                paired_run((4, 6), (0, 2)),
+                unpaired_run((7, 13)),
+            ]
+            .as_slice()
+        )],
+        "c004's run alone: the follower's 5-6 overlap it"
+    );
+    assert_eq!(
+        report.unwritten_alignments, 1,
+        "the follower counted unwritten"
+    );
+}
+
+/// A follower linked to its anchor only through another copy goes through
+/// each copy pair in turn: c005 [GroupC], shown, pairs its pages 1-3 with
+/// [GroupB]'s 0-2, and [GroupB] its 1-4 with the anchor [GroupA]'s 0-3, so
+/// GroupC's page 1 reads on no page of the anchor and its 2-3 on the anchor's
+/// 0-1, which v01's 5-6 print. The copy pairs have no floor and the anchor's
+/// pair 0.6, which the alignment keeps.
+#[test]
+fn a_follower_linked_through_another_copy_aligns_through_both_pairs() {
+    const GROUP_C: &str = "S - c005 [GroupC].cbz";
+    let tree = crate::tests::tempdir("placement-align-follower-two-hops");
+    archives(tree.path(), &["raw/S/S v01.cbz"], 14);
+    for (name, bytes) in [
+        (GROUP_A, "copy A"),
+        (GROUP_B, "copy B"),
+        (GROUP_C, "copy C"),
+    ] {
+        write_archive_labelled(&tree.path().join("fan/S").join(name), 5, "jpg", bytes);
+    }
+    let (_tree, library) = walked(tree);
+    let conn = library.conn();
+    for (name, height) in [(GROUP_C, 1800), (GROUP_B, 1700), (GROUP_A, 1600)] {
+        crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+            .expect("stores the height");
+    }
+    pair_with_runs(
+        &conn,
+        Kind::Volume,
+        (GROUP_A, "S v01.cbz"),
+        &[((0, 1), (5, 6)), ((2, 4), (8, 10))],
+        (5, 14),
+        Some(0.6),
+    );
+    pair_with_runs(
+        &conn,
+        Kind::SameNumber,
+        (GROUP_C, GROUP_B),
+        &[((1, 3), (0, 2))],
+        (5, 5),
+        None,
+    );
+    pair_with_runs(
+        &conn,
+        Kind::SameNumber,
+        (GROUP_B, GROUP_A),
+        &[((1, 4), (0, 3))],
+        (5, 5),
+        None,
+    );
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held(&conn),
+        [
+            in_volume(1.0, "fan", GROUP_C),
+            spare_in_volume(1.0, "fan", GROUP_A),
+            spare_in_volume(1.0, "fan", GROUP_B),
+            in_volume(1.0, "raw", "S v01.cbz"),
+        ],
+        "the fixture: GroupC shown in v01's fan, the other two its spares"
+    );
+    let aligned = alignments_of(&conn, work_of(&conn, 1.0));
+    assert_eq!(
+        aligned
+            .iter()
+            .map(|a| (a.from.as_str(), a.to.as_str(), a.runs.as_slice()))
+            .collect::<Vec<_>>(),
+        [(
+            "raw",
+            "fan",
+            [
+                unpaired_run((0, 4)),
+                paired_run((5, 6), (2, 3)),
+                unpaired_run((7, 13)),
+            ]
+            .as_slice()
+        )],
+        "GroupC's pages 2-3 on v01's 5-6, through GroupB and then GroupA"
+    );
+    assert_eq!(
+        from_page_of_each(&aligned[0], 5),
+        [None, None, Some(5), Some(6), None],
+        "each of GroupC's pages"
+    );
+    assert_eq!(
+        aligned[0].solver.as_ref().map(|solver| solver.floor),
+        Some(0.6),
+        "the anchor's floor, the copy pairs having none"
+    );
+    assert_eq!(report.unwritten_alignments, 0, "nothing unwritten");
+}
+
 /// One volume held in two 14-page editions (`raw`, kind none, and `en`, kind
 /// `official` so `en` is the hub) and two 3-page chapters under `fan` (kind
 /// `fan`, which ranks above `raw`'s none), derived once with no pair stored.

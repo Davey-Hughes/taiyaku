@@ -195,7 +195,7 @@ pub struct NewChapterPair {
 impl NewChapterPair {
     /// The same pair named `other` first. C, the long paired slots and the
     /// span belong to neither side, so they stay.
-    fn turned(&self) -> Self {
+    pub(crate) fn turned(&self) -> Self {
         Self {
             kind: self.kind,
             chapter: self.other.clone(),
