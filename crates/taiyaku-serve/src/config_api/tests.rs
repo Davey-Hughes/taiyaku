@@ -2687,6 +2687,29 @@ fn the_derive_report_renders_the_chapter_counts() {
     );
 }
 
+/// Each fold the derive made (O884), as the library words it.
+#[test]
+fn the_derive_report_renders_each_series_fold() {
+    let report = taiyaku_library::derive::DeriveReport {
+        folded_series: vec!["Bocchi the Rock → Bocchi the Rock! (72 chapters)".to_owned()],
+        ..Default::default()
+    };
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(
+        json.get("folded_series"),
+        Some(&serde_json::json!([
+            "Bocchi the Rock → Bocchi the Rock! (72 chapters)"
+        ]))
+    );
+    assert_eq!(
+        crate::config_api::derive_report_json(&taiyaku_library::derive::DeriveReport::default())
+            .get("folded_series"),
+        Some(&serde_json::json!([])),
+        "drawn empty where nothing folded"
+    );
+}
+
 /// The one count of 1 in an otherwise empty report, for the thumbnails' reason.
 #[test]
 fn the_derive_report_renders_the_chapters_placed_by_their_pages() {

@@ -1866,6 +1866,27 @@ fn derive_summary_names_a_hand_document_it_could_not_read() {
     assert!(!quiet.contains("hand document"), "{quiet}");
 }
 
+/// The fold's clause (O884) names each chapter series read as its volumes'
+/// and prints nothing where none was.
+#[test]
+fn derive_summary_names_each_series_fold() {
+    let mut report = derive_report();
+    let quiet = derive_summary(&report, 0);
+    assert!(!quiet.contains("read as their volumes'"), "{quiet}");
+    report.folded_series = vec![
+        "Bocchi the Rock → Bocchi the Rock! (72 chapters)".to_owned(),
+        "Foo → Foo! (1 chapter)".to_owned(),
+    ];
+    let line = derive_summary(&report, 0);
+    assert!(
+        line.contains(
+            ", chapter series read as their volumes': \
+             Bocchi the Rock → Bocchi the Rock! (72 chapters); Foo → Foo! (1 chapter)"
+        ),
+        "{line}"
+    );
+}
+
 /// Each chapter clause prints where its count is not 0, and the chapters
 /// placed by their pages and by hand sit between the two others.
 #[test]

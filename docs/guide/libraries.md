@@ -119,6 +119,38 @@ from the first directory under the root, in that rule's place where you moved
 it; where you changed that rule's pattern or settings, or turned it off, yours
 is kept, and the scan report and the rule list say so.
 
+**A chapter's series named like its volumes' but for punctuation is read as
+theirs.** Chapter files often spell a series without the punctuation the
+volumes carry: `Bocchi the Rock - v01 c001.cbz` reads as `Bocchi the Rock`, its
+volumes as `Bocchi the Rock!`. Where no volume names a chapter's series,
+exactly one volume series in any library matches it once case, spaces and
+punctuation are dropped, and a library reaches both the chapter and that
+series' volumes, the chapter is read as that series: with matching by content
+on, it waits in that series' chapter entry, where its pages can place it if a
+library with matching on reaches the volume too; with it off, a chapter that is
+no extra or range joins the volume its name gives where that volume has a file.
+Symbols drop with the punctuation, so `Spy × Family` and `Spy X Family` stay
+apart, and two volume series that match alike (`Foo!` and `Foo?`) take no
+chapter. A rule's literal series on the chapter keeps it in its own series. A
+chapter read this way is placed as a file named with the volumes' series would
+be: where an administrator gave that series' chapter entry a series of its own,
+the entry takes the chapter in, as it does any new chapter of the series, and
+with matching off one that would join its volume by name still does. With
+matching by content on in a library that reaches the chapter, through its
+directory or a copy of it in another, an entry an administrator gave a series
+would keep it from being placed by its pages, so there the chapter is not read
+as the volumes' series where that would put it in such an entry, or in the same
+libraries as an entry an administrator gave the volumes' series: it keeps its
+own, and its pages can place it in its volume once a library with matching on
+reaches the volumes too. A chapter such an entry already holds stays in it,
+though, and its pages do not place it: one read as the volumes' series before
+the administrator gave the entry its series, or while every library reaching it
+had matching off (O950). And where every chapter in an entry an administrator
+gave a series spells the series as the chapter does, whether that entry stood
+in the volumes' series or in the chapter's own, the chapter stays in that entry
+with them (O948). The scan report lists each series read this way under
+"Chapter series read as their volumes' series".
+
 ## The Libraries screen
 
 The Libraries screen, at `/config/libraries`, is an admin-only settings area

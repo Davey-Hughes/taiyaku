@@ -454,6 +454,11 @@ export function DeriveSection({
           label="Extras and ranges listed between volumes"
           n={derive.between_volumes}
         />
+        <Paths
+          field="folded_series"
+          label="Chapter series read as their volumes' series"
+          paths={derive.folded_series}
+        />
         <Count
           field="titletree_thumbnails"
           label="Titletree thumbnail(s) left unread"
