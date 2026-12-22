@@ -11,6 +11,30 @@ public struct OPDSLibraryIndex: Sendable {
     public var gaps: OPDSCrawlGaps
     /// The servers of the lists that the first one leads to, whether the crawl could read them or not.
     public var servers: Set<WebOrigin> = []
+    /// Server-configured libraries discovered from a root `Libraries` hub, in server order.
+    public let libraries: [OPDSLibrary]
+    /// Maps each normalized `Series.id` to the `OPDSLibrary.id` values under which it was reached.
+    public let seriesLibraryIDs: [String: Set<String>]
+
+    public init(
+        series: [Series],
+        volumes: [Volume],
+        editions: [Edition],
+        feedCount: Int,
+        gaps: OPDSCrawlGaps,
+        servers: Set<WebOrigin> = [],
+        libraries: [OPDSLibrary] = [],
+        seriesLibraryIDs: [String: Set<String>] = [:]
+    ) {
+        self.series = series
+        self.volumes = volumes
+        self.editions = editions
+        self.feedCount = feedCount
+        self.gaps = gaps
+        self.servers = servers
+        self.libraries = libraries
+        self.seriesLibraryIDs = seriesLibraryIDs
+    }
 
     /// Otherwise an entry that is missing here may still be in the catalog.
     public var isComplete: Bool {

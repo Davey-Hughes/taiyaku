@@ -27,6 +27,21 @@ public enum DirectionPresentation: Sendable {
         "Use global (\(shortLabel(inherited)))"
     }
 
+    public static func useSourceLabel(inherited: ReadingDirection) -> String {
+        "Use source (\(shortLabel(inherited)))"
+    }
+
+    public static func localSourceSummary(_ item: DirectionSettingsSnapshot.LocalSourceChoiceItem) -> String {
+        let overrideCount = item.libraries.filter { $0.override != nil }.count
+        if overrideCount == 1 {
+            return "1 library override"
+        }
+        if overrideCount > 1 {
+            return "\(overrideCount) library overrides"
+        }
+        return fullLabel(item.effectiveDirection)
+    }
+
     public static func automaticLabel(inherited: ReadingDirection) -> String {
         "Automatic (\(shortLabel(inherited)))"
     }
@@ -40,7 +55,7 @@ public enum DirectionPresentation: Sendable {
             return "Whole series"
         case .work, .localTitle:
             return "This title"
-        case .global, .library, .localSource:
+        case .global, .library, .localSource, .localLibrary:
             return "This session only"
         }
     }
@@ -108,15 +123,32 @@ public struct DirectionSettingsSnapshot: Sendable, Equatable {
         public var id: String { source.id }
     }
 
+    public struct OPDSLibraryChoiceItem: Identifiable, Sendable, Equatable {
+        public let library: OPDSLibrary
+        public let override: ReadingDirection?
+        public let inherited: ReadingDirection
+
+        public var id: String { library.id }
+
+        public var useSourceLabel: String {
+            DirectionPresentation.useSourceLabel(inherited: inherited)
+        }
+    }
+
     public struct LocalSourceChoiceItem: Identifiable, Sendable, Equatable {
         public let source: Source
         public let override: ReadingDirection?
         public let inherited: ReadingDirection
+        public let libraries: [OPDSLibraryChoiceItem]
 
         public var id: String { source.id }
 
         public var useGlobalLabel: String {
             DirectionPresentation.useGlobalLabel(inherited: inherited)
+        }
+
+        public var effectiveDirection: ReadingDirection {
+            override ?? inherited
         }
     }
 
@@ -166,10 +198,46 @@ public struct DirectionSettingsSnapshot: Sendable, Equatable {
                     for: DirectionContext(target: .localSource),
                     source: source
                 )
+                let sourceEffective = resolved.effective
+                let rawOPDSLibraries = source.kind == .opds ? environment.opdsLibraries(for: source.id) : []
+                // Single-library OPDS sources stay flat unless a saved library override must remain visible and clearable.
+                let libraries: [OPDSLibraryChoiceItem]
+                if rawOPDSLibraries.count >= 2 || rawOPDSLibraries.contains(where: { library in
+                    coordinator.choice(
+                        for: DirectionContext(target: .localLibrary(library.remoteKey)),
+                        source: source
+                    ).override != nil
+                }) {
+                    libraries = rawOPDSLibraries
+                        .sorted { lhs, rhs in
+                            if lhs.sortOrder != rhs.sortOrder {
+                                return lhs.sortOrder < rhs.sortOrder
+                            }
+                            let byName = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                            if byName != .orderedSame {
+                                return byName == .orderedAscending
+                            }
+                            return lhs.remoteKey < rhs.remoteKey
+                        }
+                        .map { library in
+                            let libraryResolved = coordinator.choice(
+                                for: DirectionContext(target: .localLibrary(library.remoteKey)),
+                                source: source
+                            )
+                            return OPDSLibraryChoiceItem(
+                                library: library,
+                                override: libraryResolved.override,
+                                inherited: sourceEffective
+                            )
+                        }
+                } else {
+                    libraries = []
+                }
                 return LocalSourceChoiceItem(
                     source: source,
                     override: resolved.override,
-                    inherited: deviceDefault
+                    inherited: deviceDefault,
+                    libraries: libraries
                 )
             }
 
@@ -188,7 +256,9 @@ public struct DirectionSettingsSnapshot: Sendable, Equatable {
         )
         let hasOverrides = snapshot.taiyakuAccounts.contains { section in
             section.libraries.contains { $0.override != nil }
-        } || snapshot.localSources.contains { $0.override != nil }
+        } || snapshot.localSources.contains { source in
+            source.override != nil || source.libraries.contains { $0.override != nil }
+        }
 
         if allGlobals.count == 1, !hasOverrides, let single = allGlobals.first {
             return DirectionPresentation.fullLabel(single)
@@ -220,7 +290,7 @@ public struct DirectionSettingsView: View {
                         selection: Binding(
                             get: { account.globalDefault },
                             set: { newDirection in
-                                updateDirection(newDirection, for: .global, source: account.source)
+                                updateDirection(newDirection, for: .global, source: account.source, in: environment)
                             }
                         )
                     ) {
@@ -237,7 +307,8 @@ public struct DirectionSettingsView: View {
                                     updateDirection(
                                         newOverride,
                                         for: .library(item.library.remoteID),
-                                        source: account.source
+                                        source: account.source,
+                                        in: environment
                                     )
                                 }
                             )
@@ -273,22 +344,34 @@ public struct DirectionSettingsView: View {
                 }
 
                 ForEach(snapshot.localSources) { item in
-                    Picker(
-                        item.source.name,
-                        selection: Binding(
-                            get: { item.override },
-                            set: { newOverride in
-                                updateDirection(
-                                    newOverride,
-                                    for: .localSource,
-                                    source: item.source
-                                )
-                            }
-                        )
-                    ) {
-                        Text(item.useGlobalLabel).tag(ReadingDirection?.none)
-                        Text(DirectionPresentation.fullLabel(.rtl)).tag(ReadingDirection?.some(.rtl))
-                        Text(DirectionPresentation.fullLabel(.ltr)).tag(ReadingDirection?.some(.ltr))
+                    if !item.libraries.isEmpty {
+                        NavigationLink {
+                            OPDSDirectionSettingsDetailView(sourceID: item.source.id)
+                        } label: {
+                            LabeledContent(
+                                item.source.name,
+                                value: DirectionPresentation.localSourceSummary(item)
+                            )
+                        }
+                    } else {
+                        Picker(
+                            item.source.name,
+                            selection: Binding(
+                                get: { item.override },
+                                set: { newOverride in
+                                    updateDirection(
+                                        newOverride,
+                                        for: .localSource,
+                                        source: item.source,
+                                        in: environment
+                                    )
+                                }
+                            )
+                        ) {
+                            Text(item.useGlobalLabel).tag(ReadingDirection?.none)
+                            Text(DirectionPresentation.fullLabel(.rtl)).tag(ReadingDirection?.some(.rtl))
+                            Text(DirectionPresentation.fullLabel(.ltr)).tag(ReadingDirection?.some(.ltr))
+                        }
                     }
                 }
             } header: {
@@ -299,17 +382,85 @@ public struct DirectionSettingsView: View {
         }
         .navigationTitle("Reading Direction")
     }
+}
 
-    private func updateDirection(
-        _ direction: ReadingDirection?,
-        for target: DirectionTarget,
-        source: Source
-    ) {
-        do {
-            try environment.directionCoordinator.set(direction, for: target, source: source)
-        } catch {
-            environment.lastErrorMessage = error.localizedDescription
+@MainActor
+private struct OPDSDirectionSettingsDetailView: View {
+    @Environment(AppEnvironment.self) private var environment
+    let sourceID: String
+
+    var body: some View {
+        let snapshot = DirectionSettingsSnapshot.build(environment: environment)
+        if let item = snapshot.localSources.first(where: { $0.source.id == sourceID }) {
+            Form {
+                Section {
+                    Picker(
+                        "Source Default",
+                        selection: Binding(
+                            get: { item.override },
+                            set: { newOverride in
+                                updateDirection(
+                                    newOverride,
+                                    for: .localSource,
+                                    source: item.source,
+                                    in: environment
+                                )
+                            }
+                        )
+                    ) {
+                        Text(item.useGlobalLabel).tag(ReadingDirection?.none)
+                        Text(DirectionPresentation.fullLabel(.rtl)).tag(ReadingDirection?.some(.rtl))
+                        Text(DirectionPresentation.fullLabel(.ltr)).tag(ReadingDirection?.some(.ltr))
+                    }
+                } footer: {
+                    Text("Used for libraries set to Use source, and when a series belongs to libraries with conflicting directions.")
+                }
+
+                if !item.libraries.isEmpty {
+                    Section {
+                        ForEach(item.libraries) { libraryItem in
+                            Picker(
+                                libraryItem.library.name,
+                                selection: Binding(
+                                    get: { libraryItem.override },
+                                    set: { newOverride in
+                                        updateDirection(
+                                            newOverride,
+                                            for: .localLibrary(libraryItem.library.remoteKey),
+                                            source: item.source,
+                                            in: environment
+                                        )
+                                    }
+                                )
+                            ) {
+                                Text(libraryItem.useSourceLabel).tag(ReadingDirection?.none)
+                                Text(DirectionPresentation.fullLabel(.rtl)).tag(ReadingDirection?.some(.rtl))
+                                Text(DirectionPresentation.fullLabel(.ltr)).tag(ReadingDirection?.some(.ltr))
+                            }
+                        }
+                    } header: {
+                        Text("Libraries")
+                    } footer: {
+                        Text("Choices stay on this device and never sync over the network.")
+                    }
+                }
+            }
+            .navigationTitle(item.source.name)
         }
+    }
+}
+
+@MainActor
+private func updateDirection(
+    _ direction: ReadingDirection?,
+    for target: DirectionTarget,
+    source: Source,
+    in environment: AppEnvironment
+) {
+    do {
+        try environment.directionCoordinator.set(direction, for: target, source: source)
+    } catch {
+        environment.lastErrorMessage = error.localizedDescription
     }
 }
 #endif

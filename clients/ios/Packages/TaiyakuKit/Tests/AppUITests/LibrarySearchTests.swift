@@ -35,6 +35,7 @@ struct LibrarySearchTests {
         #expect(result.sourceRows(scope: .all, sources: [server]) == nil)
         #expect(result.sourceRows(scope: .source(sourceID: "a"), sources: [server, local]) == nil)
         #expect(result.sourceRows(scope: .taiyakuLibrary(sourceID: "a", libraryID: "manga"), sources: [server, local]) == nil)
+        #expect(result.sourceRows(scope: .opdsLibrary(sourceID: "a", libraryID: "comics"), sources: [server, local]) == nil)
     }
 
     @Test func allLibrariesIdentifiesSameTitleResultsByTheirOwnSource() throws {
@@ -936,6 +937,80 @@ struct LibrarySearchTests {
 
     nonisolated private static func hit(_ id: Int) -> TaiyakuSeriesCardDTO {
         TaiyakuSeriesCardDTO(id: id, title: "Canonical", works: 1, editions: 1, aligned: 0, added: 0, unread: 0)
+    }
+
+    @Test func opdsLibraryScopeFiltersSearchToThatLibraryAndAllWidensIt() async throws {
+        let store = CatalogStore(database: try DatabaseManager.inMemory())
+        let komga = Source(id: "komga", kind: .opds, name: "Example Komga")
+        let comics = CoreModels.OPDSLibrary(sourceID: komga.id, remoteKey: "comics", name: "Comics", sortOrder: 0)
+        let manga = CoreModels.OPDSLibrary(sourceID: komga.id, remoteKey: "manga", name: "Manga", sortOrder: 1)
+        let comicsSeries = Series(id: "komga:series:saga-comics", sourceID: komga.id, title: "Saga West")
+        let comicsVolume = Volume(id: "komga:vol:saga-comics-1", sourceID: komga.id, seriesID: comicsSeries.id, title: "Saga Issue 1")
+        let mangaSeries = Series(id: "komga:series:saga-manga", sourceID: komga.id, title: "Saga East")
+        let mangaVolume = Volume(id: "komga:vol:saga-manga-1", sourceID: komga.id, seriesID: mangaSeries.id, title: "Saga Volume 1")
+        let volumeOnlyComics = Series(id: "komga:series:anthology", sourceID: komga.id, title: "Anthology")
+        let volumeOnlyComicsHit = Volume(id: "komga:vol:anthology-1", sourceID: komga.id, seriesID: volumeOnlyComics.id, title: "Hidden Saga")
+        let volumeOnlyManga = Series(id: "komga:series:collection", sourceID: komga.id, title: "Collection")
+        let volumeOnlyMangaHit = Volume(id: "komga:vol:collection-1", sourceID: komga.id, seriesID: volumeOnlyManga.id, title: "Hidden Saga")
+
+        try store.upsertSources([komga])
+        try await store.addCrawled(
+            series: [comicsSeries, mangaSeries, volumeOnlyComics, volumeOnlyManga],
+            volumes: [comicsVolume, mangaVolume, volumeOnlyComicsHit, volumeOnlyMangaHit],
+            sourceID: komga.id,
+            isComplete: true,
+            libraries: [comics, manga],
+            seriesLibraryIDs: [
+                comicsSeries.id: [comics.id],
+                volumeOnlyComics.id: [comics.id],
+                mangaSeries.id: [manga.id],
+                volumeOnlyManga.id: [manga.id],
+            ]
+        )
+
+        let scoped = try #require(try LibrarySearchLookup(
+            scope: .opdsLibrary(sourceID: komga.id, libraryID: comics.id),
+            sources: [komga],
+            libraries: [],
+            opdsLibraries: [comics, manga],
+            catalog: store
+        ))
+        #expect(scoped.targets.isEmpty)
+        #expect(scoped.localMatches(query: "Saga") == [comicsSeries.id, volumeOnlyComics.id])
+
+        let widened = try #require(try LibrarySearchLookup(
+            scope: .all,
+            sources: [komga],
+            libraries: [],
+            opdsLibraries: [comics, manga],
+            catalog: store
+        ))
+        #expect(widened.localMatches(query: "Saga") == [
+            comicsSeries.id,
+            volumeOnlyComics.id,
+            mangaSeries.id,
+            volumeOnlyManga.id,
+        ])
+
+        let missing = try LibrarySearchLookup(
+            scope: .opdsLibrary(sourceID: komga.id, libraryID: "komga:opds-lib:missing"),
+            sources: [komga],
+            libraries: [],
+            opdsLibraries: [comics, manga],
+            catalog: store
+        )
+        #expect(missing == nil)
+
+        let other = Source(id: "other", kind: .opds, name: "Other OPDS")
+        try store.upsertSources([other])
+        let mismatchedSource = try LibrarySearchLookup(
+            scope: .opdsLibrary(sourceID: other.id, libraryID: comics.id),
+            sources: [komga, other],
+            libraries: [],
+            opdsLibraries: [comics, manga],
+            catalog: store
+        )
+        #expect(mismatchedSource == nil)
     }
 
     nonisolated private static let unfiled = TaiyakuWorkCardDTO(

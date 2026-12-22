@@ -221,27 +221,113 @@ public struct OPDSAdapter: Sendable {
             maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer, maxPauseInAll: maxPauseInAll
         ))
         state.addOwnServer(of: rootURL)
-        state.visitedURLs.insert(Self.canonicalURLKey(rootURL))
+        let rootKey = Self.canonicalURLKey(rootURL)
+        state.noteVisited(rootKey)
         state.fetchedFeedCount = 1
         let root = try await fetchFeed(
             url: rootURL, isOnOwnServer: true, authHeader: authHeader, traffic: state.traffic
         ).get()
         state.addOwnServer(of: root.baseURL)
+        let rootBaseKey = Self.canonicalURLKey(root.baseURL)
+        state.rootURLKeys = [rootKey, rootBaseKey]
         state.record(root, seriesContext: nil)
         let links = try await crawlNextPages(after: root, seriesContext: nil, authHeader: authHeader, state: &state)
-        let targets = selectNavigationTargets(
-            navigation: links.navigation,
-            groups: links.groups,
-            depth: 0,
-            namesSeries: true,
-            holdsSeries: CatalogList.holdsSeries(at: rootURL),
+        let discovered = try await discoverRootLibraries(
+            rootURL: rootURL,
+            links: links,
+            sourceID: sourceID,
+            authHeader: authHeader,
             state: &state
         )
-        try await crawl(targets, depth: 0, parentSeriesContext: nil, authHeader: authHeader, state: &state)
+        if !discovered.libraries.isEmpty {
+            let deferredSeriesHubs = setAsideRootListsAfterLibraryDiscovery(
+                navigation: links.navigation,
+                groups: links.groups,
+                librariesGroupIndices: discovered.librariesGroupIndices,
+                hubURLKeys: discovered.hubURLKeys,
+                state: &state
+            )
+            try await crawl(
+                discovered.targets,
+                depth: discovered.depth,
+                parentSeriesContext: nil,
+                parentFeedURLKeys: [],
+                authHeader: authHeader,
+                state: &state
+            )
+            // When libraries only expose flat books (e.g. BookLore), crawl deferred root series hubs
+            // to attach series grouping without dropping library membership.
+            let hasFlatLibraryBooksWithoutSeries = !state.hasLibrarySeriesStructure
+                && state.collected.contains { !$0.libraryIDs.isEmpty && $0.seriesContext == nil && $0.publication.series == nil }
+            if hasFlatLibraryBooksWithoutSeries, !deferredSeriesHubs.isEmpty {
+                try await crawl(
+                    deferredSeriesHubs,
+                    depth: 0,
+                    parentSeriesContext: nil,
+                    parentFeedURLKeys: [],
+                    authHeader: authHeader,
+                    state: &state
+                )
+            }
+        } else if !discovered.fallbackHubFeeds.isEmpty,
+                  !links.navigation.contains(where: {
+                      isCrawlableNavigationLink($0) && Self.isSeriesHubLink($0) && !state.visitedURLs.contains(Self.canonicalURLKey($0.href))
+                  })
+        {
+            setAsideOtherLists(
+                navigation: links.navigation,
+                groups: links.groups,
+                depth: 0,
+                namesSeries: true,
+                state: &state
+            )
+            for hubFeed in discovered.fallbackHubFeeds {
+                let hubTargets = selectNavigationTargets(
+                    navigation: hubFeed.navigation,
+                    groups: hubFeed.groups,
+                    depth: 1,
+                    namesSeries: true,
+                    holdsSeries: CatalogList.holdsSeries(at: hubFeed.url),
+                    state: &state
+                )
+                try await crawl(
+                    hubTargets,
+                    depth: 1,
+                    parentSeriesContext: nil,
+                    parentFeedURLKeys: [],
+                    authHeader: authHeader,
+                    state: &state
+                )
+            }
+        } else {
+            let targets = selectNavigationTargets(
+                navigation: links.navigation,
+                groups: links.groups,
+                depth: 0,
+                namesSeries: true,
+                holdsSeries: CatalogList.holdsSeries(at: rootURL),
+                state: &state
+            )
+            try await crawl(
+                targets,
+                depth: 0,
+                parentSeriesContext: nil,
+                parentFeedURLKeys: [],
+                authHeader: authHeader,
+                state: &state
+            )
+        }
 
         // Last, because a series that such a list leads to is then already read under its own name.
         while let (depth, lists) = state.nextListsSetAside() {
-            try await crawl(lists, depth: depth, parentSeriesContext: nil, authHeader: authHeader, state: &state)
+            try await crawl(
+                lists,
+                depth: depth,
+                parentSeriesContext: nil,
+                parentFeedURLKeys: [],
+                authHeader: authHeader,
+                state: &state
+            )
         }
 
         // Another way may have led to a feed that was left out at first.
@@ -249,7 +335,7 @@ public struct OPDSAdapter: Sendable {
         state.gaps.passedOverLists = state.hasCutOffGroup || !state.passedOver.isSubset(of: state.visitedURLs)
         state.gaps.limitedServers = state.serversAtLimit.sorted()
         let catalog = normalize(collected: state.collected, sourceID: sourceID)
-        let lists = state.visitedURLs.union(state.beyondLimit).subtracting([rootURL, root.baseURL].map(Self.canonicalURLKey))
+        let lists = state.visitedURLs.union(state.beyondLimit).subtracting([rootKey, rootBaseKey])
         let addresses = lists.compactMap(URL.init(string:)).map { authHeader?.address(for: $0) ?? $0 }
         return OPDSLibraryIndex(
             series: catalog.series,
@@ -257,7 +343,9 @@ public struct OPDSAdapter: Sendable {
             editions: catalog.editions,
             feedCount: state.fetchedFeedCount,
             gaps: state.gaps,
-            servers: Set(addresses.compactMap(WebOrigin.init))
+            servers: Set(addresses.compactMap(WebOrigin.init)),
+            libraries: discovered.libraries,
+            seriesLibraryIDs: catalog.seriesLibraryIDs
         )
     }
 
@@ -298,6 +386,16 @@ public struct OPDSAdapter: Sendable {
     private struct CollectedPublication {
         var publication: OPDSPublication
         var seriesContext: SeriesContext?
+        var libraryIDs: Set<String>
+    }
+
+    private struct DiscoveredLibraries {
+        var libraries: [OPDSLibrary] = []
+        var targets: [NavigationTarget] = []
+        var librariesGroupIndices: Set<Int> = []
+        var hubURLKeys: Set<String> = []
+        var depth: Int = 0
+        var fallbackHubFeeds: [(navigation: [OPDSLink], groups: [OPDSGroup], url: URL)] = []
     }
 
     /// The requests of one crawl, server by server.
@@ -338,9 +436,16 @@ public struct OPDSAdapter: Sendable {
         /// typed, so only the host tells whose server it is.
         private var ownHosts: Set<String> = []
         var visitedURLs: Set<String> = []
+        private var visitedBasePaths: Set<String> = []
+        var rootURLKeys: Set<String> = []
         var fetchedFeedCount = 0
         var collected: [CollectedPublication] = []
         var collectedIndexByID: [String: Int] = [:]
+        private var publicationIDsByFeedURL: [String: Set<String>] = [:]
+        private var childFeedURLsByFeedURL: [String: Set<String>] = [:]
+        private var pendingLibraryIDsByFeedURL: [String: Set<String>] = [:]
+        private var recordedFeedURLs: Set<String> = []
+        var hasLibrarySeriesStructure = false
         var gaps = OPDSCrawlGaps()
         /// The addresses a limit kept the crawl from, and those it cannot follow.
         var beyondLimit: Set<String> = []
@@ -365,16 +470,87 @@ public struct OPDSAdapter: Sendable {
             ownHosts.contains(OPDSAdapter.host(of: url))
         }
 
-        mutating func record(_ feed: OPDSFeed, seriesContext: SeriesContext?) {
+        @discardableResult
+        mutating func noteVisited(_ key: String) -> Bool {
+            let inserted = visitedURLs.insert(key).inserted
+            if inserted, let basePath = OPDSAdapter.basePathKey(of: key) {
+                visitedBasePaths.insert(basePath)
+            }
+            return inserted
+        }
+
+        func hasVisitedBasePath(of url: URL) -> Bool {
+            guard let basePath = OPDSAdapter.basePathKey(of: url.absoluteString) else { return false }
+            return visitedBasePaths.contains(basePath)
+        }
+
+        mutating func recordChildFeed(childKeys: [String], underParentKeys parentKeys: [String]) {
+            for parent in parentKeys where !rootURLKeys.contains(parent) {
+                childFeedURLsByFeedURL[parent, default: []].formUnion(childKeys)
+            }
+        }
+
+        func hasFinishedRecording(_ url: URL) -> Bool {
+            recordedFeedURLs.contains(OPDSAdapter.canonicalURLKey(url))
+        }
+
+        mutating func recordPendingLibraryMembership(forURL url: URL, libraryID: String) {
+            let key = OPDSAdapter.canonicalURLKey(url)
+            guard !rootURLKeys.contains(key) else { return }
+            pendingLibraryIDsByFeedURL[key, default: []].insert(libraryID)
+        }
+
+        mutating func takePendingLibraryIDs(for keys: [String]) -> Set<String> {
+            var result: Set<String> = []
+            for key in keys {
+                if let pending = pendingLibraryIDsByFeedURL.removeValue(forKey: key) {
+                    result.formUnion(pending)
+                }
+            }
+            return result
+        }
+
+        mutating func markFeedRecorded(_ keys: [String]) {
+            recordedFeedURLs.formUnion(keys)
+        }
+
+        /// Credits `libraryID` to every publication collected from `url` and its first-visit descendants
+        /// without re-fetching an already visited feed.
+        mutating func recordLibraryMembership(forURL url: URL, libraryID: String) {
+            let startKey = OPDSAdapter.canonicalURLKey(url)
+            guard !rootURLKeys.contains(startKey) else { return }
+            var stack = [startKey]
+            var seen: Set<String> = []
+            while let key = stack.popLast() {
+                guard !rootURLKeys.contains(key), seen.insert(key).inserted else { continue }
+                if let pubIDs = publicationIDsByFeedURL[key] {
+                    for pubID in pubIDs {
+                        if let index = collectedIndexByID[pubID] {
+                            collected[index].libraryIDs.insert(libraryID)
+                        }
+                    }
+                }
+                if let children = childFeedURLsByFeedURL[key] {
+                    stack.append(contentsOf: children)
+                }
+            }
+        }
+
+        mutating func record(
+            _ feed: OPDSFeed,
+            seriesContext: SeriesContext?,
+            libraryIDs: Set<String> = [],
+            attributingToFeedKeys feedKeys: [String] = []
+        ) {
             // After a redirect, a link to the new address leads to what was just read.
-            visitedURLs.insert(OPDSAdapter.canonicalURLKey(feed.baseURL))
+            noteVisited(OPDSAdapter.canonicalURLKey(feed.baseURL))
             gaps.unreadableItems += feed.unreadableItemCount
             for publication in feed.publications {
-                record(publication, seriesContext: seriesContext)
+                record(publication, seriesContext: seriesContext, libraryIDs: libraryIDs, attributingToFeedKeys: feedKeys)
             }
             for group in feed.groups {
                 for publication in group.publications {
-                    record(publication, seriesContext: seriesContext)
+                    record(publication, seriesContext: seriesContext, libraryIDs: libraryIDs, attributingToFeedKeys: feedKeys)
                 }
             }
         }
@@ -436,16 +612,38 @@ public struct OPDSAdapter: Sendable {
             serversAtLimit.contains(OPDSAdapter.host(of: url))
         }
 
-        mutating func record(_ publication: OPDSPublication, seriesContext: SeriesContext?) {
+        mutating func record(
+            _ publication: OPDSPublication,
+            seriesContext: SeriesContext?,
+            libraryIDs: Set<String> = [],
+            attributingToFeedKeys feedKeys: [String] = []
+        ) {
             let key = publication.id
             if let existingIndex = collectedIndexByID[key] {
                 collected[existingIndex] = merge(
                     existing: collected[existingIndex],
-                    incoming: CollectedPublication(publication: publication, seriesContext: seriesContext)
+                    incoming: CollectedPublication(
+                        publication: publication,
+                        seriesContext: seriesContext,
+                        libraryIDs: libraryIDs
+                    )
                 )
             } else {
                 collectedIndexByID[key] = collected.count
-                collected.append(CollectedPublication(publication: publication, seriesContext: seriesContext))
+                collected.append(CollectedPublication(
+                    publication: publication,
+                    seriesContext: seriesContext,
+                    libraryIDs: libraryIDs
+                ))
+            }
+            // Only library-scoped crawls revisit shared series URLs, so skip tracking on flat catalogs.
+            if !libraryIDs.isEmpty {
+                if publication.series != nil || seriesContext != nil {
+                    hasLibrarySeriesStructure = true
+                }
+                for feedKey in feedKeys where !rootURLKeys.contains(feedKey) {
+                    publicationIDsByFeedURL[feedKey, default: []].insert(key)
+                }
             }
         }
 
@@ -474,7 +672,8 @@ public struct OPDSAdapter: Sendable {
             )
             return CollectedPublication(
                 publication: mergedPub,
-                seriesContext: existing.seriesContext ?? incoming.seriesContext
+                seriesContext: existing.seriesContext ?? incoming.seriesContext,
+                libraryIDs: existing.libraryIDs.union(incoming.libraryIDs)
             )
         }
 
@@ -552,6 +751,8 @@ public struct OPDSAdapter: Sendable {
     private func crawlNextPages(
         after firstPage: OPDSFeed,
         seriesContext: SeriesContext?,
+        libraryIDs: Set<String> = [],
+        attributingToFeedKeys feedKeys: [String] = [],
         authHeader: SourceAuthorization?,
         state: inout CrawlState
     ) async throws -> (navigation: [OPDSLink], groups: [OPDSGroup]) {
@@ -566,7 +767,8 @@ public struct OPDSAdapter: Sendable {
                 state.beyondLimit.insert(Self.canonicalURLKey(pageURL))
                 break
             }
-            state.visitedURLs.insert(Self.canonicalURLKey(pageURL))
+            let pageKey = Self.canonicalURLKey(pageURL)
+            state.noteVisited(pageKey)
             if state.hasGivenUp(on: pageURL) {
                 state.gaps.failedFeeds += 1
                 break
@@ -583,7 +785,8 @@ public struct OPDSAdapter: Sendable {
             )
             state.noteAnswer(result, from: pageURL)
             guard let page = state.unlessFailed(result, from: pageURL) else { break }
-            state.record(page, seriesContext: seriesContext)
+            let pageFeedKeys = feedKeys + [pageKey, Self.canonicalURLKey(page.baseURL)]
+            state.record(page, seriesContext: seriesContext, libraryIDs: libraryIDs, attributingToFeedKeys: pageFeedKeys)
             navigation.append(contentsOf: page.navigation)
             groups.append(contentsOf: page.groups)
             nextURL = page.nextURL
@@ -595,6 +798,7 @@ public struct OPDSAdapter: Sendable {
         _ children: [NavigationTarget],
         depth: Int,
         parentSeriesContext: SeriesContext?,
+        parentFeedURLKeys: [String],
         authHeader: SourceAuthorization?,
         state: inout CrawlState
     ) async throws {
@@ -645,18 +849,36 @@ public struct OPDSAdapter: Sendable {
 
         for index in children.indices {
             try Task.checkCancellation()
+            let target = children[index]
+            let targetKey = Self.canonicalURLKey(target.url)
             guard let result = fetchedByIndex.removeValue(forKey: index),
-                  let firstPage = state.unlessFailed(result, from: children[index].url)
+                  let firstPage = state.unlessFailed(result, from: target.url)
             else {
+                _ = state.takePendingLibraryIDs(for: [targetKey])
+                state.markFeedRecorded([targetKey])
                 continue
             }
-            let target = children[index]
             let childSeriesContext = target.namesSeries ? target.seriesContext ?? parentSeriesContext : nil
+            let baseKey = Self.canonicalURLKey(firstPage.baseURL)
+            let childFeedKeys = targetKey == baseKey ? [targetKey] : [targetKey, baseKey]
+            let initialPending = state.takePendingLibraryIDs(for: childFeedKeys)
+            let effectiveLibraryIDs = (target.activeLibraryID.map { [$0] } ?? Set<String>()).union(initialPending)
+            let grandchildLibraryID = target.activeLibraryID ?? initialPending.sorted().first
+            if !effectiveLibraryIDs.isEmpty, !parentFeedURLKeys.isEmpty {
+                state.recordChildFeed(childKeys: childFeedKeys, underParentKeys: parentFeedURLKeys)
+            }
 
-            state.record(firstPage, seriesContext: childSeriesContext)
+            state.record(
+                firstPage,
+                seriesContext: childSeriesContext,
+                libraryIDs: effectiveLibraryIDs,
+                attributingToFeedKeys: childFeedKeys
+            )
             let links = try await crawlNextPages(
                 after: firstPage,
                 seriesContext: childSeriesContext,
+                libraryIDs: effectiveLibraryIDs,
+                attributingToFeedKeys: childFeedKeys,
                 authHeader: authHeader,
                 state: &state
             )
@@ -666,15 +888,27 @@ public struct OPDSAdapter: Sendable {
                 depth: depth + 1,
                 namesSeries: target.namesSeries,
                 holdsSeries: target.holdsSeries || CatalogList.holdsSeries(at: target.url),
+                activeLibraryID: grandchildLibraryID,
+                isLibraryRoot: target.isLibraryRoot,
                 state: &state
             )
             try await crawl(
                 grandchildren,
                 depth: depth + 1,
                 parentSeriesContext: childSeriesContext,
+                parentFeedURLKeys: childFeedKeys,
                 authHeader: authHeader,
                 state: &state
             )
+            // Credit libraries that hit this URL before its subtree finished recording.
+            let pendingToCredit = initialPending.union(state.takePendingLibraryIDs(for: childFeedKeys))
+            for libraryID in pendingToCredit {
+                state.recordLibraryMembership(forURL: target.url, libraryID: libraryID)
+                if baseKey != targetKey {
+                    state.recordLibraryMembership(forURL: firstPage.baseURL, libraryID: libraryID)
+                }
+            }
+            state.markFeedRecorded(childFeedKeys)
         }
     }
 
@@ -687,7 +921,17 @@ public struct OPDSAdapter: Sendable {
             let index = nextIndex
             nextIndex += 1
             let target = children[index]
-            guard state.visitedURLs.insert(Self.canonicalURLKey(target.url)).inserted else { continue }
+            let key = Self.canonicalURLKey(target.url)
+            guard state.noteVisited(key) else {
+                if let libraryID = target.activeLibraryID {
+                    if state.hasFinishedRecording(target.url) {
+                        state.recordLibraryMembership(forURL: target.url, libraryID: libraryID)
+                    } else {
+                        state.recordPendingLibraryMembership(forURL: target.url, libraryID: libraryID)
+                    }
+                }
+                continue
+            }
             if state.hasGivenUp(on: target.url) {
                 state.gaps.failedFeeds += 1
                 continue
@@ -707,6 +951,305 @@ public struct OPDSAdapter: Sendable {
         let namesSeries: Bool
         /// Whether this is known to be a list of series, whatever its address.
         var holdsSeries = false
+        /// The OPDS library ID active while crawling this subtree, if reached through a `Libraries` hub.
+        var activeLibraryID: String? = nil
+        /// Whether this target is the top-level feed of a discovered OPDS library.
+        var isLibraryRoot = false
+    }
+
+    private func discoverRootLibraries(
+        rootURL: URL,
+        links: (navigation: [OPDSLink], groups: [OPDSGroup]),
+        sourceID: String,
+        authHeader: SourceAuthorization?,
+        state: inout CrawlState
+    ) async throws -> DiscoveredLibraries {
+        var result = DiscoveredLibraries()
+        result.hubURLKeys = state.rootURLKeys
+
+        var candidateLinks: [OPDSLink] = []
+        var fallbackHubFeeds: [(navigation: [OPDSLink], groups: [OPDSGroup], url: URL)] = []
+        let groupItemTotals = Self.groupItemTotalsByTitle(in: links.groups)
+        for (groupIndex, group) in links.groups.enumerated() where Self.isLibrariesHubGroup(group) {
+            result.librariesGroupIndices.insert(groupIndex)
+            candidateLinks.append(contentsOf: group.navigation)
+            let titleKey = Self.normalizedTitle(group.title)
+            let itemCount = groupItemTotals[titleKey] ?? (group.navigation.count + group.publications.count)
+            let needsFetch = group.navigation.isEmpty || (group.numberOfItems ?? 0) > itemCount
+            if needsFetch, let hubURL = Self.address(of: group) {
+                if let hubLinksResult = try await fetchLibrariesHubFeed(
+                    at: hubURL,
+                    hubURLKeys: &result.hubURLKeys,
+                    authHeader: authHeader,
+                    state: &state
+                ) {
+                    candidateLinks.append(contentsOf: hubLinksResult.navigation + hubLinksResult.groups.flatMap(\.navigation))
+                    fallbackHubFeeds.append((hubLinksResult.navigation, hubLinksResult.groups, hubURL))
+                }
+            }
+        }
+
+        if let built = buildDiscoveredLibraries(
+            from: candidateLinks,
+            rootURL: rootURL,
+            sourceID: sourceID,
+            hubURLKeys: result.hubURLKeys
+        ) {
+            state.rootURLKeys.formUnion(result.hubURLKeys)
+            result.libraries = built.libraries
+            result.targets = built.targets
+            result.depth = 0
+            return result
+        }
+
+        let hubLinks = links.navigation.filter { isCrawlableNavigationLink($0) && Self.isLibrariesHubLink($0) }
+        guard !hubLinks.isEmpty else {
+            return DiscoveredLibraries(fallbackHubFeeds: fallbackHubFeeds)
+        }
+
+        var fetchedCandidates: [OPDSLink] = []
+        for link in hubLinks {
+            if let hubLinksResult = try await fetchLibrariesHubFeed(
+                at: link.href,
+                hubURLKeys: &result.hubURLKeys,
+                authHeader: authHeader,
+                state: &state
+            ) {
+                fetchedCandidates.append(contentsOf: hubLinksResult.navigation + hubLinksResult.groups.flatMap(\.navigation))
+                fallbackHubFeeds.append((hubLinksResult.navigation, hubLinksResult.groups, link.href))
+            }
+        }
+
+        guard let built = buildDiscoveredLibraries(
+            from: fetchedCandidates,
+            rootURL: rootURL,
+            sourceID: sourceID,
+            hubURLKeys: result.hubURLKeys
+        ) else {
+            return DiscoveredLibraries(fallbackHubFeeds: fallbackHubFeeds)
+        }
+        state.rootURLKeys.formUnion(result.hubURLKeys)
+        result.libraries = built.libraries
+        result.targets = built.targets
+        result.depth = 1
+        return result
+    }
+
+    private func fetchLibrariesHubFeed(
+        at hubURL: URL,
+        hubURLKeys: inout Set<String>,
+        authHeader: SourceAuthorization?,
+        state: inout CrawlState
+    ) async throws -> (navigation: [OPDSLink], groups: [OPDSGroup])? {
+        let hubKey = Self.canonicalURLKey(hubURL)
+        hubURLKeys.insert(hubKey)
+        guard !state.visitedURLs.contains(hubKey), state.fetchedFeedCount < maxFeeds else {
+            return nil
+        }
+        state.noteVisited(hubKey)
+        if state.hasGivenUp(on: hubURL) {
+            state.gaps.failedFeeds += 1
+            return nil
+        }
+        if state.isAtLimit(hubURL) { return nil }
+        state.fetchedFeedCount += 1
+
+        let fetched = try await fetchFeed(
+            url: hubURL,
+            isOnOwnServer: state.isOnOwnServer(hubURL),
+            authHeader: authHeader,
+            traffic: state.traffic
+        )
+        state.noteAnswer(fetched, from: hubURL)
+        guard let hubFeed = state.unlessFailed(fetched, from: hubURL) else {
+            return nil
+        }
+        let hubBaseKey = Self.canonicalURLKey(hubFeed.baseURL)
+        hubURLKeys.insert(hubBaseKey)
+        state.record(hubFeed, seriesContext: nil)
+        return try await crawlNextPages(after: hubFeed, seriesContext: nil, authHeader: authHeader, state: &state)
+    }
+
+    private func buildDiscoveredLibraries(
+        from candidates: [OPDSLink],
+        rootURL: URL,
+        sourceID: String,
+        hubURLKeys: Set<String>
+    ) -> (libraries: [OPDSLibrary], targets: [NavigationTarget])? {
+        var libraries: [OPDSLibrary] = []
+        var targets: [NavigationTarget] = []
+        var seenURLs: Set<String> = []
+        var seenLibraryIDs: Set<String> = []
+
+        for link in candidates {
+            guard isValidLibraryLink(link, hubURLKeys: hubURLKeys) else { continue }
+            let urlKey = Self.canonicalURLKey(link.href)
+            guard seenURLs.insert(urlKey).inserted else { continue }
+            let remoteKey = Self.libraryRemoteKey(for: link.href, rootURL: rootURL)
+            let libraryID = OPDSLibrary.makeID(sourceID: sourceID, remoteKey: remoteKey)
+            if seenLibraryIDs.insert(libraryID).inserted {
+                let trimmedName = (link.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                libraries.append(OPDSLibrary(
+                    id: libraryID,
+                    sourceID: sourceID,
+                    remoteKey: remoteKey,
+                    name: trimmedName.isEmpty ? remoteKey : trimmedName,
+                    sortOrder: libraries.count
+                ))
+            }
+            targets.append(NavigationTarget(
+                url: link.href,
+                seriesContext: nil,
+                namesSeries: true,
+                holdsSeries: false,
+                activeLibraryID: libraryID,
+                isLibraryRoot: true
+            ))
+        }
+        return libraries.isEmpty ? nil : (libraries, targets)
+    }
+
+    private func isValidLibraryLink(_ link: OPDSLink, hubURLKeys: Set<String>) -> Bool {
+        guard isCrawlableNavigationLink(link) else { return false }
+        guard !hubURLKeys.contains(Self.canonicalURLKey(link.href)) else { return false }
+        guard !CatalogList.isFacetQueryURL(link.href) else { return false }
+        guard CatalogList(at: link.href) != .selection else { return false }
+        guard !CatalogList.holdsBooksOfALibrary(at: link.href) else { return false }
+        let parts = link.href.deletingPathExtension().pathComponents
+            .filter { $0 != "/" && !$0.isEmpty }
+            .map { $0.lowercased() }
+        if let idx = parts.lastIndex(where: { $0 == "libraries" }), idx + 1 < parts.count {
+            let remaining = parts[(idx + 1)...]
+            if let first = remaining.first, Self.nonLibraryPathSegments.contains(first) {
+                return false
+            }
+            if let last = remaining.last, Self.nonLibraryLeafSegments.contains(last) {
+                return false
+            }
+        }
+        // Individual series or work feeds (e.g. /series/a) are not libraries.
+        if let parent = parts.dropLast().last, parent == "series" || parent == "works" {
+            return false
+        }
+        let queryItems = URLComponents(url: link.href, resolvingAgainstBaseURL: true)?.queryItems ?? []
+        let hasLibraryIDQuery = queryItems.contains {
+            let key = $0.name.lowercased()
+            return key == "libraryid" || key == "library_id"
+        }
+        let isSmartFilter = parts.dropLast().last == "smart-filters"
+        if isSmartFilter || link.identifier == "allBooks" {
+            return false
+        }
+        // BookLore encodes libraries as /catalog?libraryId=<id>, so skip path shelf check for those.
+        let name = link.href.deletingPathExtension().lastPathComponent
+        if !hasLibraryIDQuery, Self.isShelfName(name) {
+            return false
+        }
+        let titleWords = Self.words(of: link.title ?? "")
+        if Self.libraryHubActionTitles.contains(titleWords) {
+            return false
+        }
+        let isLibraryChildPath = parts.lastIndex(where: { $0 == "libraries" }).map { $0 + 1 < parts.count } ?? false
+        if !isLibraryChildPath, !hasLibraryIDQuery, Self.contents(of: link) == .shelf {
+            return false
+        }
+        if !isLibraryChildPath, Self.isShelfName(link.title ?? "") {
+            return false
+        }
+        if isLibraryChildPath, Self.isShelfName(link.title ?? ""),
+           titleWords != "series", !Self.allBooksTitles.contains(titleWords)
+        {
+            return false
+        }
+        return true
+    }
+
+    private func setAsideRootListsAfterLibraryDiscovery(
+        navigation: [OPDSLink],
+        groups: [OPDSGroup],
+        librariesGroupIndices: Set<Int>,
+        hubURLKeys: Set<String>,
+        state: inout CrawlState
+    ) -> [NavigationTarget] {
+        let groupItemTotals = Self.groupItemTotalsByTitle(in: groups)
+        var deferredSeriesHubs: [NavigationTarget] = []
+        var seenDeferredHubKeys: Set<String> = []
+        func isRedundantRootLink(_ link: OPDSLink) -> Bool {
+            let key = Self.canonicalURLKey(link.href)
+            if hubURLKeys.contains(key) || state.visitedURLs.contains(key) { return true }
+            if Self.isSeriesHubLink(link) || Self.isGlobalLibrariesBrowseLink(link) { return true }
+            if CatalogList.isFacetQueryURL(link.href) { return true }
+            let contents = Self.contents(of: link)
+            return contents == .shelf || contents == .selection
+        }
+
+        for link in navigation {
+            if Self.isSeriesHubLink(link),
+               !Self.isGlobalLibrariesBrowseLink(link),
+               !hubURLKeys.contains(Self.canonicalURLKey(link.href)),
+               !state.visitedURLs.contains(Self.canonicalURLKey(link.href)),
+               isCrawlableNavigationLink(link),
+               !CatalogList.isFacetQueryURL(link.href),
+               seenDeferredHubKeys.insert(Self.canonicalURLKey(link.href)).inserted
+            {
+                deferredSeriesHubs.append(NavigationTarget(
+                    url: link.href,
+                    seriesContext: nil,
+                    namesSeries: true,
+                    holdsSeries: true
+                ))
+                continue
+            }
+            guard !isRedundantRootLink(link) else { continue }
+            guard isCrawlableNavigationLink(link) else {
+                state.passedOver.insert(Self.canonicalURLKey(link.href))
+                continue
+            }
+            state.setAside(NavigationTarget(url: link.href, seriesContext: nil, namesSeries: true), depth: 0)
+        }
+
+        for (index, group) in groups.enumerated() where !librariesGroupIndices.contains(index) {
+            if Self.isFacetGroup(group) { continue }
+            let contents = Self.contents(of: group)
+            if contents == .shelf || contents == .selection { continue }
+            for link in group.navigation where !isRedundantRootLink(link) {
+                guard isCrawlableNavigationLink(link) else {
+                    state.passedOver.insert(Self.canonicalURLKey(link.href))
+                    continue
+                }
+                let context = Self.seriesContextIfApplicable(from: link)
+                state.setAside(NavigationTarget(url: link.href, seriesContext: context, namesSeries: true), depth: 0)
+            }
+            let titleKey = Self.normalizedTitle(group.title)
+            if let list = wholeList(of: group, totalItems: groupItemTotals[titleKey], state: &state) {
+                let key = Self.canonicalURLKey(list)
+                let listLink = OPDSLink(href: list, title: group.title)
+                guard !hubURLKeys.contains(key),
+                      !state.visitedURLs.contains(key),
+                      !CatalogList.isFacetQueryURL(list),
+                      !Self.isGlobalLibrariesBrowseLink(listLink),
+                      !Self.isSeriesHubLink(listLink)
+                else {
+                    if Self.isSeriesHubLink(listLink),
+                       !Self.isGlobalLibrariesBrowseLink(listLink),
+                       !hubURLKeys.contains(key),
+                       !state.visitedURLs.contains(key),
+                       !CatalogList.isFacetQueryURL(list),
+                       seenDeferredHubKeys.insert(key).inserted
+                    {
+                        deferredSeriesHubs.append(NavigationTarget(
+                            url: list,
+                            seriesContext: nil,
+                            namesSeries: true,
+                            holdsSeries: true
+                        ))
+                    }
+                    continue
+                }
+                state.setAside(NavigationTarget(url: list, seriesContext: nil, namesSeries: contents == nil), depth: 0)
+            }
+        }
+        return deferredSeriesHubs
     }
 
     /// Chooses what to read next of what a feed links to, and notes in `state` what is left out.
@@ -719,33 +1262,86 @@ public struct OPDSAdapter: Sendable {
         depth: Int,
         namesSeries: Bool,
         holdsSeries: Bool,
+        activeLibraryID: String? = nil,
+        isLibraryRoot: Bool = false,
         state: inout CrawlState
     ) -> [NavigationTarget] {
-        let crawlableNav = navigation.filter { link in
-            isCrawlableNavigationLink(link) && !state.visitedURLs.contains(Self.canonicalURLKey(link.href))
+        func shouldSkipFacetURL(_ url: URL) -> Bool {
+            Self.shouldSkipFacetURL(url, activeLibraryID: activeLibraryID, state: state)
         }
+        func shouldSkipFacetGroup(_ group: OPDSGroup) -> Bool {
+            activeLibraryID != nil && Self.isFacetGroup(group)
+        }
+        func shouldSkipLibraryAllBooks(_ link: OPDSLink) -> Bool {
+            activeLibraryID != nil && CatalogList.holdsBooksOfALibrary(at: link.href)
+        }
+        func isCrawlableCandidate(_ link: OPDSLink) -> Bool {
+            isCrawlableNavigationLink(link) && !shouldSkipFacetURL(link.href) && !shouldSkipLibraryAllBooks(link)
+        }
+
+        let matchingNav = navigation.filter(isCrawlableCandidate)
 
         // At catalog hub levels, prefer canonical "All Series" / "Series" links to avoid
         // redundantly crawling shelves ("Keep Reading", "Latest", "On Deck") and duplicates.
-        let seriesHubs = holdsSeries ? [] : crawlableNav.filter(Self.isSeriesHubLink)
+        let seriesHubs = holdsSeries ? [] : matchingNav.filter(Self.isSeriesHubLink)
         if !seriesHubs.isEmpty {
+            if activeLibraryID != nil {
+                state.hasLibrarySeriesStructure = true
+            }
             setAsideOtherLists(
-                navigation: navigation, groups: groups, depth: depth, namesSeries: namesSeries, state: &state
+                navigation: navigation,
+                groups: groups,
+                depth: depth,
+                namesSeries: namesSeries,
+                activeLibraryID: activeLibraryID,
+                state: &state
             )
-            return seriesHubs.map {
-                NavigationTarget(url: $0.href, seriesContext: nil, namesSeries: true, holdsSeries: true)
+            return unvisitedHubTargets(
+                from: seriesHubs,
+                holdsSeries: true,
+                activeLibraryID: activeLibraryID,
+                state: &state
+            )
+        }
+
+        // Inside a library feed (Komga OPDS 2.0), "Browse" holds the library's series list.
+        if !holdsSeries, isLibraryRoot, let activeLibraryID {
+            let browseHubs = matchingNav.filter(Self.isLibraryBrowseLink)
+            if !browseHubs.isEmpty {
+                state.hasLibrarySeriesStructure = true
+                setAsideOtherLists(
+                    navigation: navigation,
+                    groups: groups,
+                    depth: depth,
+                    namesSeries: namesSeries,
+                    activeLibraryID: activeLibraryID,
+                    state: &state
+                )
+                return unvisitedHubTargets(
+                    from: browseHubs,
+                    holdsSeries: false,
+                    activeLibraryID: activeLibraryID,
+                    state: &state
+                )
             }
         }
 
+        let crawlableNav = matchingNav.filter { !state.visitedURLs.contains(Self.canonicalURLKey($0.href)) }
         let links = navigation + groups.flatMap(\.navigation)
-        func isSelection(_ link: OPDSLink) -> Bool {
-            !holdsSeries && Self.isSelection(link)
+        let nonSeriesGroupLinks = groups.flatMap { group -> [OPDSLink] in
+            if shouldSkipFacetGroup(group) { return [] }
+            let isSeriesGroup = activeLibraryID != nil && Self.words(of: group.title) == "series"
+            return isSeriesGroup ? [] : group.navigation
+        }
+        func isSelection(_ link: OPDSLink, inSeriesList: Bool = holdsSeries) -> Bool {
+            !inSeriesList && Self.isSelection(link)
         }
         // Beside lists by author or tag, one of all books is no directory of series that is called "Books".
-        let hasSelections = links.contains(where: isSelection)
+        let hasSelections = (navigation + nonSeriesGroupLinks).contains(where: { isSelection($0) })
             || groups.contains { Self.contents(of: $0) == .selection }
-        func canNameSeries(_ link: OPDSLink) -> Bool {
-            namesSeries && !isSelection(link) && !(hasSelections && Self.contents(of: link) == .allBooks)
+        func canNameSeries(_ link: OPDSLink, inSeriesList: Bool = holdsSeries) -> Bool {
+            namesSeries && !isSelection(link, inSeriesList: inSeriesList)
+                && !(hasSelections && !inSeriesList && Self.contents(of: link) == .allBooks)
         }
 
         let catalogHubs = holdsSeries ? [] : crawlableNav.filter(Self.isCatalogSectionHubLink)
@@ -758,53 +1354,102 @@ public struct OPDSAdapter: Sendable {
             }
             if !preferred.isEmpty {
                 setAsideOtherLists(
-                    navigation: navigation, groups: groups, depth: depth, namesSeries: namesSeries, state: &state
+                    navigation: navigation,
+                    groups: groups,
+                    depth: depth,
+                    namesSeries: namesSeries,
+                    activeLibraryID: activeLibraryID,
+                    state: &state
                 )
                 return preferred.map { link in
-                    NavigationTarget(url: link.href, seriesContext: nil, namesSeries: canNameSeries(link))
+                    NavigationTarget(
+                        url: link.href,
+                        seriesContext: nil,
+                        namesSeries: canNameSeries(link),
+                        activeLibraryID: activeLibraryID
+                    )
                 }
             }
         }
 
         var targets: [NavigationTarget] = []
         var queuedKeys = state.visitedURLs
+        let groupItemTotals = Self.groupItemTotalsByTitle(in: groups)
 
         // Navigation links inside a series list (e.g. /opds/v1.2/series or /opds/v2/series) or a group
         // (e.g. Komga OPDS 2.0 "Series") represent individual series entries and carry title + cover context.
         let booksHosts = hostsWithAllBooks(links: links, groups: groups)
-        func queue(_ links: [OPDSLink], areSelections: Bool) {
+        func queue(_ links: [OPDSLink], areSelections: Bool, groupHoldsSeries: Bool) {
+            let inSeriesList = holdsSeries || groupHoldsSeries
             for link in links {
-                if areSelections || isSelection(link), booksHosts.contains(Self.host(of: link.href)) { continue }
+                if shouldSkipFacetURL(link.href) || shouldSkipLibraryAllBooks(link) { continue }
+                if areSelections || isSelection(link, inSeriesList: inSeriesList), booksHosts.contains(Self.host(of: link.href)) { continue }
                 let key = Self.canonicalURLKey(link.href)
                 guard isCrawlableNavigationLink(link) else {
                     state.passedOver.insert(key)
                     continue
                 }
-                guard queuedKeys.insert(key).inserted else { continue }
-                let context = holdsSeries ? Self.seriesContext(from: link) : Self.seriesContextIfApplicable(from: link)
-                let canNameSeries = !areSelections && canNameSeries(link)
-                targets.append(NavigationTarget(url: link.href, seriesContext: context, namesSeries: canNameSeries))
+                guard queuedKeys.insert(key).inserted else {
+                    if let activeLibraryID, state.visitedURLs.contains(key) {
+                        state.recordLibraryMembership(forURL: link.href, libraryID: activeLibraryID)
+                    }
+                    continue
+                }
+                let context = inSeriesList
+                    ? Self.seriesContext(from: link)
+                    : Self.seriesContextIfApplicable(from: link)
+                let canNameSeries = !areSelections && canNameSeries(link, inSeriesList: inSeriesList)
+                if activeLibraryID != nil, canNameSeries, context != nil {
+                    state.hasLibrarySeriesStructure = true
+                }
+                targets.append(NavigationTarget(
+                    url: link.href,
+                    seriesContext: context,
+                    namesSeries: canNameSeries,
+                    holdsSeries: groupHoldsSeries,
+                    activeLibraryID: activeLibraryID
+                ))
             }
         }
-        queue(navigation, areSelections: false)
+        queue(navigation, areSelections: false, groupHoldsSeries: false)
         for group in groups {
-            queue(group.navigation, areSelections: Self.contents(of: group) == .selection)
+            if shouldSkipFacetGroup(group) { continue }
+            let isSeriesGroup = activeLibraryID != nil && Self.words(of: group.title) == "series"
+            queue(group.navigation, areSelections: Self.contents(of: group) == .selection, groupHoldsSeries: isSeriesGroup)
         }
 
         // A feed of groups alone has no other list that a "Series" group could repeat.
-        for group in groups where navigation.isEmpty || Self.contents(of: group) != .shelf {
+        for group in groups {
+            if shouldSkipFacetGroup(group) { continue }
+            let isSeriesGroup = activeLibraryID != nil && Self.words(of: group.title) == "series"
+            guard isSeriesGroup || navigation.isEmpty || Self.contents(of: group) != .shelf else { continue }
             let contents = Self.contents(of: group)
             let isSelection = contents == .selection
             if isSelection, let address = Self.address(of: group), booksHosts.contains(Self.host(of: address)) {
                 continue
             }
-            guard let list = wholeList(of: group, state: &state),
-                  queuedKeys.insert(Self.canonicalURLKey(list)).inserted
-            else {
+            let titleKey = Self.normalizedTitle(group.title)
+            guard let list = wholeList(of: group, totalItems: groupItemTotals[titleKey], state: &state) else {
+                continue
+            }
+            if shouldSkipFacetURL(list) || (activeLibraryID != nil && CatalogList.holdsBooksOfALibrary(at: list)) {
+                continue
+            }
+            let key = Self.canonicalURLKey(list)
+            guard queuedKeys.insert(key).inserted else {
+                if let activeLibraryID, state.visitedURLs.contains(key) {
+                    state.recordLibraryMembership(forURL: list, libraryID: activeLibraryID)
+                }
                 continue
             }
             let canNameSeries = namesSeries && !isSelection && !(hasSelections && contents == .allBooks)
-            targets.append(NavigationTarget(url: list, seriesContext: nil, namesSeries: canNameSeries))
+            targets.append(NavigationTarget(
+                url: list,
+                seriesContext: nil,
+                namesSeries: canNameSeries,
+                holdsSeries: isSeriesGroup,
+                activeLibraryID: activeLibraryID
+            ))
         }
 
         return targets
@@ -816,19 +1461,27 @@ public struct OPDSAdapter: Sendable {
         groups: [OPDSGroup],
         depth: Int,
         namesSeries: Bool,
+        activeLibraryID: String? = nil,
         state: inout CrawlState
     ) {
         let booksHosts = hostsWithAllBooks(links: navigation + groups.flatMap(\.navigation), groups: groups)
         let hasAllSeries = navigation.contains(where: Self.isSeriesHubLink)
+        let groupItemTotals = Self.groupItemTotalsByTitle(in: groups)
         func isRepeated(_ contents: CatalogList?, at address: URL?) -> Bool {
             // Stump has no book without a series, and translates the title of this list.
-            if hasAllSeries, let address, CatalogList.holdsBooksOfALibrary(at: address) { return true }
+            if (hasAllSeries || activeLibraryID != nil), let address, CatalogList.holdsBooksOfALibrary(at: address) {
+                return true
+            }
             guard contents == .selection, let address else { return contents == .shelf }
             return booksHosts.contains(Self.host(of: address))
+        }
+        func shouldSkipFacetURL(_ url: URL) -> Bool {
+            Self.shouldSkipFacetURL(url, activeLibraryID: activeLibraryID, state: state)
         }
         // A library can be called "Series" too, and its list is one of works like the others.
         let hasListOfAllSeries = navigation.contains { Self.isSeriesHubLink($0) && CatalogList(at: $0.href) != .allBooks }
         func setAside(_ link: OPDSLink, holding contents: CatalogList?, seriesContext: SeriesContext?) {
+            if shouldSkipFacetURL(link.href) { return }
             // A Taiyaku server has one for each library, under any name. Beside a list of all series it repeats that.
             let isListOfWorks = !hasListOfAllSeries && CatalogList.holdsSeries(at: link.href)
             guard isListOfWorks || !isRepeated(contents, at: link.href) else { return }
@@ -838,7 +1491,13 @@ public struct OPDSAdapter: Sendable {
             }
             let canNameSeries = namesSeries && (contents == nil || isListOfWorks)
             state.setAside(
-                NavigationTarget(url: link.href, seriesContext: seriesContext, namesSeries: canNameSeries), depth: depth
+                NavigationTarget(
+                    url: link.href,
+                    seriesContext: seriesContext,
+                    namesSeries: canNameSeries,
+                    activeLibraryID: activeLibraryID
+                ),
+                depth: depth
             )
         }
 
@@ -847,15 +1506,26 @@ public struct OPDSAdapter: Sendable {
             setAside(link, holding: Self.contents(of: link), seriesContext: nil)
         }
         for group in groups {
+            if activeLibraryID != nil && Self.isFacetGroup(group) { continue }
             let contents = Self.contents(of: group)
             guard !isRepeated(contents, at: Self.address(of: group)) else { continue }
             for link in group.navigation {
                 let context = Self.seriesContextIfApplicable(from: link)
                 setAside(link, holding: Self.contents(of: link) ?? contents, seriesContext: context)
             }
-            if let list = wholeList(of: group, state: &state) {
+            let titleKey = Self.normalizedTitle(group.title)
+            if let list = wholeList(of: group, totalItems: groupItemTotals[titleKey], state: &state) {
+                if shouldSkipFacetURL(list) { continue }
                 let canNameSeries = namesSeries && contents == nil
-                state.setAside(NavigationTarget(url: list, seriesContext: nil, namesSeries: canNameSeries), depth: depth)
+                state.setAside(
+                    NavigationTarget(
+                        url: list,
+                        seriesContext: nil,
+                        namesSeries: canNameSeries,
+                        activeLibraryID: activeLibraryID
+                    ),
+                    depth: depth
+                )
             }
         }
     }
@@ -867,9 +1537,53 @@ public struct OPDSAdapter: Sendable {
         return Set(lists.map(Self.host))
     }
 
+    private func unvisitedHubTargets(
+        from hubs: [OPDSLink],
+        holdsSeries: Bool,
+        activeLibraryID: String?,
+        state: inout CrawlState
+    ) -> [NavigationTarget] {
+        var targets: [NavigationTarget] = []
+        for link in hubs {
+            if state.visitedURLs.contains(Self.canonicalURLKey(link.href)) {
+                if let activeLibraryID {
+                    state.recordLibraryMembership(forURL: link.href, libraryID: activeLibraryID)
+                }
+                continue
+            }
+            targets.append(NavigationTarget(
+                url: link.href,
+                seriesContext: nil,
+                namesSeries: true,
+                holdsSeries: holdsSeries,
+                activeLibraryID: activeLibraryID
+            ))
+        }
+        return targets
+    }
+
+    private static func shouldSkipFacetURL(_ url: URL, activeLibraryID: String?, state: CrawlState) -> Bool {
+        CatalogList.isFacetQueryURL(url) && (activeLibraryID != nil || state.hasVisitedBasePath(of: url))
+    }
+
+    private static func normalizedTitle(_ title: String) -> String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func groupItemTotalsByTitle(in groups: [OPDSGroup]) -> [String: Int] {
+        var totals: [String: Int] = [:]
+        for group in groups {
+            let key = normalizedTitle(group.title)
+            guard !key.isEmpty else { continue }
+            totals[key, default: 0] += group.navigation.count + group.publications.count
+        }
+        return totals
+    }
+
     /// The list that a group shows only the first entries of, or may, when it does not say how many there are.
-    private func wholeList(of group: OPDSGroup, state: inout CrawlState) -> URL? {
-        if let total = group.numberOfItems, total <= group.navigation.count + group.publications.count {
+    private func wholeList(of group: OPDSGroup, totalItems: Int? = nil, state: inout CrawlState) -> URL? {
+        let itemCount = totalItems ?? (group.navigation.count + group.publications.count)
+        if let total = group.numberOfItems, total <= itemCount {
             return nil
         }
         if let list = Self.address(of: group) {
@@ -897,8 +1611,64 @@ public struct OPDSAdapter: Sendable {
         return ignoredRels.isDisjoint(with: link.relations)
     }
 
+    private static let nonLibraryPathSegments: Set<String> = [
+        "browse", "collections", "readlists", "keep-reading", "books", "series",
+    ]
+
+    private static let nonLibraryLeafSegments: Set<String> = [
+        "browse", "collections", "readlists", "keep-reading", "books", "recommended",
+    ]
+
+    private static let libraryHubActionTitles: Set<String> = [
+        "recommended", "browse", "collections", "read lists", "readlists", "keep reading",
+        "latest", "latest books", "latest series", "on deck", "want to read", "continue reading",
+        "recently added", "recently updated", "all collections", "all read lists", "all libraries", "libraries",
+    ]
+
+    private static func isLibrariesHubGroup(_ group: OPDSGroup) -> Bool {
+        let title = normalizedTitle(group.title)
+        if title == "libraries" || title == "all libraries" {
+            return true
+        }
+        return address(of: group)?.deletingPathExtension().lastPathComponent.lowercased() == "libraries"
+    }
+
+    private static func isLibrariesHubLink(_ link: OPDSLink) -> Bool {
+        let title = normalizedTitle(link.title ?? "")
+        if title == "libraries" || title == "all libraries" {
+            return true
+        }
+        return link.href.deletingPathExtension().lastPathComponent.lowercased() == "libraries"
+    }
+
+    private static func isLibraryBrowseLink(_ link: OPDSLink) -> Bool {
+        if words(of: link.title ?? "") == "browse" {
+            return true
+        }
+        let parts = link.href.deletingPathExtension().pathComponents
+            .filter { $0 != "/" && !$0.isEmpty }
+            .suffix(3)
+            .map { $0.lowercased() }
+        return parts.count == 3 && parts[0] == "libraries" && parts[2] == "browse"
+    }
+
+    private static func isGlobalLibrariesBrowseLink(_ link: OPDSLink) -> Bool {
+        if words(of: link.title ?? "") == "browse" {
+            return true
+        }
+        let parts = link.href.deletingPathExtension().pathComponents
+            .filter { $0 != "/" && !$0.isEmpty }
+            .suffix(2)
+            .map { $0.lowercased() }
+        return parts.count == 2 && parts[0] == "libraries" && ["browse", "collections", "readlists"].contains(parts[1])
+    }
+
+    private static func isFacetGroup(_ group: OPDSGroup) -> Bool {
+        CatalogList.facetGroupTitles.contains(words(of: group.title))
+    }
+
     private static func isSeriesHubLink(_ link: OPDSLink) -> Bool {
-        let title = (link.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let title = normalizedTitle(link.title ?? "")
         let path = link.href.path.lowercased()
         if title == "all series" || title == "series" {
             return true
@@ -907,7 +1677,7 @@ public struct OPDSAdapter: Sendable {
     }
 
     private static func isCatalogSectionHubLink(_ link: OPDSLink) -> Bool {
-        let title = (link.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let title = normalizedTitle(link.title ?? "")
         return sectionHubTitles.contains(title)
     }
 
@@ -942,7 +1712,9 @@ public struct OPDSAdapter: Sendable {
         let name = address?.lastPathComponent ?? ""
         // A directory has the name its owner chose, which does not tell what is in it.
         if title == name { return nil }
-        if allBooksTitles.contains(words(of: title)) { return .allBooks }
+        let titleWords = words(of: title)
+        if allBooksTitles.contains(titleWords) { return .allBooks }
+        if CatalogList.facetGroupTitles.contains(titleWords) { return .selection }
         let contents = address.flatMap(CatalogList.init(at:))
         if contents == .selection, !isShelfName(name) { return .selection }
         if isShelfName(title) { return .shelf }
@@ -1005,6 +1777,41 @@ public struct OPDSAdapter: Sendable {
         return components.url?.absoluteString ?? url.absoluteString
     }
 
+    private static func basePathKey(of urlString: String) -> String? {
+        guard let url = URL(string: urlString),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        else {
+            return nil
+        }
+        components.query = nil
+        components.fragment = nil
+        return components.url?.absoluteString
+    }
+
+    /// Derives a host-independent key for an OPDS library URL so library IDs and direction overrides
+    /// survive server address or port moves.
+    public static func libraryRemoteKey(for url: URL, rootURL: URL) -> String {
+        let resolved = URL(string: url.relativeString, relativeTo: rootURL)?.absoluteURL ?? url
+        let parts = resolved.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        if let idx = parts.lastIndex(where: { $0.lowercased() == "libraries" }),
+           idx + 1 < parts.count
+        {
+            let remaining = parts[(idx + 1)...]
+            if let first = remaining.first, !nonLibraryPathSegments.contains(first.lowercased()) {
+                return remaining.joined(separator: "/")
+            }
+        }
+        let components = URLComponents(url: resolved, resolvingAgainstBaseURL: true)
+        var normalizedPath = components?.path ?? resolved.path
+        while normalizedPath.count > 1 && normalizedPath.hasSuffix("/") {
+            normalizedPath.removeLast()
+        }
+        if let query = components?.query, !query.isEmpty {
+            return "\(normalizedPath)?\(query)"
+        }
+        return normalizedPath
+    }
+
     /// Builds a deterministic, source-scoped `Series.id` for an OPDS publication using the same
     /// precedence as catalog normalization: explicit publication series metadata, then crawl
     /// navigation context, then a per-publication standalone identifier.
@@ -1045,11 +1852,17 @@ public struct OPDSAdapter: Sendable {
     private func normalize(
         collected: [CollectedPublication],
         sourceID: String
-    ) -> (series: [Series], volumes: [Volume], editions: [Edition]) {
+    ) -> (
+        series: [Series],
+        volumes: [Volume],
+        editions: [Edition],
+        seriesLibraryIDs: [String: Set<String>]
+    ) {
         var seriesList: [Series] = []
         var seriesIndexByKey: [String: Int] = [:]
         var hasExplicitSeriesCover: Set<String> = []
         var bestCoverVolumeNumber: [String: Double] = [:]
+        var seriesLibraryIDs: [String: Set<String>] = [:]
         var volumes: [Volume] = []
         var editions: [Edition] = []
 
@@ -1150,6 +1963,9 @@ public struct OPDSAdapter: Sendable {
                 streamMetadata: pub.streamMetadata
             )
 
+            if !item.libraryIDs.isEmpty {
+                seriesLibraryIDs[seriesID, default: []].formUnion(item.libraryIDs)
+            }
             let volume = Volume(
                 id: volumeID,
                 sourceID: sourceID,
@@ -1165,7 +1981,7 @@ public struct OPDSAdapter: Sendable {
             editions.append(edition)
         }
 
-        return (series: seriesList, volumes: volumes, editions: editions)
+        return (series: seriesList, volumes: volumes, editions: editions, seriesLibraryIDs: seriesLibraryIDs)
     }
 
     private func ensureSeries(

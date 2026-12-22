@@ -77,6 +77,8 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
     public var editionCount: Int
     public var standaloneVolumeID: String?
     public var author: String?
+    public var addedOrder: Int?
+    public var finishedCount: Int?
 
     public init(
         id: String,
@@ -89,7 +91,9 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
         itemKind: CatalogItemKind = .series,
         editionCount: Int = 1,
         standaloneVolumeID: String? = nil,
-        author: String? = nil
+        author: String? = nil,
+        addedOrder: Int? = nil,
+        finishedCount: Int? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -102,6 +106,8 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
         self.editionCount = editionCount
         self.standaloneVolumeID = standaloneVolumeID
         self.author = author
+        self.addedOrder = addedOrder
+        self.finishedCount = finishedCount
     }
 }
 
@@ -131,6 +137,83 @@ public struct TaiyakuLibrary: Identifiable, Sendable, Hashable, Codable {
     }
 }
 
+/// Server-configured library collection discovered from an OPDS source.
+public struct OPDSLibrary: Identifiable, Sendable, Hashable, Codable {
+    public let id: String
+    public var sourceID: String
+    public var remoteKey: String
+    public var name: String
+    public var sortOrder: Int
+
+    /// Builds a source-scoped `OPDSLibrary.id` from a host-independent `remoteKey`.
+    public static func makeID(sourceID: String, remoteKey: String) -> String {
+        "\(sourceID):opds-lib:\(remoteKey)"
+    }
+
+    public init(
+        id: String? = nil,
+        sourceID: String,
+        remoteKey: String,
+        name: String,
+        sortOrder: Int = 0
+    ) {
+        self.id = id ?? Self.makeID(sourceID: sourceID, remoteKey: remoteKey)
+        self.sourceID = sourceID
+        self.remoteKey = remoteKey
+        self.name = name
+        self.sortOrder = sortOrder
+    }
+}
+
+/// Universal library browse sort order applied across scopes.
+public enum LibrarySortOrder: String, CaseIterable, Sendable, Hashable, Codable, Identifiable {
+    case `default`
+    case titleAscending
+    case titleDescending
+    case recentlyUpdated
+    case mostUnread
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default:
+            return "Default (Server Order)"
+        case .titleAscending:
+            return "Title (A–Z)"
+        case .titleDescending:
+            return "Title (Z–A)"
+        case .recentlyUpdated:
+            return "Recently Added / Updated"
+        case .mostUnread:
+            return "Most Unread"
+        }
+    }
+}
+
+/// Universal library status filter applied across scopes.
+public enum LibraryStatusFilter: String, CaseIterable, Sendable, Hashable, Codable, Identifiable {
+    case all
+    case unread
+    case inProgress
+    case downloaded
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .all:
+            return "All"
+        case .unread:
+            return "Unread"
+        case .inProgress:
+            return "In Progress"
+        case .downloaded:
+            return "Downloaded"
+        }
+    }
+}
+
 /// Series-level membership and library-scoped counts for a Taiyaku library.
 public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
     public var libraryID: String
@@ -142,6 +225,8 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
     public var unreadCount: Int
     public var sortOrder: Int
     public var author: String?
+    public var addedOrder: Int?
+    public var finishedCount: Int?
 
     public init(
         libraryID: String,
@@ -152,7 +237,9 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
         editionCount: Int = 1,
         unreadCount: Int = 0,
         sortOrder: Int = 0,
-        author: String? = nil
+        author: String? = nil,
+        addedOrder: Int? = nil,
+        finishedCount: Int? = nil
     ) {
         self.libraryID = libraryID
         self.seriesID = seriesID
@@ -163,6 +250,8 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
         self.unreadCount = unreadCount
         self.sortOrder = sortOrder
         self.author = author
+        self.addedOrder = addedOrder
+        self.finishedCount = finishedCount
     }
 }
 

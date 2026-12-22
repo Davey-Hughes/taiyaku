@@ -13,7 +13,7 @@ public enum LibraryMediaFilter: String, CaseIterable, Sendable, Hashable, Identi
     public var title: String {
         switch self {
         case .all: return "All"
-        case .manga: return "Manga"
+        case .manga: return "Comics & Manga"
         case .books: return "Books"
         }
     }
@@ -29,7 +29,7 @@ public enum LibraryMediaFilter: String, CaseIterable, Sendable, Hashable, Identi
     public var headingTitle: String {
         switch self {
         case .all: return "All Series"
-        case .manga: return "Manga"
+        case .manga: return "Comics & Manga"
         case .books: return "Books"
         }
     }
@@ -281,11 +281,12 @@ public enum BrowseLabelFormatter: Sendable {
     }
 }
 
-/// Pure empty-state model separating active search/media filters from an empty library or source.
+/// Pure empty-state model separating active search/status/media filters from an empty library or source.
 public enum LibraryEmptyState: Equatable, Sendable {
     case searchNoMatches(query: String)
     case searchUnavailable(query: String)
     case searchNeedsRefresh
+    case statusFilterNoMatches
     case mediaFilterNoMatches
     case emptyScope(isAllLibraries: Bool, canRefresh: Bool)
 
@@ -294,10 +295,14 @@ public enum LibraryEmptyState: Equatable, Sendable {
         activeScope: LibraryScope,
         showMediaFilterChips: Bool,
         selectedMediaFilter: LibraryMediaFilter,
+        selectedStatusFilter: LibraryStatusFilter = .all,
         canRefreshScope: Bool
     ) -> LibraryEmptyState {
         if !searchText.isEmpty {
             return .searchNoMatches(query: searchText)
+        }
+        if selectedStatusFilter != .all {
+            return .statusFilterNoMatches
         }
         let hasActiveMediaFilter = showMediaFilterChips && selectedMediaFilter != .all
         if hasActiveMediaFilter {
@@ -306,10 +311,21 @@ public enum LibraryEmptyState: Equatable, Sendable {
         return .emptyScope(isAllLibraries: activeScope == .all, canRefresh: canRefreshScope)
     }
 
+    public var showsClearFiltersAction: Bool {
+        switch self {
+        case .statusFilterNoMatches, .mediaFilterNoMatches:
+            return true
+        case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .emptyScope:
+            return false
+        }
+    }
+
     public var title: String {
         switch self {
         case .searchNoMatches, .mediaFilterNoMatches:
             return "No Matching Items"
+        case .statusFilterNoMatches:
+            return "No matching titles"
         case .searchUnavailable:
             return "No Available Matches"
         case .searchNeedsRefresh:
@@ -323,6 +339,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
         switch self {
         case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .mediaFilterNoMatches:
             return "magnifyingglass"
+        case .statusFilterNoMatches:
+            return "line.3.horizontal.decrease.circle"
         case .emptyScope:
             return "book.closed"
         }
@@ -336,6 +354,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
             return "No available items match “\(query)”."
         case .searchNeedsRefresh:
             return "The server found matches that aren’t in the app’s library yet."
+        case .statusFilterNoMatches:
+            return "No titles match the selected filters."
         case .mediaFilterNoMatches:
             return "No items match the selected filters."
         case .emptyScope(let isAllLibraries, let canRefresh):
@@ -347,6 +367,129 @@ public enum LibraryEmptyState: Equatable, Sendable {
             }
             return "This library has no readable items yet."
         }
+    }
+}
+
+/// Pure state model for the Library toolbar's universal Sort & Filter menu.
+public struct LibraryBrowseControlsState: Sendable, Equatable {
+    public let scope: LibraryScope
+    public let storedSortOrder: LibrarySortOrder
+    public let selectedStatusFilter: LibraryStatusFilter
+    public let isSearching: Bool
+    public let isSelecting: Bool
+
+    public init(
+        scope: LibraryScope,
+        storedSortOrder: LibrarySortOrder,
+        selectedStatusFilter: LibraryStatusFilter,
+        isSearching: Bool,
+        isSelecting: Bool = false
+    ) {
+        self.scope = scope
+        self.storedSortOrder = storedSortOrder
+        self.selectedStatusFilter = selectedStatusFilter
+        self.isSearching = isSearching
+        self.isSelecting = isSelecting
+    }
+
+    public var availableSortOptions: [LibrarySortOrder] {
+        switch scope {
+        case .taiyakuLibrary:
+            return [.default, .titleAscending, .titleDescending, .recentlyUpdated, .mostUnread]
+        case .opdsLibrary, .source, .all:
+            return [.titleAscending, .titleDescending, .recentlyUpdated, .mostUnread]
+        }
+    }
+
+    public var effectiveSortOrder: LibrarySortOrder {
+        switch scope {
+        case .taiyakuLibrary:
+            return storedSortOrder
+        case .opdsLibrary, .source, .all:
+            return storedSortOrder == .default ? .titleAscending : storedSortOrder
+        }
+    }
+
+    public func nextSortOrder(
+        selecting option: LibrarySortOrder,
+        current: LibrarySortOrder
+    ) -> LibrarySortOrder {
+        effectiveSortOrder == option ? current : option
+    }
+
+    public var showsSortAndFilterMenu: Bool {
+        !isSearching && !isSelecting
+    }
+
+    public var hasActiveStatusFilter: Bool {
+        selectedStatusFilter != .all
+    }
+
+    public var toolbarIconSystemImage: String {
+        hasActiveStatusFilter
+            ? "line.3.horizontal.decrease.circle.fill"
+            : "line.3.horizontal.decrease.circle"
+    }
+}
+
+/// Pure snapshot model produced for `LibraryView` browse mode.
+public struct LibraryBrowseSnapshot: Sendable, Equatable {
+    public let showMediaFilterChips: Bool
+    public let filteredContinueReading: [Volume]
+    public let filteredSeries: [Series]
+    public let emptyState: LibraryEmptyState?
+
+    @MainActor
+    public static func build(
+        environment: AppEnvironment,
+        scope: LibraryScope,
+        sortOrder: LibrarySortOrder? = nil,
+        statusFilter: LibraryStatusFilter,
+        mediaFilter: LibraryMediaFilter,
+        canRefreshScope: Bool
+    ) -> LibraryBrowseSnapshot {
+        let effectiveSortOrder = sortOrder ?? environment.librarySortOrder
+        let scopedSeries = environment.scopedSeries(
+            for: scope,
+            sortOrder: effectiveSortOrder,
+            statusFilter: statusFilter
+        )
+        let scopedContinueReading = environment.scopedContinueReading(
+            for: scope,
+            statusFilter: statusFilter
+        )
+        let mediaKindsBySeriesID = environment.cachedMediaKindsBySeriesID
+        let showMediaChips = LibraryMediaClassifier.shouldShowMediaFilterChips(
+            for: scopedSeries,
+            mediaKindsBySeriesID: mediaKindsBySeriesID
+        )
+        let effectiveMediaFilter = showMediaChips ? mediaFilter : .all
+
+        let filteredContinueReading = scopedContinueReading.filter { volume in
+            LibraryMediaClassifier.matches(effectiveMediaFilter, volume: volume)
+        }
+
+        let filteredSeries = scopedSeries.filter { item in
+            LibraryMediaClassifier.matches(effectiveMediaFilter, kinds: mediaKindsBySeriesID[item.id] ?? [])
+        }
+
+        let emptyState: LibraryEmptyState? = filteredSeries.isEmpty
+            ? LibraryEmptyState.resolve(
+                searchText: "",
+                activeScope: scope,
+                showMediaFilterChips: showMediaChips,
+                selectedMediaFilter: mediaFilter,
+                selectedStatusFilter: statusFilter,
+                canRefreshScope: canRefreshScope
+            )
+            : nil
+
+        return LibraryBrowseSnapshot(
+            showMediaFilterChips: showMediaChips,
+            filteredContinueReading: filteredContinueReading,
+            filteredSeries: filteredSeries,
+            emptyState: emptyState
+        )
     }
 }
 
@@ -370,6 +513,159 @@ enum LibrarySearchBarSync {
     }
 }
 
+/// Pure model for the compact iPhone scope chip strip, collapsing multi-library OPDS sources
+/// into a single source chip backed by a native `Menu`.
+public enum CompactScopeModel: Sendable {
+    public struct MenuOption: Identifiable, Hashable, Sendable {
+        public let id: String
+        public let title: String
+        public let scope: LibraryScope
+    }
+
+    public enum ScopeMatch: Hashable, Sendable {
+        case exact(LibraryScope)
+        case sourceOrLibrary(sourceID: String)
+    }
+
+    public struct Chip: Identifiable, Hashable, Sendable {
+        public let id: String
+        public let title: String
+        public let systemImage: String
+        public let scope: LibraryScope
+        public let menuOptions: [MenuOption]
+        public let matchesActiveScope: ScopeMatch
+
+        public func isSelected(for activeScope: LibraryScope) -> Bool {
+            switch matchesActiveScope {
+            case .exact(let scope):
+                return activeScope == scope
+            case .sourceOrLibrary(let sourceID):
+                switch activeScope {
+                case .source(let id), .opdsLibrary(let id, _):
+                    return id == sourceID
+                case .all, .taiyakuLibrary:
+                    return false
+                }
+            }
+        }
+    }
+
+    public static func icon(for kind: SourceKind) -> String {
+        switch kind {
+        case .taiyaku: return "books.vertical.fill"
+        case .opds: return "globe"
+        case .local: return "folder"
+        }
+    }
+
+    public static func build(
+        sources: [Source],
+        taiyakuLibrariesBySourceID: [String: [TaiyakuLibrary]],
+        opdsLibrariesBySourceID: [String: [OPDSLibrary]],
+        selectedLibraryScope: LibraryScope,
+        activeScope: LibraryScope,
+        searching: Bool
+    ) -> [Chip] {
+        var sourceIDsByTaiyakuLibraryName: [String: Set<String>] = [:]
+        for source in sources where source.kind == .taiyaku {
+            for library in taiyakuLibrariesBySourceID[source.id] ?? [] {
+                sourceIDsByTaiyakuLibraryName[library.name.lowercased(), default: []].insert(source.id)
+            }
+        }
+
+        var chips: [Chip] = [
+            Chip(
+                id: "scope:all",
+                title: "All",
+                systemImage: "square.grid.2x2",
+                scope: .all,
+                menuOptions: [],
+                matchesActiveScope: .exact(.all)
+            ),
+        ]
+
+        for source in sources {
+            if source.kind == .taiyaku {
+                let libraries = taiyakuLibrariesBySourceID[source.id] ?? []
+                if !libraries.isEmpty {
+                    for library in libraries {
+                        let isDuplicateAcrossSources =
+                            (sourceIDsByTaiyakuLibraryName[library.name.lowercased()]?.count ?? 0) > 1
+                        let chipTitle = isDuplicateAcrossSources
+                            ? "\(library.name) (\(source.name))"
+                            : library.name
+                        let scope = LibraryScope.taiyakuLibrary(sourceID: source.id, libraryID: library.id)
+                        chips.append(
+                            Chip(
+                                id: "scope:taiyaku:\(source.id):\(library.id)",
+                                title: chipTitle,
+                                systemImage: "books.vertical.fill",
+                                scope: scope,
+                                menuOptions: [],
+                                matchesActiveScope: .exact(scope)
+                            )
+                        )
+                    }
+                    // A refresh can discover libraries while the search still belongs to their source.
+                    if !searching || selectedLibraryScope != .source(sourceID: source.id) {
+                        continue
+                    }
+                }
+            } else if source.kind == .opds {
+                let libraries = opdsLibrariesBySourceID[source.id] ?? []
+                if libraries.count >= 2 {
+                    let selectedLibraryName: String?
+                    if case .opdsLibrary(let activeSourceID, let activeLibraryID) = activeScope,
+                       activeSourceID == source.id
+                    {
+                        selectedLibraryName = libraries.first { $0.id == activeLibraryID }?.name
+                    } else {
+                        selectedLibraryName = nil
+                    }
+                    let chipTitle = selectedLibraryName.map { "\(source.name) · \($0)" } ?? source.name
+                    let options = [
+                        MenuOption(
+                            id: "scope:opds:\(source.id):all",
+                            title: "All in \(source.name)",
+                            scope: .source(sourceID: source.id)
+                        ),
+                    ] + libraries.map { library in
+                        MenuOption(
+                            id: "scope:opds:\(source.id):\(library.id)",
+                            title: library.name,
+                            scope: .opdsLibrary(sourceID: source.id, libraryID: library.id)
+                        )
+                    }
+                    chips.append(
+                        Chip(
+                            id: "scope:opds:\(source.id)",
+                            title: chipTitle,
+                            systemImage: icon(for: .opds),
+                            scope: .source(sourceID: source.id),
+                            menuOptions: options,
+                            matchesActiveScope: .sourceOrLibrary(sourceID: source.id)
+                        )
+                    )
+                    continue
+                }
+            }
+            let scope = LibraryScope.source(sourceID: source.id)
+            chips.append(
+                Chip(
+                    id: "scope:source:\(source.id)",
+                    title: source.name,
+                    systemImage: icon(for: source.kind),
+                    scope: scope,
+                    menuOptions: [],
+                    matchesActiveScope: .exact(scope)
+                )
+            )
+        }
+
+        return chips
+    }
+}
+
 #if canImport(UIKit)
 import DownloadEngine
 import SwiftUI
@@ -380,13 +676,6 @@ import UIKit
 /// media-type chips, and an adaptive grid of series and standalone book tiles.
 @MainActor
 public struct LibraryView: View {
-    private struct ScopeChipItem: Identifiable, Hashable {
-        let id: String
-        let title: String
-        let systemImage: String
-        let scope: LibraryScope
-    }
-
     private struct BookPickerRequest: Identifiable {
         let id = UUID()
         let title: String
@@ -397,17 +686,12 @@ public struct LibraryView: View {
         let volume: Volume
     }
 
-    private struct BrowseSnapshot {
-        let showMediaFilterChips: Bool
-        let filteredContinueReading: [Volume]
-        let filteredSeries: [Series]
-    }
-
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(AppEnvironment.self) private var environment
 
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
+    @State private var selectedStatusFilter: LibraryStatusFilter = .all
     @State private var bookPickerRequest: BookPickerRequest?
     @State private var activeBookModalID: UUID?
     @State private var isSelectingLocalImports = false
@@ -445,6 +729,10 @@ public struct LibraryView: View {
             return BrowseLabelFormatter.sidebarHeading
         case .taiyakuLibrary(_, let libraryID):
             return environment.taiyakuLibrary(id: libraryID)?.name ?? BrowseLabelFormatter.sidebarHeading
+        case .opdsLibrary(let sourceID, let libraryID):
+            return environment.opdsLibrary(id: libraryID)?.name
+                ?? environment.source(id: sourceID)?.name
+                ?? BrowseLabelFormatter.sidebarHeading
         case .source(let sourceID):
             return environment.source(id: sourceID)?.name ?? BrowseLabelFormatter.sidebarHeading
         }
@@ -463,7 +751,7 @@ public struct LibraryView: View {
         switch activeScope {
         case .all:
             return environment.sources.contains { $0.kind != .local }
-        case .taiyakuLibrary(let sourceID, _), .source(let sourceID):
+        case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID):
             guard let source = environment.source(id: sourceID) else { return false }
             return source.kind != .local
         }
@@ -480,6 +768,13 @@ public struct LibraryView: View {
         let isCurrentlySelecting = isSelectingLocalImports && canSelectLocalImports
         let allVisibleSelected = !visibleSeriesIDSet.isEmpty
             && visibleSeriesIDSet.isSubset(of: selectedLocalSeriesIDs)
+        let controls = LibraryBrowseControlsState(
+            scope: activeScope,
+            storedSortOrder: environment.librarySortOrder,
+            selectedStatusFilter: selectedStatusFilter,
+            isSearching: !request.query.isEmpty,
+            isSelecting: isCurrentlySelecting
+        )
 
         Group {
             if snapshot != nil && environment.sources.isEmpty && environment.series.isEmpty {
@@ -518,6 +813,11 @@ public struct LibraryView: View {
                         .disabled(environment.isImportingLocalArchives)
                     }
                 }
+                if controls.showsSortAndFilterMenu {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        sortAndFilterMenu(controls: controls)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(isCurrentlySelecting ? "Done" : "Select") {
                         if isCurrentlySelecting {
@@ -532,6 +832,11 @@ public struct LibraryView: View {
                     )
                 }
             } else {
+                if controls.showsSortAndFilterMenu {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        sortAndFilterMenu(controls: controls)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Task {
@@ -644,11 +949,13 @@ public struct LibraryView: View {
         .task(id: request) {
             await environment.librarySearch.run(request, load: {
                 [sources = environment.sources, libraries = environment.taiyakuLibraries,
+                 opdsLibraries = environment.opdsLibraries,
                  catalog = environment.catalogStore] in
                 try LibrarySearchLookup(
                     scope: request.scope,
                     sources: sources,
                     libraries: libraries,
+                    opdsLibraries: opdsLibraries,
                     catalog: catalog
                 )
             }, fetch: { [environment] target, query in
@@ -662,90 +969,78 @@ public struct LibraryView: View {
 
     // MARK: - Filtered Collections
 
-    private func buildSnapshot() -> BrowseSnapshot {
-        let scopedSeries = environment.scopedSeries(for: activeScope)
-        let scopedContinueReading = environment.scopedContinueReading(for: activeScope)
-        let mediaKindsBySeriesID = environment.cachedMediaKindsBySeriesID
-        let showMediaChips = LibraryMediaClassifier.shouldShowMediaFilterChips(
-            for: scopedSeries,
-            mediaKindsBySeriesID: mediaKindsBySeriesID
-        )
-        let effectiveMediaFilter = showMediaChips ? selectedMediaFilter : .all
-
-        let filteredContinueReading = scopedContinueReading.filter { volume in
-            LibraryMediaClassifier.matches(effectiveMediaFilter, volume: volume)
-        }
-
-        let filteredSeries = scopedSeries.filter { item in
-            LibraryMediaClassifier.matches(effectiveMediaFilter, kinds: mediaKindsBySeriesID[item.id] ?? [])
-        }
-
-        return BrowseSnapshot(
-            showMediaFilterChips: showMediaChips,
-            filteredContinueReading: filteredContinueReading,
-            filteredSeries: filteredSeries
+    private func buildSnapshot() -> LibraryBrowseSnapshot {
+        LibraryBrowseSnapshot.build(
+            environment: environment,
+            scope: activeScope,
+            sortOrder: environment.librarySortOrder,
+            statusFilter: selectedStatusFilter,
+            mediaFilter: selectedMediaFilter,
+            canRefreshScope: canRefreshCurrentScope
         )
     }
 
-    private func compactScopeChips(searching: Bool) -> [ScopeChipItem] {
-        var sourceIDsByLibraryName: [String: Set<String>] = [:]
-        for source in environment.sources where source.kind == .taiyaku {
-            for library in environment.taiyakuLibraries(for: source.id) {
-                sourceIDsByLibraryName[library.name.lowercased(), default: []].insert(source.id)
-            }
-        }
-
-        var chips: [ScopeChipItem] = [
-            ScopeChipItem(
-                id: "scope:all",
-                title: "All",
-                systemImage: "square.grid.2x2",
-                scope: .all
-            ),
-        ]
-
-        for source in environment.sources {
-            if source.kind == .taiyaku {
-                let libraries = environment.taiyakuLibraries(for: source.id)
-                if !libraries.isEmpty {
-                    for library in libraries {
-                        let isDuplicateAcrossSources =
-                            (sourceIDsByLibraryName[library.name.lowercased()]?.count ?? 0) > 1
-                        let chipTitle = isDuplicateAcrossSources
-                            ? "\(library.name) (\(source.name))"
-                            : library.name
-                        chips.append(
-                            ScopeChipItem(
-                                id: "scope:taiyaku:\(source.id):\(library.id)",
-                                title: chipTitle,
-                                systemImage: "books.vertical.fill",
-                                scope: .taiyakuLibrary(sourceID: source.id, libraryID: library.id)
-                            )
+    private func sortAndFilterMenu(controls: LibraryBrowseControlsState) -> some View {
+        Menu {
+            Section("Sort By") {
+                ForEach(controls.availableSortOptions) { option in
+                    let isSelected = controls.effectiveSortOrder == option
+                    Button {
+                        environment.librarySortOrder = controls.nextSortOrder(
+                            selecting: option,
+                            current: environment.librarySortOrder
                         )
+                    } label: {
+                        if isSelected {
+                            Label(option.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(option.displayName)
+                        }
                     }
-                    // A refresh can discover libraries while the search still belongs to their source.
-                    if !searching || environment.selectedLibraryScope != .source(sourceID: source.id) {
-                        continue
-                    }
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            chips.append(
-                ScopeChipItem(
-                    id: "scope:source:\(source.id)",
-                    title: source.name,
-                    systemImage: Self.icon(for: source.kind),
-                    scope: .source(sourceID: source.id)
-                )
-            )
+            Section("Filter") {
+                ForEach(LibraryStatusFilter.allCases) { filter in
+                    let isSelected = selectedStatusFilter == filter
+                    Button {
+                        selectedStatusFilter = filter
+                    } label: {
+                        if isSelected {
+                            Label(filter.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(filter.displayName)
+                        }
+                    }
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        } label: {
+            Image(systemName: controls.toolbarIconSystemImage)
         }
+        .accessibilityLabel("Sort and Filter")
+        .accessibilityValue(
+            controls.hasActiveStatusFilter
+                ? "\(controls.effectiveSortOrder.displayName), \(selectedStatusFilter.displayName)"
+                : controls.effectiveSortOrder.displayName
+        )
+    }
 
-        return chips
+    private func compactScopeChips(searching: Bool) -> [CompactScopeModel.Chip] {
+        CompactScopeModel.build(
+            sources: environment.sources,
+            taiyakuLibrariesBySourceID: Dictionary(grouping: environment.taiyakuLibraries, by: \.sourceID),
+            opdsLibrariesBySourceID: environment.opdsLibrariesBySourceID,
+            selectedLibraryScope: environment.selectedLibraryScope,
+            activeScope: activeScope,
+            searching: searching
+        )
     }
 
     // MARK: - Main Content
 
     private func libraryScrollView(
-        snapshot: BrowseSnapshot?,
+        snapshot: LibraryBrowseSnapshot?,
         request: LibrarySearch.Request,
         isSelecting: Bool
     ) -> some View {
@@ -794,8 +1089,8 @@ public struct LibraryView: View {
                 }
 
                 if let snapshot {
-                    if snapshot.filteredSeries.isEmpty {
-                        filteredEmptyView(showMediaFilterChips: snapshot.showMediaFilterChips)
+                    if let emptyState = snapshot.emptyState {
+                        emptyView(emptyState)
                     } else {
                         seriesGridSection(
                             items: snapshot.filteredSeries,
@@ -912,16 +1207,45 @@ public struct LibraryView: View {
             TaiyakuGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
                     ForEach(compactScopeChips(searching: searching)) { chip in
-                        let expandsSearch = searching && chip.scope == .all && environment.selectedLibraryScope != .all
-                        FilterChip(
-                            title: expandsSearch ? "All Libraries" : chip.title,
-                            systemImage: chip.systemImage,
-                            isSelected: activeScope == chip.scope
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                environment.searchAllLibraries = expandsSearch
-                                if !expandsSearch {
-                                    environment.selectedLibraryScope = chip.scope
+                        if !chip.menuOptions.isEmpty {
+                            let isSelected = chip.isSelected(for: activeScope)
+                            Menu {
+                                ForEach(chip.menuOptions) { option in
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            environment.searchAllLibraries = false
+                                            environment.selectedLibraryScope = option.scope
+                                        }
+                                    } label: {
+                                        if activeScope == option.scope {
+                                            Label(option.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(option.title)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                FilterChipLabel(
+                                    title: chip.title,
+                                    systemImage: chip.systemImage,
+                                    isSelected: isSelected,
+                                    showsDisclosureChevron: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        } else {
+                            let expandsSearch = searching && chip.scope == .all && environment.selectedLibraryScope != .all
+                            FilterChip(
+                                title: expandsSearch ? "All Libraries" : chip.title,
+                                systemImage: chip.systemImage,
+                                isSelected: chip.isSelected(for: activeScope)
+                            ) {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    environment.searchAllLibraries = expandsSearch
+                                    if !expandsSearch {
+                                        environment.selectedLibraryScope = chip.scope
+                                    }
                                 }
                             }
                         }
@@ -1082,7 +1406,7 @@ public struct LibraryView: View {
                 return selectedMediaFilter.headingTitle
             }
             return "All Libraries"
-        case .taiyakuLibrary, .source:
+        case .taiyakuLibrary, .opdsLibrary, .source:
             if showMediaFilterChips && selectedMediaFilter != .all {
                 return "\(activeScopeTitle) · \(selectedMediaFilter.title)"
             }
@@ -1327,16 +1651,6 @@ public struct LibraryView: View {
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
     }
 
-    private func filteredEmptyView(showMediaFilterChips: Bool) -> some View {
-        emptyView(LibraryEmptyState.resolve(
-            searchText: "",
-            activeScope: activeScope,
-            showMediaFilterChips: showMediaFilterChips,
-            selectedMediaFilter: selectedMediaFilter,
-            canRefreshScope: canRefreshCurrentScope
-        ))
-    }
-
     private func emptyView(_ state: LibraryEmptyState) -> some View {
         ContentUnavailableView {
             Label(state.title, systemImage: state.systemImage)
@@ -1351,8 +1665,9 @@ public struct LibraryView: View {
                 .taiyakuGlassButtonStyle(prominent: false)
             case .searchNeedsRefresh:
                 refreshLibraryButton("Refresh Library")
-            case .mediaFilterNoMatches:
+            case .mediaFilterNoMatches, .statusFilterNoMatches:
                 Button("Clear Filters") {
+                    selectedStatusFilter = .all
                     selectedMediaFilter = .all
                 }
                 .taiyakuGlassButtonStyle(prominent: false)
@@ -1376,11 +1691,7 @@ public struct LibraryView: View {
     }
 
     fileprivate static func icon(for kind: SourceKind) -> String {
-        switch kind {
-        case .taiyaku: return "books.vertical.fill"
-        case .opds: return "globe"
-        case .local: return "folder"
-        }
+        CompactScopeModel.icon(for: kind)
     }
 }
 
@@ -1535,22 +1846,40 @@ private struct FilterChip: View {
 
     var body: some View {
         Button(action: action) {
-            chipLabel
+            FilterChipLabel(
+                title: title,
+                systemImage: systemImage,
+                isSelected: isSelected
+            )
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
+}
 
-    @ViewBuilder
-    private var chipLabel: some View {
-        let base = Label(title, systemImage: systemImage)
-            .font(.subheadline.weight(isSelected ? .semibold : .medium))
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+@MainActor
+private struct FilterChipLabel: View {
+    let title: String
+    let systemImage: String
+    let isSelected: Bool
+    var showsDisclosureChevron = false
+
+    var body: some View {
+        let content = HStack(spacing: 5) {
+            Label(title, systemImage: systemImage)
+                .lineLimit(1)
+            if showsDisclosureChevron {
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+        }
+        .font(.subheadline.weight(isSelected ? .semibold : .medium))
+        .foregroundStyle(isSelected ? Color.white : Color.primary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
 
         if #available(iOS 26.0, *) {
-            base
+            content
                 .taiyakuGlassSurface(
                     in: Capsule(),
                     role: .regularChrome,
@@ -1558,7 +1887,7 @@ private struct FilterChip: View {
                     tint: isSelected ? TaiyakuTheme.accent : nil
                 )
         } else {
-            base
+            content
                 .background(
                     isSelected ? TaiyakuTheme.accent : TaiyakuTheme.surfaceSecondary,
                     in: Capsule()

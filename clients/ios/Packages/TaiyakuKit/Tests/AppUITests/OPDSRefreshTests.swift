@@ -1066,12 +1066,20 @@ struct OPDSRefreshTests {
             library.server["\(base)/catalog?\(filter)"] = CatalogServer.atom([CatalogServer.atomBook(book)])
         }
         let all = CatalogServer.atom(["Dune 1", "Emma", "Ulysses"].map { CatalogServer.atomBook($0) })
+        library.server["\(base)/libraries"] = CatalogServer.atom([
+            CatalogServer.atomList("Fiction", "\(base)/catalog?libraryId=1"),
+        ])
+        library.server["\(base)/catalog?libraryId=1"] = all
         library.server["\(base)/catalog?page=1"] = all
         library.server["\(base)/surprise"] = all
         try await library.refresh()
         #expect(library.seriesTitles == ["Dune", "Emma", "Ulysses"])
         #expect(library.environment.series.filter { $0.itemKind == .series }.map(\.title) == ["Dune"])
-        #expect(library.server.requests.count == 5)
+        let requested = library.server.requests.compactMap(\.url).map { $0.path + ($0.query.map { "?\($0)" } ?? "") }
+        #expect(!requested.contains {
+            $0.contains("shelves") || $0.contains("authors") || $0.contains("shelfId=")
+                || $0.contains("magicShelfId=") || $0.contains("author=")
+        })
         #expect(library.environment.refreshNotices(for: .all).isEmpty)
     }
 
@@ -1118,7 +1126,7 @@ struct OPDSRefreshTests {
     }
 
     /// Transcribed from Komga's OpdsController.kt, getCatalog, and Stump's v1_2.rs, catalog.
-    @Test("Komga and Stump are asked in OPDS 1.2 for their list of all series only", arguments: [
+    @Test("Komga and Stump are asked in OPDS 1.2 for their libraries and series only", arguments: [
         [
             ("keepReading", "Keep Reading", "keep-reading"), ("ondeck", "On Deck", "ondeck"),
             ("allSeries", "All series", "series"), ("latestSeries", "Latest series", "series/latest"),
@@ -1136,11 +1144,21 @@ struct OPDSRefreshTests {
         library.server["/opds"] = CatalogServer.atom(lists.map {
             CatalogServer.atomList($0.title, "/opds/v1.2/\($0.path)", id: $0.id)
         })
+        library.server["/opds/v1.2/libraries"] = CatalogServer.atom([
+            CatalogServer.atomList("Comics", "/opds/v1.2/libraries/1"),
+        ])
+        library.server["/opds/v1.2/libraries/1"] = CatalogServer.atom([
+            CatalogServer.atomList("All books", "/opds/v1.2/libraries/1/books", id: "allBooks"),
+            CatalogServer.atomList("a", "/opds/v1.2/series/1"),
+        ])
         library.server["/opds/v1.2/series"] = CatalogServer.atom([CatalogServer.atomList("a", "/opds/v1.2/series/1")])
         library.server["/opds/v1.2/series/1"] = CatalogServer.atom([CatalogServer.atomBook("a-1")])
         try await library.refresh()
         #expect(library.seriesTitles == ["a"])
-        #expect(library.server.requests.count == 3)
+        let paths = library.server.requests.compactMap { $0.url?.path }
+        #expect(paths.count == 4)
+        #expect(!paths.contains("/opds/v1.2/series"))
+        #expect(!paths.contains { $0.hasSuffix("/books") })
         #expect(library.environment.refreshNotices(for: .all).isEmpty)
     }
 
@@ -1204,7 +1222,7 @@ struct OPDSRefreshTests {
         serve(size)
         try await library.refresh()
         #expect(library.seriesTitles.count == size)
-        #expect(library.server.requests.count == size + 4)
+        #expect(library.server.requests.count == size + 3)
         serve(size - 1)
         try await library.refresh()
         try await library.refresh()

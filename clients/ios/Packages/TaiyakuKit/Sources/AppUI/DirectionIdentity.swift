@@ -169,7 +169,23 @@ public struct DirectionIdentity: Sendable {
             guard saved.target != nil || !saved.libraries.isEmpty else { return nil }
             return saved
 
-        case .opds, .local:
+        case .opds:
+            saved.libraries = saved.libraries.filter {
+                if case .localLibrary = $0 { return true }
+                return false
+            }.union([.localSource])
+            if let target = saved.target {
+                switch target {
+                case .localSeries, .localTitle:
+                    break
+                default:
+                    saved.target = nil
+                }
+            }
+            guard saved.target != nil || saved.libraries.count > 1 else { return nil }
+            return saved
+
+        case .local:
             saved.libraries = [.localSource]
             if let target = saved.target {
                 switch target {
@@ -215,7 +231,8 @@ public struct DirectionIdentity: Sendable {
 
         case .opds:
             let target = DirectionTarget(opdsSeriesID: seriesID, sourceID: source.id)
-            return DirectionContext(target: target, libraries: [.localSource])
+            let libraries = opdsLibraryTargets(forSeriesID: seriesID, sourceID: source.id)
+            return DirectionContext(target: target, libraries: libraries)
 
         case .local:
             let target = Self.localTarget(
@@ -234,6 +251,15 @@ public struct DirectionIdentity: Sendable {
             return []
         }
         return Set(ids.map(DirectionTarget.library))
+    }
+
+    private func opdsLibraryTargets(forSeriesID seriesID: String, sourceID: String) -> Set<DirectionTarget> {
+        guard !Self.isPlaceholderSeriesID(seriesID, sourceID: sourceID),
+              let keys = try? catalogStore.fetchOPDSLibraryRemoteKeys(forSeriesID: seriesID, sourceID: sourceID)
+        else {
+            return [.localSource]
+        }
+        return Set(keys.map(DirectionTarget.localLibrary)).union([.localSource])
     }
 
     private static func taiyakuTarget(

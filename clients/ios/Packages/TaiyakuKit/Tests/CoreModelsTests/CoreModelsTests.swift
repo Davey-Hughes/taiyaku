@@ -727,3 +727,231 @@ func bookThemesAndFontsMatchContract() throws {
     #expect(negativeDecoded.blockIndex == 0)
     #expect(negativeDecoded.charOffsetInBlock == 0)
 }
+
+@Test func opdsLibraryIDAndCodableRoundTrip() throws {
+    let expectedID = "src-1:opds-lib:0000000COMICS"
+    #expect(OPDSLibrary.makeID(sourceID: "src-1", remoteKey: "0000000COMICS") == expectedID)
+
+    let library = OPDSLibrary(
+        id: expectedID,
+        sourceID: "src-1",
+        remoteKey: "0000000COMICS",
+        name: "Comics",
+        sortOrder: 2
+    )
+    #expect(library.id == expectedID)
+    #expect(library.sourceID == "src-1")
+    #expect(library.remoteKey == "0000000COMICS")
+    #expect(library.name == "Comics")
+    #expect(library.sortOrder == 2)
+
+    let encoded = try JSONEncoder().encode(library)
+    let decoded = try JSONDecoder().decode(OPDSLibrary.self, from: encoded)
+    #expect(decoded == library)
+
+    let defaulted = OPDSLibrary(sourceID: "src-1", remoteKey: "manga", name: "Manga")
+    #expect(defaulted.id == "src-1:opds-lib:manga")
+    #expect(defaulted.sortOrder == 0)
+}
+
+@Test func seriesAndMembershipOptionalAddedOrderAndFinishedCount() throws {
+    let defaultSeries = Series(id: "s1", sourceID: "src", title: "Yotsuba")
+    #expect(defaultSeries.addedOrder == nil)
+    #expect(defaultSeries.finishedCount == nil)
+
+    let populatedSeries = Series(
+        id: "s2",
+        sourceID: "src",
+        title: "Aria",
+        volumeCount: 12,
+        unreadCount: 4,
+        addedOrder: 105,
+        finishedCount: 7
+    )
+    let decodedSeries = try JSONDecoder().decode(
+        Series.self,
+        from: try JSONEncoder().encode(populatedSeries)
+    )
+    #expect(decodedSeries == populatedSeries)
+    #expect(decodedSeries.addedOrder == 105)
+    #expect(decodedSeries.finishedCount == 7)
+
+    let defaultMembership = TaiyakuLibrarySeriesMembership(
+        libraryID: "src:library:1",
+        seriesID: "s1",
+        sourceID: "src"
+    )
+    #expect(defaultMembership.addedOrder == nil)
+    #expect(defaultMembership.finishedCount == nil)
+
+    let populatedMembership = TaiyakuLibrarySeriesMembership(
+        libraryID: "src:library:1",
+        seriesID: "s2",
+        sourceID: "src",
+        volumeCount: 12,
+        editionCount: 12,
+        unreadCount: 4,
+        sortOrder: 3,
+        addedOrder: 105,
+        finishedCount: 7
+    )
+    let decodedMembership = try JSONDecoder().decode(
+        TaiyakuLibrarySeriesMembership.self,
+        from: try JSONEncoder().encode(populatedMembership)
+    )
+    #expect(decodedMembership == populatedMembership)
+    #expect(decodedMembership.addedOrder == 105)
+    #expect(decodedMembership.finishedCount == 7)
+}
+
+@Test func localLibraryDirectionTargetPropertiesAndCodableRoundTrip() throws {
+    let target = DirectionTarget.localLibrary("comics")
+    #expect(target.isItemTarget == false)
+    #expect(target.isRemote == false)
+    #expect(target.isValidRemoteTarget == false)
+
+    let encoded = try JSONEncoder().encode(target)
+    let decoded = try JSONDecoder().decode(DirectionTarget.self, from: encoded)
+    #expect(decoded == target)
+}
+
+@Test func directionContextFourLevelOPDSResolutionMatrix() {
+    let singleLibContext = DirectionContext(
+        target: .localSeries("s1"),
+        libraries: [.localLibrary("comics"), .localSource]
+    )
+
+    // Library choice overrides source default and global.
+    let libraryWins = singleLibContext.resolve(
+        global: .rtl,
+        choices: [.localLibrary("comics"): .ltr, .localSource: .rtl]
+    )
+    #expect(libraryWins.override == nil)
+    #expect(libraryWins.inherited == .ltr)
+    #expect(libraryWins.effective == .ltr)
+
+    // Unconfigured library falls back to localSource when set, otherwise global.
+    let fallsBackToSource = singleLibContext.resolve(
+        global: .rtl,
+        choices: [.localSource: .ltr]
+    )
+    #expect(fallsBackToSource.override == nil)
+    #expect(fallsBackToSource.inherited == .ltr)
+    #expect(fallsBackToSource.effective == .ltr)
+
+    let fallsBackToGlobal = singleLibContext.resolve(
+        global: .ltr,
+        choices: [:]
+    )
+    #expect(fallsBackToGlobal.override == nil)
+    #expect(fallsBackToGlobal.inherited == .ltr)
+    #expect(fallsBackToGlobal.effective == .ltr)
+
+    // Two OPDS libraries: agreement wins; conflict falls back to localSource, or global if unset.
+    let multiLibContext = DirectionContext(
+        target: .localSeries("s1"),
+        libraries: [.localLibrary("comics"), .localLibrary("manga"), .localSource]
+    )
+    let librariesAgree = multiLibContext.resolve(
+        global: .rtl,
+        choices: [.localLibrary("comics"): .ltr, .localLibrary("manga"): .ltr, .localSource: .rtl]
+    )
+    #expect(librariesAgree.inherited == .ltr)
+
+    let conflictFallsBackToSource = multiLibContext.resolve(
+        global: .rtl,
+        choices: [.localLibrary("comics"): .ltr, .localLibrary("manga"): .rtl, .localSource: .ltr]
+    )
+    #expect(conflictFallsBackToSource.inherited == .ltr)
+
+    let conflictFallsBackToGlobal = multiLibContext.resolve(
+        global: .rtl,
+        choices: [.localLibrary("comics"): .ltr, .localLibrary("manga"): .rtl]
+    )
+    #expect(conflictFallsBackToGlobal.inherited == .rtl)
+
+    // Explicit series override wins over localLibrary and localSource.
+    let seriesOverrideWins = singleLibContext.resolve(
+        global: .rtl,
+        choices: [
+            .localSeries("s1"): .rtl,
+            .localLibrary("comics"): .ltr,
+            .localSource: .ltr,
+        ]
+    )
+    #expect(seriesOverrideWins.override == .rtl)
+    #expect(seriesOverrideWins.inherited == .ltr)
+    #expect(seriesOverrideWins.effective == .rtl)
+
+    // Existing Taiyaku 3-level agreement/conflict behavior remains unchanged.
+    let taiyakuContext = DirectionContext(
+        target: .series(42),
+        libraries: [.library(1), .library(2)]
+    )
+    let taiyakuAgreed = taiyakuContext.resolve(
+        global: .rtl,
+        choices: [.library(1): .ltr, .library(2): .ltr]
+    )
+    #expect(taiyakuAgreed.inherited == .ltr)
+    let taiyakuConflict = taiyakuContext.resolve(
+        global: .rtl,
+        choices: [.library(1): .ltr, .library(2): .rtl]
+    )
+    #expect(taiyakuConflict.inherited == .rtl)
+}
+
+@Test func librarySortOrderAndStatusFilterRawValuesAndDisplayLabels() throws {
+    #expect(LibrarySortOrder.allCases == [
+        .default,
+        .titleAscending,
+        .titleDescending,
+        .recentlyUpdated,
+        .mostUnread,
+    ])
+    #expect(LibrarySortOrder.allCases.map(\.rawValue) == [
+        "default",
+        "titleAscending",
+        "titleDescending",
+        "recentlyUpdated",
+        "mostUnread",
+    ])
+    for sortOrder in LibrarySortOrder.allCases {
+        #expect(sortOrder.id == sortOrder.rawValue)
+        #expect(!sortOrder.displayName.isEmpty)
+        let decoded = try JSONDecoder().decode(
+            LibrarySortOrder.self,
+            from: try JSONEncoder().encode(sortOrder)
+        )
+        #expect(decoded == sortOrder)
+    }
+    #expect(LibrarySortOrder.titleAscending.displayName == "Title (A–Z)")
+    #expect(LibrarySortOrder.titleDescending.displayName == "Title (Z–A)")
+    #expect(LibrarySortOrder.recentlyUpdated.displayName == "Recently Added / Updated")
+    #expect(LibrarySortOrder.mostUnread.displayName == "Most Unread")
+
+    #expect(LibraryStatusFilter.allCases == [
+        .all,
+        .unread,
+        .inProgress,
+        .downloaded,
+    ])
+    #expect(LibraryStatusFilter.allCases.map(\.rawValue) == [
+        "all",
+        "unread",
+        "inProgress",
+        "downloaded",
+    ])
+    for filter in LibraryStatusFilter.allCases {
+        #expect(filter.id == filter.rawValue)
+        #expect(!filter.displayName.isEmpty)
+        let decoded = try JSONDecoder().decode(
+            LibraryStatusFilter.self,
+            from: try JSONEncoder().encode(filter)
+        )
+        #expect(decoded == filter)
+    }
+    #expect(LibraryStatusFilter.all.displayName == "All")
+    #expect(LibraryStatusFilter.unread.displayName == "Unread")
+    #expect(LibraryStatusFilter.inProgress.displayName == "In Progress")
+    #expect(LibraryStatusFilter.downloaded.displayName == "Downloaded")
+}

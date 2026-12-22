@@ -8,6 +8,7 @@ public enum DirectionTarget: Codable, Hashable, Sendable {
     case series(Int)
     case work(slug: String)
     case localSource
+    case localLibrary(String)
     case localSeries(String)
     case localTitle(String)
 
@@ -17,7 +18,7 @@ public enum DirectionTarget: Codable, Hashable, Sendable {
         switch self {
         case .series, .work, .localSeries, .localTitle:
             return true
-        case .global, .library, .localSource:
+        case .global, .library, .localSource, .localLibrary:
             return false
         }
     }
@@ -55,20 +56,28 @@ public struct DirectionContext: Codable, Hashable, Sendable {
     }
 
     /// Resolves the item's override and inherited direction without mutating preferences.
-    /// Explicit choices on the item's libraries win only when all configured ones agree;
-    /// unconfigured libraries, conflicts, and unrelated keys fall back to `global`.
-    /// A nil `target` never reads a stored override.
+    /// Non-source library targets win when all configured ones agree; unconfigured libraries
+    /// or conflicts fall back to `.localSource` (when present in `libraries` and configured),
+    /// and otherwise to `global`. A nil `target` never reads a stored override.
     public func resolve(
         global: ReadingDirection,
         choices: [DirectionTarget: ReadingDirection]
     ) -> DirectionChoice {
-        let configuredLibraryChoices = Set(libraries.compactMap { choices[$0] })
+        let nonSourceLibraries = libraries.filter { $0 != .localSource }
+        let configuredLibraryChoices = Set(nonSourceLibraries.compactMap { choices[$0] })
+        let sourceFallback: ReadingDirection = if libraries.contains(.localSource),
+            let sourceChoice = choices[.localSource]
+        {
+            sourceChoice
+        } else {
+            global
+        }
         let inherited: ReadingDirection = if configuredLibraryChoices.count == 1,
             let agreed = configuredLibraryChoices.first
         {
             agreed
         } else {
-            global
+            sourceFallback
         }
         let override = target.flatMap { choices[$0] }
         return DirectionChoice(override: override, inherited: inherited)

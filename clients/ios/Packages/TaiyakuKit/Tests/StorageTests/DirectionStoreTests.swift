@@ -545,4 +545,134 @@ struct DirectionStoreTests {
         #expect(cache[canonical] == "bound")
         #expect(cache[differentUser] == "other")
     }
+
+    @Test func localLibraryDirectionEncodingScopeRejectionAndOrphanProtection() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let directionStore = DirectionStore(database: db)
+        let downloadStore = DownloadStore(database: db)
+
+        let source = Source(id: "opds-1", kind: .opds, name: "OPDS")
+        let otherSource = Source(id: "opds-2", kind: .opds, name: "Other")
+        try catalog.upsertSources([source, otherSource])
+
+        let localScope = DirectionScope.local(sourceID: source.id)
+        let otherLocalScope = DirectionScope.local(sourceID: otherSource.id)
+        let remoteScope = DirectionScope.remote(
+            sourceID: "tyk-1",
+            serverURL: "https://taiyaku.example",
+            userID: 7
+        )
+
+        let key = "0000000COMICS"
+        let libTarget = DirectionTarget.localLibrary(key)
+
+        try directionStore.edit(libTarget, direction: .rtl, scope: localScope)
+        try directionStore.edit(.localLibrary("KEEP"), direction: .ltr, scope: localScope)
+        try directionStore.edit(.localLibrary("DROP"), direction: .rtl, scope: localScope)
+        try directionStore.edit(.localSource, direction: .ltr, scope: localScope)
+        try directionStore.edit(.localSeries("ser-1"), direction: .rtl, scope: localScope)
+        try directionStore.edit(.localTitle("title-1"), direction: .ltr, scope: localScope)
+        try directionStore.edit(libTarget, direction: .ltr, scope: otherLocalScope)
+
+        let choices = try directionStore.choices(in: localScope)
+        #expect(choices[libTarget] == .rtl)
+
+        let rawTargetKey = try db.dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: """
+                SELECT targetKey FROM direction_clean_choices
+                WHERE sourceID = ? AND targetKey LIKE '%\(key)%'
+                """,
+                arguments: [source.id]
+            )
+        }
+        #expect(rawTargetKey == #"["local_library","0000000COMICS"]"#)
+
+        #expect(throws: DirectionStoreError.localTargetInRemoteScope(libTarget)) {
+            try directionStore.edit(libTarget, direction: .rtl, scope: remoteScope)
+        }
+        #expect(throws: DirectionStoreError.localTargetInRemoteScope(libTarget)) {
+            try directionStore.replaceClean(
+                DirectionSnapshot(
+                    userID: 7,
+                    entries: [DirectionEntry(target: libTarget, direction: .rtl, revision: 1)]
+                ),
+                in: remoteScope
+            )
+        }
+
+        // Orphaned download references both target and libraries; live volume download must not be included.
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "opds-1:series:live", sourceID: source.id, title: "Live")],
+            volumes: [Volume(id: "opds-1:vol:live", sourceID: source.id, seriesID: "opds-1:series:live", title: "V1")],
+            editions: [Edition(id: "opds-1:vol:live:default", key: "default", label: "CBZ", pageCount: 10, isDefault: true, volumeID: "opds-1:vol:live")]
+        )
+        try downloadStore.enqueue(
+            sourceID: source.id,
+            volumeID: "opds-1:vol:orphan",
+            editionKey: "default",
+            directionContext: DirectionContext(
+                target: .localSeries("orphan-series"),
+                libraries: [.localLibrary("KEEP"), .localSource]
+            )
+        )
+        try downloadStore.updateState(
+            sourceID: source.id,
+            volumeID: "opds-1:vol:orphan",
+            editionKey: "default",
+            state: .completed(localPath: "opds-1/orphan/default.cbz", byteSize: 100)
+        )
+        try downloadStore.enqueue(
+            sourceID: source.id,
+            volumeID: "opds-1:vol:live",
+            editionKey: "default",
+            directionContext: DirectionContext(
+                target: .localSeries("live-series"),
+                libraries: [.localLibrary("DROP")]
+            )
+        )
+        try downloadStore.updateState(
+            sourceID: source.id,
+            volumeID: "opds-1:vol:live",
+            editionKey: "default",
+            state: .completed(localPath: "opds-1/live/default.cbz", byteSize: 100)
+        )
+        try downloadStore.enqueue(
+            sourceID: source.id,
+            volumeID: "opds-1:vol:remote-orphan",
+            editionKey: "default",
+            directionContext: DirectionContext(
+                target: .localSeries("remote-series"),
+                libraries: [.localLibrary("REMOTE")]
+            )
+        )
+        try downloadStore.updateState(
+            sourceID: source.id,
+            volumeID: "opds-1:vol:remote-orphan",
+            editionKey: "default",
+            state: .remote
+        )
+
+        let protected = try db.dbQueue.read { db in
+            try db.directionTargetsOfDownloadsWithoutVolume(sourceID: source.id)
+        }
+        #expect(protected == [.localSeries("orphan-series"), .localLibrary("KEEP"), .localSource])
+
+        try db.dbQueue.write { db in
+            try db.deleteDirection(ofOPDSLibrary: key, sourceID: source.id)
+            try db.deleteAllOPDSLibraryDirections(sourceID: source.id, protectedTargets: protected)
+        }
+
+        let remaining = try directionStore.choices(in: localScope)
+        #expect(remaining == [
+            .localLibrary("KEEP"): .ltr,
+            .localSource: .ltr,
+            .localSeries("ser-1"): .rtl,
+            .localTitle("title-1"): .ltr,
+        ])
+        #expect(try directionStore.choices(in: otherLocalScope) == [libTarget: .ltr])
+    }
 }

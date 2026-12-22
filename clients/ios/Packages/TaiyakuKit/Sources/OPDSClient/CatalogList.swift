@@ -10,6 +10,14 @@ enum CatalogList {
     /// Works that the list of all series leads to as well.
     case shelf
 
+    static let facetGroupTitles: Set<String> = [
+        "publisher", "publishers", "author", "authors", "genre", "genres", "tag", "tags", "language", "languages",
+    ]
+
+    private static let facetQueryKeys: Set<String> = [
+        "publisher", "author", "genre", "tag", "language", "rating", "format",
+    ]
+
     private static let selections: Set<String> = [
         "author", "authors", "category", "categories", "format", "formats", "genre", "genres", "language", "languages",
         "publisher", "publishers", "rating", "ratings", "shelf", "shelves", "tag", "tags",
@@ -60,6 +68,14 @@ enum CatalogList {
     static func holdsBooksOfALibrary(at address: URL) -> Bool {
         let parts = parts(of: address).suffix(3).map { $0.lowercased() }
         return parts.count == 3 && parts[0] == "libraries" && parts[2] == "books"
+    }
+
+    /// Whether the URL filters a feed by a facet query parameter such as `publisher=` or `genre=`.
+    static func isFacetQueryURL(_ url: URL) -> Bool {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems else {
+            return false
+        }
+        return items.contains { facetQueryKeys.contains($0.name.lowercased()) }
     }
 
     /// The parts of the path. A catalog of files has its lists at addresses like /authors.xml.

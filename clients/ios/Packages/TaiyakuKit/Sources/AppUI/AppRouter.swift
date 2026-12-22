@@ -334,12 +334,91 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable, Hashable {
     }
 }
 
-/// Active scope for the Library browse view (all sources, a specific Taiyaku server library,
+/// Active scope for the Library browse view (all sources, a specific Taiyaku or OPDS server library,
 /// or a single non-library source).
 public enum LibraryScope: Sendable, Hashable {
     case all
     case taiyakuLibrary(sourceID: String, libraryID: String)
+    case opdsLibrary(sourceID: String, libraryID: String)
     case source(sourceID: String)
+}
+
+/// Pure layout model for sidebar sections across Taiyaku, multi-library OPDS, and flat sources.
+public struct SidebarLayoutModel: Sendable, Equatable {
+    public struct TaiyakuSection: Sendable, Equatable, Identifiable {
+        public var id: String { source.id }
+        public let source: Source
+        public let libraries: [TaiyakuLibrary]
+    }
+
+    public struct SourceSection: Sendable, Equatable, Identifiable {
+        public var id: String { source.id }
+        public let source: Source
+        public let libraries: [OPDSLibrary]
+        public let allRowTitle: String
+        public let isCollapsible: Bool
+        public let defaultIsExpanded: Bool
+    }
+
+    public let taiyakuSections: [TaiyakuSection]
+    public let opdsSections: [SourceSection]
+    public let otherSources: [Source]
+
+    /// Collapses a single Taiyaku server into the root "Libraries" section when no other rows exist.
+    public var mergesSingleTaiyakuSectionIntoRoot: Bool {
+        taiyakuSections.count == 1 && opdsSections.isEmpty && otherSources.isEmpty
+    }
+
+    public static func defaultOPDSExpansionState(libraryCount: Int, sourceCount: Int) -> Bool {
+        !(libraryCount > 5 && sourceCount > 1)
+    }
+
+    public static func build(
+        sources: [Source],
+        taiyakuLibrariesBySourceID: [String: [TaiyakuLibrary]],
+        opdsLibrariesBySourceID: [String: [OPDSLibrary]]
+    ) -> SidebarLayoutModel {
+        var taiyakuSections: [TaiyakuSection] = []
+        var opdsSections: [SourceSection] = []
+        var otherSources: [Source] = []
+
+        for source in sources {
+            switch source.kind {
+            case .taiyaku:
+                let libraries = taiyakuLibrariesBySourceID[source.id] ?? []
+                if !libraries.isEmpty {
+                    taiyakuSections.append(TaiyakuSection(source: source, libraries: libraries))
+                } else {
+                    otherSources.append(source)
+                }
+            case .opds:
+                let libraries = opdsLibrariesBySourceID[source.id] ?? []
+                // Keep 0- or 1-library OPDS servers flat in Other Sources instead of wrapping a single row.
+                if libraries.count >= 2 {
+                    opdsSections.append(SourceSection(
+                        source: source,
+                        libraries: libraries,
+                        allRowTitle: "All in \(source.name)",
+                        isCollapsible: true,
+                        defaultIsExpanded: defaultOPDSExpansionState(
+                            libraryCount: libraries.count,
+                            sourceCount: sources.count
+                        )
+                    ))
+                } else {
+                    otherSources.append(source)
+                }
+            case .local:
+                otherSources.append(source)
+            }
+        }
+
+        return SidebarLayoutModel(
+            taiyakuSections: taiyakuSections,
+            opdsSections: opdsSections,
+            otherSources: otherSources
+        )
+    }
 }
 
 /// Unified sidebar & tab navigation destination shared by iPad `NavigationSplitView` and iPhone `TabView`.
@@ -955,6 +1034,7 @@ public final class AppEnvironment {
     private static let opdsRefreshDefaultsKey = "dev.taiyaku.opdsRefreshes.v1"
     private static let formerAddressesDefaultsKey = "dev.taiyaku.opdsFormerAddresses.v1"
     private static let pendingServerMoveDefaultsKey = "dev.taiyaku.opdsPendingServerMove.v1"
+    public static let librarySortOrderDefaultsKey = "taiyaku.librarySortOrder"
 
     public let database: DatabaseManager
     public let catalogStore: CatalogStore
@@ -1022,8 +1102,18 @@ public final class AppEnvironment {
         }
     }
 
+    public var librarySortOrder: LibrarySortOrder {
+        didSet {
+            guard librarySortOrder != oldValue else { return }
+            userDefaults.set(librarySortOrder.rawValue, forKey: Self.librarySortOrderDefaultsKey)
+        }
+    }
+
     public private(set) var sources: [Source] = []
     public private(set) var taiyakuLibraries: [TaiyakuLibrary] = []
+    public private(set) var opdsLibraries: [OPDSLibrary] = []
+    public private(set) var opdsLibrariesBySourceID: [String: [OPDSLibrary]] = [:]
+    private var opdsSidebarExpansionOverrides: [String: Bool] = [:]
     public private(set) var series: [Series] = []
     public private(set) var continueReading: [Volume] = []
     public private(set) var isRefreshing: Bool = false
@@ -1458,8 +1548,19 @@ public final class AppEnvironment {
     @ObservationIgnored private let taiyakuCatalogWriteOrder = OSAllocatedUnfairLock<
         (nextTicket: UInt64, latestCommitted: [String: UInt64])
     >(initialState: (0, [:]))
-    @ObservationIgnored private var scopedSeriesCache: (dataVersion: Int, entries: [LibraryScope: [Series]]) = (-1, [:])
-    @ObservationIgnored private var scopedContinueReadingCache: (dataVersion: Int, entries: [LibraryScope: [Volume]]) = (-1, [:])
+    private struct ScopedSeriesCacheKey: Hashable {
+        let scope: LibraryScope
+        let sortOrder: LibrarySortOrder
+        let statusFilter: LibraryStatusFilter
+    }
+
+    private struct ScopedContinueReadingCacheKey: Hashable {
+        let scope: LibraryScope
+        let statusFilter: LibraryStatusFilter
+    }
+
+    @ObservationIgnored private var scopedSeriesCache: (dataVersion: Int, entries: [ScopedSeriesCacheKey: [Series]]) = (-1, [:])
+    @ObservationIgnored private var scopedContinueReadingCache: (dataVersion: Int, entries: [ScopedContinueReadingCacheKey: [Volume]]) = (-1, [:])
     @ObservationIgnored private var activeLibraryMetadataTask: (dataVersion: Int, task: Task<Void, Never>)?
     @ObservationIgnored private var loadedDownloadMetadataKey: (dataVersion: Int, volumeIDs: [String])?
     @ObservationIgnored private var downloadMetadataLoadToken: UInt64 = 0
@@ -1546,6 +1647,8 @@ public final class AppEnvironment {
         self.progressSyncDebounceInterval = progressSyncDebounceInterval
 
         self.preferences = loadedPreferences
+        self.librarySortOrder = userDefaults.string(forKey: Self.librarySortOrderDefaultsKey)
+            .flatMap(LibrarySortOrder.init(rawValue:)) ?? .default
         self.coverCache.updateLimit(megabytes: loadedPreferences.imageCacheLimitMB)
         if let data = userDefaults.data(forKey: Self.opdsRefreshDefaultsKey),
            let records = try? JSONDecoder().decode([String: OPDSRefreshRecord].self, from: data)
@@ -1627,10 +1730,19 @@ public final class AppEnvironment {
             }
             sources = updatedSources
             taiyakuLibraries = try catalogStore.fetchTaiyakuLibraries()
+            let updatedOPDSLibraries = try catalogStore.fetchOPDSLibraries()
+            opdsLibraries = updatedOPDSLibraries
+            opdsLibrariesBySourceID = Dictionary(grouping: updatedOPDSLibraries, by: \.sourceID)
             series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)
             continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: true)
-            scopedSeriesCache = (dataVersion, [.all: series])
-            scopedContinueReadingCache = (dataVersion, [.all: continueReading])
+            scopedSeriesCache = (
+                dataVersion,
+                [ScopedSeriesCacheKey(scope: .all, sortOrder: .default, statusFilter: .all): series]
+            )
+            scopedContinueReadingCache = (
+                dataVersion,
+                [ScopedContinueReadingCacheKey(scope: .all, statusFilter: .all): continueReading]
+            )
             reconcileSelectedLibraryScope()
             directionCoordinator.reloadCache()
         } catch {
@@ -1653,6 +1765,15 @@ public final class AppEnvironment {
             if !hasSource || !hasLibrary {
                 librarySearchText = ""
                 selectedLibraryScope = .all
+            }
+        case .opdsLibrary(let sourceID, let libraryID):
+            let hasSource = sources.contains { $0.id == sourceID }
+            if !hasSource {
+                librarySearchText = ""
+                selectedLibraryScope = .all
+            } else if !opdsLibraries.contains(where: { $0.id == libraryID && $0.sourceID == sourceID }) {
+                librarySearchText = ""
+                selectedLibraryScope = .source(sourceID: sourceID)
             }
         }
     }
@@ -1680,6 +1801,36 @@ public final class AppEnvironment {
         taiyakuLibraries.first { $0.id == id }
     }
 
+    public func opdsLibraries(for sourceID: String) -> [OPDSLibrary] {
+        opdsLibrariesBySourceID[sourceID] ?? []
+    }
+
+    public func opdsLibrary(id: String) -> OPDSLibrary? {
+        opdsLibraries.first { $0.id == id }
+    }
+
+    public static func opdsSidebarExpandedDefaultsKey(for sourceID: String) -> String {
+        "taiyaku.opdsSidebarExpanded.\(sourceID)"
+    }
+
+    public func isOPDSSidebarSectionExpanded(for sourceID: String) -> Bool {
+        if let override = opdsSidebarExpansionOverrides[sourceID] {
+            return override
+        }
+        if let stored = userDefaults.object(forKey: Self.opdsSidebarExpandedDefaultsKey(for: sourceID)) as? Bool {
+            return stored
+        }
+        return SidebarLayoutModel.defaultOPDSExpansionState(
+            libraryCount: opdsLibraries(for: sourceID).count,
+            sourceCount: sources.count
+        )
+    }
+
+    public func setOPDSSidebarSectionExpanded(_ expanded: Bool, for sourceID: String) {
+        opdsSidebarExpansionOverrides[sourceID] = expanded
+        userDefaults.set(expanded, forKey: Self.opdsSidebarExpandedDefaultsKey(for: sourceID))
+    }
+
     func searchLibrary(target: LibrarySearchLookup.Target, query: String) async throws -> TaiyakuLibraryGridDTO? {
         guard let source = source(id: target.sourceID), source.kind == .taiyaku, let baseURL = source.baseURL else {
             throw AppEnvironmentError.invalidURL
@@ -1692,10 +1843,20 @@ public final class AppEnvironment {
         return try await client.searchLibrary(query: query, libraryID: target.libraryID)
     }
 
-    public func scopedSeries(for scope: LibraryScope) -> [Series] {
+    public func scopedSeries(
+        for scope: LibraryScope,
+        sortOrder: LibrarySortOrder? = nil,
+        statusFilter: LibraryStatusFilter = .all
+    ) -> [Series] {
+        let effectiveSortOrder = sortOrder ?? librarySortOrder
+        let key = ScopedSeriesCacheKey(
+            scope: scope,
+            sortOrder: effectiveSortOrder,
+            statusFilter: statusFilter
+        )
         let currentVersion = dataVersion
         if scopedSeriesCache.dataVersion == currentVersion,
-           let cached = scopedSeriesCache.entries[scope]
+           let cached = scopedSeriesCache.entries[key]
         {
             return cached
         }
@@ -1705,33 +1866,52 @@ public final class AppEnvironment {
             fetched = (try? catalogStore.fetchSeries(
                 sourceID: nil,
                 taiyakuLibraryID: nil,
-                includeEPUBOnly: true
-            )) ?? series
+                includeEPUBOnly: true,
+                sortOrder: effectiveSortOrder,
+                statusFilter: statusFilter
+            )) ?? (statusFilter == .all && effectiveSortOrder == .default ? series : [])
         case .source(let sourceID):
             fetched = (try? catalogStore.fetchSeries(
                 sourceID: sourceID,
                 taiyakuLibraryID: nil,
-                includeEPUBOnly: true
+                includeEPUBOnly: true,
+                sortOrder: effectiveSortOrder,
+                statusFilter: statusFilter
             )) ?? []
         case .taiyakuLibrary(let sourceID, let libraryID):
             fetched = (try? catalogStore.fetchSeries(
                 sourceID: sourceID,
                 taiyakuLibraryID: libraryID,
-                includeEPUBOnly: true
+                includeEPUBOnly: true,
+                sortOrder: effectiveSortOrder,
+                statusFilter: statusFilter
+            )) ?? []
+        case .opdsLibrary(let sourceID, let libraryID):
+            fetched = (try? catalogStore.fetchSeries(
+                sourceID: sourceID,
+                taiyakuLibraryID: nil,
+                opdsLibraryID: libraryID,
+                includeEPUBOnly: true,
+                sortOrder: effectiveSortOrder,
+                statusFilter: statusFilter
             )) ?? []
         }
         if scopedSeriesCache.dataVersion != currentVersion {
-            scopedSeriesCache = (currentVersion, [scope: fetched])
+            scopedSeriesCache = (currentVersion, [key: fetched])
         } else {
-            scopedSeriesCache.entries[scope] = fetched
+            scopedSeriesCache.entries[key] = fetched
         }
         return fetched
     }
 
-    public func scopedContinueReading(for scope: LibraryScope) -> [Volume] {
+    public func scopedContinueReading(
+        for scope: LibraryScope,
+        statusFilter: LibraryStatusFilter = .all
+    ) -> [Volume] {
+        let key = ScopedContinueReadingCacheKey(scope: scope, statusFilter: statusFilter)
         let currentVersion = dataVersion
         if scopedContinueReadingCache.dataVersion == currentVersion,
-           let cached = scopedContinueReadingCache.entries[scope]
+           let cached = scopedContinueReadingCache.entries[key]
         {
             return cached
         }
@@ -1742,27 +1922,39 @@ public final class AppEnvironment {
                 limit: 20,
                 sourceID: nil,
                 taiyakuLibraryID: nil,
-                includeEPUB: true
-            )) ?? continueReading
+                includeEPUB: true,
+                statusFilter: statusFilter
+            )) ?? (statusFilter == .all ? continueReading : [])
         case .source(let sourceID):
             fetched = (try? catalogStore.fetchContinueReading(
                 limit: 20,
                 sourceID: sourceID,
                 taiyakuLibraryID: nil,
-                includeEPUB: true
+                includeEPUB: true,
+                statusFilter: statusFilter
             )) ?? []
         case .taiyakuLibrary(let sourceID, let libraryID):
             fetched = (try? catalogStore.fetchContinueReading(
                 limit: 20,
                 sourceID: sourceID,
                 taiyakuLibraryID: libraryID,
-                includeEPUB: true
+                includeEPUB: true,
+                statusFilter: statusFilter
+            )) ?? []
+        case .opdsLibrary(let sourceID, let libraryID):
+            fetched = (try? catalogStore.fetchContinueReading(
+                limit: 20,
+                sourceID: sourceID,
+                taiyakuLibraryID: nil,
+                opdsLibraryID: libraryID,
+                includeEPUB: true,
+                statusFilter: statusFilter
             )) ?? []
         }
         if scopedContinueReadingCache.dataVersion != currentVersion {
-            scopedContinueReadingCache = (currentVersion, [scope: fetched])
+            scopedContinueReadingCache = (currentVersion, [key: fetched])
         } else {
-            scopedContinueReadingCache.entries[scope] = fetched
+            scopedContinueReadingCache.entries[key] = fetched
         }
         return fetched
     }
@@ -2441,6 +2633,8 @@ public final class AppEnvironment {
         clearSyncMemory(forSourceID: source.id, knownVolumeIDs: matchingMemoryVolumeIDs)
         try? progressStore.clearCheckedSaveState(forSourceID: source.id, resetPendingKnewToEmpty: false)
         directionCoordinator.removeSource(sourceID: source.id)
+        opdsSidebarExpansionOverrides.removeValue(forKey: source.id)
+        userDefaults.removeObject(forKey: Self.opdsSidebarExpandedDefaultsKey(for: source.id))
         reloadFromStore()
     }
 
@@ -2647,7 +2841,7 @@ public final class AppEnvironment {
         switch scope {
         case .all:
             await refreshAllSources()
-        case .taiyakuLibrary(let sourceID, _), .source(let sourceID):
+        case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID):
             guard let target = source(id: sourceID) else {
                 reloadFromStore()
                 bumpCoverRefreshToken()
@@ -3012,7 +3206,7 @@ public final class AppEnvironment {
         sources.filter { source in
             switch scope {
             case .all: true
-            case .taiyakuLibrary(let sourceID, _), .source(let sourceID): source.id == sourceID
+            case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID): source.id == sourceID
             }
         }.compactMap { source in
             opdsRefreshRecords[source.id]?.isNotice == true ? refreshProblem(of: source) : nil
@@ -3215,6 +3409,8 @@ public final class AppEnvironment {
                     .compactMap(URL.init(string:)),
                 serversBeforeMove: pendingMove?.servers,
                 serverMoveIsConfirmed: pendingMove?.isConfirmed ?? false,
+                libraries: index.libraries,
+                seriesLibraryIDs: index.seriesLibraryIDs,
                 seriesDidMove: { [weak self] in
                     // The screens would look for the series, and for their directions, under the IDs from before.
                     self?.reloadFromStore()
@@ -3246,7 +3442,9 @@ public final class AppEnvironment {
                 try catalogStore.finishCompleteCrawl(
                     sourceID: source.id,
                     goneVolumeIDs: goneVolumeIDs,
-                    openVolumeIDs: volumeIDsInReader
+                    openVolumeIDs: volumeIDsInReader,
+                    crawledLibraryIDs: Set(index.libraries.map(\.id)),
+                    crawledSeriesIDs: Set(index.series.map(\.id))
                 )
             }
             try refreshSavedDownloadDirectionContexts(for: source)
@@ -10144,36 +10342,32 @@ public struct RootNavigationView: View {
         )
     }
 
-    private var taiyakuSourcesWithLibraries: [(source: Source, libraries: [TaiyakuLibrary])] {
-        environment.sources.compactMap { source in
-            guard source.kind == .taiyaku else { return nil }
-            let libraries = environment.taiyakuLibraries(for: source.id)
-            guard !libraries.isEmpty else { return nil }
-            return (source: source, libraries: libraries)
-        }
+    private var sidebarLayout: SidebarLayoutModel {
+        SidebarLayoutModel.build(
+            sources: environment.sources,
+            taiyakuLibrariesBySourceID: Dictionary(grouping: environment.taiyakuLibraries, by: \.sourceID),
+            opdsLibrariesBySourceID: environment.opdsLibrariesBySourceID
+        )
     }
 
-    private var otherSources: [Source] {
-        environment.sources.filter { source in
-            if source.kind != .taiyaku {
-                return true
-            }
-            return environment.taiyakuLibraries(for: source.id).isEmpty
-        }
+    private func opdsSectionExpandedBinding(for sourceID: String) -> Binding<Bool> {
+        Binding(
+            get: { environment.isOPDSSidebarSectionExpanded(for: sourceID) },
+            set: { environment.setOPDSSidebarSectionExpanded($0, for: sourceID) }
+        )
     }
 
     private var splitViewShell: some View {
-        let groupedTaiyaku = taiyakuSourcesWithLibraries
-        let remainingSources = otherSources
+        let layout = sidebarLayout
 
         return NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: sidebarSelectionBinding) {
-                if groupedTaiyaku.count == 1 && remainingSources.isEmpty {
+                if layout.mergesSingleTaiyakuSectionIntoRoot {
                     Section(BrowseLabelFormatter.sidebarHeading) {
                         allLibrariesRow
-                        ForEach(groupedTaiyaku[0].libraries) { library in
+                        ForEach(layout.taiyakuSections[0].libraries) { library in
                             taiyakuLibraryRow(
-                                sourceID: groupedTaiyaku[0].source.id,
+                                sourceID: layout.taiyakuSections[0].source.id,
                                 library: library
                             )
                         }
@@ -10187,7 +10381,7 @@ public struct RootNavigationView: View {
                         allLibrariesRow
                     }
 
-                    ForEach(groupedTaiyaku, id: \.source.id) { entry in
+                    ForEach(layout.taiyakuSections) { entry in
                         Section(entry.source.name) {
                             ForEach(entry.libraries) { library in
                                 taiyakuLibraryRow(
@@ -10198,9 +10392,24 @@ public struct RootNavigationView: View {
                         }
                     }
 
-                    if !remainingSources.isEmpty {
+                    ForEach(layout.opdsSections) { entry in
+                        Section(
+                            entry.source.name,
+                            isExpanded: opdsSectionExpandedBinding(for: entry.source.id)
+                        ) {
+                            opdsAllInSourceRow(source: entry.source, title: entry.allRowTitle)
+                            ForEach(entry.libraries) { library in
+                                opdsLibraryRow(
+                                    sourceID: entry.source.id,
+                                    library: library
+                                )
+                            }
+                        }
+                    }
+
+                    if !layout.otherSources.isEmpty {
                         Section("Other Sources") {
-                            ForEach(remainingSources) { source in
+                            ForEach(layout.otherSources) { source in
                                 otherSourceRow(source)
                             }
                         }
@@ -10240,6 +10449,26 @@ public struct RootNavigationView: View {
         NavigationLink(
             value: SidebarDestination.library(
                 .taiyakuLibrary(sourceID: sourceID, libraryID: library.id)
+            )
+        ) {
+            Label(library.name, systemImage: "tray.full")
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func opdsAllInSourceRow(source: Source, title: String) -> some View {
+        NavigationLink(value: SidebarDestination.library(.source(sourceID: source.id))) {
+            Label(title, systemImage: Self.sidebarIcon(for: .opds))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func opdsLibraryRow(sourceID: String, library: OPDSLibrary) -> some View {
+        NavigationLink(
+            value: SidebarDestination.library(
+                .opdsLibrary(sourceID: sourceID, libraryID: library.id)
             )
         ) {
             Label(library.name, systemImage: "tray.full")
