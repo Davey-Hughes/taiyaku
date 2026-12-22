@@ -61,6 +61,21 @@ export function frameOf(
 }
 
 /**
+ * Whether the image drawing `url` carries `PageView`'s `data-lined-up`.
+ *
+ * Found as `frameOf` finds it, by URL suffix and the first match, so the two
+ * readings are of the same image.
+ */
+export function linedUp(
+  images: Iterable<{ src: string; hasAttribute(name: string): boolean }>,
+  url: string,
+): boolean {
+  for (const image of images)
+    if (image.src.endsWith(url)) return image.hasAttribute('data-lined-up')
+  return false
+}
+
+/**
  * What the page area is drawing — the page holding the slot the reader is
  * standing on, which of the group's cells draws it, and which half of it the
  * slot actually names.
@@ -82,6 +97,8 @@ export interface CarriedSwap {
   from: Drawn
   /** The edition being **left** — what tells a no-op digit from a real swap. */
   edition: string
+  /** The outgoing art sat where the read page's art is drawn. */
+  lined: boolean
 }
 
 /**
@@ -100,11 +117,13 @@ export function carrySwap(
   frame: Frame | undefined,
   leaving: string | undefined,
   enabled: boolean,
+  lined: boolean,
 ): CarriedSwap | undefined {
   if (!enabled || !drawn || !leaving || !frame) return undefined
   return {
     from: { frame, cell: drawn.cell, half: drawn.half, hug: drawn.hug },
     edition: leaving,
+    lined,
   }
 }
 
@@ -112,9 +131,10 @@ export function carrySwap(
  * What a carried swap should do, asked once when it is recorded and again on
  * every `load` the page area hears until one of the answers is final.
  *
- * **Four kinds, not three.** `apply`/`wait`/`drop` conflates two pairs of
- * distinct cases, and one of those conflations introduces a defect — see
- * `done` below, which is the one that does.
+ * **Five kinds.** `apply`, `wait` and `drop` alone would conflate two pairs
+ * of distinct cases, and one of those conflations is a defect — see `done`
+ * below. `keep` is page matching's: both pages are drawn lined up, so the
+ * view needs no mapping.
  */
 export type SwapStep =
   | {
@@ -165,6 +185,16 @@ export type SwapStep =
    * decodes, which is the hardest state in this reader to reach by hand.
    */
   | { kind: 'done' }
+  /**
+   * Both pages' art sits where the read page's art is drawn (`carried.lined`
+   * and `lined`), so the view already shows the same art on the incoming
+   * page. **Clear the carry and leave the view alone**: mapping it through the
+   * two frames would move it off that art. Answered only after both waits,
+   * once the incoming page is drawn with the correction it keeps, and never
+   * for `mapKind: 'reset'`: a reader who chose to see the whole page on a
+   * swap still does.
+   */
+  | { kind: 'keep' }
 
 /**
  * `stillCurrent` is "the carry this call is about is still the one held" read
@@ -186,11 +216,13 @@ export function swapStep(
   box: { width: number; height: number } | undefined,
   viewing: string | undefined,
   mapKind: MapKind,
+  lined: boolean,
 ): SwapStep {
   if (!stillCurrent) return { kind: 'done' }
   if (!box || !to || viewing === carried.edition) return { kind: 'drop' }
   if (!frame) return { kind: 'wait', why: 'undecoded' }
   if (box.width <= 0 || box.height <= 0) return { kind: 'wait', why: 'no-box' }
+  if (carried.lined && lined && mapKind !== 'reset') return { kind: 'keep' }
   return {
     kind: 'apply',
     from: carried.from,

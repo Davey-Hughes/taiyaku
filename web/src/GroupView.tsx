@@ -3,6 +3,7 @@ import type { Cohort } from './cohort'
 import type { DecodeQueue } from './decode'
 import type { Direction } from './modules/direction'
 import { seamStyle, type ArtworkHug, type FitPrefs } from './modules/fit'
+import type { PageMatch } from './pageMatch/draw'
 import { type Cells, cellsFor, type Group, type Mode } from './pairing'
 import { PageView } from './PageView'
 
@@ -46,6 +47,12 @@ export interface GroupViewProps {
   fit: FitPrefs
   /** `PageView.onShown`, by cell, for whatever follows what is on screen. */
   onShown: (cell: 'first' | 'second', src: string | undefined) => void
+  /**
+   * The read page the one slot's page is lined up with (`PageView`'s
+   * `match`). The two-page branch takes none: page matching draws only One
+   * page and Compare editions.
+   */
+  match?: PageMatch
 }
 
 /** How a group's two cells stand: which is wide or hidden, and the edge each page is pulled to. */
@@ -75,7 +82,11 @@ interface Drawn {
   layout?: Layout
 }
 
-export function GroupView({ mode, ...props }: GroupViewProps): ReactElement {
+export function GroupView({
+  mode,
+  match,
+  ...props
+}: GroupViewProps): ReactElement {
   if (mode !== 'two') {
     const {
       group,
@@ -106,6 +117,7 @@ export function GroupView({ mode, ...props }: GroupViewProps): ReactElement {
         decodeQueue={decodeQueue}
         cohort={cohort}
         fit={fit}
+        match={match}
       />
     )
   }
@@ -130,7 +142,7 @@ function TwoCells({
   cohort,
   fit,
   onShown,
-}: Omit<GroupViewProps, 'mode'>): ReactElement {
+}: Omit<GroupViewProps, 'mode' | 'match'>): ReactElement {
   // Two fixed cells, always both present, whether `group` is an ordinary
   // pair, a joined spread, or a solo slot with no partner — see
   // `pairing.ts`'s `cellsFor` doc for the full mechanism. Branching the same

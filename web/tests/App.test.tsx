@@ -2245,8 +2245,22 @@ describe('the reader keys', () => {
     expect(panel?.textContent).toContain(
       'This work has two editions, so there is no third edition to borrow a page from.',
     )
+    // Prefetch is on, so Page matching has nothing to explain.
+    expect(panel?.textContent).not.toContain('Needs Prefetch')
     press('s')
     expect(dialog(host, 'Settings')).toBeNull()
+  })
+
+  it('the settings panel says Page matching needs Prefetch while Prefetch is off', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.prefetch',
+      JSON.stringify({ enabled: false }),
+    )
+    const host = await open()
+    press('s')
+    expect(dialog(host, 'Settings')?.textContent).toContain(
+      'Needs Prefetch, which is off, so both editions are drawn as they are.',
+    )
   })
 
   it('C opens the credits panel', async () => {

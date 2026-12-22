@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { registry } from '../../src/modules/registry'
 
 describe('registry', () => {
-  it('registers all fourteen modules this build ships, in the order they are declared', () => {
+  it('registers all fifteen modules this build ships, in the order they are declared', () => {
     expect(registry.ids).toEqual([
       'fullscreen',
       'direction',
@@ -18,6 +18,7 @@ describe('registry', () => {
       'help',
       'layout',
       'borrow',
+      'page-match',
     ])
   })
 

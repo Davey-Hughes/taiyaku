@@ -227,6 +227,12 @@ export default defineConfig(({ isSsrBuild }) => ({
         'src/label.tsx',
         // Exercised as a standalone Node process by renderWorker.test.ts.
         'src/renderWorker.ts',
+        // Runs inside a Web Worker, which neither the node nor the jsdom
+        // project can start; `load.browser.test.tsx` drives it.
+        'src/pageMatch/worker.ts',
+        // Loads images and starts the worker, which only a browser does; the
+        // same test drives it.
+        'src/pageMatch/load.ts',
       ],
       reporter: ['text', 'json-summary'],
       // **Set at the end, at what was achieved, minus two points.** Not chosen

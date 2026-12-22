@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   carrySwap,
   frameOf,
+  linedUp,
   swapStep,
   type CarriedSwap,
   type DrawnPage,
@@ -29,7 +30,7 @@ const from: Drawn = {
   hug: 'right-edge',
 }
 
-const carried: CarriedSwap = { from, edition: 'raw' }
+const carried: CarriedSwap = { from, edition: 'raw', lined: false }
 const box = { width: 1400, height: 700 }
 
 describe('frameOf', () => {
@@ -67,7 +68,7 @@ describe('frameOf', () => {
 
 describe('carrySwap', () => {
   it('carries the frame, the cell, the half and the hug', () => {
-    expect(carrySwap(drawn, { w: 800, h: 1200 }, 'raw', true)).toEqual({
+    expect(carrySwap(drawn, { w: 800, h: 1200 }, 'raw', true, false)).toEqual({
       from: {
         frame: { w: 800, h: 1200 },
         cell: 'first',
@@ -75,6 +76,7 @@ describe('carrySwap', () => {
         hug: 'right-edge',
       },
       edition: 'raw',
+      lined: false,
     })
   })
 
@@ -83,7 +85,7 @@ describe('carrySwap', () => {
   // rect where a centred page would have been.
   it('carries a centred hug as faithfully as a hugged one', () => {
     const centred: DrawnPage = { url: '/p/1', cell: 'only', hug: 'centre' }
-    const swap = carrySwap(centred, { w: 1, h: 2 }, 'en', true)
+    const swap = carrySwap(centred, { w: 1, h: 2 }, 'en', true, false)
     expect(swap?.from.hug).toBe('centre')
     expect(swap?.from.half).toBeUndefined()
   })
@@ -91,21 +93,53 @@ describe('carrySwap', () => {
   // Each of these is a state the view is simply left alone in, which is the
   // design's §9 answer reached four different ways.
   it('carries nothing while the module is off', () => {
-    expect(carrySwap(drawn, { w: 8, h: 1 }, 'raw', false)).toBeUndefined()
+    expect(
+      carrySwap(drawn, { w: 8, h: 1 }, 'raw', false, false),
+    ).toBeUndefined()
   })
 
   it('carries nothing with no page drawn — scroll mode, or a gap', () => {
-    expect(carrySwap(undefined, { w: 8, h: 1 }, 'raw', true)).toBeUndefined()
+    expect(
+      carrySwap(undefined, { w: 8, h: 1 }, 'raw', true, false),
+    ).toBeUndefined()
   })
 
   it('carries nothing with no edition being left', () => {
-    expect(carrySwap(drawn, { w: 8, h: 1 }, undefined, true)).toBeUndefined()
+    expect(
+      carrySwap(drawn, { w: 8, h: 1 }, undefined, true, false),
+    ).toBeUndefined()
   })
 
   // A swap pressed faster than a page decodes: there is nothing to measure,
   // so nothing is carried and the view stays where it was.
   it('carries nothing when the outgoing page has no frame', () => {
-    expect(carrySwap(drawn, undefined, 'raw', true)).toBeUndefined()
+    expect(carrySwap(drawn, undefined, 'raw', true, false)).toBeUndefined()
+  })
+
+  // What `swapStep` asks of the outgoing page once it is gone from screen.
+  it('records whether the outgoing page was lined up', () => {
+    const frame = { w: 800, h: 1200 }
+    expect(carrySwap(drawn, frame, 'raw', true, true)?.lined).toBe(true)
+    expect(carrySwap(drawn, frame, 'raw', true, false)?.lined).toBe(false)
+  })
+})
+
+describe('linedUp', () => {
+  const image = (src: string, lined: boolean) => ({
+    src,
+    hasAttribute: (name: string) => lined && name === 'data-lined-up',
+  })
+
+  // By URL suffix and the first match, as `frameOf` finds the same image.
+  it('reads the mark on the image drawing the page', () => {
+    const images = [
+      image('http://host/pages/3', true),
+      image('http://host/pages/4', false),
+      image('http://host/pages/4', true),
+    ]
+    expect(linedUp(images, '/pages/4')).toBe(false)
+    expect(linedUp(images, '/pages/3')).toBe(true)
+    expect(linedUp(images, '/pages/5')).toBe(false)
   })
 })
 
@@ -119,7 +153,16 @@ describe('swapStep', () => {
   const frame = { w: 600, h: 900 }
 
   it('applies, handing mapView both drawn pages and the area aspect', () => {
-    const step = swapStep(carried, true, to, frame, box, 'en', 'pillarbox')
+    const step = swapStep(
+      carried,
+      true,
+      to,
+      frame,
+      box,
+      'en',
+      'pillarbox',
+      false,
+    )
     expect(step).toEqual({
       kind: 'apply',
       from,
@@ -130,7 +173,7 @@ describe('swapStep', () => {
   })
 
   it('passes the map kind straight through rather than deciding it', () => {
-    const step = swapStep(carried, true, to, frame, box, 'en', 'reset')
+    const step = swapStep(carried, true, to, frame, box, 'en', 'reset', false)
     expect(step.kind === 'apply' && step.mapKind).toBe('reset')
   })
 
@@ -139,7 +182,9 @@ describe('swapStep', () => {
   // listener, and clearing the carry here would throw its measurement away and
   // leave the view where it was — the displacement this module prevents.
   it('is done, not dropped, once a newer swap has replaced this one', () => {
-    expect(swapStep(carried, false, to, frame, box, 'en', 'reset')).toEqual({
+    expect(
+      swapStep(carried, false, to, frame, box, 'en', 'reset', false),
+    ).toEqual({
       kind: 'done',
     })
   })
@@ -149,7 +194,16 @@ describe('swapStep', () => {
   // `wait` that keeps the old listener alive.
   it('is done whatever else is missing', () => {
     expect(
-      swapStep(carried, false, undefined, undefined, undefined, 'raw', 'reset'),
+      swapStep(
+        carried,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        'raw',
+        'reset',
+        false,
+      ),
     ).toEqual({ kind: 'done' })
   })
 
@@ -158,7 +212,16 @@ describe('swapStep', () => {
   // a no-op swap from a real one.
   it('drops a swap that changed nothing', () => {
     expect(
-      swapStep(carried, true, to, frame, box, carried.edition, 'pillarbox'),
+      swapStep(
+        carried,
+        true,
+        to,
+        frame,
+        box,
+        carried.edition,
+        'pillarbox',
+        false,
+      ),
     ).toEqual({ kind: 'drop' })
   })
 
@@ -166,13 +229,13 @@ describe('swapStep', () => {
   // drawn page to carry the view onto.
   it('drops when nothing is drawn to land on', () => {
     expect(
-      swapStep(carried, true, undefined, frame, box, 'en', 'pillarbox'),
+      swapStep(carried, true, undefined, frame, box, 'en', 'pillarbox', false),
     ).toEqual({ kind: 'drop' })
   })
 
   it('drops when there is no page area to measure at all', () => {
     expect(
-      swapStep(carried, true, to, frame, undefined, 'en', 'pillarbox'),
+      swapStep(carried, true, to, frame, undefined, 'en', 'pillarbox', false),
     ).toEqual({ kind: 'drop' })
   })
 
@@ -180,7 +243,7 @@ describe('swapStep', () => {
   // attached at all.
   it('waits, undecoded, for a page on screen that has not decoded', () => {
     expect(
-      swapStep(carried, true, to, undefined, box, 'en', 'pillarbox'),
+      swapStep(carried, true, to, undefined, box, 'en', 'pillarbox', false),
     ).toEqual({ kind: 'wait', why: 'undecoded' })
   })
 
@@ -193,7 +256,7 @@ describe('swapStep', () => {
       { width: 1400, height: 0 },
     ]) {
       expect(
-        swapStep(carried, true, to, frame, empty, 'en', 'pillarbox'),
+        swapStep(carried, true, to, frame, empty, 'en', 'pillarbox', false),
       ).toEqual({ kind: 'wait', why: 'no-box' })
     }
   })
@@ -202,7 +265,61 @@ describe('swapStep', () => {
   // to win — otherwise a swap onto a gap would hold a listener open forever.
   it('drops rather than waits where both would apply', () => {
     expect(
-      swapStep(carried, true, undefined, undefined, box, 'en', 'pillarbox'),
+      swapStep(
+        carried,
+        true,
+        undefined,
+        undefined,
+        box,
+        'en',
+        'pillarbox',
+        false,
+      ),
     ).toEqual({ kind: 'drop' })
+  })
+
+  // Page matching. Both pages' art sits where the read page's art is, so the
+  // view already shows the same art on the incoming page.
+  const lined: CarriedSwap = { ...carried, lined: true }
+
+  it('a swap between two lined-up pages keeps the view', () => {
+    expect(
+      swapStep(lined, true, to, frame, box, 'en', 'pillarbox', true),
+    ).toEqual({ kind: 'keep' })
+  })
+
+  // One page drawn as it is: its art is where its own frame puts it, which
+  // only mapping through the two frames follows.
+  it('a swap onto a page drawn as it is still maps the view', () => {
+    for (const [outgoing, incoming] of [
+      [lined, false],
+      [carried, true],
+    ] as const) {
+      expect(
+        swapStep(outgoing, true, to, frame, box, 'en', 'pillarbox', incoming)
+          .kind,
+      ).toBe('apply')
+    }
+  })
+
+  // Until the incoming page decodes it is not on screen with the correction
+  // it keeps, so the view is not settled on it yet.
+  it('keep waits for the incoming page to decode', () => {
+    expect(
+      swapStep(lined, true, to, undefined, box, 'en', 'pillarbox', true),
+    ).toEqual({ kind: 'wait', why: 'undecoded' })
+  })
+
+  it('a swap replaced while it waited is still done', () => {
+    expect(
+      swapStep(lined, false, to, frame, box, 'en', 'pillarbox', true),
+    ).toEqual({ kind: 'done' })
+  })
+
+  // Zoom's "On swap: reset" is the reader's own choice, and a lined-up page
+  // does not overrule it.
+  it('a reader who chose reset still resets on a lined-up flip', () => {
+    const step = swapStep(lined, true, to, frame, box, 'en', 'reset', true)
+    expect(step.kind === 'apply' && step.mapKind).toBe('reset')
   })
 })
