@@ -41,9 +41,9 @@ use rescore::Tables;
 
 mod choose;
 pub(in crate::match_experiment) mod freeze;
-mod held_out;
+pub(in crate::match_experiment) mod held_out;
 mod lines;
-mod rescore;
+pub(in crate::match_experiment) mod rescore;
 mod tests;
 
 /// The first measurement's evidence: `dev/` and `held-out/` each hold a

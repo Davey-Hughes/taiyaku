@@ -45,6 +45,7 @@ pub mod marks;
 pub mod matches;
 pub mod migrate;
 mod next_volume;
+pub mod pack_cut;
 /// What a proposed rule list would do to the whole library, without doing it.
 /// See `docs/superpowers/specs/2026-09-02-library-configuration-build-design.md`,
 /// §2.

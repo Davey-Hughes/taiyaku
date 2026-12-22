@@ -45122,3 +45122,285 @@ The administrator's library page and Account → Libraries, at 1280×800 and at
 rule closed it. The Account page listed both groups with their libraries in
 the saved order. Nothing looked wrong. At 390 the tapped rule keeps its 2px
 hover weight, as a tapped sidebar link keeps its underline: `shell.css`'s hover rules have no `(hover: hover)` guard.
+
+## Content matching pack cuts, part A: the seam finder (2026-12-20)
+
+The seam finder (`docs/superpowers/specs/2026-11-22-content-matching-pack-cuts-design.md`,
+§4) run on the dev packs, with the prediction committed first
+(`match_experiment/pack_test/dev_prediction.json`). 28 of the 29 dev packs take
+part in the scanned store: `Raw/[Oshi no Ko]/Oshinoko v06-07s fix` is filed by
+name as a spare copy of `v06-07`, so it is no member. The evidence is in the
+task's state directory, `content-packs/evidence/part-a`: the logs under `logs/`,
+each run's tables under `dev/run-<n>/`. The commits they ran at are not cited here,
+since the squash merge drops them.
+
+| Run | Log | Cut | Whole | Pieces | Predicted pieces not found |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `pack-dev-1.log` | 27 | 1 | 153 | 1 |
+| 2 | `pack-dev-2.log` | 24 | 4 | 124 | 30 |
+| 3 | `pack-dev-3.log` | 27 | 1 | 154 | 0 |
+| 4 | `pack-dev-4.log` | 27 | 1 | 154 | 0 |
+
+Run 4 stands for the finder as it is: the fourth change below left every table the
+same. Every pack's outcome is the predicted one, and each of the 154 pieces pairs
+with a predicted piece and with a part of the truth. The finder changed three times,
+in the three rounds the plan allows, and once more after the code review ("What the
+dev packs leave open"). Each change has a unit test that fails without it.
+
+### The three finder changes
+
+1. **Run 1 missed v21's second copy in Kaguya `v21-22`** (pages 847 to 1058). The
+   re-look guard was not the cause: 849 slots were left against the volume's 208.
+   A run opened a new copy where its implied start lay half the candidate's slots
+   after the run before it. Single pages paired by chance inside v22 stepped from
+   637 to 849, where the copy begins, by less than half a volume each time, so one
+   window held both and scored 0.466. The distance is now measured from the copy's
+   first run (`stray_pages_before_a_volume_do_not_join_its_copy`).
+2. **Run 2 found that copy and kept three packs whole** that run 1 had cut:
+   `v01-10b`, `v13-16` and `v17-20`. The first change made more windows, each about
+   a volume long, and every one was scored. Over so short a window the solver
+   would rather pair two unlike pages than leave both out, so an unrelated volume
+   can clear the bar: six chance stretches did, the highest v06 over v10's pages at
+   0.612. Run 3 scored only a copy holding at least half of the look's pairs
+   (`scattered_pages_make_no_copy`).
+3. **Half was too much to ask.** Run 3 lost seven true stretches of run 2, of C
+   0.92 to 0.995, raw volumes against the colour packs `v07-19` and `v11-19`. No
+   piece was lost, since another file of each volume gave its stretch. On fixtures
+   the rule lost a volume printed three times, and made a stretch of a part printed
+   again beside its whole copy. Now the copy with more pairs than any other is
+   always scored, and any other from a quarter of the pairs. §4 gives the quarter:
+   of a volume printed n times some copy holds at least one in n of the pairs, so
+   it reaches four printings. Run 4 finds all seven again, one of them seven pages
+   shorter, and loses none of run 3's
+   (`a_volume_printed_three_times_gives_three_stretches`,
+   `copies_tied_at_a_quarter_of_the_pairs_are_scored`,
+   `the_copy_with_the_most_pairs_is_scored_whatever_its_share`,
+   `a_reprinted_part_holding_the_most_pairs_is_no_stretch`).
+
+### The copy split (half the candidate's slots)
+
+Measured from run 4's looks, logged by `dev/run-4/look-log.patch`
+(`pack-dev-4-looks.log`; its four tables equal run 4's). 828 looks: 111 with one
+copy, 717 with several. Of those, 698 had a copy to score, and 212 of them gave a
+stretch at the bar, eight from a copy holding under half of the pairs. The
+distances below are over the 26 packs whose slots are their pages one to one, with
+the truth saying which copy a run is in.
+
+- Inside one true copy, the long runs' implied starts lie at most 4 slots from the
+  first long run's (0.016 of the candidate, 67 runs).
+- Between two true copies, the first long runs lie at least 210 slots apart (0.995
+  of the candidate, five pairs).
+- No long run comes near half from either side, so the value stands.
+- Runs under four slots do step past half inside one copy's pages: 24 of 481, in
+  seven pairings of a pack and a file, up to 0.744 of the candidate (raw v08 against
+  colour `v07-19`). They are not counted as a finder fault: they are pages paired by
+  chance, and every piece of run 4 is still right.
+
+### Against the prediction
+
+- **Outcomes.** None differs. `Oshinoko v04-05` stays whole as predicted: no
+  stretch of 5 reaches the bar, best C 0.183. Its v05 is 99 two-page spreads, and
+  none of the three v05 files the lookup offers it is Oshi no Ko's own, though the
+  library holds two.
+- **Seams.** 127 seams were measured. The other 27 pieces open their pack, and the
+  first piece opens at page 0 wherever its stretch does, so they say nothing of the
+  finder. Of the 127, 29 open on their part's first page and 98 later: 44 by one
+  page, 28 by two, 26 by three. None opens early. A stretch begins at its first long
+  run, so the pages skipped are in none. In the two parts looked at (v09 in colour
+  `v07-19`, v14 in `v13-16`) they are the cover, a blank page or a second cover, and
+  a notice, and the piece opens on the title page.
+- **Gaps.** One gap is longer than 10 pages: pages 0 to 98 of `Oshinoko v04-05`, the
+  v05 spreads above. The next longest is 10, the end of v27 and the opening of v28
+  in `v27-28`.
+
+### The tolerance
+
+**T = 3 pages**, the largest distance between a piece's first page and its part's
+in run 4 (`dev/run-4/offsets.tsv`). 26 of the 127 measured seams set it, in eight
+Kaguya packs, v14 in `v13-16` among them (213 against 210). No piece was left out.
+At T all 154 pieces are right, with none of a wrong volume.
+
+### What the dev packs leave open
+
+- **Chance at a volume's length.** `PACK_BAR` was frozen on volumes scored against
+  whole packs, so how often an unrelated volume clears it over a span about a
+  volume long is unmeasured. Over the same 26 packs, run 4 scored 673 spans of
+  at most two volumes that lack the candidate's volume, against 111 in run 3. None
+  reached the bar. The highest, v18 over v17's first
+  copy in `v17-20`, came to 0.481, 0.015 under it, and the highest window to 0.391.
+  The lowest stretch counted was 0.902.
+- **What a chance stretch would do.** Most often it keeps a pack whole, since it
+  overlaps another volume's stretch or has a number outside the range. It can also
+  cut a pack wrongly: `cut` refuses only those two and a missing number, so a chance
+  stretch of a volume in the range, over pages that no true stretch covers, becomes a
+  piece. Run 2 came close. In `v17-20` it had v18 at the bar over v17's second and
+  third copies, at 0.532 (pages 1103 to 1308) and 0.500 (1314 to 1518). Only v17's own
+  stretches there made that an overlap. Had they been missed, v17's first copy
+  would still have met the range, and the pack would have been cut with two false
+  pieces of v18.
+- **A late seam leaves the cover behind.** A piece that opens one to three pages
+  late gives its volume's first pages, the cover among them in the two looked at, to
+  the piece before it. §4's option of moving a seam back to a subdirectory boundary
+  inside the gap would put them right in these packs.
+- **Part of a volume at a pack's edge.** A copy's window stops where the pack does,
+  and C counts the shorter side, so a short window could hold a part of a volume and
+  score it as the whole. On a fixture ending in 48 of v2's 120 pages, with one more
+  of its pages among 120 of no volume, the whole look gave v2 a C of 0.4 and the
+  window 0.98, and v2 was cut from there with the 120 pages left in v1's piece. A
+  window under half the volume is now left out
+  (`part_of_a_volume_at_the_packs_end_cuts_no_piece`), the fourth change to the
+  finder. The dev packs run again after it gave run 4's four tables exactly, and T
+  stays 3 pages. A window of half the volume or more is still scored by its own
+  length, so a part that long can count as its volume with a C over the volume as
+  low as 0.25, half the bar. No dev look tested it: the shortest window run 4 scored
+  was 0.98 of its volume.
+- **Extras.** No dev pack has a part of extras or loose pages: the smallest of the
+  158 parts is 99 pages. A piece is held to the part it shares most pages with, so
+  one that opens on a leading extras part of its volume's number is judged late by
+  that part's length
+  (`a_leading_extras_part_of_a_volumes_number_fails_its_piece`).
+
+### Pre-registered before the held-out run
+
+Written and committed before the finder has seen any of Kobayashi's seven packs, with
+`held_out_prediction.json`, which carries each pack's truth, predicted pieces and
+reasons. The owner set three conditions (2026-12-20):
+
+1. No one on the lane opens the rows already recorded for the seven packs.
+2. The prediction comes only from the directory listing and the file counts, and its
+   commit lists the files that already hold the packs' figures.
+3. The finder runs on the packs once, with no change after.
+
+| Pack | Pages | Predicted | Volumes and the page each opens on |
+| --- | --- | --- | --- |
+| `v01-03` | 436 | cut | 1 at 0, 2 at 146, 3 at 290 |
+| `v04-06` | 436 | cut | 4 at 0, 5 at 144, 6 at 290 |
+| `v07-09` | 455 | cut | 7 at 0, 8 at 146, 9 at 308 |
+| `v10-11` | 229 | whole | none; its truth has 10 at 0 and 11 at 152 |
+| `v12-13s` | 280 | cut | 12 at 0, 13 at 137 |
+| `v01-07A` | 1023 | cut | 1 at 0, 2 at 145, 3 at 290, 4 at 437, 5 at 582, 6 at 729, 7 at 876 |
+| `v08-14A` | 1076 | cut | 8 at 0, 9 at 163, 10 at 311, 11 at 464, 12 at 617, 13 at 770, 14 at 923 |
+
+Six packs cut into 25 pieces, one whole. Each pack has one subdirectory per volume of
+its range, in order, and no extras. The 14 subdirectories of the two `A` packs put the
+number after the title (`： 1`), which the name parser does not read, so their volumes
+are filled in by hand. No part was split or merged.
+
+**The criterion.** The run passes when every piece of every pack the finder cuts is
+right by `right_pieces` at the frozen tolerance, and the finder cuts at least one of the
+seven packs. A pack kept whole is no failure (the spec's anti-goal accepts a pack left
+whole); each pack's outcome against the predicted one is reported but does not decide
+the run.
+
+**The tolerance** is T = 3 pages, the widest of the 127 seams measured on the dev packs
+("The tolerance" above). 26 of them sit exactly on it, so it has no slack.
+
+**Why `v10-11` is predicted whole.** Its `第11巻w` holds 77 pages, half a volume's, as
+`第05巻w` of the dev pack `Oshinoko v04-05` does. That pack's v05 images are the single
+raw v05's, byte for byte, and the lookup still did not offer it that file. Both are
+spreads letterboxed to 1920 by 1080. A file's border is the median over its sampled
+pages, so the single volume loses its bars (1520 by 1080) and the pack, sampled mostly
+on v04's pages, keeps them. The left halves of the same image then lie a median of 125
+bits of 256 apart, which is chance. In `v10-11`, 8 of the 13 sampled pages are v10's.
+The listing does not say whether v11's spreads are letterboxed. If they are not, the
+pack is cut at page 152.
+
+**How it could miss**, likeliest first:
+
+- A pack wrongly kept whole. None of the 27 dev packs without such a spread volume was,
+  which puts the rate under about 11% a pack (the rule of three).
+- A seam past T, which fails the run. Where a volume is matched by one file only,
+  nothing covers a late stretch: 12 of the 269 dev stretches opened 4 to 17 pages late
+  on their own.
+- A pack cut wrongly, by a chance stretch ("What the dev packs leave open").
+
+**The files that already held these packs' figures** are listed in the prediction's
+`exposed`, all but one by path: this file, `chapter_test/`, and the evidence of PR 1, the
+chapters test, the O767 prints, the O776 print fix, 5b, 5c, 5e-1, 5e-2, the copies PR
+and O679. They were found by name, and no agent on the lane reported seeing a figure.
+Two searched this file for headings and saw one that names the series; neither wrote the
+prediction. Its writer read the pre-check, which gives no figure but says which packs
+earlier runs name: `v10-11` is absent from two of them. The reasons above do not use
+that. Its writer also read this section of this file, up to its own part, which holds
+no figure of the seven packs.
+
+**Corrected before the run.** The prediction's reason for `v12-13s` says that v13's
+subdirectory opens with four pages numbered apart. They are its last four: the server
+sorts `_01` to `_04` after `0139`. The truth, 13 at page 137, is right, and the run is
+judged by the truth, not by the reasons. The reason was left as it is, since the run
+refuses a prediction with a second commit.
+
+### The held-out run (2026-12-22)
+
+**PASS.** The finder ran once on the seven packs. It cut four of them, and all 19
+pieces are right at T = 3 pages. It kept three whole, two of them against the
+prediction. The run's files are in `content-packs/evidence/part-a/held-out/`, and its
+output is `logs/pack-held-out.log` beside it.
+
+| Pack | Predicted | Result | Pieces against the prediction |
+| --- | --- | --- | --- |
+| `v01-03` | cut | whole: no stretch of 2 at the bar, best C 0.086 | none of 3 |
+| `v04-06` | cut | whole: no stretch of 6 at the bar, best C 0.264 | none of 3 |
+| `v07-09` | cut | cut | 3 right, each on its predicted page |
+| `v10-11` | whole | whole: no stretch of 11 at the bar, best C none | none, as predicted |
+| `v12-13s` | cut | cut | 2 right, each on its predicted page |
+| `v01-07A` | cut | cut | 7 right; 3 opens at 291, not 290, and 4 at 439, not 437 |
+| `v08-14A` | cut | cut | 7 right; 11 opens at 466, not 464, and 13 at 771, not 770 |
+
+- **Seams.** Four of the 19 pieces open their pack, which says nothing of the finder. Of
+  the other 15, 11 open on their part's first page, two a page late and two two pages
+  late. The two latest, v04 and v11, are where the English volume alone gave a stretch.
+  No seam reached T, so the run does not test it.
+- **`v01-03` and `v04-06`, kept whole against the prediction.** In each, the other two
+  volumes have a stretch at C 1.000 and one number has none: 2 in the first, 6 in the
+  second. The best C the report names for it is another series' volume of that number.
+  The series' own raw volume was offered too and scored 0, with no long run
+  (`stretches.tsv`), and its English volume was not offered. The same two raw files
+  scored 0.993 and 1.000 in `v01-07A`. The run does not say why they fail here, and
+  no one has looked for the cause.
+- **`v10-11`, whole as predicted.** The lookup offered no file of v11, so there was
+  none to score. That fits the prediction's reason, its letterboxed spreads, but does
+  not test it.
+
+**What the pass shows.** Every piece the finder cut was right, and no other series' file
+reached the bar on these packs. The highest was C 0.331, against a bar of 0.496.
+
+**What it does not show.** That a pack will be cut. Three of the seven stayed whole,
+which the criterion allows, and one pack cut would have been enough to pass. Two of the
+six predicted cut stayed whole, where the prediction put that under about 11% a pack.
+All seven are of one series, so they give no rate for a library.
+
+**The order, by times.** The squash merge drops the commits, so these are what is left
+of it. Times are UTC.
+
+| When | What |
+| --- | --- |
+| 2026-12-20 17:44:03 | The last change to the code of the finder or its harness before the run |
+| 2026-12-20 18:48:03 | The prediction committed; no number and no predicted outcome in it changed before the run |
+| 2026-12-20 18:53:54 | The scanned store backed up: 977 members, none of the seven packs |
+| 2026-12-20 18:54:08 to 18:54:10 | The packs' directory copied in beside the dev files |
+| 2026-12-20 18:56:06 to 18:56:11 | The directory scanned |
+| 2026-12-20 18:56:27 to 18:56:52 | Its files' prints stored, every one whole |
+| 2026-12-21 12:19 | 41 strings in the prediction, 34 different names, and a pack's name in the harness's tests put into the repository's aliases |
+| 2026-12-22 12:16:08 to 12:16:10 | The run: `run.txt`'s stamp, and the end its script logged |
+
+The run recorded the sha256 of the prediction as it read it,
+`f35f0299bbba7933f638c997dddd9c51515fee3743debb25e48b2fb3534a4ddc`. That is the digest
+neither of the file as first committed nor of `held_out_prediction.json` as it stands:
+
+- Before the run, 41 strings in it were put into the repository's aliases: the committed
+  paths use aliases for some names. They hold 34 different names, the paths of the 7
+  packs, each in its truth and in its prediction, and the names of their 27 parts.
+- After the run, one entry of `exposed` was reworded and the names of 14 parts were
+  shortened.
+
+Neither changed a number or a predicted outcome. The run read a copy of the store whose
+file paths carry the names the prediction uses, and nothing else in the copy differs.
+
+**Exposure, corrected.** The message of the prediction's commit says that none of the
+files in `exposed` was opened to write it. Its writer had read this section of this
+file, up to the prediction's own part, which holds no figure of the seven packs. After
+that commit, the agent that prepared the store saw which files the server had joined,
+and others saw figures of the series in other work. None of them saw a pack's score or
+stretch. After that commit the finder did not change, nor did any number or predicted
+outcome in the prediction.

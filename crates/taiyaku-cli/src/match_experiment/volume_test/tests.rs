@@ -782,6 +782,22 @@ fn the_server_bar_is_the_frozen_bar() {
     );
 }
 
+/// The seam finder counts a stretch from the bar frozen for the print's pack
+/// line: `matches::PACK_BAR` and `print_test/bars.json`'s `pack` line state
+/// one figure, so neither moves alone.
+#[test]
+fn the_server_pack_bar_is_the_frozen_bar() {
+    let (server, bar) = (
+        taiyaku_library::matches::PACK_BAR,
+        frozen_print().bar("pack"),
+    );
+    assert_eq!(
+        server.to_bits(),
+        bar.to_bits(),
+        "matches::PACK_BAR is {server}, the pack line's bar {bar}"
+    );
+}
+
 /// `bar.json` does not exist until the freeze, so the check above is shown
 /// to catch each broken sum here.
 #[test]

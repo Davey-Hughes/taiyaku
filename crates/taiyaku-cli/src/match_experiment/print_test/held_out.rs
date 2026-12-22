@@ -1027,7 +1027,7 @@ fn run_exists(file: &Path) -> String {
 
 /// A refusal in preflight may be corrected. Once reserved, even a run that
 /// stops before writing its scores may already have seen pages.
-fn reserve(out: &Path, header: &str) -> Result<(), String> {
+pub(in crate::match_experiment) fn reserve(out: &Path, header: &str) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let file = out.join(RUN_FILE);
     let mut reservation = File::create_new(&file).map_err(|e| {

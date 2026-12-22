@@ -48,6 +48,9 @@ mod metadata;
 /// too vague to sit beside `load_works`. The module path says what they load.
 pub mod notes;
 mod opds;
+/// A range pack's lookup and stretch search, public for the CLI's pack
+/// harness.
+pub mod pack_match;
 mod progress;
 mod proposal_apply;
 mod reading_direction;

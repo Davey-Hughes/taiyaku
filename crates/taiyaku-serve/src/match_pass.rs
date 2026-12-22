@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use taiyaku_core::Slot;
-use taiyaku_library::matches::{self, BAR, FLOOR, NewPair, Under};
+use taiyaku_library::matches::{self, BAR, FLOOR, NewPair, Participant, Under};
 use taiyaku_library::progress::Step;
 use taiyaku_library::{chapter_matches, derive, fingerprints, lease};
 
@@ -497,21 +497,14 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
     };
     let mut sets = Vec::with_capacity(taking_part.len());
     for participant in taking_part {
-        let Some(prints) = prints_of(&participant.sha256, &participant.prints) else {
+        let set = (participant.work_id, participant.set_key.clone());
+        let Some((entry, table, pages)) = entry_of(participant) else {
             continue;
         };
-        let Slots { hashes, table } = volume_match::slots(&prints, participant.reading);
         listing.tables.push(table);
-        sets.push((participant.work_id, participant.set_key));
-        listing.pages.push(entries_in(&prints));
-        listing.entries.push(Entry {
-            key: participant.sha256,
-            slots: hashes,
-            libraries: participant.libraries,
-            series: participant.series_id,
-            volume: Some(participant.volume),
-            volume_end: participant.volume_end,
-        });
+        sets.push(set);
+        listing.pages.push(pages);
+        listing.entries.push(entry);
     }
     listing.chapters = chapters::listed(chapters, &listing.entries);
     listing.copies = copies_of(&sets);
@@ -615,6 +608,26 @@ fn forgotten(
         }
     });
     forgot.map_err(|why| say(&why)).is_ok()
+}
+
+/// `participant` as the lookup reads it: its entry, its slot table and the
+/// archive entries it spans ([`entries_in`]); `None`, said, where its prints
+/// do not read ([`prints_of`]). [`listed`] reads each participant with this,
+/// and so does `pack_match::listed`, so the pack harness lists a file as the
+/// pass does.
+pub(crate) fn entry_of(participant: Participant) -> Option<(Entry, Vec<Slot>, u32)> {
+    let prints = prints_of(&participant.sha256, &participant.prints)?;
+    let Slots { hashes, table } = volume_match::slots(&prints, participant.reading);
+    let pages = entries_in(&prints);
+    let entry = Entry {
+        key: participant.sha256,
+        slots: hashes,
+        libraries: participant.libraries,
+        series: participant.series_id,
+        volume: Some(participant.volume),
+        volume_end: participant.volume_end,
+    };
+    Some((entry, table, pages))
 }
 
 /// The pages of `digest`, whose blob is `prints`, or `None`, said, where the

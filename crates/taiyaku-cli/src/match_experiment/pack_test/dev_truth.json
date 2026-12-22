@@ -1,0 +1,1244 @@
+{
+  "stamp": "# draft_pack_truth 2026-12-20T11:11:49Z",
+  "note": "Drafted by draft_pack_truth from the packs' page names alone, then edited by hand by two rules. A part's volume is filled in where its subdirectory's name reads none: in Kaguya v17-20 the two [aQvoo] parts (19, 20) and the last part (20), in v21-22 the [aQvoo] part (21), in Oshinoko v01-03 【推しの子】 1 and 2. A subdirectory that holds one volume twice is split into two parts of its name, at the page where its page names restart, when each half is a volume's worth of pages: in v17-20 第18巻 at 424 and Kaguyasama Kokurasetai Zunousen v17 at 1313, in v21-22 第22巻 at 424.",
+  "packs": [
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v01-06",
+      "range": [
+        1.0,
+        6.0
+      ],
+      "pages": 1278,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 214
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第02巻",
+          "volume": 2.0,
+          "first": 214,
+          "pages": 222
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第03巻",
+          "volume": 3.0,
+          "first": 436,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第04巻",
+          "volume": 4.0,
+          "first": 646,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第05巻",
+          "volume": 5.0,
+          "first": 856,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第06巻",
+          "volume": 6.0,
+          "first": 1068,
+          "pages": 210
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v01-10",
+      "range": [
+        1.0,
+        10.0
+      ],
+      "pages": 2142,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 214
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第02巻",
+          "volume": 2.0,
+          "first": 214,
+          "pages": 222
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第03巻",
+          "volume": 3.0,
+          "first": 436,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第04巻",
+          "volume": 4.0,
+          "first": 646,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第05巻",
+          "volume": 5.0,
+          "first": 856,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第06巻",
+          "volume": 6.0,
+          "first": 1068,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第07巻",
+          "volume": 7.0,
+          "first": 1278,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第08巻",
+          "volume": 8.0,
+          "first": 1488,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第09巻",
+          "volume": 9.0,
+          "first": 1698,
+          "pages": 236
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第10巻",
+          "volume": 10.0,
+          "first": 1934,
+          "pages": 208
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v04-06",
+      "range": [
+        4.0,
+        6.0
+      ],
+      "pages": 629,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第04巻",
+          "volume": 4.0,
+          "first": 0,
+          "pages": 209
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第05巻",
+          "volume": 5.0,
+          "first": 209,
+          "pages": 211
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第06巻",
+          "volume": 6.0,
+          "first": 420,
+          "pages": 209
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v07-19",
+      "range": [
+        7.0,
+        19.0
+      ],
+      "pages": 2794,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第07巻",
+          "volume": 7.0,
+          "first": 0,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第08巻",
+          "volume": 8.0,
+          "first": 210,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第09巻",
+          "volume": 9.0,
+          "first": 420,
+          "pages": 236
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第10巻",
+          "volume": 10.0,
+          "first": 656,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第11巻",
+          "volume": 11.0,
+          "first": 864,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第12巻",
+          "volume": 12.0,
+          "first": 1074,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第13巻",
+          "volume": 13.0,
+          "first": 1282,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第14巻",
+          "volume": 14.0,
+          "first": 1490,
+          "pages": 214
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第15巻",
+          "volume": 15.0,
+          "first": 1704,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第16巻",
+          "volume": 16.0,
+          "first": 1916,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第17巻",
+          "volume": 17.0,
+          "first": 2126,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第18巻",
+          "volume": 18.0,
+          "first": 2334,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第19巻",
+          "volume": 19.0,
+          "first": 2542,
+          "pages": 252
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v11-19",
+      "range": [
+        11.0,
+        19.0
+      ],
+      "pages": 1930,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第11巻",
+          "volume": 11.0,
+          "first": 0,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第12巻",
+          "volume": 12.0,
+          "first": 210,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第13巻",
+          "volume": 13.0,
+          "first": 418,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第14巻",
+          "volume": 14.0,
+          "first": 626,
+          "pages": 214
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第15巻",
+          "volume": 15.0,
+          "first": 840,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第16巻",
+          "volume": 16.0,
+          "first": 1052,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第17巻",
+          "volume": 17.0,
+          "first": 1262,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第18巻",
+          "volume": 18.0,
+          "first": 1470,
+          "pages": 208
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第19巻",
+          "volume": 19.0,
+          "first": 1678,
+          "pages": 252
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01-04",
+      "range": [
+        1.0,
+        4.0
+      ],
+      "pages": 852,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 213
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第02巻",
+          "volume": 2.0,
+          "first": 213,
+          "pages": 221
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第03巻",
+          "volume": 3.0,
+          "first": 434,
+          "pages": 209
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第04巻",
+          "volume": 4.0,
+          "first": 643,
+          "pages": 209
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01-05",
+      "range": [
+        1.0,
+        5.0
+      ],
+      "pages": 1068,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 214
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第02巻",
+          "volume": 2.0,
+          "first": 214,
+          "pages": 222
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第03巻",
+          "volume": 3.0,
+          "first": 436,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第04巻",
+          "volume": 4.0,
+          "first": 646,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第05巻",
+          "volume": 5.0,
+          "first": 856,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01-10b",
+      "range": [
+        1.0,
+        10.0
+      ],
+      "pages": 2148,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 214
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第02巻",
+          "volume": 2.0,
+          "first": 214,
+          "pages": 222
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第03巻",
+          "volume": 3.0,
+          "first": 436,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第04巻",
+          "volume": 4.0,
+          "first": 646,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第05巻",
+          "volume": 5.0,
+          "first": 856,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第06巻",
+          "volume": 6.0,
+          "first": 1068,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第07巻",
+          "volume": 7.0,
+          "first": 1278,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第08巻",
+          "volume": 8.0,
+          "first": 1488,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第09巻",
+          "volume": 9.0,
+          "first": 1700,
+          "pages": 236
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第10巻",
+          "volume": 10.0,
+          "first": 1936,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v05-08",
+      "range": [
+        5.0,
+        8.0
+      ],
+      "pages": 1052,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第05巻",
+          "volume": 5.0,
+          "first": 0,
+          "pages": 211
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第06巻",
+          "volume": 6.0,
+          "first": 211,
+          "pages": 209
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第07巻",
+          "volume": 7.0,
+          "first": 420,
+          "pages": 209
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第08巻 別スキャン",
+          "volume": 8.0,
+          "first": 629,
+          "pages": 211
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第08巻",
+          "volume": 8.0,
+          "first": 840,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v06-10",
+      "range": [
+        6.0,
+        10.0
+      ],
+      "pages": 1080,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第06巻",
+          "volume": 6.0,
+          "first": 0,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第07巻",
+          "volume": 7.0,
+          "first": 210,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第08巻",
+          "volume": 8.0,
+          "first": 420,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第09巻",
+          "volume": 9.0,
+          "first": 632,
+          "pages": 236
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第10巻",
+          "volume": 10.0,
+          "first": 868,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v09-12",
+      "range": [
+        9.0,
+        12.0
+      ],
+      "pages": 866,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第09巻",
+          "volume": 9.0,
+          "first": 0,
+          "pages": 235
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第10巻",
+          "volume": 10.0,
+          "first": 235,
+          "pages": 211
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第11巻",
+          "volume": 11.0,
+          "first": 446,
+          "pages": 211
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第12巻",
+          "volume": 12.0,
+          "first": 657,
+          "pages": 209
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v11-15",
+      "range": [
+        11.0,
+        15.0
+      ],
+      "pages": 1064,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第11巻",
+          "volume": 11.0,
+          "first": 0,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第12巻",
+          "volume": 12.0,
+          "first": 212,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第13巻",
+          "volume": 13.0,
+          "first": 422,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第14巻",
+          "volume": 14.0,
+          "first": 632,
+          "pages": 220
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第15巻",
+          "volume": 15.0,
+          "first": 852,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v11-23b",
+      "range": [
+        11.0,
+        23.0
+      ],
+      "pages": 2802,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第11巻",
+          "volume": 11.0,
+          "first": 0,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第12巻",
+          "volume": 12.0,
+          "first": 212,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第13巻",
+          "volume": 13.0,
+          "first": 422,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第14巻",
+          "volume": 14.0,
+          "first": 632,
+          "pages": 220
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第15巻",
+          "volume": 15.0,
+          "first": 852,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第16巻",
+          "volume": 16.0,
+          "first": 1064,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第17巻",
+          "volume": 17.0,
+          "first": 1274,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第18巻",
+          "volume": 18.0,
+          "first": 1486,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第19巻",
+          "volume": 19.0,
+          "first": 1698,
+          "pages": 256
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第20巻",
+          "volume": 20.0,
+          "first": 1954,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第21巻",
+          "volume": 21.0,
+          "first": 2166,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第22巻",
+          "volume": 22.0,
+          "first": 2378,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第23巻",
+          "volume": 23.0,
+          "first": 2590,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v13-15",
+      "range": [
+        13.0,
+        15.0
+      ],
+      "pages": 639,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第13巻",
+          "volume": 13.0,
+          "first": 0,
+          "pages": 209
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第14巻",
+          "volume": 14.0,
+          "first": 209,
+          "pages": 219
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第15巻",
+          "volume": 15.0,
+          "first": 428,
+          "pages": 211
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v13-16",
+      "range": [
+        13.0,
+        16.0
+      ],
+      "pages": 1700,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第13巻",
+          "volume": 13.0,
+          "first": 0,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第14巻",
+          "volume": 14.0,
+          "first": 210,
+          "pages": 220
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第15巻",
+          "volume": 15.0,
+          "first": 430,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第16巻",
+          "volume": 16.0,
+          "first": 642,
+          "pages": 210
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v13",
+          "volume": 13.0,
+          "first": 852,
+          "pages": 209
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v14",
+          "volume": 14.0,
+          "first": 1061,
+          "pages": 219
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v15",
+          "volume": 15.0,
+          "first": 1280,
+          "pages": 211
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v16",
+          "volume": 16.0,
+          "first": 1491,
+          "pages": 209
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v16-18",
+      "range": [
+        16.0,
+        18.0
+      ],
+      "pages": 629,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第16巻",
+          "volume": 16.0,
+          "first": 0,
+          "pages": 209
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第17巻",
+          "volume": 17.0,
+          "first": 209,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第18巻",
+          "volume": 18.0,
+          "first": 419,
+          "pages": 210
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v16-20",
+      "range": [
+        16.0,
+        20.0
+      ],
+      "pages": 1102,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第16巻",
+          "volume": 16.0,
+          "first": 0,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第17巻",
+          "volume": 17.0,
+          "first": 210,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第18巻",
+          "volume": 18.0,
+          "first": 422,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第19巻",
+          "volume": 19.0,
+          "first": 634,
+          "pages": 256
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第20巻",
+          "volume": 20.0,
+          "first": 890,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v17-20",
+      "range": [
+        17.0,
+        20.0
+      ],
+      "pages": 2664,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第17巻",
+          "volume": 17.0,
+          "first": 0,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第18巻",
+          "volume": 18.0,
+          "first": 212,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第18巻",
+          "volume": 18.0,
+          "first": 424,
+          "pages": 210
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第19巻",
+          "volume": 19.0,
+          "first": 634,
+          "pages": 256
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第20巻",
+          "volume": 20.0,
+          "first": 890,
+          "pages": 212
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v17",
+          "volume": 17.0,
+          "first": 1102,
+          "pages": 211
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v17",
+          "volume": 17.0,
+          "first": 1313,
+          "pages": 210
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v18",
+          "volume": 18.0,
+          "first": 1523,
+          "pages": 211
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v19",
+          "volume": 19.0,
+          "first": 1734,
+          "pages": 255
+        },
+        {
+          "name": "かぐや様は告らせたい〜天才たちの恋愛頭脳戦〜 19 [aQvoo]",
+          "volume": 19.0,
+          "first": 1989,
+          "pages": 254
+        },
+        {
+          "name": "かぐや様は告らせたい〜天才たちの恋愛頭脳戦〜 20 [aQvoo]",
+          "volume": 20.0,
+          "first": 2243,
+          "pages": 210
+        },
+        {
+          "name": "かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 20",
+          "volume": 20.0,
+          "first": 2453,
+          "pages": 211
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v19-20",
+      "range": [
+        19.0,
+        20.0
+      ],
+      "pages": 464,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第19巻",
+          "volume": 19.0,
+          "first": 0,
+          "pages": 254
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第20巻",
+          "volume": 20.0,
+          "first": 254,
+          "pages": 210
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v21-22",
+      "range": [
+        21.0,
+        22.0
+      ],
+      "pages": 1059,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第21巻",
+          "volume": 21.0,
+          "first": 0,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第22巻",
+          "volume": 22.0,
+          "first": 212,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第22巻",
+          "volume": 22.0,
+          "first": 424,
+          "pages": 212
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v22",
+          "volume": 22.0,
+          "first": 636,
+          "pages": 211
+        },
+        {
+          "name": "かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 21 [aQvoo]",
+          "volume": 21.0,
+          "first": 847,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v21-23",
+      "range": [
+        21.0,
+        23.0
+      ],
+      "pages": 636,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第21巻",
+          "volume": 21.0,
+          "first": 0,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第22巻",
+          "volume": 22.0,
+          "first": 212,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第23巻",
+          "volume": 23.0,
+          "first": 424,
+          "pages": 212
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v24-26",
+      "range": [
+        24.0,
+        26.0
+      ],
+      "pages": 633,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第25巻",
+          "volume": 25.0,
+          "first": 0,
+          "pages": 211
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v24",
+          "volume": 24.0,
+          "first": 211,
+          "pages": 211
+        },
+        {
+          "name": "Kaguyasama Kokurasetai Zunousen v26",
+          "volume": 26.0,
+          "first": 422,
+          "pages": 211
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v27-28",
+      "range": [
+        27.0,
+        28.0
+      ],
+      "pages": 434,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第27巻w",
+          "volume": 27.0,
+          "first": 0,
+          "pages": 213
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ 第28巻w",
+          "volume": 28.0,
+          "first": 213,
+          "pages": 221
+        }
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama_Zunousen_color_v01-03",
+      "range": [
+        1.0,
+        3.0
+      ],
+      "pages": 640,
+      "parts": [
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 212
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第02巻",
+          "volume": 2.0,
+          "first": 212,
+          "pages": 220
+        },
+        {
+          "name": "[赤坂アカ] かぐや様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第03巻",
+          "volume": 3.0,
+          "first": 432,
+          "pages": 208
+        }
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v01-03",
+      "range": [
+        1.0,
+        3.0
+      ],
+      "pages": 619,
+      "parts": [
+        {
+          "name": "Oshinoko_jp_v03",
+          "volume": 3.0,
+          "first": 0,
+          "pages": 197
+        },
+        {
+          "name": "【推しの子】 1",
+          "volume": 1.0,
+          "first": 197,
+          "pages": 223
+        },
+        {
+          "name": "【推しの子】 2",
+          "volume": 2.0,
+          "first": 420,
+          "pages": 199
+        }
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v01-08b",
+      "range": [
+        1.0,
+        8.0
+      ],
+      "pages": 1618,
+      "parts": [
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第01巻",
+          "volume": 1.0,
+          "first": 0,
+          "pages": 224
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第02巻",
+          "volume": 2.0,
+          "first": 224,
+          "pages": 200
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第03巻",
+          "volume": 3.0,
+          "first": 424,
+          "pages": 198
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第04巻",
+          "volume": 4.0,
+          "first": 622,
+          "pages": 198
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第05巻",
+          "volume": 5.0,
+          "first": 820,
+          "pages": 198
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第06巻",
+          "volume": 6.0,
+          "first": 1018,
+          "pages": 198
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第07巻",
+          "volume": 7.0,
+          "first": 1216,
+          "pages": 200
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第08巻",
+          "volume": 8.0,
+          "first": 1416,
+          "pages": 202
+        }
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v04-05",
+      "range": [
+        4.0,
+        5.0
+      ],
+      "pages": 476,
+      "parts": [
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第05巻w",
+          "volume": 5.0,
+          "first": 0,
+          "pages": 99
+        },
+        {
+          "name": "Oshinoko jp v04",
+          "volume": 4.0,
+          "first": 99,
+          "pages": 377
+        }
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v06-07",
+      "range": [
+        6.0,
+        7.0
+      ],
+      "pages": 396,
+      "parts": [
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第06巻",
+          "volume": 6.0,
+          "first": 0,
+          "pages": 197
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第07巻",
+          "volume": 7.0,
+          "first": 197,
+          "pages": 199
+        }
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v06-07s fix",
+      "range": [
+        6.0,
+        7.0
+      ],
+      "pages": 384,
+      "parts": [
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第06巻s",
+          "volume": 6.0,
+          "first": 0,
+          "pages": 190
+        },
+        {
+          "name": "[赤坂アカ×横槍メンゴ] 【推しの子】 第07巻s",
+          "volume": 7.0,
+          "first": 190,
+          "pages": 194
+        }
+      ]
+    }
+  ]
+}

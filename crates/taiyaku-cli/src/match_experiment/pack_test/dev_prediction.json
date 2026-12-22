@@ -1,0 +1,363 @@
+{
+  "note": "Written by hand from dev_truth.json (each pack's subdirectory names, first pages and page counts), the packs' names and the English volumes' file names, before the seam finder ran on any dev pack; no store, match or Checks 1 output was read. That the dev store files Oshinoko v06-07s fix as a spare copy was told to the writer in the task's instructions. A cut's pieces open at its parts' first pages, so a subdirectory holding one volume twice opens a second piece where its page names restart, as dev_truth.json splits it. §5's colour packs are predicted on their seams, since part A runs no filing.",
+  "packs": [
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v01-06",
+      "outcome": "cut",
+      "why": "the colour edition, v01 to v06 in a subdirectory each (第NN巻), each volume with an English file to pair with (Full Color v01 to v03, black-and-white past them); predicted on its seams, since only derive's filing keeps a colour pack past v03 whole (spec §5) and part A runs none",
+      "pieces": [
+        [1.0, 0, 213],
+        [2.0, 214, 435],
+        [3.0, 436, 645],
+        [4.0, 646, 855],
+        [5.0, 856, 1067],
+        [6.0, 1068, 1277]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v01-10",
+      "outcome": "cut",
+      "why": "the colour edition, v01 to v10 in a subdirectory each (第NN巻), each volume with an English file to pair with (Full Color v01 to v03, black-and-white past them); predicted on its seams, since only derive's filing keeps a colour pack past v03 whole (spec §5) and part A runs none",
+      "pieces": [
+        [1.0, 0, 213],
+        [2.0, 214, 435],
+        [3.0, 436, 645],
+        [4.0, 646, 855],
+        [5.0, 856, 1067],
+        [6.0, 1068, 1277],
+        [7.0, 1278, 1487],
+        [8.0, 1488, 1697],
+        [9.0, 1698, 1933],
+        [10.0, 1934, 2141]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v04-06",
+      "outcome": "cut",
+      "why": "the colour edition, v04 to v06 in a subdirectory each (第NN巻), each volume with an English file to pair with (black-and-white only); predicted on its seams, since only derive's filing keeps a colour pack past v03 whole (spec §5) and part A runs none",
+      "pieces": [
+        [4.0, 0, 208],
+        [5.0, 209, 419],
+        [6.0, 420, 628]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v07-19",
+      "outcome": "cut",
+      "why": "the colour edition, v07 to v19 in a subdirectory each (第NN巻), each volume with an English file to pair with (black-and-white only); predicted on its seams, since only derive's filing keeps a colour pack past v03 whole (spec §5) and part A runs none",
+      "pieces": [
+        [7.0, 0, 209],
+        [8.0, 210, 419],
+        [9.0, 420, 655],
+        [10.0, 656, 863],
+        [11.0, 864, 1073],
+        [12.0, 1074, 1281],
+        [13.0, 1282, 1489],
+        [14.0, 1490, 1703],
+        [15.0, 1704, 1915],
+        [16.0, 1916, 2125],
+        [17.0, 2126, 2333],
+        [18.0, 2334, 2541],
+        [19.0, 2542, 2793]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen color v11-19",
+      "outcome": "cut",
+      "why": "the colour edition, v11 to v19 in a subdirectory each (第NN巻), each volume with an English file to pair with (black-and-white only); predicted on its seams, since only derive's filing keeps a colour pack past v03 whole (spec §5) and part A runs none",
+      "pieces": [
+        [11.0, 0, 209],
+        [12.0, 210, 417],
+        [13.0, 418, 625],
+        [14.0, 626, 839],
+        [15.0, 840, 1051],
+        [16.0, 1052, 1261],
+        [17.0, 1262, 1469],
+        [18.0, 1470, 1677],
+        [19.0, 1678, 1929]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01-04",
+      "outcome": "cut",
+      "why": "v01 to v04 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [1.0, 0, 212],
+        [2.0, 213, 433],
+        [3.0, 434, 642],
+        [4.0, 643, 851]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01-05",
+      "outcome": "cut",
+      "why": "v01 to v05 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [1.0, 0, 213],
+        [2.0, 214, 435],
+        [3.0, 436, 645],
+        [4.0, 646, 855],
+        [5.0, 856, 1067]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01-10b",
+      "outcome": "cut",
+      "why": "v01 to v10 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [1.0, 0, 213],
+        [2.0, 214, 435],
+        [3.0, 436, 645],
+        [4.0, 646, 855],
+        [5.0, 856, 1067],
+        [6.0, 1068, 1277],
+        [7.0, 1278, 1487],
+        [8.0, 1488, 1699],
+        [9.0, 1700, 1935],
+        [10.0, 1936, 2147]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v05-08",
+      "outcome": "cut",
+      "why": "v05 to v07 in a subdirectory each, then v08 twice: 第08巻 別スキャン (a second scan) and 第08巻, two disjoint stretches of 8 and so two pieces of 8, no overlap",
+      "pieces": [
+        [5.0, 0, 210],
+        [6.0, 211, 419],
+        [7.0, 420, 628],
+        [8.0, 629, 839],
+        [8.0, 840, 1051]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v06-10",
+      "outcome": "cut",
+      "why": "v06 to v10 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [6.0, 0, 209],
+        [7.0, 210, 419],
+        [8.0, 420, 631],
+        [9.0, 632, 867],
+        [10.0, 868, 1079]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v09-12",
+      "outcome": "cut",
+      "why": "v09 to v12 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [9.0, 0, 234],
+        [10.0, 235, 445],
+        [11.0, 446, 656],
+        [12.0, 657, 865]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v11-15",
+      "outcome": "cut",
+      "why": "v11 to v15 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [11.0, 0, 211],
+        [12.0, 212, 421],
+        [13.0, 422, 631],
+        [14.0, 632, 851],
+        [15.0, 852, 1063]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v11-23b",
+      "outcome": "cut",
+      "why": "v11 to v23 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [11.0, 0, 211],
+        [12.0, 212, 421],
+        [13.0, 422, 631],
+        [14.0, 632, 851],
+        [15.0, 852, 1063],
+        [16.0, 1064, 1273],
+        [17.0, 1274, 1485],
+        [18.0, 1486, 1697],
+        [19.0, 1698, 1953],
+        [20.0, 1954, 2165],
+        [21.0, 2166, 2377],
+        [22.0, 2378, 2589],
+        [23.0, 2590, 2801]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v13-15",
+      "outcome": "cut",
+      "why": "v13 to v15 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [13.0, 0, 208],
+        [14.0, 209, 427],
+        [15.0, 428, 638]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v13-16",
+      "outcome": "cut",
+      "why": "v13 to v16 twice over: the 第NN巻 scans, then the Kaguyasama Kokurasetai Zunousen vNN ones, each a subdirectory; eight pieces, two of each volume, none overlapping",
+      "pieces": [
+        [13.0, 0, 209],
+        [14.0, 210, 429],
+        [15.0, 430, 641],
+        [16.0, 642, 851],
+        [13.0, 852, 1060],
+        [14.0, 1061, 1279],
+        [15.0, 1280, 1490],
+        [16.0, 1491, 1699]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v16-18",
+      "outcome": "cut",
+      "why": "v16 to v18 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [16.0, 0, 208],
+        [17.0, 209, 418],
+        [18.0, 419, 628]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v16-20",
+      "outcome": "cut",
+      "why": "v16 to v20 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [16.0, 0, 209],
+        [17.0, 210, 421],
+        [18.0, 422, 633],
+        [19.0, 634, 889],
+        [20.0, 890, 1101]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v17-20",
+      "outcome": "cut",
+      "why": "v17 to v20 three times over: 第17巻 to 第20巻, Kaguyasama Kokurasetai Zunousen v17 to v19, then two [aQvoo] parts and an unmarked one whose names read 19, 20 and 20 (filled by hand). 第18巻 (422 pages) and Kaguyasama Kokurasetai Zunousen v17 (421) each hold their volume twice, the second copy opening where the page names restart (424 and 1313); twelve pieces",
+      "pieces": [
+        [17.0, 0, 211],
+        [18.0, 212, 423],
+        [18.0, 424, 633],
+        [19.0, 634, 889],
+        [20.0, 890, 1101],
+        [17.0, 1102, 1312],
+        [17.0, 1313, 1522],
+        [18.0, 1523, 1733],
+        [19.0, 1734, 1988],
+        [19.0, 1989, 2242],
+        [20.0, 2243, 2452],
+        [20.0, 2453, 2663]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v19-20",
+      "outcome": "cut",
+      "why": "v19 to v20 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [19.0, 0, 253],
+        [20.0, 254, 463]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v21-22",
+      "outcome": "cut",
+      "why": "第21巻, 第22巻 (424 pages, its volume twice, the second copy opening where the page names restart, 424), Kaguyasama Kokurasetai Zunousen v22, then a [aQvoo] part whose name reads 21 (filled by hand); five pieces in page order",
+      "pieces": [
+        [21.0, 0, 211],
+        [22.0, 212, 423],
+        [22.0, 424, 635],
+        [22.0, 636, 846],
+        [21.0, 847, 1058]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v21-23",
+      "outcome": "cut",
+      "why": "v21 to v23 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [21.0, 0, 211],
+        [22.0, 212, 423],
+        [23.0, 424, 635]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v24-26",
+      "outcome": "cut",
+      "why": "three subdirectories, 第25巻 listed first, then Kaguyasama Kokurasetai Zunousen v24 and v26; pieces in page order, 25, 24, 26",
+      "pieces": [
+        [25.0, 0, 210],
+        [24.0, 211, 421],
+        [26.0, 422, 632]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v27-28",
+      "outcome": "cut",
+      "why": "第27巻w and 第28巻w, each an ordinary volume's page count (213, 221), so no joined spreads; seams at the subdirectories' first pages",
+      "pieces": [
+        [27.0, 0, 212],
+        [28.0, 213, 433]
+      ]
+    },
+    {
+      "path": "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama_Zunousen_color_v01-03",
+      "outcome": "cut",
+      "why": "the colour edition, v01 to v03 in a subdirectory each (第NN巻), each volume with an English file to pair with (Full Color v01 to v03); predicted on its seams, since only derive's filing keeps a colour pack past v03 whole (spec §5) and part A runs none",
+      "pieces": [
+        [1.0, 0, 211],
+        [2.0, 212, 431],
+        [3.0, 432, 639]
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v01-03",
+      "outcome": "cut",
+      "why": "Oshinoko_jp_v03 listed first, then 【推しの子】 1 and 【推しの子】 2, whose names read 1 and 2 (filled by hand); pieces in page order, 3, 1, 2",
+      "pieces": [
+        [3.0, 0, 196],
+        [1.0, 197, 419],
+        [2.0, 420, 618]
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v01-08b",
+      "outcome": "cut",
+      "why": "v01 to v08 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [1.0, 0, 223],
+        [2.0, 224, 423],
+        [3.0, 424, 621],
+        [4.0, 622, 819],
+        [5.0, 820, 1017],
+        [6.0, 1018, 1215],
+        [7.0, 1216, 1415],
+        [8.0, 1416, 1617]
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v04-05",
+      "outcome": "whole",
+      "why": "第05巻w holds 99 pages, half an Oshi no Ko volume's, so its images are two-page spreads, and Oshinoko jp v04 holds 377, nearly twice one; spec §4 names this pack as a spread volume that does not align: a number of its range left with no stretch (NoStretch, most likely 5)",
+      "pieces": []
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v06-07",
+      "outcome": "cut",
+      "why": "v06 to v07 in a subdirectory each, named for its volume (第NN巻) and in order, each volume with an English file to pair with; seams at the subdirectories' first pages",
+      "pieces": [
+        [6.0, 0, 196],
+        [7.0, 197, 395]
+      ]
+    },
+    {
+      "path": "Raw/[Oshi no Ko]/Oshinoko v06-07s fix",
+      "outcome": "cut",
+      "why": "v06 and v07 in a subdirectory each (第06巻s, 第07巻s); predicted like any other pack, though the writer was told that the dev store files it as a spare copy and so leaves it out of the run",
+      "pieces": [
+        [6.0, 0, 189],
+        [7.0, 190, 383]
+      ]
+    }
+  ]
+}

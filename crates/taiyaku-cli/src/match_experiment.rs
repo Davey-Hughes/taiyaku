@@ -82,6 +82,7 @@ mod features;
 mod held_out;
 mod lookup;
 mod manifest;
+mod pack_test;
 mod print_test;
 mod rule;
 mod score;

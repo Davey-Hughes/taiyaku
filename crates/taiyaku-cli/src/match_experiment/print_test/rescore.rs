@@ -333,7 +333,7 @@ pub(super) fn put(file: &Path, text: &str) -> Result<(), String> {
     std::fs::write(file, text).map_err(fail)
 }
 
-const SCORES_COLUMNS: &str = "line\tsource\ta\tb\ttruth\tkind\trecorded\tscore\t\
+pub(in crate::match_experiment) const SCORES_COLUMNS: &str = "line\tsource\ta\tb\ttruth\tkind\trecorded\tscore\t\
                               recorded_a_slots\trecorded_b_slots\ta_slots\tb_slots";
 const SLOTS_COLUMNS: &str = "path\tpages\tentries\tslots";
 
@@ -345,7 +345,10 @@ fn head(stamp: &str, variant: Variant, columns: &str) -> String {
 
 /// The print a run's file was written under, and its rows, refused unless it
 /// opens as [`head`] writes it.
-fn read_head<'t>(text: &'t str, columns: &str) -> Result<(Variant, std::str::Lines<'t>), String> {
+pub(in crate::match_experiment) fn read_head<'t>(
+    text: &'t str,
+    columns: &str,
+) -> Result<(Variant, std::str::Lines<'t>), String> {
     let mut lines = text.lines();
     if !lines.next().is_some_and(|stamp| stamp.starts_with("# ")) {
         return Err("no stamp on the first line".to_owned());
