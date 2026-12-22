@@ -431,7 +431,8 @@ fn sibling_pool_respects_directory_isolation_titletree_title_pooling_and_mixed_c
         assert_eq!(entry_files(&conn, "Series"), ["Series - c100.5.cbz"]);
     }
 
-    // (b) Titletree title pooling: two translator prefixes inside one mangas/Source/Title/ directory.
+    // (b) Titletree title pooling: two translator prefixes inside one mangas/Source/Title/
+    // directory.
     let tree_td = crate::tests::tempdir("between-titletree");
     labelled_archive(tree_td.path(), "raw/Series/Series - v14.cbz", 4, "td-v14");
     archives(

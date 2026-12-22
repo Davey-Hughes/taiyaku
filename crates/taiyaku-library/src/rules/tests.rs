@@ -676,18 +676,22 @@ fn rule_kind_and_match_on_refuse_a_string_outside_their_fixed_vocabulary() {
     assert!("nowhere".parse::<MatchOn>().is_err());
 }
 
+/// The six kinds and the value the `rule.kind` column holds for each.
+const KINDS: [(RuleKind, &str); 6] = [
+    (RuleKind::Prefix, "prefix"),
+    (RuleKind::Regex, "regex"),
+    (RuleKind::BuiltinVolume, "builtin-volume"),
+    (RuleKind::BuiltinChapter, "builtin-chapter"),
+    (RuleKind::BuiltinSeries, "builtin-series"),
+    (RuleKind::BuiltinTitletree, "builtin-titletree"),
+];
+
 /// [`replace_all`] writes a kind's `Display` to the column [`read`] parses it
 /// from, so each of the six must come back as itself.
 #[test]
 fn every_rule_kind_reads_back_from_the_string_it_writes() {
-    for (kind, column) in [
-        (RuleKind::Prefix, "prefix"),
-        (RuleKind::Regex, "regex"),
-        (RuleKind::BuiltinVolume, "builtin-volume"),
-        (RuleKind::BuiltinChapter, "builtin-chapter"),
-        (RuleKind::BuiltinSeries, "builtin-series"),
-        (RuleKind::BuiltinTitletree, "builtin-titletree"),
-    ] {
+    assert_eq!(RuleKind::ALL, KINDS.map(|(kind, _)| kind));
+    for (kind, column) in KINDS {
         assert_eq!(kind.to_string(), column);
         assert_eq!(column.parse::<RuleKind>(), Ok(kind), "{column}");
     }
@@ -957,6 +961,36 @@ fn importing_a_rule_scoped_to_an_unknown_root_refuses_and_leaves_the_rule_set_un
         export_json(&conn).expect("export"),
         before,
         "a rule naming an unknown root must not touch the existing rule set at all"
+    );
+}
+
+/// A rules file from another build may hold a kind this one does not read, and
+/// the refusal is all its owner has to correct it by: the rule, the kind it
+/// holds and every kind it could hold instead.
+#[test]
+fn importing_a_rule_of_an_unknown_kind_lists_every_kind_and_leaves_the_rule_set_untouched() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let before = export_json(&conn).expect("export");
+
+    let json = r#"[
+        {"ordinal": 7, "enabled": true, "root_path": null, "kind": "bogus-kind",
+         "pattern": "", "match_on": "path", "set_edition_key": null,
+         "set_kind": null, "set_language": null,
+         "set_series": null, "note": null}
+    ]"#;
+
+    let err = import_json(&conn, json).unwrap_err();
+    let kinds = KINDS.map(|(_, column)| column).join(", ");
+    assert_eq!(
+        err,
+        format!("rule at ordinal 7: unknown rule kind \"bogus-kind\": this build reads {kinds}")
+    );
+
+    assert_eq!(
+        export_json(&conn).expect("export"),
+        before,
+        "a rule of an unknown kind must not touch the existing rule set at all"
     );
 }
 

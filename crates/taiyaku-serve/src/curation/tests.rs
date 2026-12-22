@@ -2178,7 +2178,7 @@ const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
 const FAN: (&str, &str, &str) = ("fan", "fan", "en");
 /// The Japanese editions.
 const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
-/// A Korean translation.
+/// A Korean alt translation.
 const KOREAN_SCANS: (&str, &str, &str) = ("ko", "fan", "ko");
 
 const OSHI: &str = "Oshi/v01/Oshi v01.cbz";
@@ -2577,7 +2577,11 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
 
     let (hosts, originals) = (slug(&t.state, host), slug(&t.state, freed));
     let kept = |id: i64, series: &str, slug: &str| serde_json::json!({ "kind": "volume", "id": id, "split": official_raw, "series": series, "volume": 1.0, "volume_end": null, "slug": slug });
-    let raw_panel = get_json(&t.router, &format!("/api/library/works/{originals}/curation")).await;
+    let raw_panel = get_json(
+        &t.router,
+        &format!("/api/library/works/{originals}/curation"),
+    )
+    .await;
     assert_eq!(
         raw_panel["kept_apart"],
         serde_json::json!([

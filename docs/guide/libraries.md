@@ -402,7 +402,9 @@ taiyaku library rules --import rules.json
 
 `library rules` prints what decides, as JSON — derivation's input, not its
 output: edit it and import it back to change how paths become series,
-editions, volumes and chapters, then scan again to apply it. Nothing here is
+editions, volumes and chapters, then scan again to apply it. The file must use
+the rule kinds the build prints, so a file from another version may need a kind
+changed: a refused import lists the kinds this build reads. Nothing here is
 hidden in code; the seeded rules are ordinary rows, written once per database
 by the migrations and scoped to every root, not seeded per root by a scan.
 

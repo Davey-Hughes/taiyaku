@@ -183,6 +183,21 @@ describe('consequence', () => {
     expect(line).not.toContain('kind')
   })
 
+  it.each([
+    ['fan', 'other'],
+    ['official', 'official'],
+    ['raw', 'raw'],
+    // Not a kind the form offers: it reads as itself, not as a known one.
+    ['sepia', 'sepia'],
+  ])('reads the stored kind %s as %s', (stored, shown) => {
+    const line = consequence(
+      { title: 'Monster - The Perfect Edition' },
+      { set_edition_key: 'en-color', set_kind: stored, set_language: null },
+      clearResolution(),
+    )
+    expect(line).toContain(` · kind ${shown} to series `)
+  })
+
   it('names the language when the rule sets one', () => {
     const line = consequence(
       { title: 'Monster - The Perfect Edition' },

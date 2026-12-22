@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_five() {
-    assert_eq!(SCHEMA_VERSION, 55);
+fn the_schema_version_is_fifty_six() {
+    assert_eq!(SCHEMA_VERSION, 56);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -5315,6 +5315,141 @@ fn a_fresh_store_reads_the_layout() {
         "every file the layout reads is a chapter"
     );
     assert_eq!(dandadan.series.as_deref(), Some("Dandadan"));
+}
+
+/// A store at version 55 whose layout rule stands under a kind
+/// `rules::read` refuses, its note opening with that kind's name.
+fn at_55_with_the_layout_rule_of_another_kind() -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..55]).expect("migrates to 55");
+    let edited = conn
+        .execute(
+            "UPDATE rule SET kind = 'builtin-otherword',
+                             note = replace(note, 'Titletree', 'Otherword')
+              WHERE kind = 'builtin-titletree'",
+            [],
+        )
+        .expect("puts the layout rule under another kind");
+    assert_eq!(edited, 1, "the store holds one layout rule");
+    conn
+}
+
+/// The rules as migration 56 leaves them, in `(ordinal, id)` order, over
+/// [`at_55_with_the_layout_rule_of_another_kind`] whose rules `edit`
+/// changed first.
+fn rules_after_56(edit: &str) -> Vec<Vec<String>> {
+    let conn = at_55_with_the_layout_rule_of_another_kind();
+    conn.execute_batch(edit).expect("edits the rules");
+    migrate_with(&conn, &MIGRATIONS[..56]).expect("migrates to 56");
+    assert_eq!(version(&conn).expect("reads the version"), 56);
+    rows_of(&conn, RULE_ROWS)
+}
+
+/// **A layout rule of another kind ends as a fresh store's**, its kind one
+/// `rules::read` accepts and its note the seeded one.
+#[test]
+fn migration_56_gives_the_layout_rule_the_kind_this_build_reads() {
+    let mut fresh = vec![directory_rule(5, 1)];
+    fresh.extend(seeded_two_to_four());
+    fresh.push(titletree_rule(6, 5));
+    assert_eq!(rules_after_44(""), fresh, "control: a fresh store's rules");
+
+    assert_eq!(rules_after_56(""), fresh);
+}
+
+/// Where an admin moved it, turned it off or gave it to one root, it stays
+/// so: only its kind and its note change.
+#[test]
+fn migration_56_keeps_where_the_rule_stands() {
+    let [two, three, four] = seeded_two_to_four();
+    assert_eq!(
+        rules_after_56(
+            "INSERT INTO root (id, path) VALUES (7, '/srv/manga');
+             UPDATE rule SET enabled = 0, ordinal = 2, root_id = 7
+              WHERE kind = 'builtin-otherword';"
+        ),
+        [
+            directory_rule(5, 1),
+            two,
+            rule_row(
+                (6, 2, 0, Some(7), "builtin-titletree", "", "path"),
+                TITLETREE_NOTE,
+                0
+            ),
+            three,
+            four,
+        ]
+    );
+}
+
+/// A note is replaced only on the layout rule, and only where all of it after
+/// its first nine characters is the seeded text. The last two notes here
+/// have the seeded length: one is one later word apart from the seeded note, and
+/// the other differs from it at the tenth character alone. The rule added after
+/// the notes is no layout rule.
+#[test]
+fn migration_56_keeps_a_note_someone_wrote() {
+    let seeded = TITLETREE_NOTE.replace("Titletree", "Otherword");
+    let one_word_apart = seeded.replace("is a chapter of", "is a section of");
+    assert_ne!(one_word_apart, seeded, "the note differs");
+    assert_eq!(one_word_apart.len(), seeded.len(), "at the seeded length");
+    let tenth_apart = seeded.replace("Otherword's", "Otherword-s");
+    assert_ne!(tenth_apart, seeded, "the note differs");
+    assert_eq!(
+        (&tenth_apart[..9], &tenth_apart[10..]),
+        (&seeded[..9], &seeded[10..]),
+        "at the tenth character alone"
+    );
+    for note in [
+        "mine".to_owned(),
+        format!("{seeded}. Mine is off for one root."),
+        "m".repeat(TITLETREE_NOTE.len()),
+        one_word_apart,
+        tenth_apart,
+    ] {
+        let quoted = note.replace('\'', "''");
+        let rules = rules_after_56(&format!(
+            "UPDATE rule SET note = '{quoted}' WHERE kind = 'builtin-otherword';"
+        ));
+        assert_eq!(
+            rules.last(),
+            Some(&rule_row(
+                (6, 5, 1, None, "builtin-titletree", "", "path"),
+                &note,
+                0
+            ))
+        );
+    }
+
+    let quoted = seeded.replace('\'', "''");
+    let rules = rules_after_56(&format!(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, note)
+         VALUES (6, 'regex', '^(?<series>.+?) - ', 'name', '{quoted}');"
+    ));
+    assert_eq!(
+        rules.last(),
+        Some(&rule_row(
+            (7, 6, 1, None, "regex", "^(?<series>.+?) - ", "name"),
+            &seeded,
+            0
+        )),
+        "a person's own rule keeps the layout's note"
+    );
+}
+
+/// A store whose rules this build reads is left alone.
+#[test]
+fn migration_56_leaves_a_fresh_store_as_it_is() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    migrate_with(&conn, &MIGRATIONS[..55]).expect("migrates to 55");
+    let before = rows_of(&conn, RULE_ROWS);
+    assert_eq!(before.len(), 5, "the seeded rules");
+
+    migrate_with(&conn, &MIGRATIONS[..56]).expect("migrates to 56");
+
+    assert_eq!(rows_of(&conn, RULE_ROWS), before);
 }
 
 /// An editor save writes every rule back by id, so the kept rule's text

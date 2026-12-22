@@ -1186,8 +1186,8 @@ fn a_pass_leaves_a_volume_in_a_directory_a_stored_match_names() {
 
 /// Design §8 test 6, its second half: a new raw volume in a directory whose
 /// volumes joined the English series follows them there at the full derive,
-/// so a pass leaves it rather than show it in the originals' own series and move
-/// it at the end.
+/// so a pass leaves it rather than show it in the originals' own series and
+/// move it at the end.
 #[test]
 fn a_pass_leaves_a_volume_whose_directory_follows_a_join() {
     let shelf = Shelf::new("fill-follows");
@@ -1375,7 +1375,8 @@ fn stamp_changed(at: &std::path::Path) {
 /// in place and waiting to be hashed again; at another count it holds nothing
 /// and raw 4 is written early. Wider, a store with a stray would hold back
 /// every directory holding a file still to hash.
-/// Raw 4 ends in the originals' series either way: a deleted file leads no follow.
+/// Raw 4 ends in the originals' series either way: a deleted file leads no
+/// follow.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_file_of_a_gone_matched_files_page_count() {
     for (pages, held, written) in [(3, false, vec![]), (4, false, vec![1]), (3, true, vec![])] {
@@ -1419,9 +1420,9 @@ fn a_pass_leaves_a_volume_beside_a_file_of_a_gone_matched_files_page_count() {
 /// Rule 3 reads a directory's row too: a folder volume is fingerprinted and
 /// matched as an archive is, and renamed it keeps its digest and page count
 /// while its new row has no digest. Raw 4, beside a joined raw 5 folder
-/// renamed in its directory, waits; written early, it would show in the originals'
-/// series and move to the English one when the folder joins at the full
-/// derive and its directory follows.
+/// renamed in its directory, waits; written early, it would show in the
+/// originals' series and move to the English one when the folder joins at the
+/// full derive and its directory follows.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_folder_renamed_in_its_directory() {
     let shelf = Shelf::new("fill-folder-renamed");
@@ -1773,11 +1774,11 @@ fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
 }
 
 /// `Waiting` keys an entry by its root as well as its `rel_path`. A rule on
-/// the originals alone gives the chapter a volume number too. The originals already
-/// hold volume 9's own file and matching is off, so their chapter holds back
-/// volume 9. The English chapter has no volume and is already hashed, so the
-/// entry and English 2 can be written before the raw chapter is hashed.
-/// An unhashed file that does not wait at all is covered separately:
+/// the originals alone gives the chapter a volume number too. The originals
+/// already hold volume 9's own file and matching is off, so their chapter holds
+/// back volume 9. The English chapter has no volume and is already hashed, so
+/// the entry and English 2 can be written before the raw chapter is hashed. An
+/// unhashed file that does not wait at all is covered separately:
 /// [`an_entry_a_pass_waits_on_names_its_directory_under_its_own_root_alone`]
 /// makes that waiting set by hand.
 #[test]
@@ -1824,7 +1825,7 @@ fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
     );
 }
 
-/// `Waiting` keys an entry by its root as well as its `rel_path`. The originals'
+/// `Waiting` keys an entry by its root as well as its `rel_path`. The raw
 /// root and the English one each hold a file still to hash at one `rel_path`
 /// and raw 5's page count, and rule 3 names its directory under the root whose
 /// entry the pass waits on: under both only when it waits on both. Keyed by
@@ -1872,9 +1873,9 @@ fn an_entry_a_pass_waits_on_names_its_directory_under_its_own_root_alone() {
 /// onto raw 7's path, gets no row of its own: the walk drops its old one and
 /// leaves raw 7's with no digest and raw 7's reading held, so raw 5's digest
 /// is a stray and that row is where raw 5 waits. Raw 4 beside it waits;
-/// written early, it would show in the originals' series and move to the English
-/// one when raw 5 joins at the full derive. Raw 7 at raw 5's page count and
-/// at another: the row's count is that of the file now on it.
+/// written early, it would show in the originals' series and move to the
+/// English one when raw 5 joins at the full derive. Raw 7 at raw 5's page count
+/// and at another: the row's count is that of the file now on it.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_file_renamed_onto_another_files_path() {
     let mut each = Vec::new();
@@ -2009,8 +2010,8 @@ fn two_new_originals(shelf: &Shelf, series: &str) {
 }
 
 /// A third directory, `Raw2`, keyed as the originals and holding a byte copy of
-/// the originals' `volume`, an archive or a folder, at its `rel_path`: scanned and
-/// derived, so the originals' file is the primary and Raw2's its copy.
+/// the originals' `volume`, an archive or a folder, at its `rel_path`: scanned
+/// and derived, so the originals' file is the primary and Raw2's its copy.
 fn a_copy_in_raw2(shelf: &Shelf, conn: &Connection, raw: &scan::Root, volume: &str) {
     let (from, to) = (shelf.path("Raw", volume), shelf.path("Raw2", volume));
     std::fs::create_dir_all(to.parent().expect("a directory")).expect("makes it");
@@ -2079,7 +2080,8 @@ fn roots_reaching(conn: &Connection, sha256: &str) -> Vec<i64> {
 
 /// English 5 and raw 5, an archive or a folder volume, joined; answers raw
 /// 5's `rel_path` too. Where `copied`, a byte copy of raw 5 stands in `Raw2`
-/// from before the join. One member holds raw 5's bytes, at the originals' path.
+/// from before the join. One member holds raw 5's bytes, at the originals'
+/// path.
 fn a_joined_raw_5(
     label: &str,
     folder: bool,
@@ -2094,8 +2096,8 @@ fn a_joined_raw_5(
     (shelf, library, shelved, home)
 }
 
-/// [`a_joined_raw_5`] with raw 5 at `home` under the originals, whose name gives
-/// its work's series.
+/// [`a_joined_raw_5`] with raw 5 at `home` under the originals, whose name
+/// gives its work's series.
 fn a_joined_raw_5_at(
     label: &str,
     home: &str,
@@ -2137,8 +2139,8 @@ fn a_joined_raw_5_at(
 /// since a byte copy keeps its digest on an entry wherever the file goes.
 /// Joined raw 5, an archive or a folder volume, has a copy in Raw2 at its own
 /// `rel_path` and is moved into a new folder. Raw 4 beside it waits; written
-/// early, it would show in the originals' series and move to the English one when
-/// raw 5 joins at the full derive. An entry of that path under another
+/// early, it would show in the originals' series and move to the English one
+/// when raw 5 joins at the full derive. An entry of that path under another
 /// directory answers for nothing: Raw2's holds the bytes.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_while_its_copy_stands() {
@@ -2430,7 +2432,8 @@ fn a_pass_writes_a_volume_beside_a_joined_file_moved_while_a_duplicate_work_stan
 /// pages are moved out and the emptied folder left. That row holds raw 5's
 /// digest as its reading, so the digest is present and an entry sits at the
 /// member's path. Raw 4 beside the moved raw 5 waits; written early, it would
-/// show in the originals' series and move to the English one at the full derive.
+/// show in the originals' series and move to the English one at the full
+/// derive.
 #[test]
 fn a_pass_leaves_a_volume_beside_a_joined_volume_moved_from_a_path_that_keeps_its_row() {
     let mut each = Vec::new();
@@ -4026,8 +4029,8 @@ fn raw_5_moved_to_volume_6(
 /// A work as [`work`] reads it: its series, volume and hub.
 type WorkAt = (String, Option<f64>, String);
 
-/// Each member holding `sha256`, in path order: its path under the originals and
-/// its work.
+/// Each member holding `sha256`, in path order: its path under the originals
+/// and its work.
 fn shown(shelf: &Shelf, conn: &Connection, sha256: &str) -> Vec<(String, WorkAt)> {
     let originals = shelf.path("Raw", "").to_string_lossy().into_owned();
     let held: Vec<(String, i64)> = conn
@@ -4067,11 +4070,11 @@ fn cancelled_at_once(conn: &Connection, shelved: &crate::derive::joins::tests::S
 
 /// A directory the job reads frozen reads a file's bytes once, at its
 /// member's path. Joined raw 5 moves away as volume 6, another file taking its
-/// path, and a job stops once both are hashed: cancelled and the originals paused,
-/// or stopped as a crash leaves it and a later job cancelled. The old row's
-/// held reading and the moved row's digest would make raw 5 two members while
-/// the pause stands, one a new volume 6. Zz 1, which a pass writes beside a
-/// Zz 2 at raw 5's page count, ends as written.
+/// path, and a job stops once both are hashed: cancelled and the originals
+/// paused, or stopped as a crash leaves it and a later job cancelled. The old
+/// row's held reading and the moved row's digest would make raw 5 two members
+/// while the pause stands, one a new volume 6. Zz 1, which a pass writes beside
+/// a Zz 2 at raw 5's page count, ends as written.
 #[test]
 fn a_frozen_directory_reads_a_moved_files_bytes_once_at_its_members_path() {
     let cases = ["cancelled", "stopped, a later job cancelled"];

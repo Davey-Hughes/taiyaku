@@ -2686,13 +2686,13 @@ fn raw_in_a_library_of_its_own(library: &Library, raw_root: i64) -> i64 {
 /// **A library narrowing reaches the `aligned` count, not only `works`,
 /// `editions` and `unread`.**
 ///
-/// With the raw directory in `Originals` ([`raw_in_a_library_of_its_own`]), the one
-/// work holds its `en` edition in the English directory's library and its `raw`
-/// edition in `Originals`. Narrowed to the English directory's library, the work
-/// survives on its English edition and the `en`↔`raw` pair, whose other side
-/// is in `Originals`, is counted by nobody: a tile drawing `⇄ 1` beside
-/// `editions: 1` would claim a pair it shows half of. The `None` call is the
-/// contrast: nothing changes between the two but that argument.
+/// With the raw directory in `Originals` ([`raw_in_a_library_of_its_own`]), the
+/// one work holds its `en` edition in the English directory's library and its
+/// `raw` edition in `Originals`. Narrowed to the English directory's library,
+/// the work survives on its English edition and the `en`↔`raw` pair, whose
+/// other side is in `Originals`, is counted by nobody: a tile drawing `⇄ 1`
+/// beside `editions: 1` would claim a pair it shows half of. The `None` call is
+/// the contrast: nothing changes between the two but that argument.
 #[test]
 fn a_library_narrows_the_aligned_count_and_not_only_the_other_three() {
     let (library, en_id, raw_id, _en_dir, _raw_dir) = two_root_library();
@@ -4191,8 +4191,8 @@ fn assert_each_edition_card_names_its_page_zero(library: &Library, works: usize,
 /// them: the narrowing's rule for every count on the row.
 ///
 /// The one work keeps `en` under the English directory's library and `raw`
-/// under `Originals`, so the unnarrowed grid's cover is `en`, by key, and the one
-/// narrowed to `Originals` is `raw`.
+/// under `Originals`, so the unnarrowed grid's cover is `en`, by key, and the
+/// one narrowed to `Originals` is `raw`.
 #[test]
 fn a_grid_narrowed_to_a_library_takes_the_cover_its_directories_show() {
     let (library, _en_id, raw_id, _en, _raw) = two_root_library();

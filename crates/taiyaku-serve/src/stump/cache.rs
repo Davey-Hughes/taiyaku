@@ -5,8 +5,8 @@
 //! resolve it once.
 //!
 //! **Absence is recorded too.** A member may never be in Stump at all — a
-//! Japanese edition, say, or an alt translation — and a miss
-//! that is not remembered is a GraphQL round trip on every page turn.
+//! Japanese edition, say, or an alt translation — and a miss that is not
+//! remembered is a GraphQL round trip on every page turn.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

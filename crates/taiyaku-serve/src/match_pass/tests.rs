@@ -1269,12 +1269,12 @@ fn stored_under_the_first_print(conn: &Connection, pair: &(String, String), v: f
 }
 
 /// A join holds through a new print (the owner's ruling): two English volumes
-/// and two originals of library `Manga`, each in a series of its own. The second
-/// raw, a pool of its own, was joined to the second English volume (D's
+/// and two originals of library `Manga`, each in a series of its own. The
+/// second raw, a pool of its own, was joined to the second English volume (D's
 /// prints) by a pair of the first print at 0.95; this print scores the two
 /// under the floor. The first raw carries B's prints and the first English
-/// volume A's, so the pass stores their pair at the bar and derives. The
-/// joined pair's row, its edition's join and that edition's work all stand.
+/// volume A's, so the pass stores their pair at the bar and derives. The joined
+/// pair's row, its edition's join and that edition's work all stand.
 #[test]
 fn a_joined_pair_that_scores_under_the_floor_again_stays_joined() {
     let fixture = Fixture::new("match-pass-joined-under-floor");
@@ -4650,8 +4650,8 @@ const KAGUYA_EN_V05: &str = "Kaguya/Kaguya v05.cbz";
 /// apart, beside [`KAGUYA_EN_V05`] in `Volumes`, scanned with the switch for
 /// each copy an edition off. A first pass pairs A with B and with the English
 /// volume, and its derive joins the two spellings onto the English volume's
-/// work under one key, so the two originals become one set and neither raw's mark
-/// holds. Answers the store and each file's digest by its path.
+/// work under one key, so the two originals become one set and neither raw's
+/// mark holds. Answers the store and each file's digest by its path.
 fn two_spellings_beside_a_translation(
     fixture: &Fixture,
 ) -> (Arc<Library>, BTreeMap<String, String>) {
@@ -5523,10 +5523,12 @@ const QUX_V01: &str = "Qux/Qux v01.cbz";
 /// Two raw volumes of two series, `Foo v01` and `Qux v01`, 4 bits apart,
 /// beside `Foo`'s English translation, 1 bit from it, and a French edition 1
 /// bit from `Qux`: each raw's votes go to its own neighbour, so no lookup
-/// scores the two originals together, nor a raw with the other's neighbour, until
-/// a rule makes them copies of one volume. Answers the store and each file's
-/// digest by its path.
-fn two_originals_a_rule_makes_copies(fixture: &Fixture) -> (Arc<Library>, BTreeMap<String, String>) {
+/// scores the two originals together, nor a raw with the other's neighbour,
+/// until a rule makes them copies of one volume. Answers the store and each
+/// file's digest by its path.
+fn two_originals_a_rule_makes_copies(
+    fixture: &Fixture,
+) -> (Arc<Library>, BTreeMap<String, String>) {
     let art = pool(20_000);
     let ordinary = |hashes: Vec<PageHash>| hashes.into_iter().map(page).collect::<Vec<_>>();
     scanned_with_prints(

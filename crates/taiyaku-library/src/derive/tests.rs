@@ -21324,9 +21324,9 @@ fn a_work_no_group_writes_loses_every_edition_though_one_of_its_files_is_gone() 
 /// and a place and a note on the stitched work. The scans' entry holds no
 /// digest and no held reading, so a frozen derive cannot read it and it
 /// waits, still scanned: the work keeps every edition, all or none, and its
-/// readers' rows, the originals' files standing on it beside their own books while
-/// the pause holds it, and no other file on two works. A second derive writes
-/// nothing.
+/// readers' rows, the originals' files standing on it beside their own books
+/// while the pause holds it, and no other file on two works. A second derive
+/// writes nothing.
 #[test]
 fn a_work_no_group_writes_keeps_every_edition_while_a_paused_directory_holds_one_of_its_files() {
     let (_tree, library, scans, stitched) =

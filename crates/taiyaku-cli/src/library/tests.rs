@@ -1951,12 +1951,12 @@ fn derive_summary_prints_between_volumes_only_when_nonzero() {
 fn derive_summary_prints_the_titletree_thumbnails_only_when_nonzero() {
     let mut report = derive_report();
     let quiet = derive_summary(&report, 0);
-    assert!(!quiet.contains("Titletree"), "{quiet}");
+    assert!(!quiet.contains("thumbnail"), "{quiet}");
 
     report.titletree_thumbnails = 1;
     let line = derive_summary(&report, 0);
     assert!(
-        line.contains(", 1 Titletree thumbnail(s) left unread"),
+        line.contains(", 1 cover thumbnail(s) left unread"),
         "{line}"
     );
 }

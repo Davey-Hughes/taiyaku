@@ -461,7 +461,7 @@ export function DeriveSection({
         />
         <Count
           field="titletree_thumbnails"
-          label="Titletree thumbnail(s) left unread"
+          label="Cover thumbnail(s) left unread"
           n={derive.titletree_thumbnails}
         />
         <Count

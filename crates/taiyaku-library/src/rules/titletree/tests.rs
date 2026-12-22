@@ -20,9 +20,9 @@ fn in_no_language(title: &str) -> Option<LayoutChapter<'_>> {
     })
 }
 
-/// Names as the layout holds them. Dandadan's file reads no chapter
-/// number and the layout still reads it; Oshi no Ko's title keeps its
-/// parentheses, since only the source's are a tag.
+/// Names as the layout holds them. Dandadan's file reads no chapter number and
+/// the layout still reads it; Oshi no Ko's title keeps its parentheses, since
+/// only the source's are a tag.
 #[test]
 fn a_chapter_under_a_source_and_title_reads_its_title_and_language() {
     let ruri = "mangas/Cuvra (EN)/RuriDragon/Marrowell_Chapter 10_ Put It to Use.cbz";

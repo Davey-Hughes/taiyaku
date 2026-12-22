@@ -188,39 +188,58 @@ pub enum RuleKind {
     BuiltinTitletree,
 }
 
-impl FromStr for RuleKind {
-    type Err = String;
+impl RuleKind {
+    /// Every kind. [`FromStr`] reads the names of these and no others, and
+    /// its refusal lists the same ones, so what it says to write is always
+    /// what it takes.
+    const ALL: [Self; 6] = [
+        Self::Prefix,
+        Self::Regex,
+        Self::BuiltinVolume,
+        Self::BuiltinChapter,
+        Self::BuiltinSeries,
+        Self::BuiltinTitletree,
+    ];
 
-    /// # Errors
-    ///
-    /// Returns an error naming `s` if it is none of the six values the
-    /// `rule.kind` column holds.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "prefix" => Ok(Self::Prefix),
-            "regex" => Ok(Self::Regex),
-            "builtin-volume" => Ok(Self::BuiltinVolume),
-            "builtin-chapter" => Ok(Self::BuiltinChapter),
-            "builtin-series" => Ok(Self::BuiltinSeries),
-            "builtin-titletree" => Ok(Self::BuiltinTitletree),
-            other => Err(format!("unknown rule kind {other:?}")),
-        }
-    }
-}
-
-impl std::fmt::Display for RuleKind {
-    /// The exact inverse of [`FromStr::from_str`] above, kept beside it so
-    /// the two cannot drift — [`replace_all`] writes this back to the same
-    /// `rule.kind` column [`read`] parses it from.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+    /// The value the `rule.kind` column holds for this kind.
+    fn name(self) -> &'static str {
+        match self {
             Self::Prefix => "prefix",
             Self::Regex => "regex",
             Self::BuiltinVolume => "builtin-volume",
             Self::BuiltinChapter => "builtin-chapter",
             Self::BuiltinSeries => "builtin-series",
             Self::BuiltinTitletree => "builtin-titletree",
-        })
+        }
+    }
+}
+
+impl FromStr for RuleKind {
+    type Err = String;
+
+    /// # Errors
+    ///
+    /// Returns an error naming `s` and every kind there is, if `s` is none of
+    /// the six values the `rule.kind` column holds. A person with a rules file
+    /// from another build has only this message to correct it by.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        (Self::ALL.into_iter())
+            .find(|kind| kind.name() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown rule kind {s:?}: this build reads {}",
+                    Self::ALL.map(Self::name).join(", ")
+                )
+            })
+    }
+}
+
+impl std::fmt::Display for RuleKind {
+    /// The exact inverse of [`FromStr::from_str`] above, both through
+    /// [`RuleKind::name`] so the two cannot drift — [`replace_all`] writes
+    /// this back to the same `rule.kind` column [`read`] parses it from.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 

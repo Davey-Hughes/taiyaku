@@ -2541,9 +2541,9 @@ fn align(args: &[String]) -> Result<(), String> {
 
     let variant = Variant::selected()?;
     // Cut joined spreads in half on BOTH sides before solving. Which edition
-    // joins a spread is not fixed - originals split them and English releases join
-    // them here, but the colour editions join them too, so the same pair read
-    // the other way round puts the spreads on the other side.
+    // joins a spread is not fixed - originals split them and English releases
+    // join them here, but the colour editions join them too, so the same pair
+    // read the other way round puts the spreads on the other side.
     let direction = reading_direction(args);
     let started = std::time::Instant::now();
     let a = cached_edition(&cache_root, &a_members, direction, variant)?;

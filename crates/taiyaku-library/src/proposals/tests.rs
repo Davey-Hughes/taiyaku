@@ -340,6 +340,54 @@ fn preview_fills_the_edition_kind_the_vocabulary_implies() {
 }
 
 #[test]
+fn a_translated_directory_is_proposed_as_an_edition_of_kind_fan() {
+    // The word before `Translated` varies between libraries, so the
+    // vocabulary matches on `Translated` alone.
+    let library = library_with_series(&["Bocchi the Rock!", "Bocchi the Rock! - Group Translated"]);
+    let conn = library.conn();
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0)
+        .expect("open")
+        .into_iter()
+        .find(|p| p.kind == "edition-of")
+        .expect("an edition-of proposal");
+    assert!(
+        proposal
+            .reason
+            .contains("the suffix matches the edition vocabulary"),
+        "{}",
+        proposal.reason,
+    );
+
+    assert_eq!(
+        proposal.score, 2.0,
+        "the word and the equal volume counts, one each"
+    );
+
+    let previewed = proposals::preview(&conn, proposal.id).expect("preview");
+
+    assert_eq!(previewed.set_series.as_deref(), Some("Bocchi the Rock!"));
+    assert_eq!(previewed.set_kind.as_deref(), Some("fan"));
+}
+
+#[test]
+fn a_translated_colour_edition_implies_fan_and_not_official() {
+    // Two edition words match this suffix and they imply different kinds, so
+    // the order of `EDITION_WORDS` decides.
+    let library = library_with_series(&[
+        "Go-Toubun no Hanayome",
+        "Go-Toubun no Hanayome - Alt Translated Full Color Edition",
+    ]);
+    let conn = library.conn();
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0).expect("open").remove(0);
+
+    let previewed = proposals::preview(&conn, proposal.id).expect("preview");
+
+    assert_eq!(previewed.set_kind.as_deref(), Some("fan"));
+}
+
+#[test]
 fn preview_refuses_exactly_what_accept_refuses() {
     // The refusals are the reason `accept` derived its own pattern. Splitting
     // it must not leave them only on the write path, or a client would be

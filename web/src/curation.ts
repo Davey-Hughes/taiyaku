@@ -355,6 +355,17 @@ const KIND_LABELS: Record<string, string> = {
  */
 export const kindLabel = (kind: string): string => KIND_LABELS[kind] ?? kind
 
+/**
+ * The word a screen prints for an edition's stored `kind`.
+ *
+ * **For display only.** The store and the routes take `fan`, and
+ * `parse_edition_kind` refuses `other`, so a control keeps the stored value
+ * and puts only its text through here. A kind with no word of its own is shown
+ * as itself.
+ */
+export const editionKindLabel = (kind: string): string =>
+  kind === 'fan' ? 'other' : kind
+
 const KIND_RELATIONS: Record<string, string> = {
   'edition-of': 'an edition of',
   'same-series': 'the same series as',
@@ -404,7 +415,7 @@ export function consequence(
   res: Resolution,
 ): string {
   const parts = [`add edition ${rule.set_edition_key ?? '(none)'}`]
-  if (rule.set_kind) parts.push(`kind ${rule.set_kind}`)
+  if (rule.set_kind) parts.push(`kind ${editionKindLabel(rule.set_kind)}`)
   if (rule.set_language) parts.push(`language ${rule.set_language}`)
   const more =
     res.also_resolves.length > 0

@@ -7175,6 +7175,6 @@ pub(crate) use placement::tests::{
     beside_its_volume, copies_in_entry, copy_anchored, copy_pair, two_copies_of_v01, volume_pair,
 };
 #[cfg(test)]
-mod titletree_tests;
-#[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod titletree_tests;

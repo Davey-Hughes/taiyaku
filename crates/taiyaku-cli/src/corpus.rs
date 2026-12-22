@@ -475,16 +475,16 @@ fn duplicates_flags_a_file_that_is_not_the_volume_it_claims() {
 /// volume. But `mesvozux` is not an impostor of nothing — it is the *Gaiden*
 /// spinoff filed under the main series' name, and the corpus holds the real
 /// edition it belongs to: `en-gaiden-v01.cbz`. `docs/notes.md` records that
-/// pairing and records the main-series originals refusing that same edition. Handing
-/// it to `--against` inverts the flagging: `mesvozux` pairs with the reference
-/// and is ranked, while `hamaji` and `krc` — the two real scans of the volume
-/// the set is actually named for — pair nothing with it and are the ones
-/// flagged instead. A reference edition is the only thing in this protocol that
-/// can distinguish an impostor from a set of impostors, and this is the one
-/// case in the corpus where handing it one does not merely confirm the set's
-/// own reading but reverses it outright: the copy the set calls the odd one out
-/// is the only one that really is this volume, once judged against the edition
-/// it belongs to.
+/// pairing and records the main-series scans refusing that same edition.
+/// Handing it to `--against` inverts the flagging: `mesvozux` pairs with the
+/// reference and is ranked, while `hamaji` and `krc` — the two real scans of
+/// the volume the set is actually named for — pair nothing with it and are the
+/// ones flagged instead. A reference edition is the only thing in this protocol
+/// that can distinguish an impostor from a set of impostors, and this is the
+/// one case in the corpus where handing it one does not merely confirm the
+/// set's own reading but reverses it outright: the copy the set calls the odd
+/// one out is the only one that really is this volume, once judged against the
+/// edition it belongs to.
 ///
 /// `resolve` runs twice over the same three directories, once with no
 /// reference and once against the Gaiden edition, so the inversion is
@@ -557,9 +557,9 @@ fn duplicates_against_the_gaiden_edition_inverts_which_copy_is_flagged() {
     );
 }
 
-/// Base selection against a reference edition: four Chainsaw Man originals against
-/// the English release. `src-b` holds 199 images to the others' 198 and wins on
-/// content.
+/// Base selection against a reference edition: four Japanese scans of Chainsaw
+/// Man against the English release. `src-b` holds 199 images to the others' 198
+/// and wins on content.
 ///
 /// Also asserted: the cluster shape. `src-a` and `src-c` are true identity at
 /// 198 slots each and merge into one cluster; `src-b` stands alone on its 199th
