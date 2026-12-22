@@ -357,6 +357,23 @@ else
   run node scripts/check-comments.mjs
 fi
 
+# --- the names-and-paths check ---
+# The `names-and-paths` workflow, mirrored here over the branch's commits and this checkout's tracked
+# files. The names come from a file outside the repository, so without one only the fixed rules run.
+# A file that is named and cannot be read fails the gate, since falling back would hide that no name
+# was looked for.
+if ! command -v node >/dev/null 2>&1; then
+  note_skip "the names-and-paths check (node not on PATH)"
+else
+  run node --test scripts/name-match.test.mjs scripts/name-list.test.mjs scripts/check-names-and-paths.test.mjs
+  if [ -n "${TAIYAKU_NAME_LIST:-}" ]; then
+    run node scripts/check-names-and-paths.mjs
+  else
+    run node scripts/check-names-and-paths.mjs --fixed-only
+    note_skip "names from the name list (TAIYAKU_NAME_LIST unset)"
+  fi
+fi
+
 # --- the `default-features` job ---
 # Every build above turns every feature on, so this is the only one of what a plain `cargo build`
 # makes: no RAR or PDF backend, where taiyaku-read refuses each by name. CI runs it with no libarchive

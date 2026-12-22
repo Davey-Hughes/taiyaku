@@ -17,6 +17,11 @@ comes next. This file adds the conventions and traps they leave out.
 - `TAIYAKU_CORPUS` points the gate at a local directory of real archives for
   the standing corpus checks. Published pages are never committed; fixtures
   are generated or transcribed.
+- `TAIYAKU_NAME_LIST` points at a local file holding the name list
+  (docs/ci.md, "The names-and-paths check"). Without it the gate checks home
+  paths and tailnet hosts only, and reports the names `NOT MEASURED`. A red
+  `names-and-paths` check is fixed in the commit or the pull request text it
+  names, never by a later commit.
 - `.forgejo/workflows/ios.yml` runs the `TaiyakuKit` SwiftPM unit tests (with
   `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping those that start a server on
   `127.0.0.1`) and an XcodeGen iOS Simulator app build on an optional macOS

@@ -52,6 +52,7 @@ judged. The `changes` job gives the paths to `scripts/ci-changes.mjs`:
 | `docs/contracts/` | all five |
 | the rest of `docs/`, and Markdown at the root | none |
 | `docs/status.md` | the Rust jobs, only when a test count it states moved, since `test` checks that count |
+| `names-and-paths.yml`, its scripts and their tests | none, since `names-and-paths.yml` runs those tests itself |
 | anything else | all five |
 
 A moved file counts under both its paths. `ios.yml` and `advisories.yml` pick
@@ -201,6 +202,15 @@ description edit. `pr-title.yml` costs a clone and one request. Its status,
 branch protection — that step is separate, since the check's status does not exist
 until the first run against a PR.
 
+`names-and-paths.yml` runs when a PR is opened, edited, reopened or pushed to, and
+fails when its title, its description, its commits or its files hold a name from the
+name list, a real home path or a tailnet host. It is a workflow of its own for the
+reason `pr-title.yml` is: an edited title or description changes its answer. It also
+runs on a push to `main`, where it blocks nothing. Its status,
+`names-and-paths / check (pull_request)`, becomes a required check on `main` once
+added to branch protection, after the first run has reported it, so it carries no
+`paths:` filter. See "The names-and-paths check" below.
+
 `merge-message.yml` runs after every push to `main`. It rebuilds each new commit's
 message from its PR's title and description with the wrapper the forge serves
 (`wrap-commit.js`) and fails on any difference, and on a commit with no `(#N)`. It
@@ -262,10 +272,10 @@ request or branch so pushes made while the Mac is offline do not pile up.
 ## The local mirror, and the one thing it cannot mirror
 
 `scripts/check-all.sh` reproduces the five gate jobs above, in the same order with
-the same flags, whatever the branch changed, and the `changes` job's tests and
-comment guard, so the local gate and the CI gate cannot drift. That claim was
-false between M5a and 2026-08-07: the script said "three jobs" and reproduced
-three while CI had grown a fourth, so **a TypeScript change could take the local
+the same flags, whatever the branch changed, the `changes` job's tests and
+comment guard, and the names-and-paths check, so the local gate and the CI gate
+cannot drift. That claim was false between M5a and 2026-08-07: the script said "three
+jobs" and reproduced three while CI had grown a fourth, so **a TypeScript change could take the local
 gate green having had nothing run against it at all**. The `wasm` job had
 drifted the narrower way over the same period — its two `cargo build`s were
 mirrored, but not the `wasm-pack` package build or the smoke run, which is the
@@ -1821,6 +1831,132 @@ base or a readable budget.
   file or a library that was added, removed, moved or renamed is an event the
   code handles; only `was tried` and `were tried` stay.
 
+## The names-and-paths check
+
+**The forge mirrors every branch to a public copy**, so the names of source sites,
+scanlation groups and machines, real home paths and tailnet hosts must stay out of
+the files, the commits and the pull requests' text, which becomes the commit
+message on `main`. `scripts/check-names-and-paths.mjs` looks for them, in
+`names-and-paths.yml` and in `scripts/check-all.sh` after the comment guard. Both run
+the scripts' own tests first.
+
+**The names come from a list that is a secret.** Committing it would publish what it
+keeps out, and so would committing hashes: anyone can hash a public list of manga
+sites and see which ones match. CI reads it from the forge secret `NAME_LIST`, and a
+local run from the file that `TAIYAKU_NAME_LIST` points at. No output quotes a match,
+since a log would spread it. A line gives the place, the kind of hit and, where the
+name has one, the alias to write instead.
+
+**A check that could not look fails**, with exit 2 where a hit exits 1: a missing or
+malformed list, no answer from the forge, or a clone that lacks a commit it needs. A
+pull request from a fork gets no secrets, so it always fails this way. Its branch
+has to be pushed to this repository to be checked.
+
+### What each run reads
+
+- **A pull request:** its title and description, as the forge's API gives them when
+  the run starts; the message, author, committer and changed files of every commit
+  since the merge base; and every file at its head. File paths are read too, and
+  of a submodule only its path.
+- **A push to `main`:** the pushed commits and every file at the new tip, or the
+  files alone after a forced push.
+- **The local gate:** the commits since the merge base with `origin/main`, and the
+  tracked files as they are on disk. Without `TAIYAKU_NAME_LIST` it applies the
+  fixed rules alone and lists the names under `NOT MEASURED`. A variable that names
+  a file it cannot read fails the gate.
+- **A draft:** `node scripts/check-names-and-paths.mjs --text <file>` reads one file,
+  such as a description before it is posted. It needs `TAIYAKU_NAME_LIST` set and
+  exits 2 without it, unless `--fixed-only` asks for the fixed rules alone.
+
+The job fetches the full history, where the `changes` job deepens a shallow clone
+until it finds a merge base. A branch that merged an older one reaches back past
+that point, and the scan refuses a clone that was cut off inside its range.
+
+### The fixed rules
+
+Two rules need no secret, so they are in `scripts/name-match.mjs`:
+
+- a home path, unless its user is one of `PLACEHOLDERS`, such as `alice`, which
+  stand for anyone. It has three forms:
+  - `/home/<user>` or `/Users/<user>` at the start of a path, or under a directory
+    that holds homes: `/var/home`, `/export/home`, `/mnt/<drive>/Users`,
+    `/<drive>/Users` with a drive of one letter, `/Volumes/<disk>/Users` or
+    `/System/Volumes/Data/Users`. The path may stand straight after a compiler flag
+    of one letter, as in `-I/home/<user>/include`;
+  - `C:\Users\<user>`, in any case and with any number of backslashes;
+  - `-home-<user>` or `-Users-<user>`, which starts the name of an agent's project
+    directory;
+- a tailnet host, `*.ts.net`.
+
+**A `home` directory further down a path or a URL is ordinary text**, as in
+`web/src/home/List.tsx`, and nothing in the name list can allow a home path. So
+the first form, a flag before it included, does not count straight after a letter, a
+digit, `.`, `_` or `~`. A hyphen may stand before the path, as in
+`${DIR:-/home/<user>}`, but not before the flag. The third form does not count after a
+letter, a digit or a hyphen, which lets `take-home-pay` and a CSS variable such as
+`--home-grid` pass.
+
+**There is no rule for private address ranges.** The tests of proxy trust and of
+address classification need example addresses in them, so a rule would fail ordinary
+text. A real address goes on the list by value.
+
+### Reading a failure
+
+- **`commit <sha>, …`**: rewrite that commit and force-push. A later commit that
+  takes the text out does not clear the check, because the branch still publishes
+  the earlier one.
+- **`the file with object <sha>`**: the file's path holds a hit itself, so it is not
+  printed. `git ls-tree -r <commit>` lists the id of each file's object beside its
+  path, so search its output for the id. Where the line names no commit, use `HEAD`,
+  or `git ls-files -s` for a local run.
+- **`PR title` or `PR description`**: edit it, which starts a new run.
+- **A commit that merges the target branch in**: the target's files are reported
+  under the merge, though the branch did not write them. Rebase on the target
+  instead, as `AGENTS.md` asks.
+- **A path with no commit**: the branch did not bring the text in; it is already on
+  the target branch, and is fixed there. The check stays red until the branch is
+  rebased on that fix, since it reads the files at the branch's own head. In a local
+  run it can also be an edit that is not committed yet.
+
+### Keeping the list in step
+
+The files the list is built from stay outside the repository. After a change to one:
+
+```bash
+node scripts/name-list.mjs build --table <table> --allowed <allowed> --extras <extras> --out <list>
+TAIYAKU_NAME_LIST=<list> node scripts/check-names-and-paths.mjs   # in an up-to-date checkout of main
+node scripts/name-list.mjs push <list>                            # with FORGEJO_TOKEN set
+```
+
+The scan comes before the upload because a new name that `main` already holds would
+fail every open pull request. Ordinary text that a name matches gets a row in the
+allowed file, with a reason. Such a row works for a `loose` name only: `build`
+drops one whose name is `exact`, and does not say so. `push` prints the list's
+digest and its counts, and so does a CI run whose scan finishes, with hits or
+without; `node scripts/name-list.mjs digest <list>` prints the same line for the
+local file, so a stale copy on the forge shows.
+
+### What it cannot do
+
+- Keep a branch from being published. It runs after the push, when the mirror may
+  already have the branch; only a check before the push, such as the local gate, can.
+- Find a name that is not on the list, or an ID (of a session, a device, a book) that
+  was not added to it by value.
+- Find a name of five letters and digits or fewer inside a longer word, since
+  ordinary words hold such short runs by chance.
+- Find a home path written straight after a longer flag, a host or another word, as in
+  `-isystem/home/<user>`, `ssh://host/home/<user>` or the `a/home/<user>` of
+  `git diff --no-index`, or under a directory of homes not named above. Nor does it
+  find `C:/users/<user>`, in lower case with forward slashes, or an agent's directory
+  for other homes: `C--Users-<user>-`, `-mnt-c-Users-<user>-`, `-var-home-<user>-`.
+- Read a branch's name, which the mirror publishes with the branch.
+- Read the forge's comments and reviews, or history from before the merge base.
+- Stop someone with push access who sets out to read the secret, since they can
+  change the workflow.
+- Find an `exact` name, a home path or a tailnet host inside a UTF-16 file, or any
+  text inside compressed data, such as a PNG or an archive.
+- See, in a local run, commits that the clone's `.git/info/grafts` file hides.
+
 ## Formatting, and the tool that checks it
 
 Until 2026-08-07 the TypeScript half had **no formatting check at all**, which
@@ -1975,7 +2111,7 @@ that job's section below.
 | `ci.yml`, `test` job | `26.7.0` **twice** — download URL and symlink target | the two halves can disagree with each other |
 | `ci.yml`, `wasm` job | `26.7.0` **twice** — download URL and symlink target | the same |
 | `mutants.yml`, `sweep` job | `26.7.0` **twice** — download URL and symlink target | the same |
-| `pr-title.yml` and `merge-message.yml` | image tag `node:26-trixie`, once each | the same floating tag |
+| `pr-title.yml`, `merge-message.yml` and `names-and-paths.yml` | image tag `node:26-trixie`, once each | the same floating tag |
 | `Dockerfile`, `web` stage | `FROM node:26-trixie` | the same floating tag |
 
 `.node-version` is read by nothing in this repository, so it is not a

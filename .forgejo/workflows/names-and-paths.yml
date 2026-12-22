@@ -1,0 +1,84 @@
+# Fails a pull request that holds a name from the name list, a real home path or a tailnet host, in
+# its title or description, in its commits or in its files. The script is
+# scripts/check-names-and-paths.mjs; docs/ci.md, "The names-and-paths check", says why the list is a
+# secret and how to read a failure.
+#
+# IT CANNOT KEEP A BRANCH FROM BEING PUBLISHED: it runs after the push, and by then the forge may have
+# mirrored the branch. A red check asks for the commit that brought the text in to be rewritten, or for
+# the title or description to be edited. On a push to `main` it is a backstop, and blocks nothing.
+#
+# A WORKFLOW OF ITS OWN, NOT A JOB IN ci.yml, for the reason `pr-title.yml` gives: an edited title or
+# description changes its answer, and `ci.yml` does not run on `edited`.
+#
+# NO `paths:` FILTER: `names-and-paths / check (pull_request)` is meant to be a required check on
+# `main`, and a pull request that a filter left out would wait for its status for good.
+
+name: names-and-paths
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+  push:
+    branches: [main]
+
+# Two quick edits must not leave the older run's status on a required check. A push has its own sha
+# for a group, so no merge cancels the run of another.
+concurrency:
+  group: names-and-paths-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: docker
+    timeout-minutes: 10
+    # The `web` job's image, so a clone with git and a node that matches `.node-version`; no
+    # action, for the reason `ci.yml` gives at its top.
+    container:
+      image: node:26-trixie
+    steps:
+      - name: Checkout
+        # Full history, where `ci.yml` deepens a shallow clone until it finds a merge base. A merge
+        # commit on the branch can bring in a side that left `main` before that base. The clone would
+        # be cut off inside that side, and the scan refuses such a clone, however often it is re-run.
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+      # A re-run whose pull request has moved on stops here: it would read the new commit and put its
+      # status on the old one.
+      - name: Fetch the target branch
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$HEAD_SHA" ]; then
+            echo "The pull request has moved to $head, and this run reports on $HEAD_SHA." >&2
+            exit 2
+          fi
+          git fetch -q origin "+refs/heads/$FORGEJO_BASE_REF:refs/remotes/origin/$FORGEJO_BASE_REF"
+      # Before the scan, so that a matcher that fails its own tests passes nothing. The runner gives
+      # every step its token under both names, and a test has no business with it.
+      - name: Test the scripts
+        run: |
+          env -u FORGEJO_TOKEN -u GITHUB_TOKEN node --test \
+            scripts/name-match.test.mjs scripts/name-list.test.mjs scripts/check-names-and-paths.test.mjs
+      # A pull request from a fork gets no secrets. Its list is empty, which fails the scan.
+      - name: Scan for names and paths
+        env:
+          NAME_LIST: ${{ secrets.NAME_LIST }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            node scripts/check-names-and-paths.mjs --pr "$PR_NUMBER" --base "refs/remotes/origin/$FORGEJO_BASE_REF"
+          else
+            node scripts/check-names-and-paths.mjs --push "$BEFORE" "$AFTER"
+          fi

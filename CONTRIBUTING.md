@@ -79,7 +79,7 @@ merging; `--dry-run` stops after showing it and `--yes` skips the question.
 The web squash merge form has a **Wrap to 72** button that wraps the message
 in place and must be pressed before merging.
 
-Two workflows guard the message path:
+Three workflows guard the message path:
 
 - `pr-title.yml` runs when a PR is opened, edited, reopened or pushed to, and fails when the title
   plus ` (#N)` is over 72 columns. Its status, `pr-title / check (pull_request)`, is a required
@@ -88,6 +88,11 @@ Two workflows guard the message path:
   with the wrapper, and fails on a mismatch or a commit without `(#N)`. It cannot block a merge;
   a red mark on `main` is the signal. It skips forced pushes, and fails as a check that could not
   run in a shallow clone, where an ordinary push can look forced.
+- `names-and-paths.yml` runs when `pr-title.yml` does and after every push to `main`, and fails
+  when the title, the description, a commit or a file holds a name from the name list, a real home
+  path or a tailnet host. Its status, `names-and-paths / check (pull_request)`, is a required check
+  on `main` once added to branch protection. A PR from a fork always fails it, because it gets no
+  secret and the list is one. See `docs/ci.md`, "The names-and-paths check".
 
 Once per clone, so a non-fast-forward `git pull` fails rather than quietly
 creating a merge commit:
