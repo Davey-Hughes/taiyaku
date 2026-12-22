@@ -516,6 +516,7 @@ beforeEach(() => {
   vi.mocked(api.listLibraries).mockResolvedValue({ libraries: [] })
   vi.mocked(status.status).mockResolvedValue({
     libraries: [],
+    arrangement: [],
     restricted: false,
   })
   vi.mocked(api.libraryScanStatus).mockImplementation((id) =>

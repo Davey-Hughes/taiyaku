@@ -398,10 +398,24 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
         ("locale", json!("en<script>")),
         ("locale", json!("zh-Hant-TW-other")),
         ("account", json!({"admin": true})),
+        (
+            "collapsedGroups",
+            json!({"1": (1..=65).collect::<Vec<_>>()}),
+        ),
+        (
+            "collapsedGroups",
+            json!({"1": (1..=33).collect::<Vec<_>>(), "2": (34..=65).collect::<Vec<_>>()}),
+        ),
+        ("collapsedGroups", json!({"one": [5]})),
+        ("collapsedGroups", json!({"1": [5.5]})),
+        ("collapsedGroups", json!([5])),
     ] {
         let mut display = display();
         display[key] = value;
-        invalid.push(format!("; {}", display_cookie(&display)));
+        let cookie = display_cookie(&display);
+        // Under the cookie's length limit, so a refusal is the slice's own.
+        assert!(cookie.len() < "taiyaku_display=".len() + 768, "{key}");
+        invalid.push(format!("; {cookie}"));
     }
     for key in ["layout", "editionSelector"] {
         let mut display = display();
@@ -454,6 +468,32 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
     assert_eq!(start["presentation"]["showFullGridTitles"], true);
     assert_eq!(start["presentation"]["layout"], "table");
     assert_eq!(start["presentation"]["editionSelector"], false);
+    renderer.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_collapsed_groups_slice_reaches_the_seed() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let session = cookie(&state, 1, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let url = "/?show=unread&sort=title";
+    let with = |groups: Value| {
+        let mut display = display();
+        display["collapsedGroups"] = groups;
+        raw_get(url, &format!("{session}; {}", display_cookie(&display)))
+    };
+    let start = seed(request(&router, with(json!({"1": [5]}))).await).await;
+    assert_eq!(start["presentation"]["collapsedGroups"], json!({"1": [5]}));
+    // 64 in all is the most the slice holds, across every account.
+    let most = json!({"1": (1..=32).collect::<Vec<_>>(), "2": (33..=64).collect::<Vec<_>>()});
+    let start = seed(request(&router, with(most.clone())).await).await;
+    assert_eq!(start["presentation"]["collapsedGroups"], most);
+    let start = seed(request(&router, get(url, &session)).await).await;
+    assert!(
+        start["presentation"].get("collapsedGroups").is_none(),
+        "{}",
+        start["presentation"]
+    );
     renderer.shutdown().await;
 }
 
@@ -624,6 +664,13 @@ async fn account_document_contains_only_its_owners_metadata() {
             [credential::token_sha256(&expired_token)],
         )
         .unwrap();
+        taiyaku_library::test_support::plant_arrangement(
+            &conn,
+            1,
+            &json!({"revision": 3, "items": [
+                {"kind": "group", "id": 4, "name": "Reading shelf", "libraries": []},
+            ]}),
+        );
     }
     let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
     let url = "/account?from=direct";
@@ -743,6 +790,21 @@ async fn account_document_contains_only_its_owners_metadata() {
                 .iter()
                 .any(|row| row["name"] == key)
         );
+        // Each account's own arrangement, for the page's Libraries section.
+        let groups: Vec<_> = start["arrangement"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "group")
+            .map(|group| group["name"].clone())
+            .collect();
+        if owner == 1 {
+            assert_eq!(start["arrangement"]["revision"], 3);
+            assert_eq!(groups, [json!("Reading shelf")]);
+        } else {
+            assert_eq!(start["arrangement"]["revision"], 0);
+            assert!(groups.is_empty(), "{groups:?}");
+        }
         let rows = start["sessions"].as_array().unwrap();
         assert_eq!(rows.len(), sessions);
         let current: Vec<_> = rows.iter().filter(|row| row["current"] == true).collect();
@@ -755,6 +817,14 @@ async fn account_document_contains_only_its_owners_metadata() {
         assert_eq!(current[0]["id"], format!("document-{hex}"));
     }
     renderer.shutdown().await;
+}
+
+/// The narrowing a library or series seed carries: both keys, each `null`
+/// where the address names none. The web refuses a seed that lacks one.
+#[track_caller]
+fn assert_narrowing(start: &Value, library: Option<i64>, group: Option<i64>) {
+    assert_eq!(start.get("library"), Some(&json!(library)), "library");
+    assert_eq!(start.get("group"), Some(&json!(group)), "group");
 }
 
 #[tokio::test]
@@ -776,7 +846,7 @@ async fn a_document_uses_the_all_library_grant_or_first_decoded_id() {
     let cookie = cookie(&state, 2, "fresh");
     let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
     let all = seed(request(&router, get("/", &cookie)).await).await;
-    assert_eq!(all["library"], Value::Null);
+    assert_narrowing(&all, None, None);
     assert_eq!(all["account"]["user_id"], 2);
     assert_eq!(all["status"]["restricted"], true);
     assert_eq!(all["grid"]["series"].as_array().unwrap().len(), 2);
@@ -789,7 +859,7 @@ async fn a_document_uses_the_all_library_grant_or_first_decoded_id() {
     renderer.wait_until_ready().await;
     let scoped = seed(request(&router, get(url, &cookie)).await).await;
     assert_eq!(scoped["url"], url);
-    assert_eq!(scoped["library"], 2);
+    assert_narrowing(&scoped, Some(2), None);
     assert_eq!(scoped["grid"]["series"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["grid"]["series"][0]["title"], "Series B");
     assert!(
@@ -1086,6 +1156,10 @@ async fn only_html_document_gets_with_a_current_cookie_can_render() {
         "/?library=foo",
         "/?library=01",
         "/?library=999",
+        "/?group=0",
+        "/?group=03",
+        "/?group=abc",
+        "/?group=",
         "/?%71=a&q=",
         "/?q=+",
         "/search",
@@ -1260,59 +1334,217 @@ async fn library_grant_and_directory_reach_are_distinct() {
     assert_eq!(body_string(denied).await, INDEX);
 }
 
+/// Account 1's group, holding Kids alone.
+const GROUP: i64 = 5;
+
+/// [`GROUP`] over [`test_support::router_over_a_library_nested_in_another`],
+/// whose administrator sees Manga and Kids, so the group draws a narrower
+/// grid than every library's.
+struct KidsGroup {
+    nested: test_support::NestedLibraries,
+    router: Router,
+    renderer: Arc<WebRenderer>,
+    cookie: String,
+    group: Value,
+    _fixture: Fixture,
+}
+
+async fn kids_group(name: &str) -> KidsGroup {
+    let nested = test_support::router_over_a_library_nested_in_another();
+    let fixture = Fixture::new(name);
+    let group = json!({"kind": "group", "id": GROUP, "name": "Shelf", "libraries": [nested.kids]});
+    taiyaku_library::test_support::plant_arrangement(
+        &nested.state.library.conn(),
+        1,
+        &json!({"revision": 1, "items": [group]}),
+    );
+    let cookie = cookie(&nested.state, 1, "fresh");
+    let (router, renderer) = paired_app(&fixture, &nested.state, SUCCESS).await;
+    KidsGroup {
+        nested,
+        router,
+        renderer,
+        cookie,
+        group,
+        _fixture: fixture,
+    }
+}
+
+/// The series of the work `slug`.
+fn series_of(state: &ServeState, slug: &str) -> i64 {
+    state
+        .library
+        .conn()
+        .query_row(
+            "SELECT series_id FROM work WHERE slug = ?1",
+            [slug],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|e| panic!("the series of {slug}: {e}"))
+}
+
+async fn api_json(router: &Router, url: &str, cookie: &str) -> Value {
+    let response = request(router, get(url, cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK, "{url}");
+    serde_json::from_str(&body_string(response).await).unwrap()
+}
+
 #[tokio::test]
-async fn a_group_address_gets_the_every_library_first_page() {
-    // The web keys its first-page data by `library` alone, so a group's grid
-    // seeded here would stand under every library's address. The group's own
-    // first page moves with the web that reads it (the spec's "A group's scope").
-    const GROUP: i64 = 5;
+async fn a_group_address_gets_the_groups_first_page() {
     let url = &format!("/?group={GROUP}");
     assert_eq!(
         DocumentRoute::from_uri(&url.parse().unwrap()),
         Some(DocumentRoute::Library {
             library: None,
+            group: Some(GROUP),
             chip: LibraryChip::All
         })
     );
-    let nested = test_support::router_over_a_library_nested_in_another();
-    let fixture = Fixture::new("document-group");
-    let state = &nested.state;
-    // The administrator sees Manga and Kids, so a group of Kids alone would
-    // draw a narrower grid than every library's.
-    let group = json!({"kind": "group", "id": GROUP, "name": "Shelf", "libraries": [nested.kids]});
-    taiyaku_library::test_support::plant_arrangement(
-        &state.library.conn(),
-        1,
-        &json!({"revision": 1, "items": [group]}),
-    );
-    let cookie = cookie(state, 1, "fresh");
-    let (router, renderer) = paired_app(&fixture, state, SUCCESS).await;
-    let every = seed(request(&router, get("/", &cookie)).await).await;
-    assert_eq!(every["grid"]["series"].as_array().unwrap().len(), 2);
-    renderer.wait_until_ready().await;
-    let kids = format!("/?library={}", nested.kids);
-    let kids = seed(request(&router, get(&kids, &cookie)).await).await;
+    let k = kids_group("document-group").await;
+    let grid = api_json(
+        &k.router,
+        &format!("/api/library/series?group={GROUP}"),
+        &k.cookie,
+    )
+    .await;
     assert_eq!(
-        kids["grid"]["series"].as_array().unwrap().len(),
+        grid["series"].as_array().unwrap().len(),
         1,
-        "the group's own grid would hold Kids Book alone"
+        "the group holds Kids Book alone: {grid}"
     );
-    renderer.wait_until_ready().await;
-    let mut grouped = seed(request(&router, get(url, &cookie)).await).await;
+    let home = api_json(
+        &k.router,
+        &format!("/api/library/home?group={GROUP}"),
+        &k.cookie,
+    )
+    .await;
+    assert_ne!(
+        home,
+        api_json(&k.router, "/api/library/home", &k.cookie).await,
+        "every library's home lists Manga Book too"
+    );
+    k.renderer.wait_until_ready().await;
+    let grouped = seed(request(&k.router, get(url, &k.cookie)).await).await;
+    assert_eq!(grouped["page"], "library");
     assert_eq!(grouped["url"], *url);
-    assert_eq!(grouped["library"], Value::Null);
+    assert_narrowing(&grouped, None, Some(GROUP));
     assert_eq!(
         grouped["status"]["arrangement"],
-        json!([group, {"kind": "library", "id": nested.manga}]),
+        json!([k.group, {"kind": "library", "id": k.nested.manga}]),
         "the saved group is read"
     );
+    assert_eq!(grouped["grid"], grid);
+    assert_eq!(grouped["home"], home);
+}
+
+#[tokio::test]
+async fn a_series_first_page_under_a_group() {
+    let k = kids_group("document-group-series").await;
+    let kids = series_of(&k.nested.state, "kids-book-v01");
+    let url = format!("/series/{kids}?group={GROUP}");
     assert_eq!(
-        grouped["grid"]["series"].as_array().unwrap().len(),
-        2,
-        "every library's grid, not the group's"
+        DocumentRoute::from_uri(&url.parse().unwrap()),
+        Some(DocumentRoute::Series {
+            id: kids,
+            library: None,
+            group: Some(GROUP),
+        })
     );
-    grouped["url"] = every["url"].clone();
-    assert_eq!(grouped, every);
+    let api = api_json(
+        &k.router,
+        &format!("/api/library/series/{kids}?group={GROUP}"),
+        &k.cookie,
+    )
+    .await;
+    k.renderer.wait_until_ready().await;
+    let start = seed(request(&k.router, get(&url, &k.cookie)).await).await;
+    assert_eq!(start["page"], "series");
+    assert_eq!(start["url"], url);
+    assert_eq!(start["seriesId"], kids);
+    assert_narrowing(&start, None, Some(GROUP));
+    assert_eq!(start["series"], api);
+
+    // Manga Book's page renders unnarrowed, and the group, which holds none
+    // of it, refuses it as the API's 404 does.
+    let manga = series_of(&k.nested.state, "manga-book-v01");
+    k.renderer.wait_until_ready().await;
+    seed(request(&k.router, get(&format!("/series/{manga}"), &k.cookie)).await).await;
+    let outside = format!("/series/{manga}?group={GROUP}");
+    assert_eq!(
+        request(&k.router, get(&format!("/api/library{outside}"), &k.cookie))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    k.renderer.wait_until_ready().await;
+    assert_eq!(
+        body_string(request(&k.router, get(&outside, &k.cookie)).await).await,
+        INDEX
+    );
+}
+
+#[tokio::test]
+async fn a_group_and_a_library_together_get_the_plain_page() {
+    let k = kids_group("document-group-and-library").await;
+    let kids = series_of(&k.nested.state, "kids-book-v01");
+    let manga = k.nested.manga;
+    for url in [
+        format!("/?group={GROUP}&library={manga}"),
+        format!("/series/{kids}?library={manga}&group={GROUP}"),
+    ] {
+        assert_eq!(
+            DocumentRoute::from_uri(&url.parse().unwrap()),
+            None,
+            "{url}"
+        );
+        k.renderer.wait_until_ready().await;
+        assert_eq!(
+            body_string(request(&k.router, get(&url, &k.cookie)).await).await,
+            INDEX,
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_group_the_caller_lacks_gets_the_plain_page() {
+    const THEIRS: i64 = 7;
+    let k = kids_group("document-group-lacking").await;
+    let state = &k.nested.state;
+    let reader = state
+        .library
+        .conn()
+        .query_row("SELECT id FROM user WHERE name = 'manga'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let theirs =
+        json!({"kind": "group", "id": THEIRS, "name": "Theirs", "libraries": [k.nested.manga]});
+    taiyaku_library::test_support::plant_arrangement(
+        &state.library.conn(),
+        reader,
+        &json!({"revision": 1, "items": [theirs]}),
+    );
+    let at_theirs = format!("/?group={THEIRS}");
+    k.renderer.wait_until_ready().await;
+    let drawn =
+        seed(request(&k.router, get(&at_theirs, &cookie(state, reader, "fresh"))).await).await;
+    assert_eq!(drawn["group"], THEIRS, "its owner draws it");
+
+    let kids = series_of(state, "kids-book-v01");
+    for url in [
+        "/?group=99".to_owned(),
+        at_theirs,
+        format!("/series/{kids}?group=99"),
+        format!("/series/{kids}?group={THEIRS}"),
+    ] {
+        k.renderer.wait_until_ready().await;
+        assert_eq!(
+            body_string(request(&k.router, get(&url, &k.cookie)).await).await,
+            INDEX,
+            "{url}"
+        );
+    }
 }
 
 fn at_grid(state: &ServeState, action: impl FnOnce() + Send + 'static) {
@@ -1513,6 +1745,7 @@ fn document_route_parses_series_and_work_curation_uris() {
         Some(DocumentRoute::Series {
             id: 12,
             library: None,
+            group: None,
         })
     );
     assert_eq!(
@@ -1520,6 +1753,23 @@ fn document_route_parses_series_and_work_curation_uris() {
         Some(DocumentRoute::Series {
             id: 12,
             library: Some(3),
+            group: None,
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/series/12?group=3".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::Series {
+            id: 12,
+            library: None,
+            group: Some(3),
+        })
+    );
+    assert_eq!(
+        DocumentRoute::from_uri(&"/?group=9007199254740991".parse::<Uri>().unwrap()),
+        Some(DocumentRoute::Library {
+            library: None,
+            group: Some(super::MAX_LIBRARY_ID),
+            chip: super::LibraryChip::All,
         })
     );
     assert_eq!(
@@ -1531,12 +1781,14 @@ fn document_route_parses_series_and_work_curation_uris() {
         Some(DocumentRoute::Series {
             id: 12,
             library: Some(super::MAX_LIBRARY_ID),
+            group: None,
         })
     );
     assert_eq!(
         DocumentRoute::from_uri(&"/?library=9007199254740991".parse::<Uri>().unwrap()),
         Some(DocumentRoute::Library {
             library: Some(super::MAX_LIBRARY_ID),
+            group: None,
             chip: super::LibraryChip::All,
         })
     );
@@ -1545,6 +1797,7 @@ fn document_route_parses_series_and_work_curation_uris() {
         Some(DocumentRoute::Series {
             id: 12,
             library: Some(3),
+            group: None,
         })
     );
     for invalid in [
@@ -1558,6 +1811,14 @@ fn document_route_parses_series_and_work_curation_uris() {
         "/series/12?library=03",
         "/series/12?library=abc",
         "/series/12?library=",
+        "/series/12?group=0",
+        "/series/12?group=03",
+        "/series/12?group=abc",
+        "/series/12?group=",
+        "/?group=0",
+        "/?group=03",
+        "/?group=abc",
+        "/?group=",
     ] {
         assert_eq!(
             DocumentRoute::from_uri(&invalid.parse::<Uri>().unwrap()),
@@ -1662,7 +1923,7 @@ async fn series_document_renders_matching_api_and_respects_library_and_grants() 
     assert_eq!(admin_start["page"], "series");
     assert_eq!(admin_start["url"], all_url);
     assert_eq!(admin_start["seriesId"], ids.series);
-    assert_eq!(admin_start["library"], Value::Null);
+    assert_narrowing(&admin_start, None, None);
     assert_eq!(admin_start["series"]["works"].as_array().unwrap().len(), 5);
     assert_eq!(admin_start["series"]["series"]["custom_cover"], false);
     let api_admin: Value = serde_json::from_str(
@@ -1684,7 +1945,7 @@ async fn series_document_renders_matching_api_and_respects_library_and_grants() 
     assert_eq!(kids_start["page"], "series");
     assert_eq!(kids_start["url"], kids_url);
     assert_eq!(kids_start["seriesId"], ids.series);
-    assert_eq!(kids_start["library"], ids.kids);
+    assert_narrowing(&kids_start, Some(ids.kids), None);
     assert_eq!(kids_start["series"]["works"].as_array().unwrap().len(), 1);
     let api_kids: Value = serde_json::from_str(
         &body_string(

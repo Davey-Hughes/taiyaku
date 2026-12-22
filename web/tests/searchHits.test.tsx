@@ -44,10 +44,10 @@ const titles = (hits: library.SearchHits | undefined) =>
  * The probe also draws what the hook returned, so `watchDrawn` can read
  * every state committed between two steps of a test.
  */
-function probe(library?: number, first = '') {
+function probe(narrow?: library.Narrow, first = '') {
   let last: ReturnType<typeof useSearchHits> | undefined
   function Probe({ q, typed }: { q: string; typed: boolean }) {
-    last = useSearchHits(q, library, typed)
+    last = useSearchHits(q, narrow, typed)
     return (
       <output data-testid="hits">
         {JSON.stringify({
@@ -238,10 +238,37 @@ describe('useSearchHits', () => {
     expect(vi.mocked(library.search)).not.toHaveBeenCalled()
   })
 
-  it('sends the query it is mounted with at once, not after the typing delay', async () => {
-    const hook = probe(2, 'foo')
+  it('does not start the typing wait again when the same narrowing comes as a new object', async () => {
+    // A new `{ group }` at every render, as the view reads it from the address.
+    function Narrowed({ q, typed }: { q: string; typed: boolean }) {
+      useSearchHits(q, { group: 7 }, typed)
+      return null
+    }
+    mount(<Narrowed q="" typed={false} />)
+    await act(async () => {
+      rerender(<Narrowed q="foo" typed />)
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(200)
+    })
+    await act(async () => {
+      rerender(<Narrowed q="foo" typed />)
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(50)
+    })
     await land()
-    expect(vi.mocked(library.search).mock.calls).toEqual([['foo', 2]])
+    expect(vi.mocked(library.search).mock.calls).toEqual([
+      ['foo', { group: 7 }],
+    ])
+  })
+
+  it('sends the query it is mounted with at once, not after the typing delay', async () => {
+    const hook = probe({ library: 2 }, 'foo')
+    await land()
+    expect(vi.mocked(library.search).mock.calls).toEqual([
+      ['foo', { library: 2 }],
+    ])
     expect(hook.drawn()).toBe(showing('foo', '五等分の花嫁'))
   })
 

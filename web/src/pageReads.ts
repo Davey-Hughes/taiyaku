@@ -18,6 +18,7 @@ import {
   OPENING_SAVE_WAIT_MS,
   progressSavedWithin,
 } from './api'
+import { libraryArrangement } from './arrangement'
 import { listBackups } from './backup'
 import { clearBookPreload } from './bookPreload'
 import { listRoots } from './config'
@@ -34,8 +35,9 @@ import { libraryScanStatus, listLibraries } from './libraries'
 import {
   grid,
   home,
-  libraryParam,
+  type Narrow,
   narrowedTo,
+  narrowParam,
   oneSeries,
   search,
   status,
@@ -51,6 +53,11 @@ export const LIBRARIES = read('/api/library/libraries', () => listLibraries())
 
 /** The libraries this account may read, which the sidebar lists. */
 export const LIBRARY_STATUS = read('/api/library/status', () => status())
+
+/** This account's groups and order of its libraries: what Account → Libraries edits. */
+export const LIBRARY_ARRANGEMENT = read('/api/me/library-arrangement', () =>
+  libraryArrangement(),
+)
 
 /**
  * Whether a scan of library `id`, or of one of its directories, is running:
@@ -74,28 +81,31 @@ async function afterSaves<T>(client: () => Promise<T>): Promise<T> {
   return client()
 }
 
-/** A library's series grid, or every library's: the Library view's grid. */
-export const gridRead = (library: number | undefined) =>
-  read(narrowedTo('/api/library/series', library), (isResponseCurrent) =>
-    afterSaves(() => grid(library, isResponseCurrent)),
+/**
+ * A library's or a group's series grid, or every library's: the Library
+ * view's grid.
+ */
+export const gridRead = (narrow: Narrow | undefined) =>
+  read(narrowedTo('/api/library/series', narrow), (isResponseCurrent) =>
+    afterSaves(() => grid(narrow, isResponseCurrent)),
   )
 
-/** A library's Continue and Recently added lists, or every library's. */
-export const homeRead = (library: number | undefined) =>
-  read(narrowedTo('/api/library/home', library), (isResponseCurrent) =>
-    afterSaves(() => home(library, isResponseCurrent)),
+/** A library's or a group's Continue and Recently added lists, or every library's. */
+export const homeRead = (narrow: Narrow | undefined) =>
+  read(narrowedTo('/api/library/home', narrow), (isResponseCurrent) =>
+    afterSaves(() => home(narrow, isResponseCurrent)),
   )
 
-export const libraryReads = (library: number | undefined) =>
-  [gridRead(library), homeRead(library)] as const
+export const libraryReads = (narrow: Narrow | undefined) =>
+  [gridRead(narrow), homeRead(narrow)] as const
 
 /**
- * Series `id` and its works, or only what `library` holds of them: a series
+ * Series `id` and its works, or only what `narrow` holds of them: a series
  * page's body. The two are separate entries, as their addresses are.
  */
-export const seriesRead = (id: number, library?: number) =>
-  read(narrowedTo(`/api/library/series/${id}`, library), () =>
-    afterSaves(() => oneSeries(id, library)),
+export const seriesRead = (id: number, narrow?: Narrow) =>
+  read(narrowedTo(`/api/library/series/${id}`, narrow), () =>
+    afterSaves(() => oneSeries(id, narrow)),
   )
 
 /** A work's curation payload for `/works/:slug` (admin-only). */
@@ -133,21 +143,21 @@ export function seriesPageRead(
     id !== undefined && /^\d+$/.test(id) && Number.isSafeInteger(Number(id))
       ? Number(id)
       : undefined
-  // **The library the page was opened from** (spec §3.6): its tile counted
-  // what that library holds, so the page lists that. A `?library=` that is no
-  // library id names a library that does not exist, which answers as a series
-  // that does not exist, so nothing is asked.
-  const library = libraryParam(params.get('library'))
-  return seriesId === undefined || library === 'invalid'
+  // **The library or group the page was opened from** (spec §3.6): its tile
+  // counted what that holds, so the page lists that. A narrowing the address
+  // cannot name (a value that is no id, or both keys) names nothing that
+  // exists, which answers as a series that does not exist, so nothing is asked.
+  const narrow = narrowParam(params)
+  return seriesId === undefined || narrow === 'invalid'
     ? undefined
-    : seriesRead(seriesId, library)
+    : seriesRead(seriesId, narrow)
 }
 
-/** The hits for `q` in a library, or in every library: search's body. */
-export const searchRead = (q: string, library: number | undefined) =>
+/** The hits for `q` in a library or a group, or in every library: search's body. */
+export const searchRead = (q: string, narrow: Narrow | undefined) =>
   read(
-    narrowedTo(`/api/library/search?q=${encodeURIComponent(q)}`, library),
-    () => afterSaves(() => search(q, library)),
+    narrowedTo(`/api/library/search?q=${encodeURIComponent(q)}`, narrow),
+    () => afterSaves(() => search(q, narrow)),
   )
 
 /**
@@ -163,6 +173,16 @@ export const LIBRARY_VIEWS: readonly string[] = [
   '/api/library/search',
   '/api/library/works',
 ]
+
+/**
+ * The kept Library view reads narrowed to a group, whose books an edit of
+ * the arrangement changes. A query's own `&` is encoded, so no search for
+ * the word is taken for one.
+ */
+export const groupViewReads = (): Read<unknown>[] =>
+  readsUnder(...LIBRARY_VIEWS).filter(({ address }) =>
+    /[?&]group=/.test(address),
+  )
 
 /**
  * Discards the book preload and marks every Library view read and the split

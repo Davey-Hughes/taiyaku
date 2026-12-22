@@ -3110,6 +3110,11 @@ describe('a revocation, and the lists /account draws', () => {
       if (input === '/api/sessions')
         return json([FIREFOX, SAFARI].filter((one) => !gone.has(one.id)))
       if (input === '/api/about') return json(ABOUT)
+      // What the page's Libraries section reads, which the page waits for.
+      if (input === '/api/me/library-arrangement')
+        return json({ revision: 0, items: [] })
+      if (input === '/api/library/status')
+        return json({ libraries: [], arrangement: [], restricted: false })
       return new Response(null, { status: 404 })
     }
     const held: (() => void)[] = []

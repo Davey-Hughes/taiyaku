@@ -25,6 +25,7 @@ const start: DocumentStart = {
   page: 'library',
   url: '/',
   library: null,
+  group: null,
   presentation: {
     coverSize: 144,
     continueStrip: 'progress',
@@ -45,7 +46,7 @@ const start: DocumentStart = {
     can_stream: true,
     can_stamp: false,
   },
-  status: { libraries: [], restricted: false },
+  status: { libraries: [], arrangement: [], restricted: false },
   about: ABOUT,
   grid: {
     series: [
@@ -309,6 +310,7 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
         { id: 7, name: 'A tablet', created: '2026-12-07', last_used: null },
       ],
       sessions: [],
+      arrangement: { revision: 0, items: start.status.arrangement },
     }
     write(JSON.stringify({ id: '5', seed: account }))
     const rendered = await next()
@@ -353,6 +355,7 @@ it('worker_pairs_and_renders_one_frame_at_a_time', async () => {
       url: '/series/1',
       seriesId: 1,
       library: null,
+      group: null,
       account: start.account,
       status: start.status,
       about: start.about,

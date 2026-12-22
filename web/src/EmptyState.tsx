@@ -57,6 +57,7 @@ export type EmptyKind =
   | 'no-libraries'
   | 'no-grant'
   | 'no-library'
+  | 'no-group'
   | 'not-scanned'
   | 'scanning'
   | 'no-matches'
@@ -163,6 +164,19 @@ export function EmptyState({
         <p>
           There is no library here to show: it may have been removed, or this
           account may not see it.
+        </p>
+      </section>
+    )
+  }
+  // A group the sidebar draws none for, as `no-library` is a library the
+  // status does not list: nothing to scan, and nothing this account can do.
+  if (kind === 'no-group') {
+    return (
+      <section className="empty">
+        <h2>No such group</h2>
+        <p>
+          There is no group here to show: it may have been deleted, or this
+          account may not see any of its libraries.
         </p>
       </section>
     )

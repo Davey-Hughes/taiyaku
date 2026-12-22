@@ -19,9 +19,9 @@
  * does instantly. They are in the address all the same, as `?show=` and
  * `?sort=` (spec `2026-10-28-loading-library-design.md` §5.1), so that Back and
  * the sidebar's library switch bring them back; the server is never asked for
- * them. `?library=` is sent to the server for the opposite reason — it changes
- * which rows exist, and which rows exist is the grant's business. It narrows
- * the grid and the continue strip alike (spec F §3).
+ * them. `?library=` and `?group=` are sent to the server for the opposite
+ * reason — they change which rows exist, and which rows exist is the grant's
+ * business. Each narrows the grid and the continue strip alike (spec F §3).
  *
  * **The grid and the home lists are read through the store** (`usePage`), as
  * one set, so a return draws what was kept in its first render and reads it
@@ -42,6 +42,7 @@ import {
   useNavigationType,
   useSearchParams,
 } from 'react-router'
+import { narrowedIn } from './arrangement'
 import { preloadBook } from './bookPreload'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { continueCaption, placeWords } from './browseTerminology'
@@ -61,7 +62,9 @@ import {
   hasBookEdition,
   type HomeLists,
   type LibraryStatus,
-  libraryParam,
+  type Narrow,
+  narrowedTo,
+  narrowParam,
   searchTilesOf,
   sortedTiles,
   tileKey,
@@ -201,30 +204,37 @@ function firstAfter(card: Element): HTMLElement | undefined {
   return undefined
 }
 
+/** The libraries a view narrowed to `narrow` shows, where `status` names them. */
+const shownIn = (status: LibraryStatus, narrow: Narrow | undefined) =>
+  narrow === undefined
+    ? status.libraries
+    : narrowedIn(status, narrow)?.libraries
+
 /**
  * Which first-run screen an empty grid is (spec C1 §8). A library's page asks
- * of its own library, and the page of every library of them all: one library
- * read and another not is "nothing to read yet" on the first and "not read
- * yet" on the second. With no library listed, `restricted` says whose doing
- * that is: an account granted none, or a server with none. A library's page
- * asks it too: an account granted none is told so there as well, rather than
- * that this one library is not to be seen.
+ * of its own library, a group's of the group's, and the page of every library
+ * of them all: one library read and another not is "nothing to read yet" on
+ * the first and "not read yet" on the second. With no library listed,
+ * `restricted` says whose doing that is: an account granted none, or a server
+ * with none. A library's or a group's page asks it too, rather than say that
+ * this one library or group is not to be seen.
  */
 function emptyKind(
   status: LibraryStatus,
-  library: number | undefined,
+  narrow: Narrow | undefined,
   held: boolean,
   filtered: boolean,
 ): EmptyKind {
-  const entry =
-    library === undefined
-      ? undefined
-      : status.libraries.find((l) => l.id === library)
-  if (library !== undefined && entry === undefined)
+  const libraries = shownIn(status, narrow)
+  if (libraries === undefined)
     return status.libraries.length === 0 && status.restricted
       ? 'no-grant'
-      : 'no-library'
-  if (library === undefined && status.libraries.length === 0)
+      : narrow !== undefined && 'group' in narrow
+        ? 'no-group'
+        : 'no-library'
+  // Only the page of every library shows none: a group the sidebar draws
+  // holds one at least.
+  if (libraries.length === 0)
     return status.restricted ? 'no-grant' : 'no-libraries'
   // A filter or a search hides works, so under one neither `scanned` value
   // says whether the library has any (a first scan cancelled between works
@@ -234,31 +244,30 @@ function emptyKind(
   // `held`: a scan holds what this asks of, which is neither unread nor
   // empty while it runs (O311).
   if (held) return 'scanning'
-  const read =
-    entry === undefined
-      ? status.libraries.some((l) => l.scanned)
-      : entry.scanned
   // Unfiltered, an empty grid over a read library is a library with nothing
   // to draw, not a filter that matched nothing (O520).
-  return read ? 'no-works' : 'not-scanned'
+  return libraries.some((l) => l.scanned) ? 'no-works' : 'not-scanned'
 }
 
 /**
  * The step of a scan holding a library the view shows, `undefined` while
  * none does: with its count for an administrator, whom the feed sends its
  * jobs, and the word alone for anyone else, who is sent no count. A library's
- * page shows its own library; the page of every library, each one the status
- * lists.
+ * page shows its own library, listed or not, since a scan can hold one made
+ * after the status was read (O322); a group's page, the group's libraries the
+ * status lists; the page of every library, each one the status lists.
  */
 function scanLine(
   feed: ScanFeed | undefined,
   status: LibraryStatus | undefined,
-  library: number | undefined,
+  narrow: Narrow | undefined,
 ): string | undefined {
   const libraries =
-    library !== undefined
-      ? [library]
-      : (status?.libraries.map((l) => l.id) ?? [])
+    narrow !== undefined && 'library' in narrow
+      ? [narrow.library]
+      : status === undefined
+        ? []
+        : (shownIn(status, narrow) ?? []).map((l) => l.id)
   for (const id of libraries) {
     const step = libraryStep(feed, id)
     if (step === undefined) continue
@@ -276,12 +285,12 @@ function scanLine(
  */
 function EmptyView({
   status,
-  library,
+  narrow,
   filtered,
   query,
 }: {
   status: LibraryStatus | undefined
-  library: number | undefined
+  narrow: Narrow | undefined
   /** A chip or a search hides works the view would otherwise draw. */
   filtered: boolean
   query?: string
@@ -342,17 +351,17 @@ function EmptyView({
       document.removeEventListener('visibilitychange', onShown)
     }
   }, [freshOnArrival])
-  const scan = scanLine(since, status, library)
+  const scan = scanLine(since, status, narrow)
   const kind =
     status === undefined
       ? 'no-matches'
-      : emptyKind(status, library, scan !== undefined, filtered)
+      : emptyKind(status, narrow, scan !== undefined, filtered)
   // Only a state a scan would replace waits: drawn first, "Not read yet"
   // would stand for a library being scanned until the answer lands.
   const waiting =
     !answered &&
     status !== undefined &&
-    emptyKind(status, library, true, filtered) === 'scanning'
+    emptyKind(status, narrow, true, filtered) === 'scanning'
   const waitDrawn = useDrawnWait(waiting)
   if (waiting) return <PageLoading drawn={waitDrawn} />
   return (
@@ -368,22 +377,24 @@ function EmptyView({
 export function Library() {
   const prefs = useBrowsePrefs()
   const [params, setParams] = useSearchParams()
-  /** `'invalid'` is no library: the page says so, and asks the server nothing. */
-  const library = libraryParam(params.get('library'))
-  /** The library the search and the tiles carry, where the page names one. */
-  const narrowed = typeof library === 'number' ? library : undefined
+  /** `'invalid'` is no library or group: the page says so, and asks the server nothing. */
+  const narrow = narrowParam(params)
+  /** The library or group the search and the tiles carry, where the page names one. */
+  const narrowed = narrow === 'invalid' ? undefined : narrow
+  /** What the page is narrowed to as a string: `narrow` is a new object at every render. */
+  const scope = narrow === 'invalid' ? narrow : narrowedTo('/', narrowed)
   const view = viewIn(params)
   const { chip, sort } = view
 
   const status = useLibraryStatus()
   const firstDraw = useContext(FirstLibraryDraw)
   const prepared = useContext(PreparedLibraryReads)
-  /** The library this page is narrowed to, once the status names it. */
-  const entry =
-    typeof library === 'number'
-      ? status?.libraries.find((l) => l.id === library)
-      : undefined
-  useDocumentTitle(entry?.name ?? 'Library')
+  /** The library or group this page is narrowed to, once the status names it. */
+  const named =
+    narrowed === undefined || status === undefined
+      ? undefined
+      : narrowedIn(status, narrowed)
+  useDocumentTitle(named?.name ?? 'Library')
 
   // **Only what was read for the library now asked for is drawn**, and only
   // once both its reads are in hand: `usePage` answers for the addresses it
@@ -398,7 +409,7 @@ export function Library() {
     failures: [gridFailure, homeFailure],
     loadingDrawn,
   } = usePage<[Grid, HomeLists]>(
-    library === 'invalid' ? [] : libraryReads(library),
+    narrow === 'invalid' ? [] : libraryReads(narrowed),
     prepared,
   )
   const gridData = ready ? gridAnswer : undefined
@@ -406,19 +417,19 @@ export function Library() {
   const failed = gridFailure ?? homeFailure
   const failure = failed === undefined ? undefined : messageOf(failed)
 
-  // **The box follows what the grid shows.** Its scope is the library the
-  // view shows (spec §2), so where the grid's empty state says there is
-  // none — "No such library", "No library yet" on a server with none, or
-  // "No library shared" for an account that sees none (O221) — there is
-  // nothing to search, and that state says why. A value that is no id is
-  // "No such library" before anything is asked; the rest is known once the
-  // status lands.
+  // **The box follows what the grid shows.** Its scope is the library or
+  // group the view shows (spec §2), so where the grid's empty state says
+  // there is none — "No such library", "No such group", "No library yet" on
+  // a server with none, or "No library shared" for an account that sees none
+  // (O221) — there is nothing to search, and that state says why. A value
+  // that is no id says so before anything is asked; the rest is known once
+  // the status lands.
   const unsearchable =
-    library === 'invalid' ||
+    narrow === 'invalid' ||
     (status !== undefined &&
-      (library === undefined
+      (narrowed === undefined
         ? status.libraries.length === 0
-        : entry === undefined))
+        : named === undefined))
   // Until the status lands the grid names no empty state and draws only the
   // rows it has, so the box comes with those rows or with the status: drawn
   // any earlier, it would be taken away again when the status names one of
@@ -463,18 +474,20 @@ export function Library() {
   const firstWaiting =
     firstDraw &&
     !searching &&
-    library !== 'invalid' &&
+    narrow !== 'invalid' &&
     (!ready || (status === undefined && !statusFailed))
   const showFirstWait = useDrawnWait(firstWaiting)
   const searchWait =
     (!offered && failure === undefined && !statusFailed) || searchWaiting
   const searchLoadingDrawn = useDrawnWait(searching && searchWait)
   const placeholder =
-    typeof library !== 'number'
+    narrowed === undefined
       ? 'Search every library'
-      : entry
-        ? `Search ${entry.name}`
-        : 'Search this library'
+      : named !== undefined
+        ? `Search ${named.name}`
+        : 'group' in narrowed
+          ? 'Search this group'
+          : 'Search this library'
 
   // The phone bar's search icon arrives here with `focusSearch` in the
   // navigation's state, from any screen; on this one it focuses the box
@@ -496,12 +509,12 @@ export function Library() {
   const stopFloating = floatingSearch?.stopFloating
   const savedGridScroll = useRef<{ y: number; entered: boolean } | null>(null)
   const prevSearching = useRef(searching)
-  // Switching libraries changes which grid is drawn, so any scroll kept from
-  // before a search on the previous library no longer applies.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `library` is the scope key that invalidates saved pre-search scroll.
+  // Switching library or group changes which grid is drawn, so any scroll
+  // kept from before a search on the one left no longer applies.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `scope` is the key that invalidates saved pre-search scroll.
   useEffect(() => {
     savedGridScroll.current = null
-  }, [library])
+  }, [scope])
 
   /**
    * Captures the scrolled grid's position before React replaces the grid with
@@ -710,7 +723,8 @@ export function Library() {
     // layout effect (its hook is called first) has laid the row.
     laidFor: continuing,
     backTo,
-    page: library,
+    // The address, not the narrowing, which is compared by identity.
+    page: scope,
     // A book drawn in the row and in the grid has a detail read by each
     // panel's hook: an edit in one has the other's read anew.
     coverWrites,
@@ -847,7 +861,7 @@ export function Library() {
     ? hitsDrawn
       ? 'hits'
       : undefined
-    : library !== 'invalid' && !bodyWaiting && !gridEmpty
+    : narrow !== 'invalid' && !bodyWaiting && !gridEmpty
       ? 'grid'
       : undefined
   // The books' panels are the page's, as the Continue row's is, not the
@@ -855,7 +869,7 @@ export function Library() {
   // the choice held behind it and its refusal stay with the page.
   const gridPanel = useGridPanel({
     tiles: searching ? hitTiles : visible,
-    library: narrowed,
+    narrow: narrowed,
     drawn: gridDrawn,
     coverWrites,
     onDetailChanged: rowPanel.forget,
@@ -879,7 +893,7 @@ export function Library() {
     <>
       {/* O163: one h1 per screen, for a screen reader's heading list; the
           library shows no title of its own, so it is hidden. A library's
-          page is named for its library. */}
+          page is named for its library, and a group's for its group. */}
       <div
         className="page-head"
         data-first-wait={firstWaiting && !showFirstWait ? '' : undefined}
@@ -887,7 +901,7 @@ export function Library() {
         // on the head, drawn searching or not, rather than the Continue row.
         data-panel={panel === 'off' ? undefined : panel}
       >
-        <h1 className="visually-hidden">{entry?.name ?? 'Library'}</h1>
+        <h1 className="visually-hidden">{named?.name ?? 'Library'}</h1>
         {offered ? (
           <SelectRow
             scope={selectionScope}
@@ -912,16 +926,16 @@ export function Library() {
           ) : !hitsDrawn ? (
             <EmptyView
               status={status}
-              library={narrowed}
+              narrow={narrowed}
               filtered
               query={hits.query}
             />
           ) : (
             <>
-              <ScanLine status={status} library={narrowed} />
+              <ScanLine status={status} narrow={narrowed} />
               <SeriesGrid
                 tiles={hitTiles}
-                library={narrowed}
+                narrow={narrowed}
                 state={gridPanel}
                 firstScreen={firstGrid}
                 selection={currentHits ? selection : undefined}
@@ -1095,20 +1109,25 @@ export function Library() {
               Added
             </button>
           </div>
-          {library === 'invalid' ? (
-            <EmptyState kind="no-library" />
+          {narrow === 'invalid' ? (
+            // A value that is no id names no group or library, as its key
+            // says. The two keys together, which the API refuses, say what
+            // any address naming no library says.
+            <EmptyState
+              kind={params.has('library') ? 'no-library' : 'no-group'}
+            />
           ) : gridEmpty ? (
             <EmptyView
               status={status}
-              library={library}
+              narrow={narrowed}
               filtered={chip !== 'all'}
             />
           ) : (
             <>
-              <ScanLine status={status} library={library} />
+              <ScanLine status={status} narrow={narrowed} />
               <SeriesGrid
                 tiles={visible}
-                library={narrowed}
+                narrow={narrowed}
                 state={gridPanel}
                 firstScreen={firstGrid}
                 selection={offered ? selection : undefined}
@@ -1133,14 +1152,14 @@ export function Library() {
  */
 function ScanLine({
   status,
-  library,
+  narrow,
 }: {
   status: LibraryStatus | undefined
-  library: number | undefined
+  narrow: Narrow | undefined
 }) {
   const feed = useScanFeed()
   const stale = useScanFeedStale()
-  const step = scanLine(feed, status, library)
+  const step = scanLine(feed, status, narrow)
   if (step === undefined) return null
   return (
     // Drawn rather than dropped while stale: if the scan still runs, its

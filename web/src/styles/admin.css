@@ -2950,6 +2950,338 @@
   }
 }
 
+/* Account → Libraries (`LibraryArrangement.tsx`): the top level in one
+   column, each group a box around its own libraries. A lifted row is
+   marked by an outline and a ground, which take no room, so a lift, a step
+   and a drop move nothing but the row stepped. One gap parts the rows at
+   each level, and a group's line from its libraries: `arrangementDrag.ts`
+   counts on it to say where a dragged row would stand. */
+.account .arrangement,
+.account .arrangement-members {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding-inline: 0;
+  list-style: none;
+}
+
+/* What a dragged row is placed and moved from. A handle is as wide as its
+   glyph and padding are in the UI face, set rather than left to the glyph,
+   which another face may draw wider or narrower, so that a group's side
+   (below) lines up with the handles at the top level. */
+.account .arrangement {
+  --handle: 1.875rem;
+  position: relative;
+}
+
+/* The browser holds a scrolled page by a row in view, and the dragged row's
+   room moves those rows: the page would scroll under a still pointer, which
+   is then over another place. With the list out of the choosing, the page
+   is held by what stands around it, which a drag leaves where it is. Only
+   while a row is in hand: at rest, a row in view holds the page as another
+   device's change draws rows above it. */
+.account .arrangement:has(.arrangement-dragged) {
+  overflow-anchor: none;
+}
+
+/* An empty group is its name alone, with no gap kept under it. */
+.account .arrangement-members:empty {
+  display: none;
+}
+
+/* As is one whose only library is being dragged out of it, whose element
+   stays in the list until it is dropped. */
+.account
+  .arrangement-group
+  > .arrangement-members:has(> .arrangement-dragged:only-child) {
+  margin-block: 0;
+}
+
+/* A group's box is two columns: its handle down the side, `--group-bar`
+   wide, then its line and its libraries. The bar is a handle's width less
+   the box's edge, so that a group's name starts where a name at the top
+   level does, or a finger's width under a coarse pointer (below). The box
+   is left unpositioned, so that a library dragged out of it is placed from
+   the list: the box moves when the library's room goes above it. */
+.account .arrangement-group {
+  --group-bar: calc(var(--handle) - 1px);
+  --group-name: max(16px, var(--side-group));
+  /* The room under the last library that matches the room over the name's
+     capitals: half the line, a button's height (a finger's under a coarse
+     pointer, below), less the three tenths of an em the title face's
+     capitals stand over the middle of their line. */
+  --group-line: calc(1lh + 2 * var(--space-1) + 2px);
+  --cap-rise: calc(0.3 * var(--group-name));
+  --group-foot: calc(var(--group-line) / 2 - var(--cap-rise));
+  display: grid;
+  grid-template-columns: var(--group-bar) minmax(0, 1fr);
+  column-gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) var(--space-2) 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+}
+
+.account .arrangement-group > :not(.arrangement-group-handle) {
+  grid-column: 2;
+}
+
+/* The list's gap under a group's line, as a margin rather than the box's
+   gap, so that the second row its handle spans takes no room where the
+   group is empty, and `--group-foot` under its last library. */
+.account .arrangement-group > .arrangement-members {
+  margin-top: var(--space-2);
+  margin-bottom: var(--group-foot);
+}
+
+.account .arrangement-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* An empty group, as is one whose only library is dragged out, takes that
+   room half over its name and half under, so its name stands in the middle
+   and its box is as tall as with libraries, less theirs: a drag counts on a
+   library taking its own room and the gap alone. */
+.account
+  .arrangement-group:is(
+    :has(> .arrangement-members:empty),
+    :has(> .arrangement-members > .arrangement-dragged:only-child)
+  )
+  > .arrangement-row {
+  margin-block: calc(var(--group-foot) / 2);
+}
+
+.account .arrangement-lifted {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  background: var(--surface);
+}
+
+/* A row in the pointer's hand: over the list, taking no room in it. Its
+   size and place are set by the drag. */
+.account .arrangement-dragged {
+  position: absolute;
+  z-index: 1;
+  box-sizing: border-box;
+}
+
+/* The room the dragged row would land in. */
+.account .arrangement-placeholder {
+  box-sizing: border-box;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-control);
+}
+
+/* A finger on the handle drags the row and scrolls nothing. */
+.account .arrangement-handle {
+  flex: none;
+  inline-size: var(--handle);
+  padding: var(--space-1) 0;
+  line-height: 1;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.account .arrangement-dragged .arrangement-handle {
+  cursor: grabbing;
+}
+
+/* A group's handle is its box's side, top to bottom, so that it reads as
+   moving the whole group, and a press anywhere along it holds the group by
+   that point. It runs on over the box's padding to the box's edge, and is
+   drawn as part of the box: no ground or edge of its own, a hairline down
+   its length and a grip at its name. */
+.account .arrangement-group-handle {
+  position: relative;
+  grid-row: 1 / span 2;
+  grid-column: 1;
+  inline-size: auto;
+  margin-block: calc(-1 * var(--space-2));
+  border: 0;
+  background: transparent;
+  outline: none;
+}
+
+/* The hairline and the focus ring stop short of the box's top and bottom
+   edges by the room above the group's name, as the name's rule stops short
+   of Delete, so neither touches a line of the box. The ring is drawn inside
+   the handle, along the hairline, where the box's edge cannot cover it. */
+.account .arrangement-group-handle::after,
+.account .arrangement-group-handle:focus-visible::before {
+  content: "";
+  position: absolute;
+  inset-block: var(--space-2);
+}
+
+.account .arrangement-group-handle::after {
+  inset-inline-end: 0;
+  border-inline-end: 1px solid var(--line);
+}
+
+.account .arrangement-group-handle:focus-visible::before {
+  inset-inline: var(--space-1);
+  border: 2px solid var(--accent);
+}
+
+/* Its grip, drawn by the group's line so that it stands level with the
+   name, laid over the handle and centred in its column: the margins give
+   back its width and the line's gap, so the name does not move. Presses go
+   through it to the handle. */
+.account .arrangement-group > .arrangement-row::before {
+  --dot: 5px;
+  content: "";
+  flex: none;
+  inline-size: calc(2 * var(--dot));
+  block-size: calc(3 * var(--dot));
+  margin-inline: calc(-1 * var(--space-2) - var(--group-bar) / 2 - var(--dot))
+    calc(var(--group-bar) / 2 - var(--dot));
+  color: var(--line);
+  background:
+    radial-gradient(circle, currentColor 1.2px, transparent 1.7px) 0 0 /
+    var(--dot) var(--dot);
+  pointer-events: none;
+}
+
+/* Pointed at or focused, the hairline and the grip come up to the heading
+   grey, by colour alone, so nothing moves. */
+.account .arrangement-group-handle:is(:hover, :focus)::after {
+  border-inline-end-color: var(--muted);
+}
+
+.account
+  .arrangement-group-handle:is(:hover, :focus)
+  + .arrangement-row::before {
+  color: var(--muted);
+}
+
+/* Forced colours drop a gradient, and the grip with it: it is drawn in the
+   button's text colour instead, pointed at and focused too, where the rule
+   above would give it a colour the system's ground does not set off. */
+@media (forced-colors: active) {
+  .account .arrangement-group > .arrangement-row::before,
+  .account
+    .arrangement-group-handle:is(:hover, :focus)
+    + .arrangement-row::before {
+    forced-color-adjust: none;
+    color: var(--forced-grip);
+  }
+}
+
+/* A library's name starts where a group's starts inside its box: the
+   box's padding and edge. */
+.account .arrangement-library {
+  min-width: 0;
+  padding-inline: calc(var(--space-2) + 1px);
+  overflow-wrap: anywhere;
+}
+
+/* A group's name is drawn as the sidebar draws a group's heading
+   (`shell.css`): the title face in the heading grey, at a group heading's
+   size, then a rule on to Delete, lowered to the middle of the lower-case
+   letters. So a group reads as the heading of the libraries under it, and
+   its name is never under `base.css`'s 16px floor for a field under a
+   finger. */
+.account .arrangement-heading {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  color: var(--muted);
+  font-family: var(--font-title);
+  font-size: var(--group-name);
+  font-weight: 600;
+  /* A field clips its words to their line, and the title face's descenders
+     pass the 1.25 a heading takes. The box's padding is less by as much. */
+  line-height: 1.5;
+}
+
+.account .arrangement-heading::after {
+  content: "";
+  flex: 1 0 var(--space-5);
+  height: 1px;
+  /* Clear of the ring a focused name is drawn with. */
+  margin-inline-start: var(--space-1);
+  background: var(--line);
+  transform: translateY(var(--rule-low));
+}
+
+/* As wide as its words, which `.arrangement-name-room` holds unseen under
+   the box, and no wider than leaves the rule its least length: a longer
+   name is cut short with an ellipsis until it is edited. A short name keeps
+   a pointer's width. */
+.account .arrangement-name-box {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: min(44px, 100%);
+}
+
+.account .arrangement-name-room {
+  display: block;
+  overflow: hidden;
+  /* Two pixels past the words for the caret at their end. */
+  padding: 2px calc(var(--space-2) + 2px) 2px var(--space-2);
+  border: 1px solid transparent;
+  white-space: pre;
+  visibility: hidden;
+}
+
+/* Holds a line where the name is emptied. */
+.account .arrangement-name-room::after {
+  content: "\200b";
+}
+
+/* The name itself is a box laid over that room and drawn as the words: no
+   ground, and an edge that only takes a colour where the box is pointed at
+   or focused, so editing it moves nothing. */
+.account .arrangement-name {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 2px var(--space-2);
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+}
+
+.account .arrangement-name:is(:hover, :focus) {
+  border-color: var(--line-strong);
+  background: var(--field);
+}
+
+/* The status line keeps, from the first draw, the room its longest fixed
+   sentence takes at this width, so a message coming or going moves nothing.
+   The message is laid over that room, and one longer still, such as a
+   refusal naming a group, over what follows the section, on the page's own
+   ground so that it can be read there. The box is raised for that: the next
+   section's is positioned too and comes later, so it would paint over it. */
+.account .settings-box:has(> .arrangement-status) {
+  z-index: 1;
+}
+
+.account .arrangement-status {
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.account .arrangement-status > [role="status"] {
+  position: absolute;
+  inset-inline: calc(var(--settings-box-inset) - 1px);
+  margin: 0;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+
+.arrangement-status-room {
+  display: block;
+  visibility: hidden;
+}
+
 /* **44 px targets for a finger** — spec §7.1, §12.4a. `shell.css`,
    `library.css` and `reader.css` each carry one, and this block is
    `admin.css`'s, for every screen it draws: each of `Config.tsx`'s tabs,
@@ -3136,6 +3468,20 @@
        no rendered size there. */
     box-sizing: border-box;
     min-height: 44px;
+  }
+
+  /* A group's name alone is pressed to edit it, not the rule after it. */
+  .account .arrangement-name-box {
+    min-height: 44px;
+  }
+
+  /* A group's handle is a finger wide, as the others are tall. */
+  .account .arrangement-group {
+    --group-bar: 44px;
+  }
+
+  .account .arrangement-group {
+    --group-line: 44px;
   }
 
   /* These grow their boxes, as Export does, rather than a target around

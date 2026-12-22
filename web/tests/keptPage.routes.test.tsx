@@ -13,6 +13,7 @@ import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
 import { landRouteChunks } from './support/routeChunks'
 import { serveFeed } from './support/scanFeed'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -213,6 +214,7 @@ beforeEach(() => {
   vi.mocked(api.progressSavedWithin).mockResolvedValue()
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

@@ -2,9 +2,10 @@
  * The Library view's search box, at the top of the page beside View.
  *
  * **`?q=` is in the URL**, so a search is a link: the same reason `?library=`
- * is a query parameter on the library screen rather than component state. The
- * library the view shows is the search's scope, so a search narrowed to one
- * library is a link as well (spec F §3), and the sidebar is what changes it.
+ * and `?group=` are query parameters on the library screen rather than
+ * component state. The library or group the view shows is the search's scope,
+ * so a search narrowed to one is a link as well (spec F §3), and the sidebar
+ * is what changes it.
  *
  * The label is visually hidden: the box sits alone in the page's heading row,
  * where its placeholder names the scope, and a screen reader is told "Search".
@@ -151,8 +152,8 @@ export function SearchBar({
           pending.current.push(tag)
           // `replace`, not a push: typing six characters must not put six
           // entries in the reader's history for Back to walk out of. A copy
-          // of the params rather than `{ q }`, so the library the search is
-          // narrowed to stays in the URL while the box changes.
+          // of the params rather than `{ q }`, so the library or group the
+          // search is narrowed to stays in the URL while the box changes.
           const next = new URLSearchParams(params)
           if (value === '') next.delete('q')
           else next.set('q', value)

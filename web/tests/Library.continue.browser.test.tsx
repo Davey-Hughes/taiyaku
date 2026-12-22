@@ -40,6 +40,7 @@ import { mouse } from './support/mouse'
 import { coarseRulesOn } from './support/pointer'
 import { rootFontAt } from './support/rootFont'
 import { serveFeed } from './support/scanFeed'
+import { topLevel } from './support/arrangement'
 
 /**
  * The home page's Continue row (spec O288): over the grid's columns (item 2,
@@ -90,6 +91,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.grid).mockResolvedValue({
@@ -1709,6 +1711,19 @@ function middle(el: Element) {
   return top + height / 2
 }
 
+/**
+ * How far a heading's hairline, its `::after`, is moved down from the
+ * row's middle by its transform (O932's design, "Sidebar").
+ */
+function loweringOf(el: Element) {
+  return new DOMMatrix(getComputedStyle(el, '::after').transform).f
+}
+
+/** Where a heading's hairline is drawn: the row's middle, then lowered. */
+function ruleOf(el: Element) {
+  return middle(el) + loweringOf(el)
+}
+
 /** `token`'s colour as `scope` resolves it, read from a box painted in it. */
 function resolved(scope: Element, token: string) {
   const probe = document.createElement('span')
@@ -1784,10 +1799,15 @@ describe('the Continue heading and the line under the row (O288 items 1, 4)', ()
       const { host } = await drawn({ width: 1280, size: 144, entries: 12 })
       const heading = need(host, '.continue h2')
       const libraries = need(host, '.sidebar .sidebar-heading')
-      const apart = middle(heading) - middle(libraries)
+      const apart = ruleOf(heading) - ruleOf(libraries)
+      // Level within a tenth of a pixel: each rule moves by whole pixels, so
+      // only the layout's 1/64 px may lie between them, and at 2x a device
+      // row is half a pixel.
       // The fixture tells: the margin is what brings the two level, the
       // pointer's rules and the root are the ones the case names, and each
-      // hairline is centred in its heading, a flex row of one line.
+      // hairline is centred in its heading, a flex row of one line, then
+      // lowered 0.2em of its own heading's size to the whole pixel, so that
+      // each paints on device rows.
       expect({
         margin: Number.parseFloat(getComputedStyle(heading).marginTop) > 1,
         fingerLink: need(libraries, 'a').getBoundingClientRect().height >= 44,
@@ -1795,12 +1815,20 @@ describe('the Continue heading and the line under the row (O288 items 1, 4)', ()
         centred: [heading, libraries].map(
           (el) => getComputedStyle(el).alignItems,
         ),
-        apart: Math.abs(apart) < 0.5 ? 0 : apart,
+        lowered: [heading, libraries].map(loweringOf),
+        whole: [heading, libraries].map((el) =>
+          Number.isInteger(loweringOf(el)),
+        ),
+        apart: Math.abs(apart) < 0.1 ? 0 : apart,
       }).toEqual({
         margin: true,
         fingerLink: pointer === 'coarse',
         root,
         centred: ['center', 'center'],
+        lowered: [heading, libraries].map((el) =>
+          Math.round(0.2 * Number.parseFloat(getComputedStyle(el).fontSize)),
+        ),
+        whole: [true, true],
         apart: 0,
       })
     },
@@ -1824,8 +1852,8 @@ describe('the Continue heading and the line under the row (O288 items 1, 4)', ()
       const head = need(host, '.page-head')
       const search = need(head, 'input[type="search"]')
       const apart =
-        middle(need(host, '.continue h2')) -
-        middle(need(host, '.sidebar .sidebar-heading'))
+        ruleOf(need(host, '.continue h2')) -
+        ruleOf(need(host, '.sidebar .sidebar-heading'))
       const floor = pxOf(getComputedStyle(head).minBlockSize)
       const height = head.getBoundingClientRect().height
       // The fixture tells: the box is drawn with the forced line, and the
@@ -1834,7 +1862,8 @@ describe('the Continue heading and the line under the row (O288 items 1, 4)', ()
         line: getComputedStyle(search).lineHeight,
         floor: floor > 0,
         head: Math.abs(height - floor) < 0.05 ? floor : height,
-        apart: Math.abs(apart) < 0.5 ? 0 : apart,
+        // Level within a tenth of a pixel, as above.
+        apart: Math.abs(apart) < 0.1 ? 0 : apart,
       }).toEqual({ line, floor: true, head: floor, apart: 0 })
     },
   )

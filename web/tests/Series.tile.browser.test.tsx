@@ -18,6 +18,7 @@ import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { areaOf, overlapOf, pointerRulesAs } from './support/pointer'
 import { seriesPage } from './support/seriesPage'
+import { topLevel } from './support/arrangement'
 
 // The shell's build label asks for the build; answered here.
 vi.mock('../src/about', async (importOriginal) => ({
@@ -520,6 +521,7 @@ async function inShell(width: number): Promise<HTMLElement> {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   onTestFinished(() => localStorage.removeItem(BROWSE_KEY))

@@ -46,6 +46,7 @@ import {
 import { rootFontAt } from './support/rootFont'
 import { matchPass, serveFeed } from './support/scanFeed'
 import { lowered, SIDEBAR_HEIGHT } from './support/shortWindow'
+import { topLevel } from './support/arrangement'
 
 /**
  * The shell and the library's screens at a phone's width and a desktop's —
@@ -302,6 +303,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({
@@ -818,6 +820,7 @@ describe('the series page and search at 390 px', () => {
         { id: 1, name: 'Volumes', scanned: true },
         { id: 2, name, scanned: true },
       ],
+      arrangement: topLevel(1, 2),
       restricted: false,
     })
     const host = await at('/', 390)
@@ -837,7 +840,9 @@ describe('the series page and search at 390 px', () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))
     })
-    expect(vi.mocked(library.search)).toHaveBeenLastCalledWith('go-toubun', 2)
+    expect(vi.mocked(library.search)).toHaveBeenLastCalledWith('go-toubun', {
+      library: 2,
+    })
     expect(host.querySelector('.search-hits .grid')).not.toBeNull()
     expect(sideways()).toBe(0)
   })
@@ -999,6 +1004,7 @@ describe('the Library view’s heading row as the search box arrives', () => {
       await act(async () => {
         land({
           libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+          arrangement: topLevel(1),
           restricted: false,
         })
       })
@@ -1077,6 +1083,7 @@ describe('a first Library draw', () => {
     await flush(() =>
       status.resolve({
         libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+        arrangement: topLevel(1),
         restricted: false,
       }),
     )
@@ -1085,11 +1092,15 @@ describe('a first Library draw', () => {
   })
 })
 
+/** The library a read is narrowed to, where it names one. */
+const libraryOf = (narrow?: library.Narrow) =>
+  narrow !== undefined && 'library' in narrow ? narrow.library : undefined
+
 describe('a first switch between Libraries', () => {
   it('opens a fast uncached Library without drawing loading feedback', async () => {
     serveFeed({ ended: 0, libraries: [] })
-    vi.mocked(library.grid).mockImplementation(async (id) => ({
-      series: id === 1 ? [series(30, 'Destination', 1)] : SERIES,
+    vi.mocked(library.grid).mockImplementation(async (narrow) => ({
+      series: libraryOf(narrow) === 1 ? [series(30, 'Destination', 1)] : SERIES,
       unfiled: [],
     }))
     const host = await at('/', 1440)
@@ -1107,15 +1118,15 @@ describe('a first switch between Libraries', () => {
     const home = deferred<library.HomeLists>()
     vi.mocked(library.grid)
       .mockClear()
-      .mockImplementation((id) =>
-        id === 1
+      .mockImplementation((narrow) =>
+        libraryOf(narrow) === 1
           ? grid.promise
           : Promise.resolve({ series: SERIES, unfiled: [] }),
       )
     vi.mocked(library.home)
       .mockClear()
-      .mockImplementation((id) =>
-        id === 1
+      .mockImplementation((narrow) =>
+        libraryOf(narrow) === 1
           ? home.promise
           : Promise.resolve({ continuing: CONTINUING, added: [], read: [] }),
       )
@@ -1151,18 +1162,22 @@ describe('a first switch between Libraries', () => {
     expect(host.querySelector('.continue')).toBeNull()
     expect(host.querySelector('.library-switch-loading')).toBeNull()
     expect(
-      vi.mocked(library.grid).mock.calls.filter(([id]) => id === 1),
-    ).toEqual([[1, expect.any(Function)]])
+      vi
+        .mocked(library.grid)
+        .mock.calls.filter(([narrow]) => libraryOf(narrow) === 1),
+    ).toEqual([[{ library: 1 }, expect.any(Function)]])
     expect(
-      vi.mocked(library.home).mock.calls.filter(([id]) => id === 1),
-    ).toEqual([[1, expect.any(Function)]])
+      vi
+        .mocked(library.home)
+        .mock.calls.filter(([narrow]) => libraryOf(narrow) === 1),
+    ).toEqual([[{ library: 1 }, expect.any(Function)]])
   })
 
   it('cancels a stalled Library switch with Escape and ignores its late answer', async () => {
     serveFeed({ ended: 0, libraries: [] })
     const grid = deferred<library.Grid>()
-    vi.mocked(library.grid).mockImplementation((id) =>
-      id === 1
+    vi.mocked(library.grid).mockImplementation((narrow) =>
+      libraryOf(narrow) === 1
         ? grid.promise
         : Promise.resolve({ series: SERIES, unfiled: [] }),
     )
@@ -1189,8 +1204,9 @@ describe('a first switch between Libraries', () => {
     const first = deferred<library.Grid>()
     const retry = deferred<library.Grid>()
     const requests = [first, retry]
-    vi.mocked(library.grid).mockImplementation((id) => {
-      if (id !== 1) return Promise.resolve({ series: SERIES, unfiled: [] })
+    vi.mocked(library.grid).mockImplementation((narrow) => {
+      if (libraryOf(narrow) !== 1)
+        return Promise.resolve({ series: SERIES, unfiled: [] })
       const request = requests.shift()
       if (request === undefined) throw new Error('Unexpected extra request')
       return request.promise
@@ -1227,15 +1243,16 @@ describe('a first switch between Libraries', () => {
         { id: 1, name: 'Volumes', scanned: true },
         { id: 2, name: 'Comics', scanned: true },
       ],
+      arrangement: topLevel(1, 2),
       restricted: false,
     })
     const earlier = deferred<library.Grid>()
     const latest = deferred<library.Grid>()
     vi.mocked(library.grid)
       .mockClear()
-      .mockImplementation((id) => {
-        if (id === 1) return earlier.promise
-        if (id === 2) return latest.promise
+      .mockImplementation((narrow) => {
+        if (libraryOf(narrow) === 1) return earlier.promise
+        if (libraryOf(narrow) === 2) return latest.promise
         return Promise.resolve({ series: SERIES, unfiled: [] })
       })
     const host = await at('/', 1440)
@@ -1263,8 +1280,10 @@ describe('a first switch between Libraries', () => {
       'Could not read Comics',
     )
     expect(
-      vi.mocked(library.grid).mock.calls.filter(([id]) => id === 2),
-    ).toEqual([[2, expect.any(Function)]])
+      vi
+        .mocked(library.grid)
+        .mock.calls.filter(([narrow]) => libraryOf(narrow) === 2),
+    ).toEqual([[{ library: 2 }, expect.any(Function)]])
 
     await flush(() =>
       earlier.resolve({ series: [series(30, 'Earlier', 1)], unfiled: [] }),
@@ -1279,8 +1298,8 @@ describe('a first switch between Libraries', () => {
   it('does not push a destination after history has already moved', async () => {
     serveFeed({ ended: 0, libraries: [] })
     const grid = deferred<library.Grid>()
-    vi.mocked(library.grid).mockImplementation((id) =>
-      id === 1
+    vi.mocked(library.grid).mockImplementation((narrow) =>
+      libraryOf(narrow) === 1
         ? grid.promise
         : Promise.resolve({ series: SERIES, unfiled: [] }),
     )
@@ -1325,7 +1344,9 @@ describe('a first switch between Libraries', () => {
       need<HTMLAnchorElement>(host, 'a[href="/?library=1"]').click(),
     )
     await land()
-    await act(async () => invalidate(gridRead(1), homeRead(1)))
+    await act(async () =>
+      invalidate(gridRead({ library: 1 }), homeRead({ library: 1 })),
+    )
     await flush(() => before.resolve({ series: [], unfiled: [] }))
     await land()
     expect(current()).toBe('Libraries')
@@ -1396,6 +1417,44 @@ async function clickWithMouse(el: Element) {
   await act(async () => {
     await mouse.release()
   })
+}
+
+/**
+ * Takes any lift off the wordmarks' names until the test ends, so a box read
+ * after it is where the wordmark's row alone puts the name.
+ */
+function unliftNames() {
+  const plain = document.createElement('style')
+  plain.textContent =
+    '.wordmark-name { position: static !important; translate: none !important; transform: none !important; margin: 0 !important; padding: 0 !important }'
+  document.head.append(plain)
+  onTestFinished(() => plain.remove())
+}
+
+/**
+ * How far under its row's middle the middle of the line drawn by `el`'s
+ * `pseudo` lies, and whether its transform moves it by whole pixels, so
+ * that it paints on device rows; or the transform itself where that is not
+ * a translation up or down alone. A `::before` is placed in `el` by its
+ * `top` (`.group-collapse`), an `::after` centred by its flex row
+ * (`.sidebar-heading`).
+ */
+function loweredBy(el: Element, pseudo: '::before' | '::after') {
+  const style = getComputedStyle(el, pseudo)
+  const m = new DOMMatrix(style.transform)
+  const translation =
+    m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1 && m.e === 0
+  if (!translation) return style.transform
+  const placed =
+    pseudo === '::before'
+      ? Number.parseFloat(style.top) +
+        Number.parseFloat(style.height) / 2 -
+        el.getBoundingClientRect().height / 2
+      : 0
+  return {
+    below: Math.round((placed + m.f) * 100) / 100,
+    whole: Number.isInteger(m.f),
+  }
 }
 
 /** The drawer in the phone layout, opened and past its slide. */
@@ -1953,6 +2012,7 @@ describe('the drawer on a short screen', () => {
         'Volumes',
         'Webtoons',
       ].map((name, i) => ({ id: i + 1, name, scanned: true })),
+      arrangement: topLevel(1, 2, 3, 4, 5, 6, 7, 8),
       restricted: false,
     })
   })
@@ -2396,6 +2456,449 @@ describe('the sidebar’s foot', () => {
 })
 
 /**
+ * A library group's heading in the sidebar (`Sidebar.tsx`): its rule is the
+ * button that collapses it, a row's height at least, running to the column's
+ * edge, and a press on it moves nothing above the group.
+ */
+describe('a library group in the sidebar', () => {
+  beforeEach(() => {
+    vi.mocked(library.status).mockResolvedValue({
+      libraries: [
+        { id: 1, name: 'Volumes', scanned: true },
+        { id: 2, name: 'Raw', scanned: true },
+        { id: 3, name: 'Comics', scanned: true },
+        { id: 4, name: 'Light novels', scanned: true },
+      ],
+      arrangement: [
+        { kind: 'library', id: 3 },
+        { kind: 'group', id: 7, name: 'Manga', libraries: [1, 2] },
+        { kind: 'group', id: 8, name: 'Ebooks', libraries: [4] },
+      ],
+      restricted: false,
+    })
+  })
+
+  it.each(['fine', 'coarse'] as const)(
+    'draws its rule as a %s pointer’s row to the column’s edge, and a press moves nothing above it',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      const host = await shellAt('/', 1280, false, undefined, 800)
+      // The faces' arrival moves the rows; only the press is measured.
+      await document.fonts.ready
+      const nav = need(host, 'nav.sidebar')
+      const button = need<HTMLButtonElement>(
+        nav,
+        'button[aria-label="Manga libraries"]',
+      )
+      const box = button.getBoundingClientRect()
+      expect(box.height).toBeGreaterThanOrEqual(pointer === 'coarse' ? 44 : 24)
+      expect(box.right).toBeCloseTo(
+        nav.getBoundingClientRect().right -
+          Number.parseFloat(getComputedStyle(nav).paddingRight),
+        1,
+      )
+      const libraries = need(nav, 'h2.sidebar-heading')
+      const line = () => {
+        const style = getComputedStyle(button, '::before')
+        return [style.height, style.backgroundColor]
+      }
+      const rule = getComputedStyle(libraries, '::after').backgroundColor
+      expect(line()).toEqual(['1px', rule])
+      const above = [
+        libraries,
+        need(nav, 'a[href="/?library=3"]'),
+        need(nav, 'a[href="/?group=7"]'),
+        button,
+      ]
+      const where = () => above.map((el) => el.getBoundingClientRect().toJSON())
+      const before = where()
+      const ebooks = need(nav, 'button[aria-label="Ebooks libraries"]')
+      const below = ebooks.getBoundingClientRect().top
+      await clickWithMouse(button)
+      expect(button.getAttribute('aria-expanded')).toBe('false')
+      expect(line()).toEqual(['2px', rule])
+      expect(where()).toEqual(before)
+      // The control: the group's libraries went, so the group after it rose.
+      expect(ebooks.getBoundingClientRect().top).toBeLessThan(below)
+      await mouse.moveTo(box.left + box.width / 2, 790)
+      expect(line()).toEqual(['1px', rule])
+    },
+  )
+
+  it('names each group’s heading for the group alone', async () => {
+    const host = await shellAt('/', 1280, false, undefined, 800)
+    const nav = need(host, 'nav.sidebar')
+    const named = (name: string) =>
+      page.getByRole('heading', { name, exact: true }).elements()
+    expect(named('Manga')).toEqual([
+      need(nav, 'a[href="/?group=7"]').closest('h3'),
+    ])
+    expect(named('Ebooks')).toEqual([
+      need(nav, 'a[href="/?group=8"]').closest('h3'),
+    ])
+  })
+
+  /**
+   * Names that fill the row or pass its end, one of them with nowhere to
+   * break: each wraps, and leaves its rule a pointer's room.
+   */
+  it.each([
+    ['fine', 24],
+    ['coarse', 44],
+  ] as const)(
+    'leaves a group of any name a rule a %s pointer can press, %i px each way',
+    async (pointer, least) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      const names = [
+        'Manga',
+        'Light novels and poetry',
+        'Books I have not read yet',
+        'x'.repeat(40),
+        '日本語のライトノベルと文学',
+        'Last',
+      ]
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: names.map((_, i) => ({
+          id: i + 1,
+          name: `Library ${i + 1}`,
+          scanned: true,
+        })),
+        arrangement: names.map((name, i) => ({
+          kind: 'group',
+          id: i + 1,
+          name,
+          libraries: [i + 1],
+        })),
+        restricted: false,
+      })
+      const host = await shellAt('/', 1280, false, undefined, 1400)
+      await document.fonts.ready
+      const nav = need(host, 'nav.sidebar')
+      const edge =
+        nav.getBoundingClientRect().right -
+        Number.parseFloat(getComputedStyle(nav).paddingRight)
+      const groups = [...nav.querySelectorAll('li.sidebar-group')].map(
+        (group) => ({
+          group,
+          heading: need(group, 'h3'),
+          link: need(group, 'h3 a'),
+          button: need(group, 'button'),
+        }),
+      )
+      expect(groups.map(({ link }) => link.textContent)).toEqual(names)
+      for (const { link, button } of groups) {
+        const name = link.textContent ?? ''
+        const box = button.getBoundingClientRect()
+        expect(box.width, name).toBeGreaterThanOrEqual(least)
+        expect(box.height, name).toBeGreaterThanOrEqual(least)
+        expect(box.right, name).toBeCloseTo(edge, 1)
+        expect(link.getBoundingClientRect().right, name).toBeLessThan(box.left)
+        expect(loweredBy(button, '::before'), name).toEqual({
+          below: 3,
+          whole: true,
+        })
+      }
+      expect(nav.scrollWidth).toBe(nav.clientWidth)
+      const lines = groups.map(({ link }) => {
+        const words = document.createRange()
+        words.selectNodeContents(link)
+        return new Set([...words.getClientRects()].map((r) => r.top)).size
+      })
+      // The fixture tells: the first and last names take one line, and the
+      // others more.
+      expect(lines.map((count) => count > 1)).toEqual([
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+      ])
+      // Each collapsed in turn: its heading and all above it stay, and the
+      // group under it rises to the same place under it whatever its name.
+      const tops = () =>
+        groups.flatMap(({ heading }) => {
+          const { top, bottom } = heading.getBoundingClientRect()
+          return [top, bottom]
+        })
+      const under: number[] = []
+      for (const [n, { button, group }] of groups.slice(0, -1).entries()) {
+        const before = tops()
+        await clickWithMouse(button)
+        expect(group.querySelector('ul')).toBeNull()
+        const after = tops()
+        expect(after.slice(0, 2 * n + 2), names[n]).toEqual(
+          before.slice(0, 2 * n + 2),
+        )
+        under.push(after[2 * n + 2] - after[2 * n + 1])
+      }
+      for (const room of under) expect(room).toBeCloseTo(under[0], 1)
+      expect(under[0]).toBeGreaterThan(0)
+    },
+  )
+
+  // The browser's 16 px root: `--text-h3` is 20 px, `--text-body` 16 and
+  // `--text-ui` 14.
+  it('sets the Libraries heading over a group’s, a group’s over a library’s name, and Theme at the UI size', async () => {
+    const host = await shellAt('/', 1280, false, undefined, 800)
+    expect(
+      [
+        'nav.sidebar > h2.sidebar-heading',
+        'li.sidebar-group > h3.sidebar-heading',
+        'li.sidebar-group a[href="/?library=1"]',
+        'nav.sidebar > ul > li > a[href="/?library=3"]',
+        'legend.sidebar-heading',
+      ].map((selector) => getComputedStyle(need(host, selector)).fontSize),
+    ).toEqual(['20px', '18px', '16px', '16px', '14px'])
+  })
+
+  /**
+   * A group's libraries stand `--space-2` in from its heading, on every
+   * line of a name that wraps, and a library in no group stands flush with
+   * the headings, before a group or after one. The indent is the link's own,
+   * so a press in it opens the library.
+   */
+  it.each(['fine', 'coarse'] as const)(
+    'sets a group’s libraries in from its heading, and no other library (%s pointer)',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [
+          { id: 1, name: 'Volumes', scanned: true },
+          {
+            id: 2,
+            name: 'Originals from every source, sorted by series',
+            scanned: true,
+          },
+          { id: 3, name: 'Comics', scanned: true },
+          { id: 4, name: 'Poetry', scanned: true },
+        ],
+        arrangement: [
+          { kind: 'library', id: 3 },
+          { kind: 'group', id: 7, name: 'Manga', libraries: [1, 2] },
+          { kind: 'library', id: 4 },
+        ],
+        restricted: false,
+      })
+      const host = await shellAt('/', 1280, false, undefined, 800)
+      await document.fonts.ready
+      const nav = need(host, 'nav.sidebar')
+      const edge =
+        nav.getBoundingClientRect().left +
+        Number.parseFloat(getComputedStyle(nav).paddingLeft)
+      /** Where each line of a link's words starts, from the list's edge. */
+      const starts = (href: string) => {
+        const words = document.createRange()
+        words.selectNodeContents(need(nav, `a[href="${href}"]`))
+        return [...words.getClientRects()].map(
+          (line) => Math.round((line.left - edge) * 100) / 100,
+        )
+      }
+      const wrapped = starts('/?library=2')
+      // The fixture tells: the long name takes more than one line, and the
+      // last library follows the group.
+      expect(wrapped.length).toBeGreaterThan(1)
+      expect(need(nav, 'a[href="/?library=4"]').closest('li')?.className).toBe(
+        'after-group',
+      )
+      expect({
+        heading: starts('/?group=7'),
+        before: starts('/?library=3'),
+        after: starts('/?library=4'),
+        grouped: starts('/?library=1'),
+        wrapped,
+      }).toEqual({
+        heading: [0],
+        before: [0],
+        after: [0],
+        grouped: [8],
+        wrapped: wrapped.map(() => 8),
+      })
+      /** What a press half way into the indent lands on, on each line. */
+      const pressed = (href: string) => {
+        const link = need(nav, `a[href="${href}"]`)
+        const words = document.createRange()
+        words.selectNodeContents(link)
+        return [...words.getClientRects()].map(
+          (line) =>
+            document
+              .elementFromPoint(edge + 4, line.top + line.height / 2)
+              ?.closest('a') === link,
+        )
+      }
+      expect({
+        grouped: pressed('/?library=1'),
+        wrapped: pressed('/?library=2'),
+      }).toEqual({ grouped: [true], wrapped: wrapped.map(() => true) })
+    },
+  )
+
+  /**
+   * From a group's heading to its first library is the step from one
+   * library to the next: rows a fine pointer's line or a finger's 44 px, the
+   * list's gap apart, with `--space-2` more room above a group (`--space-3`
+   * under a coarse pointer), and the Libraries heading one step over the
+   * first row, middle to middle. At a fine pointer a group's words stand on
+   * a library row's baseline; a coarse pointer centres each row's words.
+   */
+  it.each([
+    ['fine', 24, 8],
+    ['coarse', 44, 12],
+  ] as const)(
+    'steps from a group’s heading to its first library as from one library to the next (%s pointer, %i px rows, %i px more above a group)',
+    async (pointer, row, room) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      const host = await shellAt('/', 1280, false, undefined, 800)
+      await document.fonts.ready
+      const nav = need(host, 'nav.sidebar')
+      const link = (href: string) => need(nav, `a[href="${href}"]`)
+      const rowOf = (href: string) => {
+        const found = link(href).closest(href.includes('group') ? 'h3' : 'li')
+        if (!found) throw new Error(`no row for ${href}`)
+        return found.getBoundingClientRect()
+      }
+      const [above, heading, first, second] = [
+        '/?library=3',
+        '/?group=7',
+        '/?library=1',
+        '/?library=2',
+      ].map(rowOf)
+      const under = first.top - heading.bottom
+      const between = second.top - first.bottom
+      const middle = (box: DOMRect) => (box.top + box.bottom) / 2
+      const libraries = need(nav, 'h2.sidebar-heading').getBoundingClientRect()
+      const baselines = ['/?group=7', '/?library=1', '/?library=2'].map(
+        (href) => inkOf(link(href)).baseline,
+      )
+      const steps = [baselines[1] - baselines[0], baselines[2] - baselines[1]]
+      // Even within a twentieth of a pixel: each row lies on the layout's
+      // 1/64 px grid.
+      const apart = (one: number, other: number) =>
+        Math.abs(one - other) < 0.05 ? 0 : one - other
+      expect({
+        rows: [heading.height, first.height, second.height],
+        gap: apart(under, between),
+        room: apart(heading.top - above.bottom - under, room),
+        libraries: apart(
+          middle(above) - middle(libraries),
+          middle(second) - middle(first),
+        ),
+        words: pointer === 'fine' ? apart(steps[0], steps[1]) : 'centred',
+      }).toEqual({
+        rows: [row, row, row],
+        gap: 0,
+        room: 0,
+        libraries: 0,
+        words: pointer === 'fine' ? 0 : 'centred',
+      })
+      // The fixture tells: the libraries stand apart.
+      expect(between).toBeGreaterThan(0)
+    },
+  )
+
+  /**
+   * A library in no group drawn after a group stands under a plain rule, in
+   * the room a group takes above it, and the rule lies about midway between
+   * the words above and below it: within a pixel and a half of halfway
+   * between the middles of their letters, names here with no descender.
+   */
+  it.each(['fine', 'coarse'] as const)(
+    'rules off a library after a group in a group’s room, about midway between the words (%s pointer)',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [
+          { id: 1, name: 'Volumes', scanned: true },
+          { id: 2, name: 'Raw', scanned: true },
+          { id: 3, name: 'Comics', scanned: true },
+          { id: 4, name: 'Light novels', scanned: true },
+        ],
+        arrangement: [
+          { kind: 'group', id: 7, name: 'Manga', libraries: [1, 2] },
+          { kind: 'library', id: 3 },
+          { kind: 'group', id: 8, name: 'Ebooks', libraries: [4] },
+        ],
+        restricted: false,
+      })
+      const host = await shellAt('/', 1280, false, undefined, 800)
+      await document.fonts.ready
+      const nav = need(host, 'nav.sidebar')
+      const link = (href: string) => need(nav, `a[href="${href}"]`)
+      const raw = link('/?library=2')
+      const comics = link('/?library=3')
+      const ruled = comics.closest('li')
+      const rawRow = raw.closest('li')
+      const ebooks = link('/?group=8').closest('h3')
+      if (!ruled || !rawRow || !ebooks) throw new Error('a row is missing')
+      // The fixture tells: the rule is drawn, 1 px in the headings' line.
+      const edge = getComputedStyle(ruled)
+      expect([
+        ruled.className,
+        edge.borderTopWidth,
+        edge.borderTopColor,
+      ]).toEqual([
+        'after-group',
+        '1px',
+        getComputedStyle(need(nav, 'h2.sidebar-heading'), '::after')
+          .backgroundColor,
+      ])
+      const groupRoom =
+        ebooks.getBoundingClientRect().top -
+        ruled.getBoundingClientRect().bottom
+      const room =
+        comics.getBoundingClientRect().top -
+        rawRow.getBoundingClientRect().bottom
+      const rule = ruled.getBoundingClientRect().top + 0.5
+      const letters = (el: Element) => {
+        const { top, bottom } = inkOf(el)
+        return (top + bottom) / 2
+      }
+      const off = rule - (letters(raw) + letters(comics)) / 2
+      expect({
+        room: Math.abs(room - groupRoom) < 0.05 ? 0 : room - groupRoom,
+        midway: Math.abs(off) <= 1.5 ? 'about' : off,
+      }).toEqual({ room: 0, midway: 'about' })
+    },
+  )
+
+  /**
+   * Every heading's line, a group's collapse among them, lies 0.2em of its
+   * heading's size under the row's middle, at the middle of the lower-case
+   * letters (O932's design, "Sidebar"), moved there by a transform so
+   * nothing around it moves; a group's still thickens about it.
+   */
+  it.each(['fine', 'coarse'] as const)(
+    'lowers each heading’s line 0.2em of its heading by a transform, a group’s under the pointer too (%s pointer)',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      const host = await shellAt('/', 1280, false, undefined, 800)
+      await document.fonts.ready
+      const nav = need(host, 'nav.sidebar')
+      const collapse = need(nav, 'button[aria-label="Manga libraries"]')
+      const lowered = () => [
+        loweredBy(need(nav, 'h2.sidebar-heading'), '::after'),
+        loweredBy(collapse, '::before'),
+        loweredBy(need(host, 'legend.sidebar-heading'), '::after'),
+      ]
+      // 0.2em to the whole pixel: of the Libraries heading's 20 px, 4; of
+      // a group's 18 px rounded down, 3; and of Theme's 14 px, 2.8 to 3.
+      const whole = [
+        { below: 4, whole: true },
+        { below: 3, whole: true },
+        { below: 3, whole: true },
+      ]
+      expect(lowered()).toEqual(whole)
+      const box = collapse.getBoundingClientRect()
+      await mouse.moveTo(box.left + box.width / 2, box.top + box.height / 2)
+      // The fixture tells: the pointer is over the rule, which thickened.
+      expect(getComputedStyle(collapse, '::before').height).toBe('2px')
+      expect(lowered()).toEqual(whole)
+      await mouse.moveTo(box.left + box.width / 2, 790)
+    },
+  )
+})
+
+/**
  * **A screen with the catalog's address does not scroll the document at a
  * desktop width**, where `<main>` is what scrolls. The address's live region
  * is out of the flow, so it is placed in the box of its nearest positioned
@@ -2410,7 +2913,13 @@ describe('a screen with the catalog’s address, at a desktop width', () => {
     // The account screen's lists, answered empty.
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => Response.json([])),
+      vi.fn(async (input: string) =>
+        Response.json(
+          input === '/api/me/library-arrangement'
+            ? { revision: 0, items: [] }
+            : [],
+        ),
+      ),
     )
     onTestFinished(() => {
       vi.unstubAllGlobals()
@@ -2474,6 +2983,26 @@ describe('the licence page’s way up, under the phone bar', () => {
  * pointer, inside the bar and over neither ☰ nor Search beside it.
  */
 describe('the phone bar’s wordmark', () => {
+  // The column's grows (`the sidebar’s wordmark`); the bar's is as it was.
+  it('is drawn as it was: the name at 20 px, unlifted, and the seal at 12 px in 4px 3px 3px', async () => {
+    const host = await shellAt('/config/rules', 390, true)
+    await document.fonts.ready
+    const home = need(host, '.phone-bar a:has(.wordmark)')
+    const name = need(home, '.wordmark-name')
+    const seal = getComputedStyle(need(home, '.seal'))
+    const drawn = name.getBoundingClientRect().toJSON()
+    unliftNames()
+    expect({
+      name: getComputedStyle(name).fontSize,
+      seal: [seal.fontSize, seal.padding],
+      at: drawn,
+    }).toEqual({
+      name: '20px',
+      seal: ['12px', '4px 3px 3px'],
+      at: name.getBoundingClientRect().toJSON(),
+    })
+  })
+
   it('is a link to /, named “taiyaku, Libraries”, as the sidebar’s wordmark is', async () => {
     const host = await shellAt('/config/rules', 390, true)
     const home = need(host, '.phone-bar a:has(.wordmark)')
@@ -3086,6 +3615,67 @@ describe('the sidebar’s wordmark', () => {
       expect(need(host, 'nav.sidebar').getBoundingClientRect().top).toBe(
         link.getBoundingClientRect().bottom,
       )
+    },
+  )
+
+  /**
+   * The column's wordmark 2pt over `--text-h3`, its seal's glyphs and
+   * padding grown in the same ratio, and the name lifted 0.155em so that its
+   * letters, not its line box, are centred on the seal (O932's design,
+   * "Sidebar"): by an offset, so the wordmark's box and what lies under it
+   * stay where they were. In the drawer too, the same sidebar.
+   */
+  it.each([1280, 390])(
+    'is set 2pt over --text-h3, its seal in proportion, its name lifted 0.155em and nothing else moved, at %i px',
+    async (width) => {
+      const host = await shellAt('/', width, false, undefined, 800)
+      if (matchMedia(PHONE_LAYOUT).matches) await openDrawer(host)
+      await document.fonts.ready
+      const { mark, link, name } = wordmarkOf(host)
+      const seal = need(mark, '.seal')
+      const nav = need(host, 'nav.sidebar')
+      const px = (value: string) =>
+        Math.round(Number.parseFloat(value) * 100) / 100
+      // Within the layout's 1/64 px for each of a box's parts, or as it is.
+      const nearTo = (actual: number, expected: number) =>
+        Math.abs(actual - expected) < 0.05 ? expected : actual
+      const size = Number.parseFloat(getComputedStyle(name).fontSize)
+      const sealStyle = getComputedStyle(seal)
+      // 20 px and 2pt, and the bar's 12 px seal in 4px 3px 3px times 17/15,
+      // as tall as the bar's 33.4 px times 17/15 whatever its glyphs advance.
+      expect({
+        name: px(`${size}`),
+        seal: [
+          sealStyle.fontSize,
+          sealStyle.paddingTop,
+          sealStyle.paddingRight,
+          sealStyle.paddingBottom,
+          sealStyle.paddingLeft,
+        ].map(px),
+        sealHeight: nearTo(seal.getBoundingClientRect().height, 37.85),
+      }).toEqual({
+        name: 22.67,
+        seal: [13.6, 4.53, 3.4, 3.4, 3.4],
+        sealHeight: 37.85,
+      })
+      const where = () =>
+        [link, seal, name, nav].map((el) => el.getBoundingClientRect().toJSON())
+      const [linkAt, sealAt, nameAt, navAt] = where()
+      unliftNames()
+      const [linkPlain, sealPlain, namePlain, navPlain] = where()
+      expect({
+        link: linkAt,
+        seal: sealAt,
+        nav: navAt,
+        nameHeight: nameAt.height,
+        lift: Math.round((namePlain.top - nameAt.top) * 10) / 10,
+      }).toEqual({
+        link: linkPlain,
+        seal: sealPlain,
+        nav: navPlain,
+        nameHeight: namePlain.height,
+        lift: Math.round(0.155 * size * 10) / 10,
+      })
     },
   )
 })

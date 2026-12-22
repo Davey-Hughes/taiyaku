@@ -430,7 +430,7 @@ function groupedBy(
 export interface AppProps
   extends Pick<
     ReaderHostProps,
-    | 'library'
+    | 'narrow'
     | 'staged'
     | 'inputLocked'
     | 'handoff'
@@ -1067,7 +1067,7 @@ function App({
   onSeries,
   putsSeriesUnder = true,
   onDrawn,
-  library,
+  narrow,
   staged = false,
   inputLocked = false,
   handoff,
@@ -1690,7 +1690,7 @@ function App({
     activeEditionKey: session?.state.viewing,
     staged,
     disabled: boundaryDisabled,
-    library,
+    narrow,
     onConfirm: confirmVolume,
     canConfirmArmed: (direction, armedBy) => {
       const area = pageAreaRef.current

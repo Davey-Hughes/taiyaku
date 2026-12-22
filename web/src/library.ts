@@ -12,6 +12,7 @@
  * pure function is the part worth testing.
  */
 import { getJson, sendJson } from './api'
+import type { ArrangementItem } from './arrangement'
 import type { CoverKey, MarkAction } from './coverSelection'
 import type { SeriesTitle } from './metadata'
 import { PHONE_LAYOUT_PARTS } from './phoneLayout'
@@ -199,6 +200,12 @@ export interface LibraryEntry {
 export interface LibraryStatus {
   libraries: LibraryEntry[]
   /**
+   * This account's arrangement of `libraries`, read against what it sees
+   * now. It keeps an empty group and a group whose libraries are all hidden,
+   * which `sidebarRows` leaves out.
+   */
+  arrangement: ArrangementItem[]
+  /**
    * The account sees only the libraries granted to it. With no library
    * listed, this is what tells an account granted none from a server that
    * has none: the first waits on a grant, the second on a library being
@@ -225,20 +232,56 @@ export function libraryParam(
 }
 
 /**
- * `path` narrowed to one library, or as it is for every library. Exported for
- * `pageReads.ts`, whose store addresses must be the paths these calls send,
- * and for `SeriesGrid.tsx`, whose tiles write a series page's `?library=` as
- * the page sends it on.
+ * What a page is narrowed to: one library, or one of the account's groups of
+ * libraries, which the server answers for as the libraries in it together.
  */
-export const narrowedTo = (path: string, library?: number) =>
-  library === undefined
+export type Narrow = { library: number } | { group: number }
+
+/**
+ * The narrowing an address's `?library=` and `?group=` name: `undefined`
+ * where neither is there, and `'invalid'` where a value is no id by
+ * `libraryParam`'s rule or where both keys are there, whatever they hold,
+ * since the API refuses the two together. The library and series pages,
+ * their links and the reader read the two keys through this, so that none
+ * of them takes one address to mean another narrowing.
+ */
+export function narrowParam(
+  params: URLSearchParams,
+): Narrow | undefined | 'invalid' {
+  if (params.has('library') && params.has('group')) return 'invalid'
+  const group = libraryParam(params.get('group'))
+  if (group !== undefined) return group === 'invalid' ? group : { group }
+  const library = libraryParam(params.get('library'))
+  return typeof library === 'number' ? { library } : library
+}
+
+/** Whether `a` and `b` narrow to the same thing; `undefined` is none. */
+export function sameNarrow(a?: Narrow, b?: Narrow): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return 'group' in a
+    ? 'group' in b && a.group === b.group
+    : 'library' in b && a.library === b.library
+}
+
+/**
+ * `path` narrowed to one library or group, or as it is for every library.
+ * Exported for `pageReads.ts`, whose store addresses must be the paths these
+ * calls send, and for `SeriesGrid.tsx`, whose tiles write a series page's
+ * narrowing as the page sends it on.
+ */
+export const narrowedTo = (path: string, narrow?: Narrow) =>
+  narrow === undefined
     ? path
-    : `${path}${path.includes('?') ? '&' : '?'}library=${library}`
+    : `${path}${path.includes('?') ? '&' : '?'}${
+        'group' in narrow
+          ? `group=${narrow.group}`
+          : `library=${narrow.library}`
+      }`
 
 export async function markCovers(
   action: MarkAction,
   keys: ReadonlySet<CoverKey>,
-  library?: number,
+  narrow?: Narrow,
 ): Promise<void> {
   const works: number[] = []
   const series: number[] = []
@@ -247,29 +290,27 @@ export async function markCovers(
     if (kind === 'book') works.push(Number(id))
     else series.push(Number(id))
   }
-  await sendJson(narrowedTo('/api/library/marks', library), 'POST', {
+  await sendJson(narrowedTo('/api/library/marks', narrow), 'POST', {
     action,
     works,
     series,
   })
 }
 
-export const home = (library?: number, isResponseCurrent?: () => boolean) =>
-  getJson<HomeLists>(
-    narrowedTo('/api/library/home', library),
-    isResponseCurrent,
-  )
+export const home = (narrow?: Narrow, isResponseCurrent?: () => boolean) =>
+  getJson<HomeLists>(narrowedTo('/api/library/home', narrow), isResponseCurrent)
 
-export const grid = (library?: number, isResponseCurrent?: () => boolean) =>
-  getJson<Grid>(narrowedTo('/api/library/series', library), isResponseCurrent)
+export const grid = (narrow?: Narrow, isResponseCurrent?: () => boolean) =>
+  getJson<Grid>(narrowedTo('/api/library/series', narrow), isResponseCurrent)
 
 /**
- * Series `id`, or only what `library` holds of it: a series opened from a
- * library's page counts and lists what that page's tile counted (spec §3.6).
+ * Series `id`, or only what `narrow` holds of it: a series opened from a
+ * library's or a group's page counts and lists what that page's tile
+ * counted (spec §3.6).
  */
-export const oneSeries = (id: number, library?: number) =>
+export const oneSeries = (id: number, narrow?: Narrow) =>
   getJson<{ series: SeriesDetail; works: WorkCard[] }>(
-    narrowedTo(`/api/library/series/${id}`, library),
+    narrowedTo(`/api/library/series/${id}`, narrow),
   )
 
 /**
@@ -351,9 +392,9 @@ export const editionDownload = (slug: string, edition: string) =>
 export const work = (slug: string) =>
   getJson<WorkDetail>(`/api/library/works/${encodeURIComponent(slug)}`)
 
-export const search = (q: string, library?: number) =>
+export const search = (q: string, narrow?: Narrow) =>
   getJson<SearchHits>(
-    narrowedTo(`/api/library/search?q=${encodeURIComponent(q)}`, library),
+    narrowedTo(`/api/library/search?q=${encodeURIComponent(q)}`, narrow),
   )
 
 export const status = () => getJson<LibraryStatus>('/api/library/status')

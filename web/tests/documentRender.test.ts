@@ -23,12 +23,14 @@ import { entryOf } from '../src/reads'
 import { renderDocument } from '../src/renderDocument'
 import { ABOUT } from './support/about'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
+import { topLevel } from './support/arrangement'
 
 const start: DocumentStart = {
   version: 1,
   page: 'library',
   url: '/?library=7&show=unread&sort=added',
   library: 7,
+  group: null,
   presentation: {
     coverSize: 144,
     continueStrip: 'progress',
@@ -51,6 +53,7 @@ const start: DocumentStart = {
   },
   status: {
     libraries: [{ id: 7, name: 'Manga', scanned: true }],
+    arrangement: topLevel(7),
     restricted: false,
   },
   about: ABOUT,
@@ -257,6 +260,33 @@ it('renders_a_part_read_series_page_with_no_style_attribute', async () => {
   expect(html).not.toMatch(/\sstyle=/)
 })
 
+it('draws_a_group_the_presentation_collapses_for_the_seeds_account_closed', async () => {
+  const seed = (collapsedGroups: Record<string, number[]>): DocumentStart => ({
+    ...start,
+    presentation: { ...start.presentation, collapsedGroups },
+    status: {
+      libraries: [
+        { id: 7, name: 'Manga', scanned: true },
+        { id: 8, name: 'Raw', scanned: true },
+      ],
+      arrangement: [
+        { kind: 'library', id: 7 },
+        { kind: 'group', id: 5, name: 'Shelf', libraries: [8] },
+      ],
+      restricted: false,
+    },
+  })
+  const button = (html: string) =>
+    /<button[^>]*aria-label="Shelf libraries"[^>]*>/.exec(html)?.[0]
+  const closed = await renderDocument(seed({ 1: [5] }))
+  expect(button(closed)).toContain('aria-expanded="false"')
+  expect(closed).not.toContain('href="/?library=8')
+  // Another account's slice is not this one's: account 1 sees it open.
+  const open = await renderDocument(seed({ 2: [5] }))
+  expect(button(open)).toContain('aria-expanded="true"')
+  expect(open).toContain('href="/?library=8&amp;show=unread&amp;sort=added"')
+})
+
 it('renders_the_account_route_without_browser_globals', async () => {
   expect(typeof window).toBe('undefined')
   const account = {
@@ -286,7 +316,13 @@ it('renders_the_account_route_without_browser_globals', async () => {
     ...account,
     keys: [...account.keys],
     sessions: [...account.sessions],
+    arrangement: {
+      revision: 3,
+      items: [{ kind: 'group', id: 2, name: 'Owner shelf', libraries: [7] }],
+    },
   })
+  // Libraries is drawn from the arrangement the first page carries.
+  expect(html).toContain('aria-label="Move Owner shelf"')
   expect(html).toContain('Owner &lt;tablet&gt;')
   expect(html).toContain('First browser')
   expect(html).toContain('(this one)')
@@ -302,6 +338,7 @@ it('isolates_document_reads_and_scan_state', async () => {
     url: '/?library=7',
     status: {
       libraries: [{ id: 7, name: 'Reader library', scanned: false }],
+      arrangement: topLevel(7),
       restricted: true,
     },
     account: { ...start.account, user_id: 2, admin: false },
@@ -333,7 +370,46 @@ it('isolates_document_reads_and_scan_state', async () => {
   const all = prepareDocument({ ...start, url: '/', library: null })
   expect(all.get('/api/library/series')?.answer).toEqual(start.grid)
   expect(all.get('/api/library/home')?.answer).toEqual(start.home)
-  expect(entryOf(gridRead(7))).toBeUndefined()
+  expect(entryOf(gridRead({ library: 7 }))).toBeUndefined()
+})
+
+it('keys_a_groups_document_reads_by_the_group', () => {
+  const library = { ...start, url: '/?group=3', library: null, group: 3 }
+  const series = {
+    ...seriesSeed,
+    seriesId: 12,
+    url: '/series/12?group=3',
+    library: null,
+    group: 3,
+  }
+  expect(isDocumentStart(library)).toBe(true)
+  expect(isDocumentStart(series)).toBe(true)
+  expect(documentAnswers(library)).toEqual([
+    [
+      expect.objectContaining({ address: LIBRARY_STATUS.address }),
+      start.status,
+    ],
+    [expect.objectContaining({ address: ABOUT_READ.address }), start.about],
+    [
+      expect.objectContaining({ address: '/api/library/series?group=3' }),
+      start.grid,
+    ],
+    [
+      expect.objectContaining({ address: '/api/library/home?group=3' }),
+      start.home,
+    ],
+  ])
+  expect(documentAnswers(series)).toEqual([
+    [
+      expect.objectContaining({ address: LIBRARY_STATUS.address }),
+      start.status,
+    ],
+    [expect.objectContaining({ address: ABOUT_READ.address }), start.about],
+    [
+      expect.objectContaining({ address: '/api/library/series/12?group=3' }),
+      seriesSeed.series,
+    ],
+  ])
 })
 
 it('renders_the_existing_configuration_table_and_scan_line', async () => {
@@ -364,6 +440,7 @@ const seriesSeed = {
   url: '/series/3?library=7&edition=en',
   seriesId: 3,
   library: 7,
+  group: null,
   account: start.account,
   status: start.status,
   about: start.about,
@@ -692,8 +769,9 @@ describe('all 11 SSR document routes', () => {
       expect(html).not.toContain('role="progressbar"')
       expect(html).toMatch(/>Library</)
       expect(
-        prepareDocument(seed).get(seriesRead(3, library ?? undefined).address)
-          ?.answer,
+        prepareDocument(seed).get(
+          seriesRead(3, library == null ? undefined : { library }).address,
+        )?.answer,
       ).toEqual(seed.series)
     },
   )
@@ -846,6 +924,16 @@ describe('all 11 SSR document routes', () => {
       },
       { ...seriesSeed, library: 0 },
       { ...seriesSeed, library: -1 },
+      { ...seriesSeed, group: 3 },
+      { ...seriesSeed, library: null, group: '3' },
+      { ...seriesSeed, library: null, group: 0 },
+      { ...seriesSeed, library: null, group: undefined },
+      { ...start, group: 3 },
+      { ...start, library: null, group: '3' },
+      { ...start, library: null, group: 1.5 },
+      { ...start, library: null, group: undefined },
+      { ...start, library: 0 },
+      { ...start, library: '7' },
       { ...seriesSeed, series: null },
       { ...seriesSeed, series: { series: null, works: [] } },
       {

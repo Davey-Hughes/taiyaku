@@ -13,7 +13,7 @@ import {
   type Selection,
   toggle,
 } from './coverSelection'
-import { markCovers } from './library'
+import { markCovers, type Narrow } from './library'
 import { sentenceOf } from './message'
 import { invalidateLibraryViews } from './pageReads'
 import { useOnReveal } from './pageSlot'
@@ -60,7 +60,7 @@ type SelectionEntry = CoverSelection & {
 
 export function useCoverSelection(
   scope: string,
-  library: number | undefined,
+  narrow: Narrow | undefined,
   visible?: ReadonlySet<CoverKey>,
 ): SelectionEntry {
   const [session, setSession] = useState(idle)
@@ -193,7 +193,7 @@ export function useCoverSelection(
       )
       try {
         await progressSavedWithin(OPENING_SAVE_WAIT_MS)
-        await markCovers(action, keys, library)
+        await markCovers(action, keys, narrow)
       } catch (err) {
         setSession((prev) =>
           prev.generation === generation

@@ -106,15 +106,17 @@ pub(crate) fn items_json(items: &[arrangement::Item]) -> serde_json::Value {
     serde_json::json!(items.iter().map(Item::from).collect::<Vec<_>>())
 }
 
+/// `arrangement` as `GET` answers it, and as the account page's first page
+/// carries it, so that page's Libraries section is drawn with the page.
+pub(crate) fn body(arrangement: &Arrangement) -> serde_json::Value {
+    serde_json::json!({
+        "revision": arrangement.revision,
+        "items": items_json(&arrangement.items),
+    })
+}
+
 fn answered(status: StatusCode, arrangement: &Arrangement) -> Response {
-    (
-        status,
-        Json(serde_json::json!({
-            "revision": arrangement.revision,
-            "items": items_json(&arrangement.items),
-        })),
-    )
-        .into_response()
+    (status, Json(body(arrangement))).into_response()
 }
 
 pub(crate) async fn get(State(state): State<Arc<ServeState>>, request: Request) -> Response {

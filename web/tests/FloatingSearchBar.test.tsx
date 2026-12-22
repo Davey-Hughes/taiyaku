@@ -24,7 +24,7 @@ describe('FloatingSearchBar', () => {
             element={
               <>
                 <FloatingSearchBar
-                  library={2}
+                  narrow={{ library: 2 }}
                   placeholder="Search Comics"
                   top={60}
                   onClose={onClose}
@@ -78,7 +78,7 @@ describe('FloatingSearchBar', () => {
     const host = mount(
       <MemoryRouter initialEntries={['/series/3']}>
         <FloatingSearchBar
-          library={undefined}
+          narrow={undefined}
           placeholder="Search every library"
           top={undefined}
           onClose={onClose}
@@ -117,7 +117,7 @@ describe('FloatingSearchBar', () => {
     const host2 = mount(
       <MemoryRouter initialEntries={['/series/3']}>
         <FloatingSearchBar
-          library={undefined}
+          narrow={undefined}
           placeholder="Search every library"
           top={undefined}
           onClose={onEmptyClose}

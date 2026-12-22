@@ -9,8 +9,11 @@ import {
   home,
   libraryParam,
   markCovers,
+  narrowedTo,
+  narrowParam,
   oneSeries,
   readerPath,
+  sameNarrow,
   search,
   searchTilesOf,
   type SeriesCard,
@@ -94,7 +97,9 @@ describe('the browse client', () => {
     const fetchMock = vi.fn(() => new Response(null, { status: 204 }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await markCovers('read', new Set(['book:7', 'series:7', 'book:8']), 7)
+    await markCovers('read', new Set(['book:7', 'series:7', 'book:8']), {
+      library: 7,
+    })
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
       '/api/library/marks?library=7',
       {
@@ -118,9 +123,9 @@ describe('the browse client', () => {
       'fetch',
       vi.fn(() => new Response(null, { status: 409 })),
     )
-    await expect(markCovers('read', new Set(['book:7']), 7)).rejects.toThrow(
-      /: 409/,
-    )
+    await expect(
+      markCovers('read', new Set(['book:7']), { library: 7 }),
+    ).rejects.toThrow(/: 409/)
   })
 
   it('asks for the grid without a library, and with one', async () => {
@@ -137,7 +142,7 @@ describe('the browse client', () => {
 
     await grid()
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/library/series')
-    await grid(7)
+    await grid({ library: 7 })
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/library/series?library=7')
   })
 
@@ -173,7 +178,7 @@ describe('the browse client', () => {
         Promise.resolve(json({ series: [], unfiled: [], query: 'a b' })),
       )
     vi.stubGlobal('fetch', fetchMock)
-    await search('a b', 7)
+    await search('a b', { library: 7 })
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       '/api/library/search?q=a%20b&library=7',
     )
@@ -188,7 +193,7 @@ describe('the browse client', () => {
     vi.stubGlobal('fetch', fetchMock)
     await home()
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/library/home')
-    await home(7)
+    await home({ library: 7 })
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/library/home?library=7')
   })
 
@@ -589,6 +594,73 @@ describe('libraryParam', () => {
       [' 1', 'invalid'],
       ['1e2', 'invalid'],
     ])
+  })
+})
+
+/**
+ * `?library=` and `?group=` as every screen reads them: each value by
+ * `libraryParam`'s rule, and the two keys together refused whatever they
+ * hold, as the API refuses them.
+ */
+describe('narrowParam', () => {
+  const read = (query: string) => narrowParam(new URLSearchParams(query))
+
+  it('reads a group, a library, or no narrowing', () => {
+    expect(read('group=3')).toStrictEqual({ group: 3 })
+    expect(read('library=4')).toStrictEqual({ library: 4 })
+    expect(read('')).toBeUndefined()
+    expect(read('show=unread&sort=added')).toBeUndefined()
+  })
+
+  it('reads both keys, whatever their values, and a value that is no id as no narrowing to ask for', () => {
+    expect(
+      [
+        'group=3&library=4',
+        'library=4&group=3',
+        'library=4&group=',
+        'group=0',
+        'group=03',
+        'group=abc',
+        'group=',
+        'library=abc',
+      ].map((query) => [query, read(query)]),
+    ).toEqual([
+      ['group=3&library=4', 'invalid'],
+      ['library=4&group=3', 'invalid'],
+      ['library=4&group=', 'invalid'],
+      ['group=0', 'invalid'],
+      ['group=03', 'invalid'],
+      ['group=abc', 'invalid'],
+      ['group=', 'invalid'],
+      ['library=abc', 'invalid'],
+    ])
+  })
+})
+
+describe('narrowedTo', () => {
+  it('appends the narrowing a path is asked under, after any query it has', () => {
+    expect(narrowedTo('/api/library/series', { group: 3 })).toBe(
+      '/api/library/series?group=3',
+    )
+    expect(narrowedTo('/x?a=1', { group: 3 })).toBe('/x?a=1&group=3')
+    expect(narrowedTo('/api/library/series', { library: 4 })).toBe(
+      '/api/library/series?library=4',
+    )
+    expect(narrowedTo('/x?a=1', { library: 4 })).toBe('/x?a=1&library=4')
+    expect(narrowedTo('/api/library/series')).toBe('/api/library/series')
+  })
+})
+
+describe('sameNarrow', () => {
+  it('is the same narrowing only for the same key and id', () => {
+    expect(sameNarrow({ group: 3 }, { library: 3 })).toBe(false)
+    expect(sameNarrow({ library: 3 }, { group: 3 })).toBe(false)
+    expect(sameNarrow({ group: 3 }, { group: 4 })).toBe(false)
+    expect(sameNarrow({ group: 3 }, undefined)).toBe(false)
+    expect(sameNarrow(undefined, { library: 3 })).toBe(false)
+    expect(sameNarrow({ group: 3 }, { group: 3 })).toBe(true)
+    expect(sameNarrow({ library: 3 }, { library: 3 })).toBe(true)
+    expect(sameNarrow(undefined, undefined)).toBe(true)
   })
 })
 

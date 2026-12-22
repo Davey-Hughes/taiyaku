@@ -25,6 +25,7 @@ import { inProgress, seriesCard } from './support/continueRow'
 import { homePage } from './support/homePage'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
+import { topLevel } from './support/arrangement'
 
 /**
  * The Continue row's panel by keyboard (O417). The panel lies after the
@@ -81,6 +82,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.grid).mockResolvedValue({

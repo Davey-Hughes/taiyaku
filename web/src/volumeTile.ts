@@ -6,7 +6,7 @@
  */
 import { useMemo } from 'react'
 import { type BrowsePrefs, keepsApart, useBrowsePrefs } from './browseModule'
-import type { Tile } from './library'
+import { type Narrow, narrowedTo, type Tile } from './library'
 import { layPanel } from './tilePanel'
 import {
   type PanelScreen,
@@ -16,19 +16,19 @@ import {
 
 /**
  * The state of the panel `SeriesGrid` opens on the books among `tiles`,
- * drawn for `library`, held by the page that draws the grid: Library draws
+ * drawn for `narrow`, held by the page that draws the grid: Library draws
  * it anew at a search and a load while the page stays, and a press out and
  * the choice held behind it stay with the page.
  */
 export function useGridPanel({
   tiles,
-  library,
+  narrow,
   drawn,
   onDetailChanged,
   coverWrites,
 }: {
   tiles: readonly Tile[]
-  library: number | undefined
+  narrow: Narrow | undefined
   drawn?: unknown
   onDetailChanged?: PanelScreen['onDetailChanged']
   coverWrites?: PanelScreen['coverWrites']
@@ -45,7 +45,9 @@ export function useGridPanel({
     follow: followTile,
     laidFor,
     backTo: (tile) => tileFocusTarget(panel, tile),
-    page: library,
+    // The address, not the narrowing: `page` is compared by identity, and a
+    // narrowing is a new object at each render of the page.
+    page: narrowedTo('/', narrow),
     drawn,
     onDetailChanged,
     coverWrites,

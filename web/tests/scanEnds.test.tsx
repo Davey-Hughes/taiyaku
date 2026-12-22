@@ -22,6 +22,7 @@ import { StatusContext } from '../src/shell'
 import { deferred } from './support/async'
 import { StatusFromStore } from './support/statusFromStore'
 import { watchDrawn } from './support/wait'
+import { topLevel } from './support/arrangement'
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -59,7 +60,9 @@ function serveScreen(list: () => Library[]) {
       if (url === '/api/library/libraries/7/scan')
         return Promise.resolve(json(idle(7)))
       if (url === '/api/library/status')
-        return Promise.resolve(json({ libraries: [], restricted: false }))
+        return Promise.resolve(
+          json({ libraries: [], arrangement: [], restricted: false }),
+        )
       return Promise.reject(new Error(`unexpected ${url}`))
     }),
   )
@@ -220,6 +223,7 @@ describe('a scan another page or the scheduler started, as it ends', () => {
           <StatusContext.Provider
             value={{
               libraries: [{ id: 1, name: 'Manga', scanned: false }],
+              arrangement: topLevel(1),
               restricted: true,
             }}
           >
@@ -648,6 +652,7 @@ describe('as a first scan ends, the reader’s empty view draws no frame of the 
       { id: 12, name: 'Comics', scanned: true },
       { id: 7, name: 'Manga', scanned },
     ],
+    arrangement: topLevel(12, 7),
     restricted: false,
   })
 

@@ -21,6 +21,7 @@ import { page } from 'vitest/browser'
 import documentRoutes from '../../docs/contracts/document-routes.json'
 import * as aboutApi from '../src/about'
 import type { ApiKey, SessionRow } from '../src/api'
+import * as arrangementApi from '../src/arrangement'
 import type { Backup } from '../src/backup'
 import * as backupApi from '../src/backup'
 import type { Root } from '../src/config'
@@ -62,6 +63,7 @@ import {
   whileSettling,
 } from './support/steady'
 import { holdTheClock, pass, WAIT_DRAWN_AFTER_MS } from './support/wait'
+import { topLevel } from './support/arrangement'
 
 /**
  * Parametric Chromium stability suite for every top-level shell route:
@@ -129,6 +131,10 @@ vi.mock('../src/api', async (importOriginal) => ({
   listSessions: vi.fn(),
   logout: vi.fn(),
 }))
+vi.mock('../src/arrangement', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/arrangement')>()),
+  libraryArrangement: vi.fn(),
+}))
 vi.mock('../src/libraries', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/libraries')>()),
   listLibraries: vi.fn(),
@@ -192,6 +198,7 @@ const IDLE_FEED: ScanFeed = {
 
 const STATUS: LibraryStatus = {
   libraries: [{ id: 1, name: 'Manga', scanned: true }],
+  arrangement: topLevel(1),
   restricted: false,
 }
 
@@ -512,6 +519,10 @@ function listProposalsByState(
 
 function resetDefaultMocks(run = 'default') {
   vi.mocked(libraryApi.status).mockResolvedValue(STATUS)
+  vi.mocked(arrangementApi.libraryArrangement).mockResolvedValue({
+    revision: 0,
+    items: STATUS.arrangement,
+  })
   vi.mocked(libraryApi.home).mockResolvedValue(homeData(run))
   vi.mocked(libraryApi.grid).mockResolvedValue(gridData(run))
   vi.mocked(libraryApi.oneSeries).mockResolvedValue(seriesData(run))

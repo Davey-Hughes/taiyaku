@@ -5,6 +5,7 @@ import { page, userEvent } from 'vitest/browser'
 import '../src/index.css'
 import * as aboutApi from '../src/about'
 import * as api from '../src/api'
+import * as arrangementApi from '../src/arrangement'
 import * as config from '../src/config'
 import * as curation from '../src/curation'
 import { GateContext } from '../src/gate'
@@ -33,6 +34,7 @@ import { beforeUnmount, mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { barRested, clickShown } from './support/phoneBar'
 import { landRouteChunks } from './support/routeChunks'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -66,6 +68,10 @@ vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   listKeys: vi.fn(),
   listSessions: vi.fn(),
+}))
+vi.mock('../src/arrangement', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/arrangement')>()),
+  libraryArrangement: vi.fn(),
 }))
 vi.mock('../src/curation', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/curation')>()),
@@ -237,7 +243,12 @@ beforeEach(() => {
   vi.mocked(usersApi.listUsers).mockResolvedValue({ users: [] })
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
+  })
+  vi.mocked(arrangementApi.libraryArrangement).mockResolvedValue({
+    revision: 0,
+    items: topLevel(1),
   })
   vi.mocked(library.home).mockResolvedValue({
     continuing: [],

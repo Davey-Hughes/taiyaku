@@ -47,6 +47,7 @@ import {
   serveFeed,
 } from './support/scanFeed'
 import { holdTheClock, watchDrawn } from './support/wait'
+import { topLevel } from './support/arrangement'
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -143,7 +144,7 @@ function consumers() {
    * many series the grid holds.
    */
   function StatusAndGrid() {
-    const page = usePage([LIBRARY_STATUS, gridRead(7)])
+    const page = usePage([LIBRARY_STATUS, gridRead({ library: 7 })])
     const [status, grid] = page.answers
     return (
       <>
@@ -202,11 +203,12 @@ function serveStatus() {
 }
 
 const STATUS = LIBRARY_STATUS.address
-const GRID = gridRead(7).address
+const GRID = gridRead({ library: 7 }).address
 
 /** Library 7, Manga, as the status lists it, scanned or not yet. */
 const mangaStatus = (scanned: boolean): LibraryStatus => ({
   libraries: [{ id: 7, name: 'Manga', scanned }],
+  arrangement: topLevel(7),
   restricted: false,
 })
 
@@ -508,7 +510,7 @@ describe('the scan feed', () => {
       LIBRARIES,
       libraryScan(7),
       ROOTS,
-      gridRead(7),
+      gridRead({ library: 7 }),
       SPLIT_EDITIONS,
       RULES,
     ].map((one) => address<object>(one.address))
@@ -754,7 +756,7 @@ describe('the scan feed', () => {
     await wait(0)
     // A re-read of a drawn view is out, as one sent for a step's writes
     // would be; an answer that ends no scan does not wait for it.
-    void invalidate(gridRead(7))
+    void invalidate(gridRead({ library: 7 }))
     feed.answer(running(3, feedJob({ id: 7, step: 'hashing' })))
     const step = () => host.querySelector('.step')?.textContent
     const before = step()
@@ -906,7 +908,7 @@ describe('the scan feed', () => {
       LIBRARIES,
       libraryScan(7),
       ROOTS,
-      gridRead(7),
+      gridRead({ library: 7 }),
       SPLIT_EDITIONS,
       RULES,
     ].map((one) => address<object>(one.address))
@@ -941,7 +943,7 @@ describe('the scan feed', () => {
 
   it('reads the Library views once when a scan ends in the answer that moves the marker', async () => {
     const status = address<object>(LIBRARY_STATUS.address)
-    const view = address<object>(gridRead(7).address)
+    const view = address<object>(gridRead({ library: 7 }).address)
     const reading = readSet([status.read, view.read])
     status.requests[0].resolve({})
     view.requests[0].resolve({})

@@ -43,6 +43,7 @@ const SRC = fileURLToPath(new URL('../../src', import.meta.url))
 
 /** Each setting `src/` is meant to hold, and so may hold once. */
 const ALLOWED = [
+  'styles/admin.css .account .arrangement-handle { touch-action: none }',
   'styles/base.css *, ::before, ::after, ::backdrop { touch-action: manipulation }',
   'styles/book.css .book-scrubber { touch-action: none }',
 ]

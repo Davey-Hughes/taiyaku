@@ -16,10 +16,15 @@ import { GateContext } from '../src/gate'
 import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as library from '../src/library'
 import { Library } from '../src/Library.tsx'
-import { LIBRARY_STATUS, OPEN_PROPOSALS } from '../src/pageReads'
+import {
+  gridRead,
+  homeRead,
+  LIBRARY_STATUS,
+  OPEN_PROPOSALS,
+} from '../src/pageReads'
 import { Reveals } from '../src/pageSlot'
 import { Proposals } from '../src/Proposals'
-import { invalidate } from '../src/reads'
+import { entryOf, invalidate } from '../src/reads'
 import { askScanFeed, FEED_IDLE_MS } from '../src/scanFeed'
 import { Series } from '../src/Series'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
@@ -34,6 +39,7 @@ import { deferred, flush, land } from './support/async'
 import { mount, rerender } from './support/mount'
 import { serveFeed } from './support/scanFeed'
 import { fakeStorage } from './support/storage'
+import { topLevel } from './support/arrangement'
 
 // `home`, `grid` and `oneSeries` for the tests that mount a page under the
 // shell, so its View panel is the one a reader uses.
@@ -345,6 +351,7 @@ describe('Shell', () => {
     vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
     vi.mocked(library.status).mockResolvedValue({
       libraries: [{ id: 1, name: 'Manga', scanned: true }],
+      arrangement: topLevel(1),
       restricted: false,
     })
     vi.mocked(curation.listProposals)
@@ -418,6 +425,7 @@ describe('Shell', () => {
         { id: 1, name: 'Manga', scanned: true },
         { id: 2, name: 'Comics', scanned: false },
       ],
+      arrangement: topLevel(1, 2),
       restricted: false,
     })
     const host = await settle(<Shell>x</Shell>, who({ admin: false }))
@@ -749,10 +757,12 @@ describe('Shell', () => {
     vi.mocked(library.status)
       .mockResolvedValueOnce({
         libraries: [{ id: 1, name: 'Manga', scanned: true }],
+        arrangement: topLevel(1),
         restricted: false,
       })
       .mockResolvedValue({
         libraries: [{ id: 2, name: 'Comics', scanned: false }],
+        arrangement: topLevel(2),
         restricted: false,
       })
     const host = await settle(<Shell>{rereadProbe()}</Shell>)
@@ -782,6 +792,7 @@ describe('Shell', () => {
     await flush(() =>
       second.resolve({
         libraries: [{ id: 2, name: 'Comics', scanned: true }],
+        arrangement: topLevel(2),
         restricted: false,
       }),
     )
@@ -789,6 +800,7 @@ describe('Shell', () => {
     await flush(() =>
       first.resolve({
         libraries: [{ id: 1, name: 'Manga', scanned: true }],
+        arrangement: topLevel(1),
         restricted: false,
       }),
     )
@@ -809,6 +821,7 @@ describe('Shell', () => {
     await flush(() =>
       second.resolve({
         libraries: [{ id: 2, name: 'Comics', scanned: true }],
+        arrangement: topLevel(2),
         restricted: false,
       }),
     )
@@ -826,6 +839,7 @@ describe('Shell', () => {
     vi.mocked(library.status)
       .mockResolvedValueOnce({
         libraries: [{ id: 1, name: 'Manga', scanned: true }],
+        arrangement: topLevel(1),
         restricted: false,
       })
       .mockRejectedValue(new Error('/api/library/status: 500'))
@@ -851,6 +865,7 @@ describe('Shell', () => {
       .mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce({
         libraries: [{ id: 1, name: 'Manga', scanned: true }],
+        arrangement: topLevel(1),
         restricted: false,
       })
       .mockRejectedValueOnce(new Error('/api/library/status: 500'))
@@ -1170,6 +1185,85 @@ describe('Shell', () => {
       editionSelector: true,
       panel: 'button',
       alwaysShowAligned: false,
+    })
+  })
+
+  describe('a group’s name in the sidebar', () => {
+    beforeEach(() => {
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [
+          { id: 1, name: 'Manga', scanned: true },
+          { id: 2, name: 'Raw', scanned: true },
+        ],
+        arrangement: [
+          { kind: 'group', id: 7, name: 'Shelf', libraries: [1, 2] },
+        ],
+        restricted: false,
+      })
+    })
+
+    /** The shell at `path`, its status read. */
+    async function shellAt(path: string): Promise<HTMLElement> {
+      let host: HTMLElement | undefined
+      await act(async () => {
+        host = mount(
+          <MemoryRouter initialEntries={[path]}>
+            <GateContext.Provider value={{ who: who(), signOut: () => {} }}>
+              <Shell>
+                <p>x</p>
+              </Shell>
+            </GateContext.Provider>
+          </MemoryRouter>,
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      if (!host) throw new Error('nothing mounted')
+      return host
+    }
+    const shelf = (host: HTMLElement) => {
+      const link = host.querySelector<HTMLAnchorElement>(
+        'nav h3 a[href="/?group=7"]',
+      )
+      if (!link) throw new Error('no link to the group')
+      return link
+    }
+    const groupCalls = (read: typeof library.grid | typeof library.home) =>
+      vi
+        .mocked(read)
+        .mock.calls.filter(
+          ([narrow]) => narrow !== undefined && 'group' in narrow,
+        )
+
+    it('reads the group’s page before following it', async () => {
+      const host = await shellAt('/')
+      expect([
+        gridRead({ group: 7 }).address,
+        homeRead({ group: 7 }).address,
+      ]).toEqual(['/api/library/series?group=7', '/api/library/home?group=7'])
+      expect(entryOf(gridRead({ group: 7 }))).toBeUndefined()
+      await flush(() => shelf(host).click())
+      await land()
+      expect(groupCalls(library.grid)).toEqual([
+        [{ group: 7 }, expect.any(Function)],
+      ])
+      expect(groupCalls(library.home)).toEqual([
+        [{ group: 7 }, expect.any(Function)],
+      ])
+      expect(entryOf(gridRead({ group: 7 }))?.answer).toEqual({
+        series: [ONE_SERIES],
+        unfiled: [],
+      })
+      expect(entryOf(homeRead({ group: 7 }))?.answer).toBeDefined()
+    })
+
+    it('reads nothing from the group’s own page', async () => {
+      const host = await shellAt('/?group=7')
+      expect(entryOf(gridRead({ group: 7 }))).toBeUndefined()
+      await flush(() => shelf(host).click())
+      await land()
+      expect(groupCalls(library.grid)).toEqual([])
+      expect(groupCalls(library.home)).toEqual([])
     })
   })
 
@@ -1624,6 +1718,7 @@ describe('Shell', () => {
           { id: 1, name: 'Manga', scanned: true },
           { id: 2, name: 'Comics', scanned: true },
         ],
+        arrangement: topLevel(1, 2),
         restricted: false,
       })
       const host = await settleAt(
@@ -1656,6 +1751,92 @@ describe('Shell', () => {
       expect(host.querySelector('[data-testid="loc"]')?.textContent).toBe(
         '/?library=2&q=yotsuba',
       )
+    })
+
+    /** Two groups of one library each, `Shelves` (7) and `Long boxes` (8). */
+    const inGroups = (): void => {
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [
+          { id: 1, name: 'Manga', scanned: true },
+          { id: 2, name: 'Comics', scanned: true },
+        ],
+        arrangement: [
+          { kind: 'group', id: 7, name: 'Shelves', libraries: [1] },
+          { kind: 'group', id: 8, name: 'Long boxes', libraries: [2] },
+        ],
+        restricted: false,
+      })
+    }
+
+    it('opens a floating search bar on /series/1?group=7 and submits to /?group=7&q=…', async () => {
+      inGroups()
+      const host = await settleAt(
+        <Shell>
+          <Routes>
+            <Route path="/" element={locationProbe()} />
+            <Route path="/series/:id" element={<Series />} />
+          </Routes>
+        </Shell>,
+        ['/series/1?group=7'],
+      )
+
+      pressSlash()
+      const input = floatingLabel(host)?.querySelector<HTMLInputElement>(
+        'input[type="search"]',
+      )
+      if (!input) throw new Error('expected floating search input')
+      expect(input.placeholder).toBe('Search Shelves')
+      expect(document.activeElement).toBe(input)
+
+      act(() => {
+        setInputValue(input, 'yotsuba')
+        input.form?.dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        )
+      })
+
+      expect(floatingLabel(host)).toBeNull()
+      expect(host.querySelector('[data-testid="loc"]')?.textContent).toBe(
+        '/?group=7&q=yotsuba',
+      )
+    })
+
+    it('closes the floating search bar as one group gives way to another', async () => {
+      inGroups()
+      let navigate: ((to: string) => void) | undefined
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+          {navigateProbe((fn) => {
+            navigate = fn
+          })}
+        </Shell>,
+        ['/series/1?group=7'],
+      )
+      pressSlash()
+      expect(floatingLabel(host)).not.toBeNull()
+
+      await act(async () => {
+        navigate?.('/series/1?group=8')
+        await Promise.resolve()
+      })
+
+      expect(floatingLabel(host)).toBeNull()
+    })
+
+    it('ignores / on a group the status does not list', async () => {
+      inGroups()
+      const host = await settleAt(
+        <Shell>
+          <p>x</p>
+        </Shell>,
+        ['/?group=9'],
+      )
+
+      const event = pressSlash()
+
+      expect(event.defaultPrevented).toBe(false)
+      expect(floatingLabel(host)).toBeNull()
     })
 
     it('closes detached floating search bar on Escape, empty submit, or outside blur, ignoring IME Escape', async () => {
@@ -1728,6 +1909,7 @@ describe('Shell', () => {
     it('ignores / when status.libraries is empty', async () => {
       vi.mocked(library.status).mockResolvedValue({
         libraries: [],
+        arrangement: [],
         restricted: false,
       })
       const host = await settleAt(
@@ -1868,10 +2050,12 @@ describe('Shell', () => {
       vi.mocked(library.status)
         .mockResolvedValueOnce({
           libraries: [{ id: 1, name: 'Manga', scanned: true }],
+          arrangement: topLevel(1),
           restricted: false,
         })
         .mockResolvedValueOnce({
           libraries: [],
+          arrangement: [],
           restricted: false,
         })
       const host = await settleAt(

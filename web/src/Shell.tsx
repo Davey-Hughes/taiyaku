@@ -39,7 +39,7 @@ import {
 import { useGate } from './gate'
 import { useDrawnWait, usePrefsMap } from './hooks'
 import { useOnReveal } from './pageSlot'
-import type { LibraryStatus } from './library'
+import { type LibraryStatus, narrowedTo } from './library'
 import { useLibraryLinks } from './libraryLinks'
 import { fieldChanged, sliceFor, sliceReset } from './module'
 import { LIBRARY_STATUS, OPEN_PROPOSALS } from './pageReads'
@@ -303,6 +303,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const location = useLocation()
   const arrival = useNavigationType()
   const searchScope = searchScopeOf(location.search, status)
+  /** The scope as a string: `searchScope` is a new object at every render. */
+  const searchPage = narrowedTo('/', searchScope.narrow)
   const onLibraryRoute = location.pathname === '/' && searchScope.offered
   const activeLibraryQuery = onLibraryRoute
     ? (new URLSearchParams(location.search).get('q') ?? '')
@@ -402,16 +404,17 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setFloatingMode('none')
   })
 
-  // Route or library changes close any floating search bar without interfering
-  // with `?q=` updates typed into the floating `#library-search` on `/`.
+  // Route, library or group changes close any floating search bar without
+  // interfering with `?q=` updates typed into the floating `#library-search`
+  // on `/`.
   // Runs in `useLayoutEffect` ahead of the pin sync so navigating straight to
   // `/?q=…` pins before paint.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: route and library are triggers that end floating search.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: route and scope are triggers that end floating search.
   useLayoutEffect(() => {
     dismissedQueryScroll.current = false
     focusFloatingInline.current = false
     setFloatingMode('none')
-  }, [location.pathname, searchScope.library])
+  }, [location.pathname, searchPage])
 
   const prevLibraryQuery = useRef(activeLibraryQuery)
   useLayoutEffect(() => {
@@ -648,7 +651,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   }, [inlineFloating, menuOpen, dismissFloating])
 
   // Close any floating search bar if a status update removes the active
-  // library or leaves no libraries.
+  // library or group, or leaves no libraries.
   useEffect(() => {
     if (floatingMode !== 'none' && !searchScope.offered) {
       dismissedQueryScroll.current = false
@@ -842,8 +845,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                     <Wordmark />
                   </Link>
                   {/* Search is the Library view's bar: this goes there, keeping
-                      the library and the query when it is already on that
-                      view, and the view focuses the box. Already there, the
+                      the library or group and the query when it is already on
+                      that view, and the view focuses the box. Already there, the
                       box is focused here, inside the tap, so iOS raises its
                       keyboard. */}
                   <Link
@@ -898,6 +901,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
               </button>
               <Sidebar
                 libraries={status?.libraries ?? []}
+                arrangement={status?.arrangement}
                 onLibraryClick={follow}
                 waitingFor={waitingFor}
               />
@@ -932,7 +936,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
             </main>
             {detachedOpen && (
               <FloatingSearchBar
-                library={searchScope.library}
+                narrow={searchScope.narrow}
                 placeholder={searchScope.placeholder}
                 top={floatingTop}
                 onClose={stopFloating}

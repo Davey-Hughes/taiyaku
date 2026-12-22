@@ -2522,6 +2522,93 @@ async fn home_search_and_a_series_page_narrow_to_the_group() {
     assert_eq!(page["series"]["id"], manga.series, "{page}");
 }
 
+/// **A group keeps the ranked order** of an unnarrowed search: each title
+/// matches `moon` at its own tier (`docs/contracts/library-search-ranking.json`),
+/// so the ranking alternates between the group's two libraries, and the
+/// group's answer is the unnarrowed one's hits from those two, in its order.
+#[tokio::test]
+async fn search_under_a_group_keeps_the_ranked_order() {
+    use taiyaku_library::scan;
+    let fixture = test_support::Fixture::new("library-api-group-search-order");
+    let library = test_support::library();
+    {
+        let conn = library.conn();
+        for (name, titles) in [
+            ("Near", &["Moon", "Blue Moon Rising"][..]),
+            ("Far", &["Moon Garden"]),
+            ("Outside", &["Moonlight"]),
+        ] {
+            let dir = fixture.path().join(name);
+            for title in titles {
+                test_support::write_pages(&dir.join(title).join(format!("{title} - v01")), 2);
+            }
+            let added = scan::add_root_checked_in(&conn, &dir, scan::InLibrary::Named(name))
+                .unwrap_or_else(|e| panic!("adds {name}'s directory: {e:?}"));
+            scan::scan_root(&conn, &added.root)
+                .unwrap_or_else(|e| panic!("scans {name}'s directory: {e}"));
+        }
+        taiyaku_library::derive::derive(&conn).expect("derives the library");
+    }
+    let works = crate::Works::fixed(
+        crate::works::from_library(&library).expect("projects the scanned works"),
+    );
+    let (router, state) = test_support::router_over(library, works, &fixture);
+    let library_id = |name: &str| -> i64 {
+        state
+            .library
+            .conn()
+            .query_row("SELECT id FROM library WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|e| panic!("library {name}: {e}"))
+    };
+    let pair = saves_group(&router, 0, "Pair", &[library_id("Near"), library_id("Far")]).await;
+    let ids = |list: &serde_json::Value| -> Vec<i64> {
+        list.as_array()
+            .unwrap_or_else(|| panic!("a list: {list}"))
+            .iter()
+            .map(|card| card["id"].as_i64().expect("an id"))
+            .collect()
+    };
+    let in_pair =
+        ids(&get_json(&router, &format!("/api/library/series?group={pair}")).await["series"]);
+
+    let every = get_json(&router, "/api/library/search?q=moon").await;
+    let grouped = get_json(&router, &format!("/api/library/search?q=moon&group={pair}")).await;
+    let ordered = |list: &serde_json::Value| -> Vec<String> {
+        list.as_array()
+            .unwrap_or_else(|| panic!("a list: {list}"))
+            .iter()
+            .map(|card| card["title"].as_str().expect("a title").to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ordered(&every["series"]),
+        ["Moon", "Moon Garden", "Moonlight", "Blue Moon Rising"],
+        "{every}"
+    );
+    assert_eq!(
+        ordered(&grouped["series"]),
+        ["Moon", "Moon Garden", "Blue Moon Rising"],
+        "{grouped}"
+    );
+    assert_eq!(
+        ids(&grouped["series"]),
+        ids(&every["series"])
+            .into_iter()
+            .filter(|id| in_pair.contains(id))
+            .collect::<Vec<_>>()
+    );
+    let kept: Vec<&serde_json::Value> = every["order"]
+        .as_array()
+        .expect("the ranked order")
+        .iter()
+        .filter(|hit| hit["id"].as_i64().is_some_and(|id| in_pair.contains(&id)))
+        .collect();
+    assert_eq!(kept.len(), 3, "{every}");
+    assert_eq!(grouped["order"], serde_json::json!(kept), "{grouped}");
+}
+
 /// `?group=` narrows marks as `?library=` does: under `Kids only`, Manga
 /// Book is not in the selection's scope and Kids Book is marked; under a group
 /// no one has, Kids Book is refused. Under the id of the administrator's

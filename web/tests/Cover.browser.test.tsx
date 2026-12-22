@@ -12,6 +12,7 @@ import { Shell } from '../src/Shell.tsx'
 import { ABOUT } from './support/about'
 import { homePage } from './support/homePage'
 import { mount } from './support/mount'
+import { topLevel } from './support/arrangement'
 
 /**
  * **A cover that fails takes the room of one that loads** (spec C1 §8's
@@ -88,6 +89,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.grid).mockResolvedValue({

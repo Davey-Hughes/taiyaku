@@ -24,6 +24,7 @@ import * as library from '../../src/library'
 import { Shell } from '../../src/Shell.tsx'
 import * as usersApi from '../../src/users'
 import { mount } from './mount'
+import { topLevel } from './arrangement'
 
 /** `count` accounts, none an administrator, named `reader-1` onwards. */
 export const accounts = (count: number): usersApi.User[] =>
@@ -91,6 +92,7 @@ export function answerPairs(
 ) {
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Manga', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(curation.listProposals).mockResolvedValue({

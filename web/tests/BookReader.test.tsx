@@ -221,7 +221,7 @@ async function handoffReader(
     <MemoryRouter>
       <BookReader
         work="w"
-        library={13}
+        narrow={{ library: 13 }}
         onLeave={onLeave}
         onSeries={onSeries}
         onVolumeTransition={transition}

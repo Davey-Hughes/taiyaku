@@ -27,6 +27,7 @@ import { BROWSE_KEY } from './support/homePage'
 import { beforeUnmount, mount, rerender } from './support/mount'
 import { coarseRulesOn } from './support/pointer'
 import { landRouteChunks } from './support/routeChunks'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -229,6 +230,7 @@ beforeEach(() => {
   vi.mocked(librariesApi.listLibraries).mockResolvedValue({ libraries: [] })
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

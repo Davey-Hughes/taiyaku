@@ -31,7 +31,7 @@ import { SelectRow } from './CoverSelect'
 import { useGate } from './gate'
 import {
   firstScreenCovers,
-  libraryParam,
+  narrowParam,
   type SeriesCard,
   unreadable,
   type WorkCard,
@@ -279,7 +279,7 @@ export function Series() {
   const [params, setParams] = useSearchParams()
   const body = seriesPageRead(id, params)
   const location = useLocation()
-  const library = libraryParam(params.get('library'))
+  const narrow = narrowParam(params)
   const selectionScope = `${location.key}:${location.pathname}:${location.search}:${layout}`
 
   // **Only the series the address names is drawn**, and only once its read
@@ -300,7 +300,7 @@ export function Series() {
   const selectable = useMemo(() => new Set(volumeOrder), [volumeOrder])
   const coverSelection = useCoverSelection(
     selectionScope,
-    typeof library === 'number' ? library : undefined,
+    narrow === 'invalid' ? undefined : narrow,
     selectable,
   )
   useDocumentTitle(loaded?.series.title)
@@ -377,7 +377,7 @@ export function Series() {
   const seriesCover = useSeriesCoverState({
     scopeKey: body?.address,
     series: loaded?.series,
-    libraryFiltered: params.has('library'),
+    libraryFiltered: params.has('library') || params.has('group'),
     scopedEntry: body && entryOf(body),
   })
 

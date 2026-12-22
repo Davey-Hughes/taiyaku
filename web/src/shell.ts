@@ -49,9 +49,9 @@ export const STATUS_FAILED = 'failed'
  * asking the chrome a question the chrome cannot answer.
  *
  * **`Library`'s grid does not wait for it.** It draws `PageLoading` until its
- * own reads have answered. Its empty-state branch, but for a `?library=` that
- * is no library id, only fires once `status` is defined too, so a grid that
- * answers with no rows while the status is still out falls through to the
+ * own reads have answered. Its empty-state branch, but for a `?library=` or
+ * `?group=` that is no id, only fires once `status` is defined too, so a grid
+ * that answers with no rows while the status is still out falls through to the
  * plain `<ul className="grid">`, which renders empty. That is acceptable
  * because an empty `<ul>` and a not-yet-rendered empty state look identical —
  * both are nothing on screen — and the empty state is drawn as soon as the

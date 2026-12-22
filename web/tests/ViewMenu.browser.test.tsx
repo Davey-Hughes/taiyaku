@@ -10,6 +10,7 @@ import { homePage, storedBrowse } from './support/homePage'
 import { afterMotion } from './support/motion'
 import { mouse } from './support/mouse'
 import { coarseRulesOn } from './support/pointer'
+import { topLevel } from './support/arrangement'
 
 /**
  * The home page's View panel, its cover-size slider (spec O285 items 5 to 8)
@@ -70,6 +71,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

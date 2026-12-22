@@ -33,6 +33,7 @@ import {
 } from './support/motion'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
+import { topLevel } from './support/arrangement'
 
 /**
  * The Continue row's panel (O417) under a row that moves: the row scrolled
@@ -75,6 +76,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.grid).mockResolvedValue({

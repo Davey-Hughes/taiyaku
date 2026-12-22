@@ -8,17 +8,19 @@
  */
 import { type CSSProperties, useLayoutEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
+import type { Narrow } from './library'
 import { isEscapeBlur, librarySearchUrl } from './searchHotkey'
 
 export interface FloatingSearchBarProps {
-  library: number | undefined
+  /** The library or group a submitted search keeps to; `undefined` is every library. */
+  narrow: Narrow | undefined
   placeholder: string
   top: number | undefined
   onClose: () => void
 }
 
 export function FloatingSearchBar({
-  library,
+  narrow,
   placeholder,
   top,
   onClose,
@@ -52,7 +54,7 @@ export function FloatingSearchBar({
           return
         }
         closeOnce()
-        void navigate(librarySearchUrl(text, library))
+        void navigate(librarySearchUrl(text, narrow))
       }}
     >
       <label

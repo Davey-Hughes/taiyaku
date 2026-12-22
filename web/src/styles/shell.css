@@ -18,11 +18,31 @@
   /* A page's heading row (`.page-head`, below), named because `library.css`
    * sets the Continue heading level with the sidebar's from it. */
   --head-row: calc(var(--text-ui) * 1.5 + 2 * var(--space-2) + 2px);
+  /* How far a heading's hairline lies under the middle of its row: about
+   * 0.2em, the middle of the lower-case letters (O932's design, "Sidebar"),
+   * in whole pixels where `round()` is known (below), so that a 1px line
+   * paints on one device row. Read at the hairline, so the em is its
+   * heading's. */
+  --rule-low: 0.2em;
+  /* The sidebar's three sizes, each reading larger than the one under it
+   * (O932's design, "Sidebar"): the Libraries heading's, which
+   * `library.css` counts in the Continue heading's level (O288), a
+   * library's name's, and a group's heading's half way between. */
+  --side-heading: var(--text-h3);
+  --side-name: var(--text-body);
+  --side-group: calc((var(--side-heading) + var(--side-name)) / 2);
   display: grid;
   grid-template-columns: 14rem 1fr;
   height: 100%;
   color: var(--text);
   background: var(--bg);
+}
+
+/* Chromium before 125 has no `round()`, and keeps the plain 0.2em. */
+@supports (width: round(1px, 1px)) {
+  .library {
+    --rule-low: round(0.2em, 1px);
+  }
 }
 
 /* Keep the themed canvas in view until the initial Library can draw with
@@ -69,7 +89,16 @@
   overflow-y: auto;
 }
 
+/* The libraries list's rhythm (O932's design, "Sidebar"). Every row, a
+ * library's or a group's heading, is the root's line tall, or a finger's
+ * 44 px under a coarse pointer, and `--list-gap` from the next, so a
+ * heading's first library stands as far under it as each library stands
+ * under the one before. A group, and the rule that ends one, take
+ * `--group-room` more above them, so a heading stands nearer its own
+ * libraries than what is above it. */
 .sidebar {
+  --list-gap: 0.35rem;
+  --group-room: var(--space-2);
   flex: 1 0 auto;
   padding: var(--space-4);
 }
@@ -610,10 +639,11 @@ a.account-button {
   font-size: var(--text-ui);
 }
 
-/* The section headings — Libraries, Library, Theme — in the title face with a
- * hairline running to the column's edge, as the mockup the user chose drew
- * them (spec 2026-09-17 §7.1). `--muted` rather than an `opacity`: a token has
- * a floor `index.css.test.ts` checks, and an opacity has none. */
+/* The section headings — Libraries, a library group's, Theme — in the title
+ * face with a hairline running to the column's edge, as the mockup the user
+ * chose drew them (spec 2026-09-17 §7.1). `--muted` rather than an
+ * `opacity`: a token has a floor `index.css.test.ts` checks, and an opacity
+ * has none. */
 .sidebar-heading {
   display: flex;
   align-items: center;
@@ -626,11 +656,26 @@ a.account-button {
   line-height: 1.25;
 }
 
+/* The Libraries heading larger than a group's, so it reads as the heading
+ * over the groups (O932's design, "Sidebar"). Its row is not a list row's
+ * height, so its margin is the list's gap and half the difference: the
+ * middle of its row stands a step over the middle of the first row, as each
+ * row's does over the next. */
+.sidebar > h2.sidebar-heading {
+  margin-bottom: calc(var(--list-gap) + (1rlh - 1lh) / 2);
+  font-size: var(--side-heading);
+}
+
+/* The hairline at the middle of the lower-case letters, `--rule-low` under
+ * the capitals' middle where the row centres it, moved by a transform so
+ * that nothing around it moves. `library.css` counts it in the Continue
+ * heading's margin, which keeps that heading's hairline level (O288). */
 .sidebar-heading::after {
   content: "";
   flex: 1;
   height: 1px;
   background: var(--line);
+  transform: translateY(var(--rule-low));
 }
 
 .sidebar-libraries {
@@ -639,17 +684,128 @@ a.account-button {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: var(--list-gap);
+}
+
+/* A group's heading is a row of the list (`.sidebar`) with no margin of its
+ * own: its libraries stand the list's gap under it while they are shown, so
+ * a closed group's heading takes one row's room. */
+.sidebar-group > .sidebar-heading {
+  margin-bottom: 0;
+  font-size: var(--side-group);
+}
+
+/* A heading's name sits on the line a library's name sits on: an empty box
+ * in the root's font and line (`base.css`) at each end of the name gives its
+ * first and last lines a library row's height and baseline wherever the
+ * heading's words fit inside that line (a face reaching past it makes the
+ * row taller by as much), so the step from its words to its first library's
+ * is the step between libraries. A coarse pointer's flex link (below)
+ * centres every row's words instead, and these boxes have no size there. */
+.sidebar-group > .sidebar-heading a::before,
+.sidebar-group > .sidebar-heading a::after {
+  content: "";
+  font: 1rem / 1.5 var(--font-ui);
+}
+
+.sidebar-group > .sidebar-libraries {
+  margin-top: var(--list-gap);
+}
+
+.sidebar-libraries > li > a {
+  font-size: var(--side-name);
+}
+
+.sidebar-libraries > .sidebar-group:not(:first-child) {
+  margin-top: var(--group-room);
+}
+
+/* A group's libraries stand a little in from its heading. The link carries
+ * the indent, so that the room is part of what is pressed, and carries it
+ * onto every line of a name that wraps. */
+.sidebar-group .sidebar-libraries a {
+  padding-inline-start: var(--space-2);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* A library group's heading (`Sidebar.tsx`) is drawn as the Libraries
+ * heading is, half a size down, but its rule is the button that collapses the
+ * group: one button filling the rest of the row, so the whole rule is the
+ * target, as tall as the row: the root's line, or the name's 44 px under a
+ * coarse pointer (below), and never under 24 px. Its line, lowered as every
+ * heading's is, is the same open or closed and thickens about its middle
+ * under the pointer, so nothing moves. */
+.sidebar-group > .sidebar-heading::after {
+  content: none;
+}
+
+/* A name too long for the row wraps, wherever it must, and leaves the button
+ * the width a pointer needs. */
+.sidebar-group > .sidebar-heading a {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.group-collapse {
+  position: relative;
+  flex: 1 0 24px;
+  align-self: stretch;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+/* Centred by its top, half its height above the middle, and not by a
+ * translate, so that its transform is the lowering alone and the line paints
+ * on whole device rows. */
+.group-collapse::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: calc(50% - 0.5px);
+  height: 1px;
+  transform: translateY(var(--rule-low));
+  background: var(--line);
+}
+
+.group-collapse:hover::before {
+  top: calc(50% - 1px);
+  height: 2px;
+}
+
+/* Rounded down rather than to the nearest pixel: the name stands on a
+ * library's line (above), which sets its letters a little higher in the row
+ * than a heading's own line would, so the nearest pixel can fall under
+ * their middle. */
+@supports (width: round(1px, 1px)) {
+  .group-collapse {
+    --rule-low: round(down, 0.2em, 1px);
+  }
+}
+
+/* A library in no group drawn after a group, under a plain rule, so it does
+ * not read as the group's last library. The rule takes the room a group
+ * would, and lies midway between the words above and below it: a row's
+ * words stand under the middle of its line, so the rule stands half a
+ * `--space-1` under the middle of the room between the rows. */
+.sidebar-libraries > .after-group {
+  --rule-at: calc((var(--group-room) + var(--list-gap) + var(--space-1)) / 2);
+  margin-top: calc(var(--rule-at) - var(--list-gap));
+  padding-top: calc(var(--group-room) + var(--list-gap) - var(--rule-at) - 1px);
+  border-top: 1px solid var(--line);
 }
 
 /* Navigation in the text colour, and the screen you are on in the accent —
- * `Sidebar.tsx` marks it `aria-current="page"`. */
+ * `Sidebar.tsx` marks it `aria-current="page"`, and a collapsed group
+ * holding the library shown `aria-current="location"`. */
 .sidebar a {
   color: var(--text);
   text-decoration: none;
 }
 
-.sidebar a[aria-current="page"] {
+.sidebar a:is([aria-current="page"], [aria-current="location"]) {
   color: var(--accent);
 }
 
@@ -657,13 +813,15 @@ a.account-button {
   text-decoration: underline;
 }
 
-/* The Libraries heading is the every-library view's link, and keeps the
- * heading's colour until it is the screen you are on. */
+/* A heading's link, the Libraries heading's or a group's, keeps the
+ * heading's colour until it is the screen you are on, or where it is. */
 .sidebar .sidebar-heading a {
   color: inherit;
 }
 
-.sidebar .sidebar-heading a[aria-current="page"] {
+.sidebar
+  .sidebar-heading
+  a:is([aria-current="page"], [aria-current="location"]) {
   color: var(--accent);
 }
 
@@ -886,14 +1044,37 @@ a.account-button {
  * 2026-10-26), drawn at rest as the plain wordmark: in the column's colour,
  * with no line under it. Set in from the column by margins, not padding,
  * and as wide as the wordmark, so that what a press reaches and the ring
- * focus draws are the wordmark's own box, as a sidebar link's are. */
+ * focus draws are the wordmark's own box, as a sidebar link's are. Set 2pt
+ * over the phone bar's `--text-h3` (O932's design, "Sidebar"). */
 .sidebar-column > .wordmark-home {
   align-self: flex-start;
   margin: var(--space-4) var(--space-4) 0;
   color: inherit;
-  font-size: var(--text-h3);
+  font-size: calc(var(--text-h3) + 2pt);
   font-weight: 700;
   text-decoration: none;
+}
+
+/* The column's seal grown with its name, in the same ratio: in em of the
+ * name at the share `--text-badge` is of `--text-h3` (`shell.css.test.ts`
+ * ties the two), its padding in em of its glyphs, 4px 3px 3px at
+ * `--text-badge`. Its length is its two glyphs,
+ * each tracked 0.1em, set rather than left to them: some engines advance a
+ * vertical glyph by whole pixels at this size, and `library.css`'s `--seal`
+ * counts this height. */
+.sidebar-column > .wordmark-home .seal {
+  inline-size: calc(2 * 1.1em);
+  padding: calc(1em / 3) 0.25em 0.25em;
+  font-size: 0.6em;
+  white-space: nowrap;
+}
+
+/* The title face's ascent is far deeper than its descent, so its letters sit
+ * low in their line box; lifted 0.155em, they are centred on the seal. An
+ * offset, so that nothing else moves. */
+.sidebar-column > .wordmark-home .wordmark-name {
+  position: relative;
+  top: -0.155em;
 }
 
 /* Under the pointer its name is underlined, as a sidebar link is; the
@@ -1168,6 +1349,21 @@ a.account-button {
     display: flex;
     align-items: center;
     min-height: 44px;
+  }
+
+  .group-collapse {
+    flex-basis: 44px;
+  }
+
+  /* The rows are nearly twice as tall here, so a group's room grows by half
+   * and parts the groups as plainly as at a fine pointer. */
+  .sidebar {
+    --group-room: var(--space-3);
+  }
+
+  /* The Libraries heading's row is as tall as the list's here. */
+  .sidebar > h2.sidebar-heading {
+    margin-bottom: var(--list-gap);
   }
 
   .account-links a,

@@ -2,9 +2,12 @@ import { act } from 'react'
 import { MemoryRouter, useLocation, useNavigationType } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AccountMenu } from '../src/AccountMenu'
+import type { Me } from '../src/api'
+import type { ArrangementItem } from '../src/arrangement'
+import { GateContext } from '../src/gate'
 import { SCROLL_TO_TOP } from '../src/scrollKeeper'
 import { Sidebar } from '../src/Sidebar'
-import { mount, rerender } from './support/mount'
+import { mount, rerender, unmount } from './support/mount'
 
 const at = (ui: React.ReactNode, path = '/') =>
   mount(<MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>)
@@ -162,6 +165,212 @@ describe('the sidebar', () => {
         '/?library=9',
       ])
     })
+  })
+})
+
+describe('the sidebar’s library groups', () => {
+  const KEY = 'taiyaku.prefs.sidebar-groups'
+  const LIBRARIES = [
+    { id: 1, name: 'Volumes', scanned: true },
+    { id: 2, name: 'Raw', scanned: true },
+    { id: 3, name: 'Comics', scanned: true },
+    { id: 4, name: 'Light novels', scanned: true },
+  ]
+  const ARRANGEMENT: ArrangementItem[] = [
+    { kind: 'group', id: 7, name: 'Manga', libraries: [2, 1] },
+    { kind: 'library', id: 3 },
+    { kind: 'group', id: 8, name: 'Ebooks', libraries: [4] },
+  ]
+  const who = (user_id: number): Me => ({
+    user_id,
+    admin: false,
+    can_download: false,
+    can_stream: false,
+    can_stamp: false,
+  })
+  /** The sidebar at `path`, signed in as `account`. */
+  const as = (
+    account: number,
+    path = '/',
+    arrangement: ArrangementItem[] = ARRANGEMENT,
+  ) =>
+    at(
+      <GateContext.Provider value={{ who: who(account), signOut: () => {} }}>
+        <Sidebar libraries={LIBRARIES} arrangement={arrangement} />
+      </GateContext.Provider>,
+      path,
+    )
+  const link = (host: HTMLElement, text: string) => {
+    const found = [...host.querySelectorAll('nav a')].find(
+      (a) => a.textContent === text,
+    )
+    if (!found) throw new Error(`no link ${text}`)
+    return found
+  }
+  const collapse = (host: HTMLElement, name: string) => {
+    const found = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="${name} libraries"]`,
+    )
+    if (!found) throw new Error(`no collapse button for ${name}`)
+    return found
+  }
+  const press = (button: HTMLButtonElement) =>
+    act(() => {
+      button.click()
+    })
+
+  beforeEach(() => {
+    localStorage.removeItem(KEY)
+  })
+  afterEach(() => {
+    localStorage.removeItem(KEY)
+  })
+
+  it('draws each group’s libraries under its heading', () => {
+    const host = as(1)
+    expect(
+      [...host.querySelectorAll('nav a')].map((a) => a.textContent),
+    ).toEqual([
+      'Libraries',
+      'Manga',
+      'Raw',
+      'Volumes',
+      'Comics',
+      'Ebooks',
+      'Light novels',
+    ])
+    const listOf = (name: string) => {
+      const id = collapse(host, name).getAttribute('aria-controls')
+      const list = id ? document.getElementById(id) : null
+      if (!list) throw new Error(`${name} controls nothing`)
+      return [...list.querySelectorAll('a')].map((a) => a.textContent)
+    }
+    expect(listOf('Manga')).toEqual(['Raw', 'Volumes'])
+    expect(listOf('Ebooks')).toEqual(['Light novels'])
+    expect(link(host, 'Manga').closest('.sidebar-heading')?.tagName).toBe('H3')
+    // Its content would name it "Manga Manga libraries", the button's too.
+    expect(
+      [...host.querySelectorAll('nav h3')].map((h) =>
+        h.getAttribute('aria-label'),
+      ),
+    ).toEqual(['Manga', 'Ebooks'])
+  })
+
+  it('a group’s name opens its page with the chip and sort', () => {
+    expect(
+      link(as(1, '/?show=unread&sort=added'), 'Manga').getAttribute('href'),
+    ).toBe('/?group=7&show=unread&sort=added')
+    const current = (host: HTMLElement) =>
+      [...host.querySelectorAll('nav [aria-current]')].map((a) => [
+        a.textContent,
+        a.getAttribute('aria-current'),
+      ])
+    const group = as(1, '/?group=7')
+    expect(current(group)).toEqual([['Manga', 'page']])
+    expect(link(group, 'Libraries').hasAttribute('aria-current')).toBe(false)
+    // The API refuses both keys together, and so the page draws neither.
+    expect(current(as(1, '/?group=7&library=2'))).toEqual([])
+  })
+
+  it('the rule collapses the group', () => {
+    const host = as(1)
+    const button = collapse(host, 'Manga')
+    expect([
+      button.getAttribute('aria-expanded'),
+      button.getAttribute('title'),
+    ]).toEqual(['true', 'Hide Manga'])
+    const id = button.getAttribute('aria-controls')
+    expect(id).toBeTruthy()
+    expect(
+      [...(document.getElementById(id ?? '')?.querySelectorAll('a') ?? [])].map(
+        (a) => a.getAttribute('href'),
+      ),
+    ).toEqual(['/?library=2', '/?library=1'])
+    press(button)
+    expect([
+      button.getAttribute('aria-expanded'),
+      button.getAttribute('title'),
+    ]).toEqual(['false', 'Show Manga'])
+    expect(host.querySelector('a[href="/?library=2"]')).toBeNull()
+    expect(host.querySelector('a[href="/?library=1"]')).toBeNull()
+    expect(host.querySelector('a[href="/?library=4"]')).not.toBeNull()
+    expect(collapse(host, 'Ebooks').getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('collapse is kept per account', () => {
+    const first = as(1)
+    press(collapse(first, 'Manga'))
+    unmount(first)
+    const second = as(2)
+    expect(collapse(second, 'Manga').getAttribute('aria-expanded')).toBe('true')
+    expect(second.querySelector('a[href="/?library=2"]')).not.toBeNull()
+    unmount(second)
+    const again = as(1)
+    expect(collapse(again, 'Manga').getAttribute('aria-expanded')).toBe('false')
+    expect(again.querySelector('a[href="/?library=2"]')).toBeNull()
+    expect(localStorage.getItem(KEY)).toBe('{"1":[7]}')
+  })
+
+  it('draws the groups of the account signed in now', () => {
+    localStorage.setItem(KEY, '{"2":[7]}')
+    const sidebar = (account: number) => (
+      <MemoryRouter>
+        <GateContext.Provider value={{ who: who(account), signOut: () => {} }}>
+          <Sidebar libraries={LIBRARIES} arrangement={ARRANGEMENT} />
+        </GateContext.Provider>
+      </MemoryRouter>
+    )
+    const host = mount(sidebar(1))
+    expect(collapse(host, 'Manga').getAttribute('aria-expanded')).toBe('true')
+    rerender(sidebar(2))
+    expect(collapse(host, 'Manga').getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('collapses a group with no account known, and stores nothing', () => {
+    const host = at(<Sidebar libraries={LIBRARIES} arrangement={ARRANGEMENT} />)
+    press(collapse(host, 'Manga'))
+    expect(collapse(host, 'Manga').getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('a[href="/?library=2"]')).toBeNull()
+    expect(localStorage.getItem(KEY)).toBeNull()
+  })
+
+  it('a collapsed group holding the open library is drawn as where you are', () => {
+    localStorage.setItem(KEY, '{"1":[7]}')
+    const host = as(1, '/?library=2')
+    expect(link(host, 'Manga').getAttribute('aria-current')).toBe('location')
+    press(collapse(host, 'Manga'))
+    expect(link(host, 'Manga').hasAttribute('aria-current')).toBe(false)
+    expect(link(host, 'Raw').getAttribute('aria-current')).toBe('page')
+    // Another group, closed, that does not hold it is drawn as it always is.
+    press(collapse(host, 'Ebooks'))
+    expect(link(host, 'Ebooks').hasAttribute('aria-current')).toBe(false)
+  })
+
+  it('a library after a group has a rule above it', () => {
+    const host = as(1)
+    const itemOf = (text: string) => link(host, text).closest('li')
+    expect(
+      ['Comics', 'Raw', 'Volumes', 'Light novels'].map((text) =>
+        itemOf(text)?.classList.contains('after-group'),
+      ),
+    ).toEqual([true, false, false, false])
+  })
+
+  it('a group with nothing to draw is left out', () => {
+    const host = as(1, '/', [
+      ...ARRANGEMENT,
+      { kind: 'group', id: 9, name: 'Empty', libraries: [] },
+      { kind: 'group', id: 10, name: 'Hidden', libraries: [99] },
+    ])
+    expect(
+      [...host.querySelectorAll('nav h3')].map((h) => h.textContent),
+    ).toEqual(['Manga', 'Ebooks'])
+    expect(
+      host.querySelector('button[aria-label="Empty libraries"]'),
+    ).toBeNull()
+    expect(
+      host.querySelector('button[aria-label="Hidden libraries"]'),
+    ).toBeNull()
   })
 })
 

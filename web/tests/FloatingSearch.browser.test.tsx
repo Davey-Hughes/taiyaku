@@ -1,5 +1,11 @@
 import { Activity, act } from 'react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import '../src/index.css'
@@ -11,6 +17,7 @@ import { SEARCH_BOX_ID } from '../src/searchHits'
 import { Series } from '../src/Series'
 import { Shell } from '../src/Shell.tsx'
 import { withoutAct } from './support/act'
+import { topLevel } from './support/arrangement'
 import { beforeUnmount, mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 
@@ -46,9 +53,14 @@ const SERIES = Array.from({ length: 48 }, (_, i) =>
   series(i + 1, `Oshi no Ko ${i + 1}`),
 )
 
+/** Navigates the router `locationProbe` is drawn under, as Back or a link would. */
+let go: (to: string) => void = () => {}
+
 function locationProbe() {
   function Probe() {
     const { pathname, search } = useLocation()
+    const navigate = useNavigate()
+    go = (to) => void navigate(to)
     return <output data-testid="location">{pathname + search}</output>
   }
   return <Probe />
@@ -99,13 +111,13 @@ async function at(
   if (width >= 900 && height >= 500) {
     host.style.height = '100%'
   }
-  if (path.startsWith('/?')) {
+  if (path.includes('q=')) {
     await waitFor(
       () =>
         host?.querySelector(`#${SEARCH_BOX_ID}`) !== null &&
         (host?.querySelectorAll('.search-hits .grid > li').length ?? 0) > 0,
     )
-  } else if (path === '/') {
+  } else if (path === '/' || path.startsWith('/?')) {
     await waitFor(
       () =>
         host?.querySelector(`#${SEARCH_BOX_ID}`) !== null &&
@@ -126,6 +138,7 @@ describe('floating search hotkey in a browser', () => {
         { id: 1, name: 'Manga', scanned: true },
         { id: 2, name: 'Comics', scanned: true },
       ],
+      arrangement: topLevel(1, 2),
       restricted: false,
     })
     vi.mocked(library.home).mockResolvedValue({
@@ -555,6 +568,92 @@ describe('floating search hotkey in a browser', () => {
         '/?library=2&q=Oshi+no+Ko+7',
     )
     expect(host.querySelector('label.search-box[data-floating]')).toBeNull()
+  })
+
+  describe('on a group’s page', () => {
+    beforeEach(() => {
+      vi.mocked(library.status).mockResolvedValue({
+        libraries: [
+          { id: 1, name: 'Manga', scanned: true },
+          { id: 2, name: 'Comics', scanned: true },
+        ],
+        arrangement: [
+          { kind: 'group', id: 7, name: 'Shelves', libraries: [1] },
+          { kind: 'group', id: 8, name: 'Long boxes', libraries: [2] },
+        ],
+        restricted: false,
+      })
+    })
+
+    /** `/?group=7` scrolled to 600, with a search typed into its floating box. */
+    async function searchedFromScrolled() {
+      const host = await at('/?group=7', 1280, 800)
+      const main = host.querySelector<HTMLElement>('main')
+      const box = host.querySelector<HTMLInputElement>(`#${SEARCH_BOX_ID}`)
+      if (!main || !box) throw new Error('expected main and search box')
+      expect(box.placeholder).toBe('Search Shelves')
+      main.scrollTop = 600
+      await new Promise((r) => requestAnimationFrame(() => r(undefined)))
+      await withoutAct(() => userEvent.keyboard('/'))
+      expect(
+        host.querySelector('label.search-box[data-floating]')?.contains(box),
+      ).toBe(true)
+      await withoutAct(() => userEvent.keyboard('Oshi no Ko 4'))
+      await waitFor(
+        () =>
+          host.querySelector('.search-hits .grid li') !== null &&
+          main.scrollTop === 0,
+      )
+      expect(host.querySelector('[data-testid="location"]')?.textContent).toBe(
+        '/?group=7&q=Oshi+no+Ko+4',
+      )
+      return { host, main, box }
+    }
+
+    it('restores the grid scroll when the search is cleared', async () => {
+      const { host, main, box } = await searchedFromScrolled()
+
+      await withoutAct(() => userEvent.clear(box))
+      await waitFor(
+        () =>
+          host.querySelector('.search-hits') === null &&
+          host.querySelectorAll('.grid > li').length >= SERIES.length,
+      )
+
+      expect(main.scrollTop).toBe(600)
+      expect(host.querySelector('[data-testid="location"]')?.textContent).toBe(
+        '/?group=7',
+      )
+    })
+
+    it('does not restore one group’s scroll to another whose search is cleared', async () => {
+      const { host, main } = await searchedFromScrolled()
+
+      await withoutAct(() => go('/?group=8&q=Oshi'))
+      const box = () =>
+        host.querySelector<HTMLInputElement>(`#${SEARCH_BOX_ID}`)
+      await waitFor(
+        () =>
+          box()?.placeholder === 'Search Long boxes' &&
+          box()?.value === 'Oshi' &&
+          host.querySelectorAll('.search-hits .grid > li').length ===
+            SERIES.length,
+      )
+      const there = box()
+      if (!there) throw new Error('expected the other group’s search box')
+      await withoutAct(() => userEvent.clear(there))
+      await waitFor(
+        () =>
+          host.querySelector('.search-hits') === null &&
+          host.querySelectorAll('.grid > li').length >= SERIES.length,
+      )
+      await new Promise((r) => requestAnimationFrame(() => r(undefined)))
+
+      expect(host.querySelector('[data-testid="location"]')?.textContent).toBe(
+        '/?group=8',
+      )
+      expect(main.scrollTop).toBe(0)
+    })
   })
 
   it('floats #library-search on phone layout when scrolled past it without changing window.scrollY', async () => {

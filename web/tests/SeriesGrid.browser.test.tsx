@@ -23,6 +23,7 @@ import { homePage, storedBrowse } from './support/homePage'
 import { mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 import { areaOf, overlapOf, pointerRulesAs } from './support/pointer'
+import { topLevel } from './support/arrangement'
 
 /**
  * A book's panel on the library page's grid as a browser lays it: the grid's
@@ -85,6 +86,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Manga', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

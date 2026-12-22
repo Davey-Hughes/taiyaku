@@ -25,6 +25,7 @@ import { areaOf, pointerRulesAs, pressArea } from './support/pointer'
 import { serveFeed } from './support/scanFeed'
 import { seriesPage } from './support/seriesPage'
 import { tapAt } from './support/touch'
+import { topLevel } from './support/arrangement'
 
 vi.mock('../src/about', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/about')>()),
@@ -79,6 +80,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue(homeWith(CONTINUING))

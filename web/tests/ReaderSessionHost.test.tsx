@@ -179,7 +179,7 @@ describe('ReaderSessionHost', () => {
       expect(view.reader('vol-1').inputLocked).toBe(true)
       const staged = view.reader('vol-2')
       expect(staged.staged).toBe(true)
-      expect(staged.library).toBe(2)
+      expect(staged.narrow).toStrictEqual({ library: 2 })
       expect(staged.handoff?.carriedEdition).toBe('raw')
 
       act(() => {
@@ -456,8 +456,8 @@ describe('ReaderSessionHost', () => {
       },
       commitOutgoing: view.commitOutgoing,
     })
-    expect(view.reader('vol-1').library).toBeUndefined()
-    expect(view.reader('earlier').library).toBeUndefined()
+    expect(view.reader('vol-1').narrow).toBeUndefined()
+    expect(view.reader('earlier').narrow).toBeUndefined()
     expect(view.reader('earlier').handoff?.landAtEnd).toBe(true)
   })
 
