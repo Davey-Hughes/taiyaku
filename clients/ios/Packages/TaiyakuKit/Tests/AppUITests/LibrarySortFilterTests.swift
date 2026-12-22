@@ -250,6 +250,21 @@ struct LibrarySortFilterTests {
         #expect(Set(allSnapshot.filteredSeries.map(\.id)) == [downloadedSeries.id, onlineSeries.id, localSeries.id])
         #expect(allSnapshot.filteredContinueReading.map(\.id) == [vLocal.id, vOnline.id, vDownloaded.id])
 
+        // Continue's setting hides the row and nothing else; the grid's setting does not reach it.
+        for (strip, marks) in [(ContinueStripMode.off, true), (.covers, false), (.progress, false)] {
+            env.preferences.continueStrip = strip
+            env.preferences.readingProgress = marks
+            let snapshot = LibraryBrowseSnapshot.build(
+                environment: env,
+                scope: .all,
+                statusFilter: .all,
+                mediaFilter: .all,
+                canRefreshScope: true
+            )
+            #expect(snapshot.filteredContinueReading == (strip == .off ? [] : allSnapshot.filteredContinueReading))
+            #expect(snapshot.filteredSeries == allSnapshot.filteredSeries)
+        }
+
         let downloadedSnapshot = LibraryBrowseSnapshot.build(
             environment: env,
             scope: .all,

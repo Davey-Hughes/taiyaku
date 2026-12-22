@@ -21,7 +21,14 @@ public enum PageLayoutMode: String, Sendable, Hashable, Codable, CaseIterable {
     case compare
 }
 
-/// User-configurable reader and download defaults.
+/// What the library's Continue strip shows: nothing, covers alone, or covers with the reader's place.
+public enum ContinueStripMode: String, Sendable, Hashable, Codable, CaseIterable {
+    case off
+    case covers
+    case progress
+}
+
+/// User-configurable reader, library and download defaults.
 public struct ReaderPreferences: Sendable, Hashable, Codable {
     public var readingDirection: ReadingDirection
     public var layoutMode: PageLayoutMode
@@ -30,6 +37,8 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
     public var imageCacheLimitMB: Int
     public var instantPageTurns: Bool
     public var bookPreferences: BookReaderPreferences
+    public var continueStrip: ContinueStripMode
+    public var readingProgress: Bool
 
     public static let `default` = ReaderPreferences()
 
@@ -41,6 +50,8 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         case imageCacheLimitMB
         case instantPageTurns
         case bookPreferences
+        case continueStrip
+        case readingProgress
     }
 
     public init(
@@ -50,7 +61,9 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         multiEditionDownloadPolicy: MultiEditionDownloadPolicy = .prompt,
         imageCacheLimitMB: Int = 512,
         instantPageTurns: Bool = false,
-        bookPreferences: BookReaderPreferences = .default
+        bookPreferences: BookReaderPreferences = .default,
+        continueStrip: ContinueStripMode = .progress,
+        readingProgress: Bool = true
     ) {
         self.readingDirection = readingDirection
         self.layoutMode = layoutMode
@@ -59,6 +72,8 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         self.imageCacheLimitMB = imageCacheLimitMB
         self.instantPageTurns = instantPageTurns
         self.bookPreferences = bookPreferences
+        self.continueStrip = continueStrip
+        self.readingProgress = readingProgress
     }
 
     public init(from decoder: Decoder) throws {
@@ -73,5 +88,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         self.imageCacheLimitMB = try container.decode(Int.self, forKey: .imageCacheLimitMB)
         self.instantPageTurns = try container.decodeIfPresent(Bool.self, forKey: .instantPageTurns) ?? false
         self.bookPreferences = try container.decodeIfPresent(BookReaderPreferences.self, forKey: .bookPreferences) ?? .default
+        self.continueStrip = try container.decodeIfPresent(ContinueStripMode.self, forKey: .continueStrip) ?? .progress
+        self.readingProgress = try container.decodeIfPresent(Bool.self, forKey: .readingProgress) ?? true
     }
 }

@@ -34,7 +34,8 @@ public struct CatalogStore: Sendable {
         case preserveIfMissing
     }
 
-    /// Controls whether an existing volume's `serverReadState` is preserved or replaced from server data.
+    /// Controls whether an existing volume's `serverReadState` and the `serverPlace` that came with it are
+    /// preserved or replaced from server data.
     public enum VolumeServerReadStateUpdate: Sendable {
         case preserveExisting
         case replaceFromServer
@@ -954,8 +955,8 @@ public struct CatalogStore: Sendable {
                 if join.listedID == join.droppedID {
                     try db.execute(
                         sql: """
-                        UPDATE volumes SET (seriesID, title, volumeNumber, coverURL, mediaKind, author) = (
-                            SELECT seriesID, title, volumeNumber, coverURL, mediaKind, author
+                        UPDATE volumes SET (seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author) = (
+                            SELECT seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author
                             FROM volumes WHERE id = :dropped
                         ) WHERE id = :kept;
                         DELETE FROM editions WHERE volumeID = :kept;
@@ -1762,7 +1763,8 @@ public struct CatalogStore: Sendable {
         let encodedSeriesIDs = try Self.encodeJSONIDList(bookSeriesIDs)
 
         var sql = """
-        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author, remoteWorkID, serverReadState
+        SELECT id, sourceID, seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author, remoteWorkID,
+               serverReadState, serverPlacePage, serverPlacePercent
         FROM volumes
         WHERE (
             id IN (SELECT value FROM json_each(?))
@@ -1861,7 +1863,8 @@ public struct CatalogStore: Sendable {
     ) throws -> [String: DownloadVolumeMetadata] {
         let encodedVolumeIDs = try Self.encodeJSONIDList(uniqueVolumeIDs)
         var sql = """
-        SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author, remoteWorkID, serverReadState
+        SELECT id, sourceID, seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author, remoteWorkID,
+               serverReadState, serverPlacePage, serverPlacePercent
         FROM volumes
         WHERE id IN (SELECT value FROM json_each(?))
         """
@@ -2167,8 +2170,8 @@ public struct CatalogStore: Sendable {
         try database.dbQueue.read { db in
             let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
             var sql = """
-            SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author,
-                   v.remoteWorkID, v.serverReadState
+            SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.volumeEnd, v.coverURL, v.mediaKind,
+                   \(authorSQL) AS author, v.remoteWorkID, v.serverReadState, v.serverPlacePage, v.serverPlacePercent
             FROM volumes v
             """
             var arguments: StatementArguments = []
@@ -2231,7 +2234,8 @@ public struct CatalogStore: Sendable {
     public func fetchVolume(id: String, includeEPUB: Bool = true) throws -> Volume? {
         try database.dbQueue.read { db in
             var sql = """
-            SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author, remoteWorkID, serverReadState
+            SELECT id, sourceID, seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author, remoteWorkID,
+                   serverReadState, serverPlacePage, serverPlacePercent
             FROM volumes
             WHERE id = ?
             """
@@ -2369,8 +2373,9 @@ public struct CatalogStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author,
-                       v.remoteWorkID, v.serverReadState,
+                SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.volumeEnd, v.coverURL, v.mediaKind,
+                       \(authorSQL) AS author, v.remoteWorkID, v.serverReadState, v.serverPlacePage,
+                       v.serverPlacePercent,
                        rp.updatedAt AS latestProgressAt
                 FROM volumes v
                 INNER JOIN reading_progress rp ON rp.volumeID = v.id
@@ -2391,27 +2396,41 @@ public struct CatalogStore: Sendable {
 
     // MARK: - Server read state & pending library marks
 
-    /// Updates `volumes.serverReadState` for a single volume.
+    /// Updates `volumes.serverReadState` for a single volume, dropping the `serverPlace` of the state it replaces.
     public func setServerReadState(_ state: ServerReadState?, forVolumeID volumeID: String) throws {
         try database.dbQueue.write { db in
             try db.execute(
-                sql: "UPDATE volumes SET serverReadState = ? WHERE id = ?",
+                sql: """
+                UPDATE volumes
+                SET serverReadState = ?, serverPlacePage = NULL, serverPlacePercent = NULL
+                WHERE id = ?
+                """,
                 arguments: [state?.rawValue, volumeID]
             )
         }
     }
 
-    /// Clears `serverReadState` (and optionally `remoteWorkID`) across all volumes belonging to `sourceID`.
+    /// Clears `serverReadState` and `serverPlace` (and optionally `remoteWorkID`) across all volumes belonging to
+    /// `sourceID`.
     public func clearServerReadState(forSourceID sourceID: String, clearRemoteWorkIDs: Bool) throws {
         try database.dbQueue.write { db in
             if clearRemoteWorkIDs {
                 try db.execute(
-                    sql: "UPDATE volumes SET serverReadState = NULL, remoteWorkID = NULL WHERE sourceID = ?",
+                    sql: """
+                    UPDATE volumes
+                    SET serverReadState = NULL, serverPlacePage = NULL, serverPlacePercent = NULL,
+                        remoteWorkID = NULL
+                    WHERE sourceID = ?
+                    """,
                     arguments: [sourceID]
                 )
             } else {
                 try db.execute(
-                    sql: "UPDATE volumes SET serverReadState = NULL WHERE sourceID = ?",
+                    sql: """
+                    UPDATE volumes
+                    SET serverReadState = NULL, serverPlacePage = NULL, serverPlacePercent = NULL
+                    WHERE sourceID = ?
+                    """,
                     arguments: [sourceID]
                 )
             }
@@ -2845,30 +2864,38 @@ public struct CatalogStore: Sendable {
         case .preserveExisting: "volumes.author"
         case .preserveIfMissing: "COALESCE(excluded.author, volumes.author)"
         }
-        let serverReadStateOnConflict = switch serverReadStateUpdate {
+        let keepsStoredReadState = switch serverReadStateUpdate {
         case .preserveExisting:
-            "COALESCE(volumes.serverReadState, excluded.serverReadState)"
+            "volumes.serverReadState IS NOT NULL"
         case .replaceFromServer:
-            "CASE WHEN EXISTS (SELECT 1 FROM pending_library_marks pm WHERE pm.volumeID = volumes.id) THEN volumes.serverReadState ELSE excluded.serverReadState END"
+            "EXISTS (SELECT 1 FROM pending_library_marks pm WHERE pm.volumeID = volumes.id)"
+        }
+        // The state and its place share one condition: chosen column by column, a stored state without a place
+        // would take the place of another refresh.
+        func storedOrIncoming(_ column: String) -> String {
+            "CASE WHEN \(keepsStoredReadState) THEN volumes.\(column) ELSE excluded.\(column) END"
         }
         for volume in volumes {
             try db.execute(
                 sql: """
                 INSERT INTO volumes (
-                    id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author,
-                    remoteWorkID, serverReadState
+                    id, sourceID, seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author,
+                    remoteWorkID, serverReadState, serverPlacePage, serverPlacePercent
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     sourceID = excluded.sourceID,
                     seriesID = excluded.seriesID,
                     title = excluded.title,
                     volumeNumber = excluded.volumeNumber,
+                    volumeEnd = excluded.volumeEnd,
                     coverURL = excluded.coverURL,
                     mediaKind = excluded.mediaKind,
                     author = \(authorOnConflict),
                     remoteWorkID = COALESCE(excluded.remoteWorkID, volumes.remoteWorkID),
-                    serverReadState = \(serverReadStateOnConflict)
+                    serverReadState = \(storedOrIncoming("serverReadState")),
+                    serverPlacePage = \(storedOrIncoming("serverPlacePage")),
+                    serverPlacePercent = \(storedOrIncoming("serverPlacePercent"))
                 """,
                 arguments: [
                     volume.id,
@@ -2876,11 +2903,14 @@ public struct CatalogStore: Sendable {
                     volume.seriesID,
                     volume.title,
                     volume.volumeNumber,
+                    volume.volumeEnd,
                     volume.coverURL.map(files.storedURLString),
                     volume.mediaKind.rawValue,
                     volume.author,
                     volume.remoteWorkID,
                     volume.serverReadState?.rawValue,
+                    volume.serverPlace?.page,
+                    volume.serverPlace?.percent,
                 ]
             )
         }
@@ -3006,19 +3036,25 @@ public struct CatalogStore: Sendable {
             } else {
                 serverReadState = nil
             }
+            var serverPlace: ServerPlace?
+            if let page: Int = row["serverPlacePage"], let percent: Int = row["serverPlacePercent"] {
+                serverPlace = ServerPlace(page: page, percent: percent)
+            }
             return Volume(
                 id: id,
                 sourceID: row["sourceID"],
                 seriesID: row["seriesID"],
                 title: row["title"],
                 volumeNumber: row["volumeNumber"],
+                volumeEnd: row["volumeEnd"],
                 coverURL: coverURLString.flatMap(files.url(fromStored:)),
                 mediaKind: mediaKind,
                 editions: editionsByVolume[id] ?? [],
                 progress: progressByVolume[id],
                 author: row["author"],
                 remoteWorkID: row["remoteWorkID"],
-                serverReadState: serverReadState
+                serverReadState: serverReadState,
+                serverPlace: serverPlace
             )
         }
     }

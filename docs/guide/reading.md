@@ -2,8 +2,9 @@
 
 `taiyaku serve` hands a reader the sidecar, its pages and where you were, over
 HTTP. This page covers starting it from the command line, importing and
-exporting sidecars, what the web app shows, and running the web app from a
-clone. For the container image, see [Running it on a server](server.md).
+exporting sidecars, what the web app shows, reading progress in the iOS app,
+and running the web app from a clone. For the container image, see
+[Running it on a server](server.md).
 
 ## Serving a sidecar
 
@@ -267,6 +268,35 @@ pages of a comic spread or a book's closing illustration. You can still move
 on if the ending fails to load. Choose **Cancel** or press Escape to stay
 where you are. If the next volume fails to open, choose **Back to Vol. …**
 to keep reading, **Try again**, or go back to the series or library.
+
+## Reading progress in the iOS app
+
+The iOS app draws the same line on part-read covers as the web app, in
+Continue, the library grid, search results and a series page's grid and list.
+Series tiles count finished volumes the same way, and Continue's caption reads
+the same, such as "Vol. 4 · 62%" or "Vol. 3 · page 19". A file you imported
+into the app says only "45%" or "page 19", because its volume number is only
+the order in which the app imported it.
+
+Two settings in **Settings**, under **Library**, control this. Both are stored
+on the device, apart from the web app's. **Continue** is Off, Covers (without
+the line and your page or percent) or Progress (the default). **Reading
+Progress** is on by default. Turning it off hides the lines in the library
+grid, search results and series pages, the series tiles' "· N read", and on
+series pages the finished checkmarks, "Completed" and your page or percent. It
+does not change Continue.
+
+Continue lists only volumes you have read on this device. It does not suggest
+the next volume, so no card says "Up next" (O955 in
+[the status page](../status.md)).
+
+A part-read volume you have only read elsewhere shows the server's place: as a
+line on a standalone book or comic in the library grid, and as a line and a
+page or percent on a series page. The grid never shows a page or percent, and
+a series tile never has a line. Once you open the volume on this device, it
+shows this device's position. A book the server has not scanned since the
+server gained reading progress has no server place, so it shows no line for
+reading done elsewhere until it is scanned again.
 
 ## Running the web app from a clone
 

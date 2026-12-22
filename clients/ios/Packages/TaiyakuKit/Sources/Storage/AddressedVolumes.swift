@@ -528,13 +528,14 @@ extension Volume {
     func named(_ id: String) -> Volume {
         Volume(
             id: id, sourceID: sourceID, seriesID: seriesID, title: title, volumeNumber: volumeNumber,
-            coverURL: coverURL, mediaKind: mediaKind,
+            volumeEnd: volumeEnd, coverURL: coverURL, mediaKind: mediaKind,
             editions: editions.map { edition in
                 var edition = edition
                 edition.volumeID = id
                 return edition
             },
-            progress: progress, author: author
+            progress: progress, author: author, remoteWorkID: remoteWorkID, serverReadState: serverReadState,
+            serverPlace: serverPlace
         )
     }
 }

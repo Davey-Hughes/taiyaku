@@ -19,6 +19,14 @@ private struct CoverGeometryContract: Decodable {
 
     let aspectRatio: AspectRatio
     let longEdges: [Int]
+    let readLine: ReadLineGeometry
+
+    struct ReadLineGeometry: Decodable {
+        let height: Int
+        let edge: Int
+        let minFill: Int
+        let trackMix: Int
+    }
 }
 
 private func loadDesignContract<T: Decodable>(
@@ -132,5 +140,9 @@ struct TaiyakuDesignTests {
         let expectedAspect = CGFloat(contract.aspectRatio.numerator) / CGFloat(contract.aspectRatio.denominator)
         #expect(TaiyakuTheme.coverAspectRatio == expectedAspect)
         #expect(TaiyakuTheme.coverLongEdges == contract.longEdges)
+        #expect(TaiyakuTheme.readLineHeight == CGFloat(contract.readLine.height))
+        #expect(TaiyakuTheme.readLineEdge == CGFloat(contract.readLine.edge))
+        #expect(TaiyakuTheme.readLineMinFill == CGFloat(contract.readLine.minFill))
+        #expect(TaiyakuTheme.readLineTrackMix == contract.readLine.trackMix)
     }
 }

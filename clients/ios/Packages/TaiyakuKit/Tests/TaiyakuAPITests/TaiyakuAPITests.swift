@@ -642,6 +642,14 @@ struct TaiyakuAPITests {
                 "cover": "/api/works/filed-vol-1/raw/pages/0/thumb"
               },
               {
+                "slug": "filed-vol-2",
+                "title": "Filed Series Vol. 2",
+                "series": "Filed Series",
+                "volume": 2.0,
+                "editions": ["raw"],
+                "cover": null
+              },
+              {
                 "slug": "unfiled-novel",
                 "title": "Unfiled Novel",
                 "series": null,
@@ -682,11 +690,17 @@ struct TaiyakuAPITests {
             let filedSeries = try #require(snapshot.series.first { $0.id == "src-legacy:series:title:Filed Series" })
             #expect(filedSeries.itemKind == .series)
             #expect(filedSeries.standaloneVolumeID == nil)
+            // The works list says nothing about reading, so no volume may count as read.
+            #expect(filedSeries.volumeCount == 2)
+            #expect(filedSeries.unreadCount == 2)
+            #expect(snapshot.volumes.allSatisfy { $0.serverReadState == nil })
 
             let unfiledNovel = try #require(snapshot.series.first { $0.id == "src-legacy:unfiled:unfiled-novel" })
             #expect(unfiledNovel.itemKind == .book)
             #expect(unfiledNovel.editionCount == 2)
             #expect(unfiledNovel.standaloneVolumeID == "src-legacy:work:unfiled-novel")
+            #expect(unfiledNovel.volumeCount == 1)
+            #expect(unfiledNovel.unreadCount == 1)
 
             let emptyEdBook = try #require(snapshot.series.first { $0.id == "src-legacy:unfiled:unfiled-empty-editions" })
             #expect(emptyEdBook.itemKind == .book)
@@ -2047,6 +2061,64 @@ struct TaiyakuAPITests {
 
         let hydrated = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 7))
         #expect(hydrated.clearedByVolumeID == ["src:work:m1": "c-m1"])
+    }
+
+    @Test func testWorkCardDecodesPlace() throws {
+        let present = Data(#"{"id":10,"slug":"v1","title":"V1","volume":3,"volume_end":null,"aligned":false,"pages":48,"opens":"raw","unread":false,"finished":false,"editions":[],"place":{"page":19,"percent":40}}"#.utf8)
+        #expect(try JSONDecoder().decode(TaiyakuWorkCardDTO.self, from: present).place == ServerPlace(page: 19, percent: 40))
+
+        let absent = Data(#"{"id":10,"slug":"v1","title":"V1","aligned":false,"pages":48,"opens":"raw","unread":false,"finished":false,"editions":[]}"#.utf8)
+        #expect(try JSONDecoder().decode(TaiyakuWorkCardDTO.self, from: absent).place == nil)
+    }
+
+    @Test func testCatalogAndSeriesVolumesCarryTheServersPlaceAndVolumeEnd() async throws {
+        let gridJSON = """
+        {
+          "series": [{"id":7,"title":"S","works":2,"editions":2,"aligned":0,"added":1,"unread":0,"finished":0}],
+          "unfiled": [
+            {"id":101,"slug":"u1","title":"U1","volume":1,"volume_end":3,"aligned":false,"pages":48,"opens":"raw","unread":false,"finished":false,"editions":[],"place":{"page":19,"percent":40}}
+          ]
+        }
+        """
+        let detailJSON = """
+        {
+          "series": {"id":7,"title":"S","works":2,"editions":2,"aligned":0,"added":1,"unread":0,"finished":0},
+          "works": [
+            {"id":201,"slug":"m1","title":"M1","volume":4,"volume_end":5.5,"aligned":false,"pages":48,"opens":"raw","unread":false,"finished":false,"editions":[],"place":{"page":7,"percent":62}},
+            {"id":202,"slug":"m2","title":"M2","volume":6,"volume_end":null,"aligned":false,"pages":48,"opens":"raw","unread":false,"finished":false,"editions":[]}
+          ]
+        }
+        """
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let headers = ["Content-Type": "application/json"]
+            switch url.path {
+            case "/api/library/status":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(#"{"libraries":[],"restricted":false}"#.utf8))
+            case "/api/library/series":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(gridJSON.utf8))
+            case "/api/library/series/7":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(detailJSON.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src")
+        let unfiled = try #require(snapshot.volumes.first { $0.id == "src:work:u1" })
+        #expect(unfiled.serverPlace == ServerPlace(page: 19, percent: 40))
+        #expect(unfiled.volumeEnd == 3)
+
+        let hydrated = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 7))
+        let placed = try #require(hydrated.volumes.first { $0.id == "src:work:m1" })
+        #expect(placed.serverPlace == ServerPlace(page: 7, percent: 62))
+        #expect(placed.volumeEnd == 5.5)
+        let unplaced = try #require(hydrated.volumes.first { $0.id == "src:work:m2" })
+        #expect(unplaced.serverReadState == .inProgress)
+        #expect(unplaced.serverPlace == nil)
+        #expect(unplaced.volumeEnd == nil)
     }
 
     @Test func testProgressPayloadWithAnchorOverrideResolvesRenumberedSlot() throws {

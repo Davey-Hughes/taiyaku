@@ -235,6 +235,41 @@ import Testing
     #expect(legacyDecoded.bookPreferences == .default)
 }
 
+@Test func testOldPreferencesDecodeWithProgressDefaults() throws {
+    let stored = """
+    {
+        "readingDirection": "ltr",
+        "layoutMode": "vertical",
+        "regroupPagesDefault": true,
+        "multiEditionDownloadPolicy": "defaultOnly",
+        "imageCacheLimitMB": 1024,
+        "instantPageTurns": true,
+        "bookPreferences": { "fontSize": 22 }
+    }
+    """
+    let decoded = try JSONDecoder().decode(ReaderPreferences.self, from: Data(stored.utf8))
+    #expect(decoded.continueStrip == .progress)
+    #expect(decoded.readingProgress)
+    #expect(decoded.readingDirection == .ltr)
+    #expect(decoded.layoutMode == .vertical)
+    #expect(decoded.regroupPagesDefault)
+    #expect(decoded.multiEditionDownloadPolicy == .defaultOnly)
+    #expect(decoded.imageCacheLimitMB == 1024)
+    #expect(decoded.instantPageTurns)
+    #expect(decoded.bookPreferences.fontSize == 22)
+
+    for strip in [ContinueStripMode.off, .covers] {
+        let custom = ReaderPreferences(continueStrip: strip, readingProgress: false)
+        let roundTripped = try JSONDecoder().decode(
+            ReaderPreferences.self,
+            from: JSONEncoder().encode(custom)
+        )
+        #expect(roundTripped == custom)
+        #expect(roundTripped.continueStrip == strip)
+        #expect(!roundTripped.readingProgress)
+    }
+}
+
 @Test func readingProgressBookLocatorRoundTripsCodable() throws {
     let locator = BookLocator(chapterIndex: 4, chapterProgress: 0.375, bookProgress: 0.42)
     let progress = ReadingProgress(

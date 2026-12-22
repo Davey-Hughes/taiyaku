@@ -1116,12 +1116,14 @@ public struct TaiyakuClient: Sendable {
             seriesID: seriesID,
             title: workCard.title,
             volumeNumber: workCard.volume,
+            volumeEnd: workCard.volumeEnd,
             coverURL: resolveRelativeURL(preferredCover),
             mediaKind: mediaKind,
             editions: editions,
             author: preferredAuthor(for: workCard),
             remoteWorkID: Int64(workCard.id),
-            serverReadState: Self.serverReadState(for: workCard)
+            serverReadState: Self.serverReadState(for: workCard),
+            serverPlace: workCard.place
         )
         return (volume, editions)
     }
@@ -1174,7 +1176,8 @@ public struct TaiyakuClient: Sendable {
                 fallbackCoverURL: coverURL,
                 editionCount: editionCount,
                 standaloneVolumeID: volumeID,
-                unread: false,
+                // The works list carries no read state, and a volume not known to be finished counts as unread.
+                unread: true,
                 syncTimestamp: syncTimestamp,
                 seriesList: &seriesList,
                 seriesIDByExactTitle: &seriesIDByExactTitle,

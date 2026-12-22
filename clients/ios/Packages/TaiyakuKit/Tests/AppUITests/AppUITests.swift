@@ -3792,9 +3792,9 @@ struct AppUITests {
                 bookLocator: BookLocator(chapterIndex: 3, chapterProgress: 0.5, bookProgress: 0.42)
             )
         )
-        #expect(VolumeProgressFormatter.continueReadingCaption(for: epubWithLocator) == "42%")
-        #expect(abs(VolumeProgressFormatter.progressFraction(for: epubWithLocator) - 0.42) < 1e-9)
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithLocator, editions: [epubEd]) == "42%")
+        #expect(Self.continueCaption(for: epubWithLocator) == "42%")
+        Self.expectLineFraction(0.42, epubWithLocator)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithLocator, editions: [epubEd], showProgress: true) == "42%")
 
         // Fallback when bookLocator is absent on an EPUB volume.
         let epubWithoutLocator = Volume(
@@ -3806,12 +3806,20 @@ struct AppUITests {
             editions: [epubEd],
             progress: ReadingProgress(volumeID: "v2", editionKey: "default", pageIndex: 420, totalPages: 1000)
         )
-        #expect(VolumeProgressFormatter.continueReadingCaption(for: epubWithoutLocator) == "42%")
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithoutLocator, editions: [epubEd]) == "42%")
+        #expect(Self.continueCaption(for: epubWithoutLocator) == "42%")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithoutLocator, editions: [epubEd], showProgress: true) == "42%")
+
+        // A saved position with no total and no locator has no percent to show.
+        var epubWithoutPercent = epubWithoutLocator
+        epubWithoutPercent.progress = ReadingProgress(volumeID: "v2", editionKey: "default", pageIndex: 420, totalPages: 0)
+        #expect(Self.continueCaption(for: epubWithoutPercent) == "")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithoutPercent, editions: [epubEd], showProgress: true) == nil)
+        epubWithoutPercent.volumeNumber = 3
+        #expect(Self.continueCaption(for: epubWithoutPercent) == "Vol. 3")
 
         // Unread EPUB does not show block count as pages; completed EPUB shows Completed.
         let unreadEPUB = Volume(id: "v3", sourceID: "s1", seriesID: "ser1", title: "Unread Book", mediaKind: .epub, editions: [epubEd])
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadEPUB, editions: [epubEd]) == nil)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadEPUB, editions: [epubEd], showProgress: true) == nil)
 
         let completedEPUB = Volume(
             id: "v4",
@@ -3822,10 +3830,10 @@ struct AppUITests {
             editions: [epubEd],
             progress: ReadingProgress(volumeID: "v4", editionKey: "default", pageIndex: 999, totalPages: 1000, isCompleted: true)
         )
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: completedEPUB, editions: [epubEd]) == "Completed")
-        #expect(VolumeProgressFormatter.progressFraction(for: completedEPUB) == 1.0)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: completedEPUB, editions: [epubEd], showProgress: true) == "Completed")
+        Self.expectLineFraction(nil, completedEPUB)
 
-        // Comic formatting stays p. X / Y and N pages.
+        // A started comic says its page; an unread one its page count.
         let comicEd = Edition(id: "e5", key: "default", label: "CBZ", pageCount: 24, isDefault: true, mediaKind: .comic, volumeID: "v5")
         let comicVol = Volume(
             id: "v5",
@@ -3836,10 +3844,18 @@ struct AppUITests {
             editions: [comicEd],
             progress: ReadingProgress(volumeID: "v5", editionKey: "default", pageIndex: 4, totalPages: 24)
         )
-        #expect(VolumeProgressFormatter.continueReadingCaption(for: comicVol) == "p. 5 / 24")
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comicVol, editions: [comicEd]) == "p. 5 / 24")
+        #expect(Self.continueCaption(for: comicVol) == "page 5")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comicVol, editions: [comicEd], showProgress: true) == "page 5")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comicVol, editions: [comicEd], showProgress: false) == "24 pages")
+        var numbered = comicVol
+        numbered.volumeNumber = 3
+        #expect(Self.continueCaption(for: numbered) == "Vol. 3 · page 5")
+        var finishedComic = comicVol
+        finishedComic.progress?.isCompleted = true
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: finishedComic, editions: [comicEd], showProgress: false) == "24 pages")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithLocator, editions: [epubEd], showProgress: false) == nil)
         let unreadComic = Volume(id: "v6", sourceID: "s1", seriesID: "ser1", title: "Manga 2", mediaKind: .comic, editions: [comicEd])
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadComic, editions: [comicEd]) == "24 pages")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadComic, editions: [comicEd], showProgress: true) == "24 pages")
     }
 
     @Test("VolumeProgressFormatter and SeriesVolumeSelector respect serverReadState without local reading_progress")
@@ -3882,8 +3898,8 @@ struct AppUITests {
             serverReadState: .inProgress
         )
 
-        #expect(VolumeProgressFormatter.progressFraction(for: serverFinished) == 1.0)
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: serverFinished, editions: [comicEd]) == "Completed")
+        Self.expectLineFraction(nil, serverFinished)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: serverFinished, editions: [comicEd], showProgress: true) == "Completed")
         #expect(serverFinished.isFinished && !serverFinished.isInProgress && serverFinished.canMarkUnread)
         #expect(!serverInProgress.isFinished && serverInProgress.isInProgress && serverInProgress.canMarkUnread)
         #expect(!serverUnread.isFinished && !serverUnread.isInProgress && !serverUnread.canMarkUnread)
@@ -3901,9 +3917,289 @@ struct AppUITests {
         // Local incomplete progress overrides stale serverReadState == .finished.
         var localResumed = serverFinished
         localResumed.progress = ReadingProgress(volumeID: "v1", editionKey: "raw", pageIndex: 9, totalPages: 180, isCompleted: false)
-        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: localResumed, editions: [comicEd]) == "p. 10 / 180")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: localResumed, editions: [comicEd], showProgress: true) == "page 10")
         #expect(SeriesVolumeSelector.unreadVolumes(in: [localResumed]).map(\.id) == ["v1"])
         #expect(SeriesVolumeSelector.nextReadableVolume(in: [localResumed, serverUnread])?.id == "v1")
+    }
+
+    private static func serverPlacedVolume(_ kind: MediaKind, place: ServerPlace?) -> Volume {
+        Volume(
+            id: "v3",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Vol 3",
+            volumeNumber: 3,
+            mediaKind: kind,
+            editions: [
+                Edition(id: "e3", key: "raw", label: "Japanese Edition", pageCount: 48, isDefault: true, mediaKind: kind, volumeID: "v3"),
+            ],
+            remoteWorkID: 3,
+            serverReadState: .inProgress,
+            serverPlace: place
+        )
+    }
+
+    /// All that a Continue card may say of `volume`, before it drops what does not fit.
+    private static func continueCaption(for volume: Volume) -> String {
+        VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: .taiyaku, showPlace: true).first ?? ""
+    }
+
+    /// Checks how far the line on `volume`'s cover reaches, or with nil that it has none.
+    private static func expectLineFraction(
+        _ expected: Double?,
+        _ volume: Volume,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let fraction = VolumeProgressFormatter.lineFraction(for: volume, editions: volume.editions)
+        #expect((fraction == nil) == (expected == nil), sourceLocation: sourceLocation)
+        #expect(abs((fraction ?? 0) - (expected ?? 0)) < 1e-9, sourceLocation: sourceLocation)
+    }
+
+    @Test("A volume read elsewhere shows the server's place")
+    func testServerPlaceFillsAVolumeWithNoLocalProgress() {
+        let place = ServerPlace(page: 19, percent: 40)
+        let comic = Self.serverPlacedVolume(.comic, place: place)
+        Self.expectLineFraction(0.4, comic)
+        #expect(Self.continueCaption(for: comic) == "Vol. 3 · page 19")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comic, editions: comic.editions, showProgress: true) == "page 19")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comic, editions: comic.editions, showProgress: false) == "48 pages")
+
+        let book = Self.serverPlacedVolume(.epub, place: place)
+        Self.expectLineFraction(0.4, book)
+        #expect(Self.continueCaption(for: book) == "Vol. 3 · 40%")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: book, editions: book.editions, showProgress: true) == "40%")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: book, editions: book.editions, showProgress: false) == nil)
+
+        // A server that sends no place leaves nothing to say about how far it is read.
+        let unplaced = Self.serverPlacedVolume(.comic, place: nil)
+        Self.expectLineFraction(nil, unplaced)
+        #expect(Self.continueCaption(for: unplaced) == "Vol. 3")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unplaced, editions: unplaced.editions, showProgress: true) == "48 pages")
+
+        // The place counts only while the server calls the volume part-read.
+        let otherStates: [(state: ServerReadState?, subtitle: String)] = [
+            (nil, "48 pages"),
+            (.unread, "48 pages"),
+            (.finished, "Completed"),
+        ]
+        for (state, subtitle) in otherStates {
+            var other = comic
+            other.serverReadState = state
+            Self.expectLineFraction(nil, other)
+            #expect(Self.continueCaption(for: other) == "Vol. 3")
+            #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: other, editions: other.editions, showProgress: true) == subtitle)
+        }
+    }
+
+    @Test("The server's place is worded by the edition the server opens, whatever kind the volume is stored as")
+    func testServerPlaceIsWordedByTheEditionItIsIn() {
+        func edition(_ key: String, _ kind: MediaKind, isDefault: Bool) -> Edition {
+            Edition(id: key, key: key, label: key, pageCount: 48, isDefault: isDefault, mediaKind: kind, volumeID: "v3")
+        }
+        func expectWords(_ words: String, for volume: Volume, sourceLocation: SourceLocation = #_sourceLocation) {
+            #expect(
+                Self.continueCaption(for: volume) == "Vol. 3 · \(words)",
+                sourceLocation: sourceLocation
+            )
+            #expect(
+                VolumeProgressFormatter.seriesVolumeSubtitle(for: volume, editions: volume.editions, showProgress: true) == words,
+                sourceLocation: sourceLocation
+            )
+        }
+
+        for kind in [MediaKind.comic, .epub] {
+            var volume = Self.serverPlacedVolume(kind, place: ServerPlace(page: 812, percent: 40))
+            volume.editions = [edition("pages", .comic, isDefault: false), edition("text", .epub, isDefault: true)]
+            expectWords("40%", for: volume)
+            volume.editions = [edition("text", .epub, isDefault: false), edition("pages", .comic, isDefault: true)]
+            expectWords("page 812", for: volume)
+        }
+
+        // With no edition to go by, the volume's own kind decides.
+        var bare = Self.serverPlacedVolume(.comic, place: ServerPlace(page: 19, percent: 40))
+        bare.editions = []
+        expectWords("page 19", for: bare)
+        bare.mediaKind = .epub
+        expectWords("40%", for: bare)
+    }
+
+    @Test("A percent above 100 fills the line and no more, and one below 0 leaves it empty")
+    func testServerPlaceFractionStaysBetweenZeroAndOne() {
+        Self.expectLineFraction(1, Self.serverPlacedVolume(.comic, place: ServerPlace(page: 48, percent: 130)))
+        Self.expectLineFraction(0, Self.serverPlacedVolume(.comic, place: ServerPlace(page: 1, percent: -30)))
+    }
+
+    @Test("The device's place is worded by the edition being read, whatever kind the volume is stored as")
+    func testLocalPlaceIsWordedByTheEditionItIsIn() {
+        for kind in [MediaKind.comic, .epub] {
+            var volume = Self.serverPlacedVolume(kind, place: nil)
+            volume.editions = [
+                Edition(id: "text", key: "text", label: "Text", pageCount: 0, isDefault: true, mediaKind: .epub, volumeID: "v3"),
+                Edition(id: "pages", key: "pages", label: "Pages", pageCount: 48, isDefault: false, mediaKind: .comic, volumeID: "v3"),
+            ]
+            let places: [(edition: String, page: Int, of: Int, words: String, fraction: Double)] = [
+                ("pages", 11, 48, "page 12", 0.25),
+                ("text", 5, 11, "50%", 0.5),
+            ]
+            for (edition, page, pages, words, fraction) in places {
+                volume.progress = ReadingProgress(volumeID: "v3", editionKey: edition, pageIndex: page, totalPages: pages)
+                #expect(Self.continueCaption(for: volume) == "Vol. 3 · \(words)")
+                #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: volume, editions: volume.editions, showProgress: true) == words)
+                Self.expectLineFraction(fraction, volume)
+            }
+        }
+    }
+
+    @Test("The device's own position beats the server's place")
+    func testLocalProgressBeatsServerPlace() {
+        var comic = Self.serverPlacedVolume(.comic, place: ServerPlace(page: 19, percent: 40))
+        comic.progress = ReadingProgress(volumeID: "v3", editionKey: "raw", pageIndex: 11, totalPages: 48)
+        Self.expectLineFraction(0.25, comic)
+        #expect(Self.continueCaption(for: comic) == "Vol. 3 · page 12")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comic, editions: comic.editions, showProgress: true) == "page 12")
+
+        // A local position with no percent stays wordless instead of borrowing the server's.
+        var book = Self.serverPlacedVolume(.epub, place: ServerPlace(page: 19, percent: 40))
+        book.progress = ReadingProgress(volumeID: "v3", editionKey: "raw", pageIndex: 420, totalPages: 0)
+        Self.expectLineFraction(nil, book)
+        #expect(Self.continueCaption(for: book) == "Vol. 3")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: book, editions: book.editions, showProgress: true) == nil)
+    }
+
+    @Test("A Continue caption names every volume the file covers")
+    func testContinueReadingCaptionGivesTheVolumeRange() {
+        var volume = Self.serverPlacedVolume(.comic, place: nil)
+        volume.volumeNumber = 1
+        volume.volumeEnd = 3
+        volume.progress = ReadingProgress(volumeID: "v3", editionKey: "raw", pageIndex: 2, totalPages: 48)
+        #expect(Self.continueCaption(for: volume) == "Vol. 1–3 · page 3")
+        volume.volumeEnd = nil
+        #expect(Self.continueCaption(for: volume) == "Vol. 1 · page 3")
+    }
+
+    @Test("Only a part-read volume with a known figure carries a line, as long as the share read")
+    func testLineFractionIsForAPartReadVolumeWithAKnownFigure() {
+        /// Every one of these has a server's place too, which the device's own position beats.
+        func read(
+            _ kind: MediaKind,
+            page: Int,
+            of pages: Int,
+            bookProgress: Double? = nil,
+            completed: Bool = false
+        ) -> Volume {
+            var volume = Self.serverPlacedVolume(kind, place: ServerPlace(page: 19, percent: 40))
+            volume.progress = ReadingProgress(
+                volumeID: volume.id,
+                editionKey: "raw",
+                pageIndex: page,
+                totalPages: pages,
+                isCompleted: completed,
+                bookLocator: bookProgress.map { BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: $0) }
+            )
+            return volume
+        }
+
+        Self.expectLineFraction(0.25, read(.comic, page: 11, of: 48))
+        Self.expectLineFraction(nil, read(.comic, page: 11, of: 0))
+        Self.expectLineFraction(0.62, read(.epub, page: 0, of: 0, bookProgress: 0.62))
+        Self.expectLineFraction(0.5, read(.epub, page: 5, of: 11))
+        Self.expectLineFraction(nil, read(.epub, page: 420, of: 0))
+        // Begun, and known to be at the start: a line, if the shortest.
+        Self.expectLineFraction(0, read(.epub, page: 0, of: 0, bookProgress: 0))
+        Self.expectLineFraction(0, read(.epub, page: 0, of: 0))
+        Self.expectLineFraction(nil, read(.comic, page: 47, of: 48, completed: true))
+        Self.expectLineFraction(nil, read(.epub, page: 0, of: 0, bookProgress: 1, completed: true))
+
+        for kind in [MediaKind.comic, .epub] {
+            Self.expectLineFraction(0.4, Self.serverPlacedVolume(kind, place: ServerPlace(page: 19, percent: 40)))
+            Self.expectLineFraction(0, Self.serverPlacedVolume(kind, place: ServerPlace(page: 1, percent: 0)))
+            Self.expectLineFraction(nil, Self.serverPlacedVolume(kind, place: nil))
+            for state in [ServerReadState.unread, .finished, nil] {
+                var other = Self.serverPlacedVolume(kind, place: ServerPlace(page: 19, percent: 40))
+                other.serverReadState = state
+                Self.expectLineFraction(nil, other)
+            }
+        }
+
+        // The edition being read decides how its position counts, not the kind the volume is stored as.
+        var both = read(.comic, page: 5, of: 11)
+        both.editions = [
+            Edition(id: "text", key: "raw", label: "Text", pageCount: 0, isDefault: false, mediaKind: .epub, volumeID: both.id),
+            Edition(id: "pages", key: "pages", label: "Pages", pageCount: 48, isDefault: true, mediaKind: .comic, volumeID: both.id),
+        ]
+        Self.expectLineFraction(0.5, both)
+    }
+
+    @Test("A Continue caption that does not fit gives up the volume, never the place")
+    func testContinueCaptionsGiveUpTheVolumeFirst() {
+        var volume = Self.serverPlacedVolume(.comic, place: nil)
+        volume.volumeNumber = 1
+        volume.volumeEnd = 3
+        #expect(VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: .taiyaku, showPlace: true) == ["Vol. 1–3"])
+        volume.progress = ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 187, totalPages: 400)
+        #expect(
+            VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: .taiyaku, showPlace: true)
+                == ["Vol. 1–3 · page 188", "page 188"]
+        )
+        #expect(VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: .taiyaku, showPlace: false) == ["Vol. 1–3"])
+
+        volume.volumeNumber = nil
+        #expect(VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: .taiyaku, showPlace: true) == ["page 188"])
+        #expect(VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: .taiyaku, showPlace: false) == [])
+
+        let elsewhere = Self.serverPlacedVolume(.epub, place: ServerPlace(page: 812, percent: 40))
+        #expect(VolumeProgressFormatter.continueCaptions(for: elsewhere, sourceKind: .taiyaku, showPlace: true) == ["Vol. 3 · 40%", "40%"])
+        #expect(VolumeProgressFormatter.continueCaptions(for: elsewhere, sourceKind: .taiyaku, showPlace: false) == ["Vol. 3"])
+    }
+
+    @Test("Continue leaves out the volume number an import was given, and no other")
+    @MainActor
+    func testContinueCaptionsLeaveOutAnImportsNumber() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-continue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let defaults = EphemeralUserDefaults()
+        let env = try AppEnvironment(
+            database: .inMemory(),
+            localStorageDirectory: tempRoot.appendingPathComponent("LocalStorage", isDirectory: true),
+            userDefaults: defaults.defaults
+        )
+
+        let cbz = tempRoot.appendingPathComponent("Paper Lanterns v05.cbz")
+        try makeMinimalCBZ(at: cbz)
+        let epub = tempRoot.appendingPathComponent("Paper Harbour.epub")
+        try makeMinimalEPUB(at: epub, title: "Paper Harbour", coverData: nil)
+        #expect(try await env.importLocalArchives([cbz, epub]).importedCount == 2)
+        for series in env.series {
+            for volume in try env.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true) {
+                try env.progressStore.saveProgress(ReadingProgress(
+                    volumeID: volume.id,
+                    editionKey: volume.editions[0].key,
+                    pageIndex: 18,
+                    totalPages: 200,
+                    bookLocator: volume.mediaKind == .epub ? BookLocator(chapterIndex: 1, chapterProgress: 0, bookProgress: 0.45) : nil
+                ))
+            }
+        }
+        env.reloadFromStore()
+
+        func captions(of kind: MediaKind, showPlace: Bool) throws -> [String] {
+            let volume = try #require(env.continueReading.first { $0.mediaKind == kind })
+            // The order of the volumes in a series reads the number, so it stays stored.
+            #expect(volume.volumeNumber == 1)
+            let sourceKind = env.source(id: volume.sourceID)?.kind
+            return VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: sourceKind, showPlace: showPlace)
+        }
+        #expect(try captions(of: .comic, showPlace: true) == ["page 19"])
+        #expect(try captions(of: .epub, showPlace: true) == ["45%"])
+        #expect(try captions(of: .comic, showPlace: false) == [])
+
+        let numbered = Self.serverPlacedVolume(.comic, place: ServerPlace(page: 19, percent: 40))
+        for kind in [SourceKind.taiyaku, .opds] {
+            let captions = VolumeProgressFormatter.continueCaptions(for: numbered, sourceKind: kind, showPlace: true)
+            #expect(captions == ["Vol. 3 · page 19", "page 19"])
+        }
     }
 
     @Test("LocalImportTypes allows ZIP, CBZ, and EPUB container UTTypes without duplicates")
@@ -6114,6 +6410,87 @@ struct AppUITests {
         #expect(opdsBook.standaloneVolumeID == "opds-standalone:vol:pub-solo-42")
     }
 
+    private struct PlaceWordsContract: Decodable {
+        struct Vector: Decodable {
+            let book: Bool
+            let percent: Int?
+            let page: Int?
+            let upNext: Bool?
+            let expected: String?
+        }
+
+        let placeWords: [Vector]
+    }
+
+    private struct ContinueCaptionsContract: Decodable {
+        struct Vector: Decodable {
+            let volume: Double?
+            let end: Double?
+            let words: String?
+            let expected: String
+        }
+
+        let continueCaptions: [Vector]
+    }
+
+    private struct SeriesReadCountsContract: Decodable {
+        struct Vector: Decodable {
+            let count: Int
+            let finished: Int
+            let showRead: Bool?
+            let expected: String
+        }
+
+        let seriesReadCounts: [Vector]
+    }
+
+    @Test("Place words match docs/contracts/browse-terminology.json")
+    func testPlaceWordsMatchCrossClientContract() throws {
+        let contract = try loadAppUIContract("browse-terminology", as: PlaceWordsContract.self)
+        #expect(!contract.placeWords.isEmpty)
+        for vector in contract.placeWords {
+            let words = VolumeProgressFormatter.placeWords(
+                page: vector.page,
+                percent: vector.percent,
+                isBook: vector.book,
+                upNext: vector.upNext ?? false
+            )
+            #expect(words == vector.expected, "\(vector)")
+        }
+    }
+
+    @Test("Continue captions match docs/contracts/browse-terminology.json")
+    func testContinueCaptionsMatchCrossClientContract() throws {
+        let contract = try loadAppUIContract("browse-terminology", as: ContinueCaptionsContract.self)
+        #expect(!contract.continueCaptions.isEmpty)
+        for vector in contract.continueCaptions {
+            let caption = VolumeProgressFormatter.continueCaption(
+                volume: vector.volume,
+                end: vector.end,
+                words: vector.words
+            )
+            #expect(caption == vector.expected, "\(vector)")
+        }
+    }
+
+    @Test("Series read counts match docs/contracts/browse-terminology.json")
+    func testSeriesReadCountsMatchCrossClientContract() throws {
+        let contract = try loadAppUIContract("browse-terminology", as: SeriesReadCountsContract.self)
+        #expect(!contract.seriesReadCounts.isEmpty)
+        for vector in contract.seriesReadCounts {
+            let series = Series(
+                id: "series-\(vector.count)",
+                sourceID: "src-1",
+                title: "Series",
+                volumeCount: vector.count,
+                unreadCount: vector.count - vector.finished,
+                itemKind: .series
+            )
+            let subtitle = BrowseLabelFormatter.tileSubtitle(for: series, showReadCount: vector.showRead ?? true)
+            #expect(subtitle == vector.expected, "\(vector)")
+        }
+    }
+
     private struct BrowseTerminologyContract: Decodable {
         struct CountVector: Decodable {
             let count: Int
@@ -6336,9 +6713,10 @@ struct AppUITests {
                 sourceID: "src-1",
                 title: "Series \(vector.count)",
                 volumeCount: vector.count,
+                unreadCount: vector.count,
                 itemKind: .series
             )
-            #expect(BrowseLabelFormatter.tileSubtitle(for: series) == vector.expected)
+            #expect(BrowseLabelFormatter.tileSubtitle(for: series, showReadCount: true) == vector.expected)
         }
 
         for vector in contract.bookEditionCounts {
@@ -6351,7 +6729,7 @@ struct AppUITests {
                 editionCount: vector.count,
                 standaloneVolumeID: "vol-\(vector.count)"
             )
-            #expect(BrowseLabelFormatter.tileSubtitle(for: book) == vector.expected)
+            #expect(BrowseLabelFormatter.tileSubtitle(for: book, showReadCount: true) == vector.expected)
         }
 
         for vector in contract.volumeNumbers {
@@ -6365,8 +6743,8 @@ struct AppUITests {
     func testBrowseLabelFormatterEdgeCases() {
         let zeroSeries = Series(id: "s0", sourceID: "src", title: "Empty Series", volumeCount: 0, itemKind: .series)
         let negativeSeries = Series(id: "sneg", sourceID: "src", title: "Bad Series", volumeCount: -2, itemKind: .series)
-        #expect(BrowseLabelFormatter.tileSubtitle(for: zeroSeries) == nil)
-        #expect(BrowseLabelFormatter.tileSubtitle(for: negativeSeries) == nil)
+        #expect(BrowseLabelFormatter.tileSubtitle(for: zeroSeries, showReadCount: true) == nil)
+        #expect(BrowseLabelFormatter.tileSubtitle(for: negativeSeries, showReadCount: true) == nil)
 
         let oneSeries = Series(id: "s1", sourceID: "src", title: "Series 1", volumeCount: 1, itemKind: .series)
         let twoSeries = Series(id: "s2", sourceID: "src", title: "Series 2", volumeCount: 4, itemKind: .series)

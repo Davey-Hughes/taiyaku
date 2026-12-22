@@ -410,6 +410,20 @@ public enum ServerReadState: String, Sendable, Hashable, Codable, CaseIterable {
     case finished
 }
 
+/// The place in a part-read work as the server's own reader has it (O132).
+public struct ServerPlace: Codable, Hashable, Sendable {
+    /// A comic's page as the reader shows it, from 1. For a book it is a block number, which no reader shows, so a
+    /// book's words must use `percent`.
+    public let page: Int
+    /// Whole percent read, at most 100.
+    public let percent: Int
+
+    public init(page: Int, percent: Int) {
+        self.page = page
+        self.percent = percent
+    }
+}
+
 /// Wire action accepted by `POST /api/library/marks`.
 public enum LibraryMarkAction: String, Sendable, Hashable, Codable, CaseIterable {
     case read
@@ -449,6 +463,8 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
     public var seriesID: String
     public var title: String
     public var volumeNumber: Double?
+    /// Last volume a file covering several holds; `volumeNumber` is the first.
+    public var volumeEnd: Double?
     public var coverURL: URL?
     public var mediaKind: MediaKind
     public var editions: [Edition]
@@ -456,6 +472,8 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
     public var author: String?
     public var remoteWorkID: Int64?
     public var serverReadState: ServerReadState?
+    /// Belongs to `serverReadState`: the two come from one server answer and are stored and dropped together.
+    public var serverPlace: ServerPlace?
 
     public init(
         id: String,
@@ -463,19 +481,22 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
         seriesID: String,
         title: String,
         volumeNumber: Double? = nil,
+        volumeEnd: Double? = nil,
         coverURL: URL? = nil,
         mediaKind: MediaKind = .comic,
         editions: [Edition] = [],
         progress: ReadingProgress? = nil,
         author: String? = nil,
         remoteWorkID: Int64? = nil,
-        serverReadState: ServerReadState? = nil
+        serverReadState: ServerReadState? = nil,
+        serverPlace: ServerPlace? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
         self.seriesID = seriesID
         self.title = title
         self.volumeNumber = volumeNumber
+        self.volumeEnd = volumeEnd
         self.coverURL = coverURL
         self.mediaKind = mediaKind
         self.editions = editions
@@ -483,6 +504,7 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
         self.author = author
         self.remoteWorkID = remoteWorkID
         self.serverReadState = serverReadState
+        self.serverPlace = serverPlace
     }
 
     /// Canonical finished check: local progress overrides server card state when present.
