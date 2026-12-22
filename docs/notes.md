@@ -44097,3 +44097,72 @@ it, and one at 09:37 UTC, after the copy was deleted. The before-copy manifest
 and the later one agree on every entry's type, size, modification time, inode
 and path. 2,957 archives differ in link count alone, from the other lanes'
 copies of the same tree.
+
+## Reading the real library through an alias view (2026-12-21)
+
+The match experiment's committed paths use aliases for some directory and file
+names, while a library on disk keeps its own names. A run now reads the
+library through an alias view: a directory of links under aliased names, built
+by `match_experiment/alias_view.rs` from a local map file
+(`TAIYAKU_ALIAS_MAP`). `TAIYAKU_MATCH_LIBRARY`, `TAIYAKU_MATCH_NAS_ROOT` and
+`TAIYAKU_O340_LIBRARY` refuse a root without the view's marker,
+`.taiyaku-alias-view`. The owner chose a view and a guard over an alias layer
+in the code (`docs/superpowers/specs/2026-12-21-alias-view-design.md`).
+
+### The first build
+
+Over the local test library, the view has 125 directories and 16,596 links;
+16,443 names in it are aliased. The build's check of the committed paths:
+
+| File | Present |
+|---|---|
+| `manifest.json` | 1905 of 1905 |
+| `chapter_test/members.json` | 1407 of 1407 |
+| `volume_test/members.json` | 157 of 157 |
+| `print_test/members.json` | none: measured on another library |
+| `print_test/o767_pairs.json` | 21 of 21 |
+| `chapter_test/control_pairs.json` | 18 of 18 |
+| `volume_test/control_pairs.json` | 20 of 20 |
+| `nas_sample.txt` | 3 of 26 |
+
+The pair files count each path once. `nas_sample.txt` names paths under the
+NAS's media root (`Manga/`, `Comics/`), not under a library; the three present
+are its comics, which the test library holds under `Comics/`. `nas_timing`
+needs a view of the root it reads, built on the machine that runs it.
+
+### Order through the view
+
+The spec leaves page names inside members unaliased, but the view aliases every
+name, page names inside a member directory too: telling a member directory
+from a directory of members needs a rule the spec does not give. Aliasing can
+change the order `natural_cmp` gives a directory's entries, and
+`taiyaku_read` reads a directory's pages and an edition's members in that
+order, so a run through such a directory would read them in another order than
+the library holds, with no error. The build's report lists each directory
+whose entries change order under aliasing, under `order changed under
+aliasing`. It compares the names within each directory, so it misses an order
+that changes only across the nested directories of one member, and two names
+that aliasing makes equal.
+
+Over the test library it lists one: a directory of chapter archives in which
+two archives change places. A run reads each such archive as a member of
+its own, and the chapters draft that lists the directory sorts its rows by
+path bytes, so no run reads them in `natural_cmp`'s order. No directory of
+pages is listed.
+
+### What was checked
+
+- **The map against the committed paths.** Applied by the rule to the
+  unaliased form of each path in the eight files, the map gives the paths the
+  files hold, for all 4,412 entries.
+- **A run through the view.** `volume_test::draft_volume_test_members` found
+  every row's directory and rewrote `volume_test/members.json` byte for byte,
+  157 members.
+- **The guard.** The same draft pointed at the library itself panicked before
+  reading, naming the marker.
+- **The digests.** The local evidence directories were aliased by the same
+  rule. The seven score files whose digests
+  `volume_test/bar.json`, `chapter_test/bars.json` and
+  `print_test/bars.json` pin match them, and
+  `chapter_test::the_frozen_bars_are_their_own_arithmetic`, which reads only
+  the evidence, passes on the aliased copies with the view as its library.

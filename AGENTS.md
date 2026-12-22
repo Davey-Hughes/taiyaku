@@ -22,6 +22,13 @@ comes next. This file adds the conventions and traps they leave out.
   paths and tailnet hosts only, and reports the names `NOT MEASURED`. A red
   `names-and-paths` check is fixed in the commit or the pull request text it
   names, never by a later commit.
+- The match experiment (`crates/taiyaku-cli/src/match_experiment.rs`) reads
+  a real library only through an alias view
+  (`match_experiment/alias_view.rs`), never the library itself, and refuses
+  a root without one. `alias_view::build_alias_view` builds a view from
+  `TAIYAKU_ALIAS_MAP` (the alias map, a file), `TAIYAKU_ALIAS_SOURCE` (the
+  library) and `TAIYAKU_ALIAS_VIEW` (a path that does not exist yet), each
+  an absolute path.
 - `.forgejo/workflows/ios.yml` runs the `TaiyakuKit` SwiftPM unit tests (with
   `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping those that start a server on
   `127.0.0.1`) and an XcodeGen iOS Simulator app build on an optional macOS

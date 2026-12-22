@@ -7,6 +7,7 @@ use taiyaku_read::test_support::{TempDir, cbz_pages};
 
 use crate::fingerprint::variant::Variant;
 
+use super::alias_view::MARKER;
 use super::features::{
     LONG_RUN, PairFeatures, containment_score, features, long_runs, oriented, volume_score,
 };
@@ -33,9 +34,9 @@ use super::sheet::{
     Question, SheetPair, page_jpeg, page_uri, pairing_sheet, slug, truth_extract, truth_render,
 };
 use super::{
-    Log, Rng, SAMPLE, TIMING_HEADER, Timing, check_rows, enough, head, kernel_lines, mount_of,
-    nas_root, put, read_only, rebuild_manifest, run, sample, stamp, time_sample, timing_line,
-    unescape, unusable, utc,
+    Log, Rng, SAMPLE, TIMING_HEADER, Timing, check_rows, enough, first_present, head, kernel_lines,
+    mount_of, nas_root, put, read_only, rebuild_manifest, run, sample, stamp, time_sample,
+    timing_line, unaliased, unescape, unusable, utc,
 };
 
 fn hashes(seed: u64, n: usize) -> Vec<PageHash> {
@@ -1008,6 +1009,22 @@ fn an_unusable_path_says_why() {
     assert!(why.contains("absolute"), "{why}");
     assert!(unusable("TAIYAKU_MATCH_EVIDENCE", "/nope", false).is_some());
     assert_eq!(unusable("TAIYAKU_MATCH_LIBRARY", "/abs", true), None);
+}
+
+/// A root that is not an alias view is refused, naming its variable, the
+/// marker it lacks and how to build a view: the committed paths use aliases
+/// for some names, which a library read directly does not hold. It says a
+/// file, since a link or a directory at the marker's name is refused too.
+#[test]
+fn a_root_without_the_marker_is_refused() {
+    let why = unaliased("TAIYAKU_MATCH_LIBRARY", "/abs", false).expect("no marker is refused");
+    assert!(why.contains("TAIYAKU_MATCH_LIBRARY=/abs"), "{why}");
+    assert!(
+        why.contains("has no file .taiyaku-alias-view at its root"),
+        "{why}"
+    );
+    assert!(why.contains("alias_view::build_alias_view"), "{why}");
+    assert_eq!(unaliased("TAIYAKU_MATCH_LIBRARY", "/abs", true), None);
 }
 
 #[test]
@@ -4642,12 +4659,62 @@ fn a_sample_line_with_no_tab_panics() {
 fn a_nas_root_is_skipped_unset_and_refused_relative() {
     assert_eq!(nas_root(None), None);
     let dir = TempDir::new("match-nas-root");
+    std::fs::write(dir.join(MARKER), "").expect("write the marker");
     let abs = dir.to_string_lossy().into_owned();
     assert_eq!(nas_root(Some(abs.clone())), Some(PathBuf::from(abs)));
     let refused = std::panic::catch_unwind(|| nas_root(Some("media".to_owned())));
     let why = refused.expect_err("a relative root panics");
     let why = (why.downcast_ref::<String>()).map_or("", String::as_str);
     assert!(why.contains("TAIYAKU_MATCH_NAS_ROOT=media"), "{why}");
+}
+
+/// What `nas_root` panicked with for `root`, or `None` when it took it.
+fn nas_refusal(root: &Path) -> Option<String> {
+    let abs = root.to_string_lossy().into_owned();
+    let taken = std::panic::catch_unwind(|| nas_root(Some(abs.clone())));
+    (taken.err()).map(|why| why.downcast_ref::<String>().cloned().unwrap_or_default())
+}
+
+/// A root without the marker is refused before anything under it is read,
+/// and the same root with the marker is taken.
+#[test]
+fn nas_root_refuses_a_root_without_the_marker() {
+    let dir = TempDir::new("match-nas-unaliased");
+    let why = nas_refusal(&dir).expect("a root without the marker panics");
+    assert!(why.contains("TAIYAKU_MATCH_NAS_ROOT="), "{why}");
+    assert!(why.contains(MARKER), "{why}");
+    std::fs::write(dir.join(MARKER), "").expect("write the marker");
+    assert_eq!(nas_refusal(&dir), None);
+    let abs = dir.to_string_lossy().into_owned();
+    assert_eq!(nas_root(Some(abs.clone())), Some(PathBuf::from(abs)));
+}
+
+/// Only a file counts as the marker: a link at its name, which a library
+/// entry aliased to it would leave, and a directory there are both refused.
+#[test]
+fn nas_root_refuses_a_marker_that_is_not_a_file() {
+    let linked = TempDir::new("match-nas-marker-link");
+    std::fs::write(linked.join("Ab"), "").expect("write the link's target");
+    std::os::unix::fs::symlink(linked.join("Ab"), linked.join(MARKER)).expect("link the marker");
+    let why = nas_refusal(&linked).expect("a link to a file at the marker's name panics");
+    assert!(why.contains(MARKER), "{why}");
+    let dir = TempDir::new("match-nas-marker-dir");
+    std::fs::create_dir(dir.join(MARKER)).expect("make a directory at the marker's name");
+    let why = nas_refusal(&dir).expect("a directory at the marker's name panics");
+    assert!(why.contains(MARKER), "{why}");
+}
+
+/// The mount line names what the run reads: the first entry present under
+/// the root, past any missing, and the root itself when none is.
+#[test]
+fn first_present_skips_what_is_missing() {
+    let root = TempDir::new("match-first-present");
+    let entries = [("c", "gone"), ("c", "here")];
+    assert_eq!(first_present(&root, &entries), root.to_path_buf());
+    std::fs::write(root.join("here"), "").expect("write the present entry");
+    assert_eq!(first_present(&root, &entries), root.join("here"));
+    std::fs::write(root.join("gone"), "").expect("write the earlier entry");
+    assert_eq!(first_present(&root, &entries), root.join("gone"));
 }
 
 /// Four fifths is enough, and one entry short of it is not.

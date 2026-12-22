@@ -13,17 +13,33 @@
 //! tables are read and the decisions recorded in `docs/notes.md`, the section
 //! "Edition matching by content".
 //!
-//! - `TAIYAKU_MATCH_LIBRARY`: the library root the manifest's paths are under.
+//! - `TAIYAKU_MATCH_LIBRARY`: the alias view of the library the manifest's
+//!   paths are under.
 //! - `TAIYAKU_MATCH_EVIDENCE`: the directory the runs write their files into.
-//! - `TAIYAKU_MATCH_NAS_ROOT`: the read-only root `nas_timing` reads, alone.
+//! - `TAIYAKU_MATCH_NAS_ROOT`: the alias view of the read-only library
+//!   `nas_timing` reads, alone.
 //!
 //! Unset skips. Set to anything but an absolute path to a directory panics,
 //! because cargo runs these tests from `crates/taiyaku-cli/`, where a relative
-//! path finds nothing and the run would pass having measured nothing. Each
-//! gated test runs alone, in release:
+//! path finds nothing and the run would pass having measured nothing.
+//!
+//! Each library root (`TAIYAKU_MATCH_LIBRARY`, `TAIYAKU_MATCH_NAS_ROOT`, and
+//! `TAIYAKU_O340_LIBRARY` in `volume_test`) is an alias view: the committed
+//! paths use aliases for some names, and a library keeps its own names. A
+//! root with no file `.taiyaku-alias-view` at its top panics: a link or a
+//! directory at that name does not count.
+//! `alias_view::build_alias_view` builds a view from three variables, each an
+//! absolute path:
+//!
+//! - `TAIYAKU_ALIAS_MAP`: the alias map, a file.
+//! - `TAIYAKU_ALIAS_SOURCE`: the library to view, a directory.
+//! - `TAIYAKU_ALIAS_VIEW`: where to make the view, a path that does not exist
+//!   yet, outside the library.
+//!
+//! Each gated test runs alone, in release:
 //!
 //! ```sh
-//! TAIYAKU_MATCH_LIBRARY=/abs/library TAIYAKU_MATCH_EVIDENCE=/abs/evidence \
+//! TAIYAKU_MATCH_LIBRARY=/abs/view TAIYAKU_MATCH_EVIDENCE=/abs/evidence \
 //!   cargo test --release -p taiyaku-cli match_experiment::<test> -- --exact --nocapture
 //! ```
 //!
@@ -39,17 +55,19 @@
 //!
 //! ```sh
 //! EV=/abs/evidence
-//! TAIYAKU_MATCH_LIBRARY=/abs/library TAIYAKU_MATCH_EVIDENCE=$EV RAYON_NUM_THREADS=16 \
+//! TAIYAKU_MATCH_LIBRARY=/abs/view TAIYAKU_MATCH_EVIDENCE=$EV RAYON_NUM_THREADS=16 \
 //!   cargo test --release -p taiyaku-cli match_experiment::fingerprint_and_lookup \
 //!   -- --exact --nocapture >| $EV/logs/fingerprint-cargo.log 2>&1
 //! echo "exit=$?" >> $EV/logs/fingerprint-cargo.log
 //! ```
 //!
-//! `nas_timing` writes no file. It reads the compiled-in sample under its
-//! root, and `/proc`, and its output is the evidence, so its test binary can
-//! run in a container that mounts nothing but the library. Its stamp names
-//! the commit only where git and the source are at hand, and elsewhere reads
-//! `HEAD unknown`.
+//! `nas_timing` writes no file: its output is the evidence. It reads the
+//! compiled-in sample under its root, and `/proc`, so its test binary can
+//! run in a container that mounts just two things: the view, and the library
+//! at the path the view's links name. Its mount line names the filesystem
+//! that the first sample entry present resolves to, not the view's; when no
+//! entry is present, it names the root's. Its stamp names the commit only
+//! where git and the source are at hand, and reads `HEAD unknown` elsewhere.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +76,7 @@ use taiyaku_core::PageHash;
 
 use crate::fingerprint::variant::Variant;
 
+mod alias_view;
 mod chapter_test;
 mod features;
 mod held_out;
@@ -80,9 +99,10 @@ struct Material {
 /// The two roots, or `None` when `TAIYAKU_MATCH_LIBRARY` is unset.
 ///
 /// Unset is an absence and skips; set-but-unusable is a mistake and panics,
-/// as `corpus::corpus` rules. The evidence directory is checked whenever it
-/// is set, and required once the library is, since a run that writes nowhere
-/// has measured nothing anyone can read.
+/// as `corpus::corpus` rules, and so does a library that is not an alias
+/// view. The evidence directory is checked whenever it is set, and required
+/// once the library is, since a run that writes nowhere has measured nothing
+/// anyone can read.
 fn material() -> Option<Material> {
     let evidence = std::env::var("TAIYAKU_MATCH_EVIDENCE").ok();
     if let Some(value) = &evidence {
@@ -90,6 +110,7 @@ fn material() -> Option<Material> {
     }
     let library = std::env::var("TAIYAKU_MATCH_LIBRARY").ok()?;
     refuse_unusable("TAIYAKU_MATCH_LIBRARY", &library);
+    refuse_unaliased("TAIYAKU_MATCH_LIBRARY", &library);
     let Some(evidence) = evidence else {
         panic!(
             "TAIYAKU_MATCH_LIBRARY is set but TAIYAKU_MATCH_EVIDENCE is not: \
@@ -120,6 +141,32 @@ fn unusable(var: &str, value: &str, is_dir: bool) -> Option<String> {
         "{var}={value} is not an absolute path to an existing directory. cargo runs \
          each package's tests from that package's own directory, so a relative path \
          resolves under crates/taiyaku-cli/ and finds nothing. Pass an absolute path."
+    ))
+}
+
+/// Panics unless `value` holds the marker as a file. `symlink_metadata`, so
+/// a link does not count: a library entry whose alias is the marker's name
+/// is a link or a directory at the view's root, and the build that met it
+/// wrote no marker.
+fn refuse_unaliased(var: &str, value: &str) {
+    let marker = std::fs::symlink_metadata(Path::new(value).join(alias_view::MARKER));
+    if let Some(why) = unaliased(var, value, marker.is_ok_and(|m| m.is_file())) {
+        panic!("{why}");
+    }
+}
+
+/// Why `value` cannot be read for `var` as an alias view, or `None` when
+/// it can.
+fn unaliased(var: &str, value: &str, has_marker: bool) -> Option<String> {
+    if has_marker {
+        return None;
+    }
+    Some(format!(
+        "{var}={value} has no file {} at its root, so it is not an alias view. The committed \
+         paths use aliases for some names, and a library keeps its own names, so \
+         a run reading it directly would miss them. Build a view with \
+         alias_view::build_alias_view and pass the view's path.",
+        alias_view::MARKER
     ))
 }
 
@@ -587,10 +634,11 @@ fn sample(text: &str) -> Vec<(&str, &str)> {
 }
 
 /// `TAIYAKU_MATCH_NAS_ROOT`'s value as the root to read, `None` when unset;
-/// set but unusable panics, as `material` rules.
+/// set but unusable, or not an alias view, panics, as `material` rules.
 fn nas_root(value: Option<String>) -> Option<PathBuf> {
     let root = value?;
     refuse_unusable("TAIYAKU_MATCH_NAS_ROOT", &root);
+    refuse_unaliased("TAIYAKU_MATCH_NAS_ROOT", &root);
     Some(PathBuf::from(root))
 }
 
@@ -652,12 +700,12 @@ fn loadavg() -> String {
 }
 
 /// What the run's figures depend on: the cores and threads, the load, and
-/// the mount the root is on, which on the NAS must be read-only.
-fn header(root: &Path) -> String {
+/// the mount `path` resolves to, which on the NAS must be read-only.
+fn header(path: &Path) -> String {
     let parallelism = (std::thread::available_parallelism())
         .map_or_else(|e| format!("unknown ({e})"), |n| n.to_string());
     let proc = |name: &str| std::fs::read_to_string(name).unwrap_or_default();
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mounts = proc("/proc/mounts");
     let mount = mount_of(&mounts, &canonical);
     format!(
@@ -753,6 +801,17 @@ fn kernel_lines(queries: usize, stored: usize) -> String {
     )
 }
 
+/// The first of `entries` present under `root`, or `root` when none is: a
+/// view's root is a directory of links, which can sit on another filesystem
+/// than the library they reach, so the mount the run reads from is an
+/// entry's.
+fn first_present(root: &Path, entries: &[(&str, &str)]) -> PathBuf {
+    (entries.iter())
+        .map(|&(_, path)| root.join(path))
+        .find(|full| full.exists())
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
 /// Times the NAS sample under `TAIYAKU_MATCH_NAS_ROOT`, then the vote
 /// kernel, for the extrapolation `docs/notes.md` registers under "The cost
 /// on the NAS".
@@ -763,7 +822,8 @@ fn nas_timing() {
         return;
     };
     let entries = sample(SAMPLE);
-    println!("{}\n{}", stamp("nas_timing"), header(&root));
+    let read = first_present(&root, &entries);
+    println!("{}\n{}", stamp("nas_timing"), header(&read));
     let done = time_sample(&root, &entries, &mut |line| println!("{line}"));
     println!("{}", kernel_lines(KERNEL_QUERIES, KERNEL_STORED));
     let total = entries.len();

@@ -17,7 +17,7 @@ use taiyaku_core::Direction;
 use taiyaku_serve::fingerprint::{self, PagePrint};
 use taiyaku_serve::volume_match::{self, Scored, Slots};
 
-use super::super::{put, stamp};
+use super::super::{put, refuse_unaliased, stamp};
 use super::bar::read_frozen;
 use super::members::{TestMember, all_pairs, committed};
 use super::run::{PairRow, read_scores};
@@ -281,6 +281,7 @@ fn summary_text(
 #[ignore = "reads every O340 member from the local test library; run by hand"]
 fn the_server_scorer_gives_every_o340_pair_its_score() {
     let library = path_in("TAIYAKU_O340_LIBRARY", Path::is_dir);
+    refuse_unaliased("TAIYAKU_O340_LIBRARY", &library.to_string_lossy());
     let scores = path_in("TAIYAKU_O340_SCORES", Path::is_file);
     let out = path_in("TAIYAKU_O340_OUT", Path::is_dir);
     let text =
