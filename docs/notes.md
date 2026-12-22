@@ -45414,3 +45414,48 @@ Read on 2026-12-22 at 21:51Z from the live store, read-only, after the scans of 
 - **Separate runs (O962).** Leaving the 28 issues out and dropping leading numbers, 37 titles stand in more than one directory. Five repeat a volume number across directories: Fantastic Four (volume 1 in five), Captain America, Uncanny X-Men, X-Force, and X-Treme X-Men, where the 2001 run's omnibus and the 2013 run's first book both read volume 1. The other 32, 180 books, repeat none. The largest is `Thor Epic Collection`, 22 books in 6 directories.
 - **A capital `Vol` (O940).** `Comics/Collected/Invincible` holds `Invincible v01`, `v02` and on beside `Invincible Universe Vol 1 TPB (2013)` and `Vol 2 TPB (2014)`. The two take the directory's series and are shown as volumes 1 and 2, with `v01` and `v02` their spares.
 - **Ways to read the series, tried on the names.** Books hidden by a shared series and volume, counted from the stored volumes and a model of seeded rule 4 and O89's step. The model gives the stored series for all 855 books that have a volume; no derive was run. As stored, 41 are hidden. With the leading number dropped from the file's name alone, 51. With it dropped from the directory's name too, 37, or 30 if numbers such as `01.05 ` go as well; at 30 Fantastic Four hides none, but 12 of the 37 titles above are split, among them `X-Men Gold` and `Wolverine - Old Man Logan`, which repeat no volume. With the directory as the series, 83. With the number dropped and each directory kept apart, 27, of which 25 are issues and 2 are Invincible; that would split the 32 titles above and the 2019 Uncanny X-Men run, whose v01 stands in one directory and v02 and v03 in another.
+
+## iOS tests on a busy Mac: one at a time (O959, 2026-12-22)
+
+The iOS job runs on a Mac that also builds and tests for other work. Five of
+its runs from 2026-12-20 to 2026-12-22 (UTC-8) had failing tests, all of them in
+`AppUITests`. #544 changed no iOS file, yet its run on `main` failed 11 tests
+and started 13 minutes after #543's, in which none failed. The target took 47
+to 89 s in the jobs that passed and 111 to 361 s in the four of those five runs
+that finished it.
+
+By default `swift test` starts every test of a target that no `.serialized`
+suite holds back: 351 of `AppUITests`' 855 were under way at once. Most of them
+are on the main actor. Each test's clocks run while it queues there: a suite's
+`.timeLimit` of one or two minutes, a stub that holds its answer for 5 or 10 s,
+and the 12 s after which `TaiyakuClient` and `OPDSAdapter` give up on a
+metadata request. Longer waits in the tests would leave that last one.
+
+Measured on that Mac, a 12-core one, with `TAIYAKU_SKIP_LOOPBACK_TESTS=1` as
+in CI. "Slowed" is `taskpolicy -b`, which holds a process to background
+priority; load is the one-minute average before and after.
+
+| Run | Load | Result |
+|---|---|---|
+| Default, `AppUITests` | 251 to 106 | passed in 101 s |
+| `--no-parallel`, `AppUITests` | 295 to 251 | passed in 97 s |
+| `--no-parallel`, whole package | 432 to 512 | passed, 1,514 tests with the skipped ones, `AppUITests` in 179 s |
+| Default, `AppUITests`, slowed | 98 to 259 | 7 tests failed; stopped after 9.5 minutes |
+| Default, `AppUITests`, slowed, again | 32 to 27 | 17 tests failed; stopped after 7 minutes |
+| `--no-parallel`, 13 suites with those 17 tests among them, slowed | 22 at the start | passed, 266 tests with the skipped ones, in 228 s |
+
+The 7 are among the 17, and all 17 passed in the last run. That run held 13
+suites and each slowed default run held the whole target, so they differ by more
+than the flag. A slowed `--no-parallel` run of all of `AppUITests` was stopped
+after 9 minutes with 138 passes logged and none failed. Its log had gained
+nothing for the last six; by the order of an earlier run it was probably in the
+randomized sequences below. So the whole target has not been seen to finish
+slowed.
+
+On a loaded Mac (106 to 295), one at a time took no longer than the default. A
+quiet Mac was not measured. One test, `CheckedPositionSaveProbeTests`' randomized
+sequences, lasts as long as the default run does, and takes 26 s of the 97 on
+its own.
+
+This does not help a job that runs out of its 25 minutes, as at least three did
+in those three days (runs 6680, 6796 and 6819, whose logs say so).

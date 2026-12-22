@@ -69,8 +69,12 @@ jobs:
           # state inside a writable temp directory.
           SPM_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/taiyaku-spm.XXXXXX")"
           trap 'rm -rf "${SPM_DIR:?}"' EXIT
+          # One test at a time: started together, the tests queue for the main
+          # actor, and on a busy Mac their time limits and held answers can run
+          # out before their turn comes (docs/ci.md).
           swift test \
             --package-path clients/ios/Packages/TaiyakuKit \
+            --no-parallel \
             --disable-sandbox \
             --cache-path "${SPM_DIR}/cache" \
             --config-path "${SPM_DIR}/config" \

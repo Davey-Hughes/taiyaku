@@ -46,7 +46,7 @@ Leave behavior platform-specific (no contract) when platforms intentionally dive
 ## How each platform loads contracts
 
 - **Web (`web/tests/contracts.test.ts`, and `web/tests/libraryArrangement.contract.test.ts` for `library-arrangement.json`):** reads `../../docs/contracts/<name>.json` via `node:fs` + `fileURLToPath(new URL(..., import.meta.url))` in the `node` Vitest project (`pnpm --dir web exec vitest run --project node tests/contracts.test.ts`).
-- **iOS (`clients/ios/Packages/TaiyakuKit/Tests/`):** locates `docs/contracts/<name>.json` by walking parents from `#filePath` and fails loudly via `#require` if missing (`swift test --package-path clients/ios/Packages/TaiyakuKit`).
+- **iOS (`clients/ios/Packages/TaiyakuKit/Tests/`):** locates `docs/contracts/<name>.json` by walking parents from `#filePath` and fails loudly via `#require` if missing (`swift test --no-parallel --package-path clients/ios/Packages/TaiyakuKit`).
 - **Rust (`crates/`):** embeds the JSON at compile time with `include_str!(".../docs/contracts/<name>.json")` (`cargo test`).
 
 ## Changing a contract
