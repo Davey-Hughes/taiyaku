@@ -10,11 +10,11 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, ToSql};
-use taiyaku_core::{Direction, Edition, Member, MemberPage, Narrowed, SlotOf};
+use taiyaku_core::{Direction, Edition, FromFull, Member, MemberPage, Narrowed, SlotOf};
 use taiyaku_read::Format;
 
 use crate::account::Access;
-use crate::browse::{MEMBER_SCAN, holes, member_under, prepare};
+use crate::browse::{MEMBER_SCAN, Place, holes, member_under, prepare};
 use crate::state::{AtColumns, at_from_columns};
 use crate::{EndObservation, Position};
 
@@ -30,12 +30,16 @@ struct Members {
     members: Vec<Member>,
     visible: Vec<bool>,
     formats: Vec<Option<Format>>,
+    block_starts: Vec<Option<Vec<u8>>>,
 }
 
 struct Layout {
     edition: Edition,
     visible: Vec<bool>,
     formats: Vec<Option<Format>>,
+    /// Each member's stored block offsets, as a scan encodes them; all `None`
+    /// unless [`layouts_of`] was asked for them.
+    block_starts: Vec<Option<Vec<u8>>>,
     reading: Direction,
 }
 
@@ -57,7 +61,7 @@ pub fn last_slots(
     account: &Access,
     editions: &[Asked],
 ) -> Result<HashMap<Asked, u32>, String> {
-    Ok(layouts_of(conn, account, editions)?
+    Ok(layouts_of(conn, account, editions, false)?
         .into_iter()
         .filter_map(|(asked, layout)| {
             end_of(&layout.edition, &layout.visible, layout.reading).map(|end| (asked, end))
@@ -65,15 +69,19 @@ pub fn last_slots(
         .collect())
 }
 
+/// Each asked edition's layout as `account` sees it; its members' block
+/// offsets are read only `with_offsets`, since only a place needs them and
+/// a book's run to four bytes a block.
 fn layouts_of(
     conn: &Connection,
     account: &Access,
     editions: &[Asked],
+    with_offsets: bool,
 ) -> Result<HashMap<Asked, Layout>, String> {
     if editions.is_empty() {
         return Ok(HashMap::new());
     }
-    let members = members_of(conn, account, editions)?;
+    let members = members_of(conn, account, editions, with_offsets)?;
     let mut spreads = spreads_of(conn, editions)?;
     let readings = readings_of(conn, editions)?;
 
@@ -95,6 +103,7 @@ fn layouts_of(
                 edition,
                 visible: members.visible,
                 formats: members.formats,
+                block_starts: members.block_starts,
                 reading,
             },
         );
@@ -135,13 +144,19 @@ fn members_of(
     conn: &Connection,
     account: &Access,
     editions: &[Asked],
+    with_offsets: bool,
 ) -> Result<HashMap<Asked, Members>, String> {
     // `1` and the clause's leading ` AND …` make the flag; the clause's holes
     // come first in the text, so the grant's directories are bound first.
     let seen = account.grant_clause(|holes| member_under("m", holes));
+    let offsets = if with_offsets {
+        "m.block_starts"
+    } else {
+        "NULL"
+    };
     let sql = format!(
         "SELECT e.work_id, e.key, m.path, m.sha256, m.pages, 1{seen},
-                se.format, se.pages, se.sha256, se.held_sha256
+                se.format, se.pages, se.sha256, se.held_sha256, {offsets}
            FROM edition e
            JOIN member m ON m.edition_id = e.id
            {MEMBER_SCAN}
@@ -183,17 +198,19 @@ fn members_of(
                 member,
                 row.get::<_, bool>(5)?,
                 format,
+                row.get::<_, Option<Vec<u8>>>(10)?,
             ))
         })
         .map_err(|e| format!("listing the edition ends' members: {e}"))?;
     let mut out: HashMap<Asked, Members> = HashMap::new();
     for row in rows {
-        let (asked, member, seen, format) =
+        let (asked, member, seen, format, block_starts) =
             row.map_err(|e| format!("reading the edition ends' members: {e}"))?;
         let members = out.entry(asked).or_default();
         members.members.push(member);
         members.visible.push(seen);
         members.formats.push(format);
+        members.block_starts.push(block_starts);
     }
     Ok(out)
 }
@@ -264,6 +281,9 @@ pub(crate) struct Newest {
     pub edition: String,
     at: Option<MemberPage>,
     end: Option<EndObservation>,
+    /// The slot the position was saved on, in the whole edition's numbering:
+    /// where it stands when its anchor finds no page (`state::resolve_position`).
+    slot: i64,
     /// When the reader last read the work, in any edition: the greatest
     /// `datetime(updated)` over its positions, so a document's `…T…Z` and
     /// SQLite's `… …` compare as times.
@@ -296,6 +316,7 @@ fn newest_from_row(
         .ok()
         .flatten(),
         end: EndObservation::from_column(row, at_start + 4)?,
+        slot: row.get(at_start + 5)?,
     })
 }
 
@@ -318,7 +339,7 @@ pub(crate) fn newest_positions(
         conn,
         "SELECT p.work_id, p.edition,
                 MAX(datetime(p.updated)) OVER (PARTITION BY p.work_id),
-                p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation
+                p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation, p.slot
            FROM progress p
           WHERE p.user_id = ?
           ORDER BY p.work_id, p.updated DESC, p.edition",
@@ -364,7 +385,7 @@ pub(crate) fn newest_positions_for(
     let mut stmt = prepare(
         conn,
         "SELECT p.work_id, p.edition,
-                p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation
+                p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation, p.slot
            FROM progress p
           WHERE p.user_id = ? AND p.work_id IN (SELECT value FROM json_each(?))
           ORDER BY p.work_id, p.updated DESC, p.edition",
@@ -406,7 +427,7 @@ pub(crate) fn finished(
         .collect();
     let mut done = HashSet::new();
     for batch in asked.chunks(crate::browse::MARK_BATCH) {
-        for ((work, _), layout) in layouts_of(conn, account, batch)? {
+        for ((work, _), layout) in layouts_of(conn, account, batch, false)? {
             let position = &newest[&work];
             if position
                 .end
@@ -418,6 +439,145 @@ pub(crate) fn finished(
         }
     }
     Ok(done)
+}
+
+/// Where the reader's newest position on each of `works` stands, as the
+/// reader shows it in that position's edition (O132); a work with no position,
+/// or whose place [`place_in`] cannot give, has no entry. The caller passes
+/// only works it has not found finished, as [`part_read`] picks them.
+///
+/// **The account's grant, never a listing's `library`,** as [`last_slots`]:
+/// the reader counts its pages in the edition as the account sees it. Batched
+/// by [`crate::browse::MARK_BATCH`] as [`finished`] is, so a listing's cost
+/// does not grow with its works (O85).
+///
+/// # Errors
+///
+/// Returns an error if a layout cannot be read.
+pub(crate) fn places(
+    conn: &Connection,
+    account: &Access,
+    newest: &HashMap<i64, Newest>,
+    works: &[i64],
+) -> Result<HashMap<i64, Place>, String> {
+    let asked: Vec<Asked> = works
+        .iter()
+        .filter_map(|work| Some((*work, newest.get(work)?.edition.clone())))
+        .collect();
+    let mut out = HashMap::new();
+    for batch in asked.chunks(crate::browse::MARK_BATCH) {
+        for ((work, _), layout) in layouts_of(conn, account, batch, true)? {
+            if let Some(place) = place_in(&layout, &newest[&work]) {
+                out.insert(work, place);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The works among `works` not in `done`: those [`places`] is asked about.
+pub(crate) fn part_read<'a>(
+    works: impl IntoIterator<Item = &'a i64>,
+    done: &HashSet<i64>,
+) -> Vec<i64> {
+    works
+        .into_iter()
+        .copied()
+        .filter(|work| !done.contains(work))
+        .collect()
+}
+
+/// `position`'s place in `layout` as the account sees it: `None` where its
+/// slot is in a member the account does not see or past the edition, and
+/// where the account's edition is neither all paged members nor the one book
+/// the reader opens as text, so a book is never measured as pages.
+fn place_in(layout: &Layout, position: &Newest) -> Option<Place> {
+    let reading = layout.reading;
+    let full = crate::state::resolve_position(
+        Some((&layout.edition, reading)),
+        u32::try_from(position.slot).ok()?,
+        position.at.as_ref(),
+    );
+    let narrowed;
+    let (edition, slot) = if layout.visible.iter().all(|&seen| seen) {
+        (&layout.edition, full)
+    } else {
+        narrowed = Narrowed::new(&layout.edition, &layout.visible)?;
+        let FromFull::Visible(slot) = narrowed.slot_from_full(full, reading) else {
+            return None;
+        };
+        (narrowed.edition(), slot)
+    };
+    if visible_formats(layout)
+        .all(|format| format.is_some_and(|format| Format::PAGED.contains(&format)))
+    {
+        comic_place(edition, slot, reading)
+    } else if visible_formats(layout).eq([Some(Format::EpubReflow)]) && edition.spreads.is_empty() {
+        // The reader opens an edition as a book only when it is one member,
+        // as `epub_revision` asks of a book's end.
+        book_place(layout, slot)
+    } else {
+        None
+    }
+}
+
+/// The page `slot` shows and how far through it is, as `readouts.ts` reads
+/// them: `slotAt(slot).page + 1`, and `slot + 1` over the slot count, so a
+/// spread's halves show one page and count as two slots.
+fn comic_place(edition: &Edition, slot: u32, reading: Direction) -> Option<Place> {
+    let slots = edition.slots(reading);
+    let page = slots.get(slot as usize)?.page;
+    let total = u32::try_from(slots.len()).ok()?;
+    Some(Place {
+        page: page + 1,
+        percent: whole_percent(f64::from(slot + 1), f64::from(total)),
+    })
+}
+
+/// Block `block`'s place in the one visible member's book, as `book.ts`'s
+/// `through` measures it: the text before the block over the whole text, in
+/// UTF-16 units. A member with no stored offsets, or offsets that do not run
+/// up from 0, gives no place, so the share is never past 100 %. The block
+/// count is the offsets' own, never the member's: the two disagree while a
+/// directory waits for its recount, and a block at or past the offsets' end
+/// has no place rather than one clamped to the end.
+fn book_place(layout: &Layout, block: u32) -> Option<Place> {
+    let stored = layout
+        .block_starts
+        .iter()
+        .zip(&layout.visible)
+        .find_map(|(stored, &seen)| seen.then_some(stored))?;
+    let starts = crate::scan::decode_block_starts(stored.as_deref()?)?;
+    if starts[0] != 0 || !starts.windows(2).all(|pair| pair[0] <= pair[1]) {
+        return None;
+    }
+    let blocks = starts.len() - 1;
+    let index = block as usize;
+    if index >= blocks {
+        return None;
+    }
+    let length = starts[blocks];
+    Some(Place {
+        page: block + 1,
+        // `through` answers 0 for a book with no text.
+        percent: if length == 0 {
+            0
+        } else {
+            whole_percent(f64::from(starts[index]), f64::from(length))
+        },
+    })
+}
+
+/// `part` over `whole` as a whole percent, in the order and with the
+/// rounding the web's `Math.round((part / whole) * 100)` uses, which agree
+/// with Rust's for a share that is never negative.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "part is at most whole, so the figure is 0 to 100"
+)]
+fn whole_percent(part: f64, whole: f64) -> u8 {
+    ((part / whole) * 100.0).round() as u8
 }
 
 /// Whether a live observation matches the current end and the anchor this
@@ -435,7 +595,7 @@ pub fn accepts_observation(
     end: &EndObservation,
 ) -> Result<bool, String> {
     let asked = (work, key.to_owned());
-    let layouts = layouts_of(conn, account, std::slice::from_ref(&asked))?;
+    let layouts = layouts_of(conn, account, std::slice::from_ref(&asked), false)?;
     Ok(layouts.get(&asked).is_some_and(|layout| {
         approves(layout, saved, end)
             && match end {
@@ -472,7 +632,7 @@ pub fn epub_revisions<S: std::hash::BuildHasher>(
     keys: &HashSet<String, S>,
 ) -> Result<HashMap<String, String>, String> {
     let asked: Vec<_> = keys.iter().map(|key| (work, key.clone())).collect();
-    Ok(layouts_of(conn, account, &asked)?
+    Ok(layouts_of(conn, account, &asked, false)?
         .into_iter()
         .filter_map(|((_, key), layout)| Some((key, epub_revision(&layout)?)))
         .collect())
@@ -490,7 +650,7 @@ pub(crate) fn retain_current_observations(
         .filter(|position| position.end.is_some())
         .map(|position| (work, position.edition.clone()))
         .collect::<Vec<_>>();
-    let layouts = layouts_of(conn, account, &asked)?;
+    let layouts = layouts_of(conn, account, &asked, false)?;
     for position in positions {
         if position.end.as_ref().is_some_and(|end| {
             !layouts
@@ -558,19 +718,17 @@ pub(crate) fn mark_resumes(
     let mut layouts = HashMap::new();
     // The work batch can hold more than one edition per work.
     for batch in editions.chunks(crate::browse::MARK_BATCH) {
-        layouts.extend(
-            layouts_of(conn, account, batch)?
-                .into_iter()
-                .filter(|(_, layout)| {
-                    layout.visible.iter().all(|&seen| seen)
-                        || layout
-                            .edition
-                            .members
-                            .iter()
-                            .zip(&layout.visible)
-                            .any(|(member, &seen)| seen && member.pages > 0)
-                }),
-        );
+        layouts.extend(layouts_of(conn, account, batch, false)?.into_iter().filter(
+            |(_, layout)| {
+                layout.visible.iter().all(|&seen| seen)
+                    || layout
+                        .edition
+                        .members
+                        .iter()
+                        .zip(&layout.visible)
+                        .any(|(member, &seen)| seen && member.pages > 0)
+            },
+        ));
     }
     let wanted = holes(works.len());
     let sql = format!(
@@ -651,7 +809,7 @@ pub(crate) fn manual_ends(
     account: &Access,
     editions: &[Asked],
 ) -> Result<HashMap<Asked, ManualEnd>, String> {
-    Ok(layouts_of(conn, account, editions)?
+    Ok(layouts_of(conn, account, editions, false)?
         .into_iter()
         .filter_map(|(asked, layout)| {
             let slot = end_of(&layout.edition, &layout.visible, layout.reading)?;

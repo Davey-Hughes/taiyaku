@@ -16737,7 +16737,10 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP INDEX work_between_address;
+        "DROP INDEX scan_entry_by_block_starts;
+         ALTER TABLE member DROP COLUMN block_starts;
+         ALTER TABLE scan_entry DROP COLUMN block_starts;
+         DROP INDEX work_between_address;
          ALTER TABLE work DROP COLUMN between_end;
          ALTER TABLE work DROP COLUMN between_extra;
          ALTER TABLE work DROP COLUMN between_order;
@@ -22773,3 +22776,39 @@ fn a_failed_write_of_a_book_in_no_series_names_its_file() {
 
 #[path = "between_tests.rs"]
 mod between_tests;
+
+/// The offsets refresh runs on every derive, so its digest lookup must be a
+/// seek: a scan of `scan_entry` per member would grow with the square of the
+/// library. Nor may it build a temporary table: that copies every book's
+/// offsets on a derive with nothing owed.
+#[test]
+fn the_block_offsets_refresh_looks_each_digest_up_by_index() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (read, write) = super::block_starts_statements();
+    for sql in [read, write] {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plans");
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get(3))
+            .expect("reads the plan")
+            .collect::<Result<_, _>>()
+            .expect("plan rows");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX scan_entry_by_block_starts")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.split_whitespace().take(2).eq(["SCAN", "e"])),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("MATERIALIZE")),
+            "{plan:?}"
+        );
+    }
+}

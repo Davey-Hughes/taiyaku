@@ -49,6 +49,8 @@ pub fn search(
         results.series = series_cards(conn, &listed, access, user_id, Some(&ids), Some(&done))?;
         if !hits.unfiled.is_empty() {
             let unfiled_ids = encode_ids(hits.unfiled.keys())?;
+            let part_read = crate::finished::part_read(hits.unfiled.keys(), &done);
+            let places = crate::finished::places(conn, access, &newest, &part_read)?;
             results.unfiled = unfiled_cards(
                 conn,
                 &listed,
@@ -58,6 +60,7 @@ pub fn search(
                 Some(KnownPositions {
                     newest: &newest,
                     done: &done,
+                    places: &places,
                 }),
             )?;
         }

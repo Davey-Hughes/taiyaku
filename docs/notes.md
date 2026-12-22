@@ -44290,3 +44290,79 @@ measuring each pair on the device costs. The design is
   failures are all in files this branch does not touch.
 - **Not measured:** the built reader in Firefox and WebKit, over a real
   network, and on an iPad.
+
+## Reading progress on covers against a copy of a real library (O132, 2026-12-21)
+
+The branch was built as the image is (the web app and the server-rendered
+first paint) and run against a copy of a real library, with the copy's files
+read-only to the server. Every position was made in the web reader, and each
+card was read against what the reader showed for the same position.
+
+### The reader's figures against the card's
+
+| Work | Reader | Card | Match |
+| --- | --- | --- | --- |
+| *Chainsaw Man - Digital Colored Comics* Vol. 2, a right-to-left comic of 192 files, 197 slots, five joined spreads, on the first half of a spread at page 23 | slot 24 / 197, 12% | "Vol. 2 · page 23", 12% | yes |
+| the same at page 60 | slot 62 / 197, 31% | "Vol. 2 · page 60", 31% | yes |
+| the same on the spread at page 10 | slot 10 / 197, 5% | "Vol. 2 · page 10", 5% | yes |
+| *Crime and Punishment* (EPUB), at 50% and then after eight page-downs | 49.99% then 51.08% | "50%" then "51%" (the grid tile says "51% read") | yes |
+| *Tongari Boushi no Atelier*'s 14-chapter entry as a narrowed account, read into the second chapter shown | slot 90 / 344, page 85, 26% | "page 85", 26% | yes |
+| the same position after the narrowed edition shrank to 5 chapters | slot 32 / 142, page 30, 23% | "page 30", 23% | yes |
+
+- **A volume marked unread after a finished one.** With Vol. 1 marked read and
+  Vol. 2 at page 60, marking Vol. 2 unread left it in Continue as "Vol. 2 · Up
+  next" with no line, and its series tile said "11 volumes · 1 read".
+- **The recount.** A copy scanned by the base commit held its 36 EPUBs as
+  `epub-reflow:v1`, with no offsets column. The branch's scan migrated the copy
+  and recounted all 36 as `epub-reflow:v2` with offsets set on 36 of 36, and
+  those offsets were equal, byte for byte, to a fresh count on a second copy.
+- **The strip's settings.** Covers drew the strip with no lines and an empty
+  caption line, Off removed it, and Progress drew the words and lines; the
+  cards were 281 px tall under Covers and under Progress. With Reading progress
+  off the grid drew no line and the series tile said "11 volumes".
+- **Both themes.** In Paper and in Ink the line showed on a comic's and a book's
+  cover; the 1 px edge kept the accent apart from a book cover whose foot is red.
+
+### The defect it found
+
+On a full page load, with the server-rendered first paint on, every part-read
+line filled its whole cover until the next in-app navigation. The server's
+content security policy has no `'unsafe-inline'` in `style-src`, so the browser
+dropped the `style="--read:31%"` attribute, and `.read-line::before`'s
+`max(4px, var(--read))` with `--read` unset fills the box. Hydration does not
+re-apply an attribute whose value already matches. The jsdom tests passed
+because they pinned the attribute. The line now carries `data-read` and
+`library.css` has one rule per whole percent, as the cover-size slider has,
+and the first-page tests assert no `style` attribute. A full load and an in-app
+navigation then drew the same line, in both themes.
+
+### Not exercised
+
+- **A split edition.** Grants are per library and every multi-member edition in
+  the copy sits in one directory, so no account saw part of an edition. An
+  attempt to make one (a library on a nested directory, with exclude globs)
+  regrouped the chapters as single-chapter works and did not split the entry.
+  `place_follows_the_narrowed_edition` covers it.
+- **The second half of a spread.** The web reader always rests on a joined
+  spread's first slot, so no position it makes lands on the second.
+  `place_counts_a_spread_as_two_slots_right_to_left` covers it.
+
+### What the derive's offsets check cost
+
+`refresh_block_starts` asks `SELECT EXISTS` on every derive whether any member
+is owed its offsets. Its first form built the choice of each member's row as a
+materialized common table expression, which copies every book's offsets into a
+temporary table before `EXISTS` can stop. Measured with the sqlite3 3.54.0
+command-line shell on a synthetic store of 60,000 members, 10,000 of them books
+holding 20,000 bytes of offsets each (about 5,000 blocks), with the same index
+as `scan_entry_by_block_starts` and nothing owed:
+
+| Form | Run 1 | Run 2 |
+| --- | --- | --- |
+| `AS MATERIALIZED` | 1.33 s (0.96 s system) | 1.85 s (1.09 s system) |
+| no `MATERIALIZED` | 0.16 s | 0.15 s |
+
+The cost is linear in the books, so 1,000 books cost about a tenth of that. The
+check now runs without `MATERIALIZED`, and `the_block_offsets_refresh_looks_each_digest_up_by_index`
+fails on a plan step that materializes. Taking `MATERIALIZED` back in makes it
+fail on `MATERIALIZE chosen`.

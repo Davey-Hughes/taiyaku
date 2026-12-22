@@ -871,6 +871,38 @@
   font-size: var(--text-meta);
 }
 
+/* A Continue card's caption keeps a line, held when empty too, so no card is
+ * taller under Progress than under Covers (O132). With the place's words it
+ * is one line: where the volume's do not fit beside them they wrap out of
+ * view, the place being laid first (`order`) from the right (`row-reverse`)
+ * and the line packed left, so both read in order when they fit. Alone, the
+ * volume's words wrap as any caption does. Nothing is cut, as a cut number
+ * is worse than none, and the DOM keeps the reading order. */
+.continue .meta {
+  display: flex;
+  flex-flow: row-reverse wrap;
+  justify-content: flex-end;
+  min-height: 1lh;
+}
+
+.continue .meta:has(> .meta-place) {
+  height: 1lh;
+  overflow: hidden;
+}
+
+.continue .meta:has(> .meta-place) > .meta-volume {
+  white-space: pre;
+}
+
+.continue .meta-place {
+  order: -1;
+  white-space: nowrap;
+}
+
+.continue .meta-number {
+  white-space: nowrap;
+}
+
 /* "files missing — cannot be opened", wherever a tile or the series table says it. */
 .unreadable {
   color: var(--warning);
@@ -899,6 +931,339 @@
 .cover-box {
   position: relative;
   display: block;
+}
+
+/* How far a part-read volume is read (O132): a 2 px line inside the cover
+ * box, at its foot. Every cover is a 2:3 box whatever its image's shape, so
+ * the lines of a row lie at one height, and inside the box a line makes no
+ * card taller. The track, and a 1 px edge above it as a shadow, are the
+ * page's colour, which keeps the accent apart from a cover of its own
+ * colour. The fill is at least 4 px, so a volume just begun shows one. The
+ * corner's `i` or ↓ sits at least 4 px in, clear of the line's 3 px. */
+.read-line {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  box-shadow: 0 -1px 0 color-mix(in srgb, var(--bg) 80%, transparent);
+  --read: 0%;
+}
+
+.read-line::before {
+  content: "";
+  display: block;
+  width: max(4px, var(--read));
+  height: 100%;
+  background: var(--accent);
+}
+
+/* The share, one rule per whole percent, as the slider's cover sizes are:
+ * the server's content security policy has no 'unsafe-inline', so a style
+ * attribute on the first page is dropped and the line would draw full. */
+.read-line[data-read="0"] {
+  --read: 0%;
+}
+.read-line[data-read="1"] {
+  --read: 1%;
+}
+.read-line[data-read="2"] {
+  --read: 2%;
+}
+.read-line[data-read="3"] {
+  --read: 3%;
+}
+.read-line[data-read="4"] {
+  --read: 4%;
+}
+.read-line[data-read="5"] {
+  --read: 5%;
+}
+.read-line[data-read="6"] {
+  --read: 6%;
+}
+.read-line[data-read="7"] {
+  --read: 7%;
+}
+.read-line[data-read="8"] {
+  --read: 8%;
+}
+.read-line[data-read="9"] {
+  --read: 9%;
+}
+.read-line[data-read="10"] {
+  --read: 10%;
+}
+.read-line[data-read="11"] {
+  --read: 11%;
+}
+.read-line[data-read="12"] {
+  --read: 12%;
+}
+.read-line[data-read="13"] {
+  --read: 13%;
+}
+.read-line[data-read="14"] {
+  --read: 14%;
+}
+.read-line[data-read="15"] {
+  --read: 15%;
+}
+.read-line[data-read="16"] {
+  --read: 16%;
+}
+.read-line[data-read="17"] {
+  --read: 17%;
+}
+.read-line[data-read="18"] {
+  --read: 18%;
+}
+.read-line[data-read="19"] {
+  --read: 19%;
+}
+.read-line[data-read="20"] {
+  --read: 20%;
+}
+.read-line[data-read="21"] {
+  --read: 21%;
+}
+.read-line[data-read="22"] {
+  --read: 22%;
+}
+.read-line[data-read="23"] {
+  --read: 23%;
+}
+.read-line[data-read="24"] {
+  --read: 24%;
+}
+.read-line[data-read="25"] {
+  --read: 25%;
+}
+.read-line[data-read="26"] {
+  --read: 26%;
+}
+.read-line[data-read="27"] {
+  --read: 27%;
+}
+.read-line[data-read="28"] {
+  --read: 28%;
+}
+.read-line[data-read="29"] {
+  --read: 29%;
+}
+.read-line[data-read="30"] {
+  --read: 30%;
+}
+.read-line[data-read="31"] {
+  --read: 31%;
+}
+.read-line[data-read="32"] {
+  --read: 32%;
+}
+.read-line[data-read="33"] {
+  --read: 33%;
+}
+.read-line[data-read="34"] {
+  --read: 34%;
+}
+.read-line[data-read="35"] {
+  --read: 35%;
+}
+.read-line[data-read="36"] {
+  --read: 36%;
+}
+.read-line[data-read="37"] {
+  --read: 37%;
+}
+.read-line[data-read="38"] {
+  --read: 38%;
+}
+.read-line[data-read="39"] {
+  --read: 39%;
+}
+.read-line[data-read="40"] {
+  --read: 40%;
+}
+.read-line[data-read="41"] {
+  --read: 41%;
+}
+.read-line[data-read="42"] {
+  --read: 42%;
+}
+.read-line[data-read="43"] {
+  --read: 43%;
+}
+.read-line[data-read="44"] {
+  --read: 44%;
+}
+.read-line[data-read="45"] {
+  --read: 45%;
+}
+.read-line[data-read="46"] {
+  --read: 46%;
+}
+.read-line[data-read="47"] {
+  --read: 47%;
+}
+.read-line[data-read="48"] {
+  --read: 48%;
+}
+.read-line[data-read="49"] {
+  --read: 49%;
+}
+.read-line[data-read="50"] {
+  --read: 50%;
+}
+.read-line[data-read="51"] {
+  --read: 51%;
+}
+.read-line[data-read="52"] {
+  --read: 52%;
+}
+.read-line[data-read="53"] {
+  --read: 53%;
+}
+.read-line[data-read="54"] {
+  --read: 54%;
+}
+.read-line[data-read="55"] {
+  --read: 55%;
+}
+.read-line[data-read="56"] {
+  --read: 56%;
+}
+.read-line[data-read="57"] {
+  --read: 57%;
+}
+.read-line[data-read="58"] {
+  --read: 58%;
+}
+.read-line[data-read="59"] {
+  --read: 59%;
+}
+.read-line[data-read="60"] {
+  --read: 60%;
+}
+.read-line[data-read="61"] {
+  --read: 61%;
+}
+.read-line[data-read="62"] {
+  --read: 62%;
+}
+.read-line[data-read="63"] {
+  --read: 63%;
+}
+.read-line[data-read="64"] {
+  --read: 64%;
+}
+.read-line[data-read="65"] {
+  --read: 65%;
+}
+.read-line[data-read="66"] {
+  --read: 66%;
+}
+.read-line[data-read="67"] {
+  --read: 67%;
+}
+.read-line[data-read="68"] {
+  --read: 68%;
+}
+.read-line[data-read="69"] {
+  --read: 69%;
+}
+.read-line[data-read="70"] {
+  --read: 70%;
+}
+.read-line[data-read="71"] {
+  --read: 71%;
+}
+.read-line[data-read="72"] {
+  --read: 72%;
+}
+.read-line[data-read="73"] {
+  --read: 73%;
+}
+.read-line[data-read="74"] {
+  --read: 74%;
+}
+.read-line[data-read="75"] {
+  --read: 75%;
+}
+.read-line[data-read="76"] {
+  --read: 76%;
+}
+.read-line[data-read="77"] {
+  --read: 77%;
+}
+.read-line[data-read="78"] {
+  --read: 78%;
+}
+.read-line[data-read="79"] {
+  --read: 79%;
+}
+.read-line[data-read="80"] {
+  --read: 80%;
+}
+.read-line[data-read="81"] {
+  --read: 81%;
+}
+.read-line[data-read="82"] {
+  --read: 82%;
+}
+.read-line[data-read="83"] {
+  --read: 83%;
+}
+.read-line[data-read="84"] {
+  --read: 84%;
+}
+.read-line[data-read="85"] {
+  --read: 85%;
+}
+.read-line[data-read="86"] {
+  --read: 86%;
+}
+.read-line[data-read="87"] {
+  --read: 87%;
+}
+.read-line[data-read="88"] {
+  --read: 88%;
+}
+.read-line[data-read="89"] {
+  --read: 89%;
+}
+.read-line[data-read="90"] {
+  --read: 90%;
+}
+.read-line[data-read="91"] {
+  --read: 91%;
+}
+.read-line[data-read="92"] {
+  --read: 92%;
+}
+.read-line[data-read="93"] {
+  --read: 93%;
+}
+.read-line[data-read="94"] {
+  --read: 94%;
+}
+.read-line[data-read="95"] {
+  --read: 95%;
+}
+.read-line[data-read="96"] {
+  --read: 96%;
+}
+.read-line[data-read="97"] {
+  --read: 97%;
+}
+.read-line[data-read="98"] {
+  --read: 98%;
+}
+.read-line[data-read="99"] {
+  --read: 99%;
+}
+.read-line[data-read="100"] {
+  --read: 100%;
 }
 
 /* A series' cover as the top of a stack, two sheets' edges behind it. Drawn
@@ -1242,9 +1607,11 @@
 .continue > ul > li > .panel-open {
   position: absolute;
   top: 0;
-  right: 0.25rem;
+  /* At least 4 px in, so the control clears the reading-progress line and
+   * its edge (`.read-line`, 3 px) at any root size. */
+  right: max(0.25rem, 4px);
   box-sizing: border-box;
-  margin-top: calc(150% - 0.25rem);
+  margin-top: calc(150% - max(0.25rem, 4px));
   padding: 0;
   translate: 0 -100%;
 }

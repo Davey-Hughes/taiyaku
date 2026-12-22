@@ -14,6 +14,7 @@ import {
   unreadable,
   type WorkCard,
 } from './library'
+import { ReadLine } from './ReadLine'
 import type { CoverSelection } from './useCoverSelection'
 import type { PanelState } from './volumePanel'
 import { VolumePanel } from './VolumePanel.tsx'
@@ -25,6 +26,10 @@ import { VolumeReaderLink } from './VolumeReaderLink'
  * `<span>`, below). Factored out rather than written twice: a copy in each
  * branch would drift. With no `shown`, the volume lacks the chosen edition and
  * is drawn dimmed, over the cover of the edition it leads with.
+ *
+ * A part-read volume's line (O132) is drawn with Reading progress on, and only
+ * over the edition that opens: the place is in that edition, and says nothing
+ * of another.
  */
 function VolumeCover({
   w,
@@ -38,7 +43,9 @@ function VolumeCover({
   /** Whether the editions mark says how many: not where a meta line does. */
   counted: boolean
 }) {
+  const { readingProgress } = useBrowsePrefs()
   const edition = shown ?? w.editions[0]
+  const place = readingProgress && shown?.key === w.opens ? w.place : undefined
   return (
     <span className="cover-box">
       <Cover
@@ -47,6 +54,7 @@ function VolumeCover({
         author={edition?.author ?? w.author}
         eager={eager}
       />
+      {place && <ReadLine percent={place.percent} spoken />}
       {/* One mark in one place: an alignment joins two editions, so ⇄
           already says there are several. */}
       {w.aligned ? (

@@ -167,9 +167,8 @@ async function tap(el: Element) {
 function geometry(host: HTMLElement) {
   return {
     head: need(host, '.page-head').getBoundingClientRect().height,
-    covers: Array.from(
-      host.querySelectorAll('.cover-box, .continue > ul > li .cover-missing'),
-      (cover) => areaOf(cover.getBoundingClientRect()),
+    covers: Array.from(host.querySelectorAll('.cover-box'), (cover) =>
+      areaOf(cover.getBoundingClientRect()),
     ),
     continueLeft: host.querySelector('.continue > ul')?.scrollLeft,
   }

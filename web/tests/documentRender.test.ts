@@ -31,7 +31,8 @@ const start: DocumentStart = {
   library: 7,
   presentation: {
     coverSize: 144,
-    continueStrip: true,
+    continueStrip: 'progress',
+    readingProgress: true,
     seriesAndBooks: 'together',
     panel: 'button',
     alwaysShowAligned: false,
@@ -132,6 +133,128 @@ it('renders_library_without_browser_globals', async () => {
   expect(html).toContain('Next up')
   expect(html).toContain('対訳')
   expect(html).toContain('5ee5159')
+})
+
+function partReadStart(
+  presentation: Partial<DocumentStart['presentation']> = {},
+) {
+  return {
+    ...start,
+    url: '/?library=7',
+    grid: {
+      series: [
+        {
+          id: 6,
+          title: 'Half read',
+          works: 5,
+          editions: 5,
+          aligned: 0,
+          added: 6,
+          unread: 3,
+          finished: 2,
+          cover: null,
+        },
+      ],
+      unfiled: [
+        {
+          id: 9,
+          slug: 'a-lamp-alone',
+          title: 'A Lamp Alone',
+          volume: null,
+          aligned: false,
+          pages: 40,
+          editions: [
+            {
+              key: 'en',
+              label: 'English',
+              members: 1,
+              pages: 40,
+              missing: 0,
+              cover: null,
+              book: true,
+            },
+          ],
+          opens: 'en',
+          unread: false,
+          place: { page: 25, percent: 62 },
+        },
+      ],
+    },
+    home: {
+      continuing: [
+        {
+          id: 8,
+          slug: 'lamp-v04',
+          title: 'A Lamp v04',
+          volume: 4,
+          aligned: false,
+          pages: 40,
+          editions: [
+            {
+              key: 'en',
+              label: 'English',
+              members: 1,
+              pages: 40,
+              missing: 0,
+              cover: null,
+              book: true,
+            },
+          ],
+          opens: 'en',
+          unread: false,
+          place: { page: 25, percent: 62 },
+        },
+      ],
+      added: [],
+      read: [],
+    },
+    presentation: { ...start.presentation, ...presentation },
+  }
+}
+
+it('renders_continue_progress_and_the_read_count_as_the_app_hydrates', async () => {
+  const html = await renderDocument(partReadStart())
+  expect(html).toContain(
+    '<span class="meta"><span class="meta-volume">Vol. <span class="meta-number">4</span> · </span><span class="meta-place">62%</span></span>',
+  )
+  expect(html).toContain(
+    '<span class="read-line" data-read="62" aria-hidden="true"></span>',
+  )
+  expect(html).toContain(
+    '<span class="read-line" data-read="62" role="img" aria-label="62% read"></span>',
+  )
+  expect(html).toContain('5 volumes · 2 read')
+  // The server's content security policy (no 'unsafe-inline' in style-src)
+  // drops every style attribute from the first page.
+  expect(html).not.toMatch(/\sstyle=/)
+})
+
+it('renders_a_part_read_library_without_its_lines_when_both_settings_are_off', async () => {
+  const html = await renderDocument(
+    partReadStart({ continueStrip: 'covers', readingProgress: false }),
+  )
+  expect(html).not.toContain('read-line')
+  expect(html).not.toContain('meta-place')
+  expect(html).toContain('Vol. <span class="meta-number">4</span>')
+  expect(html).toContain('5 volumes')
+  expect(html).not.toContain('5 volumes · 2 read')
+  expect(html).not.toMatch(/\sstyle=/)
+})
+
+it('renders_a_part_read_series_page_with_no_style_attribute', async () => {
+  const [volume] = seriesSeed.series.works
+  const html = await renderDocument({
+    ...seriesSeed,
+    series: {
+      ...seriesSeed.series,
+      works: [{ ...volume, unread: false, place: { page: 9, percent: 45 } }],
+    },
+  })
+  expect(html).toContain(
+    '<span class="read-line" data-read="45" role="img" aria-label="45% read"></span>',
+  )
+  // As on the library's first page: a style attribute would be dropped.
+  expect(html).not.toMatch(/\sstyle=/)
 })
 
 it('renders_the_account_route_without_browser_globals', async () => {

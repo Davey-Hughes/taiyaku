@@ -54,6 +54,12 @@ export interface AlignmentCard {
   paired: number | null
 }
 
+/** Where a reader stands in an edition: the page, and how far through it is. */
+export interface WorkPlace {
+  page: number
+  percent: number
+}
+
 export interface WorkCard {
   id: number
   slug: string
@@ -86,6 +92,11 @@ export interface WorkCard {
    * edition under the account's grant.
    */
   finished?: boolean
+  /**
+   * Where this reader stands in a part-read work's opening edition (O132).
+   * Absent, never null, when the work is not part-read or has no place.
+   */
+  place?: WorkPlace
   /** The volume's mark-as-unread clear id, when one exists. */
   cleared?: string
   /**

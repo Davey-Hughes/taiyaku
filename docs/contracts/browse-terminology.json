@@ -14,5 +14,31 @@
     { "volume": 3, "end": null, "expected": "Vol. 3" },
     { "volume": 1.5, "end": null, "expected": "Vol. 1.5" },
     { "volume": 1, "end": 3, "expected": "Vol. 1–3" }
+  ],
+  "placeWords": [
+    { "book": true, "percent": 62, "page": 124, "expected": "62%" },
+    { "book": false, "percent": 40, "page": 19, "expected": "page 19" },
+    { "book": false, "upNext": true, "expected": "Up next" },
+    { "book": true, "upNext": true, "expected": "Up next" },
+    { "book": true, "percent": 62, "page": 124, "upNext": true, "expected": "62%" },
+    { "book": false, "percent": 40, "page": 19, "upNext": true, "expected": "page 19" },
+    { "book": true, "expected": null },
+    { "book": false, "expected": null }
+  ],
+  "continueCaptions": [
+    { "volume": 4, "words": "62%", "expected": "Vol. 4 · 62%" },
+    { "volume": 3, "words": "page 19", "expected": "Vol. 3 · page 19" },
+    { "volume": 2, "words": "Up next", "expected": "Vol. 2 · Up next" },
+    { "volume": 1, "end": 3, "words": "page 3", "expected": "Vol. 1–3 · page 3" },
+    { "volume": null, "words": "45%", "expected": "45%" },
+    { "volume": 4, "words": null, "expected": "Vol. 4" },
+    { "volume": null, "words": null, "expected": "" }
+  ],
+  "seriesReadCounts": [
+    { "count": 5, "finished": 2, "expected": "5 volumes · 2 read" },
+    { "count": 5, "finished": 0, "expected": "5 volumes" },
+    { "count": 1, "finished": 1, "expected": "1 volume · 1 read" },
+    { "count": 5, "finished": 5, "expected": "5 volumes · 5 read" },
+    { "count": 5, "finished": 2, "showRead": false, "expected": "5 volumes" }
   ]
 }

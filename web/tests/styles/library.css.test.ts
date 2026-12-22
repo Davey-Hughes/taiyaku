@@ -269,3 +269,24 @@ describe('library.css styles the slimmed panel curation link and drops .match-ma
     ).toEqual([])
   })
 })
+
+// O132: the server's content security policy drops a style attribute from
+// the first page, so a read line carries its share as `data-read`, and
+// each share has a rule, as the slider's cover sizes do.
+describe('library.css draws every share a read line can carry', () => {
+  it('sets --read to N% for each data-read N from 0 to 100, and to 0% with none', () => {
+    const shares = Array.from({ length: 101 }, (_, n) => n)
+    expect(
+      shares.map((n) =>
+        atRulesOf(librarySource, `.read-line[data-read="${n}"]`).map(
+          ({ at, body }) => ({ at, read: valuesOf(body, '--read') }),
+        ),
+      ),
+    ).toEqual(shares.map((n) => [{ at: '', read: [`${n}%`] }]))
+    expect(
+      atRulesOf(librarySource, '.read-line').map(({ body }) =>
+        valuesOf(body, '--read'),
+      ),
+    ).toEqual([['0%']])
+  })
+})

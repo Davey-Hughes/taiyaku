@@ -48,7 +48,8 @@ const start: Extract<DocumentStart, { page: 'library' }> = {
   library: 7,
   presentation: {
     coverSize: 144,
-    continueStrip: true,
+    continueStrip: 'progress',
+    readingProgress: true,
     seriesAndBooks: 'together',
     panel: 'button',
     alwaysShowAligned: false,

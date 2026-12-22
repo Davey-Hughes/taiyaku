@@ -1687,10 +1687,10 @@ fn copy_entry(
         "INSERT INTO scan_entry
              (root_id, rel_path, kind, format, size, mtime, pages, title, sha256, first_seen,
               last_seen, held_sha256, held_format, held_pages, held_title, counted_by, layout,
-              held_layout, cover_entry, held_cover_entry, author, held_author)
+              held_layout, cover_entry, held_cover_entry, author, held_author, block_starts)
          SELECT ?1, ?2, kind, format, size, mtime, pages, title, sha256, first_seen, last_seen,
                 held_sha256, held_format, held_pages, held_title, counted_by, layout, held_layout,
-                cover_entry, held_cover_entry, author, held_author
+                cover_entry, held_cover_entry, author, held_author, block_starts
            FROM scan_entry WHERE root_id = ?3 AND rel_path = ?4
          ON CONFLICT (root_id, rel_path) DO NOTHING",
         rusqlite::params![to, to_rel, from, rel_path],
@@ -3878,7 +3878,7 @@ fn record(
                 &format!(
                     "UPDATE scan_entry
                         SET format = ?3, pages = ?4, title = ?5, counted_by = ?6, layout = ?7,
-                            cover_entry = ?8, author = ?9,
+                            cover_entry = ?8, author = ?9, block_starts = ?10,
                             last_seen = datetime('now'),
                             held_sha256 = CASE WHEN {holds} THEN sha256 ELSE held_sha256 END,
                             held_format = CASE WHEN {holds} THEN format ELSE held_format END,
@@ -3900,6 +3900,7 @@ fn record(
                     resolved.layout,
                     resolved.cover_entry,
                     resolved.author,
+                    resolved.block_starts,
                 ],
             )
             .map_err(|e| format!("counting {} again: {e}", seen.rel_path))?;
@@ -3915,7 +3916,7 @@ fn record(
                 "UPDATE scan_entry
                     SET kind = ?3, format = ?4, size = ?5, mtime = ?6, pages = ?7,
                         title = ?8, counted_by = ?9, layout = ?10, cover_entry = ?11,
-                        author = ?12, sha256 = NULL,
+                        author = ?12, block_starts = ?13, sha256 = NULL,
                         last_seen = datetime('now'),
                         held_sha256 = COALESCE(held_sha256, sha256),
                         held_format = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
@@ -3944,6 +3945,7 @@ fn record(
                     resolved.layout,
                     resolved.cover_entry,
                     resolved.author,
+                    resolved.block_starts,
                 ],
             )
             .map_err(|e| format!("updating {}: {e}", seen.rel_path))?;
@@ -3953,8 +3955,8 @@ fn record(
             conn.execute(
                 "INSERT INTO scan_entry
                      (root_id, rel_path, kind, format, size, mtime, pages, title, counted_by,
-                      layout, cover_entry, author)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      layout, cover_entry, author, block_starts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     root.id,
                     seen.rel_path,
@@ -3968,6 +3970,7 @@ fn record(
                     resolved.layout,
                     resolved.cover_entry,
                     resolved.author,
+                    resolved.block_starts,
                 ],
             )
             .map_err(|e| format!("recording {}: {e}", seen.rel_path))?;
@@ -4061,6 +4064,7 @@ fn facts_of(
         layout: count.layout,
         cover_entry: count.cover_entry,
         author: count.author,
+        block_starts: count.block_starts,
     };
     (facts, uncounted)
 }
@@ -4082,6 +4086,8 @@ struct Count {
     cover_entry: Option<String>,
     /// The primary author it declares, a book's `dc:creator`.
     author: Option<String>,
+    /// A book's block offsets, as [`encode_block_starts`] writes them.
+    block_starts: Option<Vec<u8>>,
 }
 
 impl From<taiyaku_read::Counted> for Count {
@@ -4137,20 +4143,57 @@ fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Co
         // counted and never named.
         Kind::File if format == Some(Format::EpubReflow) => Ok(
             match taiyaku_read::read_book(&root.path.join(&seen.rel_path)) {
-                Ok(book) => Count {
-                    pages: u32::try_from(book.blocks.len())
+                Ok(book) => {
+                    let pages = u32::try_from(book.blocks.len())
                         .ok()
-                        .filter(|&blocks| blocks > 0),
-                    title: book.title,
-                    cover_entry: book.cover_entry,
-                    author: book.author,
-                    ..Count::default()
-                },
+                        .filter(|&blocks| blocks > 0);
+                    Count {
+                        pages,
+                        title: book.title,
+                        cover_entry: book.cover_entry,
+                        author: book.author,
+                        block_starts: pages.map(|_| {
+                            encode_block_starts(book.blocks.iter().map(|block| block.text.as_str()))
+                        }),
+                        ..Count::default()
+                    }
+                }
                 Err(_) => Count::default(),
             },
         ),
         Kind::File => Ok(Count::default()),
     }
+}
+
+/// Where each of a book's blocks starts in its text, as little-endian `u32`
+/// counts of UTF-16 code units: one more value than there are blocks, the
+/// first 0 and the last the length of the whole text. UTF-16 because a place
+/// in the reader is measured in the units a browser string indexes by, and the
+/// stored offsets must agree with it to the unit (O132).
+fn encode_block_starts<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<u8> {
+    let mut at = 0_u32;
+    let mut out = at.to_le_bytes().to_vec();
+    for text in texts {
+        let units = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+        at = at.saturating_add(units);
+        out.extend_from_slice(&at.to_le_bytes());
+    }
+    out
+}
+
+/// The offsets [`encode_block_starts`] wrote; `None` for bytes that are not a
+/// list of at least two values.
+pub(crate) fn decode_block_starts(blob: &[u8]) -> Option<Vec<u32>> {
+    if !blob.len().is_multiple_of(4) || blob.len() < 8 {
+        return None;
+    }
+    Some(
+        blob.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect(),
+    )
 }
 
 /// The line a scan writes to stderr for a file it gave no count: one that does
@@ -4204,6 +4247,9 @@ struct Resolved {
     cover_entry: Option<String>,
     /// The primary author the file declares, a book's `dc:creator`.
     author: Option<String>,
+    /// A book's block offsets, as [`encode_block_starts`] writes them; `None`
+    /// for any other entry.
+    block_starts: Option<Vec<u8>>,
 }
 
 /// One row `scan_entry` already holds for this root, as much of it as the

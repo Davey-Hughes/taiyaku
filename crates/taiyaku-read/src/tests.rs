@@ -57,6 +57,6 @@ fn the_archive_signatures_name_the_size_reading() {
     }
     assert_eq!(
         reader_signature("epub-reflow").as_deref(),
-        Some("epub-reflow:v1")
+        Some("epub-reflow:v2")
     );
 }

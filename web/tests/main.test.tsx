@@ -98,7 +98,8 @@ it('mounts the ordinary Account error screen when its document preload fails', a
     about: ABOUT,
     presentation: {
       coverSize: 144,
-      continueStrip: true,
+      continueStrip: 'progress',
+      readingProgress: true,
       seriesAndBooks: 'together',
       panel: 'button',
       alwaysShowAligned: false,

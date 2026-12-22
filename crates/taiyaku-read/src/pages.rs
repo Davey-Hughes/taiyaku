@@ -36,14 +36,15 @@ const SIZE_READING: &str = "sizes1";
 /// re-hashing when it differs, so changes to page rules or [`SIZE_READING`] must
 /// change it too.
 ///
-/// `epub-reflow` carries a version token so cover/author extraction changes trigger
-/// a recount without re-hashing. `None` elsewhere: folders recount on every walk,
-/// and RAR or PDF without a backend have no count.
+/// `epub-reflow` carries a version token, bumped whenever what the scan reads from a
+/// book changes (cover, author, block offsets), so a recount runs without
+/// re-hashing. `None` elsewhere: directories recount on every walk, and RAR or PDF
+/// without a backend have no count.
 #[must_use]
 pub fn reader_signature(format: &str) -> Option<String> {
     let pages = || IMAGE_EXTENSIONS.join(",");
     if Some(format) == Format::EpubReflow.token() {
-        return Some("epub-reflow:v1".to_string());
+        return Some("epub-reflow:v2".to_string());
     }
     // A RAR's signature holds the part its backend gives (ruling P2-R5).
     // libarchive's version is the one pkg-config gave when this crate's build

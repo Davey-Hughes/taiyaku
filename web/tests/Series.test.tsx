@@ -176,7 +176,11 @@ async function settleWith(
 type SeriesPrefs = Partial<
   Pick<
     React.ContextType<typeof BrowsePrefsContext>,
-    'layout' | 'editionSelector' | 'panel' | 'alwaysShowAligned'
+    | 'layout'
+    | 'editionSelector'
+    | 'panel'
+    | 'alwaysShowAligned'
+    | 'readingProgress'
   >
 >
 
@@ -717,6 +721,63 @@ describe('Series, grid layout', () => {
     document.title = 'stale'
     await settle()
     expect(document.title).toBe('Go-Toubun no Hanayome — taiyaku')
+  })
+})
+
+describe('Series, reading progress on the volumes (O132)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [
+        work({
+          unread: false,
+          place: { page: 40, percent: 22 },
+          editions: [
+            edition({ key: 'raw', label: 'Manga (RAW)' }),
+            edition({ key: 'en', label: 'Manga' }),
+          ],
+        }),
+        work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          title: 'Go-Toubun no Hanayome v03',
+          volume: 3,
+        }),
+      ],
+    })
+  })
+
+  /** Each volume's lines, by what each says, as its cover box holds them. */
+  const lines = (host: HTMLElement) =>
+    [...host.querySelectorAll('.volumes > li')].map((li) =>
+      [...li.querySelectorAll('.cover-box > .read-line')].map((line) =>
+        line.getAttribute('aria-label'),
+      ),
+    )
+
+  it.each([
+    [true, [['22% read'], []]],
+    [false, [[], []]],
+  ])(
+    'draws a part-read volume’s line only with Reading progress on (%s)',
+    async (readingProgress, expected) => {
+      const host = await settleWith({ readingProgress })
+      expect(lines(host)).toEqual(expected)
+    },
+  )
+
+  it('draws no line on a volume shown in an edition other than the one it opens', async () => {
+    const host = await settleWith({ editionSelector: true })
+    // The fixture tells: under every edition the volume shows the one it
+    // opens, and has its line.
+    expect(lines(host)).toEqual([['22% read'], []])
+    const select = host.querySelector('select') as HTMLSelectElement
+    act(() => {
+      select.value = 'en'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(lines(host)).toEqual([[], []])
   })
 })
 
@@ -2770,6 +2831,7 @@ describe('Series, its View panel — spec §2', () => {
       ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
       ['Cover size', 'range', []],
       ['Show full grid titles', 'checkbox', []],
+      ['Reading progress', 'checkbox', []],
       ['Always show aligned', 'checkbox', []],
     ])
     expect(

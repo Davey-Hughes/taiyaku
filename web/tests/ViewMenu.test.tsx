@@ -104,7 +104,7 @@ describe('ViewMenu', () => {
   it('renders one control per preference it is given, generated rather than named', () => {
     const panel = openView(at(EVERY))
     expect(panel.querySelectorAll('label')).toHaveLength(EVERY.length)
-    expect([...panel.querySelectorAll('select')]).toHaveLength(4)
+    expect([...panel.querySelectorAll('select')]).toHaveLength(5)
     expect(panel.querySelectorAll('input[type="range"]')).toHaveLength(1)
   })
 
@@ -135,12 +135,12 @@ describe('ViewMenu', () => {
     const panel = openView(at(EVERY, { change, reset: () => {} }))
     const click = new MouseEvent('click', { bubbles: true, cancelable: true })
     act(() => {
-      checkboxRow(panel, 'Continue strip').words.dispatchEvent(click)
+      checkboxRow(panel, 'Reading progress').words.dispatchEvent(click)
     })
     expect({
       prevented: click.defaultPrevented,
       reports: change.mock.calls,
-    }).toEqual({ prevented: true, reports: [['continueStrip', false]] })
+    }).toEqual({ prevented: true, reports: [['readingProgress', false]] })
   })
 
   it('leaves a click on a checkbox to the checkbox', () => {
@@ -148,12 +148,12 @@ describe('ViewMenu', () => {
     const panel = openView(at(EVERY, { change, reset: () => {} }))
     const click = new MouseEvent('click', { bubbles: true, cancelable: true })
     act(() => {
-      checkboxRow(panel, 'Continue strip').box.dispatchEvent(click)
+      checkboxRow(panel, 'Reading progress').box.dispatchEvent(click)
     })
     expect({
       prevented: click.defaultPrevented,
       reports: change.mock.calls,
-    }).toEqual({ prevented: false, reports: [['continueStrip', false]] })
+    }).toEqual({ prevented: false, reports: [['readingProgress', false]] })
   })
 
   /**

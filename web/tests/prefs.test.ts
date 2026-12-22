@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  libraryPresentation,
   readDocumentPreferences,
   syncDocumentPreferences,
 } from '../src/documentPreferences'
+import { type BrowsePrefs, browseModule } from '../src/browseModule'
 import { NAMESPACE, loadPrefs, resetPrefs, savePrefs } from '../src/prefs'
 import { fakeStorage } from './support/storage'
 
@@ -37,7 +39,8 @@ it('uses browser display defaults and leaves the app usable when cookies are blo
   })
   expect(readDocumentPreferences()).toMatchObject({
     coverSize: 144,
-    continueStrip: true,
+    continueStrip: 'progress',
+    readingProgress: true,
     seriesAndBooks: 'together',
     panel: 'button',
     alwaysShowAligned: false,
@@ -69,6 +72,31 @@ it('reads layout and editionSelector defaults and normalizes stored values', () 
     layout: 'grid',
     editionSelector: true,
   })
+})
+
+it('reads Continue strip and Reading progress from storage, a boolean strip as it was', () => {
+  const storage = fakeStorage()
+  vi.stubGlobal('localStorage', storage)
+  const read = (stored: object) => {
+    storage.setItem('taiyaku.prefs.browse', JSON.stringify(stored))
+    return readDocumentPreferences()
+  }
+  expect(
+    read({ continueStrip: 'covers', readingProgress: false }),
+  ).toMatchObject({
+    continueStrip: 'covers',
+    readingProgress: false,
+  })
+  expect(read({ continueStrip: true })).toMatchObject({
+    continueStrip: 'progress',
+    readingProgress: true,
+  })
+  expect(read({ continueStrip: false })).toMatchObject({ continueStrip: 'off' })
+})
+
+it('reads a Reading progress that is not a boolean as on', () => {
+  const prefs = { ...browseModule.defaults, readingProgress: 'yes' as unknown }
+  expect(libraryPresentation(prefs as BrowsePrefs).readingProgress).toBe(true)
 })
 
 it('writes a version 2 display cookie with layout and editionSelector', () => {

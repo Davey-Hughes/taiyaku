@@ -62,6 +62,7 @@ const SERIES_VIEW: readonly (keyof BrowsePrefs)[] = [
   'panel',
   'coverSize',
   'showFullGridTitles',
+  'readingProgress',
   'alwaysShowAligned',
 ]
 

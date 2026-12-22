@@ -2,6 +2,7 @@ import { createContext } from 'react'
 import {
   type BrowsePrefs,
   browseModule,
+  continueStripOf,
   coverSizeOf,
   keepsApart,
   loadBrowsePrefs,
@@ -14,6 +15,7 @@ type LibraryPresentation = Pick<
   | 'showFullGridTitles'
   | 'seriesAndBooks'
   | 'continueStrip'
+  | 'readingProgress'
   | 'panel'
   | 'alwaysShowAligned'
   | 'layout'
@@ -35,10 +37,11 @@ export function libraryPresentation(prefs: BrowsePrefs): LibraryPresentation {
     coverSize: coverSizeOf(prefs),
     showFullGridTitles: prefs.showFullGridTitles === true,
     seriesAndBooks: keepsApart(prefs) ? 'apart' : 'together',
-    continueStrip:
-      typeof prefs.continueStrip === 'boolean'
-        ? prefs.continueStrip
-        : defaults.continueStrip,
+    continueStrip: continueStripOf(prefs.continueStrip),
+    readingProgress:
+      typeof prefs.readingProgress === 'boolean'
+        ? prefs.readingProgress
+        : defaults.readingProgress,
     panel:
       prefs.panel === 'off' || prefs.panel === 'on-select'
         ? prefs.panel

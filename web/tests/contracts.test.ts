@@ -21,8 +21,11 @@ import {
   WRITING_WORDS,
 } from '../src/bookSettings'
 import {
+  continueCaption,
   editionCount,
+  placeWords,
   SIDEBAR_HEADING,
+  seriesCaption,
   volumeCount,
 } from '../src/browseTerminology'
 import configSource from '../src/Config.tsx?raw'
@@ -92,6 +95,25 @@ interface BrowseTerminologyContract {
   seriesVolumeCounts: Array<{ count: number; expected: string }>
   bookEditionCounts: Array<{ count: number; expected: string }>
   volumeNumbers: Array<{ volume: number; end: number | null; expected: string }>
+  placeWords: Array<{
+    book: boolean
+    percent?: number
+    page?: number
+    upNext?: boolean
+    expected: string | null
+  }>
+  continueCaptions: Array<{
+    volume: number | null
+    end?: number | null
+    words: string | null
+    expected: string
+  }>
+  seriesReadCounts: Array<{
+    count: number
+    finished: number
+    showRead?: boolean
+    expected: string
+  }>
 }
 
 interface ReaderPaletteContract {
@@ -186,6 +208,7 @@ interface BookAlignmentLayoutContract {
 interface CoverGeometryContract {
   aspectRatio: { numerator: number; denominator: number }
   longEdges: number[]
+  readLine: { height: number; edge: number; minFill: number; trackMix: number }
 }
 
 interface ConnectPayloadContract {
@@ -624,6 +647,33 @@ describe('cross-client parity contracts', () => {
     for (const { volume, end, expected } of contract.volumeNumbers) {
       expect(volumeWords(volume, end)).toBe(expected)
     }
+    for (const {
+      book,
+      percent,
+      page,
+      upNext,
+      expected,
+    } of contract.placeWords) {
+      const place =
+        percent === undefined || page === undefined
+          ? undefined
+          : { page, percent }
+      expect(placeWords(place, book, upNext ?? false)).toBe(expected)
+    }
+    for (const { volume, end, words, expected } of contract.continueCaptions) {
+      expect(continueCaption(volume, end ?? null, words)).toBe(expected)
+    }
+    for (const {
+      count,
+      finished,
+      showRead,
+      expected,
+    } of contract.seriesReadCounts) {
+      expect(seriesCaption(count, finished, showRead ?? true)).toBe(expected)
+      if (showRead !== false) {
+        expect(seriesCaption(count, finished, false)).toBe(volumeCount(count))
+      }
+    }
   })
 
   it('matches docs/contracts/reader-palette.json', () => {
@@ -750,6 +800,15 @@ describe('cross-client parity contracts', () => {
     expect(libraryCssSource).toContain(
       `aspect-ratio: ${numerator} / ${denominator}`,
     )
+
+    const { height, edge, minFill, trackMix } = contract.readLine
+    const track = `color-mix(in srgb, var(--bg) ${trackMix}%, transparent)`
+    const line = libraryCssSource.match(/\.read-line \{([^}]*)\}/)?.[1] ?? ''
+    expect(line).toContain(`height: ${height}px;`)
+    expect(line).toContain(`background: ${track};`)
+    expect(line).toContain(`box-shadow: 0 -${edge}px 0 ${track};`)
+    const fill = libraryCssSource.match(/\.read-line::before \{([^}]*)\}/)?.[1]
+    expect(fill).toContain(`width: max(${minFill}px, var(--read));`)
   })
 
   it('matches docs/contracts/connect-payload.json', () => {

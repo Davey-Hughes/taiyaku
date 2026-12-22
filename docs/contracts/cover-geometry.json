@@ -3,5 +3,11 @@
     "numerator": 2,
     "denominator": 3
   },
-  "longEdges": [256, 512, 768]
+  "longEdges": [256, 512, 768],
+  "readLine": {
+    "height": 2,
+    "edge": 1,
+    "minFill": 4,
+    "trackMix": 80
+  }
 }

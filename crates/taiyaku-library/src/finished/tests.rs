@@ -1046,3 +1046,409 @@ fn finished_chunks_across_mark_batch_boundary() {
         "no VALUES statement may exceed MARK_BATCH pairs"
     );
 }
+
+/// Reader 1's position on `slot` of `work`'s `edition`, anchored to the page
+/// that slot shows and saved with no end, as a reader part-way through saves it.
+fn part_read(conn: &Connection, work: i64, edition: &str, slot: u32) {
+    crate::state::put_progress_at_with_end(
+        conn,
+        work,
+        1,
+        &crate::Progress {
+            edition: edition.into(),
+            slot,
+        },
+        Some("2026-12-21 09:00:00"),
+        crate::state::Numbering::Store,
+        None,
+    )
+    .expect("stores a position");
+}
+
+/// Reader 1's place on `work` as `account` sees it.
+fn place_of(conn: &Connection, account: &Access, work: i64) -> Option<Place> {
+    let newest = newest_positions(conn, 1).expect("reads the positions");
+    places(conn, account, &newest, &[work])
+        .expect("reads the places")
+        .get(&work)
+        .copied()
+}
+
+/// The reader's slot model: a joined spread is one wide image, split into two
+/// slots that both show its one page. This 10-page right-to-left comic's page
+/// 4, counted from 0, is a spread, so it has 11 slots: slot 4 is the right
+/// half, read first, and slot 5 the left. `readouts.ts` shows each slot's
+/// `page + 1` and `round((slot + 1) / 11 * 100)`.
+#[test]
+fn place_counts_a_spread_as_two_slots_right_to_left() {
+    use taiyaku_core::Half;
+
+    let (library, _dir) = one_directory(&[("Series", 10)]);
+    let conn = library.conn();
+    let (edition_id, (work, key)) = edition_with_pages(&conn, 10);
+    conn.execute("UPDATE work SET reading = 'rtl' WHERE id = ?1", [work])
+        .expect("reads right to left");
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page) VALUES (?1, 'spread', 4)",
+        [edition_id],
+    )
+    .expect("joins page 4");
+
+    for (slot, half, page, percent) in [
+        (4, Some(Half::Right), 5, 45),
+        (5, Some(Half::Left), 5, 55),
+        (6, None, 6, 64),
+    ] {
+        part_read(&conn, work, &key, slot);
+        let newest = newest_positions(&conn, 1).expect("reads the position");
+        assert_eq!(
+            newest[&work].at.as_ref().map(|at| at.half),
+            Some(half),
+            "the fixture: slot {slot}'s half"
+        );
+        assert_eq!(
+            place_of(&conn, &Access::Every, work),
+            Some(Place { page, percent }),
+            "slot {slot}"
+        );
+    }
+}
+
+/// A position saved with no anchor stands on its stored slot, as the reader
+/// restores it, and one past the edition's slots has no place.
+#[test]
+fn a_place_with_no_anchor_is_its_stored_slot() {
+    let (library, _dir) = one_directory(&[("Series", 4)]);
+    let conn = library.conn();
+    let (_, (work, key)) = edition_with_pages(&conn, 4);
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, ?2, 2, '2026-12-21 09:00:00')",
+        rusqlite::params![work, key],
+    )
+    .expect("a position with no anchor");
+    assert_eq!(
+        place_of(&conn, &Access::Every, work),
+        Some(Place {
+            page: 3,
+            percent: 75
+        }),
+        "slot 2 of 4"
+    );
+
+    conn.execute("UPDATE progress SET slot = 4", [])
+        .expect("moves it past the end");
+    assert_eq!(place_of(&conn, &Access::Every, work), None, "slot 4 of 4");
+}
+
+/// An account that sees c001 and c003 of [`three_member_edition`] reads six
+/// pages, c003's spread its page 3, so seven slots. The whole edition's slot 9
+/// is c003's third page, the narrowed edition's slot 5: page 5 and
+/// `round(6 / 7 * 100)`, where the whole edition says page 8 and
+/// `round(10 / 11 * 100)`. A position in c002, which it does not see, has
+/// no place.
+#[test]
+fn place_follows_the_narrowed_edition() {
+    let (library, [a, _, c], (work, key), _dirs) = three_member_edition();
+    let conn = library.conn();
+    let sees = Access::roots(vec![a, c]);
+
+    part_read(&conn, work, &key, 9);
+    assert_eq!(
+        place_of(&conn, &Access::Every, work),
+        Some(Place {
+            page: 8,
+            percent: 91
+        }),
+        "the whole edition"
+    );
+    assert_eq!(
+        place_of(&conn, &sees, work),
+        Some(Place {
+            page: 5,
+            percent: 86
+        }),
+        "c001 and c003"
+    );
+
+    part_read(&conn, work, &key, 2);
+    assert_eq!(
+        place_of(&conn, &Access::Every, work),
+        Some(Place {
+            page: 3,
+            percent: 27
+        }),
+        "the whole edition shows c002's first page"
+    );
+    assert_eq!(place_of(&conn, &sees, work), None, "c002 is hidden");
+}
+
+/// One book of four blocks, scanned and derived, its member's block offsets
+/// then set to `starts`, little-endian as a scan stores them, or cleared: its
+/// work and edition key.
+fn book_with_starts(starts: Option<&[u32]>) -> (Library, (i64, String), crate::tests::TempDir) {
+    let dir = crate::tests::tempdir("finished-place-book");
+    let _ = taiyaku_read::test_support::epub(
+        dir.path(),
+        "Story.epub",
+        &["One.", "Two.", "Three.", "Four."],
+    );
+    let library = Library::open_in_memory().expect("in-memory");
+    let edition = {
+        let conn = library.conn();
+        let root = scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named("Books"))
+            .expect("adds the directory");
+        scan::scan_root(&conn, &root).expect("scans");
+        derive::derive(&conn).expect("derives");
+        let pages: u32 = conn
+            .query_row("SELECT pages FROM member", [], |row| row.get(0))
+            .expect("the book's member");
+        assert_eq!(pages, 4, "the fixture: one block per paragraph");
+        let blob: Option<Vec<u8>> =
+            starts.map(|starts| starts.iter().flat_map(|at| at.to_le_bytes()).collect());
+        conn.execute("UPDATE member SET block_starts = ?1", [blob])
+            .expect("sets the offsets");
+        conn.query_row("SELECT work_id, key FROM edition", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("the book's edition")
+    };
+    (library, edition, dir)
+}
+
+/// A book's percent is the text before the block over the whole text, as
+/// `book.ts`'s `through` measures it, not the blocks before it: blocks of 10,
+/// 0, 80 and 10 units put block 3 at 90 %, and block 2, after an empty block,
+/// where block 1 is. Its page is the block, from 1.
+#[test]
+fn a_book_place_weights_by_characters() {
+    let (library, (work, key), _dir) = book_with_starts(Some(&[0, 10, 10, 90, 100]));
+    let conn = library.conn();
+    for (block, percent) in [(3, 90), (0, 0), (1, 10), (2, 10)] {
+        part_read(&conn, work, &key, block);
+        assert_eq!(
+            place_of(&conn, &Access::Every, work),
+            Some(Place {
+                page: block + 1,
+                percent
+            }),
+            "block {block}"
+        );
+    }
+}
+
+/// A book scanned before its offsets were stored has none until its next
+/// count, so it has no place: never 0 % and never a share of its blocks.
+#[test]
+fn a_book_without_offsets_has_no_place() {
+    let (library, (work, key), _dir) = book_with_starts(None);
+    let conn = library.conn();
+    part_read(&conn, work, &key, 1);
+    assert_eq!(place_of(&conn, &Access::Every, work), None);
+}
+
+/// The block count is the offsets', which can disagree with the member's
+/// count while a directory waits for its recount: a block at or past the
+/// offsets' last has no place rather than a figure clamped to the end.
+#[test]
+fn a_book_block_past_its_offsets_has_no_place() {
+    let (library, (work, key), _dir) = book_with_starts(Some(&[0, 30, 40]));
+    let conn = library.conn();
+    part_read(&conn, work, &key, 1);
+    assert_eq!(
+        place_of(&conn, &Access::Every, work),
+        Some(Place {
+            page: 2,
+            percent: 75
+        }),
+        "block 1 of the offsets' two"
+    );
+    for block in [2, 3] {
+        part_read(&conn, work, &key, block);
+        assert_eq!(
+            place_of(&conn, &Access::Every, work),
+            None,
+            "block {block} of the member's four"
+        );
+    }
+}
+
+/// Offsets that do not start at 0, or that run backwards, are no book's, so
+/// they give no place rather than a share past 100 %.
+#[test]
+fn a_book_with_disordered_offsets_has_no_place() {
+    for (starts, block, label) in [
+        (&[5, 10, 20, 90, 100][..], 0, "starting at 5"),
+        (&[0, 10, 200, 90, 100][..], 2, "running back from 200 to 90"),
+    ] {
+        let (library, (work, key), _dir) = book_with_starts(Some(starts));
+        let conn = library.conn();
+        part_read(&conn, work, &key, block);
+        assert_eq!(place_of(&conn, &Access::Every, work), None, "{label}");
+    }
+}
+
+/// A spread flag on a book splits a block into two slots, so a slot no longer
+/// names a block: no place, as a book with one has no end (`epub_revision`).
+#[test]
+fn a_book_with_a_spread_has_no_place() {
+    let (library, (work, key), _dir) = book_with_starts(Some(&[0, 10, 10, 90, 100]));
+    let conn = library.conn();
+    part_read(&conn, work, &key, 2);
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 1 FROM edition",
+        [],
+    )
+    .expect("flags block 1 a spread");
+    assert_eq!(place_of(&conn, &Access::Every, work), None);
+}
+
+/// Two books, `A.epub` of two blocks in one directory and `B.epub` of four in
+/// another, joined into one edition, A first: the directories' ids, A's work
+/// and edition key, and the directories. A's offsets are `[0, 30, 40]` and B's
+/// `[0, 10, 10, 90, 100]`.
+fn two_member_book() -> (Library, [i64; 2], (i64, String), [crate::tests::TempDir; 2]) {
+    let dirs = [
+        ("a", "A.epub", &["One.", "Two."][..]),
+        ("b", "B.epub", &["One.", "Two.", "Three.", "Four."][..]),
+    ]
+    .map(|(label, name, paragraphs)| {
+        let dir = crate::tests::tempdir(&format!("finished-two-books-{label}"));
+        let _ = taiyaku_read::test_support::epub(dir.path(), name, paragraphs);
+        dir
+    });
+    let library = Library::open_in_memory().expect("in-memory");
+    let (roots, edition) = {
+        let conn = library.conn();
+        let roots = dirs.each_ref().map(|dir| {
+            let root = scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named("Books"))
+                .expect("adds a directory");
+            scan::scan_root(&conn, &root).expect("scans");
+            root.id
+        });
+        derive::derive(&conn).expect("derives");
+        let edition_of = |name: &str| -> (i64, i64, String) {
+            conn.query_row(
+                "SELECT e.id, e.work_id, e.key FROM edition e
+                   JOIN member m ON m.edition_id = e.id
+                  WHERE m.path LIKE '%/' || ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the book's edition")
+        };
+        let (a, work, key) = edition_of("A.epub");
+        let (b, ..) = edition_of("B.epub");
+        assert_ne!(a, b, "the fixture: two books, two editions");
+        conn.execute(
+            "UPDATE member SET edition_id = ?1, ordinal = 1 WHERE edition_id = ?2",
+            [a, b],
+        )
+        .expect("joins B to A's edition");
+        for (name, starts) in [
+            ("A.epub", &[0_u32, 30, 40][..]),
+            ("B.epub", &[0, 10, 10, 90, 100][..]),
+        ] {
+            let blob: Vec<u8> = starts.iter().flat_map(|at| at.to_le_bytes()).collect();
+            conn.execute(
+                "UPDATE member SET block_starts = ?1 WHERE path LIKE '%/' || ?2",
+                rusqlite::params![blob, name],
+            )
+            .expect("sets the offsets");
+        }
+        (roots, (work, key))
+    };
+    (library, roots, edition, dirs)
+}
+
+/// The reader opens an edition as a book only when it is one member
+/// (`taiyaku-serve`'s `is_book`), so two books joined in one edition have no
+/// place for an account that sees both, and the one an account sees has its
+/// own place. Slot 1 is A's block 1, slot 5 B's block 3.
+#[test]
+fn a_book_is_placed_only_where_the_account_sees_one_member() {
+    let (library, [a, b], (work, key), _dirs) = two_member_book();
+    let conn = library.conn();
+    for (slot, sees_a, sees_b) in [
+        (
+            1,
+            Some(Place {
+                page: 2,
+                percent: 75,
+            }),
+            None,
+        ),
+        (
+            5,
+            None,
+            Some(Place {
+                page: 4,
+                percent: 90,
+            }),
+        ),
+    ] {
+        part_read(&conn, work, &key, slot);
+        assert_eq!(
+            [
+                Access::Every,
+                Access::roots(vec![a]),
+                Access::roots(vec![b])
+            ]
+            .map(|access| place_of(&conn, &access, work)),
+            [None, sees_a, sees_b],
+            "slot {slot}: both directories, A's, B's"
+        );
+    }
+}
+
+/// A card shows the newest position's place only when it opens that
+/// position's edition. Reader 1 is part-way through `en`: a grant of `raw`
+/// alone opens `raw`, and so does a listing of a library holding `raw`
+/// alone, though the account still sees `en` there.
+#[test]
+fn no_place_when_another_edition_opens() {
+    let (library, _, raw, _en_dir, _raw_dir) = crate::browse::tests::two_root_library();
+    let conn = library.conn();
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .expect("the one work");
+    part_read(&conn, work, "en", 0);
+    conn.execute("INSERT INTO library (id, name) VALUES (71, 'Raw')", [])
+        .expect("a second library");
+    conn.execute(
+        "UPDATE library_root SET library_id = 71 WHERE root_id = ?1",
+        [raw],
+    )
+    .expect("moves raw's directory into it");
+
+    let card = |account: &Access, library: Option<i64>| {
+        let card = crate::browse::home(&conn, account, 1, library)
+            .expect("reads home")
+            .continuing
+            .into_iter()
+            .find(|card| card.id == work)
+            .expect("the work is in Continue");
+        (card.opens, card.place)
+    };
+    assert_eq!(
+        card(&Access::Every, None),
+        (
+            "en".to_owned(),
+            Some(Place {
+                page: 1,
+                percent: 50
+            })
+        ),
+        "the account sees both and opens en"
+    );
+    assert_eq!(
+        card(&Access::roots(vec![raw]), None),
+        ("raw".to_owned(), None),
+        "a grant of raw alone"
+    );
+    assert_eq!(
+        card(&Access::Every, Some(71)),
+        ("raw".to_owned(), None),
+        "a listing of raw's library"
+    );
+}

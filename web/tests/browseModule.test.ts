@@ -23,7 +23,8 @@ describe('the browse module', () => {
       coverSize: 144,
       showFullGridTitles: false,
       seriesAndBooks: 'together',
-      continueStrip: true,
+      continueStrip: 'progress',
+      readingProgress: true,
       alwaysShowAligned: false,
       backFromReading: 'seriesPage',
     })
@@ -42,7 +43,8 @@ describe('the browse module', () => {
       ['coverSize', 'slider'],
       ['showFullGridTitles', 'boolean'],
       ['seriesAndBooks', 'select'],
-      ['continueStrip', 'boolean'],
+      ['continueStrip', 'select'],
+      ['readingProgress', 'boolean'],
       ['alwaysShowAligned', 'boolean'],
       ['backFromReading', 'select'],
     ])
@@ -92,8 +94,54 @@ describe('the browse module', () => {
       'layout',
       'panel',
       'seriesAndBooks',
+      'continueStrip',
       'backFromReading',
     ])
+    expect(options('continueStrip')).toEqual(['off', 'covers', 'progress'])
+  })
+
+  it.each([
+    [true, 'progress'],
+    [false, 'off'],
+    ['covers', 'covers'],
+    ['off', 'off'],
+    ['progress', 'progress'],
+    ['sideways', 'progress'],
+    [1, 'progress'],
+    [null, 'progress'],
+  ])('loads Continue strip from %j as %s', (stored, expected) => {
+    const storage = fakeStorage()
+    storage.setItem(
+      'taiyaku.prefs.browse',
+      JSON.stringify({ continueStrip: stored }),
+    )
+    vi.stubGlobal('localStorage', storage)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+
+    expect(loadBrowsePrefs('browse', browseModule.defaults)).toHaveProperty(
+      'continueStrip',
+      expected,
+    )
+  })
+
+  it.each([
+    [{}, true],
+    [{ readingProgress: false }, false],
+    [{ readingProgress: 'false' }, true],
+  ])('loads Reading progress from %j as %s', (stored, expected) => {
+    const storage = fakeStorage()
+    storage.setItem('taiyaku.prefs.browse', JSON.stringify(stored))
+    vi.stubGlobal('localStorage', storage)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+
+    expect(loadBrowsePrefs('browse', browseModule.defaults)).toHaveProperty(
+      'readingProgress',
+      expected,
+    )
   })
 
   it('is a registry of its own, holding exactly one module', () => {

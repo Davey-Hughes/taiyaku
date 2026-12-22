@@ -17,7 +17,8 @@ const presentation = {
   coverSize: 104,
   panel: 'button',
   seriesAndBooks: 'apart',
-  continueStrip: true,
+  continueStrip: 'progress',
+  readingProgress: true,
   alwaysShowAligned: false,
   showFullGridTitles: false,
   layout: 'grid',
@@ -399,7 +400,8 @@ it('migrates_legacy_prefs_before_rendering_the_next_document', async () => {
     version: 2,
     origin: window.location.origin,
     coverSize: 104,
-    continueStrip: false,
+    continueStrip: 'off',
+    readingProgress: true,
     seriesAndBooks: 'apart',
     showFullGridTitles: false,
     layout: 'grid',
@@ -423,12 +425,12 @@ it('migrates_legacy_prefs_before_rendering_the_next_document', async () => {
     await userEvent.click(page.getByRole('button', { name: 'View' }))
   })
   await act(async () => {
-    await userEvent.click(
-      page.getByRole('checkbox', { name: 'Continue strip' }),
-    )
+    await page
+      .getByRole('combobox', { name: 'Continue strip' })
+      .selectOptions('covers')
   })
   expect(host.querySelector('.continue')).not.toBeNull()
-  expect(mirror().continueStrip).toBe(true)
+  expect(mirror().continueStrip).toBe('covers')
   await act(async () => {
     await userEvent.click(
       page.getByRole('checkbox', { name: 'Show full grid titles' }),
@@ -561,7 +563,7 @@ it('recovers a failed cover and keeps a loaded one-pixel cover on hydration', as
       unfiled: [],
     },
     home: { continuing: [], read: [], added: [] },
-    presentation: { ...presentation, continueStrip: false },
+    presentation: { ...presentation, continueStrip: 'off' as const },
   }
   serveReads(undefined, seed)
   const previous = location.href

@@ -389,6 +389,8 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
         ("coverSize", json!(145)),
         ("coverSize", json!(242)),
         ("continueStrip", json!("false")),
+        ("continueStrip", json!("sideways")),
+        ("readingProgress", json!("true")),
         ("showFullGridTitles", json!("true")),
         ("panel", json!("unexpected")),
         ("layout", json!("masonry")),
@@ -419,12 +421,30 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
     assert_eq!(
         start["presentation"],
         json!({
-            "coverSize": 104, "seriesAndBooks": "apart", "continueStrip": false,
-            "panel": "off", "alwaysShowAligned": true, "showFullGridTitles": false,
+            "coverSize": 104, "seriesAndBooks": "apart", "continueStrip": "off",
+            "readingProgress": true, "panel": "off", "alwaysShowAligned": true, "showFullGridTitles": false,
             "layout": "grid", "editionSelector": true,
             "theme": "ink", "locale": "sv-SE"
         })
     );
+    let mut written = display();
+    written["continueStrip"] = json!("covers");
+    written["readingProgress"] = json!(false);
+    let req = raw_get(url, &format!("{session}; {}", display_cookie(&written)));
+    let start = seed(request(&router, req).await).await;
+    assert_eq!(start["presentation"]["continueStrip"], "covers");
+    assert_eq!(start["presentation"]["readingProgress"], false);
+    for (stored, read) in [
+        (json!(true), "progress"),
+        (json!(false), "off"),
+        (json!("progress"), "progress"),
+    ] {
+        let mut cookie = display();
+        cookie["continueStrip"] = stored;
+        let req = raw_get(url, &format!("{session}; {}", display_cookie(&cookie)));
+        let start = seed(request(&router, req).await).await;
+        assert_eq!(start["presentation"]["continueStrip"], read);
+    }
     let mut updated = display();
     updated["showFullGridTitles"] = json!(true);
     updated["layout"] = json!("table");
@@ -882,9 +902,15 @@ async fn library_links_continue_only_titles_when_the_strip_is_drawn() {
     )
     .await;
     let cookie = cookie(&state, 1, "fresh");
-    for enabled in [true, false] {
+    for (strip, enabled) in [
+        (json!(true), true),
+        (json!("progress"), true),
+        (json!("covers"), true),
+        (json!(false), false),
+        (json!("off"), false),
+    ] {
         let mut prefs = display();
-        prefs["continueStrip"] = json!(enabled);
+        prefs["continueStrip"] = strip;
         renderer.wait_until_ready().await;
         let html = body_string(
             request(
