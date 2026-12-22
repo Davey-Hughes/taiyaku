@@ -2095,6 +2095,54 @@ struct OPDSClientTests {
         #expect(feed.unreadableItemCount == 3)
     }
 
+    /// XML 1.0 has no way to write these characters, and Stump copies them from a book's metadata as they are.
+    @Test(arguments: [0x00, 0x01, 0x08, 0x0B, 0x0C, 0x0E, 0x1F, 0xFFFE, 0xFFFF] as [UInt32])
+    func testAtomFeedKeepsItsBooksWithoutTheCharactersXMLForbids(codePoint: UInt32) throws {
+        let forbidden = String(try #require(Unicode.Scalar(codePoint)))
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
+          <entry><id>a</id><title>Caf\(forbidden)é \u{1F4D6}</title><summary>One\(forbidden)\(forbidden)\r\ttwo
+        three</summary>
+            <link rel="http://opds-spec.org/acquisition" href="/a.cbz" type="application/vnd.comicbook+zip"/></entry>
+          <entry><id>b</id><title><![CDATA[B\(forbidden)]]></title>
+            <link rel="http://opds-spec.org/acquisition" href="/b.cbz" type="application/vnd.comicbook+zip"/></entry>
+        </feed>
+        """
+        let feed = try OPDS1Parser().parse(data: Data(xml.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        #expect(feed.publications.map(\.title) == ["Café \u{1F4D6}", "B"])
+        #expect(feed.publications.first?.summary == "One\n\ttwo\nthree")
+        #expect(feed.unreadableItemCount == 0)
+    }
+
+    /// Reading another encoding as UTF-8 would garble the titles, which can be what a book is known by.
+    @Test func testAtomFeedInAnotherEncodingIsNotCleaned() throws {
+        let xml = """
+        <?xml version="1.0" encoding="ISO-8859-1"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
+          <entry><id>a</id><title>Café\u{1}</title>
+            <link rel="http://opds-spec.org/acquisition" href="/a.cbz" type="application/vnd.comicbook+zip"/></entry>
+        </feed>
+        """
+        let data = try #require(xml.data(using: .isoLatin1))
+        #expect(throws: OPDSError.self) {
+            try OPDS1Parser().parse(data: data, baseURL: URL(string: "https://host.local/opds")!)
+        }
+    }
+
+    /// Books missing from a list that was cut off would count as gone from the server.
+    @Test func testAtomFeedThatIsAlsoCutOffIsRefused() {
+        let xml = """
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
+          <entry><id>a</id><title>A\u{1}</title>
+            <link rel="http://opds-spec.org/acquisition" href="/a.cbz" type="application/vnd.comicbook+zip"/></entry>
+          <entry><id>b</id><title>B</ti
+        """
+        #expect(throws: OPDSError.self) {
+            try OPDS1Parser().parse(data: Data(xml.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        }
+    }
+
     /// Stops the process when the system's parser gets all of it.
     private static let crashingNumber = "84863420602348947097255936." + String(repeating: "0", count: 136) + "37"
 

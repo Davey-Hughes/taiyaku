@@ -6,7 +6,33 @@ public struct OPDS1Parser: Sendable {
     public init() {}
 
     /// Parses an OPDS 1.2 Atom XML feed and resolves all relative links against `baseURL`.
+    ///
+    /// `XMLParser` refuses a whole feed for one character that XML forbids, and Stump copies such characters
+    /// from a book's metadata. A feed that fails is read once more without them, so that it keeps its books.
     public func parse(data: Data, baseURL: URL) throws -> OPDSFeed {
+        do {
+            return try parseStrictly(data: data, baseURL: baseURL)
+        } catch {
+            guard let allowed = Self.removingForbiddenCharacters(from: data) else { throw error }
+            return try parseStrictly(data: allowed, baseURL: baseURL)
+        }
+    }
+
+    /// The feed without the characters outside XML 1.0's `Char`, or nil when it has none or is not UTF-8.
+    private static func removingForbiddenCharacters(from data: Data) -> Data? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var allowed = String.UnicodeScalarView()
+        allowed.append(contentsOf: text.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x09, 0x0A, 0x0D: true
+            case ..<0x20, 0xFFFE, 0xFFFF: false
+            default: true
+            }
+        })
+        return allowed.count < text.unicodeScalars.count ? Data(String(allowed).utf8) : nil
+    }
+
+    private func parseStrictly(data: Data, baseURL: URL) throws -> OPDSFeed {
         let delegate = AtomXMLDelegate(baseURL: baseURL)
         let xmlParser = XMLParser(data: data)
         xmlParser.shouldProcessNamespaces = true
